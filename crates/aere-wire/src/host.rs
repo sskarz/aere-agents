@@ -4,8 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    AgentCommands, AlertOffer, Artifact, Chat, ChatChange, FileState, Folders, Id, Media, Notes, Options, PortMessage,
-    ProjectSettings, Projects, Usage,
+    AgentCommands, AlertOffer, Artifact, Chat, ChatChange, FileState, Folders, Id, Media, Notes,
+    Options, PortMessage, ProjectSettings, Projects, Usage,
 };
 
 /// A line from the host. Every line has the next number.
@@ -26,7 +26,12 @@ impl<'de> Deserialize<'de> for Numbered {
             event: Option<&'a RawValue>,
         }
         let line = Line::deserialize(deserializer)?;
-        Ok(Self { n: line.n, event: line.event.and_then(|event| serde_json::from_str(event.get()).ok()) })
+        Ok(Self {
+            n: line.n,
+            event: line
+                .event
+                .and_then(|event| serde_json::from_str(event.get()).ok()),
+        })
     }
 }
 

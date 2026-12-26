@@ -5,25 +5,29 @@ Coding agents (Claude Code, Codex, Antigravity, OpenCode, …) that keep working
 - A background program holds every chat, project and note. Chats go on with no window open.
 - The apps only show what it sends and pass on what you say.
 
-It is being written now, in Rust. There is nothing to install yet. Today's Aere Agents is part of [Aere Browser](https://github.com/sskarz/aere-browser).
+It is being written now, in Rust, on top of [agentloft](https://github.com/agentloft/agentloft). There is nothing to install yet. Today's Aere Agents is part of [Aere Browser](https://github.com/sskarz/aere-browser).
 
 ## What is here
 
 | Folder | What |
 |---|---|
+| `crates/loft-*` | agentloft's background program (`loftd`, `loft-core`), its agents (`loft-harness-*`) and its app (`loft-ui`, `loft-app`) |
 | `crates/aere-wire` | What the background program and the apps say to each other |
 | `recorded/` | Lines of that language written by today's Swift code, which the tests read and write |
 | `tools/record-lines` | How those lines were recorded |
 | `docs/rules.md` | How a change gets in |
+| `docs/pieces.md` | What is being built, piece by piece |
 
 ## Build and test
 
 ```sh
-cargo test
+cargo test -p aere-wire        # ours
+cargo test -p loftd            # the background program
+cargo build -p loft-app        # the app: needs Zig 0.17, and on Linux the libraries in .github/workflows/ci.yml
 ```
 
-Rust's version is pinned in `rust-toolchain.toml`; rustup installs it by itself.
+Rust's version is pinned in `rust-toolchain.toml`; rustup installs it by itself. More in `CONTRIBUTING.md`.
 
 ## Licence
 
-GPL-3.0, see `LICENSE`.
+GPL-3.0, see `LICENSE`. The parts that came from agentloft are under Apache-2.0, see `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md`.

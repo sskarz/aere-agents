@@ -98,7 +98,13 @@ pub struct ChatState {
 
 impl fmt::Debug for ChatState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ChatState {}, {} waiting, {} asked", self.status, self.waiting.len(), usize::from(self.ask.is_some()))
+        write!(
+            f,
+            "ChatState {}, {} waiting, {} asked",
+            self.status,
+            self.waiting.len(),
+            usize::from(self.ask.is_some())
+        )
     }
 }
 
@@ -127,7 +133,10 @@ pub struct Chat {
 
 impl Chat {
     pub fn mark(&self) -> Mark {
-        Mark { stream: self.stream.clone(), revision: self.revision }
+        Mark {
+            stream: self.stream.clone(),
+            revision: self.revision,
+        }
     }
 }
 
@@ -167,7 +176,16 @@ impl fmt::Debug for ChatChange {
 
 impl ChatChange {
     pub fn new(chat: Id, revision: i64) -> Self {
-        Self { chat, revision, state: None, dropped: None, from: None, entries: None, grew: None, is_cut: None }
+        Self {
+            chat,
+            revision,
+            state: None,
+            dropped: None,
+            from: None,
+            entries: None,
+            grew: None,
+            is_cut: None,
+        }
     }
 }
 
@@ -206,7 +224,13 @@ pub struct Entry {
 
 impl fmt::Debug for Entry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Entry {} {}, {} bytes", self.id, self.kind, self.text.len())
+        write!(
+            f,
+            "Entry {} {}, {} bytes",
+            self.id,
+            self.kind,
+            self.text.len()
+        )
     }
 }
 
@@ -217,7 +241,12 @@ impl Entry {
     pub const CARD_ANSWERS: &str = "Aere \u{00B7} answers on the question card";
 
     pub fn new(id: i64, kind: impl Into<String>, text: impl Into<String>) -> Self {
-        Self { id, kind: kind.into(), text: text.into(), ..Self::default() }
+        Self {
+            id,
+            kind: kind.into(),
+            text: text.into(),
+            ..Self::default()
+        }
     }
 }
 

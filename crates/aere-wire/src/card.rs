@@ -45,9 +45,7 @@ pub enum CardKind {
         text: String,
     },
     /// `at`: in seconds since the start of 2001, unlike every other time on the line: so today's apps write it on a card.
-    ReportedBack {
-        at: f64,
-    },
+    ReportedBack { at: f64 },
     /// A thread's report.
     Report {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -92,9 +90,7 @@ pub enum CardKind {
         answers: Vec<AnsweredTopic>,
     },
     /// What the coordinator proposes to start.
-    Plan {
-        items: Vec<PlanStep>,
-    },
+    Plan { items: Vec<PlanStep> },
     Artifact {
         #[serde(rename = "_0")]
         artifact: ArtifactCard,
@@ -182,20 +178,47 @@ impl Card {
 
     /// For an app that can't draw it.
     pub fn words(&self) -> String {
-        let answered = |answer: &Option<String>| answer.as_ref().map(|answer| format!(" \u{B7} {answer}")).unwrap_or_default();
+        let answered = |answer: &Option<String>| {
+            answer
+                .as_ref()
+                .map(|answer| format!(" \u{B7} {answer}"))
+                .unwrap_or_default()
+        };
         match &self.kind {
             CardKind::ThreadStarted { label, title, .. } => {
-                format!("Started {} \u{B7} {title}", if label.is_empty() { "a thread" } else { label })
+                format!(
+                    "Started {} \u{B7} {title}",
+                    if label.is_empty() { "a thread" } else { label }
+                )
             }
             CardKind::Asked { name, text, .. } => format!("Wrote to {name}: {text}"),
             CardKind::ReportedBack { .. } => "Reported back".into(),
             CardKind::Report { from, text, .. } => format!("{from}: {text}"),
-            CardKind::Ended { from, text, how, .. } => format!("{how} \u{B7} {from}: {text}"),
-            CardKind::Permission { thread_title, tool, answer, .. } => format!("{thread_title} asks: {tool}{}", answered(answer)),
-            CardKind::Question { thread_title, question, answer, .. } => {
+            CardKind::Ended {
+                from, text, how, ..
+            } => format!("{how} \u{B7} {from}: {text}"),
+            CardKind::Permission {
+                thread_title,
+                tool,
+                answer,
+                ..
+            } => format!("{thread_title} asks: {tool}{}", answered(answer)),
+            CardKind::Question {
+                thread_title,
+                question,
+                answer,
+                ..
+            } => {
                 // Whoever makes the card should have hidden it already.
-                let hidden = answer.as_ref().filter(|_| question.hides_answer()).map(|_| "Answered".to_owned());
-                format!("{thread_title} asks: {}{}", question.text, answered(&hidden.or_else(|| answer.clone())))
+                let hidden = answer
+                    .as_ref()
+                    .filter(|_| question.hides_answer())
+                    .map(|_| "Answered".to_owned());
+                format!(
+                    "{thread_title} asks: {}{}",
+                    question.text,
+                    answered(&hidden.or_else(|| answer.clone()))
+                )
             }
             CardKind::Answered { answers, .. } => answers
                 .iter()
@@ -212,9 +235,21 @@ impl Card {
                 .collect::<Vec<_>>()
                 .join("\n"),
             CardKind::Plan { items } => {
-                format!("Plan: {}", items.iter().map(|item| item.title.as_str()).collect::<Vec<_>>().join(", "))
+                format!(
+                    "Plan: {}",
+                    items
+                        .iter()
+                        .map(|item| item.title.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
-            CardKind::Artifact { artifact: ArtifactCard { state, title, note, .. } } => match state.as_str() {
+            CardKind::Artifact {
+                artifact:
+                    ArtifactCard {
+                        state, title, note, ..
+                    },
+            } => match state.as_str() {
                 "making" => format!("Making {title}"),
                 "saved" => format!("Made {title}"),
                 "updated" => format!("Updated {title}"),

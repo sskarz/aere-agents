@@ -1,0 +1,57 @@
+# Does the engine keep chats going with no window open, and what does it use while nothing happens?
+name: Light
+
+on:
+  schedule:
+    - cron: "41 8 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths: ["tools/probe/**", ".github/workflows/light.yml", "crates/loftd/**", "crates/loft-core/**"]
+
+concurrency:
+  group: light-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  engine:
+    name: The engine on ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Linux, machine: ubuntu-24.04, program: agentloftd }
+          - { system: Mac, machine: macos-15, program: agentloftd }
+          - { system: Windows, machine: windows-2022, program: agentloftd.exe }
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build it as it ships
+        run: cargo build --release --locked -p loftd
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Try it with nobody looking
+        env:
+          PROGRAM: target/release/${{ matrix.program }}
+        run: |
+          python -m pip install --quiet psutil==7.2.2
+          mkdir "$RUNNER_TEMP/probe"
+          python -I tools/probe/probe.py "$PROGRAM" "$RUNNER_TEMP/probe" 60 | tee -a "$GITHUB_STEP_SUMMARY"
+          test "${PIPESTATUS[0]}" = 0

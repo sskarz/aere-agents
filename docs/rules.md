@@ -5,7 +5,7 @@ These hold for every change, written by a person or an agent.
 ## The change
 
 1. Stay in your piece's folders. Need something from another piece? A small pull request there first.
-2. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` pass on Linux, Mac and Windows.
+2. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and the tests in `.github/workflows` pass on Linux, Mac and Windows.
 3. A test for every rule. Agents are always stand-ins in tests, never a real account.
 4. No token, key, email or private address in a log, a test, a recorded line or a commit.
 5. Text from agents, files, the network and other machines is untrusted: a limit on every length and count, every path checked, nothing run from it.
@@ -30,6 +30,10 @@ A change is major when it adds a crate or a dependency, opens a socket or a file
 - Wait for the thing itself, never for a length of time. A time limit is only there to end a hung test.
 - No fixed port, no fixed path in a shared folder, no order between tests, no network.
 - Time, ids and chance are handed in, so a test can set them.
-- GitHub runs all tests 25 times over on each of the three systems, and once more on one thread and in a release build. One failure in 25 is a failure.
+- GitHub runs the tests of our own crates (`aere-*`) 25 times over on each of the three systems, and once more on one thread and in a release build. One failure in 25 is a failure.
 - Each copy of the repo has its own `target` folder. Two copies that share one run each other's tests.
 - A flaky test is a bug in the test or in the code. Find which and fix it. Never skip it, never try again until it passes.
+
+## The code we build on
+
+agentloft's crates keep their names and their Apache-2.0 licence, so its fixes can be merged: `git fetch https://github.com/agentloft/agentloft main && git merge FETCH_HEAD`, read like any other change first. Change them in place where that is the smallest change, and put what is new into a crate of our own (`aere-*`).

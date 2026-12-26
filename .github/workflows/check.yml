@@ -1,15 +1,16 @@
-name: Check
+# Aere's own crates (aere-*), on the three systems. agentloft's are in ci.yml.
+name: Aere
 
 on:
   push:
-    branches: [main, "claude/**"]
+    branches: [main]
   pull_request:
   # New holes in dependencies are found without a change here.
   schedule:
     - cron: "17 9 * * 1"
 
 concurrency:
-  group: check-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: aere-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -18,9 +19,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
-    name: ${{ matrix.system }}
+    name: Aere on ${{ matrix.system }}
     strategy:
       fail-fast: false
       matrix:
@@ -34,24 +39,21 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Rust, the version in rust-toolchain.toml
-        shell: bash
-        run: rustup toolchain install
+      - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy -p 'aere-*' --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test -p 'aere-*' --locked
       # A test that fails once in 25 runs is broken (docs/rules.md).
-      - name: The same tests, 25 times over
-        shell: bash
+      - name: The same tests in a release build, on one thread, and 25 times over
         run: |
-          cargo test --workspace --locked --quiet --release
-          cargo test --workspace --locked --quiet -- --test-threads=1
+          cargo test -p 'aere-*' --locked --quiet --release
+          cargo test -p 'aere-*' --locked --quiet -- --test-threads=1
           for run in $(seq 25); do
-            cargo test --workspace --locked --quiet > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
+            cargo test -p 'aere-*' --locked --quiet > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
           done
 
   dependencies:
@@ -62,4 +64,4 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5

@@ -28,7 +28,12 @@ impl Stream {
         let mut chat = chat.fitted();
         chat.stream = Id::new().to_string();
         chat.revision = 1;
-        Self { chat, changes: VecDeque::new(), bytes: 0, max_bytes }
+        Self {
+            chat,
+            changes: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+        }
     }
 
     /// The chat as every device that follows it has it.
@@ -45,7 +50,10 @@ impl Stream {
         if next.state.turn == self.chat.state.turn {
             next.state.turn_seconds = self.chat.state.turn_seconds;
         }
-        let change = self.chat.change(&next).filter(|change| self.chat.apply(change));
+        let change = self
+            .chat
+            .change(&next)
+            .filter(|change| self.chat.apply(change));
         self.chat.state.turn_seconds = seconds;
         let mut change = change?;
         if let Some(state) = &mut change.state {
@@ -55,7 +63,9 @@ impl Stream {
         self.changes.push_back((change.clone(), size));
         self.bytes += size;
         while self.bytes > self.max_bytes || self.changes.len() as i64 > Self::MAX_MISSED {
-            let Some((_, size)) = self.changes.pop_front() else { break };
+            let Some((_, size)) = self.changes.pop_front() else {
+                break;
+            };
             self.bytes -= size;
         }
         Some(change)
@@ -64,7 +74,10 @@ impl Stream {
     /// What a device at `mark` missed, oldest first. `None`: it needs the whole chat.
     pub fn missed(&self, mark: &Mark) -> Option<Vec<ChatChange>> {
         let now = self.chat.revision;
-        if mark.stream != self.chat.stream || !(1..=now).contains(&mark.revision) || now - mark.revision > Self::MAX_MISSED {
+        if mark.stream != self.chat.stream
+            || !(1..=now).contains(&mark.revision)
+            || now - mark.revision > Self::MAX_MISSED
+        {
             return None;
         }
         let missed: Vec<_> = self
@@ -103,7 +116,11 @@ impl Default for Presses {
 
 impl Presses {
     pub fn keeping(limit: usize) -> Self {
-        Self { answers: HashMap::new(), order: VecDeque::new(), limit: limit.max(1) }
+        Self {
+            answers: HashMap::new(),
+            order: VecDeque::new(),
+            limit: limit.max(1),
+        }
     }
 
     /// `None`: not done yet. `Some(None)`: it went well. `Some(Some(problem))`: it was answered with that.

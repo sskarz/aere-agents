@@ -5,8 +5,9 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    About, ArtifactAsk, Bytes, FilePart, Id, MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES,
-    MAX_SENT_FILES, MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, prefix,
+    About, ArtifactAsk, Bytes, FilePart, Id, MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS,
+    MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES, MAX_TARGET_BYTES, Mark, MediaAsk,
+    NoteChange, prefix,
 };
 
 /// More typed answers or picked choices than any question has.
@@ -284,29 +285,54 @@ impl Request {
         // As people count them, which is how the apps do.
         let said = |text: &str| prefix(text, MAX_MESSAGE_CHARACTERS).len() == text.len();
         let words = |words: &Option<Vec<String>>| {
-            words.iter().flatten().count() <= MAX_ANSWER_WORDS && words.iter().flatten().all(|word| said(word))
+            words.iter().flatten().count() <= MAX_ANSWER_WORDS
+                && words.iter().flatten().all(|word| said(word))
         };
         let files = |files: &Option<Vec<Id>>| {
             let files = files.as_deref().unwrap_or_default();
-            files.len() <= MAX_SENT_FILES && files.iter().enumerate().all(|(n, file)| !files[..n].contains(file))
+            files.len() <= MAX_SENT_FILES
+                && files
+                    .iter()
+                    .enumerate()
+                    .all(|(n, file)| !files[..n].contains(file))
         };
         self.has_short_id()
             && match self {
-                Self::Send { text, files: sent, .. } => said(text) && files(sent),
-                Self::NewChat { chat, text, files: sent, .. } => *chat != Id::NO_PROJECT && said(text) && files(sent),
+                Self::Send {
+                    text, files: sent, ..
+                } => said(text) && files(sent),
+                Self::NewChat {
+                    chat,
+                    text,
+                    files: sent,
+                    ..
+                } => *chat != Id::NO_PROJECT && said(text) && files(sent),
                 Self::Answer { words: typed, .. } | Self::Card { words: typed, .. } => words(typed),
                 Self::Queue { text, .. } => said(text),
                 Self::Media { ask, .. } => ask.target.len() <= MAX_TARGET_BYTES,
                 Self::File { part, .. } => {
-                    let (Ok(total), Ok(from)) = (usize::try_from(part.total), usize::try_from(part.from)) else { return false };
+                    let (Ok(total), Ok(from)) =
+                        (usize::try_from(part.total), usize::try_from(part.from))
+                    else {
+                        return false;
+                    };
                     let data = part.data.0.len();
                     data <= MAX_PART_BYTES
                         && total <= MAX_SENT_FILE_BYTES
                         && from.checked_add(data).is_some_and(|end| end <= total)
                 }
-                Self::Port { message: PortMessage::Open { port }, .. } => may_open(*port),
-                Self::Port { message: PortMessage::Bytes { bytes }, .. } => bytes.0.len() <= MAX_PIECE_BYTES,
-                Self::Port { message: PortMessage::Took { count }, .. } => *count >= 0,
+                Self::Port {
+                    message: PortMessage::Open { port },
+                    ..
+                } => may_open(*port),
+                Self::Port {
+                    message: PortMessage::Bytes { bytes },
+                    ..
+                } => bytes.0.len() <= MAX_PIECE_BYTES,
+                Self::Port {
+                    message: PortMessage::Took { count },
+                    ..
+                } => *count >= 0,
                 _ => true,
             }
     }
@@ -315,7 +341,9 @@ impl Request {
     pub fn has_short_id(&self) -> bool {
         let short = |id: &str| id.chars().count() <= MAX_ID_CHARACTERS;
         match self {
-            Self::Answer { id, request, .. } | Self::Move { id, request, .. } => short(id) && short(request),
+            Self::Answer { id, request, .. } | Self::Move { id, request, .. } => {
+                short(id) && short(request)
+            }
             Self::Folders { id, .. }
             | Self::ProjectSettings { id, .. }
             | Self::Media { id, .. }

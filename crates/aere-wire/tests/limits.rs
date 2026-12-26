@@ -1,9 +1,10 @@
 //! What a bad agent, app or host can do with a chat: nothing beyond the limits.
 
 use aere_wire::{
-    Activity, Ask, AskOption, Bytes, Chat, ChatChange, ChatState, Choice, Entry, FileChange, FilePart, Greeting, Held, Id,
-    MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName, PickOption, PortMessage, Question, QueueEdit, Request, Step, Stream, Tool,
-    clipped, line, may_open, phone_may_pick, read, read_from_stranger,
+    Activity, Ask, AskOption, Bytes, Chat, ChatChange, ChatState, Choice, Entry, FileChange,
+    FilePart, Greeting, Held, Id, MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName, PickOption,
+    PortMessage, Question, QueueEdit, Request, Step, Stream, Tool, clipped, line, may_open,
+    phone_may_pick, read, read_from_stranger,
 };
 use serde_json::json;
 
@@ -30,37 +31,85 @@ fn a(count: usize) -> String {
 }
 
 fn permission(tool: Tool) -> Ask {
-    let yes = AskOption { id: "yes".into(), name: "Allow".into(), kind: "allow_once".into() };
-    Ask { id: "1".into(), tool, options: vec![yes], question: None, form: None, holds_turn: None }
+    let yes = AskOption {
+        id: "yes".into(),
+        name: "Allow".into(),
+        kind: "allow_once".into(),
+    };
+    Ask {
+        id: "1".into(),
+        tool,
+        options: vec![yes],
+        question: None,
+        form: None,
+        holds_turn: None,
+    }
 }
 
 fn input(text: &str) -> Tool {
-    Tool { input: Some(text.into()), ..Tool::default() }
+    Tool {
+        input: Some(text.into()),
+        ..Tool::default()
+    }
 }
 
 /// Texts that are short to count and long to send.
 fn nasty() -> [String; 4] {
-    [a(9_000_000), format!("a{}", "\u{301}".repeat(4_500_000)), "\u{1}".repeat(3_000_000), "\"\n".repeat(3_000_000)]
+    [
+        a(9_000_000),
+        format!("a{}", "\u{301}".repeat(4_500_000)),
+        "\u{1}".repeat(3_000_000),
+        "\"\n".repeat(3_000_000),
+    ]
 }
 
 #[test]
 fn whatever_an_agent_says_the_chat_still_arrives() {
     type Put = fn(&mut Chat, &str);
     let puts: [(&str, Put); 12] = [
-        ("text", |chat, text| chat.entries = answers(60, &text[..text.floor_char_boundary(200_000)])),
+        ("text", |chat, text| {
+            chat.entries = answers(60, &text[..text.floor_char_boundary(200_000)])
+        }),
         ("one text", |chat, text| chat.entries[0].text = text.into()),
-        ("context", |chat, text| chat.entries[0].context = Some(text.into())),
-        ("from", |chat, text| chat.entries[0].from = Some(text.into())),
-        ("files", |chat, text| chat.entries[0].files = Some(vec![text.into(); 3])),
-        ("card", |chat, text| chat.entries[0].card = Some(text.into())),
-        ("media", |chat, text| chat.entries[0].media = Some(vec![MediaName { target: text.into(), words: text.into() }; 3])),
+        ("context", |chat, text| {
+            chat.entries[0].context = Some(text.into())
+        }),
+        ("from", |chat, text| {
+            chat.entries[0].from = Some(text.into())
+        }),
+        ("files", |chat, text| {
+            chat.entries[0].files = Some(vec![text.into(); 3])
+        }),
+        ("card", |chat, text| {
+            chat.entries[0].card = Some(text.into())
+        }),
+        ("media", |chat, text| {
+            chat.entries[0].media = Some(vec![
+                MediaName {
+                    target: text.into(),
+                    words: text.into()
+                };
+                3
+            ])
+        }),
         ("title and steps", |chat, text| {
             chat.state.title = text.into();
-            chat.state.steps = Some(vec![Step { text: text.into(), state: None }; 3]);
+            chat.state.steps = Some(vec![
+                Step {
+                    text: text.into(),
+                    state: None
+                };
+                3
+            ]);
         }),
-        ("waiting", |chat, text| chat.state.waiting = vec![text.into(); 3]),
+        ("waiting", |chat, text| {
+            chat.state.waiting = vec![text.into(); 3]
+        }),
         ("question", |chat, text| {
-            let choice = Choice { label: text.into(), detail: Some(text.into()) };
+            let choice = Choice {
+                label: text.into(),
+                detail: Some(text.into()),
+            };
             let mut ask = permission(Tool::default());
             ask.question = Some(Question::new(text, vec![choice]));
             chat.state.ask = Some(ask);
@@ -76,7 +125,12 @@ fn whatever_an_agent_says_the_chat_still_arrives() {
         }),
         ("tool", |chat, text| {
             let text = text.to_owned();
-            let change = FileChange { path: text.clone(), old: Some(text.clone()), new: text.clone(), is_patch: None };
+            let change = FileChange {
+                path: text.clone(),
+                old: Some(text.clone()),
+                new: text.clone(),
+                is_patch: None,
+            };
             let tool = Tool {
                 id: text.clone(),
                 title: text.clone(),
@@ -88,7 +142,10 @@ fn whatever_an_agent_says_the_chat_still_arrives() {
                 changes: Some(vec![change]),
                 ..Tool::default()
             };
-            chat.entries[0].activity = Some(Activity { tools: vec![tool], ..Activity::default() });
+            chat.entries[0].activity = Some(Activity {
+                tools: vec![tool],
+                ..Activity::default()
+            });
         }),
     ];
     for text in nasty() {
@@ -97,7 +154,10 @@ fn whatever_an_agent_says_the_chat_still_arrives() {
             put(&mut chat, &text);
             let line = line(&chat.fitted());
             assert!(line.len() < MAX_LINE_BYTES, "{name}: {} bytes", line.len());
-            assert!(read::<Chat>(&line).is_some_and(|there| !there.entries.is_empty()), "{name}");
+            assert!(
+                read::<Chat>(&line).is_some_and(|there| !there.entries.is_empty()),
+                "{name}"
+            );
         }
     }
 }
@@ -105,8 +165,17 @@ fn whatever_an_agent_says_the_chat_still_arrives() {
 #[test]
 fn of_many_steps_the_newest_travel() {
     let tools = |count: usize, output: usize| {
-        let tool = |n: usize| Tool { id: n.to_string(), output: Some(a(output)), detail: Some(a(output)), ..Tool::default() };
-        let activity = Activity { tools: (0..count).map(tool).collect(), dropped: 5, ..Activity::default() };
+        let tool = |n: usize| Tool {
+            id: n.to_string(),
+            output: Some(a(output)),
+            detail: Some(a(output)),
+            ..Tool::default()
+        };
+        let activity = Activity {
+            tools: (0..count).map(tool).collect(),
+            dropped: 5,
+            ..Activity::default()
+        };
         let mut chat = chat(answers(1, ""));
         chat.entries[0].activity = Some(activity);
         chat.fitted().entries.remove(0).activity.unwrap()
@@ -114,12 +183,22 @@ fn of_many_steps_the_newest_travel() {
     let all = tools(MAX_TOOLS, 10);
     assert_eq!((all.tools.len(), all.dropped), (MAX_TOOLS, 5));
     let many = tools(MAX_TOOLS + 3, 10);
-    assert_eq!((many.tools.len(), many.dropped, many.tools[0].id.as_str()), (MAX_TOOLS, 8, "3"));
+    assert_eq!(
+        (many.tools.len(), many.dropped, many.tools[0].id.as_str()),
+        (MAX_TOOLS, 8, "3")
+    );
     // 48,000 bytes each, twice, in 4,000 characters: 21 of them fill 2 MB.
     let accents = format!("a{}", "\u{301}".repeat(5)).repeat(4_000);
-    let tool = Tool { output: Some(accents.clone()), detail: Some(accents), ..Tool::default() };
+    let tool = Tool {
+        output: Some(accents.clone()),
+        detail: Some(accents),
+        ..Tool::default()
+    };
     let mut wide = chat(answers(1, ""));
-    wide.entries[0].activity = Some(Activity { tools: vec![tool; 30], ..Activity::default() });
+    wide.entries[0].activity = Some(Activity {
+        tools: vec![tool; 30],
+        ..Activity::default()
+    });
     let wide = wide.fitted().entries.remove(0).activity.unwrap();
     assert_eq!((wide.tools.len(), wide.dropped), (23, 7));
 }
@@ -132,34 +211,63 @@ fn a_character_that_never_ends_is_cut_too() {
     // Real text isn't, however long its characters are.
     let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
     assert_eq!(clipped(&family.repeat(10), 10), family.repeat(10));
-    assert_eq!(clipped("\u{915}\u{93E}\u{915}\u{93E}", 1), "\u{915}\u{93E}\n\u{2026} (cut here, the rest is on that Mac)");
+    assert_eq!(
+        clipped("\u{915}\u{93E}\u{915}\u{93E}", 1),
+        "\u{915}\u{93E}\n\u{2026} (cut here, the rest is on that Mac)"
+    );
 }
 
 #[test]
 fn long_texts_are_cut_where_the_limit_says() {
     let mut long = chat(answers(1, &a(60_001)));
-    let media = |n: usize| MediaName { target: if n < 2 { a(4_097 - n) } else { n.to_string() }, words: String::new() };
+    let media = |n: usize| MediaName {
+        target: if n < 2 { a(4_097 - n) } else { n.to_string() },
+        words: String::new(),
+    };
     long.entries[0].media = Some((0..42).map(media).collect());
-    let change = FileChange { path: "p".into(), old: None, new: a(4_001), is_patch: None };
-    let tool = Tool { plan: Some(a(60_001)), changes: Some(vec![change]), ..Tool::default() };
-    long.entries[0].activity = Some(Activity { tools: vec![tool], ..Activity::default() });
+    let change = FileChange {
+        path: "p".into(),
+        old: None,
+        new: a(4_001),
+        is_patch: None,
+    };
+    let tool = Tool {
+        plan: Some(a(60_001)),
+        changes: Some(vec![change]),
+        ..Tool::default()
+    };
+    long.entries[0].activity = Some(Activity {
+        tools: vec![tool],
+        ..Activity::default()
+    });
 
     let entry = long.fitted().entries.remove(0);
     let tool = &entry.activity.as_ref().unwrap().tools[0];
     assert_eq!(entry.text, clipped(&a(60_001), 60_000));
     assert!(entry.text.starts_with(&a(60_000)) && entry.text.len() > 60_000);
     assert_eq!(tool.plan.as_ref(), Some(&entry.text));
-    assert_eq!(tool.changes.as_ref().unwrap()[0].new, clipped(&a(4_001), 4_000));
+    assert_eq!(
+        tool.changes.as_ref().unwrap()[0].new,
+        clipped(&a(4_001), 4_000)
+    );
     let media = entry.media.unwrap();
     assert_eq!((media.len(), media[0].target.len()), (40, 4_096));
 
-    assert_eq!(chat(answers(1, &a(60_000))).fitted().entries[0].text, a(60_000));
+    assert_eq!(
+        chat(answers(1, &a(60_000))).fitted().entries[0].text,
+        a(60_000)
+    );
 }
 
 #[test]
 fn a_question_too_big_to_send_can_only_be_answered_there() {
     let big = a(1_000_001);
-    let change = FileChange { path: "p".into(), old: Some(big.clone()), new: "n".into(), is_patch: None };
+    let change = FileChange {
+        path: "p".into(),
+        old: Some(big.clone()),
+        new: "n".into(),
+        is_patch: None,
+    };
     let fitted = |tool: Tool| {
         let mut chat = chat(vec![]);
         chat.state.ask = Some(permission(tool));
@@ -175,36 +283,92 @@ fn a_question_too_big_to_send_can_only_be_answered_there() {
         ..Tool::default()
     });
     assert_eq!(ask.tool.title, clipped(&big, 1_000));
-    assert_eq!((&ask.tool.input, &ask.tool.plan, &ask.tool.changes, &ask.tool.paths), (&None, &None, &None, &None));
+    assert_eq!(
+        (
+            &ask.tool.input,
+            &ask.tool.plan,
+            &ask.tool.changes,
+            &ask.tool.paths
+        ),
+        (&None, &None, &None, &None)
+    );
     assert_eq!((ask.options.len(), ask.tool.is_cut), (0, Some(true)));
-    assert_eq!(ask.tool.detail.unwrap(), "This is too long to show here. Read and answer it on that Mac.");
+    assert_eq!(
+        ask.tool.detail.unwrap(),
+        "This is too long to show here. Read and answer it on that Mac."
+    );
 
     // Its long output isn't part of the question.
-    let ask = fitted(Tool { output: Some(big.clone()), ..Tool::default() });
-    assert_eq!((ask.options.len(), ask.tool.output), (1, Some(clipped(&big, 4_000))));
-    assert!(fitted(Tool { output: Some(big), changes: Some(vec![change]), ..Tool::default() }).options.is_empty());
-    assert_eq!(fitted(Tool { input: Some(a(999_000)), ..Tool::default() }).options.len(), 1);
+    let ask = fitted(Tool {
+        output: Some(big.clone()),
+        ..Tool::default()
+    });
+    assert_eq!(
+        (ask.options.len(), ask.tool.output),
+        (1, Some(clipped(&big, 4_000)))
+    );
+    assert!(
+        fitted(Tool {
+            output: Some(big),
+            changes: Some(vec![change]),
+            ..Tool::default()
+        })
+        .options
+        .is_empty()
+    );
+    assert_eq!(
+        fitted(Tool {
+            input: Some(a(999_000)),
+            ..Tool::default()
+        })
+        .options
+        .len(),
+        1
+    );
 }
 
 #[test]
 fn a_waiting_message_says_that_there_is_more_of_it() {
     let mut now = chat(vec![]);
     now.state.waiting = vec!["a".into(), a(4_001)];
-    let held = |id, has_more| Some(Held { id, has_more, files: Some(vec![Id::NO_PROJECT]) });
+    let held = |id, has_more| {
+        Some(Held {
+            id,
+            has_more,
+            files: Some(vec![Id::NO_PROJECT]),
+        })
+    };
     now.state.held = Some(vec![held(1, Some(true)), held(2, None)]);
-    assert_eq!(now.fitted().state.held, Some(vec![held(1, Some(true)), held(2, Some(true))]));
+    assert_eq!(
+        now.fitted().state.held,
+        Some(vec![held(1, Some(true)), held(2, Some(true))])
+    );
 }
 
 #[test]
 fn a_long_chat_is_fitted_from_its_end() {
-    let long = Chat { is_cut: true, ..chat(answers(1, "a")) };
+    let long = Chat {
+        is_cut: true,
+        ..chat(answers(1, "a"))
+    };
     assert!(long.fitted().is_cut);
     let long = chat(answers(200, &a(20_000))).fitted();
     // As many as go into 3 MB: 20,080 bytes each.
     assert_eq!((long.entries.len(), long.is_cut), (156, true));
-    assert_eq!([177, 178].map(|bytes| chat(answers(2, "Message 1")).fitted_to(bytes).entries.len()), [1, 2]);
+    assert_eq!(
+        [177, 178].map(|bytes| chat(answers(2, "Message 1")).fitted_to(bytes).entries.len()),
+        [1, 2]
+    );
     let mut pictures = answers(10, "");
-    pictures.iter_mut().for_each(|entry| entry.media = Some(vec![MediaName { target: a(4_000), words: String::new() }; 40]));
+    pictures.iter_mut().for_each(|entry| {
+        entry.media = Some(vec![
+            MediaName {
+                target: a(4_000),
+                words: String::new()
+            };
+            40
+        ])
+    });
     assert_eq!(chat(pictures).fitted_to(400_000).entries.len(), 2);
 }
 
@@ -212,10 +376,16 @@ fn a_long_chat_is_fitted_from_its_end() {
 fn a_phone_gets_more_the_more_it_asks_for() {
     let mut long = chat(answers(400, "a"));
     long.sizes = Some([("a".to_owned(), vec![1.0, 2.0])].into());
-    assert_eq!([0, i64::MIN, 1, 399, 400, i64::MAX].map(|most| long.ending(most).entries.len()), [1, 1, 1, 399, 400, 400]);
+    assert_eq!(
+        [0, i64::MIN, 1, 399, 400, i64::MAX].map(|most| long.ending(most).entries.len()),
+        [1, 1, 1, 399, 400, 400]
+    );
     assert_eq!(long.ending(1).sizes, long.sizes);
     long.entries = answers(400, &a(20_000));
-    assert_eq!([1, 40, 79, 80, 10_000].map(|most| long.ending(most).entries.len()), [1, 20, 20, 40, 156]);
+    assert_eq!(
+        [1, 40, 79, 80, 10_000].map(|most| long.ending(most).entries.len()),
+        [1, 20, 20, 40, 156]
+    );
     // One that is too long for all is still sent.
     long.entries = answers(2, &a(500_000));
     assert_eq!(long.ending(2).entries.len(), 1);
@@ -257,14 +427,23 @@ fn a_host_cannot_fill_this_machines_memory() {
 
 #[test]
 fn a_full_chat_goes_on() {
-    let window = |first: i64, count: i64| chat((first..first + count).map(|n| Entry::new(n, "agent", "a")).collect());
+    let window = |first: i64, count: i64| {
+        chat(
+            (first..first + count)
+                .map(|n| Entry::new(n, "agent", "a"))
+                .collect(),
+        )
+    };
     for count in [200, 210] {
         let mut here = window(0, count);
         let mut there = here.ending(40);
         for step in [1, 50, 199, 300] {
             let next = window(here.entries[0].id + step, count);
             let change = here.change(&next).unwrap();
-            assert!(here.apply(&change) && there.apply(&change), "{count} {step}");
+            assert!(
+                here.apply(&change) && there.apply(&change),
+                "{count} {step}"
+            );
             assert!(here.entries == next.entries);
         }
     }
@@ -280,7 +459,10 @@ fn a_stream_takes_a_chat_that_is_too_long() {
 
 #[test]
 fn a_change_after_the_last_number_is_refused_not_a_crash() {
-    let mut last = Chat { revision: i64::MAX, ..chat(answers(1, "a")) };
+    let mut last = Chat {
+        revision: i64::MAX,
+        ..chat(answers(1, "a"))
+    };
     let next = chat(answers(1, "b"));
     let change = last.change(&next).unwrap();
     assert!(!last.apply(&change));
@@ -320,7 +502,10 @@ fn a_change_that_does_not_fit_leaves_the_chat_alone() {
     assert!(!empty.apply(&change));
     assert_eq!(empty, chat(vec![]));
 
-    let mut odd = Chat { hidden: Some(-1), ..chat(answers(4, "a")) };
+    let mut odd = Chat {
+        hidden: Some(-1),
+        ..chat(answers(4, "a"))
+    };
     let mut change = ChatChange::new(odd.id, 2);
     change.dropped = Some(1);
     assert!(odd.apply(&change));
@@ -330,7 +515,10 @@ fn a_change_that_does_not_fit_leaves_the_chat_alone() {
 #[test]
 fn a_stream_keeps_fifty_changes_and_half_a_megabyte() {
     let mut now = chat(answers(1, "a"));
-    let mut stream = Stream::new(Chat { revision: 9, ..now.clone() });
+    let mut stream = Stream::new(Chat {
+        revision: 9,
+        ..now.clone()
+    });
     let mark = stream.chat().mark();
     assert_eq!(mark.revision, 1);
     assert_ne!(mark.stream, Stream::new(now.clone()).chat().stream);
@@ -351,10 +539,28 @@ fn a_stream_keeps_fifty_changes_and_half_a_megabyte() {
         })
     };
     let half = Stream::MAX_BYTES;
-    assert_eq!(kept(half, |chat, a| chat.entries = answers(5, &a.repeat(60_000))), [true, false]);
-    assert_eq!(kept(half, |chat, a| chat.state.ask = Some(permission(input(&a.repeat(300_000))))), [true, false]);
-    assert_eq!(kept(6_000, |chat, a| chat.state.waiting = vec![a.repeat(4_000)]), [true, false]);
-    let steps = |chat: &mut Chat, a: &str| chat.state.steps = Some(vec![Step { text: a.repeat(200), state: None }; 50]);
+    assert_eq!(
+        kept(half, |chat, a| chat.entries = answers(5, &a.repeat(60_000))),
+        [true, false]
+    );
+    assert_eq!(
+        kept(half, |chat, a| chat.state.ask =
+            Some(permission(input(&a.repeat(300_000))))),
+        [true, false]
+    );
+    assert_eq!(
+        kept(6_000, |chat, a| chat.state.waiting = vec![a.repeat(4_000)]),
+        [true, false]
+    );
+    let steps = |chat: &mut Chat, a: &str| {
+        chat.state.steps = Some(vec![
+            Step {
+                text: a.repeat(200),
+                state: None
+            };
+            50
+        ])
+    };
     assert_eq!(kept(15_000, steps), [true, false]);
 }
 
@@ -369,7 +575,11 @@ fn a_new_turn_does_not_get_the_old_ones_clock() {
         now.state.turn_seconds = Some(seconds);
         stream.update(now.clone());
     }
-    let seconds = stream.missed(&mark).unwrap().into_iter().map(|change| change.state.unwrap().turn_seconds.unwrap());
+    let seconds = stream
+        .missed(&mark)
+        .unwrap()
+        .into_iter()
+        .map(|change| change.state.unwrap().turn_seconds.unwrap());
     assert_eq!(seconds.collect::<Vec<_>>(), [1.0, 9.0, 9.0]);
 }
 
@@ -403,41 +613,141 @@ fn a_request_beyond_the_limits_is_seen() {
     };
     assert!(new(id, a(1), vec![id]).is_within_limits());
     assert!(!new(Id::NO_PROJECT, a(1), vec![]).is_within_limits());
-    assert!(!new(id, a(100_001), vec![]).is_within_limits() && !new(id, a(1), vec![id, id]).is_within_limits());
-    let queue = |text| Request::Queue { id: "p".into(), chat: id, item: 1, text, edit: QueueEdit::Remove };
+    assert!(
+        !new(id, a(100_001), vec![]).is_within_limits()
+            && !new(id, a(1), vec![id, id]).is_within_limits()
+    );
+    let queue = |text| Request::Queue {
+        id: "p".into(),
+        chat: id,
+        item: 1,
+        text,
+        edit: QueueEdit::Remove,
+    };
     assert!(queue(a(100_000)).is_within_limits() && !queue(a(100_001)).is_within_limits());
-    let card = |words| Request::Card { id: "p".into(), chat: id, card: id, action: None, words: Some(vec![words]) };
+    let card = |words| Request::Card {
+        id: "p".into(),
+        chat: id,
+        card: id,
+        action: None,
+        words: Some(vec![words]),
+    };
     assert!(card(a(1)).is_within_limits() && !card(a(100_001)).is_within_limits());
     assert!(!send("p", a(1), vec![id, id]).is_within_limits());
     assert!(!send("p", a(1), (0..11).map(|_| Id::new()).collect()).is_within_limits());
 
     // Also an id that is no press: it is sent back.
-    assert!(!Request::Note { id: a(101), owner: id, file: "a".into() }.is_within_limits());
-    assert!(!Request::Folders { id: a(101), path: None }.is_within_limits());
-    assert!(!Request::Browsed { id: a(101), result: None, error: None, may_read: false }.is_within_limits());
-    let answer = |words| Request::Answer { id: "p".into(), chat: id, request: "r".into(), option: None, words: Some(words) };
+    assert!(
+        !Request::Note {
+            id: a(101),
+            owner: id,
+            file: "a".into()
+        }
+        .is_within_limits()
+    );
+    assert!(
+        !Request::Folders {
+            id: a(101),
+            path: None
+        }
+        .is_within_limits()
+    );
+    assert!(
+        !Request::Browsed {
+            id: a(101),
+            result: None,
+            error: None,
+            may_read: false
+        }
+        .is_within_limits()
+    );
+    let answer = |words| Request::Answer {
+        id: "p".into(),
+        chat: id,
+        request: "r".into(),
+        option: None,
+        words: Some(words),
+    };
     assert!(answer(vec![a(100_000)]).is_within_limits());
-    assert!(!answer(vec![a(100_001)]).is_within_limits() && !answer(vec![a(1); 101]).is_within_limits());
+    assert!(
+        !answer(vec![a(100_001)]).is_within_limits() && !answer(vec![a(1); 101]).is_within_limits()
+    );
 
-    let picture = |target| Request::Media { id: "p".into(), chat: id, ask: MediaAsk { target, press: None, part: None } };
-    assert!(picture(a(256 * 1024)).is_within_limits() && !picture(a(256 * 1024 + 1)).is_within_limits());
-    let answers = |request| Request::Answer { id: "p".into(), chat: id, request, option: None, words: None };
+    let picture = |target| Request::Media {
+        id: "p".into(),
+        chat: id,
+        ask: MediaAsk {
+            target,
+            press: None,
+            part: None,
+        },
+    };
+    assert!(
+        picture(a(256 * 1024)).is_within_limits() && !picture(a(256 * 1024 + 1)).is_within_limits()
+    );
+    let answers = |request| Request::Answer {
+        id: "p".into(),
+        chat: id,
+        request,
+        option: None,
+        words: None,
+    };
     assert!(answers(a(100)).has_short_id() && !answers(a(101)).has_short_id());
 
     let part = |total, from, data| Request::File {
         id: "p".into(),
-        part: FilePart { file: id, name: "a".into(), total, from, data: Bytes(vec![0; data]) },
+        part: FilePart {
+            file: id,
+            name: "a".into(),
+            total,
+            from,
+            data: Bytes(vec![0; data]),
+        },
     };
-    assert!(part(9, 0, 9).is_within_limits() && part(50 * 1024 * 1024, 0, 256 * 1024).is_within_limits());
-    for (total, from, data) in [(9, 1, 9), (-1, 0, 0), (9, -1, 1), (i64::MAX, 0, 1), (1 << 20, 0, 256 * 1024 + 1)] {
-        assert!(!part(total, from, data).is_within_limits(), "{total} {from} {data}");
+    assert!(
+        part(9, 0, 9).is_within_limits()
+            && part(50 * 1024 * 1024, 0, 256 * 1024).is_within_limits()
+    );
+    for (total, from, data) in [
+        (9, 1, 9),
+        (-1, 0, 0),
+        (9, -1, 1),
+        (i64::MAX, 0, 1),
+        (1 << 20, 0, 256 * 1024 + 1),
+    ] {
+        assert!(
+            !part(total, from, data).is_within_limits(),
+            "{total} {from} {data}"
+        );
     }
 
     let port = |message| Request::Port { stream: 1, message }.is_within_limits();
     assert!(port(PortMessage::Open { port: 3_000 }) && !port(PortMessage::Open { port: 22 }));
-    assert!(!port(PortMessage::Took { count: -1 }) && !port(PortMessage::Bytes { bytes: Bytes(vec![0; 64 * 1024 + 1]) }));
-    let open = [-1, 22, 1_023, 1_024, 42_999, 43_000, 43_999, 44_000, 65_535, 65_536, i64::MAX];
-    assert_eq!(open.map(may_open), [false, false, false, true, true, false, false, true, true, false, false]);
+    assert!(
+        !port(PortMessage::Took { count: -1 })
+            && !port(PortMessage::Bytes {
+                bytes: Bytes(vec![0; 64 * 1024 + 1])
+            })
+    );
+    let open = [
+        -1,
+        22,
+        1_023,
+        1_024,
+        42_999,
+        43_000,
+        43_999,
+        44_000,
+        65_535,
+        65_536,
+        i64::MAX,
+    ];
+    assert_eq!(
+        open.map(may_open),
+        [
+            false, false, false, true, true, false, false, true, true, false, false
+        ]
+    );
 }
 
 #[test]
@@ -467,7 +777,12 @@ fn a_phone_picks_only_what_it_may() {
         choice("twice", None),
         choice("twice", Some(true)),
     ];
-    let option: PickOption =
-        serde_json::from_value(json!({"id": "m", "name": "M", "kind": "mode", "value": "a", "choices": choices})).unwrap();
-    assert_eq!(["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option)), [true, false, true, false, false]);
+    let option: PickOption = serde_json::from_value(
+        json!({"id": "m", "name": "M", "kind": "mode", "value": "a", "choices": choices}),
+    )
+    .unwrap();
+    assert_eq!(
+        ["a", "b", "c", "twice", "?"].map(|value| phone_may_pick(value, &option)),
+        [true, false, true, false, false]
+    );
 }
