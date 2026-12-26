@@ -1,0 +1,404 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::{About, ArtifactAsk, Bytes, FilePart, Id, Mark, MediaAsk, NoteChange};
+
+/// What an app asks. `id`: made by the app, one per press. The host answers it once ([`crate::Event::Done`]) and acts once, also
+/// when the app sends it again because the connection dropped before the answer came ([`crate::Presses`]).
+///
+/// "Only where … is said" names a field of [`crate::Projects`]: an older host doesn't know the request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Request {
+    /// Show this chat from now on: the host sends all of it, then its changes. `have`: how far this device is with it already.
+    /// `most`: only so many of its newest entries. More: `watch` again with a higher number.
+    Watch {
+        chat: Id,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        have: Option<Mark>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        most: Option<i64>,
+    },
+    Unwatch {
+        chat: Id,
+    },
+    /// The person looked at this chat after its turn ended.
+    Seen {
+        chat: Id,
+    },
+    /// `chat` `None`: the project's coordinator, started if the project has none yet. `files`: given with `File` before.
+    Send {
+        id: String,
+        project: Id,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        chat: Option<Id>,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files: Option<Vec<Id>>,
+    },
+    Stop {
+        id: String,
+        chat: Id,
+    },
+    /// The person's answer to a question on screen: one of its options, or their own words / several choices.
+    Answer {
+        id: String,
+        chat: Id,
+        request: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        option: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        words: Option<Vec<String>>,
+    },
+    /// A button on one of Aere's cards in a chat ("allow_once", "start.0"), or words typed into it.
+    Card {
+        id: String,
+        chat: Id,
+        card: Id,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        action: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        words: Option<Vec<String>>,
+    },
+    /// Back to the question before, or on with the answer it has.
+    Move {
+        id: String,
+        chat: Id,
+        request: String,
+        back: bool,
+    },
+    /// This device's own SSH key, to let it in from now on. Only after the person allowed it.
+    Register {
+        id: String,
+        key: String,
+    },
+    /// Only where `agents` is said.
+    Project {
+        id: String,
+        #[serde(rename = "_1")]
+        change: ProjectChange,
+    },
+    /// `path` `None`: where to begin. Answered once with [`crate::Event::Folders`]. Only where `agents` is said.
+    Folders {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// Only where `changes_projects` is said.
+    ProjectSettings {
+        id: String,
+        project: Id,
+    },
+    /// Only where `shows_media` is said.
+    Media {
+        id: String,
+        chat: Id,
+        #[serde(rename = "_2")]
+        ask: MediaAsk,
+    },
+    /// Only where `shows_artifacts` is said.
+    Artifact {
+        id: String,
+        chat: Id,
+        #[serde(rename = "_2")]
+        ask: ArtifactAsk,
+    },
+    /// Only where `takes_files` is said.
+    File {
+        id: String,
+        #[serde(rename = "_1")]
+        part: FilePart,
+    },
+    /// A chat of its own there. `chat`: its key, made here, so that it is made once and can be opened at once. Only where `chats` is
+    /// said. `project`: a thread of that project instead. Only where `starts_threads` is said.
+    NewChat {
+        id: String,
+        chat: Id,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        setup: Option<ChatSetup>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files: Option<Vec<Id>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project: Option<Id>,
+    },
+    /// Another model, mode or amount of thinking for a chat: one of the choices it has.
+    Option {
+        id: String,
+        chat: Id,
+        option: String,
+        value: String,
+    },
+    /// Only where `takes_edits` is said.
+    Edit {
+        id: String,
+        chat: Id,
+        #[serde(rename = "_2")]
+        edit: ChatEdit,
+    },
+    /// One of the person's messages that wait there. `text`: what it says, so that it is never another one.
+    Queue {
+        id: String,
+        chat: Id,
+        item: i64,
+        text: String,
+        #[serde(rename = "_4")]
+        edit: QueueEdit,
+    },
+    /// Tell this phone, or not any more, when an agent needs the person while the app is closed.
+    Alerts {
+        id: String,
+        on: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+    },
+    /// One alert in a few seconds, to see that they arrive.
+    TryAlert {
+        id: String,
+    },
+    /// Only where `says_usage` is said.
+    Usage {},
+    /// What the agents there remember, now and whenever it changes, until it says false. Only where `keeps_notes` is said, and so for
+    /// the next two.
+    Notes {
+        #[serde(rename = "_0")]
+        on: bool,
+    },
+    Note {
+        id: String,
+        owner: Id,
+        file: String,
+    },
+    ChangeNote {
+        id: String,
+        #[serde(rename = "_1")]
+        change: NoteChange,
+    },
+    /// A page here loads from a server there. Only where `opens_ports` says so.
+    Port {
+        stream: i64,
+        #[serde(rename = "_1")]
+        message: PortMessage,
+    },
+    /// Whether the agents there may use this device's browser.
+    OffersBrowser {
+        #[serde(rename = "_0")]
+        offers: bool,
+    },
+    /// The person here is being asked something (true), or answered it, before the step with this id can go on.
+    BrowseWaits {
+        id: String,
+        #[serde(rename = "_1")]
+        waits: bool,
+    },
+    /// What came of it, as JSON. `may_read`: the page it left may be read without asking again.
+    Browsed {
+        id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        #[serde(rename = "mayRead")]
+        may_read: bool,
+    },
+    /// (Direct connection) The person allowed the host here too, so it may open this one's projects now.
+    Mutual {
+        #[serde(rename = "_0")]
+        about: About,
+    },
+    /// This device doesn't know the host any more. It is to forget this one too.
+    ForgetMe {},
+    /// (Direct connection) The person there is to be asked once more, so that both see the digits.
+    AskAgain {},
+    Ping {},
+}
+
+impl Request {
+    /// The press this is, for the ones that do something. Those are done once.
+    pub fn press(&self) -> Option<&str> {
+        match self {
+            Self::Send { id, .. }
+            | Self::Stop { id, .. }
+            | Self::Answer { id, .. }
+            | Self::Card { id, .. }
+            | Self::Move { id, .. }
+            | Self::Register { id, .. }
+            | Self::Project { id, .. }
+            | Self::NewChat { id, .. }
+            | Self::Option { id, .. }
+            | Self::Edit { id, .. }
+            | Self::Queue { id, .. }
+            | Self::Alerts { id, .. }
+            | Self::TryAlert { id }
+            | Self::ChangeNote { id, .. } => Some(id),
+            Self::Watch { .. }
+            | Self::Unwatch { .. }
+            | Self::Seen { .. }
+            | Self::Folders { .. }
+            | Self::ProjectSettings { .. }
+            | Self::Media { .. }
+            | Self::Artifact { .. }
+            | Self::File { .. }
+            | Self::Usage {}
+            | Self::Notes { .. }
+            | Self::Note { .. }
+            | Self::Port { .. }
+            | Self::OffersBrowser { .. }
+            | Self::BrowseWaits { .. }
+            | Self::Browsed { .. }
+            | Self::Mutual { .. }
+            | Self::ForgetMe {}
+            | Self::AskAgain {}
+            | Self::Ping {} => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectChange {
+    /// `folder`: on that machine, "~/code/app". `agent`: for its coordinator; `None`: the first that is ready. `icon`: as JSON.
+    /// `id`: what it is to be known by. From a phone only where `makes_projects` is said, and only in a folder it was offered.
+    Add {
+        folder: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<Id>,
+    },
+    Rename {
+        project: Id,
+        name: String,
+    },
+    /// The project and its chats. Its folder stays.
+    Remove {
+        project: Id,
+    },
+    /// A new empty folder, inside a folder that is there.
+    MakeFolder {
+        path: String,
+    },
+    /// No alerts from it, or again.
+    Mute {
+        project: Id,
+        #[serde(rename = "_1")]
+        muted: bool,
+    },
+    /// Out of the list. Nothing of it goes, and it is brought back on that machine.
+    Archive {
+        project: Id,
+    },
+    /// What its new chats start with. `before`: what stood there, so that words written there meanwhile aren't lost.
+    Instruct {
+        project: Id,
+        #[serde(rename = "_1")]
+        text: String,
+        before: String,
+    },
+    /// One of the models it uses: the id of an option in [`crate::ProjectSettings::models`], and one of its choices.
+    Model {
+        project: Id,
+        option: String,
+        value: String,
+    },
+    /// Looks again which agents are there: the person has installed one.
+    LookForAgents {},
+}
+
+/// What the person does with a chat in a list. A project's coordinator goes only with its project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatEdit {
+    Rename {
+        #[serde(rename = "_0")]
+        title: String,
+    },
+    /// (A thread) It is done and rests, or is open again.
+    Resolve {},
+    Reopen {},
+    /// (Outside projects) Out of the list. Its agent keeps it.
+    Close {},
+    /// For good. What nobody committed in its own copy is kept on that machine.
+    Delete {},
+    /// (A thread) Its work up to `commit` is merged into `into`, the branch its folder is on: what the person was shown.
+    BringIn {
+        into: String,
+        commit: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueEdit {
+    /// What runs stops, and it goes next.
+    SendNow,
+    /// Back to whoever asks, to be changed: it doesn't wait there any more.
+    TakeBack,
+    Remove,
+}
+
+/// How a new chat is to start, besides its agent and folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSetup {
+    /// An option's id and the choice picked. What the agent doesn't offer any more is passed over.
+    pub picks: BTreeMap<String, String>,
+    /// In a git project: its own copy of it, or right in the folder. `None`: as that machine did last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub own_copy: Option<bool>,
+    /// The chat there that this one goes on from, with another agent. Only where `switches_agents` is said.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub goes_on_from: Option<Id>,
+}
+
+/// One connection of a page here to a server there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PortMessage {
+    /// Only from the client, first: connect to this port of the host's own loopback address.
+    Open { port: i64 },
+    Bytes {
+        #[serde(rename = "_0")]
+        bytes: Bytes,
+    },
+    /// This many of the bytes it was sent are through, so as many more may come.
+    Took {
+        #[serde(rename = "_0")]
+        count: i64,
+    },
+    /// Nothing more comes from this side. `problem`: the stream broke, and nothing more is taken either.
+    Shut {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        problem: Option<PortProblem>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PortProblem {
+    /// No server answers on that port.
+    NothingThere,
+    /// Not a port that is opened for others, or too many at once.
+    Refused,
+    /// Also one that a newer Aere may say.
+    Lost,
+}
+
+impl<'de> Deserialize<'de> for PortProblem {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(deserializer)?.as_str() {
+            "nothingThere" => Self::NothingThere,
+            "refused" => Self::Refused,
+            _ => Self::Lost,
+        })
+    }
+}

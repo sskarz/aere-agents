@@ -1,0 +1,324 @@
+//! Keeping a chat the same on two machines: the host fits a chat under the limits and says what changed since what it last sent;
+//! the client applies that. A change only fits the revision before it: when one is missing, [`Chat::apply`] says so and the client
+//! asks for the whole chat again.
+
+use crate::{
+    Chat, ChatChange, ChatState, ENDING_ENTRIES, Entry, FileChange, Held, MAX_ASK_BYTES, MAX_CHAT_BYTES, MAX_ENDING_BYTES,
+    MAX_ENTRIES, MAX_MEDIA, MAX_TEXT_CHARACTERS, MAX_TOOL_CHARACTERS, MediaName, Tool, clipped, prefix,
+};
+
+impl Chat {
+    /// The newest entries that fit, their long texts cut.
+    pub fn fitted(&self) -> Chat {
+        self.fitted_to(MAX_CHAT_BYTES)
+    }
+
+    pub fn fitted_to(&self, max_bytes: usize) -> Chat {
+        let mut kept = Vec::new();
+        let mut bytes = 0;
+        for entry in self.entries.iter().rev().take(MAX_ENTRIES) {
+            let entry = entry.fitted();
+            bytes += entry.rough_bytes();
+            if bytes > max_bytes && !kept.is_empty() {
+                break;
+            }
+            kept.push(entry);
+        }
+        kept.reverse();
+        Chat {
+            id: self.id,
+            project: self.project,
+            stream: self.stream.clone(),
+            revision: self.revision,
+            state: self.state.fitted(),
+            is_cut: self.is_cut || kept.len() < self.entries.len(),
+            entries: kept,
+            hidden: self.hidden,
+            sizes: self.sizes.clone(),
+        }
+    }
+
+    /// Only the newest `most` entries, for a phone. The host's changes still fit it: [`Chat::apply`] knows how many are missing.
+    /// Fewer where they are long; the more is asked for, the longer it may be, so that asking for more always gives more.
+    pub fn ending(&self, most: i64) -> Chat {
+        // The number comes from the other device.
+        let most = most.clamp(1, 10_000) as usize;
+        let max_bytes = MAX_CHAT_BYTES.min(MAX_ENDING_BYTES * (most / ENDING_ENTRIES).max(1));
+        let (mut count, mut bytes) = (0, 0);
+        for entry in self.entries.iter().rev().take(most) {
+            bytes += entry.rough_bytes();
+            if bytes > max_bytes && count > 0 {
+                break;
+            }
+            count += 1;
+        }
+        let hidden = self.entries.len() - count;
+        if hidden == 0 {
+            return self.clone();
+        }
+        Chat {
+            id: self.id,
+            project: self.project,
+            stream: self.stream.clone(),
+            revision: self.revision,
+            state: self.state.clone(),
+            entries: self.entries[hidden..].to_vec(),
+            is_cut: self.is_cut,
+            hidden: Some(hidden as i64),
+            sizes: self.sizes.clone(),
+        }
+    }
+
+    /// What turns `self` into `next` (both fitted). `None`: nothing changed. `next.revision` is ignored: a change is always the
+    /// next revision.
+    pub fn change(&self, next: &Chat) -> Option<ChatChange> {
+        let mut change = ChatChange::new(self.id, self.revision + 1);
+        let mut changed = false;
+        if next.state != self.state {
+            change.state = Some(next.state.clone());
+            changed = true;
+        }
+        if next.is_cut != self.is_cut {
+            change.is_cut = Some(next.is_cut);
+            changed = true;
+        }
+
+        // Entries leave only from the front (a long chat is trimmed); anything else is sent again from where it differs.
+        let dropped = next
+            .entries
+            .first()
+            .and_then(|first| self.entries.iter().position(|entry| entry.id == first.id))
+            .unwrap_or(self.entries.len());
+        if dropped > 0 {
+            change.dropped = Some(dropped as i64);
+            changed = true;
+        }
+        let old = &self.entries[dropped..];
+        let same = old.iter().zip(&next.entries).take_while(|(a, b)| a == b).count();
+        if same == old.len() && same == next.entries.len() {
+            return changed.then_some(change);
+        }
+        let grew = match (old.last(), next.entries.last()) {
+            (Some(last), Some(new)) if old.len() == next.entries.len() && same == old.len() - 1 => last.growth(new),
+            _ => None,
+        };
+        if let Some(grew) = grew {
+            change.grew = Some(grew.to_owned());
+        } else {
+            change.from = Some(same as i64);
+            change.entries = Some(next.entries[same..].to_vec());
+        }
+        Some(change)
+    }
+
+    /// False: it doesn't fit (a change is missing), and nothing was changed.
+    #[must_use = "a change that doesn't fit means that the whole chat is needed"]
+    pub fn apply(&mut self, change: &ChatChange) -> bool {
+        if change.chat != self.id || self.revision.checked_add(1) != Some(change.revision) {
+            return false;
+        }
+        // The host counts from its first entry, also where this side has only the end. All these numbers come from the other
+        // side: first see that they fit, then change something.
+        let mut hidden = usize::try_from(self.hidden.unwrap_or(0)).unwrap_or(0);
+        let mut start = 0;
+        let mut end = self.entries.len();
+        let within = |number: i64, hidden: usize, count: usize| {
+            usize::try_from(number).ok().filter(|number| *number <= hidden.saturating_add(count))
+        };
+        if let Some(dropped) = change.dropped {
+            let Some(dropped) = within(dropped, hidden, end) else { return false };
+            start = dropped.saturating_sub(hidden);
+            hidden = hidden.saturating_sub(dropped);
+        }
+        if let Some(from) = change.from {
+            let Some(from) = within(from, hidden, end - start) else { return false };
+            end = start + from.saturating_sub(hidden);
+            hidden = hidden.min(from);
+        }
+        let more = if change.from.is_some() { change.entries.as_deref().unwrap_or_default() } else { &[] };
+        if change.grew.is_some() && end == start && more.is_empty() {
+            return false;
+        }
+
+        self.entries.truncate(end);
+        self.entries.drain(..start);
+        self.entries.extend_from_slice(more);
+        if let (Some(grew), Some(last)) = (&change.grew, self.entries.last_mut()) {
+            last.text.push_str(grew);
+        }
+        if self.hidden.is_some() {
+            self.hidden = (hidden > 0).then_some(hidden as i64);
+        }
+        if let Some(state) = &change.state {
+            self.state = state.clone();
+        }
+        if let Some(is_cut) = change.is_cut {
+            self.is_cut = is_cut;
+        }
+        self.revision = change.revision;
+        true
+    }
+}
+
+impl ChatChange {
+    /// About how much of a line it takes.
+    pub(crate) fn rough_bytes(&self) -> usize {
+        let mut bytes = 120 + self.grew.as_ref().map_or(0, String::len);
+        bytes += self.entries.iter().flatten().map(Entry::rough_bytes).sum::<usize>();
+        if let Some(state) = &self.state {
+            bytes += 200 + state.ask.as_ref().map_or(0, |ask| ask.tool.rough_bytes());
+            bytes += state.waiting.iter().map(String::len).sum::<usize>();
+        }
+        bytes
+    }
+}
+
+impl Entry {
+    /// The text `next` has more than this entry, when that is all that differs.
+    fn growth<'a>(&self, next: &'a Entry) -> Option<&'a str> {
+        let more = next.text.strip_prefix(self.text.as_str()).filter(|more| !more.is_empty())?;
+        // Named one by one, so that a new field can't be forgotten here.
+        let Entry { kind, id, text: _, from, context, files, media, is_streaming, is_problem, is_on_card, activity, card } = self;
+        let same = *kind == next.kind
+            && *id == next.id
+            && *from == next.from
+            && *context == next.context
+            && *files == next.files
+            && *media == next.media
+            && *is_streaming == next.is_streaming
+            && *is_problem == next.is_problem
+            && *is_on_card == next.is_on_card
+            && *activity == next.activity
+            && *card == next.card;
+        same.then_some(more)
+    }
+
+    pub(crate) fn fitted(&self) -> Entry {
+        let mut entry = self.clone();
+        cut(&mut entry.text, MAX_TEXT_CHARACTERS);
+        if let Some(activity) = &mut entry.activity {
+            cut(&mut activity.thought, MAX_TOOL_CHARACTERS);
+            activity.tools.iter_mut().for_each(Tool::fit);
+        }
+        fit_media(&mut entry.media);
+        // A card is JSON: half of one is none. The words in `text` stay.
+        if entry.card.as_ref().is_some_and(|card| card.len() > MAX_TEXT_CHARACTERS) {
+            entry.card = None;
+        }
+        entry
+    }
+
+    /// About how much of a line it takes.
+    pub(crate) fn rough_bytes(&self) -> usize {
+        let mut bytes = 80 + self.text.len() + length(&self.card) + length(&self.context);
+        bytes += self.files.iter().flatten().map(|file| file.len() + 4).sum::<usize>();
+        bytes += media_bytes(&self.media);
+        if let Some(activity) = &self.activity {
+            bytes += activity.thought.len() + activity.tools.iter().map(Tool::rough_bytes).sum::<usize>();
+        }
+        bytes
+    }
+}
+
+impl Tool {
+    fn fit(&mut self) {
+        cut(&mut self.title, 1_000);
+        cut_some(&mut self.words, 300);
+        cut_some(&mut self.detail, MAX_TOOL_CHARACTERS);
+        cut_some(&mut self.output, MAX_TOOL_CHARACTERS);
+        cut_some(&mut self.plan, MAX_TEXT_CHARACTERS);
+        if let Some(paths) = &mut self.paths {
+            paths.truncate(20);
+        }
+        fit_media(&mut self.media);
+        if let Some(changes) = &mut self.changes {
+            changes.truncate(8);
+            for FileChange { old, new, .. } in changes {
+                cut_some(old, MAX_TOOL_CHARACTERS);
+                cut(new, MAX_TOOL_CHARACTERS);
+            }
+        }
+    }
+
+    pub(crate) fn rough_bytes(&self) -> usize {
+        let mut bytes = 120 + self.title.len();
+        bytes +=
+            [&self.words, &self.detail, &self.output, &self.summary, &self.input, &self.plan].map(length).iter().sum::<usize>();
+        bytes += self.paths.iter().flatten().map(|path| path.len() + 4).sum::<usize>();
+        bytes += media_bytes(&self.media);
+        for change in self.changes.iter().flatten() {
+            bytes += 60 + change.path.len() + length(&change.old) + change.new.len();
+        }
+        bytes
+    }
+}
+
+impl ChatState {
+    pub(crate) fn fitted(&self) -> ChatState {
+        let mut state = self.clone();
+        state.waiting = self.waiting.iter().take(20).map(|text| in_line(text)).collect();
+        state.held = self.held.as_ref().map(|held| {
+            let one = |(text, one): (&String, &Option<Held>)| {
+                one.as_ref().map(|one| Held {
+                    id: one.id,
+                    has_more: (one.has_more == Some(true) || in_line(text) != *text).then_some(true),
+                    files: one.files.clone(),
+                })
+            };
+            self.waiting.iter().zip(held).take(20).map(one).collect()
+        });
+        if let Some(ask) = &mut state.ask {
+            // What is asked is never cut: a permission is answered on what it shows. Its long output isn't part of the question.
+            cut_some(&mut ask.tool.output, MAX_TOOL_CHARACTERS);
+            // Too long to send whole: then it can only be answered where all of it can be read.
+            if ask.tool.rough_bytes() > MAX_ASK_BYTES {
+                cut(&mut ask.tool.title, 1_000);
+                ask.tool.changes = None;
+                ask.tool.input = None;
+                ask.tool.plan = None;
+                ask.tool.is_cut = Some(true);
+                ask.tool.detail = Some("This is too long to show here. Read and answer it on that Mac.".into());
+                ask.options.clear();
+            }
+        }
+        state
+    }
+}
+
+/// What [`ChatState::waiting`] says of a message.
+fn in_line(text: &str) -> String {
+    clipped(text, MAX_TOOL_CHARACTERS)
+}
+
+fn cut(text: &mut String, limit: usize) {
+    // A character has at least one byte.
+    if text.len() > limit {
+        *text = clipped(text, limit);
+    }
+}
+
+fn cut_some(text: &mut Option<String>, limit: usize) {
+    if let Some(text) = text {
+        cut(text, limit);
+    }
+}
+
+fn length(text: &Option<String>) -> usize {
+    text.as_ref().map_or(0, String::len)
+}
+
+fn fit_media(media: &mut Option<Vec<MediaName>>) {
+    if let Some(media) = media {
+        // Half an address leads nowhere.
+        media.retain(|one| one.target.len() <= 4_096);
+        media.truncate(MAX_MEDIA);
+        for one in media {
+            let end = prefix(&one.words, 300).len();
+            one.words.truncate(end);
+        }
+    }
+}
+
+fn media_bytes(media: &Option<Vec<MediaName>>) -> usize {
+    media.iter().flatten().map(|one| 30 + one.target.len() + one.words.len()).sum()
+}

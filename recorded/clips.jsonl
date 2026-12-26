@@ -1,0 +1,8 @@
+{"clipped":"abc","limit":3,"text":"abc"}
+{"clipped":"abc\n… (cut here, the rest is on that Mac)","limit":3,"text":"abcd"}
+{"clipped":"ééé","limit":3,"text":"ééé"}
+{"clipped":"ééé\n… (cut here, the rest is on that Mac)","limit":3,"text":"éééé"}
+{"clipped":"👨‍👩‍👧a\n… (cut here, the rest is on that Mac)","limit":2,"text":"👨‍👩‍👧ab"}
+{"clipped":"\r\n\r\n\n… (cut here, the rest is on that Mac)","limit":2,"text":"\r\n\r\n\r\n"}
+{"clipped":"🇺🇸\n… (cut here, the rest is on that Mac)","limit":1,"text":"🇺🇸🇫🇷a"}
+{"clipped":"","limit":0,"text":""}

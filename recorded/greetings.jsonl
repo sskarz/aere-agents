@@ -1,0 +1,16 @@
+{"hello":{"device":"ZGV2aWNl","kind":"mac","name":"Sam’s Mac","oldest":1,"sealed":"c2VhbA==","version":2}}
+{"hello":{"device":"ZGV2aWNl","name":"Old","oldest":1,"sealed":"c2VhbA==","version":1}}
+{"challenge":{"host":"aG9zdA==","name":"Box","nonce":"bm9uY2U=","signature":"c2ln","version":2}}
+{"prove":{"nonce":"bm9uY2U=","signature":"c2ln"}}
+{"waiting":{"code":"482 913"}}
+{"welcome":{"app":"0.53"}}
+{"refused":{"_0":"denied"}}
+{"refused":{"_0":"tryLater"}}
+{"refused":{"_0":"sharingOff"}}
+{"refused":{"_0":"hostIsOlder"}}
+{"refused":{"_0":"deviceIsOlder"}}
+{"refused":{"_0":"notOpen"}}
+{"refused":{"_0":"notForAgents"}}
+{"refused":{"_0":"wrongProof"}}
+{"refused":{"_0":"notLooking"}}
+{"refused":{"_0":"unanswered"}}
