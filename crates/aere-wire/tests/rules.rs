@@ -172,7 +172,7 @@ fn a_phone_allows_nothing_that_lasts() {
     assert!(phone_may_answer("allow_once") && phone_may_answer("reject_always"));
     assert!(!phone_may_answer("allow_always") && !phone_may_answer("allow_for_a_year"));
     assert!(phone_may_answer("reject_once"));
-    for action in ["allowOnce", "deny", "decline", "skip", "choice.0", "startAll", "start.12"] {
+    for action in ["allowOnce", "deny", "decline", "skip", "choice.0", "startAll", "start.1234"] {
         assert!(phone_may_press(Some(action)), "{action}");
     }
     assert!(phone_may_press(None));

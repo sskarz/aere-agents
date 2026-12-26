@@ -6,7 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
     About, ArtifactAsk, Bytes, FilePart, Id, MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES,
-    MAX_SENT_FILES, Mark, MediaAsk, NoteChange,
+    MAX_SENT_FILES, MAX_TARGET_BYTES, Mark, MediaAsk, NoteChange, prefix,
 };
 
 /// More typed answers or picked choices than any question has.
@@ -273,14 +273,16 @@ impl Request {
         }
     }
 
-    /// Whether its lengths and counts are ones an app of ours would send. The host asks this first and drops the request if not:
-    /// ids are kept and sent back, and a line may be as long as 8 MB.
+    /// Whether its lengths and counts are ones an app of ours would send. The host asks this first:
+    /// ids are kept and sent back, and a line may be as long as 8 MB. If not, a press gets a [`crate::Event::Done`] that says why, or
+    /// the person's message stays "sending", and an [`PortMessage::Open`] a [`PortProblem::Refused`]. Only one whose id itself is
+    /// too long ([`Request::has_short_id`]) gets no answer.
     ///
-    /// What only the host can tell is left to it: that a chat, file or folder is there and this device may see it, that a chat is
-    /// watched before its media is given, and how much one device has open at once.
+    /// What only the host can tell is left to it: that a chat, file or folder is there and this device may see it, how long a name,
+    /// a folder's path or a note may be, that a chat is watched before its media is given, and how much one device has open at once.
     pub fn is_within_limits(&self) -> bool {
-        let short = |id: &str| id.chars().count() <= MAX_ID_CHARACTERS;
-        let said = |text: &str| text.chars().count() <= MAX_MESSAGE_CHARACTERS;
+        // As people count them, which is how the apps do.
+        let said = |text: &str| prefix(text, MAX_MESSAGE_CHARACTERS).len() == text.len();
         let words = |words: &Option<Vec<String>>| {
             words.iter().flatten().count() <= MAX_ANSWER_WORDS && words.iter().flatten().all(|word| said(word))
         };
@@ -288,23 +290,13 @@ impl Request {
             let files = files.as_deref().unwrap_or_default();
             files.len() <= MAX_SENT_FILES && files.iter().enumerate().all(|(n, file)| !files[..n].contains(file))
         };
-        let id_fits = match self {
-            Self::Folders { id, .. }
-            | Self::ProjectSettings { id, .. }
-            | Self::Media { id, .. }
-            | Self::Artifact { id, .. }
-            | Self::File { id, .. }
-            | Self::Note { id, .. }
-            | Self::BrowseWaits { id, .. }
-            | Self::Browsed { id, .. } => short(id),
-            _ => self.press().is_none_or(short),
-        };
-        id_fits
+        self.has_short_id()
             && match self {
                 Self::Send { text, files: sent, .. } => said(text) && files(sent),
                 Self::NewChat { chat, text, files: sent, .. } => *chat != Id::NO_PROJECT && said(text) && files(sent),
                 Self::Answer { words: typed, .. } | Self::Card { words: typed, .. } => words(typed),
                 Self::Queue { text, .. } => said(text),
+                Self::Media { ask, .. } => ask.target.len() <= MAX_TARGET_BYTES,
                 Self::File { part, .. } => {
                     let (Ok(total), Ok(from)) = (usize::try_from(part.total), usize::try_from(part.from)) else { return false };
                     let data = part.data.0.len();
@@ -317,6 +309,23 @@ impl Request {
                 Self::Port { message: PortMessage::Took { count }, .. } => *count >= 0,
                 _ => true,
             }
+    }
+
+    /// Whether every id in it that the app made may be kept and sent back.
+    pub fn has_short_id(&self) -> bool {
+        let short = |id: &str| id.chars().count() <= MAX_ID_CHARACTERS;
+        match self {
+            Self::Answer { id, request, .. } | Self::Move { id, request, .. } => short(id) && short(request),
+            Self::Folders { id, .. }
+            | Self::ProjectSettings { id, .. }
+            | Self::Media { id, .. }
+            | Self::Artifact { id, .. }
+            | Self::File { id, .. }
+            | Self::Note { id, .. }
+            | Self::BrowseWaits { id, .. }
+            | Self::Browsed { id, .. } => short(id),
+            _ => self.press().is_none_or(short),
+        }
     }
 }
 

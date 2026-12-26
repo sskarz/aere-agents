@@ -13,12 +13,18 @@ pub struct Mark {
 }
 
 /// One line of an agent's own list of what it has to do.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
     pub text: String,
     /// `None`: not begun, or something newer than this Aere knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+}
+
+impl fmt::Debug for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Step {:?}", self.state)
+    }
 }
 
 impl Step {

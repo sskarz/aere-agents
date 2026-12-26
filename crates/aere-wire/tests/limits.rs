@@ -2,8 +2,8 @@
 
 use aere_wire::{
     Activity, Ask, AskOption, Bytes, Chat, ChatChange, ChatState, Choice, Entry, FileChange, FilePart, Greeting, Held, Id,
-    MAX_LINE_BYTES, MAX_TOOLS, MediaName, PickOption, PortMessage, Question, Request, Step, Stream, Tool, clipped, line,
-    may_open, phone_may_pick, read, read_from_stranger,
+    MAX_LINE_BYTES, MAX_TOOLS, MediaAsk, MediaName, PickOption, PortMessage, Question, QueueEdit, Request, Step, Stream, Tool,
+    clipped, line, may_open, phone_may_pick, read, read_from_stranger,
 };
 use serde_json::json;
 
@@ -32,6 +32,10 @@ fn a(count: usize) -> String {
 fn permission(tool: Tool) -> Ask {
     let yes = AskOption { id: "yes".into(), name: "Allow".into(), kind: "allow_once".into() };
     Ask { id: "1".into(), tool, options: vec![yes], question: None, form: None, holds_turn: None }
+}
+
+fn input(text: &str) -> Tool {
+    Tool { input: Some(text.into()), ..Tool::default() }
 }
 
 /// Texts that are short to count and long to send.
@@ -111,8 +115,13 @@ fn of_many_steps_the_newest_travel() {
     assert_eq!((all.tools.len(), all.dropped), (MAX_TOOLS, 5));
     let many = tools(MAX_TOOLS + 3, 10);
     assert_eq!((many.tools.len(), many.dropped, many.tools[0].id.as_str()), (MAX_TOOLS, 8, "3"));
-    let wide = tools(MAX_TOOLS, 4_000);
-    assert!(wide.tools.len() < MAX_TOOLS || line(&wide).len() < 2 * 1024 * 1024 + 1_000);
+    // 48,000 bytes each, twice, in 4,000 characters: 21 of them fill 2 MB.
+    let accents = format!("a{}", "\u{301}".repeat(5)).repeat(4_000);
+    let tool = Tool { output: Some(accents.clone()), detail: Some(accents), ..Tool::default() };
+    let mut wide = chat(answers(1, ""));
+    wide.entries[0].activity = Some(Activity { tools: vec![tool; 30], ..Activity::default() });
+    let wide = wide.fitted().entries.remove(0).activity.unwrap();
+    assert_eq!((wide.tools.len(), wide.dropped), (23, 7));
 }
 
 #[test]
@@ -221,7 +230,7 @@ fn a_host_cannot_fill_this_machines_memory() {
         change.grew = Some(a(1_000_000));
         taken += usize::from(here.apply(&change));
     }
-    assert!((1..5).contains(&taken), "{taken}");
+    assert_eq!(taken, 2);
 
     let mut here = chat(answers(1, "a"));
     let mut add = |count: i64, text: &str| {
@@ -230,7 +239,7 @@ fn a_host_cannot_fill_this_machines_memory() {
         change.entries = Some(answers(count, text));
         here.apply(&change)
     };
-    assert!(add(199, "a"));
+    assert!(add(799, "a"));
     assert!(!add(1, "a"));
     let mut here = chat(vec![]);
     let mut change = ChatChange::new(here.id, 2);
@@ -239,6 +248,34 @@ fn a_host_cannot_fill_this_machines_memory() {
     assert!(!here.apply(&change));
     change.entries = Some(answers(12, &a(1_000_000)));
     assert!(here.apply(&change));
+    // What is there already counts too.
+    let mut change = ChatChange::new(here.id, 3);
+    change.from = Some(12);
+    change.entries = Some(answers(1, &a(1_000_000)));
+    assert!(!here.apply(&change));
+}
+
+#[test]
+fn a_full_chat_goes_on() {
+    let window = |first: i64, count: i64| chat((first..first + count).map(|n| Entry::new(n, "agent", "a")).collect());
+    for count in [200, 210] {
+        let mut here = window(0, count);
+        let mut there = here.ending(40);
+        for step in [1, 50, 199, 300] {
+            let next = window(here.entries[0].id + step, count);
+            let change = here.change(&next).unwrap();
+            assert!(here.apply(&change) && there.apply(&change), "{count} {step}");
+            assert!(here.entries == next.entries);
+        }
+    }
+}
+
+#[test]
+fn a_stream_takes_a_chat_that_is_too_long() {
+    let mut now = chat(answers(1, "a"));
+    let mut stream = Stream::new(now.clone());
+    now.entries = answers(1_000, "a");
+    assert_eq!(stream.update(now).unwrap().entries.unwrap().len(), 200);
 }
 
 #[test]
@@ -303,23 +340,22 @@ fn a_stream_keeps_fifty_changes_and_half_a_megabyte() {
         assert_eq!(stream.missed(&mark).is_some(), n <= 50, "{n}");
     }
 
-    let kept = |change: fn(&mut Chat, String)| {
+    let kept = |most: usize, change: fn(&mut Chat, &str)| {
         let mut now = chat(vec![]);
-        let mut stream = Stream::new(now.clone());
+        let mut stream = Stream::keeping(now.clone(), most);
         let mark = stream.chat().mark();
         ["a", "b"].map(|letter| {
-            change(&mut now, letter.repeat(300_000));
+            change(&mut now, letter);
             stream.update(now.clone());
             stream.missed(&mark).is_some()
         })
     };
-    assert_eq!(kept(|chat, text| chat.entries = vec![Entry::new(1, "agent", text)]), [true, false]);
-    assert_eq!(kept(|chat, text| chat.state.steps = Some(vec![Step { text, state: None }])), [true, false]);
-    assert_eq!(kept(|chat, text| chat.state.waiting = vec![text]), [true, false]);
-    assert_eq!(
-        kept(|chat, text| chat.state.ask = Some(permission(Tool { input: Some(text), ..Tool::default() }))),
-        [true, false]
-    );
+    let half = Stream::MAX_BYTES;
+    assert_eq!(kept(half, |chat, a| chat.entries = answers(5, &a.repeat(60_000))), [true, false]);
+    assert_eq!(kept(half, |chat, a| chat.state.ask = Some(permission(input(&a.repeat(300_000))))), [true, false]);
+    assert_eq!(kept(6_000, |chat, a| chat.state.waiting = vec![a.repeat(4_000)]), [true, false]);
+    let steps = |chat: &mut Chat, a: &str| chat.state.steps = Some(vec![Step { text: a.repeat(200), state: None }; 50]);
+    assert_eq!(kept(15_000, steps), [true, false]);
 }
 
 #[test]
@@ -350,15 +386,43 @@ fn a_request_beyond_the_limits_is_seen() {
     assert!(send(&a(100), a(100_000), (0..10).map(|_| Id::new()).collect()).is_within_limits());
     assert!(!send(&a(101), a(1), vec![]).is_within_limits());
     assert!(!send("p", a(100_001), vec![]).is_within_limits());
+    // Counted as people do: each of these is one character of three code points or fewer.
+    assert!(send("p", "\u{915}\u{93F}".repeat(100_000), vec![]).is_within_limits());
+    assert!(send("p", "\u{2764}\u{FE0F}".repeat(100_000), vec![]).is_within_limits());
+    assert!(!send("p", format!("a{}", "\u{301}".repeat(4_000_000)), vec![]).is_within_limits());
+
+    let new = |chat, text, files| Request::NewChat {
+        id: "p".into(),
+        chat,
+        folder: None,
+        agent: None,
+        text,
+        setup: None,
+        files: Some(files),
+        project: None,
+    };
+    assert!(new(id, a(1), vec![id]).is_within_limits());
+    assert!(!new(Id::NO_PROJECT, a(1), vec![]).is_within_limits());
+    assert!(!new(id, a(100_001), vec![]).is_within_limits() && !new(id, a(1), vec![id, id]).is_within_limits());
+    let queue = |text| Request::Queue { id: "p".into(), chat: id, item: 1, text, edit: QueueEdit::Remove };
+    assert!(queue(a(100_000)).is_within_limits() && !queue(a(100_001)).is_within_limits());
+    let card = |words| Request::Card { id: "p".into(), chat: id, card: id, action: None, words: Some(vec![words]) };
+    assert!(card(a(1)).is_within_limits() && !card(a(100_001)).is_within_limits());
     assert!(!send("p", a(1), vec![id, id]).is_within_limits());
     assert!(!send("p", a(1), (0..11).map(|_| Id::new()).collect()).is_within_limits());
 
     // Also an id that is no press: it is sent back.
+    assert!(!Request::Note { id: a(101), owner: id, file: "a".into() }.is_within_limits());
     assert!(!Request::Folders { id: a(101), path: None }.is_within_limits());
     assert!(!Request::Browsed { id: a(101), result: None, error: None, may_read: false }.is_within_limits());
     let answer = |words| Request::Answer { id: "p".into(), chat: id, request: "r".into(), option: None, words: Some(words) };
     assert!(answer(vec![a(100_000)]).is_within_limits());
     assert!(!answer(vec![a(100_001)]).is_within_limits() && !answer(vec![a(1); 101]).is_within_limits());
+
+    let picture = |target| Request::Media { id: "p".into(), chat: id, ask: MediaAsk { target, press: None, part: None } };
+    assert!(picture(a(256 * 1024)).is_within_limits() && !picture(a(256 * 1024 + 1)).is_within_limits());
+    let answers = |request| Request::Answer { id: "p".into(), chat: id, request, option: None, words: None };
+    assert!(answers(a(100)).has_short_id() && !answers(a(101)).has_short_id());
 
     let part = |total, from, data| Request::File {
         id: "p".into(),

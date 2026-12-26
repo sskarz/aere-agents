@@ -9,13 +9,14 @@
 //! The lines in `recorded/` were written by today's Swift code, and the tests read and write every one of them (all but
 //! `links.jsonl`, which waits for the crate that opens the secure line).
 //!
-//! What people and agents said is never in a `{:?}`: an answer may be a password. It shows only what a thing is.
+//! What an entry, a tool, a question, a card, a request, an event or a greeting says is not in its `{:?}`, only what it is: an answer
+//! may be a password. The lists (projects, notes, options) do print their words. Log none of them.
 //!
 //! # What the host has to do with a line from another machine
 //!
 //! - Read one line at a time per device, with [`read_from_stranger`] until the person has allowed it: a line can take many times
 //!   its length in memory.
-//! - Drop a request that isn't [`Request::is_within_limits`]; do a [`Request::press`] once ([`Presses`]).
+//! - Refuse a request that isn't [`Request::is_within_limits`], with an answer; do a [`Request::press`] once ([`Presses`]).
 //! - A phone may do less: [`phone_may_answer`], [`phone_may_pick`], [`phone_may_press`], no ports, a project only in a folder it was
 //!   offered.
 //! - Names and addresses a machine says of itself, and all that agents ask, may hold hidden or turned characters: clean them
@@ -84,7 +85,7 @@ pub const MAX_TOOLS: usize = 200;
 pub const MAX_ID_CHARACTERS: usize = 100;
 pub const MAX_TOOL_CHARACTERS: usize = 4_000;
 pub const MAX_TEXT_CHARACTERS: usize = 60_000;
-/// Above this what an agent asks isn't sent whole, so it can't be answered from another machine.
+/// Above this (as it is on the line, where a quote takes two bytes) what an agent asks isn't sent whole, so it can't be answered from another machine.
 pub const MAX_ASK_BYTES: usize = 1_000_000;
 /// What the person may send in one message.
 pub const MAX_MESSAGE_CHARACTERS: usize = 100_000;

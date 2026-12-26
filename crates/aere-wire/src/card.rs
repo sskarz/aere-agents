@@ -29,7 +29,7 @@ impl fmt::Debug for Card {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CardKind {
     ThreadStarted {
@@ -101,13 +101,25 @@ pub enum CardKind {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for CardKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::only_its_name(self, f)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnsweredTopic {
     pub topic: String,
     /// Empty and not skipped: an answer that is never shown.
     pub words: Vec<String>,
     pub is_skipped: bool,
+}
+
+impl fmt::Debug for AnsweredTopic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "AnsweredTopic, {} words", self.words.len())
+    }
 }
 
 /// The Mac reads a plan only where each step names its agent.

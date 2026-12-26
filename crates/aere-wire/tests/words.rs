@@ -1,8 +1,9 @@
 //! Names and words that other programs look for, and what is never printed.
 
 use aere_wire::{
-    ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Greeting, Id, MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS,
-    PlanStep, Presses, Projects, Question, Request, SENT_SCHEME, SKIP, START_ALL, Step, Thread, VERSION, files_only, read, start,
+    AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Greeting, Id, MAX_ADDRESSES, OLDEST_VERSION,
+    PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question, Request, SENT_SCHEME, SKIP, START_ALL, Step, Thread, VERSION,
+    files_only, read, start,
 };
 use serde_json::json;
 
@@ -195,7 +196,12 @@ fn what_people_say_is_never_printed() {
         hidden: None,
         sizes: None,
     };
-    for shown in [format!("{card:?}"), format!("{chat:?}")] {
+    let answered = CardKind::Answered {
+        agent: "Codex".into(),
+        answers: vec![AnsweredTopic { topic: "Key".into(), words: vec![secret.into()], is_skipped: false }],
+    };
+    let step = Step { text: secret.into(), state: None };
+    for shown in [format!("{card:?} {:?}", card.kind), format!("{chat:?}"), format!("{answered:?} {step:?}")] {
         assert!(!shown.contains(secret), "{shown}");
     }
 }

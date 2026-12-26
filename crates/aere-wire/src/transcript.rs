@@ -9,6 +9,7 @@ use crate::{
 
 /// What a client keeps of one chat at most: more than any host of ours sends, so only a broken or hostile one comes to it.
 const MAX_KEPT_BYTES: usize = 4 * MAX_CHAT_BYTES;
+const MAX_KEPT_ENTRIES: usize = 4 * MAX_ENTRIES;
 /// One entry of a chat. With many long steps, only its newest travel.
 const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_STEPS: usize = 50;
@@ -44,7 +45,9 @@ impl Chat {
             entries: kept,
             hidden: self.hidden,
             // Without them a phone shows its pictures a moment later.
-            sizes: self.sizes.clone().filter(|sizes| sizes.keys().map(|name| name.len() + 60).sum::<usize>() <= MAX_SIZES_BYTES),
+            sizes: self.sizes.clone().filter(|sizes| {
+                sizes.iter().map(|(name, size)| 10 + written(name) + 25 * size.len()).sum::<usize>() <= MAX_SIZES_BYTES
+            }),
         }
     }
 
@@ -151,10 +154,10 @@ impl Chat {
         }
         // A host that lets a chat grow without end is broken, or wants this machine's memory.
         let kept = &self.entries[start..end];
-        let grown = change.grew.as_ref().map_or(0, String::len) + more.last().or(kept.last()).map_or(0, |last| last.text.len());
-        if grown > MAX_ENTRY_BYTES
+        let last = more.last().or(kept.last()).map_or(0, |last| last.text.len());
+        if change.grew.as_ref().is_some_and(|grew| last + grew.len() > MAX_ENTRY_BYTES)
             || !more.is_empty()
-                && (kept.len() + more.len() > MAX_ENTRIES
+                && (kept.len() + more.len() > MAX_KEPT_ENTRIES
                     || kept.iter().chain(more).map(Entry::rough_bytes).sum::<usize>() > MAX_KEPT_BYTES)
         {
             return false;
@@ -242,7 +245,7 @@ impl Entry {
         }
         fit_media(&mut entry.media);
         // A card is JSON: half of one is none. The words in `text` stay.
-        if entry.card.as_ref().is_some_and(|card| written(card) > 2 * MAX_TEXT_CHARACTERS || card.len() > MAX_TEXT_CHARACTERS) {
+        if entry.card.as_ref().is_some_and(|card| card.len() > MAX_TEXT_CHARACTERS) {
             entry.card = None;
         }
         entry
@@ -345,8 +348,10 @@ impl ChatState {
 
 impl Ask {
     fn rough_bytes(&self) -> usize {
+        // `id` and `form` are the host's own, but a host may pass an agent's on.
+        let names = written(&self.id) + length(&self.form);
         let options = self.options.iter().map(|one| 40 + written(&one.id) + written(&one.name) + written(&one.kind));
-        self.tool.rough_bytes() + options.sum::<usize>() + self.question.as_ref().map_or(0, Question::rough_bytes)
+        names + self.tool.rough_bytes() + options.sum::<usize>() + self.question.as_ref().map_or(0, Question::rough_bytes)
     }
 }
 

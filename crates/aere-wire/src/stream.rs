@@ -24,7 +24,8 @@ impl Stream {
         Self::keeping(chat, Self::MAX_BYTES)
     }
 
-    pub fn keeping(mut chat: Chat, max_bytes: usize) -> Self {
+    pub fn keeping(chat: Chat, max_bytes: usize) -> Self {
+        let mut chat = chat.fitted();
         chat.stream = Id::new().to_string();
         chat.revision = 1;
         Self { chat, changes: VecDeque::new(), bytes: 0, max_bytes }
@@ -35,8 +36,9 @@ impl Stream {
         &self.chat
     }
 
-    /// The chat is `next` now. Returns what to tell those who follow it; `None`: nothing they would see.
-    pub fn update(&mut self, mut next: Chat) -> Option<ChatChange> {
+    /// The chat is `next` now, however long: it is [`Chat::fitted`] here. Returns what to tell those who follow it; `None`: nothing they would see.
+    pub fn update(&mut self, next: Chat) -> Option<ChatChange> {
+        let mut next = next.fitted();
         let seconds = next.state.turn_seconds;
         // The turn's clock runs on the device by itself: only a new turn, or its end, is news. Kept all the same, for a device that
         // opens the chat in the middle of the turn.
