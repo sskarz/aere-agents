@@ -4,6 +4,9 @@ on:
   push:
     branches: [main, "claude/**"]
   pull_request:
+  # New holes in dependencies are found without a change here.
+  schedule:
+    - cron: "17 9 * * 1"
 
 concurrency:
   group: check-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
@@ -33,7 +36,7 @@ jobs:
           persist-credentials: false
       - name: Rust, the version in rust-toolchain.toml
         shell: bash
-        run: rustup show active-toolchain || rustup toolchain install
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --all --check
@@ -45,6 +48,8 @@ jobs:
       - name: The same tests, 25 times over
         shell: bash
         run: |
+          cargo test --workspace --locked --quiet --release
+          cargo test --workspace --locked --quiet -- --test-threads=1
           for run in $(seq 25); do
             cargo test --workspace --locked --quiet > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
           done

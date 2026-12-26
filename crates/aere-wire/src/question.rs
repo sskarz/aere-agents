@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// The answer that leaves a question open.
@@ -13,7 +15,7 @@ pub struct Choice {
 }
 
 /// An agent's own question to the person.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Question {
     /// A short title ("Library"), if the agent gave one.
@@ -39,6 +41,12 @@ pub struct Question {
     /// Which of how many questions asked at once this is, from 0.
     pub position_index: i64,
     pub position_count: i64,
+}
+
+impl fmt::Debug for Question {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Question, {} options", self.options.len())
+    }
 }
 
 impl Question {

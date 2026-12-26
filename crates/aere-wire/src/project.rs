@@ -86,7 +86,8 @@ impl Projects {
 pub struct Project {
     pub id: Id,
     pub name: String,
-    /// As JSON (each app draws what it knows of it). To a phone only when it changed: `None` is as before.
+    /// The name of an icon, or "picture", a line end and the picture in Base64: each app draws what it knows of it. To a phone only
+    /// when it changed: `None` is as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
     /// "aere-docs · own copy per thread": words, never a path.

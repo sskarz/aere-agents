@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Entry, Id, Question};
@@ -12,10 +14,19 @@ pub fn start(step: usize) -> String {
 }
 
 /// One of Aere's cards in a chat. It travels as JSON in [`Entry::card`]; the entry's `text` says the same in words.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// The Mac browser has four more kinds that only it makes (`forwarded`, `away`, `catchUp`, `projectServers`). Here they are read as
+/// `None`, and their words are shown.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub id: Id,
     pub kind: CardKind,
+}
+
+impl fmt::Debug for Card {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Card {}", self.id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,8 +110,12 @@ pub struct AnsweredTopic {
     pub is_skipped: bool,
 }
 
+/// The Mac reads a plan only where each step names its agent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStep {
+    /// Which agent is to do it ("claude").
+    #[serde(default)]
+    pub agent: String,
     pub title: String,
     pub task: String,
     /// The thread it became ("t3"; "…" while it starts).
@@ -108,7 +123,7 @@ pub struct PlanStep {
     pub started: Option<String>,
 }
 
-/// Something an agent made.
+/// Something an agent made. The Mac reads the card only where all but the optional fields are there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactCard {
@@ -117,6 +132,9 @@ pub struct ArtifactCard {
     /// `None`: it isn't there, or not yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact: Option<Id>,
+    /// "a4". Empty while it is made.
+    #[serde(default)]
+    pub handle: String,
     /// Then. It may have been renamed since.
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +146,9 @@ pub struct ArtifactCard {
     pub note: String,
     /// The coordinator's card of something a thread made.
     pub is_from_thread: bool,
+    /// Refused because there is no room left for it.
+    #[serde(default)]
+    pub is_storage_full: bool,
 }
 
 impl Card {
@@ -151,14 +172,18 @@ impl Card {
     pub fn words(&self) -> String {
         let answered = |answer: &Option<String>| answer.as_ref().map(|answer| format!(" \u{B7} {answer}")).unwrap_or_default();
         match &self.kind {
-            CardKind::ThreadStarted { label, title, .. } => format!("Started {label} \u{B7} {title}"),
+            CardKind::ThreadStarted { label, title, .. } => {
+                format!("Started {} \u{B7} {title}", if label.is_empty() { "a thread" } else { label })
+            }
             CardKind::Asked { name, text, .. } => format!("Wrote to {name}: {text}"),
             CardKind::ReportedBack { .. } => "Reported back".into(),
             CardKind::Report { from, text, .. } => format!("{from}: {text}"),
             CardKind::Ended { from, text, how, .. } => format!("{how} \u{B7} {from}: {text}"),
             CardKind::Permission { thread_title, tool, answer, .. } => format!("{thread_title} asks: {tool}{}", answered(answer)),
             CardKind::Question { thread_title, question, answer, .. } => {
-                format!("{thread_title} asks: {}{}", question.text, answered(answer))
+                // Whoever makes the card should have hidden it already.
+                let hidden = answer.as_ref().filter(|_| question.hides_answer()).map(|_| "Answered".to_owned());
+                format!("{thread_title} asks: {}{}", question.text, answered(&hidden.or_else(|| answer.clone())))
             }
             CardKind::Answered { answers, .. } => answers
                 .iter()
@@ -174,8 +199,16 @@ impl Card {
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
-            CardKind::Plan { items } => items.iter().map(|item| item.title.as_str()).collect::<Vec<_>>().join("\n"),
-            CardKind::Artifact { artifact } => artifact.title.clone(),
+            CardKind::Plan { items } => {
+                format!("Plan: {}", items.iter().map(|item| item.title.as_str()).collect::<Vec<_>>().join(", "))
+            }
+            CardKind::Artifact { artifact: ArtifactCard { state, title, note, .. } } => match state.as_str() {
+                "making" => format!("Making {title}"),
+                "saved" => format!("Made {title}"),
+                "updated" => format!("Updated {title}"),
+                "refused" => format!("Couldn\u{2019}t save {title}. {note}"),
+                _ => title.clone(),
+            },
         }
     }
 }

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
@@ -29,7 +31,7 @@ impl<'de> Deserialize<'de> for Numbered {
 }
 
 /// What the host says. Where a field is called `_0`, `_1` on the line, today's Swift code gave it no name.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Event {
     /// Every project there with its threads. Sent at the start and whenever it changed.
@@ -151,6 +153,12 @@ pub enum Event {
         #[serde(rename = "_0")]
         why: Ending,
     },
+}
+
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::only_its_name(self, f)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

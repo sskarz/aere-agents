@@ -3,9 +3,24 @@
 //!
 //! One JSON object per line, both ways. First the greeting ([`Greeting`]), then [`Request`] lines from the app and
 //! [`Numbered`] lines from the engine. A line that one side doesn't know is skipped, never an error: a newer Aere may say
-//! more. So a field or a case may be added here, but what is there never changes its name or meaning.
+//! more. So a field or a case may be added here, but what is there never changes its name or meaning. A new field goes inside its
+//! case (`{"ping":{"at":1}}`): a line with something beside the case is not read here.
 //!
-//! The lines in `recorded/` were written by today's Swift code, and the tests read and write every one of them.
+//! The lines in `recorded/` were written by today's Swift code, and the tests read and write every one of them (all but
+//! `links.jsonl`, which waits for the crate that opens the secure line).
+//!
+//! What people and agents said is never in a `{:?}`: an answer may be a password. It shows only what a thing is.
+//!
+//! # What the host has to do with a line from another machine
+//!
+//! - Read one line at a time per device, with [`read_from_stranger`] until the person has allowed it: a line can take many times
+//!   its length in memory.
+//! - Drop a request that isn't [`Request::is_within_limits`]; do a [`Request::press`] once ([`Presses`]).
+//! - A phone may do less: [`phone_may_answer`], [`phone_may_pick`], [`phone_may_press`], no ports, a project only in a folder it was
+//!   offered.
+//! - Names and addresses a machine says of itself, and all that agents ask, may hold hidden or turned characters: clean them
+//!   before a person sees them.
+//! - Send only chats that are [`Chat::fitted`]: anything longer than [`MAX_LINE_BYTES`] is lost there.
 
 mod card;
 mod chat;
@@ -37,8 +52,13 @@ pub use project::{
     Note, NoteChange, NoteGroup, Notes, OptionChoice, Options, PickOption, Project, ProjectSettings, Projects, Thread, Usage,
 };
 pub use question::{Choice, MAX_CHOICES, Question, SKIP};
-pub use request::{ChatEdit, ChatSetup, PortMessage, PortProblem, ProjectChange, QueueEdit, Request};
+pub use request::{
+    ChatEdit, ChatSetup, LINE_WINDOW, MAX_PIECE_BYTES, MAX_STREAMS, PortMessage, PortProblem, ProjectChange, QueueEdit, Request,
+    STREAM_WINDOW, may_open,
+};
 pub use stream::{Presses, Stream};
+
+use std::fmt;
 
 use serde::{Serialize, de::DeserializeOwned};
 use unicode_segmentation::UnicodeSegmentation;
@@ -49,6 +69,8 @@ pub const OLDEST_VERSION: i64 = 1;
 
 /// The longest line either side reads.
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// The same from a machine that nobody has allowed yet.
+pub const MAX_STRANGER_BYTES: usize = 64 * 1024;
 /// What one chat's lines are fitted under, so a line never comes near [`MAX_LINE_BYTES`].
 pub const MAX_CHAT_BYTES: usize = 3 * 1024 * 1024;
 /// The same for a phone, which asks for the end of a chat only: for each [`ENDING_ENTRIES`] it asks for.
@@ -56,6 +78,10 @@ pub const MAX_ENDING_BYTES: usize = 400 * 1024;
 pub const ENDING_ENTRIES: usize = 40;
 /// The newest entries of a chat that travel.
 pub const MAX_ENTRIES: usize = 200;
+/// The newest steps of one activity that travel.
+pub const MAX_TOOLS: usize = 200;
+/// Of a [`Request`]'s id.
+pub const MAX_ID_CHARACTERS: usize = 100;
 pub const MAX_TOOL_CHARACTERS: usize = 4_000;
 pub const MAX_TEXT_CHARACTERS: usize = 60_000;
 /// Above this what an agent asks isn't sent whole, so it can't be answered from another machine.
@@ -82,10 +108,26 @@ pub fn line(value: &impl Serialize) -> Vec<u8> {
 
 /// `None` for a line that this version doesn't know, or one that is too long.
 pub fn read<T: DeserializeOwned>(line: &[u8]) -> Option<T> {
-    if line.len() > MAX_LINE_BYTES {
-        return None;
+    read_within(line, MAX_LINE_BYTES)
+}
+
+/// [`read`] for a [`Greeting`] or [`DirectWord`] from a machine that nobody has allowed yet.
+pub fn read_from_stranger<T: DeserializeOwned>(line: &[u8]) -> Option<T> {
+    read_within(line, MAX_STRANGER_BYTES)
+}
+
+fn read_within<T: DeserializeOwned>(line: &[u8], limit: usize) -> Option<T> {
+    if line.len() > limit { None } else { serde_json::from_slice(line).ok() }
+}
+
+/// What may be written to a log of something people or agents said: which case it is, and its id.
+pub(crate) fn only_its_name(value: &impl Serialize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let value = serde_json::to_value(value).unwrap_or_default();
+    let Some((name, inside)) = value.as_object().and_then(|value| value.iter().next()) else { return f.write_str("?") };
+    match inside.get("id").and_then(|id| id.as_str()) {
+        Some(id) => write!(f, "{name} {}", prefix(id, MAX_ID_CHARACTERS).escape_debug()),
+        None => f.write_str(name),
     }
-    serde_json::from_slice(line).ok()
 }
 
 /// At most `limit` characters of `text`, as people count them, saying that it was cut.
@@ -94,16 +136,19 @@ pub fn clipped(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
-    match text.grapheme_indices(true).nth(limit) {
-        Some((end, _)) => format!("{}\n\u{2026} (cut here, the rest is on that Mac)", &text[..end]),
-        None => text.to_owned(),
+    match prefix(text, limit) {
+        kept if kept.len() < text.len() => format!("{kept}\n\u{2026} (cut here, the rest is on that Mac)"),
+        _ => text.to_owned(),
     }
 }
 
-/// The first `limit` characters of `text`.
+/// The first `limit` characters of `text`. One character can go on for megabytes (a letter with a million accents), so there is a
+/// limit on the bytes too, one that no real text comes to.
 pub(crate) fn prefix(text: &str, limit: usize) -> &str {
-    match text.grapheme_indices(true).nth(limit) {
-        Some((end, _)) => &text[..end],
+    let most = limit.saturating_mul(12).saturating_add(256);
+    let mut characters = text.grapheme_indices(true).enumerate();
+    match characters.find(|(count, (start, one))| *count == limit || start + one.len() > most) {
+        Some((_, (end, _))) => &text[..end],
         None => text,
     }
 }

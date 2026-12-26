@@ -1,8 +1,10 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 /// The first lines on a connection: both sides prove their keys, and a device the host doesn't know waits until the person allows
 /// it there. What is signed, and how the digits come about, is in the crate `aere-secure`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Greeting {
     /// `sealed`: the hash of the bytes that `Prove` shows. `kind`: a [`DeviceKind`], since version 2.
@@ -37,6 +39,12 @@ pub enum Greeting {
         #[serde(rename = "_0")]
         why: Refusal,
     },
+}
+
+impl fmt::Debug for Greeting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::only_its_name(self, f)
+    }
 }
 
 /// What a device that connects is. A phone may do less.

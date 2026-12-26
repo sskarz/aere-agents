@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -40,7 +41,7 @@ pub struct Held {
 }
 
 /// What stands around a chat's entries.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatState {
     pub title: String,
@@ -89,6 +90,12 @@ pub struct ChatState {
     pub steps: Option<Vec<Step>>,
 }
 
+impl fmt::Debug for ChatState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ChatState {}, {} waiting, {} asked", self.status, self.waiting.len(), usize::from(self.ask.is_some()))
+    }
+}
+
 /// All of a chat (its newest entries).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,7 +126,7 @@ impl Chat {
 }
 
 /// From `revision - 1` to `revision`. See [`Chat::change`] and [`Chat::apply`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatChange {
     pub chat: Id,
@@ -142,13 +149,23 @@ pub struct ChatChange {
     pub is_cut: Option<bool>,
 }
 
+impl fmt::Debug for ChatChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ChatChange {} of {}, dropped {:?}, from {:?}, {:?}",
+            self.revision, self.chat, self.dropped, self.from, self.entries
+        )
+    }
+}
+
 impl ChatChange {
     pub fn new(chat: Id, revision: i64) -> Self {
         Self { chat, revision, state: None, dropped: None, from: None, entries: None, grew: None, is_cut: None }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     /// "user", "agent", "activity", "notice", "card".
@@ -181,6 +198,12 @@ pub struct Entry {
     pub card: Option<String>,
 }
 
+impl fmt::Debug for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Entry {} {}, {} bytes", self.id, self.kind, self.text.len())
+    }
+}
+
 impl Entry {
     /// `from` of notes to a coordinator about its threads, and of what the person picked on a question card, as the agent gets
     /// them: not for people to read.
@@ -192,7 +215,7 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Activity {
     pub tools: Vec<Tool>,
@@ -203,7 +226,13 @@ pub struct Activity {
     pub is_running: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for Activity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Activity {:?}", self.tools)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileChange {
     pub path: String,
@@ -215,7 +244,13 @@ pub struct FileChange {
     pub is_patch: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+impl fmt::Debug for FileChange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileChange")
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tool {
     pub id: String,
@@ -224,7 +259,7 @@ pub struct Tool {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
     pub kind: String,
-    /// "pending", "in_progress", "completed", "failed".
+    /// "pending", "inProgress", "completed", "failed". Not ACP's spelling: the iPhone looks for "inProgress".
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -250,6 +285,12 @@ pub struct Tool {
     pub media: Option<Vec<MediaName>>,
 }
 
+impl fmt::Debug for Tool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Tool {} {}", self.kind, self.status)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskOption {
     pub id: String,
@@ -259,7 +300,7 @@ pub struct AskOption {
 }
 
 /// A question that waits on the person: a permission, or the agent's own question.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ask {
     pub id: String,
@@ -273,4 +314,10 @@ pub struct Ask {
     /// `Some(false)`: the agent works on while it waits, so nothing says "waiting for you".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holds_turn: Option<bool>,
+}
+
+impl fmt::Debug for Ask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ask {:?}, {} options", self.tool, self.options.len())
+    }
 }

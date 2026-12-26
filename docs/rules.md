@@ -30,5 +30,6 @@ A change is major when it adds a crate or a dependency, opens a socket or a file
 - Wait for the thing itself, never for a length of time. A time limit is only there to end a hung test.
 - No fixed port, no fixed path in a shared folder, no order between tests, no network.
 - Time, ids and chance are handed in, so a test can set them.
-- GitHub runs new code's tests 25 times over on each of the three systems. One failure in 25 is a failure.
+- GitHub runs all tests 25 times over on each of the three systems, and once more on one thread and in a release build. One failure in 25 is a failure.
+- Each copy of the repo has its own `target` folder. Two copies that share one run each other's tests.
 - A flaky test is a bug in the test or in the code. Find which and fix it. Never skip it, never try again until it passes.

@@ -1,8 +1,8 @@
 //! Rules that no recorded line shows.
 
 use aere_wire::{
-    AlertKey, Ask, AskOption, Chat, ChatChange, ChatState, DeviceKind, Entry, Id, MAX_LINE_BYTES, Mark, Presses, Projects,
-    Request, Stream, Thread, Tool, phone_may_answer, phone_may_press, read,
+    AlertKey, Ask, AskOption, Chat, ChatChange, ChatState, DeviceKind, Entry, Id, Mark, Presses, Projects, Request, Stream,
+    Thread, Tool, phone_may_answer, phone_may_press, read,
 };
 
 fn chat(entries: i64) -> Chat {
@@ -171,8 +171,18 @@ fn a_phone_hears_only_of_chats_that_changed() {
 fn a_phone_allows_nothing_that_lasts() {
     assert!(phone_may_answer("allow_once") && phone_may_answer("reject_always"));
     assert!(!phone_may_answer("allow_always") && !phone_may_answer("allow_for_a_year"));
-    assert!(phone_may_press(Some("start.0")) && !phone_may_press(Some("allowAlways")));
+    assert!(phone_may_answer("reject_once"));
+    for action in ["allowOnce", "deny", "decline", "skip", "choice.0", "startAll", "start.12"] {
+        assert!(phone_may_press(Some(action)), "{action}");
+    }
+    assert!(phone_may_press(None));
+    for action in
+        ["allowAlways", "allow_always", "alwaysInProject", "use", "new", "", "start.", "start.x", "choice.12345", "start.+1"]
+    {
+        assert!(!phone_may_press(Some(action)), "{action}");
+    }
     assert_eq!(DeviceKind::from_said(None), DeviceKind::Mac);
+    assert_eq!(DeviceKind::from_said(Some("mac")), DeviceKind::Mac);
     assert_eq!(DeviceKind::from_said(Some("fridge")), DeviceKind::Phone);
 }
 
@@ -187,7 +197,9 @@ fn a_key_is_never_printed() {
 fn a_line_that_is_too_long_is_not_read() {
     let mut line = br#"{"ping":{}}"#.to_vec();
     assert!(read::<Request>(&line).is_some());
-    line.resize(MAX_LINE_BYTES + 1, b' ');
+    line.resize(8 * 1024 * 1024, b' ');
+    assert!(read::<Request>(&line).is_some());
+    line.push(b' ');
     assert!(read::<Request>(&line).is_none());
 }
 

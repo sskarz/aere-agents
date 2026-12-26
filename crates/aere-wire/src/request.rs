@@ -1,14 +1,22 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::RangeInclusive;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{About, ArtifactAsk, Bytes, FilePart, Id, Mark, MediaAsk, NoteChange};
+use crate::{
+    About, ArtifactAsk, Bytes, FilePart, Id, MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES,
+    MAX_SENT_FILES, Mark, MediaAsk, NoteChange,
+};
+
+/// More typed answers or picked choices than any question has.
+const MAX_ANSWER_WORDS: usize = 100;
 
 /// What an app asks. `id`: made by the app, one per press. The host answers it once ([`crate::Event::Done`]) and acts once, also
 /// when the app sends it again because the connection dropped before the answer came ([`crate::Presses`]).
 ///
 /// "Only where … is said" names a field of [`crate::Projects`]: an older host doesn't know the request.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Request {
     /// Show this chat from now on: the host sends all of it, then its changes. `have`: how far this device is with it already.
@@ -51,7 +59,8 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         words: Option<Vec<String>>,
     },
-    /// A button on one of Aere's cards in a chat ("allow_once", "start.0"), or words typed into it.
+    /// A button on one of Aere's cards in a chat, or words typed into it. The buttons: `allowOnce`, `allowAlways` and `deny` (not
+    /// ACP's spelling), `choice.0`, `skip`, `startAll`, `start.0`, `use`, `decline`. What a phone may press: [`crate::phone_may_press`].
     Card {
         id: String,
         chat: Id,
@@ -218,6 +227,12 @@ pub enum Request {
     Ping {},
 }
 
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::only_its_name(self, f)
+    }
+}
+
 impl Request {
     /// The press this is, for the ones that do something. Those are done once.
     pub fn press(&self) -> Option<&str> {
@@ -257,12 +272,59 @@ impl Request {
             | Self::Ping {} => None,
         }
     }
+
+    /// Whether its lengths and counts are ones an app of ours would send. The host asks this first and drops the request if not:
+    /// ids are kept and sent back, and a line may be as long as 8 MB.
+    ///
+    /// What only the host can tell is left to it: that a chat, file or folder is there and this device may see it, that a chat is
+    /// watched before its media is given, and how much one device has open at once.
+    pub fn is_within_limits(&self) -> bool {
+        let short = |id: &str| id.chars().count() <= MAX_ID_CHARACTERS;
+        let said = |text: &str| text.chars().count() <= MAX_MESSAGE_CHARACTERS;
+        let words = |words: &Option<Vec<String>>| {
+            words.iter().flatten().count() <= MAX_ANSWER_WORDS && words.iter().flatten().all(|word| said(word))
+        };
+        let files = |files: &Option<Vec<Id>>| {
+            let files = files.as_deref().unwrap_or_default();
+            files.len() <= MAX_SENT_FILES && files.iter().enumerate().all(|(n, file)| !files[..n].contains(file))
+        };
+        let id_fits = match self {
+            Self::Folders { id, .. }
+            | Self::ProjectSettings { id, .. }
+            | Self::Media { id, .. }
+            | Self::Artifact { id, .. }
+            | Self::File { id, .. }
+            | Self::Note { id, .. }
+            | Self::BrowseWaits { id, .. }
+            | Self::Browsed { id, .. } => short(id),
+            _ => self.press().is_none_or(short),
+        };
+        id_fits
+            && match self {
+                Self::Send { text, files: sent, .. } => said(text) && files(sent),
+                Self::NewChat { chat, text, files: sent, .. } => *chat != Id::NO_PROJECT && said(text) && files(sent),
+                Self::Answer { words: typed, .. } | Self::Card { words: typed, .. } => words(typed),
+                Self::Queue { text, .. } => said(text),
+                Self::File { part, .. } => {
+                    let (Ok(total), Ok(from)) = (usize::try_from(part.total), usize::try_from(part.from)) else { return false };
+                    let data = part.data.0.len();
+                    data <= MAX_PART_BYTES
+                        && total <= MAX_SENT_FILE_BYTES
+                        && from.checked_add(data).is_some_and(|end| end <= total)
+                }
+                Self::Port { message: PortMessage::Open { port }, .. } => may_open(*port),
+                Self::Port { message: PortMessage::Bytes { bytes }, .. } => bytes.0.len() <= MAX_PIECE_BYTES,
+                Self::Port { message: PortMessage::Took { count }, .. } => *count >= 0,
+                _ => true,
+            }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProjectChange {
-    /// `folder`: on that machine, "~/code/app". `agent`: for its coordinator; `None`: the first that is ready. `icon`: as JSON.
+    /// `folder`: on that machine, "~/code/app". `agent`: for its coordinator; `None`: the first that is ready. `icon`: as in
+    /// [`crate::Project`].
     /// `id`: what it is to be known by. From a phone only where `makes_projects` is said, and only in a folder it was offered.
     Add {
         folder: String,
@@ -360,11 +422,28 @@ pub struct ChatSetup {
     pub goes_on_from: Option<Id>,
 }
 
+/// The ports below are the system's own (SSH, file sharing, printers).
+const OPEN_PORTS: RangeInclusive<i64> = 1_024..=65_535;
+/// Where an app puts the sites of other machines on this one. Those said yes to this machine only.
+const PAGE_PORTS: RangeInclusive<i64> = 43_000..=43_999;
+/// Connections one device may have open together. A page uses six per server.
+pub const MAX_STREAMS: usize = 96;
+/// What travels in one line, how much of a stream may be under way, and of all streams of one device together.
+pub const MAX_PIECE_BYTES: usize = 64 * 1024;
+pub const STREAM_WINDOW: usize = 512 * 1024;
+pub const LINE_WINDOW: usize = 1024 * 1024;
+
+/// Whether another machine may be let to this port here.
+pub fn may_open(port: i64) -> bool {
+    OPEN_PORTS.contains(&port) && !PAGE_PORTS.contains(&port)
+}
+
 /// One connection of a page here to a server there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PortMessage {
-    /// Only from the client, first: connect to this port of the host's own loopback address.
+    /// Only from the client, first: connect to this port of the host's own loopback address. Only where [`may_open`] says so, for at
+    /// most [`MAX_STREAMS`] at once, and never for a phone.
     Open { port: i64 },
     Bytes {
         #[serde(rename = "_0")]

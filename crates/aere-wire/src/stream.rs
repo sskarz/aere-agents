@@ -52,7 +52,7 @@ impl Stream {
         let size = change.rough_bytes();
         self.changes.push_back((change.clone(), size));
         self.bytes += size;
-        while self.bytes > self.max_bytes {
+        while self.bytes > self.max_bytes || self.changes.len() as i64 > Self::MAX_MISSED {
             let Some((_, size)) = self.changes.pop_front() else { break };
             self.bytes -= size;
         }

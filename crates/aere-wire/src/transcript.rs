@@ -3,9 +3,18 @@
 //! asks for the whole chat again.
 
 use crate::{
-    Chat, ChatChange, ChatState, ENDING_ENTRIES, Entry, FileChange, Held, MAX_ASK_BYTES, MAX_CHAT_BYTES, MAX_ENDING_BYTES,
-    MAX_ENTRIES, MAX_MEDIA, MAX_TEXT_CHARACTERS, MAX_TOOL_CHARACTERS, MediaName, Tool, clipped, prefix,
+    Ask, Chat, ChatChange, ChatState, ENDING_ENTRIES, Entry, FileChange, Held, MAX_ASK_BYTES, MAX_CHAT_BYTES, MAX_ENDING_BYTES,
+    MAX_ENTRIES, MAX_MEDIA, MAX_TEXT_CHARACTERS, MAX_TOOL_CHARACTERS, MAX_TOOLS, MediaName, Question, Tool, clipped, prefix,
 };
+
+/// What a client keeps of one chat at most: more than any host of ours sends, so only a broken or hostile one comes to it.
+const MAX_KEPT_BYTES: usize = 4 * MAX_CHAT_BYTES;
+/// One entry of a chat. With many long steps, only its newest travel.
+const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_STEPS: usize = 50;
+const MAX_SIZES_BYTES: usize = 256 * 1024;
+/// Titles, names, addresses of files.
+const MAX_NAME_CHARACTERS: usize = 1_000;
 
 impl Chat {
     /// The newest entries that fit, their long texts cut.
@@ -34,7 +43,8 @@ impl Chat {
             is_cut: self.is_cut || kept.len() < self.entries.len(),
             entries: kept,
             hidden: self.hidden,
-            sizes: self.sizes.clone(),
+            // Without them a phone shows its pictures a moment later.
+            sizes: self.sizes.clone().filter(|sizes| sizes.keys().map(|name| name.len() + 60).sum::<usize>() <= MAX_SIZES_BYTES),
         }
     }
 
@@ -72,7 +82,7 @@ impl Chat {
     /// What turns `self` into `next` (both fitted). `None`: nothing changed. `next.revision` is ignored: a change is always the
     /// next revision.
     pub fn change(&self, next: &Chat) -> Option<ChatChange> {
-        let mut change = ChatChange::new(self.id, self.revision + 1);
+        let mut change = ChatChange::new(self.id, self.revision.saturating_add(1));
         let mut changed = false;
         if next.state != self.state {
             change.state = Some(next.state.clone());
@@ -139,6 +149,16 @@ impl Chat {
         if change.grew.is_some() && end == start && more.is_empty() {
             return false;
         }
+        // A host that lets a chat grow without end is broken, or wants this machine's memory.
+        let kept = &self.entries[start..end];
+        let grown = change.grew.as_ref().map_or(0, String::len) + more.last().or(kept.last()).map_or(0, |last| last.text.len());
+        if grown > MAX_ENTRY_BYTES
+            || !more.is_empty()
+                && (kept.len() + more.len() > MAX_ENTRIES
+                    || kept.iter().chain(more).map(Entry::rough_bytes).sum::<usize>() > MAX_KEPT_BYTES)
+        {
+            return false;
+        }
 
         self.entries.truncate(end);
         self.entries.drain(..start);
@@ -166,8 +186,9 @@ impl ChatChange {
         let mut bytes = 120 + self.grew.as_ref().map_or(0, String::len);
         bytes += self.entries.iter().flatten().map(Entry::rough_bytes).sum::<usize>();
         if let Some(state) = &self.state {
-            bytes += 200 + state.ask.as_ref().map_or(0, |ask| ask.tool.rough_bytes());
-            bytes += state.waiting.iter().map(String::len).sum::<usize>();
+            bytes += 200 + state.ask.as_ref().map_or(0, Ask::rough_bytes);
+            bytes += state.waiting.iter().map(|text| written(text)).sum::<usize>();
+            bytes += state.steps.iter().flatten().map(|step| 30 + written(&step.text)).sum::<usize>();
         }
         bytes
     }
@@ -196,13 +217,32 @@ impl Entry {
     pub(crate) fn fitted(&self) -> Entry {
         let mut entry = self.clone();
         cut(&mut entry.text, MAX_TEXT_CHARACTERS);
+        cut_some(&mut entry.from, MAX_NAME_CHARACTERS);
+        cut_some(&mut entry.context, MAX_TOOL_CHARACTERS);
+        if let Some(files) = &mut entry.files {
+            files.truncate(MAX_MEDIA);
+            files.iter_mut().for_each(|file| cut(file, MAX_NAME_CHARACTERS));
+        }
         if let Some(activity) = &mut entry.activity {
             cut(&mut activity.thought, MAX_TOOL_CHARACTERS);
-            activity.tools.iter_mut().for_each(Tool::fit);
+            // The newest that fit; the others are counted.
+            let mut bytes = 0;
+            let mut kept = 0;
+            for tool in activity.tools.iter_mut().rev().take(MAX_TOOLS) {
+                tool.fit();
+                bytes += tool.rough_bytes();
+                if bytes > MAX_ENTRY_BYTES && kept > 0 {
+                    break;
+                }
+                kept += 1;
+            }
+            let gone = activity.tools.len() - kept;
+            activity.tools.drain(..gone);
+            activity.dropped = activity.dropped.saturating_add(gone as i64);
         }
         fit_media(&mut entry.media);
         // A card is JSON: half of one is none. The words in `text` stay.
-        if entry.card.as_ref().is_some_and(|card| card.len() > MAX_TEXT_CHARACTERS) {
+        if entry.card.as_ref().is_some_and(|card| written(card) > 2 * MAX_TEXT_CHARACTERS || card.len() > MAX_TEXT_CHARACTERS) {
             entry.card = None;
         }
         entry
@@ -210,11 +250,11 @@ impl Entry {
 
     /// About how much of a line it takes.
     pub(crate) fn rough_bytes(&self) -> usize {
-        let mut bytes = 80 + self.text.len() + length(&self.card) + length(&self.context);
-        bytes += self.files.iter().flatten().map(|file| file.len() + 4).sum::<usize>();
+        let mut bytes = 80 + written(&self.text) + length(&self.card) + length(&self.context) + length(&self.from);
+        bytes += self.files.iter().flatten().map(|file| written(file) + 4).sum::<usize>();
         bytes += media_bytes(&self.media);
         if let Some(activity) = &self.activity {
-            bytes += activity.thought.len() + activity.tools.iter().map(Tool::rough_bytes).sum::<usize>();
+            bytes += written(&activity.thought) + activity.tools.iter().map(Tool::rough_bytes).sum::<usize>();
         }
         bytes
     }
@@ -222,18 +262,24 @@ impl Entry {
 
 impl Tool {
     fn fit(&mut self) {
-        cut(&mut self.title, 1_000);
+        for name in [&mut self.id, &mut self.kind, &mut self.status, &mut self.title] {
+            cut(name, MAX_NAME_CHARACTERS);
+        }
         cut_some(&mut self.words, 300);
+        cut_some(&mut self.summary, MAX_TOOL_CHARACTERS);
+        cut_some(&mut self.input, MAX_TOOL_CHARACTERS);
         cut_some(&mut self.detail, MAX_TOOL_CHARACTERS);
         cut_some(&mut self.output, MAX_TOOL_CHARACTERS);
         cut_some(&mut self.plan, MAX_TEXT_CHARACTERS);
         if let Some(paths) = &mut self.paths {
             paths.truncate(20);
+            paths.iter_mut().for_each(|path| cut(path, MAX_NAME_CHARACTERS));
         }
         fit_media(&mut self.media);
         if let Some(changes) = &mut self.changes {
             changes.truncate(8);
-            for FileChange { old, new, .. } in changes {
+            for FileChange { path, old, new, .. } in changes {
+                cut(path, MAX_NAME_CHARACTERS);
                 cut_some(old, MAX_TOOL_CHARACTERS);
                 cut(new, MAX_TOOL_CHARACTERS);
             }
@@ -241,13 +287,13 @@ impl Tool {
     }
 
     pub(crate) fn rough_bytes(&self) -> usize {
-        let mut bytes = 120 + self.title.len();
+        let mut bytes = 120 + [&self.id, &self.kind, &self.status, &self.title].map(|name| written(name)).iter().sum::<usize>();
         bytes +=
             [&self.words, &self.detail, &self.output, &self.summary, &self.input, &self.plan].map(length).iter().sum::<usize>();
-        bytes += self.paths.iter().flatten().map(|path| path.len() + 4).sum::<usize>();
+        bytes += self.paths.iter().flatten().map(|path| written(path) + 4).sum::<usize>();
         bytes += media_bytes(&self.media);
         for change in self.changes.iter().flatten() {
-            bytes += 60 + change.path.len() + length(&change.old) + change.new.len();
+            bytes += 60 + written(&change.path) + length(&change.old) + written(&change.new);
         }
         bytes
     }
@@ -256,13 +302,22 @@ impl Tool {
 impl ChatState {
     pub(crate) fn fitted(&self) -> ChatState {
         let mut state = self.clone();
+        for name in [&mut state.title, &mut state.agent, &mut state.agent_name, &mut state.status, &mut state.line] {
+            cut(name, MAX_NAME_CHARACTERS);
+        }
+        cut_some(&mut state.closed, MAX_NAME_CHARACTERS);
+        cut_some(&mut state.folder, MAX_NAME_CHARACTERS);
+        if let Some(steps) = &mut state.steps {
+            steps.truncate(MAX_STEPS);
+            steps.iter_mut().for_each(|step| cut(&mut step.text, 200));
+        }
         state.waiting = self.waiting.iter().take(20).map(|text| in_line(text)).collect();
         state.held = self.held.as_ref().map(|held| {
             let one = |(text, one): (&String, &Option<Held>)| {
                 one.as_ref().map(|one| Held {
                     id: one.id,
                     has_more: (one.has_more == Some(true) || in_line(text) != *text).then_some(true),
-                    files: one.files.clone(),
+                    files: one.files.as_ref().map(|files| files.iter().take(MAX_MEDIA).copied().collect()),
                 })
             };
             self.waiting.iter().zip(held).take(20).map(one).collect()
@@ -271,17 +326,35 @@ impl ChatState {
             // What is asked is never cut: a permission is answered on what it shows. Its long output isn't part of the question.
             cut_some(&mut ask.tool.output, MAX_TOOL_CHARACTERS);
             // Too long to send whole: then it can only be answered where all of it can be read.
-            if ask.tool.rough_bytes() > MAX_ASK_BYTES {
-                cut(&mut ask.tool.title, 1_000);
+            if ask.rough_bytes() > MAX_ASK_BYTES {
+                ask.tool.fit();
+                ask.tool.paths = None;
                 ask.tool.changes = None;
                 ask.tool.input = None;
                 ask.tool.plan = None;
+                ask.tool.media = None;
+                ask.question = None;
                 ask.tool.is_cut = Some(true);
                 ask.tool.detail = Some("This is too long to show here. Read and answer it on that Mac.".into());
                 ask.options.clear();
             }
         }
         state
+    }
+}
+
+impl Ask {
+    fn rough_bytes(&self) -> usize {
+        let options = self.options.iter().map(|one| 40 + written(&one.id) + written(&one.name) + written(&one.kind));
+        self.tool.rough_bytes() + options.sum::<usize>() + self.question.as_ref().map_or(0, Question::rough_bytes)
+    }
+}
+
+impl Question {
+    fn rough_bytes(&self) -> usize {
+        let mut bytes = 200 + written(&self.text) + length(&self.header) + length(&self.source);
+        bytes += self.options.iter().map(|one| 30 + written(&one.label) + length(&one.detail)).sum::<usize>();
+        bytes + self.earlier_answer.iter().flatten().map(|word| 4 + written(word)).sum::<usize>()
     }
 }
 
@@ -304,7 +377,17 @@ fn cut_some(text: &mut Option<String>, limit: usize) {
 }
 
 fn length(text: &Option<String>) -> usize {
-    text.as_ref().map_or(0, String::len)
+    text.as_ref().map_or(0, |text| written(text))
+}
+
+/// How long `text` is on the line: JSON writes a control character as six bytes, a quote as two.
+fn written(text: &str) -> usize {
+    let more = |byte: u8| match byte {
+        b'"' | b'\\' | b'\n' | b'\r' | b'\t' => 1,
+        0..0x20 => 5,
+        _ => 0,
+    };
+    text.len() + text.bytes().map(more).sum::<usize>()
 }
 
 fn fit_media(media: &mut Option<Vec<MediaName>>) {
@@ -320,5 +403,5 @@ fn fit_media(media: &mut Option<Vec<MediaName>>) {
 }
 
 fn media_bytes(media: &Option<Vec<MediaName>>) -> usize {
-    media.iter().flatten().map(|one| 30 + one.target.len() + one.words.len()).sum()
+    media.iter().flatten().map(|one| 30 + written(&one.target) + written(&one.words)).sum()
 }
