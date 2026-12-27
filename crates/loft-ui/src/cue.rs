@@ -32,9 +32,11 @@ const BELOW: f32 = 5.;
 /// The room a chat keeps free for him under its last line.
 pub(crate) const ROOM: f32 = 52.;
 /// Between two pictures: while he moves, while he only breathes, and while an agent works.
-const FRAME: Duration = Duration::from_millis(16);
-const SLOW: Duration = Duration::from_millis(33);
+const FRAME: f64 = 0.016;
+const SLOW: f64 = 0.033;
 const LOOP: f64 = 0.045;
+/// With less motion a pose stands for a moment; so often he is asked whether it is over.
+const STILL: f64 = 0.2;
 /// With less motion a pose fades into the next in this time (seconds).
 const FADES: f64 = 0.17;
 
@@ -76,14 +78,14 @@ fn rgb(color: Hsla) -> [f32; 3] {
 }
 
 impl CueView {
-    pub(crate) fn new(p: &Palette) -> Self {
+    pub(crate) fn new(p: &Palette, cx: &App) -> Self {
         CueView {
             perch: Perch::new(SAID_HELLO.load(Ordering::Relaxed)),
             edge: Edge::default(),
             stands: false,
             aside: false,
             colors: [p.foreground, p.background, p.red],
-            began: Instant::now(),
+            began: cx.background_executor().now(),
             stepped: 0.,
             ran: false,
             drawn: None,
@@ -93,8 +95,19 @@ impl CueView {
         }
     }
 
-    fn now(&self) -> f64 {
-        self.began.elapsed().as_secs_f64()
+    /// (By GPUI's clock, which a test can put forward.)
+    fn now(&self, cx: &App) -> f64 {
+        let now = cx.background_executor().now();
+        now.duration_since(self.began).as_secs_f64()
+    }
+
+    /// Where his middle is, just over the edge, on the window; what he does; how he looks.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn seen(&self) -> (gpui_kit::Point<Pixels>, State, Option<Picture>) {
+        let edge = self.edge.get().unwrap();
+        let on = edge.top_right() + point(px(-FROM_RIGHT), px(BELOW - 8.));
+        let picture = self.drawn.as_ref().and_then(|drawn| drawn.picture.clone());
+        (on, self.perch.play.state(), picture)
     }
 
     /// Goes where he looks over the upper edge of what comes next, as wide as that.
@@ -106,14 +119,14 @@ impl CueView {
     }
 
     /// What goes on in the chat he is in, before he is drawn. `stands`: there is room for him. `aside`: words are where he would be.
-    pub(crate) fn tell(&mut self, news: &News, stands: bool, aside: bool, p: &Palette) {
+    pub(crate) fn tell(&mut self, news: &News, stands: bool, aside: bool, p: &Palette, cx: &App) {
         self.colors = [p.foreground, p.background, p.red];
         (self.stands, self.aside) = (stands, aside);
         self.edge.set(None);
-        let now = self.now();
+        let now = self.now(cx);
         self.perch.tell(news, now);
-        // At the words, as they come.
-        let caret = (news.typed > 0)
+        // At the words, as they come. (With less motion his eyes follow nothing.)
+        let caret = (news.typed > 0 && !self.perch.play.is_reduced())
             .then(|| self.perch.play.seat())
             .flatten()
             .map(|seat| {
@@ -128,13 +141,13 @@ impl CueView {
 
     /// A message went off.
     pub(crate) fn sent(&mut self, cx: &mut Context<Self>) {
-        self.perch.sent(self.now());
+        self.perch.sent(self.now(cx));
         cx.notify();
     }
 
     /// Files were dropped on the chat.
     pub(crate) fn swallowed(&mut self, cx: &mut Context<Self>) {
-        self.perch.swallowed(self.now());
+        self.perch.swallowed(self.now(cx));
         cx.notify();
     }
 
@@ -145,7 +158,7 @@ impl CueView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let now = self.now();
+        let now = self.now(cx);
         let of = |v: Pixels| f32::from(v);
         let seat = self
             .edge
@@ -166,7 +179,8 @@ impl CueView {
             })
             // (All of him has to fit over it.)
             .filter(|seat| seat.edge > 110. && seat.right - seat.left > 200.);
-        self.perch.play.reduce(cx.reduce_motion());
+        let less = cx.reduce_motion();
+        self.perch.play.reduce(less);
         self.perch.sit_at(seat, self.aside, now);
         if self.perch.said_hello() {
             SAID_HELLO.store(true, Ordering::Relaxed);
@@ -177,7 +191,9 @@ impl CueView {
             let ran = std::mem::replace(&mut self.ran, true);
             // (After a rest, or a hitch, he goes on from where he was.)
             let seconds = if ran { now - self.stepped } else { 1. / 60. };
-            self.perch.step(seconds.clamp(0.001, 0.05) as f32, now);
+            // (Nothing jumps with less motion: there he is asked rarely.)
+            let most = if less { STILL } else { 0.05 };
+            self.perch.step(seconds.clamp(0.001, most) as f32, now);
             self.stepped = now;
         } else {
             self.ran = false;
@@ -189,14 +205,16 @@ impl CueView {
             red: rgb(self.colors[2]),
             pixels: window.scale_factor(),
         };
-        let stale = self.drawn.as_ref().is_none_or(|drawn| {
-            Some(drawn.seat) != seat
-                || drawn.inks != inks
-                || moves
-                || due
-                || self.perch.moves()
-                || (loops && now - drawn.at >= LOOP)
-        });
+        // (With less motion he is in his next pose at once, and nothing says that he moves.)
+        let stale = less
+            || self.drawn.as_ref().is_none_or(|drawn| {
+                Some(drawn.seat) != seat
+                    || drawn.inks != inks
+                    || moves
+                    || due
+                    || self.perch.moves()
+                    || (loops && now - drawn.at >= LOOP)
+            });
         if stale || self.old.is_some() {
             self.draw(seat, inks, now, window, cx);
         }
@@ -217,16 +235,20 @@ impl CueView {
         cx: &mut Context<Self>,
     ) {
         let picture = seat.and_then(|_| aere_cue::draw(&self.perch, &inks, now));
+        if let Some(was) = &mut self.drawn
+            && (Some(was.seat), &was.picture) == (seat, &picture)
+            && self.old.is_none()
+        {
+            // He is on the screen already.
+            (was.at, was.inks) = (now, inks);
+            return;
+        }
         let was = self.drawn.take();
         let mut shown = None;
         if cx.reduce_motion() {
-            let changed = |old: &Drawn| {
-                old.seat == seat.unwrap_or(old.seat)
-                    && old.picture.as_ref().map(|p| &p.bgra) != picture.as_ref().map(|p| &p.bgra)
-            };
-            if let Some(old) = was.as_ref().filter(|old| changed(old)) {
-                let old = old.picture.as_ref().map(|p| p.fading_from(p, 1.));
-                self.old = old.map(|old| (old, now));
+            let changed = |old: &&Drawn| Some(old.seat) == seat && old.picture != picture;
+            if let Some(old) = was.as_ref().filter(changed) {
+                self.old = old.picture.clone().map(|old| (old, now));
             }
             self.old.take_if(|(_, since)| now - *since >= FADES);
             if let (Some((old, since)), Some(new)) = (&self.old, &picture) {
@@ -256,14 +278,12 @@ impl CueView {
     /// Has him drawn again when he moves on or does something by himself.
     fn plan(&mut self, now: f64, cx: &mut Context<Self>) {
         let wait = if self.perch.moves() || self.old.is_some() {
-            Some(
-                if self.perch.play.is_slow() {
-                    SLOW
-                } else {
-                    FRAME
-                }
-                .as_secs_f64(),
-            )
+            let poses = cx.reduce_motion() && self.old.is_none();
+            Some(match self.perch.play.is_slow() {
+                _ if poses => STILL,
+                true => SLOW,
+                false => FRAME,
+            })
         } else {
             // (What loops has its own clock: see `render`.)
             self.perch.next().map(|due| (due - now).max(0.001))
@@ -319,7 +339,7 @@ impl CueView {
         if !self.perch.takes(to) {
             return false;
         }
-        self.perch.down(to, self.now());
+        self.perch.down(to, self.now(cx));
         cx.notify();
         true
     }
@@ -328,8 +348,9 @@ impl CueView {
         matches!(self.perch.play.state(), State::Pressed | State::Held)
     }
 
-    fn moved(&mut self, to: Point, pressed: bool, cx: &mut Context<Self>) {
-        let now = self.now();
+    /// `free`: nothing lies between him and the pointer, if it is on him.
+    fn moved(&mut self, to: Point, pressed: bool, free: bool, cx: &mut Context<Self>) {
+        let now = self.now(cx);
         if self.is_pressed() {
             // (The end of a press can get lost outside the window.)
             if pressed {
@@ -339,7 +360,8 @@ impl CueView {
             }
             return cx.notify();
         }
-        let near = self.perch.is_near(to) && !pressed;
+        let free = free || !self.perch.takes(to);
+        let near = free && !pressed && !cx.reduce_motion() && self.perch.is_near(to);
         if near || self.was_near {
             self.perch.pointer(near.then_some(to), now);
             self.was_near = near;
@@ -349,13 +371,11 @@ impl CueView {
         }
     }
 
-    fn up(&mut self, cx: &mut Context<Self>) -> bool {
-        let was = self.is_pressed();
-        if was {
-            self.perch.up(self.now());
+    fn up(&mut self, cx: &mut Context<Self>) {
+        if self.is_pressed() {
+            self.perch.up(self.now(cx));
             cx.notify();
         }
-        was
     }
 
     /// Passes on the pointer while this frame is on the screen.
@@ -368,10 +388,12 @@ impl CueView {
         let to = move |p: gpui_kit::Point<Pixels>| {
             at(f32::from(p.x - origin.x), f32::from(p.y - origin.y))
         };
+        let hovered = on.clone();
         if let Some(on) = on {
             let this = this.clone();
+            // (Bubbling, so that an open menu has seen a press beside it.)
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture
+                if phase == DispatchPhase::Bubble
                     && e.button == MouseButton::Left
                     && on.is_hovered(window)
                     && this.update(cx, |this, cx| this.down(to(e.position), cx))
@@ -384,10 +406,11 @@ impl CueView {
             });
         }
         let view = this.clone();
-        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture {
                 let pressed = e.pressed_button == Some(MouseButton::Left);
-                view.update(cx, |this, cx| this.moved(to(e.position), pressed, cx));
+                let free = hovered.as_ref().is_some_and(|on| on.is_hovered(window));
+                view.update(cx, |this, cx| this.moved(to(e.position), pressed, free, cx));
             }
         });
         let view = this.clone();
@@ -395,7 +418,7 @@ impl CueView {
             if phase == DispatchPhase::Capture {
                 view.update(cx, |this, cx| {
                     if !this.is_pressed() {
-                        this.perch.pointer(None, this.now());
+                        this.perch.pointer(None, this.now(cx));
                         cx.notify();
                     }
                 });
@@ -403,11 +426,8 @@ impl CueView {
         });
         let view = this.clone();
         window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-            if phase == DispatchPhase::Capture
-                && e.button == MouseButton::Left
-                && view.update(cx, |this, cx| this.up(cx))
-            {
-                cx.stop_propagation();
+            if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                view.update(cx, |this, cx| this.up(cx));
             }
         });
     }
@@ -500,7 +520,8 @@ pub(crate) fn news(
             TurnStatus::Failed => Ended::Badly,
             _ => Ended::Well,
         };
-        let took = turn.ended_at_ms.unwrap_or(turn.started_at_ms) - turn.started_at_ms;
+        let took =
+            (turn.ended_at_ms.unwrap_or(turn.started_at_ms)).saturating_sub(turn.started_at_ms);
         (turn.id.to_string(), how, took as f32 / 1000.)
     });
     let answered = |request: &&loft_protocol::RuntimeRequest| {

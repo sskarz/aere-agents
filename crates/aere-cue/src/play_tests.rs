@@ -80,6 +80,17 @@ fn in_a_hand_that_keeps_still_he_is_still() {
     assert!(!play.is_still());
 }
 
+/// Days of standing in the same window: his clock mustn't come to where a step is too small for it.
+#[test]
+fn his_clock_begins_again() {
+    let mut play = rested();
+    play.now = 3_601.;
+    play.perform(Act::Knocks);
+    rests(&mut play, 9., "after an hour");
+    play.step(1. / 60.);
+    assert!(play.now < 1.);
+}
+
 fn acts() -> Vec<Act> {
     let mut acts: Vec<Act> = (1..=5).map(Act::Tapped).collect();
     acts.extend((0..3).map(Act::Fidgets));

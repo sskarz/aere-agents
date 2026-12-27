@@ -1,10 +1,15 @@
 // Changed for Aere Agents: new here.
+//! What takes the whole window to see: with its own store, but no engine behind it.
+//!
+//! An approval takes no press that was meant for what was there before it.
+//!
 //! A long chat opens and switches at once: only the rows on the screen are built, nothing is built twice, and nothing for a chat nobody sees.
-//! Counts, not times, in the whole window with its own store, but no engine behind it.
+//! Counts, not times.
 
 use super::*;
 use crate::items::built;
 use crate::workspace::WorkspaceView;
+use aere_cue::{Picture, State};
 use gpui::{TestAppContext, VisualTestContext, px, size};
 use loft_protocol::DeltaChannel;
 use serde_json::{Value, json};
@@ -17,6 +22,7 @@ struct Shown<'a> {
     _home: tempfile::TempDir,
     _runtime: tokio::runtime::Runtime,
     store: Entity<AppStore>,
+    view: Entity<WorkspaceView>,
     cx: &'a mut VisualTestContext,
 }
 
@@ -98,12 +104,13 @@ impl<'a> Shown<'a> {
             })
         });
         let shown = store.clone();
-        let (_, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(shown, window, cx));
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(shown, window, cx));
         cx.simulate_resize(size(px(1200.), px(800.)));
         Shown {
             _home: home,
             _runtime: runtime,
             store,
+            view,
             cx,
         }
     }
@@ -159,6 +166,56 @@ impl<'a> Shown<'a> {
     /// How many rows of it, and ticks beside them, were built since it was asked last.
     fn built(&mut self, name: &str) -> [usize; 2] {
         ["row", "tick"].map(|what| built::take(&id(name), what))
+    }
+
+    /// The agent asks whether it may.
+    fn asks(&mut self, name: &str, request: &str) {
+        let request = serde_json::from_value(json!({
+            "id": request, "thread_id": name, "turn_id": null, "item_id": null, "kind": "tool_approval", "title": "Bash",
+            "detail": {"command": "ls"}, "options": ["allow_once", "deny"], "status": "open", "decision": null, "opened_at_ms": 0,
+        }));
+        self.state(name).update(self.cx, |state, cx| {
+            let model = state.model.as_mut().unwrap();
+            model.requests.push(request.unwrap());
+            cx.notify();
+        });
+        self.draws();
+    }
+
+    /// The `clicks`th click in a row on Allow, and how often it counted.
+    fn allows(&mut self, name: &str, clicks: usize) -> usize {
+        let at = self.cx.debug_bounds("AllowOnce").expect("Allow is there");
+        let position = at.center();
+        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        self.cx.simulate_event(gpui::MouseDownEvent {
+            position,
+            modifiers,
+            button,
+            click_count: clicks,
+            first_mouse: false,
+        });
+        self.cx.simulate_event(gpui::MouseUpEvent {
+            position,
+            modifiers,
+            button,
+            click_count: clicks,
+        });
+        self.cx.run_until_parked();
+        built::take(&id(name), "answer")
+    }
+
+    fn waits(&mut self, ms: u64) {
+        self.cx.executor().advance_clock(Duration::from_millis(ms));
+        self.draws();
+    }
+
+    /// Lets time pass picture by picture.
+    fn plays(&mut self, ms: u64) {
+        (0..ms / 50).for_each(|_| self.waits(50));
+    }
+
+    fn cue(&self) -> (gpui::Point<gpui::Pixels>, State, Option<Picture>) {
+        self.cx.read(|cx| self.view.read(cx).cue.read(cx).seen())
     }
 
     /// The first row on the screen.
@@ -240,4 +297,62 @@ fn a_chat_nobody_sees_is_not_built_and_comes_back_as_it_was(cx: &mut TestAppCont
         back[0] > 0 && back[0] <= 2 * a_screen[0] && back[1] <= 2 * a_screen[1],
         "{back:?} {a_screen:?}"
     );
+}
+
+#[gpui::test]
+fn an_approval_takes_no_press_meant_for_what_was_there_before(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.asks("chat", "first");
+    assert_eq!(app.allows("chat", 1), 0);
+    app.waits(600);
+    assert_eq!(app.allows("chat", 1), 0);
+    app.waits(200);
+    // Somebody who clicks fast is still clicking.
+    assert_eq!(app.allows("chat", 2), 0);
+    assert_eq!(app.allows("chat", 1), 1);
+    app.waits(2_500);
+    assert_eq!(app.allows("chat", 2), 1);
+}
+
+#[gpui::test]
+fn cue_is_taken_where_he_is_and_let_go(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.plays(3_000);
+    let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+    let (on, ..) = app.cue();
+    let beside = on - gpui::point(px(120.), px(0.));
+    app.cx.simulate_mouse_down(beside, left, none);
+    assert_eq!(app.cue().1, State::Sits);
+    app.cx.simulate_mouse_up(beside, left, none);
+
+    app.cx.simulate_mouse_down(on, left, none);
+    assert_eq!(app.cue().1, State::Pressed);
+    let up = on - gpui::point(px(40.), px(120.));
+    app.cx.simulate_mouse_move(up, left, none);
+    app.waits(50);
+    assert_eq!(app.cue().1, State::Held);
+    app.cx.simulate_mouse_up(up, left, none);
+    assert!(!matches!(app.cue().1, State::Pressed | State::Held));
+    app.plays(10_000);
+    assert_eq!(app.cue().1, State::Sits);
+}
+
+#[gpui::test]
+fn with_less_motion_cue_still_shows_what_goes_on(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.cx.update(|_, cx| cx.set_reduce_motion(true));
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.plays(3_000);
+    let (.., works) = app.cue();
+    assert!(works.is_some());
+    app.plays(1_000);
+    assert!(app.cue().2 == works, "he moved");
+    app.asks("chat", "first");
+    app.plays(3_000);
+    assert!(app.cue().2 != works, "he didn't look up");
 }

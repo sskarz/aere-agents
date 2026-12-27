@@ -131,6 +131,9 @@ pub struct Perch {
     /// Words of the chat are behind him.
     aside: bool,
     said_hello: bool,
+    /// He was told of another chat, and hasn't come up in it yet.
+    arrives: bool,
+    last_down: f64,
     typed_most: usize,
     pointer: Option<Point>,
     caret: Option<Point>,
@@ -154,6 +157,8 @@ impl Perch {
             page: 0.,
             aside: false,
             said_hello,
+            arrives: false,
+            last_down: 0.,
             typed_most: 0,
             pointer: None,
             caret: None,
@@ -194,8 +199,11 @@ impl Perch {
                 self.last_stir = now;
             }
             self.pose();
-            if came && self.news.is_new && !aside && !std::mem::replace(&mut self.said_hello, true)
-            {
+        }
+        let arrives = seat.is_some() && std::mem::take(&mut self.arrives);
+        if (came || arrives) && self.news.is_new && !aside {
+            // (Once: after that he just comes up.)
+            if !std::mem::replace(&mut self.said_hello, true) {
                 self.play.perform(Act::Hello);
             }
         }
@@ -211,7 +219,7 @@ impl Perch {
             self.play.recall();
             self.play.hide();
             (self.happy_until, self.typed_most) = (None, news.typed);
-            self.job = Job::Rest;
+            (self.job, self.knocks, self.arrives) = (Job::Rest, None, true);
             self.become_(news.job, now);
             self.stir(now);
             self.pose();
@@ -354,6 +362,10 @@ impl Perch {
 
     pub fn down(&mut self, point: Point, now: f64) {
         self.pointer = Some(point);
+        // (His own clock stands while he does.)
+        if now - std::mem::replace(&mut self.last_down, now) > 1.5 {
+            self.play.forget_taps();
+        }
         self.play.down(point);
         self.stir(now);
     }

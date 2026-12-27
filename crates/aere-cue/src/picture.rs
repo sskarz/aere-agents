@@ -19,7 +19,7 @@ pub struct Inks {
 }
 
 /// Blue, green, red and cover for each pixel, the colours not multiplied by the cover (what GPUI takes).
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
     /// Its upper left corner in the view, in pixels.
     pub x: i32,
@@ -94,13 +94,25 @@ struct Shapes(Vec<Shape>);
 
 impl Shapes {
     fn add(&mut self, path: Option<Path>, fill: Fill, line: Option<f32>, place: Transform) {
+        self.add_with(true, path, fill, line, place);
+    }
+
+    /// `round`: so are the ends of a line.
+    fn add_with(
+        &mut self,
+        round: bool,
+        path: Option<Path>,
+        fill: Fill,
+        line: Option<f32>,
+        place: Transform,
+    ) {
         // (A path that isn't one, or a number that isn't, draws nothing.)
         if let Some(path) = path {
             self.0.push(Shape {
                 path,
                 fill,
                 line,
-                round: true,
+                round,
                 place,
             });
         }
@@ -339,15 +351,14 @@ fn body(
     }
     let sheet = lines(&outline, true);
     out.add(sheet.clone(), solid(inks.paper), None, card);
-    out.add(
+    // (It ends at his sides.)
+    out.add_with(
+        false,
         lines(&body.rule(&stand), false),
         solid(inks.red),
         Some(6.6),
         card,
     );
-    if let Some(rule) = out.0.last_mut() {
-        rule.round = rule.line != Some(6.6);
-    }
     let words = if stand.is_back() {
         1.
     } else {

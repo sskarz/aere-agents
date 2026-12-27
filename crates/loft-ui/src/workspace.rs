@@ -305,7 +305,7 @@ pub struct WorkspaceView {
     /// Zero when it docks as a column beside the panes instead.
     details_inset: f32,
     /// Cue, in the chat that has the focus.
-    cue: Entity<crate::cue::CueView>,
+    pub(crate) cue: Entity<crate::cue::CueView>,
     /// The card floats over the conversation (one pane) rather than
     /// docking as a column. Apart from the inset, which may be zero while
     /// it floats: the card's own width must not change the room measured.
@@ -534,7 +534,7 @@ impl WorkspaceView {
             details_inset: 0.,
             cue: {
                 let p = Palette::of(cx);
-                cx.new(|_| crate::cue::CueView::new(&p))
+                cx.new(|cx| crate::cue::CueView::new(&p, cx))
             },
             details_float: false,
             panel_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
@@ -2786,7 +2786,7 @@ impl WorkspaceView {
     /// The thread at a glance: a tick per message you sent, down the left
     /// edge. Hover one to peek at it and its reply; click to go there.
     fn turn_map(
-        &self,
+        &mut self,
         thread: &Entity<ThreadState>,
         p: &Palette,
         cx: &mut Context<Self>,
@@ -2878,6 +2878,10 @@ impl WorkspaceView {
         let mut rail = v_flex()
             .w(px(if compact { 22. } else { 34. }))
             .items_start();
+        let shown = ticks_shown(marks.len(), lit.first().copied().unwrap_or(0));
+        // (Nothing says that the pointer left a tick that went away.)
+        self.peek
+            .take_if(|(thread, ix)| *thread == tid && !shown.contains(ix));
         // The card's words are made for the tick under the pointer alone:
         // they take a walk through the thread's items, and this runs for
         // every tick on every paint.
@@ -2895,7 +2899,6 @@ impl WorkspaceView {
                 };
                 Some((*ix, peek))
             });
-        let shown = ticks_shown(marks.len(), lit.first().copied().unwrap_or(0));
         for (ix, mark) in (marks.into_iter().enumerate())
             .skip(shown.start)
             .take(shown.len())
@@ -3754,6 +3757,14 @@ impl WorkspaceView {
             });
         }
         cx.notify();
+    }
+
+    /// Files were dropped on a chat.
+    fn cue_swallows(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        // (He stands in the one that has the focus.)
+        if self.store.read(cx).selected.as_ref() == Some(thread) {
+            self.cue.update(cx, |cue, cx| cue.swallowed(cx));
+        }
     }
 
     /// Attach dropped or picked files (images, PDFs, videos, any file), read off-thread.
@@ -5199,7 +5210,7 @@ impl WorkspaceView {
                     .with_list_style(gpui_kit::StyleRefinement::default().pb(px(if roomy {
                         crate::cue::ROOM
                     } else {
-                        0.
+                        8.
                     })))
                     // The jump button's row spans the width; a right margin
                     // of the card's inset centres it on the rows instead.
@@ -5508,7 +5519,7 @@ impl WorkspaceView {
                                         let id = thread_id.clone();
                                         cx.listener(
                                             move |this, paths: &gpui_kit::ExternalPaths, _, cx| {
-                                                this.cue.update(cx, |cue, cx| cue.swallowed(cx));
+                                                this.cue_swallows(&id, cx);
                                                 this.attach_paths(
                                                     id.clone(),
                                                     paths.paths().to_vec(),
@@ -5637,12 +5648,12 @@ impl WorkspaceView {
                         .size_full(),
                 )
             })
-            .children(preview)
             .children(cue.map(|news| {
                 self.cue
-                    .update(cx, |cue, _| cue.tell(&news, roomy, cue_aside, p));
+                    .update(cx, |cue, cx| cue.tell(&news, roomy, cue_aside, p, cx));
                 self.cue.clone()
             }))
+            .children(preview)
             .into_any_element()
     }
 
@@ -5862,6 +5873,7 @@ impl WorkspaceView {
         Some(
             v_flex()
                 .absolute()
+                .occlude()
                 .right(at.x)
                 .bottom(at.y)
                 .w(px(W + 2.))

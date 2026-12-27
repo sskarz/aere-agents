@@ -11,15 +11,16 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    AnyElement, App, DispatchPhase, Entity, FontWeight, HitboxBehavior, InteractiveElement as _,
+    IntoElement, MouseDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
     DecisionKind, Item, ItemBody, ItemStatus, NoticeLevel, RequestKind, RuntimeRequest,
     ThreadStatus, ToolKind, TurnStatus,
 };
+use std::time::Duration;
 
 const OUTPUT_PREVIEW_LINES: usize = 14;
 /// Long messages fold to this height until "Show more".
@@ -495,7 +496,7 @@ pub(crate) fn plain_markdown(text: &str) -> String {
     out
 }
 
-/// How many rows, and ticks beside them, were built for each chat.
+/// How many rows, and ticks beside them, were built for each chat, and requests answered in it.
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) mod built {
     use loft_protocol::ThreadId;
@@ -3413,9 +3414,20 @@ fn seen(
     (bounds.top() + px(1.) >= view.top(), end && enough)
 }
 
+/// A card this new takes no press: it was meant for what was here before.
+const TOO_NEW: Duration = Duration::from_millis(700);
+/// The second press of a double-click neither, for this long.
+const TOO_NEW_TWICE: Duration = Duration::from_secs(3);
+
+/// Whether a press, the `clicks`th in a row, came too soon for a request's card.
+fn too_soon(age: Duration, clicks: usize) -> bool {
+    age < TOO_NEW || (clicks > 1 && age < TOO_NEW_TWICE)
+}
+
 /// Notes that request `id` is drawn where it can be seen, for the shortcuts:
 /// they answer nothing else. One too tall for the window counts at its end,
-/// once its top was seen too. Goes over the request's card.
+/// once its top was seen too. Goes under what the request's card shows, and
+/// keeps presses from a card that came under the pointer just now.
 pub(crate) fn mark_seen(
     store: &Entity<AppStore>,
     id: &loft_protocol::RequestId,
@@ -3423,18 +3435,37 @@ pub(crate) fn mark_seen(
 ) -> impl IntoElement + use<> {
     let on_screen = store.read(cx).requests_on_screen.clone();
     let tops = store.read(cx).request_tops_seen.clone();
+    let first = store.read(cx).request_first_seen.clone();
     let id = id.clone();
     gpui_kit::canvas(
-        move |bounds, window, _| {
-            let (top, end) = seen(bounds, window.content_mask().bounds);
+        move |bounds, window, cx| {
+            let view = window.content_mask().bounds;
+            let since = (!bounds.intersect(&view).is_empty()).then(|| {
+                let now = cx.background_executor().now();
+                *first.borrow_mut().entry(id.clone()).or_insert(now)
+            });
+            let (top, end) = seen(bounds, view);
             if top {
                 tops.borrow_mut().insert(id.clone());
             }
             if end && tops.borrow().contains(&id) {
                 on_screen.borrow_mut().insert(id);
             }
+            (since, window.insert_hitbox(bounds, HitboxBehavior::Normal))
         },
-        |_, _, _, _| {},
+        |_, (since, card), window, _| {
+            let Some(since) = since else { return };
+            window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                let age = cx.background_executor().now().duration_since(since);
+                if phase == DispatchPhase::Capture
+                    && too_soon(age, e.click_count)
+                    && card.is_hovered(window)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            });
+        },
     )
     .absolute()
     .top_0()
@@ -3479,6 +3510,8 @@ pub(crate) fn approval_card(
             DecisionKind::Deny => button.secondary(),
             DecisionKind::DenyAndStop => button.ghost(),
         };
+        #[cfg(all(test, feature = "test-support"))]
+        let button = button.debug_selector(|| format!("{decision:?}"));
         buttons = buttons.child(button.on_click(move |_, _, cx| {
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
             store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));

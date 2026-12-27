@@ -176,6 +176,48 @@ fn he_knocks_when_the_pointer_was_left_lying_but_not_while_it_moves() {
     assert_eq!(chat.run(30.).0, [Act::Knocks, Act::Knocks]);
 }
 
+#[test]
+fn he_does_not_knock_in_another_chat() {
+    let mut chat = Chat::new(Job::Ask);
+    chat.tell(|news| (news.chat, news.job) = ("b".into(), Job::Rest));
+    let (acts, _) = chat.run(30.);
+    assert!(!acts.contains(&Act::Knocks), "{acts:?}");
+}
+
+#[test]
+fn he_says_hello_in_the_first_new_chat_also_after_another() {
+    let mut chat = Chat::new(Job::Rest);
+    chat.perch.said_hello = false;
+    let mut greets = |name: &str, is_new| {
+        chat.tell(|news| (news.chat, news.is_new) = (name.into(), is_new));
+        let (seat, now) = (chat.perch.play.seat().copied(), chat.now);
+        chat.perch.sit_at(seat, false, now);
+        let act = chat.perch.play.act();
+        chat.run(5.);
+        act == Some(Act::Hello)
+    };
+    assert_eq!(
+        [greets("b", false), greets("c", true), greets("d", true)],
+        [false, true, false]
+    );
+}
+
+#[test]
+fn taps_far_apart_are_each_the_first() {
+    let mut chat = Chat::new(Job::Rest);
+    let mut tap = |wait: f64| {
+        chat.run(wait);
+        let foot = chat.perch.play.foot();
+        let on = at(foot.x, chat.perch.play.seat().unwrap().edge - 15.);
+        chat.perch.down(on, chat.now);
+        chat.perch.up(chat.now);
+        chat.perch.play.act()
+    };
+    assert_eq!(tap(1.), Some(Act::Tapped(1)));
+    assert_eq!(tap(0.9), Some(Act::Tapped(2)));
+    assert_eq!(tap(3.), Some(Act::Tapped(1)));
+}
+
 /// The question can be a card under him, or one in the chat above him.
 #[test]
 fn he_looks_where_the_question_is() {

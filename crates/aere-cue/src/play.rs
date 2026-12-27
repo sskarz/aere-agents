@@ -480,6 +480,10 @@ impl Play {
         self.body.snaps = on;
     }
 
+    pub fn is_reduced(&self) -> bool {
+        self.body.snaps
+    }
+
     /// Where he stands now. None: nowhere, and he is at his place again.
     pub fn sit_at(&mut self, seat: Option<Seat>) {
         let was = std::mem::replace(&mut self.seat, seat);
@@ -587,6 +591,22 @@ impl Play {
         }
         let now = self.now;
         self.flecks.retain(|fleck| !fleck.is_over(now));
+        if now > 3600. && self.state == State::Sits && self.is_still() {
+            self.rewind();
+        }
+    }
+
+    /// His clock begins again: after days of it the steps would be too small for its number.
+    fn rewind(&mut self) {
+        (self.now, self.stroked) = (0., -9.);
+        self.trail.clear();
+        self.rub = Rub::default();
+        self.forget_taps();
+    }
+
+    /// The next tap is the first one again.
+    pub fn forget_taps(&mut self) {
+        self.taps = (0, -9.);
     }
 
     fn step_hop(&mut self, time: f32) {
@@ -896,8 +916,9 @@ impl Play {
             }
             Act::Points => {
                 let mut s = new(0.86, Eyes::Open);
-                s.at(0., &[Look(0.3, 1.), Kick(Part::Squash, -3.), Nod]);
-                s.at(0.26, &[Nod]);
+                // (At the question, wherever it is, and with nothing in it of an answer: which one, is the person's to say.)
+                s.at(0., &[LookFree, Kick(Part::Squash, -3.), Blink]);
+                s.at(0.4, &[Jump(6.)]);
                 s
             }
             Act::CheersUp => {
@@ -1014,7 +1035,7 @@ impl Play {
                 for time in [0.2, 0.39, 0.58] {
                     s.at(time, &[Knock]);
                 }
-                s.at(0.77, &[Look(0.3, 0.9)]);
+                s.at(0.77, &[LookFree]);
                 s
             }
             Act::Dozes => {

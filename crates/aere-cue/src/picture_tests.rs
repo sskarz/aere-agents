@@ -236,4 +236,27 @@ fn what_he_costs() {
         }
         println!("{job:?} at {pixels}: {:?}", from.elapsed() / 500);
     }
+    // The largest: he jumps for a big job, in paper and streamers.
+    for pixels in [1., 2.] {
+        let mut perch = perch(work(false));
+        let ended = News {
+            chat: "a".into(),
+            ended: Some(("turn".into(), crate::perch::Ended::Well, 600.)),
+            ..News::default()
+        };
+        perch.tell(&ended, 2.);
+        let (mut took, mut frames, mut largest) = (std::time::Duration::ZERO, 0, 0);
+        while perch.play.act().is_some() {
+            perch.step(1. / 60., 2. + f64::from(frames) / 60.);
+            let from = std::time::Instant::now();
+            let picture = draw(&perch, &inks(pixels), 2.);
+            took += from.elapsed();
+            frames += 1;
+            largest = largest.max(picture.map_or(0, |p| p.bgra.len()));
+        }
+        println!(
+            "Confetti at {pixels}: {:?}, {frames} frames, at most {largest} bytes",
+            took / frames.max(1)
+        );
+    }
 }
