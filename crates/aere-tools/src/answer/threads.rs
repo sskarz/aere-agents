@@ -1,0 +1,669 @@
+//! The words of a project's threads, reports, questions and messages.
+
+use super::{Answer, Nonce, Said, line, named, plain, some};
+use crate::text::{ago, counted, cut, length, listed, quoted};
+use crate::{Agent, Place, Refusal, ThreadId, limits};
+
+// What can't be done.
+
+/// Why something about threads and messages wasn't done.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Problem {
+    NoSuchThread,
+    ItsYou,
+    /// `start_thread` without a task, and without a message of the person's to forward.
+    NeedsTask,
+    /// The person hasn't written since the coordinator's last turn.
+    NothingToForward,
+    AlreadyForwarded(ThreadId),
+    PersonWroteThere(ThreadId),
+    MessageGone,
+    AgentNotSetUp(Agent),
+    ThreadsFull,
+    /// A message would start a thread that rests or is resolved.
+    ThreadsFullToWake(ThreadId),
+    ThreadsFullToReopen,
+    ProjectGone,
+    ChangedMeanwhile,
+    NotStarted,
+    CantWake(ThreadId),
+    CantResolve(ThreadId),
+    /// Only the person can have it stopped.
+    AtWork {
+        thread: ThreadId,
+        waits_for_person: bool,
+    },
+    Stopped(ThreadId),
+    QueueFull(ThreadId),
+    SentTooMany,
+    GotTooMany,
+    /// Agents wrote to each other so often since the person last wrote.
+    TooManyExchanges,
+    ReportedTooMany,
+    NoCoordinator,
+    CoordinatorQueueFull,
+    QuestionsFull,
+    Other(OtherProject),
+}
+
+/// Why a message didn't go to another project.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OtherProject {
+    /// With the names there are.
+    NoneCalled {
+        name: String,
+        others: Vec<String>,
+    },
+    SeveralCalled {
+        name: String,
+        count: usize,
+    },
+    Own,
+    OwnIsArchived,
+    Archived(String),
+    /// Nobody has written in it yet.
+    NoCoordinator(String),
+    TooManyExchanges {
+        own: String,
+        other: String,
+    },
+    CantWake(String),
+    Stopped(String),
+    QueueFull(String),
+}
+
+impl From<Problem> for Refusal {
+    fn from(problem: Problem) -> Self {
+        Self(problem.words())
+    }
+}
+
+impl From<Problem> for Answer {
+    fn from(problem: Problem) -> Self {
+        Refusal::from(problem).into()
+    }
+}
+
+impl Problem {
+    fn words(&self) -> String {
+        let threads = limits::THREADS;
+        let sent = limits::MESSAGES_A_MINUTE;
+        match self {
+            Self::NoSuchThread => {
+                "No such thread. list_threads shows their ids (t1, t2…).".to_owned()
+            }
+            Self::ItsYou => "That's you.".to_owned(),
+            Self::NeedsTask => {
+                "start_thread needs task, or pass_on \"latest\" to forward the person's message."
+                    .to_owned()
+            }
+            Self::NothingToForward => {
+                "The person hasn't written since your last turn (or wrote before Aere restarted), so there's no \
+                 message of theirs to forward. Use pass_on \"none\" and put what the thread needs in your text."
+                    .to_owned()
+            }
+            Self::AlreadyForwarded(id) => format!(
+                "{id} already has the person's latest message. Use pass_on \"none\" to send it a note."
+            ),
+            Self::PersonWroteThere(id) => format!(
+                "The person wrote in {id} after that message, so it isn't forwarded. Use pass_on \"none\" to send a note."
+            ),
+            Self::MessageGone => {
+                "The person's message isn't there any more, so nothing was sent.".to_owned()
+            }
+            Self::AgentNotSetUp(agent) => format!(
+                "{} isn't set up on this computer. Pick another agent, or ask the person to set it up in Aere.",
+                agent.name()
+            ),
+            Self::ThreadsFull => format!(
+                "This project already has {threads} threads, the most at once. Wait for one to be resolved, or message \
+                 one of them instead."
+            ),
+            Self::ThreadsFullToWake(id) => format!(
+                "Thread {id} isn't running, and the project already has {threads} threads running. Wait for one to be \
+                 resolved."
+            ),
+            Self::ThreadsFullToReopen => format!(
+                "This project already has {threads} open threads, the most at once. Resolve one first."
+            ),
+            Self::ProjectGone => "The project isn't there any more.".to_owned(),
+            Self::ChangedMeanwhile => {
+                "The project changed while the thread was starting, so it wasn't started.".to_owned()
+            }
+            Self::NotStarted => "Aere couldn't start the thread.".to_owned(),
+            Self::CantWake(id) => format!("Thread {id} is asleep and couldn't be reopened."),
+            Self::CantResolve(id) => format!("Aere couldn't resolve {id}."),
+            Self::AtWork {
+                thread,
+                waits_for_person,
+            } => {
+                let why = if *waits_for_person {
+                    "is waiting on the person"
+                } else {
+                    "is still working"
+                };
+                format!(
+                    "{thread} {why}, so it wasn't resolved. Tell the person and ask whether to stop it. Only once they \
+                     say to stop it, call again with stop: true."
+                )
+            }
+            Self::Stopped(id) => format!("Thread {id} has stopped; it can't take messages."),
+            Self::QueueFull(id) => format!(
+                "Thread {id} already has {} messages waiting. Try again when it's done.",
+                limits::QUEUED
+            ),
+            Self::SentTooMany => format!(
+                "Not sent: you've sent {sent} messages in the last minute. Wait a minute, or put it all in one message."
+            ),
+            Self::GotTooMany => format!(
+                "Not sent: it has had {sent} messages in the last minute. Wait a minute, or put it all in one message."
+            ),
+            Self::TooManyExchanges => format!(
+                "{} messages have gone between agents since the person last wrote, so no more until they do. Use report to \
+                 tell them where things stand.",
+                limits::EXCHANGES
+            ),
+            Self::ReportedTooMany => format!(
+                "Not reported: you've sent {} reports in the last minute. Put it in one report, or wait a minute.",
+                limits::REPORTS_A_MINUTE
+            ),
+            Self::NoCoordinator => {
+                "This project has no coordinator chat yet. Use report to ask the person.".to_owned()
+            }
+            Self::CoordinatorQueueFull => {
+                "The coordinator has too many messages waiting. Try again later, or use report."
+                    .to_owned()
+            }
+            Self::QuestionsFull => format!(
+                "{} questions already wait for the person. Wait for their answers.",
+                limits::QUESTIONS
+            ),
+            Self::Other(problem) => problem.words(),
+        }
+    }
+}
+
+impl OtherProject {
+    fn words(&self) -> String {
+        match self {
+            Self::NoneCalled { others, .. } if others.is_empty() => {
+                "There is no other project to write to.".to_owned()
+            }
+            Self::NoneCalled { name, others } => {
+                let shown = others.iter().take(limits::LISTED_PROJECTS);
+                let shown: Vec<_> = shown.map(|name| named(name)).collect();
+                let more = match others.len().saturating_sub(limits::LISTED_PROJECTS) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                format!(
+                    "No other project is called “{}”. The others: {}{more}.",
+                    plain(name, limits::ECHO),
+                    shown.join(", ")
+                )
+            }
+            Self::SeveralCalled { name, count } => format!(
+                "{count} projects are called {}. Ask the person which one, and to rename it.",
+                named(name)
+            ),
+            Self::Own => "That's your own project: give thread (t2) instead.".to_owned(),
+            Self::OwnIsArchived => {
+                "Your project is archived, so it doesn't write to others. Tell the person."
+                    .to_owned()
+            }
+            Self::Archived(name) => format!(
+                "{} is archived. The person can unarchive it; then you can write to it.",
+                named(name)
+            ),
+            Self::NoCoordinator(name) => format!(
+                "{} has no coordinator chat yet: the person hasn't written there. Ask them to write to it once.",
+                named(name)
+            ),
+            Self::TooManyExchanges { own, other } => format!(
+                "{} messages have gone between {} and {} since the person last wrote in either, so no more until they do. \
+                 Tell the person where things stand.",
+                limits::EXCHANGES,
+                named(own),
+                named(other)
+            ),
+            Self::CantWake(name) => format!(
+                "The coordinator of {} is asleep and couldn't be reopened. Ask the person to open that project.",
+                named(name)
+            ),
+            Self::Stopped(name) => format!(
+                "The coordinator of {} has stopped; it can't take messages. Tell the person.",
+                named(name)
+            ),
+            Self::QueueFull(name) => format!(
+                "The coordinator of {} has too many messages waiting. Try again later.",
+                named(name)
+            ),
+        }
+    }
+}
+
+// The threads there are.
+
+/// A thread as `list_threads` shows it.
+#[derive(Clone)]
+pub struct Row {
+    pub thread: ThreadId,
+    pub agent: Agent,
+    pub title: String,
+    /// "Working", "Needs you · Run npm test?"
+    pub state: String,
+    pub place: Option<Place>,
+    /// It ended with changes that nobody committed.
+    pub uncommitted: bool,
+    /// The files it changed, newest first.
+    pub changed: Vec<String>,
+    /// What Aere noticed: two threads in one file, whether its branch merges.
+    pub remarks: Vec<String>,
+    pub started_by: StartedBy,
+    pub report: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartedBy {
+    Person,
+    /// The person, from the coordinator's plan.
+    Plan,
+    /// Another chat that the person made a thread.
+    HandOver,
+    Coordinator,
+}
+
+/// A thread from before Aere restarted.
+#[derive(Clone)]
+pub struct Asleep {
+    pub thread: ThreadId,
+    pub agent: Agent,
+    pub title: String,
+}
+
+#[derive(Clone)]
+pub struct Resolved {
+    pub thread: ThreadId,
+    /// Where uncommitted changes of it are kept.
+    pub kept_in: Option<String>,
+}
+
+pub fn list(rows: &[Row], asleep: &[Asleep], resolved: &[Resolved], nonce: Nonce) -> Answer {
+    const SHOWN: usize = 40;
+    const RESOLVED: usize = 20;
+    if rows.is_empty() && asleep.is_empty() && resolved.is_empty() {
+        return Answer::said(
+            "No threads yet. Start one with start_thread, or propose some with propose_threads.",
+        );
+    }
+    let mut lines: Vec<String> = rows.iter().map(row).collect();
+    lines.extend(asleep.iter().take(SHOWN).map(|one| {
+        format!(
+            "- {} · {} · {} · asleep (from before Aere restarted; a message wakes it)",
+            one.thread,
+            one.agent.title(),
+            line(&one.title)
+        )
+    }));
+    if asleep.len() > SHOWN {
+        lines.push(format!("- {} more asleep", asleep.len() - SHOWN));
+    }
+    if !resolved.is_empty() {
+        let last = &resolved[resolved.len().saturating_sub(RESOLVED)..];
+        let last = last.iter().map(|one| match &one.kept_in {
+            None => one.thread.to_string(),
+            Some(folder) => format!(
+                "{} (uncommitted changes kept in {})",
+                one.thread,
+                line(folder)
+            ),
+        });
+        let last: Vec<_> = last.collect();
+        lines.push(format!(
+            "- Resolved: {} (a message reopens one)",
+            last.join(", ")
+        ));
+    }
+    Answer::said(format!(
+        "{} (at most {} running at once):\n{}",
+        counted(rows.len() + asleep.len(), "thread"),
+        limits::THREADS,
+        nonce.fence(&lines.join("\n"))
+    ))
+}
+
+fn row(row: &Row) -> String {
+    let mut parts = vec![
+        format!("- {}", row.thread),
+        row.agent.title().to_owned(),
+        line(&row.title),
+        line(&row.state),
+    ];
+    if let Some(place) = &row.place {
+        parts.push(format!("works in {}", place.name()));
+    }
+    if row.uncommitted {
+        parts.push("uncommitted changes".to_owned());
+    }
+    if !row.changed.is_empty() {
+        parts.push(format!("changed {}", some(&row.changed, 5)));
+    }
+    parts.extend(row.remarks.iter().take(10).map(|remark| line(remark)));
+    let by = match row.started_by {
+        StartedBy::Person => "started by the person",
+        StartedBy::Plan => "started by the person from your plan",
+        StartedBy::HandOver => "handed over by the person",
+        StartedBy::Coordinator => "started by the coordinator",
+    };
+    parts.push(by.to_owned());
+    let mut all = parts.join(" · ");
+    if let Some(report) = &row.report {
+        all.push_str("\n  latest report: ");
+        all.push_str(&line(report));
+    }
+    all
+}
+
+/// The thread whose messages `read_thread` shows.
+#[derive(Clone)]
+pub struct Thread {
+    pub thread: ThreadId,
+    pub agent: Agent,
+    pub title: String,
+    pub state: String,
+    pub place: Option<Place>,
+    /// It waits for the person to answer a permission question.
+    pub asks_person: bool,
+    /// Messages that wait to be sent to it.
+    pub waiting: usize,
+}
+
+/// `said`: newest last, of which the `last` ones are shown, as many as fit.
+pub fn read(thread: &Thread, said: &[Said], last: usize, nonce: Nonce) -> Answer {
+    let mut head = format!("{} · {}", thread.thread, thread.agent.title());
+    if let Some(place) = &thread.place {
+        head.push_str(&format!("\nWorks in {}.", place.name()));
+    }
+    if thread.asks_person {
+        head.push_str(
+            "\nIt is waiting for the person to answer a permission question (only the person can).",
+        );
+    }
+    if thread.waiting > 0 {
+        head.push_str(&format!(
+            "\n{} waiting to be sent to it.",
+            counted(thread.waiting, "message")
+        ));
+    }
+    let mut left = limits::READ;
+    let mut lines = Vec::new();
+    for one in said.iter().rev().take(last.min(limits::READ_ENTRIES)) {
+        let line = one.line(Some(limits::READ_ENTRY), " …(shortened)");
+        let Some(rest) = left.checked_sub(length(&line)) else {
+            break;
+        };
+        left = rest;
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push("(nothing in this thread yet)".to_owned());
+    }
+    // The thread's agent wrote the title and the question it waits with.
+    lines.push(format!("{} · {}", line(&thread.title), line(&thread.state)));
+    lines.reverse();
+    Answer::said(format!("{head}\n\n{}", nonce.fence(&lines.join("\n\n"))))
+}
+
+// Starting, resolving and writing to threads.
+
+pub struct Started {
+    pub thread: ThreadId,
+    pub agent: Agent,
+    /// Who else works there as the coordinator calls them ("you", "t1").
+    pub place: Place,
+    /// The folder has no commits yet, so the thread works in it and not in a copy.
+    pub nothing_to_copy: bool,
+    /// Changes in the project's folder that its copy doesn't have.
+    pub uncommitted: Option<Uncommitted>,
+    /// It got the person's latest message.
+    pub forwarded: bool,
+    pub has_task: bool,
+}
+
+pub struct Uncommitted {
+    pub folder: String,
+    pub files: Vec<String>,
+    /// More of the project's folders that have some.
+    pub other_folders: usize,
+}
+
+pub fn started(started: &Started) -> Answer {
+    let place = match &started.place {
+        Place::OwnCopy { .. } | Place::CopyBeingMade | Place::HandedOver { .. } => {
+            "its own copy of the project"
+        }
+        Place::Workbench { .. } => {
+            "its own workbench, with an entry for each of the project's folders"
+        }
+        Place::Scratch { .. } => "a scratch folder of its own",
+        Place::ProjectFolder { .. } if started.nothing_to_copy => {
+            "the project folder itself (the project has no commits yet, so there's nothing to copy)"
+        }
+        Place::ProjectFolder { .. } => "the project folder",
+    };
+    let mut said = format!(
+        "Started thread {} with {}. It works in {place}.",
+        started.thread,
+        started.agent.title()
+    );
+    if let Place::ProjectFolder {
+        folder,
+        shared_with,
+    } = &started.place
+    {
+        let folder = line(folder);
+        match shared_with.as_slice() {
+            [] => {}
+            [you] if you == "you" => said.push_str(&format!(
+                " It works right in {folder}, as you do, so you can overwrite each other's files: leave the files of \
+                 its task to it."
+            )),
+            names => said.push_str(&format!(
+                " It works right in {folder}, as {} {}, so they can overwrite each other's files: give each thread its \
+                 own files.",
+                line(&listed(names)),
+                if names.len() == 1 { "does" } else { "do" }
+            )),
+        }
+    }
+    if let Some(uncommitted) = &started.uncommitted {
+        let more = match uncommitted.other_folders {
+            0 => String::new(),
+            more => format!(" (and {more} more of the project's folders have some too)"),
+        };
+        said.push_str(&format!(
+            " {} has {} ({}) that the thread's copy doesn't have{more}: commit them first, or tell the thread about them.",
+            line(&uncommitted.folder),
+            counted(uncommitted.files.len(), "uncommitted change"),
+            some(&uncommitted.files, 3)
+        ));
+    }
+    said.push_str(match (started.forwarded, started.has_task) {
+        (false, _) => " Your task is its first message.",
+        (true, false) => " It got the person's latest message, word for word, as theirs.",
+        (true, true) => {
+            " It got the person's latest message, word for word, as theirs, and your task with it as a note."
+        }
+    });
+    if started.forwarded && started.has_task {
+        said.push_str(NOTE_CAVEAT);
+    }
+    said.push_str(" Check on it with read_thread or list_threads.");
+    Answer::said(said)
+}
+
+/// What a note costs: the person never sees it, so the thread doesn't act on their trust after it.
+const NOTE_CAVEAT: &str = " Only its agent reads the note, so the person's saved permission rules and Always allow don't apply \
+     to what it does next; leave the note out when their words are enough.";
+
+/// `busy`: it goes when the thread's turn ends. `with_note`: the person's message, with a note of the coordinator's.
+pub fn sent(thread: ThreadId, busy: bool, with_note: bool) -> Answer {
+    let sent = if busy {
+        format!("Thread {thread} is busy; your message waits and goes when its turn ends.")
+    } else {
+        format!("Sent to thread {thread}.")
+    };
+    Answer::said(sent + if with_note { NOTE_CAVEAT } else { "" })
+}
+
+/// The same message as the last one to `thread`.
+pub fn already_sent(thread: ThreadId) -> Answer {
+    Answer::said(format!("Dropped: you just sent {thread} the same message."))
+}
+
+/// How another project's coordinator got a message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reached {
+    Now,
+    Busy,
+    Asleep,
+}
+
+pub fn sent_to_project(name: &str, reached: Reached) -> Answer {
+    let name = named(name);
+    let sent = match reached {
+        Reached::Now => format!("Sent to the coordinator of {name}."),
+        Reached::Busy => format!(
+            "The coordinator of {name} is busy; your message waits and goes when its turn ends."
+        ),
+        Reached::Asleep => format!(
+            "Sent to the coordinator of {name}, which was asleep and is starting. If nothing comes back, ask the person to \
+             open that project."
+        ),
+    };
+    Answer::said(
+        sent + " If it answers, that comes as a message from it: don't wait for it in this turn.",
+    )
+}
+
+pub fn already_sent_to_project(name: &str) -> Answer {
+    Answer::said(format!(
+        "Dropped: you just sent the coordinator of {} the same message.",
+        named(name)
+    ))
+}
+
+pub fn resolved(thread: ThreadId) -> Answer {
+    Answer::said(format!(
+        "Resolved {thread}. Its program ended; a message reopens it."
+    ))
+}
+
+pub fn already_resolved(thread: ThreadId) -> Answer {
+    Answer::said(format!("{thread} is already resolved."))
+}
+
+pub fn reopened(thread: ThreadId) -> Answer {
+    Answer::said(format!(
+        "Reopened {thread}. It starts again when it gets a message."
+    ))
+}
+
+pub fn not_resolved(thread: ThreadId) -> Answer {
+    Answer::said(format!("{thread} isn't resolved."))
+}
+
+// Plans, questions and reports.
+
+pub fn proposed(threads: usize) -> Answer {
+    Answer::said(format!(
+        "Proposed {}. They start when the person presses Start on the plan card.",
+        counted(threads, "thread")
+    ))
+}
+
+pub fn asked_person() -> Answer {
+    Answer::said(
+        "Asked. The person sees it as a card. End your turn now; Aere sends their pick as your next message.",
+    )
+}
+
+pub fn asked_coordinator() -> Answer {
+    Answer::said("Asked. The coordinator answers with message_thread when it can.")
+}
+
+pub fn already_asked_coordinator() -> Answer {
+    Answer::said("Dropped: you just asked the coordinator that.")
+}
+
+const RESOLVES: &str = "Your thread is resolved when this turn ends; end it now.";
+
+pub fn reported(done: bool) -> Answer {
+    let reported = "Reported. The person and the coordinator see it.";
+    Answer::said(if done {
+        format!("{reported} {RESOLVES}")
+    } else {
+        reported.to_owned()
+    })
+}
+
+/// The same report as the last one. That it is done now still counts.
+pub fn already_reported(done: bool) -> Answer {
+    Answer::said(if done {
+        format!("Dropped the repeated report. {RESOLVES}")
+    } else {
+        "Dropped: you just reported that.".to_owned()
+    })
+}
+
+/// Its copy has changes that nobody committed: it is told once.
+pub fn reported_not_done(files: &[String]) -> Answer {
+    Answer::said(format!(
+        "Reported, but not marked done: your copy has {} nobody committed ({}). Commit them on your branch and report done \
+         again, or report done again saying why they should stay uncommitted.",
+        counted(files.len(), "changed file"),
+        some(files, 4)
+    ))
+}
+
+#[derive(Clone)]
+pub struct Report {
+    pub thread: ThreadId,
+    pub text: String,
+    pub seconds_ago: u64,
+    pub seen: bool,
+}
+
+/// `reports`: newest last, of which the `last` ones are shown, as many as fit.
+pub fn reports(reports: &[Report], last: usize, nonce: Nonce) -> Answer {
+    let shown = &reports[reports.len().saturating_sub(last.min(limits::REPORTS))..];
+    if shown.is_empty() {
+        return Answer::said("No reports yet.");
+    }
+    let mut left = limits::READ;
+    let mut lines = Vec::new();
+    for report in shown.iter().rev() {
+        let seen = if report.seen {
+            ", seen by the person"
+        } else {
+            ""
+        };
+        let line = format!(
+            "- {} ({}{seen}): {}",
+            report.thread,
+            ago(report.seconds_ago),
+            quoted(cut(&report.text, limits::MESSAGE).0)
+        );
+        let Some(rest) = left.checked_sub(length(&line)) else {
+            break;
+        };
+        left = rest;
+        lines.push(line);
+    }
+    lines.reverse();
+    Answer::said(format!(
+        "{}, newest last:\n{}",
+        counted(lines.len(), "report"),
+        nonce.fence(&lines.join("\n"))
+    ))
+}

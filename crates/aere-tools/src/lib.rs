@@ -1,0 +1,208 @@
+//! What an agent can call in Aere: the names, inputs and words of its tools, and nothing that does what was asked.
+//!
+//! - [`Seat`] says which chat it is. [`Seat::tools`] is its list, [`Seat::instructions`] what its agent is told.
+//! - [`read`] turns a call into a [`Call`] with every limit checked, or into a [`Refusal`] the agent can act on.
+//! - [`answer`] has the words of every answer. [`Answer`] is written as the result of an MCP call.
+//! - [`skill`] has the texts of the skills that go with the tools.
+//!
+//! The words are those of the Mac app (`Agents/Projects/ProjectMCPTools.swift` and its neighbours in sskarz/aere-browser);
+//! the lists in `recorded/tools` were written by it, and the tests hold ours to the same bytes.
+//!
+//! # What the engine has to do
+//!
+//! - Give a connection the list of the seat it got first, and [`read`] each call against the seat as it is now.
+//! - Check what only it knows: whether the thread is there, how many run, how often this chat wrote, whether a path is
+//!   inside the chat's folders. A [`Call`] has none of that.
+//! - Hand in the time ("5m ago" is made from seconds), and a new [`Nonce`] from real chance for each answer: it is what
+//!   keeps a text from closing its own fence.
+//! - Log a [`Call`] or an [`Answer`] with `{:?}` only: that has the tool's name and no words.
+
+pub mod answer;
+mod call;
+mod seat;
+pub mod skill;
+mod text;
+mod tool;
+
+pub use answer::{Answer, Nonce};
+pub use call::{
+    ArtifactId, Call, Command, Content, Edit, Forward, MemoryFile, PersonQuestion, Planned, Start,
+    ThreadId, To, Workplace, read,
+};
+pub use seat::{Place, Role, Seat};
+pub use text::{Words, hides_text, single_line};
+pub use tool::{Name, OTHER_PROJECTS, ROUTING, Tool};
+
+use std::fmt;
+
+/// Why a call wasn't done, in words the agent can act on.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Refusal(pub String);
+
+impl Refusal {
+    pub(crate) fn new(words: impl Into<String>) -> Self {
+        Self(words.into())
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The agents a thread can run.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Agent {
+    Claude,
+    Codex,
+    Antigravity,
+    Copilot,
+    OpenCode,
+}
+
+impl Agent {
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Antigravity,
+        Self::Copilot,
+        Self::OpenCode,
+    ];
+
+    /// As a call names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
+            Self::Copilot => "copilot",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    /// As people know it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Copilot => "GitHub Copilot",
+            Self::OpenCode => "OpenCode",
+        }
+    }
+
+    /// By its name or one that agents use for it.
+    pub fn named(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claudecode" | "claude-code" | "cc" => Self::Claude,
+            "codex" => Self::Codex,
+            "antigravity" | "agy" | "gemini" => Self::Antigravity,
+            "copilot" | "github-copilot" => Self::Copilot,
+            "opencode" | "open-code" => Self::OpenCode,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ArtifactKind {
+    Page,
+    Doc,
+    Diagram,
+    Image,
+}
+
+impl ArtifactKind {
+    pub const ALL: [Self; 4] = [Self::Page, Self::Doc, Self::Diagram, Self::Image];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Doc => "doc",
+            Self::Diagram => "diagram",
+            Self::Image => "image",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        let name = name.trim();
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.name().eq_ignore_ascii_case(name))
+    }
+}
+
+/// Every limit an agent meets. "Characters" are counted as people count them, unless it says otherwise.
+pub mod limits {
+    /// Threads of a project at once.
+    pub const THREADS: usize = 6;
+    pub const THREAD_TITLE: usize = 60;
+    /// A message, a question to the coordinator, a report or a thread's task.
+    pub const MESSAGE: usize = 8_000;
+    /// Messages one agent sends in a minute.
+    pub const MESSAGES_A_MINUTE: usize = 3;
+    pub const REPORTS_A_MINUTE: usize = 3;
+    /// Messages between agents since the person last wrote.
+    pub const EXCHANGES: usize = 6;
+    /// Messages that wait for one chat.
+    pub const QUEUED: usize = 5;
+    /// Threads in one plan.
+    pub const PLANNED_THREADS: usize = 6;
+    /// Unicode scalars: the plan's card shows the whole task.
+    pub const PLANNED_TASK: usize = 1_000;
+    pub const PLANNED_TITLE: usize = 80;
+    /// Reports kept, and shown by one call.
+    pub const REPORTS: usize = 20;
+
+    /// Questions of one chat that wait for the person.
+    pub const QUESTIONS: usize = 3;
+    pub const QUESTION: usize = 1_000;
+    pub const QUESTION_HEADER: usize = 40;
+    pub const CHOICES: usize = 6;
+    pub const CHOICE: usize = 120;
+
+    /// Entries of one `read_thread`.
+    pub const READ_ENTRIES: usize = 40;
+    /// One entry of `read_thread`, or one message of `earlier_chat`.
+    pub const READ_ENTRY: usize = 1_500;
+    /// All of one `read_thread` or `earlier_chat`.
+    pub const READ: usize = 12_000;
+    pub const EARLIER_MESSAGES: usize = 30;
+    pub const EARLIER_HITS: usize = 12;
+
+    pub const ARTIFACT_TITLE: usize = 80;
+    pub const ARTIFACT_SUMMARY: usize = 200;
+    pub const ARTIFACT_NOTE: usize = 140;
+    /// Bytes.
+    pub const ARTIFACT_CONTENT: usize = 2_000_000;
+    pub const EDITS: usize = 50;
+    pub const LISTED_ARTIFACTS: usize = 50;
+    pub const READ_ARTIFACT: usize = 60_000;
+    pub const STATUS: usize = 100;
+    /// Seconds between two status lines of a thread.
+    pub const STATUS_EVERY: u64 = 10;
+
+    /// A note's file name.
+    pub const NOTE_NAME: usize = 64;
+    /// Bytes of one memory call's text. What a note or the index may have is less, and `aere-notes` holds them to it.
+    pub const NOTE_TEXT: usize = 100_000;
+    /// What the memory's index may have: lines, and bytes.
+    pub const INDEX_LINES: usize = 200;
+    pub const INDEX: usize = 25_000;
+    /// Bytes of the longest note that `view /memories` shows whole outside projects, and of all of those together.
+    pub const SHORT_NOTE: usize = 1_024;
+    pub const SHORT_NOTES: usize = 6_144;
+
+    /// Words to look for.
+    pub const QUERY: usize = 500;
+    /// Bytes of a file's or folder's path.
+    pub const PATH: usize = 4_096;
+    /// A project's name.
+    pub const PROJECT: usize = 200;
+    pub const LISTED_PROJECTS: usize = 40;
+    /// What a refusal says back of a call.
+    pub(crate) const ECHO: usize = 80;
+}

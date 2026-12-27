@@ -1,0 +1,859 @@
+//! A call read into a typed value. What an agent sends is untrusted, and most of what is wrong with it is a slip, so
+//! each refusal says what to do instead. Nothing is guessed: a field of the wrong kind is refused, not skipped.
+
+use std::fmt;
+
+use serde_json::{Map, Value};
+
+use crate::answer::{artifacts, memory as notes, threads};
+use crate::text::{Words, fits, hides_text, single_line};
+use crate::tool::Name;
+use crate::{Agent, ArtifactKind, Refusal, Role, Seat, limits};
+
+/// A thread of the project: "t2".
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ThreadId(pub u32);
+
+impl fmt::Display for ThreadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "t{}", self.0)
+    }
+}
+
+/// An artifact of the project, or of a chat outside projects: "a4".
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ArtifactId(pub u32);
+
+impl fmt::Display for ArtifactId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a{}", self.0)
+    }
+}
+
+/// What an agent asked for, within every limit that can be told from the call alone. Texts are trimmed and not empty, and
+/// those that a person or another agent sees hide nothing ([`hides_text`]).
+#[derive(Clone, Eq, PartialEq)]
+pub enum Call {
+    ListThreads,
+    ReadThread {
+        thread: ThreadId,
+        last: usize,
+    },
+    StartThread(Start),
+    MessageThread {
+        to: To,
+        /// Empty only with `forward`: then it is the coordinator's note.
+        text: String,
+        /// The person's latest message goes there as theirs.
+        forward: bool,
+    },
+    ReadReports {
+        last: usize,
+    },
+    ProposeThreads(Vec<Planned>),
+    ResolveThread {
+        thread: ThreadId,
+        /// The agent says that the person wants a thread at work stopped. Only the engine knows whether they can have.
+        stop: bool,
+    },
+    ReopenThread(ThreadId),
+    AskCoordinator {
+        question: String,
+    },
+    Report {
+        text: String,
+        done: bool,
+    },
+    AskPerson(PersonQuestion),
+    Memory(Command),
+    CreateArtifact {
+        title: String,
+        kind: ArtifactKind,
+        summary: String,
+        content: Content,
+        open: bool,
+    },
+    /// At least one of `content`, `title` and `summary` is there.
+    UpdateArtifact {
+        artifact: ArtifactId,
+        note: String,
+        content: Option<Content>,
+        title: Option<String>,
+        summary: Option<String>,
+    },
+    EditArtifact {
+        artifact: ArtifactId,
+        note: String,
+        /// None: the main one.
+        file: Option<String>,
+        edits: Vec<Edit>,
+    },
+    ListArtifacts {
+        last: usize,
+        /// "coordinator" or a thread's id, in lower case.
+        made_by: Option<String>,
+        words: Words,
+    },
+    ReadArtifact {
+        artifact: ArtifactId,
+        file: Option<String>,
+        /// None: the latest.
+        version: Option<usize>,
+    },
+    UpdateStatus {
+        text: String,
+    },
+    EarlierChat {
+        words: Words,
+        before: Option<usize>,
+        /// Show this one whole; the rest doesn't count then.
+        message: Option<usize>,
+    },
+}
+
+/// Only which tool: the words are the person's and the agents', and a log is no place for them.
+impl fmt::Debug for Call {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name().as_str())
+    }
+}
+
+impl Call {
+    pub fn name(&self) -> Name {
+        match self {
+            Self::ListThreads => Name::ListThreads,
+            Self::ReadThread { .. } => Name::ReadThread,
+            Self::StartThread(_) => Name::StartThread,
+            Self::MessageThread { .. } => Name::MessageThread,
+            Self::ReadReports { .. } => Name::ReadReports,
+            Self::ProposeThreads(_) => Name::ProposeThreads,
+            Self::ResolveThread { .. } | Self::ReopenThread(_) => Name::ResolveThread,
+            Self::AskCoordinator { .. } => Name::AskCoordinator,
+            Self::Report { .. } => Name::Report,
+            Self::AskPerson(_) => Name::AskPerson,
+            Self::Memory(_) => Name::Memory,
+            Self::CreateArtifact { .. } => Name::CreateArtifact,
+            Self::UpdateArtifact { .. } => Name::UpdateArtifact,
+            Self::EditArtifact { .. } => Name::EditArtifact,
+            Self::ListArtifacts { .. } => Name::ListArtifacts,
+            Self::ReadArtifact { .. } => Name::ReadArtifact,
+            Self::UpdateStatus { .. } => Name::UpdateStatus,
+            Self::EarlierChat { .. } => Name::EarlierChat,
+        }
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct Start {
+    pub agent: Agent,
+    /// None: named from the task.
+    pub title: Option<String>,
+    /// Empty when only the person's message is to go there.
+    pub task: String,
+    pub forward: Forward,
+    /// None: as each folder is set.
+    pub workplace: Option<Workplace>,
+}
+
+/// Whether a new thread gets the person's latest message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Forward {
+    /// It has to: refuse the call when there is none to forward.
+    Latest,
+    /// When there is one. Without one and without a task, the answer is [`threads::Problem::NeedsTask`].
+    IfThereIsOne,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Workplace {
+    OwnCopy,
+    ProjectFolder,
+}
+
+/// Who gets a message.
+#[derive(Clone, Eq, PartialEq)]
+pub enum To {
+    Thread(ThreadId),
+    /// The coordinator of the project with this name.
+    Project(String),
+}
+
+/// A thread of a plan, for the person to start.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Planned {
+    pub agent: Agent,
+    pub title: String,
+    pub task: String,
+}
+
+/// A question for the person's card.
+#[derive(Clone, Eq, PartialEq)]
+pub struct PersonQuestion {
+    pub question: String,
+    pub header: Option<String>,
+    /// None (an open question) or at least two.
+    pub options: Vec<String>,
+    pub multi_select: bool,
+}
+
+/// A command on the memory. The note's own rules (front matter, size, secrets) are for whoever keeps the notes.
+#[derive(Clone, Eq, PartialEq)]
+pub enum Command {
+    /// None: the index and the list of notes.
+    View(Option<MemoryFile>),
+    Create {
+        file: MemoryFile,
+        text: String,
+    },
+    Replace {
+        file: MemoryFile,
+        old: String,
+        new: String,
+    },
+    Delete(MemoryFile),
+}
+
+/// `MEMORY.md` or a note's file name: ASCII letters, digits, `-` and `_`, then `.md`. So it is no path to anywhere else.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct MemoryFile(String);
+
+impl MemoryFile {
+    pub const INDEX: &str = "MEMORY.md";
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_index(&self) -> bool {
+        self.0 == Self::INDEX
+    }
+
+    fn named(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case(Self::INDEX) {
+            return Some(Self(Self::INDEX.to_owned()));
+        }
+        let (stem, end) = name.split_at_checked(name.len().checked_sub(3)?)?;
+        let is_plain = |one: u8| one.is_ascii_alphanumeric() || one == b'-' || one == b'_';
+        let fits = name.len() <= limits::NOTE_NAME
+            && end.eq_ignore_ascii_case(".md")
+            && stem.starts_with(|first: char| first.is_ascii_alphanumeric())
+            && stem.bytes().all(is_plain);
+        fits.then(|| Self(name.to_owned()))
+    }
+}
+
+/// What an artifact is made from.
+#[derive(Clone, Eq, PartialEq)]
+pub enum Content {
+    Text(String),
+    /// As the agent wrote it: whoever reads the file checks that it is inside the chat's folders.
+    Path(String),
+}
+
+/// `old` has to be in the text exactly once.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Edit {
+    pub old: String,
+    pub new: String,
+}
+
+/// Reads a call of `name` with `arguments` from the agent of `seat`.
+pub fn read(seat: Seat, name: &str, arguments: Value) -> Result<Call, Refusal> {
+    let tool = seat.offered(name)?;
+    let mut given = Fields::new(tool.as_str(), arguments)?;
+    match tool {
+        Name::ListThreads => Ok(Call::ListThreads),
+        Name::ReadThread => Ok(Call::ReadThread {
+            thread: given.thread()?,
+            last: given.last(10, limits::READ_ENTRIES)?,
+        }),
+        Name::StartThread => start(&mut given).map(Call::StartThread),
+        Name::MessageThread => message(seat, &mut given),
+        Name::ReadReports => Ok(Call::ReadReports {
+            last: given.last(10, limits::REPORTS)?,
+        }),
+        Name::ProposeThreads => plan(&mut given).map(Call::ProposeThreads),
+        Name::ResolveThread => resolve(&mut given),
+        Name::AskCoordinator => Ok(Call::AskCoordinator {
+            question: given.needed_said("question", limits::MESSAGE)?,
+        }),
+        Name::Report => Ok(Call::Report {
+            text: given.needed_said("text", limits::MESSAGE)?,
+            done: given.flag("done")?,
+        }),
+        Name::AskPerson => question(&mut given).map(Call::AskPerson),
+        Name::Memory => memory(&mut given).map(Call::Memory),
+        Name::CreateArtifact => create(&mut given),
+        Name::UpdateArtifact => update(&mut given),
+        Name::EditArtifact => edit(&mut given),
+        Name::ListArtifacts => Ok(Call::ListArtifacts {
+            last: given.last(20, limits::LISTED_ARTIFACTS)?,
+            made_by: given
+                .line("made_by", limits::ECHO)?
+                .map(|by| by.to_lowercase()),
+            words: given.words()?,
+        }),
+        Name::ReadArtifact => Ok(Call::ReadArtifact {
+            artifact: given.artifact()?,
+            file: given.path("file")?,
+            version: given.number("version")?,
+        }),
+        Name::UpdateStatus => Ok(Call::UpdateStatus {
+            text: given.needed_line("text", limits::STATUS)?,
+        }),
+        Name::EarlierChat => Ok(Call::EarlierChat {
+            words: given.words()?,
+            before: given.number("before")?,
+            message: given.number("message")?,
+        }),
+    }
+}
+
+fn start(given: &mut Fields) -> Result<Start, Refusal> {
+    let start = Start {
+        agent: given.agent()?,
+        title: given.line("title", limits::THREAD_TITLE)?,
+        task: given.said("task", limits::MESSAGE)?.unwrap_or_default(),
+        forward: match given.pass_on()? {
+            Some(true) => Forward::Latest,
+            Some(false) => Forward::None,
+            None => Forward::IfThereIsOne,
+        },
+        workplace: match given.word("workplace")?.as_deref() {
+            None => None,
+            Some("own_copy") => Some(Workplace::OwnCopy),
+            Some("project_folder") => Some(Workplace::ProjectFolder),
+            Some(_) => {
+                return Err(Refusal::new(
+                    "workplace is own_copy or project_folder. Leave it out for each folder's own setting.",
+                ));
+            }
+        },
+    };
+    if start.task.is_empty() && start.forward == Forward::None {
+        return Err(threads::Problem::NeedsTask.into());
+    }
+    Ok(start)
+}
+
+fn message(seat: Seat, given: &mut Fields) -> Result<Call, Refusal> {
+    let is_coordinator = seat.role == Role::Coordinator;
+    let forward = given.pass_on()? == Some(true);
+    let project = given.line("project", limits::PROJECT)?;
+    if project.is_some() && !is_coordinator {
+        return Err(Refusal::new(
+            "Only the coordinator writes to another project. Ask it with ask_coordinator.",
+        ));
+    }
+    if forward && !is_coordinator {
+        return Err(Refusal::new(
+            "Only the coordinator forwards the person's messages.",
+        ));
+    }
+    if project.is_some() && forward {
+        return Err(Refusal::new(
+            "The person's messages aren't forwarded to other projects. Say what you need in text, without pass_on.",
+        ));
+    }
+    let text = given.said("text", limits::MESSAGE)?.unwrap_or_default();
+    if text.is_empty() && !forward {
+        return Err(Refusal::new(if is_coordinator && project.is_none() {
+            "message_thread needs text (or pass_on \"latest\")."
+        } else {
+            "message_thread needs text."
+        }));
+    }
+    let to = match project {
+        None => To::Thread(given.thread()?),
+        Some(_) if given.has("thread") => {
+            return Err(Refusal::new(
+                "Give thread or project, not both. Another project's coordinator hands things to its own threads.",
+            ));
+        }
+        Some(name) => To::Project(name),
+    };
+    Ok(Call::MessageThread { to, text, forward })
+}
+
+fn plan(given: &mut Fields) -> Result<Vec<Planned>, Refusal> {
+    let list = given.objects("threads")?;
+    if list.is_empty() {
+        return Err(Refusal::new(
+            "propose_threads needs threads: a list of {agent, title, task}.",
+        ));
+    }
+    if list.len() > limits::PLANNED_THREADS {
+        return Err(Refusal(format!(
+            "At most {} threads in one plan.",
+            limits::PLANNED_THREADS
+        )));
+    }
+    let planned = list.into_iter().map(|mut one| {
+        let agent = one.agent()?;
+        let title = one.line("title", limits::PLANNED_TITLE)?;
+        let task = one.said("task", limits::PLANNED_TASK)?;
+        // The card shows it whole, so it is counted in the smallest unit.
+        let task = task
+            .filter(|task| task.chars().count() <= limits::PLANNED_TASK)
+            .ok_or_else(|| {
+                Refusal(format!(
+                    "Each thread needs a task (at most {} characters in a plan).",
+                    limits::PLANNED_TASK
+                ))
+            })?;
+        Ok(Planned {
+            agent,
+            title: title.unwrap_or_else(|| single_line(&task, limits::PLANNED_TITLE)),
+            task,
+        })
+    });
+    planned.collect()
+}
+
+fn resolve(given: &mut Fields) -> Result<Call, Refusal> {
+    let thread = given.thread()?;
+    let stop = given.flag("stop")?;
+    if !given.flag("reopen")? {
+        return Ok(Call::ResolveThread { thread, stop });
+    }
+    if stop {
+        return Err(Refusal::new(
+            "Give reopen or stop, not both: reopen opens a resolved thread, stop ends one at work.",
+        ));
+    }
+    Ok(Call::ReopenThread(thread))
+}
+
+fn question(given: &mut Fields) -> Result<PersonQuestion, Refusal> {
+    let question = PersonQuestion {
+        question: given.needed_said("question", limits::QUESTION)?,
+        header: given.line("header", limits::QUESTION_HEADER)?,
+        options: given.options()?,
+        multi_select: given.flag("multi_select")?,
+    };
+    if question.options.len() == 1 {
+        return Err(Refusal::new(
+            "Give two or more choices, or none for an open question.",
+        ));
+    }
+    Ok(question)
+}
+
+fn memory(given: &mut Fields) -> Result<Command, Refusal> {
+    let command = given.word("command")?.unwrap_or_default();
+    if !["view", "create", "str_replace", "delete"].contains(&command.as_str()) {
+        return Err(Refusal::new(
+            "memory needs command: view, create, str_replace or delete.",
+        ));
+    }
+    let file = memory_file(given.path("path")?.as_deref().unwrap_or_default())?;
+    if command == "view" {
+        return Ok(Command::View(file));
+    }
+    let Some(file) = file else {
+        return Err(Refusal(format!(
+            "{command} works on one note: give path /memories/<note>.md."
+        )));
+    };
+    let most = limits::NOTE_TEXT;
+    match command.as_str() {
+        "create" => match given.exact("file_text", most)? {
+            Some(text) if !text.trim().is_empty() => Ok(Command::Create { file, text }),
+            _ => Err(Refusal(format!(
+                "create needs file_text: the whole note, starting with\n{}",
+                notes::PROJECT_EXAMPLE
+            ))),
+        },
+        "str_replace" => match given.exact("old_str", most)? {
+            Some(old) if !old.is_empty() => Ok(Command::Replace {
+                file,
+                old,
+                new: given.exact("new_str", most)?.unwrap_or_default(),
+            }),
+            _ => Err(Refusal::new("str_replace needs old_str and new_str.")),
+        },
+        _ => Ok(Command::Delete(file)),
+    }
+}
+
+/// `/memories`, `/memories/<note>.md`, or the note's bare file name.
+fn memory_file(path: &str) -> Result<Option<MemoryFile>, Refusal> {
+    let path = path.trim_matches('/');
+    if ["", ".", "memories"].contains(&path) {
+        return Ok(None);
+    }
+    let name = path.strip_prefix("memories/").unwrap_or(path);
+    if name.contains(['/', '\\']) {
+        return Err(Refusal::new(
+            "Notes sit right in /memories, with no folders: use /memories/<name>.md.",
+        ));
+    }
+    MemoryFile::named(name).map(Some).ok_or_else(|| {
+        Refusal(format!(
+            "A note's file name is letters, digits, - or _ and ends in .md (at most {} characters), like \
+             /memories/release-flow.md.",
+            limits::NOTE_NAME
+        ))
+    })
+}
+
+fn create(given: &mut Fields) -> Result<Call, Refusal> {
+    let title = given.needed_line("title", limits::ARTIFACT_TITLE)?;
+    let kind = given.word("kind")?.as_deref().and_then(ArtifactKind::named);
+    let Some(kind) = kind else {
+        return Err(Refusal::new("kind must be page, doc, diagram or image."));
+    };
+    let Some(content) = given.content()? else {
+        return Err(Refusal::new(
+            "Give content (the text) or path (a file or folder in your working folder).",
+        ));
+    };
+    if kind == ArtifactKind::Image && matches!(content, Content::Text(_)) {
+        return Err(Refusal::new(
+            "An image needs path (a PNG, JPEG, WebP or GIF file), not content.",
+        ));
+    }
+    Ok(Call::CreateArtifact {
+        title,
+        kind,
+        summary: given
+            .line("summary", limits::ARTIFACT_SUMMARY)?
+            .unwrap_or_default(),
+        content,
+        open: given.flag("open")?,
+    })
+}
+
+fn update(given: &mut Fields) -> Result<Call, Refusal> {
+    let artifact = given.artifact()?;
+    let note = given.note()?;
+    let content = given.content()?;
+    let title = given.line("title", limits::ARTIFACT_TITLE)?;
+    let summary = given.line("summary", limits::ARTIFACT_SUMMARY)?;
+    if content.is_none() && title.is_none() && summary.is_none() {
+        return Err(Refusal::new(
+            "Give content, path, or a new title or summary.",
+        ));
+    }
+    Ok(Call::UpdateArtifact {
+        artifact,
+        note,
+        content,
+        title,
+        summary,
+    })
+}
+
+fn edit(given: &mut Fields) -> Result<Call, Refusal> {
+    let artifact = given.artifact()?;
+    let note = given.note()?;
+    let list = given.objects("edits")?;
+    if list.is_empty() || list.len() > limits::EDITS {
+        return Err(Refusal(format!("Give 1 to {} edits.", limits::EDITS)));
+    }
+    let mut left = limits::ARTIFACT_CONTENT;
+    let mut edits = Vec::with_capacity(list.len());
+    for (index, mut one) in list.into_iter().enumerate() {
+        let old = one.exact("old_text", left)?.filter(|old| !old.is_empty());
+        let new = one.exact("new_text", left)?;
+        let (Some(old), Some(new)) = (old, new) else {
+            return Err(Refusal(format!(
+                "Edit {}: needs old_text and new_text.",
+                index + 1
+            )));
+        };
+        // All of them together are no more than an artifact.
+        left = left.saturating_sub(old.len() + new.len());
+        edits.push(Edit { old, new });
+    }
+    Ok(Call::EditArtifact {
+        artifact,
+        note,
+        file: given.path("file")?,
+        edits,
+    })
+}
+
+/// The fields of a call, or of one thing in a list of it. Agents fill in fields they don't need, so `null` and blank text are
+/// as good as nothing. A field Aere doesn't know is left alone.
+struct Fields {
+    tool: &'static str,
+    values: Map<String, Value>,
+}
+
+impl Fields {
+    fn new(tool: &'static str, arguments: Value) -> Result<Self, Refusal> {
+        let values = match arguments {
+            Value::Null => Map::new(),
+            Value::Object(values) => values,
+            _ => return Err(Refusal(format!("{tool} takes an object of named fields."))),
+        };
+        Ok(Self { tool, values })
+    }
+
+    fn take(&mut self, key: &str) -> Option<Value> {
+        self.values.remove(key).filter(|value| !value.is_null())
+    }
+
+    fn has(&self, key: &str) -> bool {
+        let is_blank = |value: &Value| match value {
+            Value::Null => true,
+            Value::String(text) => text.trim().is_empty(),
+            _ => false,
+        };
+        self.values.get(key).is_some_and(|value| !is_blank(value))
+    }
+
+    fn is_not(&self, key: &str, what: &str) -> Refusal {
+        Refusal(format!("{}: {key} must be {what}.", self.tool))
+    }
+
+    fn needs(&self, key: &str) -> Refusal {
+        Refusal(format!("{} needs {key}.", self.tool))
+    }
+
+    /// Word for word, at most `most` bytes.
+    fn exact(&mut self, key: &str, most: usize) -> Result<Option<String>, Refusal> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(Value::String(text)) if text.len() <= most => Ok(Some(text)),
+            Some(Value::String(_)) => Err(Refusal(format!(
+                "{}: {key} is too long (at most {most} bytes).",
+                self.tool
+            ))),
+            Some(_) => Err(self.is_not(key, "text")),
+        }
+    }
+
+    /// Text that isn't blank, of any length, without the blanks around it.
+    fn text(&mut self, key: &str) -> Result<Option<String>, Refusal> {
+        let text = self.exact(key, usize::MAX)?;
+        Ok(text
+            .map(|text| match text.trim() {
+                trimmed if trimmed.len() == text.len() => text,
+                trimmed => trimmed.to_owned(),
+            })
+            .filter(|text| !text.is_empty()))
+    }
+
+    /// Words for a person or another agent, in one or more lines, at most `limit` characters.
+    fn said(&mut self, key: &str, limit: usize) -> Result<Option<String>, Refusal> {
+        let Some(text) = self.text(key)? else {
+            return Ok(None);
+        };
+        if !fits(&text, limit) {
+            return Err(Refusal(format!(
+                "{}: {key} is too long (at most {limit} characters).",
+                self.tool
+            )));
+        }
+        self.shows(key, text.replace("\r\n", "\n")).map(Some)
+    }
+
+    fn needed_said(&mut self, key: &str, limit: usize) -> Result<String, Refusal> {
+        self.said(key, limit)?.ok_or_else(|| self.needs(key))
+    }
+
+    /// The same on one line, cut when it is longer than `limit`.
+    fn line(&mut self, key: &str, limit: usize) -> Result<Option<String>, Refusal> {
+        let Some(text) = self.text(key)? else {
+            return Ok(None);
+        };
+        // What is cut off is seen by nobody, hidden or not.
+        let head = crate::text::prefix(&text, limit.saturating_mul(4)).replace("\r\n", "\n");
+        let line = single_line(&self.shows(key, head)?, limit);
+        Ok(Some(line).filter(|line| !line.is_empty()))
+    }
+
+    fn needed_line(&mut self, key: &str, limit: usize) -> Result<String, Refusal> {
+        self.line(key, limit)?.ok_or_else(|| self.needs(key))
+    }
+
+    /// A person can't agree to, or warn of, what they can't see.
+    fn shows(&self, key: &str, text: String) -> Result<String, Refusal> {
+        if hides_text(&text) {
+            return Err(Refusal(format!(
+                "{}: {key} has characters that don't show. Write it in plain text.",
+                self.tool
+            )));
+        }
+        Ok(text)
+    }
+
+    /// One of a few words, in lower case.
+    fn word(&mut self, key: &str) -> Result<Option<String>, Refusal> {
+        let word = self.text(key)?;
+        Ok(word.map(|word| single_line(&word, limits::ECHO).to_ascii_lowercase()))
+    }
+
+    /// A path, or a file's name, as the agent wrote it. Nothing else is checked of it here.
+    fn path(&mut self, key: &str) -> Result<Option<String>, Refusal> {
+        let path = self.text(key)?;
+        match path {
+            Some(path) if path.len() > limits::PATH || path.contains(char::is_control) => {
+                Err(self.is_not(key, "a file's path"))
+            }
+            path => Ok(path),
+        }
+    }
+
+    fn words(&mut self) -> Result<Words, Refusal> {
+        let query = self.text("query")?.unwrap_or_default();
+        if !fits(&query, limits::QUERY) {
+            return Err(Refusal(format!(
+                "{}: query is too long (at most {} characters).",
+                self.tool,
+                limits::QUERY
+            )));
+        }
+        Ok(Words::new(&query))
+    }
+
+    fn flag(&mut self, key: &str) -> Result<bool, Refusal> {
+        match self.take(key) {
+            None => Ok(false),
+            Some(Value::Bool(flag)) => Ok(flag),
+            Some(_) => Err(self.is_not(key, "true or false")),
+        }
+    }
+
+    /// Anything below 0 is 0, and what is too big for a number here is the biggest one.
+    fn number(&mut self, key: &str) -> Result<Option<usize>, Refusal> {
+        match self.take(key) {
+            None => Ok(None),
+            Some(Value::Number(number)) => Ok(Some(match number.as_u64() {
+                Some(number) => usize::try_from(number).unwrap_or(usize::MAX),
+                // Below 0, a fraction, or huge: `as` stops at the ends.
+                None => number.as_f64().unwrap_or_default() as usize,
+            })),
+            Some(_) => Err(self.is_not(key, "a number")),
+        }
+    }
+
+    /// How many of the last ones to show.
+    fn last(&mut self, usual: usize, most: usize) -> Result<usize, Refusal> {
+        Ok(self.number("last")?.unwrap_or(usual).clamp(1, most))
+    }
+
+    fn agent(&mut self) -> Result<Agent, Refusal> {
+        let agent = self.word("agent")?.as_deref().and_then(Agent::named);
+        agent.ok_or_else(|| {
+            let names = Agent::ALL.map(Agent::name).join(", ");
+            Refusal(format!("{} needs agent: one of {names}.", self.tool))
+        })
+    }
+
+    /// `pass_on`: true for "latest", false for "none".
+    fn pass_on(&mut self) -> Result<Option<bool>, Refusal> {
+        match self.word("pass_on")?.as_deref() {
+            None => Ok(None),
+            Some("latest") => Ok(Some(true)),
+            Some("none") => Ok(Some(false)),
+            Some(_) => Err(Refusal::new(
+                "pass_on is \"latest\" (forward the person's latest message) or \"none\".",
+            )),
+        }
+    }
+
+    fn thread(&mut self) -> Result<ThreadId, Refusal> {
+        let Some(id) = self.word("thread")? else {
+            return Err(Refusal(format!("{} needs thread (e.g. t2).", self.tool)));
+        };
+        numbered(&id, 't')
+            .map(ThreadId)
+            .ok_or_else(|| threads::Problem::NoSuchThread.into())
+    }
+
+    fn artifact(&mut self) -> Result<ArtifactId, Refusal> {
+        let Some(id) = self.word("artifact")? else {
+            return Err(Refusal::new(
+                "Give artifact: its id, like a4 (list_artifacts shows them).",
+            ));
+        };
+        numbered(&id, 'a')
+            .map(ArtifactId)
+            .ok_or_else(|| artifacts::Problem::NoSuchArtifact(id).into())
+    }
+
+    fn note(&mut self) -> Result<String, Refusal> {
+        self.line("note", limits::ARTIFACT_NOTE)?.ok_or_else(|| {
+            Refusal(format!(
+                "{} needs a short note saying what changed.",
+                self.tool
+            ))
+        })
+    }
+
+    fn content(&mut self) -> Result<Option<Content>, Refusal> {
+        match (self.has("content"), self.has("path")) {
+            (true, true) => Err(Refusal::new("Give content or path, not both.")),
+            (_, true) => Ok(self.path("path")?.map(Content::Path)),
+            (true, _) => match self.exact("content", usize::MAX)? {
+                Some(text) if text.len() > limits::ARTIFACT_CONTENT => Err(Refusal::new(
+                    "content is longer than the 2 MB limit; save it to a file and pass path instead.",
+                )),
+                text => Ok(text.map(Content::Text)),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn options(&mut self) -> Result<Vec<String>, Refusal> {
+        let list = match self.take("options") {
+            None => return Ok(Vec::new()),
+            Some(Value::Array(list)) => list,
+            Some(_) => return Err(self.is_not("options", "a list of texts")),
+        };
+        let too_much = || {
+            Refusal(format!(
+                "At most {} choices, each at most {} characters.",
+                limits::CHOICES,
+                limits::CHOICE
+            ))
+        };
+        let mut options = Vec::new();
+        for one in list {
+            let Value::String(text) = one else {
+                return Err(self.is_not("options", "a list of texts"));
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if options.len() == limits::CHOICES || !fits(text, limits::CHOICE) {
+                return Err(too_much());
+            }
+            options.push(self.shows("options", text.replace("\r\n", "\n"))?);
+        }
+        Ok(options)
+    }
+
+    fn objects(&mut self, key: &str) -> Result<Vec<Self>, Refusal> {
+        let list = match self.take(key) {
+            None => return Ok(Vec::new()),
+            Some(Value::Array(list)) => list,
+            Some(_) => return Err(self.is_not(key, "a list of objects")),
+        };
+        let mut objects = Vec::with_capacity(list.len());
+        for one in list {
+            let Value::Object(values) = one else {
+                return Err(self.is_not(key, "a list of objects"));
+            };
+            objects.push(Self {
+                tool: self.tool,
+                values,
+            });
+        }
+        Ok(objects)
+    }
+}
+
+/// The number of "t2", "2" or " T2 ". The first one is 1.
+fn numbered(id: &str, letter: char) -> Option<u32> {
+    let digits = id.strip_prefix(letter).unwrap_or(id);
+    if !digits.bytes().all(|one| one.is_ascii_digit()) {
+        return None; // (`parse` takes "+2")
+    }
+    digits.parse().ok().filter(|number| *number > 0)
+}
