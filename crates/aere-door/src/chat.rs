@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use aere_wire::{Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool};
 use loft_protocol::{
-    Delta, Event, Item, ItemBody, ItemStatus, NoticeLevel, QueuedMessage, RuntimeRequest, Snapshot,
-    Thread, ThreadStatus, Turn, TurnStatus,
+    Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
+    RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus,
 };
 use uuid::Uuid;
 
@@ -219,6 +219,8 @@ impl LiveChat {
             ("resting", ASLEEP.to_owned())
         };
         let ask = asks.first().map(|ask| ask.ask(self.step_of(ask)));
+        // The person's. Of an agent's the app would say that they wrote it.
+        let theirs = || self.queue.iter().filter(|one| one.from.is_none());
         ChatState {
             title: title(thread),
             agent: thread.harness.to_string(),
@@ -228,8 +230,8 @@ impl LiveChat {
             line,
             turn_seconds: running.map(|turn| (now_ms - turn.started_at_ms).max(0) as f64 / 1_000.0),
             turn: running.map(|turn| turn.started_at_ms - REFERENCE_MS),
-            waiting: self.queue.iter().map(|one| one.text.clone()).collect(),
-            held: (!self.queue.is_empty()).then(|| {
+            waiting: theirs().map(|one| one.text.clone()).collect(),
+            held: theirs().next().is_some().then(|| {
                 let held = |one: &QueuedMessage| {
                     Some(Held {
                         id: i64::try_from(one.id).ok()?,
@@ -237,7 +239,7 @@ impl LiveChat {
                         files: None,
                     })
                 };
-                self.queue.iter().map(held).collect()
+                theirs().map(held).collect()
             }),
             ask,
             asks_more: asks.len().saturating_sub(1) as i64,
@@ -330,8 +332,13 @@ fn place(item: &Item) -> i64 {
 fn entry(item: &Item) -> Entry {
     let new = |kind: &str, text: &str| Entry::new(place(item), kind, text);
     match &item.body {
-        ItemBody::UserMessage { text, attachments } => {
+        ItemBody::UserMessage {
+            text,
+            attachments,
+            from,
+        } => {
             let mut entry = new("user", text);
+            entry.from = from.as_ref().map(written_by);
             if !attachments.is_empty() {
                 let names = attachments.iter().map(|file| one_line(&file.name, 200));
                 entry.files = Some(names.collect());
@@ -353,6 +360,8 @@ fn entry(item: &Item) -> Entry {
             entry.is_problem = Some(true);
             entry
         }
+        // Its buttons are the coordinator's chat's, which a device doesn't have yet.
+        ItemBody::Card { words, .. } => new("notice", words),
         ItemBody::ContextSummary { .. } => new("notice", "Goes on from an earlier chat"),
         ItemBody::Handoff { to_harness, .. } => {
             let name = agent_name(to_harness.as_str());
@@ -361,6 +370,26 @@ fn entry(item: &Item) -> Entry {
         ItemBody::ToolCall { .. } | ItemBody::Reasoning { .. } => {
             steps::activity(place(item), &[item])
         }
+    }
+}
+
+/// Who wrote a message that the person didn't.
+fn written_by(from: &MessageFrom) -> String {
+    match from {
+        // What it said with it, the person never wrote.
+        MessageFrom::Forwarded { note: Some(note) } => format!(
+            "you, passed on by the coordinator, which adds: {}",
+            one_line(note, 400)
+        ),
+        MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
+        MessageFrom::Updates => Entry::THREAD_UPDATES.into(),
+        MessageFrom::Answer => Entry::CARD_ANSWERS.into(),
+        MessageFrom::Coordinator => "the coordinator".into(),
+        MessageFrom::Thread { number } => format!("thread t{number}"),
+        MessageFrom::OtherProject { name } => {
+            format!("the coordinator of {}", one_line(name, 200))
+        }
+        MessageFrom::Automation => "an agent's automation".into(),
     }
 }
 

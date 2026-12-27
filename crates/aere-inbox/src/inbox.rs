@@ -21,6 +21,8 @@ pub const BATCH: Duration = Duration::from_secs(20);
 pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(2 * 60);
 /// Messages to the coordinator with nothing from the person between them, so that it and its threads don't go on for ever.
 pub const MAX_WITHOUT_PERSON: u32 = 6;
+/// Threads that a coordinator starts with nothing from the person between them: each costs them something.
+pub const MAX_STARTS_WITHOUT_PERSON: u32 = 24;
 /// Kept while nobody has written to the coordinator. More than that: the oldest go.
 pub const MAX_CARDS: usize = 60;
 /// An absence shorter than this needs no line.
@@ -310,7 +312,7 @@ impl fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Unshown {
     chat: Chat,
     request: Id,
@@ -318,7 +320,7 @@ struct Unshown {
 }
 
 /// Everything that outlives a restart.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Kept {
     name: String,
     is_muted: bool,
@@ -326,6 +328,9 @@ struct Kept {
     has_chat: bool,
     /// Messages to the coordinator since the person last wrote.
     told: u32,
+    /// Threads that the coordinator started since then.
+    #[serde(default)]
+    started: u32,
     /// Of the newest step.
     number: u64,
     #[serde(serialize_with = "without_secrets")]
@@ -364,6 +369,8 @@ impl Do {
     }
 }
 
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 struct Away {
     since: Duration,
     news: VecDeque<(Id, News)>,
@@ -375,6 +382,19 @@ struct Away {
 
 /// Where ids and the marks around threads' words come from: random bytes that nobody can guess.
 pub type Chance = Box<dyn FnMut() -> [u8; 16] + Send>;
+
+/// An inbox as it was: [`Inbox::undo`].
+pub struct Before {
+    kept: Kept,
+    is_unsaved: bool,
+    is_free: bool,
+    is_chat_on_screen: bool,
+    away: Option<Away>,
+    forwards: Forwards,
+    asked_at: BTreeMap<Chat, Vec<Duration>>,
+    last_artifact: Option<(Id, ArtifactCard)>,
+    away_line: Option<Id>,
+}
 
 /// The inbox of one project's coordinator. The crate's page says how to use it.
 pub struct Inbox {
@@ -423,10 +443,13 @@ impl Inbox {
 
     /// Reads back what [`Inbox::to_save`] gave. `done`: the number of the last step that was done. The programs of all agents ended
     /// meanwhile, so what they were doing is over. A message that waited for its turn is the engine's to send again.
+    /// `again`: threads that get the message of their last turn again, because their agents had done nothing about it. Nothing
+    /// is said of that turn: the one that follows is it.
     pub fn open(
         now: Duration,
         saved: &[u8],
         done: u64,
+        again: &[Id],
         chance: Chance,
     ) -> Result<Self, Unreadable> {
         if saved.len() > MAX_SAVED_BYTES {
@@ -456,6 +479,10 @@ impl Inbox {
         );
         let threads: Vec<Id> = inbox.kept.threads.keys().copied().collect();
         for thread in threads {
+            if again.contains(&thread) {
+                inbox.begins_again(thread);
+                continue;
+            }
             let is_cut_off = inbox.kept.threads[&thread].turn == Turn::Running;
             let why = is_cut_off.then(|| "Aere restarted while it worked.".to_owned());
             inbox.program_ended(now, thread, why);
@@ -470,6 +497,50 @@ impl Inbox {
         }
         // Nothing in it can fail to be written: every key is text.
         serde_json::to_vec(&self.kept).ok()
+    }
+
+    /// The inbox as it is now, to go back to when what it hears next turns out not to have happened.
+    pub fn before(&self) -> Before {
+        Before {
+            kept: self.kept.clone(),
+            is_unsaved: self.is_unsaved,
+            is_free: self.is_free,
+            is_chat_on_screen: self.is_chat_on_screen,
+            away: self.away.clone(),
+            forwards: self.forwards.clone(),
+            asked_at: self.asked_at.clone(),
+            last_artifact: self.last_artifact.clone(),
+            away_line: self.away_line,
+        }
+    }
+
+    /// Forgets all it heard since [`Inbox::before`]. Only while nothing of it was written down.
+    pub fn undo(&mut self, before: Before) {
+        let Before {
+            kept,
+            is_unsaved,
+            is_free,
+            is_chat_on_screen,
+            away,
+            forwards,
+            asked_at,
+            last_artifact,
+            away_line,
+        } = before;
+        self.kept = kept;
+        self.is_unsaved = is_unsaved;
+        self.is_free = is_free;
+        self.is_chat_on_screen = is_chat_on_screen;
+        self.away = away;
+        self.forwards = forwards;
+        self.asked_at = asked_at;
+        self.last_artifact = last_artifact;
+        self.away_line = away_line;
+    }
+
+    /// Whether the coordinator may start one more thread before the person writes.
+    pub fn may_start(&self) -> bool {
+        self.kept.started < MAX_STARTS_WITHOUT_PERSON
     }
 
     /// The next thing to do. `None` also while there is something to save: only what is written down may be done.
@@ -694,6 +765,7 @@ impl Inbox {
     fn person_wrote(&mut self, chat: Chat) {
         self.is_unsaved = true;
         self.kept.told = 0;
+        self.kept.started = 0;
         match chat {
             Chat::Thread(thread) => self.forwards.wrote_to(thread),
             Chat::Coordinator => {
@@ -1021,6 +1093,9 @@ impl Inbox {
             thread.about = about;
             return;
         }
+        if about.origin == note::Origin::Coordinator {
+            self.kept.started = self.kept.started.saturating_add(1);
+        }
         let kind = CardKind::ThreadStarted {
             thread: id,
             label: format!("t{}", about.number),
@@ -1120,6 +1195,18 @@ impl Inbox {
         }
     }
 
+    fn begins_again(&mut self, id: Id) {
+        if let Some(thread) = self.kept.threads.get_mut(&id) {
+            thread.program_ended();
+            let chat = Chat::Thread(id);
+            // One that waits for the person still does.
+            self.drop_asks(
+                |of, _, holds_turn| of == chat && holds_turn,
+                &Settled::ThreadEnded,
+            );
+        }
+    }
+
     fn program_ended(&mut self, now: Duration, id: Id, failed: Option<String>) {
         let Some(thread) = self.kept.threads.get_mut(&id) else {
             return;
@@ -1130,18 +1217,15 @@ impl Inbox {
                 let had_work = thread.turn != Turn::None || thread.hold.is_some();
                 thread.program_ended();
                 thread.has_failed = true;
-                self.drop_asks(|of, _, _| of == chat, &Settled::ThreadEnded);
                 (TurnEnd::Failed(why), had_work.then_some(Left::Nothing))
             }
-            None => {
-                let left = thread.rested();
-                self.drop_asks(
-                    |of, _, holds_turn| of == chat && holds_turn,
-                    &Settled::ThreadEnded,
-                );
-                (TurnEnd::Finished, left)
-            }
+            None => (TurnEnd::Finished, thread.rested()),
         };
+        // What it doesn't wait for can still be answered.
+        self.drop_asks(
+            |of, _, holds_turn| of == chat && holds_turn,
+            &Settled::ThreadEnded,
+        );
         if let Some(left) = left {
             self.thread_is_done(now, id, how, left, false);
         }
@@ -1593,4 +1677,91 @@ fn is_within(text: &str, characters: usize) -> bool {
     text.len() <= characters
         || text.len() <= characters.saturating_mul(12)
             && text.graphemes(true).nth(characters).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Origin;
+    use aere_wire::Question;
+
+    /// All that [`Inbox::undo`] puts back.
+    fn seen(inbox: &Inbox) -> String {
+        let kept = serde_json::to_string(&inbox.kept).unwrap();
+        let last = inbox.last_artifact.as_ref().map(|(id, _)| id);
+        let rest = (
+            (inbox.is_unsaved, inbox.is_free, inbox.is_chat_on_screen),
+            (&inbox.away, inbox.away_line, last),
+            (&inbox.forwards, &inbox.asked_at),
+        );
+        format!("{kept} {rest:?}")
+    }
+
+    #[test]
+    fn undo_puts_everything_back() {
+        let (thread, now) = (Id::new(), Duration::from_secs(1_000));
+        let plan = Id::new();
+        let artifact = |version| Event::Artifact {
+            thread,
+            card: ArtifactCard {
+                state: "updated".into(),
+                artifact: Some(plan),
+                handle: "a1".into(),
+                title: "Plan".into(),
+                kind: None,
+                version,
+                by: "t1".into(),
+                is_from_thread: true,
+                note: String::new(),
+                is_storage_full: false,
+            },
+        };
+        let mut last = 0_u8;
+        let chance = move || {
+            last += 1;
+            [last; 16]
+        };
+        let mut inbox = Inbox::new("Shop", 0, Box::new(chance));
+        let about = About {
+            number: 1,
+            title: "Plan".into(),
+            agent: "claude".into(),
+            agent_name: "Claude Code".into(),
+            origin: Origin::Coordinator,
+        };
+        inbox.hear(now, Event::ThreadStarted { thread, about });
+        for (nth, event) in [
+            Event::PersonWrote(Chat::Coordinator),
+            Event::CoordinatorFree,
+            Event::OnScreen {
+                chat: Chat::Coordinator,
+                is: true,
+            },
+            Event::PersonWrote(Chat::Thread(thread)),
+            artifact(1),
+            Event::ThreadWrote,
+            Event::Left,
+            artifact(2),
+            Event::Asked {
+                chat: Chat::Thread(thread),
+                request: Id::new(),
+                wants: Wants::Question(Question::new("Which?", vec![])),
+                holds_turn: true,
+            },
+            Event::CameBack,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (was, before) = (seen(&inbox), inbox.before());
+            // Long enough for an absence to be one.
+            let now = now + Duration::from_secs(4_000) * nth as u32;
+            inbox.hear(now, event);
+            assert_ne!(seen(&inbox), was, "{nth}");
+            let after = inbox.before();
+            inbox.undo(before);
+            assert_eq!(seen(&inbox), was, "{nth}");
+            inbox.undo(after);
+        }
+    }
 }

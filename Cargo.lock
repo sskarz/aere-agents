@@ -5430,6 +5430,9 @@ name = "loft-core"
 version = "0.0.13"
 dependencies = [
  "aere-chrome",
+ "aere-inbox",
+ "aere-tools",
+ "aere-wire",
  "anyhow",
  "base64 0.22.1",
  "bytes",

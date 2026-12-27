@@ -332,6 +332,9 @@ where
         }
     }
 
+    // While one of theirs is connected the person isn't away.
+    let _here = agent.is_none().then(|| core.app_here());
+
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut registered = Registered {

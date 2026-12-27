@@ -115,6 +115,11 @@ pub fn repo_root(dir: &Path) -> Option<PathBuf> {
     (!root.is_empty()).then(|| PathBuf::from(root))
 }
 
+/// Whether there is something that a worktree could start from.
+pub fn has_commits(dir: &Path) -> bool {
+    head(dir).is_some()
+}
+
 fn head(dir: &Path) -> Option<String> {
     run(git(dir).args(["rev-parse", "--verify", "-q", "HEAD"]))
         .ok()

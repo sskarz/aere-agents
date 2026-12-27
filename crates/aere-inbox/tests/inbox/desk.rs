@@ -174,9 +174,14 @@ impl Desk {
 
     /// The engine was killed and starts again. The computer may have been off for long, and the clock begins anew.
     pub fn restart(&mut self) {
+        self.restart_with(&[]);
+    }
+
+    /// `again`: threads that are given their last message again.
+    pub fn restart_with(&mut self, again: &[Id]) {
         self.now = Duration::from_secs(1);
         let from = self.done + 1_000_000;
-        self.inbox = Inbox::open(self.now, &self.saved, self.done, chance(from))
+        self.inbox = Inbox::open(self.now, &self.saved, self.done, again, chance(from))
             .expect("the engine wrote it itself");
         self.work();
     }

@@ -135,7 +135,11 @@ impl Run {
     fn restart(&mut self) {
         self.restarts += 1;
         self.world = self.written.clone();
-        self.world.cut_off += std::mem::take(&mut self.world.running).len();
+        // Some are given their message again, and nothing is said of them.
+        let running = std::mem::take(&mut self.world.running);
+        let (again, cut_off): (Vec<Id>, Vec<Id>) =
+            running.into_iter().partition(|_| self.random.below(3) == 0);
+        self.world.cut_off += cut_off.len();
         self.world.in_background.clear();
         self.disk.is_busy = false;
         self.now = Duration::from_secs(u64::from(self.random.below(100)));
@@ -143,6 +147,7 @@ impl Run {
             self.now,
             &self.disk.inbox,
             self.disk.done,
+            &again,
             chance(self.restarts),
         )
         .expect("the engine wrote it itself");

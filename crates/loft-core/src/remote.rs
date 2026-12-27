@@ -590,6 +590,9 @@ impl Core {
             Request::Ping
             | Request::CreateChat { .. }
             | Request::CreateThread { .. }
+            | Request::OpenCoordinator { .. }
+            | Request::PressCard { .. }
+            | Request::SetThreadResolved { .. }
             | Request::Dequeue { .. }
             | Request::MoveQueued { .. }
             | Request::SendQueued { .. }
@@ -755,6 +758,11 @@ impl Core {
                 } else {
                     Err(terminals_off())
                 }
+            }
+
+            // An agent's, with its key.
+            Request::AgentTools | Request::AgentToolCall { .. } => {
+                Err(forbidden("An agent's own tools"))
             }
 
             // A view is a page that can reach nothing: it comes with the
@@ -1944,6 +1952,7 @@ mod tests {
                         mime: "video/quicktime".into(),
                         path: attached_clip.to_string_lossy().into_owned(),
                     }],
+                    from: None,
                 },
             ),
             make_item(

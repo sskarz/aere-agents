@@ -18,8 +18,8 @@ use crate::sites::Wanted;
 use crate::{Core, CoreResult};
 use loft_protocol::{
     Automation, AutomationId, AutomationSpec, DeviceApp, DeviceId, DeviceInfo, DevicePlatform,
-    DeviceSetting, ErrorBody, ErrorCode, ForkKind, MAX_AGENT_FRAME_LEN, PermissionMode, Request,
-    Response, Schedule, SecretString, Thread, ThreadId, thread_ref,
+    DeviceSetting, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, PermissionMode, Request, Response,
+    Schedule, SecretString, Thread, ThreadId, thread_ref,
 };
 use std::sync::{Arc, Mutex, PoisonError};
 use subtle::ConstantTimeEq as _;
@@ -31,7 +31,7 @@ const MAX_IN_FLIGHT: usize = 64;
 const MAX_CONNECTIONS: usize = 64;
 /// Bytes of answers that may wait for them to read, all together.
 pub const MAX_UNREAD: usize = 64 * 1024 * 1024;
-/// The longest prompt or message an agent may write to another, in bytes.
+/// The longest prompt an agent may write for an automation, in bytes.
 const MAX_PROMPT: usize = 256 * 1024;
 /// The longest name of an automation of an agent's, in characters: the
 /// person reads it whole on the card that asks them.
@@ -49,9 +49,6 @@ pub struct AgentPass {
     connections: Arc<Semaphore>,
     unread: Arc<Semaphore>,
     unheard: Arc<Semaphore>,
-    /// Held while a thread is started, so that how many run is counted
-    /// before the next one.
-    starting: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AgentPass {
@@ -64,7 +61,6 @@ impl AgentPass {
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             unread: Arc::new(Semaphore::new(MAX_UNREAD)),
             unheard: Arc::new(Semaphore::new(MAX_AGENT_FRAME_LEN)),
-            starting: Arc::default(),
         }
     }
 
@@ -237,7 +233,6 @@ impl Core {
             return Err(over());
         }
         let me = agent.thread();
-        let mut _starting = None;
         match &mut req {
             // Its own thread: the browser and devices it uses there, what it
             // shows there, a secret it asks the person for there.
@@ -279,63 +274,18 @@ impl Core {
             | Request::DeleteSecret { .. }
             | Request::Ping => {}
 
-            // Threads: reading those it may read (`agent_limits`).
-            Request::ListThreads { from, .. }
-            | Request::ReadThread { from, .. }
-            | Request::GetDiff { from, .. }
-            | Request::ThreadOutcome { from, .. } => as_own(me, from)?,
-            // Starting others in its project (or as a chat), and working
-            // with those.
-            Request::SpawnThread {
-                from,
-                prompt,
-                model,
-                effort,
-                ..
+            // Other threads: reading those it may read (`agent_limits`). It
+            // starts them and writes to them with its project's own tools.
+            Request::ReadThread { from, .. } => as_own(me, from)?,
+            Request::GetDiff {
+                thread_id, from, ..
             } => {
-                own(me, from)?;
-                short([&*model, &*effort])?;
-                written_by_an_agent(prompt)?;
-                _starting = Some(agent.starting.lock().await);
+                self.called_by_number(me, thread_id)?;
+                as_own(me, from)?;
             }
-            Request::Steer {
-                thread_id,
-                text,
-                attachments,
-            } => {
-                // First, as it may wait: what is looked at below holds.
-                _starting = Some(agent.starting.lock().await);
-                let child = self.spawned_by(me, thread_id)?.ok_or_else(|| {
-                    ErrorBody::new(
-                        ErrorCode::Forbidden,
-                        "an agent writes only to threads it started",
-                    )
-                })?;
-                // The person may have given it more since.
-                let mode = self.mode_or_default(&child.harness, child.permission_mode);
-                self.check_agent_grants(me, mode, "the thread it writes to")?;
-                // A path would have the daemon read the file for it.
-                if !attachments.is_empty() {
-                    return Err(not_an_agents("Attaching files"));
-                }
-                written_by_an_agent(text)?;
-                if !crate::forks::is_busy(&child) {
-                    self.check_running_children(me)?;
-                }
-            }
-            Request::Interrupt { thread_id } => {
-                if self.spawned_by(me, thread_id)?.is_none() {
-                    self.check_agent_reads(me, thread_id)?;
-                    let title = self.load_thread(thread_id)?.title;
-                    self.ask(
-                        agent,
-                        format!("stop the thread {}", quoted(&title, MAX_NAME)),
-                        "The agent asked to stop another thread's running turn, one it \
-                         didn't start."
-                            .into(),
-                    )
-                    .await?;
-                }
+            Request::ThreadOutcome { thread_id, from } => {
+                own(me, thread_id)?;
+                as_own(me, from)?;
             }
 
             // Its project's automations. Each change is asked about.
@@ -355,6 +305,14 @@ impl Core {
                 self.ask_about_automation(agent, id, "run now").await?;
             }
 
+            // A project's own tools (`project_tools`): each says there what it
+            // may do.
+            Request::AgentTools => return self.agent_tools(me),
+            Request::AgentToolCall { name, arguments } => {
+                let arguments = std::mem::take(arguments);
+                return self.agent_tool_call(agent, name, arguments).await;
+            }
+
             // Which agents it can start (`answer_for_agent`).
             Request::ProbeHarness { .. } => {}
             Request::ListModels { refresh, .. } => *refresh = false,
@@ -363,6 +321,7 @@ impl Core {
             // handed to them, a project's commands.
             Request::RespondRequest { .. }
             | Request::SubmitSecret { .. }
+            | Request::PressCard { .. }
             | Request::AllowCommands { .. }
             | Request::PageHandoffDone { .. } => return Err(not_an_agents("Answering a question")),
 
@@ -402,8 +361,14 @@ impl Core {
             Request::Shutdown { .. } => return Err(not_an_agents("Stopping the app")),
 
             // Speaking as the person, and what they do to threads.
-            Request::CreateChat { .. }
+            Request::SpawnThread { .. }
+            | Request::ListThreads { .. }
+            | Request::Steer { .. }
+            | Request::Interrupt { .. }
+            | Request::CreateChat { .. }
             | Request::CreateThread { .. }
+            | Request::OpenCoordinator { .. }
+            | Request::SetThreadResolved { .. }
             | Request::SendMessage { .. }
             | Request::Enqueue { .. }
             | Request::Dequeue { .. }
@@ -514,14 +479,21 @@ impl Core {
         if agent.is_over() { Err(over()) } else { Ok(()) }
     }
 
-    /// Thread `id`, if `me`'s agent started it.
-    fn spawned_by(&self, me: &ThreadId, id: &ThreadId) -> CoreResult<Option<Thread>> {
-        let thread = self.with_store(|s| s.thread(id))?;
-        Ok(thread.filter(|t| {
-            t.parent
-                .as_ref()
-                .is_some_and(|p| p.kind == ForkKind::Spawned && &p.thread_id == me)
-        }))
+    /// "t2", as the agents of a project call its threads, is that thread's id.
+    fn called_by_number(&self, me: &ThreadId, id: &mut ThreadId) -> CoreResult<()> {
+        let number = id.as_str().strip_prefix('t').and_then(|n| n.parse().ok());
+        let Some(number) = number else {
+            return Ok(());
+        };
+        let project = self.load_thread(me)?.project_id;
+        let threads = self.with_store(|s| s.threads())?;
+        if let Some(thread) = threads
+            .into_iter()
+            .find(|t| t.project_id == project && t.number() == Some(number))
+        {
+            *id = thread.id;
+        }
+        Ok(())
     }
 
     /// Automation `id`, if `me`'s agent may know of it.

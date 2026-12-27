@@ -657,3 +657,46 @@ fn with_less_motion_cue_still_shows_what_goes_on(cx: &mut TestAppContext) {
     app.plays(3_000);
     assert!(app.cue().2 != works, "he didn't look up");
 }
+
+#[gpui::test]
+fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    let mut helper = thread("helper");
+    helper.title = "Look it up".into();
+    let role = json!({"kind": "thread", "number": 3, "started_by": "coordinator"});
+    helper.role = Some(serde_json::from_value(role).unwrap());
+    let mut told = chat("chat", 3);
+    let Snapshot::Thread { items, .. } = &mut told else {
+        unreachable!()
+    };
+    items[0].body = ItemBody::UserMessage {
+        text: "It is there. ".repeat(50),
+        attachments: vec![],
+        from: Some(loft_protocol::MessageFrom::Thread { number: 3 }),
+    };
+    app.store.update(app.cx, |store, cx| {
+        store.workspace.threads.extend([thread("chat"), helper]);
+        let state = store.ensure_thread(&id("chat"), cx);
+        state.update(cx, |state, cx| state.apply_snapshot(told, cx));
+    });
+    app.opens("chat");
+
+    let left = gpui::MouseButton::Left;
+    let none = gpui::Modifiers::default();
+    let height = |app: &mut Shown| app.cx.debug_bounds("news").expect("it shows").size.height;
+    let folded = height(&mut app);
+    let words = app.cx.debug_bounds("news").unwrap().center();
+    app.cx.simulate_mouse_down(words, left, none);
+    app.cx.simulate_mouse_up(words, left, none);
+    app.draws();
+    assert!(height(&mut app) > folded * 1.5);
+
+    let name = app.cx.debug_bounds("news from").unwrap().center();
+    app.cx.simulate_mouse_down(name, left, none);
+    app.cx.simulate_mouse_up(name, left, none);
+    app.draws();
+    let shown = app
+        .store
+        .read_with(app.cx, |store, _| store.selected.clone());
+    assert_eq!(shown, Some(id("helper")));
+}

@@ -3,6 +3,8 @@
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
 
+use crate::agent_limits::rank;
+use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
 use loft_harness::{
     Brought, HandoffContext, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
@@ -11,8 +13,8 @@ use loft_harness::{
 use loft_protocol::{
     AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
     HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LimitStop,
-    PermissionMode, QueuedMessage, RequestId, RequestKind, RequestStatus, Response, RuntimeRequest,
-    Thread, ThreadStatus, Turn, TurnId, TurnStatus,
+    MessageFrom, PermissionMode, QueuedMessage, RequestId, RequestKind, RequestStatus, Response,
+    RuntimeRequest, StartedBy, Thread, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -25,7 +27,72 @@ pub(crate) type Reply = oneshot::Sender<CoreResult<Response>>;
 /// What is done with the person's answer to an agent's ask.
 pub(crate) type Decided = Box<dyn FnOnce(DecisionKind) + Send>;
 
+/// A message on its way to an agent.
+#[derive(Clone, Default)]
+pub(crate) struct Outgoing {
+    pub text: String,
+    pub attachments: Vec<AttachmentRef>,
+    /// Who wrote it, when that wasn't the person.
+    pub from: Option<MessageFrom>,
+    /// The mode of the agent that wrote it: it starts nothing in a thread
+    /// that has more.
+    pub most: Option<PermissionMode>,
+}
+
+impl Outgoing {
+    /// The person's own.
+    pub(crate) fn typed(text: String, attachments: Vec<AttachmentRef>) -> Self {
+        Self {
+            text,
+            attachments,
+            ..Self::default()
+        }
+    }
+
+    /// As its agent gets it: who wrote it, if that wasn't the person.
+    fn prompt(&self) -> String {
+        projects::delivered(self.from.as_ref(), &self.text)
+    }
+}
+
+impl From<QueuedMessage> for Outgoing {
+    fn from(message: QueuedMessage) -> Self {
+        Self {
+            text: message.text,
+            attachments: message.attachments,
+            from: message.from,
+            most: message.most,
+        }
+    }
+}
+
+fn too_much() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Forbidden,
+        "the thread has more permissions than the agent that wrote",
+    )
+}
+
+/// How a turn ended, all but the thread as it is then.
+struct UnwrittenEnd {
+    events: Vec<Event>,
+    finished: Option<Turn>,
+    is_completed: bool,
+}
+
+/// What is written down together with a message's turn.
+#[derive(Default)]
+struct With {
+    /// The step of its project's inbox that this does.
+    step: Option<StepDone>,
+    /// The message was in the queue, and isn't any more.
+    left_queue: bool,
+    also: Vec<Event>,
+}
+
 pub(crate) enum ThreadCmd {
+    /// Try again to write down that a turn ended.
+    WriteEnd,
     /// The agent asks to do something that deletes or lasts beyond its
     /// turn (`Core::ask_agent`): ask the person; `decided` gets their
     /// answer, one of `options`, before anything else happens in the thread
@@ -38,13 +105,53 @@ pub(crate) enum ThreadCmd {
         decided: Decided,
     },
     SendMessage {
-        text: String,
-        attachments: Vec<AttachmentRef>,
+        message: Outgoing,
         reply: Reply,
     },
     Steer {
-        text: String,
-        attachments: Vec<AttachmentRef>,
+        message: Outgoing,
+        reply: Reply,
+    },
+    /// A message the person didn't write themselves: now if the thread is
+    /// free, else in its queue (`Response::Json`: `{"waits": bool}`).
+    Deliver {
+        message: Outgoing,
+        room: Room,
+        step: Option<StepDone>,
+        reply: Reply,
+    },
+    /// Send what waits in the queue, if nothing runs.
+    Kick {
+        reply: Reply,
+    },
+    /// Put a card at the end of the chat, or in place of the one with `id`.
+    PutCard {
+        id: ItemId,
+        body: ItemBody,
+        step: StepDone,
+        reply: Reply,
+    },
+    /// The agent is about to do something with a project's tool.
+    Acts {
+        reply: Reply,
+    },
+    /// A thread that these cards are about was deleted.
+    ClearCards {
+        ids: Vec<ItemId>,
+    },
+    /// Nothing is left for a project's thread to do, or something is after
+    /// all. `stop`: also if it is at work.
+    Resolve {
+        resolved: bool,
+        stop: bool,
+        /// The coordinator asks for it: only so many of its threads are open.
+        by_agent: bool,
+        step: Option<StepDone>,
+        reply: Reply,
+    },
+    /// The agent asks the person something that doesn't hold up its turn.
+    AskPerson {
+        question: loft_protocol::Question,
         reply: Reply,
     },
     Interrupt {
@@ -53,8 +160,7 @@ pub(crate) enum ThreadCmd {
     /// Hold a message until the running turn completes (see
     /// `Request::Enqueue`).
     Enqueue {
-        text: String,
-        attachments: Vec<AttachmentRef>,
+        message: Outgoing,
         reply: Reply,
     },
     Dequeue {
@@ -76,7 +182,10 @@ pub(crate) enum ThreadCmd {
         reply: Reply,
     },
     /// Internal: the usage limit that stopped this thread has reset.
-    LimitReset,
+    LimitReset {
+        /// When it was to reset: another limit may have come since.
+        at: i64,
+    },
     /// The agent's `show_ui` call, as its bridge saw it: answer with the
     /// item that holds it (`{ item_id }`). `make`: if the harness reported
     /// no call of its own (it ran inside some other tool), add an item for
@@ -100,6 +209,7 @@ pub(crate) enum ThreadCmd {
         decision: DecisionKind,
         /// Answers to a question, or feedback on a plan.
         answer: Option<loft_protocol::RequestReply>,
+        step: Option<StepDone>,
         /// The person answered on another machine: a yes counts this once.
         is_elsewhere: bool,
         reply: Reply,
@@ -162,6 +272,10 @@ pub(crate) enum ThreadCmd {
         files: usize,
         reply: Reply,
     },
+    /// Write down what couldn't be so far, before its actor may go.
+    Settle {
+        reply: oneshot::Sender<CoreResult<Response>>,
+    },
     Shutdown {
         done: oneshot::Sender<()>,
     },
@@ -199,6 +313,50 @@ pub(crate) enum ThreadCmd {
     },
 }
 
+/// Where a message that isn't the person's may go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    /// Only to a chat that is free.
+    Now,
+    /// Into the queue too, while fewer than so many wait there.
+    Queue(usize),
+}
+
+impl ThreadCmd {
+    /// It may begin a turn, so the agent's session has to be of the harness
+    /// the thread is set to, and its environment has to be known.
+    fn begins_a_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::SendMessage { .. }
+                | Self::Steer { .. }
+                | Self::Enqueue { .. }
+                | Self::Deliver { .. }
+                | Self::Kick { .. }
+                | Self::Respond { .. }
+                | Self::AgentInfo { .. }
+                | Self::SendQueued { .. }
+                | Self::LimitReset { .. }
+        )
+    }
+
+    fn refuse(self, err: ErrorBody) {
+        match self {
+            Self::SendMessage { reply, .. }
+            | Self::Steer { reply, .. }
+            | Self::Enqueue { reply, .. }
+            | Self::Deliver { reply, .. }
+            | Self::Kick { reply }
+            | Self::Respond { reply, .. }
+            | Self::AgentInfo { reply, .. }
+            | Self::SendQueued { reply, .. } => {
+                let _ = reply.send(Err(err));
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) type ThreadHandle = mpsc::UnboundedSender<ThreadCmd>;
 
 pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
@@ -214,6 +372,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         limit_hit: None,
         resumed: false,
         send_next: false,
+        unwritten_end: None,
+        limit_tries: 0,
         suggest_after: None,
         self_tx: tx.downgrade(),
         pending_start: None,
@@ -237,6 +397,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         subagents: HashMap::new(),
         requests: HashMap::new(),
         setup_asked: None,
+        setup_runs: None,
         files_found: None,
         files_asked: None,
         files_answered: None,
@@ -245,6 +406,8 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         secret_asked: HashMap::new(),
         handovers: 0,
         dirty: HashSet::new(),
+        resolves_after: false,
+        is_persons: true,
         given_title: None,
         named: false,
         unprompted: false,
@@ -268,11 +431,15 @@ struct ThreadActor {
     resumed: bool,
     /// A turn completed with messages queued: send the first.
     send_next: bool,
+    unwritten_end: Option<UnwrittenEnd>,
+    /// How often carrying on after the limit's reset didn't work.
+    limit_tries: u32,
     /// The turn an agent was asked to suggest a next message after; any
     /// newer turn makes the answer moot.
     suggest_after: Option<TurnId>,
     self_tx: mpsc::WeakUnboundedSender<ThreadCmd>,
     /// Prompt waiting for the "before" checkpoint before it is sent.
+    /// As its agent gets it.
     pending_start: Option<(String, Vec<AttachmentRef>)>,
     /// The user's message, held while the conversation is compacted first
     /// (it had sat idle): it goes out, in the same turn, once that's done.
@@ -319,6 +486,8 @@ struct ThreadActor {
     /// The project's worktree setup command, asked about before it runs:
     /// the request asking, and the command.
     setup_asked: Option<(RequestId, String)>,
+    /// It runs: the row that says so, the command, and what ends it.
+    setup_runs: Option<(ItemId, String, tokio::task::JoinSet<()>)>,
     /// What the project's own files bring for this agent in this folder, as
     /// it was found just now ([`Self::find_files`]).
     files_found: Option<(HarnessId, String, Vec<Brought>)>,
@@ -349,6 +518,10 @@ struct ThreadActor {
     handovers: usize,
     /// Streaming items whose live text hasn't been snapshotted yet.
     dirty: HashSet<ItemId>,
+    /// It was stopped to be resolved: that comes with the end of the turn.
+    resolves_after: bool,
+    /// The running turn's message is the person's own.
+    is_persons: bool,
     /// The title the thread got by itself (its first message's line, or the
     /// agent's own name for it). The agent may change it as long as the
     /// thread still has it; a name from the person stays.
@@ -385,6 +558,9 @@ impl ThreadActor {
                     Some(ThreadCmd::Shutdown { done }) => {
                         self.agent_asked.clear();
                         self.secret_asked.clear();
+                        if let Err(err) = self.write_end() {
+                            tracing::warn!(thread = %self.thread.id, err = %err.message, "write the end of a turn");
+                        }
                         // The thread may be going too: nothing to say in it.
                         self.holds = false;
                         self.stop_session().await;
@@ -407,55 +583,31 @@ impl ThreadActor {
                             && self.session_harness.as_ref() != Some(&self.thread.harness)
                             && self.turn.is_none()
                             && self.pending_start.is_none()
-                            && matches!(
-                                cmd,
-                                ThreadCmd::SendMessage { .. }
-                                    | ThreadCmd::AgentInfo { .. }
-                                    | ThreadCmd::SendQueued { .. }
-                                    | ThreadCmd::LimitReset
-                            )
+                            && cmd.begins_a_turn()
                         {
                             if !self.thread.waiting_on.is_empty() {
                                 let err = ErrorBody::new(
                                     ErrorCode::Conflict,
                                     "Wait for background work to finish before switching agents.",
                                 );
-                                match cmd {
-                                    ThreadCmd::SendMessage { reply, .. }
-                                    | ThreadCmd::AgentInfo { reply, .. }
-                                    | ThreadCmd::SendQueued { reply, .. } => {
-                                        let _ = reply.send(Err(err));
-                                    }
-                                    ThreadCmd::LimitReset => {}
-                                    _ => {}
-                                }
+                                cmd.refuse(err);
                                 continue;
                             }
                             self.stop_session().await;
                         }
-                        if self.session.is_none()
-                            && matches!(
-                                cmd,
-                                ThreadCmd::SendMessage { .. }
-                                    | ThreadCmd::Steer { .. }
-                                    | ThreadCmd::Enqueue { .. }
-                                    | ThreadCmd::AgentInfo { .. }
-                                    | ThreadCmd::SendQueued { .. }
-                                    | ThreadCmd::LimitReset
-                            )
-                        {
+                        if self.session.is_none() && cmd.begins_a_turn() {
                             let _ = self.core.env_async().await;
                         }
-                        if matches!(
-                            cmd,
-                            ThreadCmd::SendMessage { .. }
-                                | ThreadCmd::Steer { .. }
-                                | ThreadCmd::Enqueue { .. }
-                                | ThreadCmd::AgentInfo { .. }
-                                | ThreadCmd::SendQueued { .. }
-                                | ThreadCmd::LimitReset
-                                | ThreadCmd::Checkpoint { before: true, .. }
-                        ) {
+                        let may_start = match &cmd {
+                            ThreadCmd::Checkpoint { before, .. } => *before,
+                            // An answer to the agent's own question is its
+                            // next message.
+                            ThreadCmd::Respond { request_id, .. } => {
+                                matches!(self.asked_person(request_id), Ok(Some(_)))
+                            }
+                            cmd => cmd.begins_a_turn(),
+                        };
+                        if may_start {
                             self.find_files().await;
                         }
                         self.on_command(cmd);
@@ -561,26 +713,65 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.submit_secret(request_id, value));
             }
-            ThreadCmd::SendMessage {
-                text,
-                attachments,
-                reply,
-            } => {
-                let _ = reply.send(self.send_message(text, attachments));
+            ThreadCmd::SendMessage { message, reply } => {
+                let _ = reply.send(self.send(message, With::default()));
             }
-            ThreadCmd::Steer {
-                text,
-                attachments,
-                reply,
-            } => {
-                let _ = reply.send(self.steer(text, attachments));
+            ThreadCmd::Steer { message, reply } => {
+                let _ = reply.send(self.steer(message, false));
             }
-            ThreadCmd::Enqueue {
-                text,
-                attachments,
+            ThreadCmd::Enqueue { message, reply } => {
+                let _ = reply.send(self.enqueue(message));
+            }
+            ThreadCmd::Deliver {
+                message,
+                room,
+                step,
                 reply,
             } => {
-                let _ = reply.send(self.enqueue(text, attachments));
+                let _ = reply.send(self.deliver(message, room, step));
+            }
+            ThreadCmd::Kick { reply } => {
+                self.holds_others();
+                let is_busy = self.turn.is_some() || self.queue.is_empty();
+                let res = if is_busy {
+                    Ok(Response::Ok)
+                } else {
+                    self.send_first_queued()
+                };
+                let _ = reply.send(res);
+            }
+            ThreadCmd::PutCard {
+                id,
+                body,
+                step,
+                reply,
+            } => {
+                let _ = reply.send(self.put_card(id, body, step));
+            }
+            ThreadCmd::Acts { reply } => {
+                let _ = reply.send(self.write_down_that_it_acts());
+            }
+            ThreadCmd::ClearCards { ids } => {
+                if let Err(err) = self.clear_cards(&ids) {
+                    tracing::warn!(?err, "clear the cards about a deleted thread");
+                }
+            }
+            ThreadCmd::Resolve {
+                resolved,
+                stop,
+                by_agent,
+                step,
+                reply,
+            } => {
+                let core = self.core.clone();
+                let room = (by_agent && !resolved).then(|| core.room_for(&self.thread));
+                let _ = reply.send(match room.transpose() {
+                    Ok(_room) => self.resolve(resolved, stop, step),
+                    Err(err) => Err(err),
+                });
+            }
+            ThreadCmd::AskPerson { question, reply } => {
+                let _ = reply.send(self.ask_person(question));
             }
             ThreadCmd::Dequeue { id, reply } => {
                 self.queue.retain(|m| m.id != id);
@@ -600,22 +791,11 @@ impl ThreadActor {
             ThreadCmd::ResumeAtReset { on, reply } => {
                 let _ = reply.send(self.resume_at_reset(on));
             }
-            ThreadCmd::LimitReset => self.on_limit_reset(),
-            ThreadCmd::Interrupt { reply } if self.pending_start.is_some() => {
-                // The prompt never reached the agent; just end the turn.
-                self.pending_start = None;
-                if self.setup_asked.take().is_some() {
-                    let _ =
-                        self.resolve_request(Self::SETUP_REQUEST, Some(DecisionKind::DenyAndStop));
+            ThreadCmd::LimitReset { at } => self.on_limit_reset(at),
+            ThreadCmd::WriteEnd => {
+                if self.write_end().is_err() {
+                    self.write_end_later();
                 }
-                if self.files_asked.take().is_some() {
-                    let _ =
-                        self.resolve_request(Self::FILES_REQUEST, Some(DecisionKind::DenyAndStop));
-                }
-                let res = self
-                    .finish_turn(TurnStatus::Interrupted, None, None)
-                    .map(|_| Response::Ok);
-                let _ = reply.send(res);
             }
             ThreadCmd::Checkpoint {
                 turn_id,
@@ -681,14 +861,7 @@ impl ThreadActor {
                 let _ = reply.send(self.show_view(title, html, make));
             }
             ThreadCmd::Interrupt { reply } => {
-                let res = match (&self.session, &self.turn) {
-                    (Some(s), Some(_)) => {
-                        let _ = s.commands.send(SessionCommand::Interrupt);
-                        Ok(Response::Ok)
-                    }
-                    _ => Err(ErrorBody::new(ErrorCode::Conflict, "no running turn")),
-                };
-                let _ = reply.send(res);
+                let _ = reply.send(self.interrupt());
             }
             ThreadCmd::AgentInfo { kind, reply } => {
                 // Starts the agent if it isn't running (it answers at once),
@@ -762,10 +935,11 @@ impl ThreadActor {
                 request_id,
                 decision,
                 answer,
+                step,
                 is_elsewhere,
                 reply,
             } => {
-                let _ = reply.send(self.respond(request_id, decision, answer, is_elsewhere));
+                let _ = reply.send(self.respond(request_id, decision, answer, step, is_elsewhere));
             }
             ThreadCmd::SetPermissionMode { mode, reply } => {
                 let matches = self.session_matches_harness();
@@ -803,6 +977,7 @@ impl ThreadActor {
                     self.thread.permission_mode = previous;
                 } else {
                     self.core.sites_narrowed(&self.thread.id);
+                    self.holds_others();
                     if restart {
                         self.restart_session = true;
                     } else if matches && let Some(s) = &self.session {
@@ -905,6 +1080,9 @@ impl ThreadActor {
                 };
                 let _ = reply.send(res);
             }
+            ThreadCmd::Settle { reply } => {
+                let _ = reply.send(self.write_end().map(|()| Response::Ok));
+            }
             ThreadCmd::Shutdown { .. } => unreachable!("handled in run loop"),
         }
     }
@@ -913,26 +1091,139 @@ impl ThreadActor {
 
     /// Tell the store and whoever watches the thread what the queue is now.
     fn save_queue(&self) -> CoreResult<()> {
-        self.core
-            .commit(vec![Event::QueueUpdated {
-                thread_id: self.thread.id.clone(),
-                queue: self.queue.clone(),
-            }])
-            .map(|_| ())
+        self.core.commit(vec![self.queue_now()]).map(|_| ())
     }
 
-    fn enqueue(&mut self, text: String, attachments: Vec<AttachmentRef>) -> CoreResult<Response> {
-        // Nothing to wait for (the turn ended as this was on its way).
-        if self.turn.is_none() && self.queue.is_empty() {
-            return self.send_message(text, attachments);
+    fn queue_now(&self) -> Event {
+        let mut queue = self.queue.clone();
+        for message in &mut queue {
+            message.is_held = self.is_too_much(message.most);
         }
-        self.queue.push(QueuedMessage {
+        Event::QueueUpdated {
+            thread_id: self.thread.id.clone(),
+            queue,
+        }
+    }
+
+    /// The thread may have other permissions now: say which messages that
+    /// holds, and have what it doesn't any more sent.
+    fn holds_others(&mut self) {
+        let held: Vec<bool> = (self.queue.iter())
+            .map(|m| self.is_too_much(m.most))
+            .collect();
+        if held.iter().eq(self.queue.iter().map(|m| &m.is_held)) {
+            return;
+        }
+        if let Err(err) = self.save_queue() {
+            // Seen again the next time.
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "save the queue");
+            return;
+        }
+        let mut is_released = false;
+        for (message, is_held) in self.queue.iter_mut().zip(held) {
+            is_released |= message.is_held && !is_held;
+            message.is_held = is_held;
+        }
+        // Not where the queue waits for the person anyway.
+        if is_released
+            && self.turn.is_none()
+            && self.queue.iter().all(|m| m.from.is_some())
+            && self.core.ended_well(&self.thread.id)
+        {
+            self.core.start_later(&self.thread.id);
+        }
+    }
+
+    /// No message is in line that may go.
+    fn is_clear(&self) -> bool {
+        self.queue.iter().all(|m| self.is_too_much(m.most))
+    }
+
+    fn queued(&self, message: Outgoing) -> QueuedMessage {
+        QueuedMessage {
             id: self.core.next_queued_id(),
-            text,
-            attachments,
+            text: message.text,
+            attachments: message.attachments,
             queued_at_ms: now_ms(),
-        });
-        self.save_queue().map(|_| Response::Ok)
+            from: message.from,
+            most: message.most,
+            is_held: false,
+        }
+    }
+
+    fn enqueue(&mut self, message: Outgoing) -> CoreResult<Response> {
+        // Nothing to wait for (the turn ended as this was on its way).
+        if self.turn.is_none() && self.is_clear() {
+            return self.send(message, With::default());
+        }
+        let message = self.queued(message);
+        self.queue.push(message);
+        if let Err(err) = self.save_queue() {
+            self.queue.pop();
+            return Err(err);
+        }
+        Ok(Response::Ok)
+    }
+
+    /// A message from the app or another agent. It never goes into a turn
+    /// that runs, and never past what the person left waiting.
+    fn deliver(
+        &mut self,
+        message: Outgoing,
+        room: Room,
+        step: Option<StepDone>,
+    ) -> CoreResult<Response> {
+        let waits = |waits: bool| {
+            Ok(Response::Json {
+                value: serde_json::json!({ "waits": waits }),
+            })
+        };
+        if self.is_too_much(message.most) {
+            return Err(too_much());
+        }
+        // How the last turn ended says what comes now.
+        self.write_end()?;
+        let core = self.core.clone();
+        // Counted before it opens this one again.
+        let _room = (self.turn.is_none() && self.thread.is_resolved())
+            .then(|| core.room_for(&self.thread))
+            .transpose()?;
+        // What the person stopped goes on when they write.
+        let is_stopped = core.is_stopped_coordinator(&self.thread.id);
+        if self.turn.is_none() && self.is_clear() && !is_stopped {
+            let with = With {
+                step,
+                ..With::default()
+            };
+            self.send(message, with)?;
+            return waits(false);
+        }
+        if !matches!(room, Room::Queue(most) if self.queue.len() < most) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "too many messages wait for this thread",
+            ));
+        }
+        let message = self.queued(message);
+        self.queue.push(message);
+        if let Err(err) = self.core.commit_step(vec![self.queue_now()], step) {
+            self.queue.pop();
+            return Err(err);
+        }
+        // What agents wrote waited for a turn that ended badly: this one
+        // starts it again. (What the person wrote waits for the person.)
+        if self.turn.is_none() && !is_stopped && self.queue.iter().all(|m| m.from.is_some()) {
+            self.send_next_queued();
+            return waits(!self.is_clear());
+        }
+        waits(true)
+    }
+
+    /// Whether this thread has more permissions than `most`.
+    fn is_too_much(&self, most: Option<PermissionMode>) -> bool {
+        let mode = self.thread.permission_mode;
+        let mode = self.core.mode_or_default(&self.thread.harness, mode);
+        most.is_some_and(|most| rank(mode) > rank(most))
     }
 
     /// A queued message, now: into the running turn if there is one (it
@@ -944,18 +1235,49 @@ impl ThreadActor {
                 "that message is no longer queued",
             ));
         };
+        // The person sends it, whatever this thread may do.
+        let most = self.queue[index].most.take();
+        let sent = self.send_from_queue(index);
+        if sent.is_err()
+            && let Some(message) = self.queue.iter_mut().find(|m| m.id == id)
+        {
+            message.most = most;
+        }
+        sent
+    }
+
+    /// Off the queue and to the agent, in one stroke: stopped in between,
+    /// the message is in one place, not in both or none.
+    fn send_from_queue(&mut self, index: usize) -> CoreResult<Response> {
         let message = self.queue.remove(index);
         let sent = if self.turn.is_some() {
-            self.steer(message.text.clone(), message.attachments.clone())
+            self.steer(message.clone().into(), true)
         } else {
-            self.send_message(message.text.clone(), message.attachments.clone())
+            let with = With {
+                left_queue: true,
+                ..With::default()
+            };
+            self.send(message.clone().into(), with)
         };
         if sent.is_err() {
             self.queue.insert(index, message);
-            return sent;
         }
-        self.save_queue()?;
         sent
+    }
+
+    /// The first that may go. One that an agent wrote before the person gave
+    /// this thread more than that agent has waits for the person, as do all
+    /// that agents wrote to a coordinator the person stopped.
+    fn send_first_queued(&mut self) -> CoreResult<Response> {
+        self.write_end()?;
+        let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
+        let is_persons = |m: &QueuedMessage| matches!(m.from, None | Some(MessageFrom::Answer));
+        let may_go =
+            |m: &QueuedMessage| !self.is_too_much(m.most) && (!is_stopped || is_persons(m));
+        match self.queue.iter().position(may_go) {
+            Some(first) => self.send_from_queue(first),
+            None => Ok(Response::Ok),
+        }
     }
 
     /// A turn completed: the first message in line starts the next one.
@@ -965,18 +1287,222 @@ impl ThreadActor {
         if self.turn.is_some() || self.queue.is_empty() {
             return;
         }
-        let next = self.queue.remove(0);
-        match self.send_message(next.text.clone(), next.attachments.clone()) {
-            Ok(_) => {
-                if let Err(err) = self.save_queue() {
-                    tracing::error!(thread = %self.thread.id, err = %err.message, "save queue");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(thread = %self.thread.id, err = %err.message, "queued message not sent");
-                self.queue.insert(0, next);
+        if let Err(err) = self.send_first_queued() {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "queued message not sent");
+            // The person sends their own again.
+            if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
+                self.core.start_later(&self.thread.id);
             }
         }
+    }
+
+    // -- a project's chats --------------------------------------------------
+
+    fn set_resolved(&mut self, to: bool) {
+        if let Some(ThreadRole::Thread { resolved, .. }) = &mut self.thread.role {
+            *resolved = to;
+        }
+    }
+
+    /// Its program ends with it, and starts again with the next message.
+    fn resolve(
+        &mut self,
+        resolved: bool,
+        stop: bool,
+        step: Option<StepDone>,
+    ) -> CoreResult<Response> {
+        if self.thread.number().is_none() {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "only a project's threads are resolved",
+            ));
+        }
+        let is_at_work = self.turn.is_some() || !self.thread.waiting_on.is_empty();
+        if resolved && !stop && (is_at_work || !self.queue.is_empty()) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "the thread is still at work: stop it first",
+            ));
+        }
+        if resolved && self.turn.is_some() {
+            self.resolves_after = true;
+            self.interrupt()?;
+        } else if resolved != self.thread.is_resolved() {
+            self.set_resolved(resolved);
+            self.thread.updated_at_ms = now_ms();
+            let saved = self.core.commit_step(
+                vec![Event::ThreadUpdated {
+                    thread: self.thread.clone(),
+                }],
+                step,
+            );
+            if let Err(err) = saved {
+                self.set_resolved(!resolved);
+                return Err(err);
+            }
+            self.restart_session |= resolved;
+        } else if step.is_some() {
+            self.core.commit_step(Vec::new(), step)?;
+        }
+        Ok(Response::Thread {
+            thread: self.thread.clone(),
+        })
+    }
+
+    fn interrupt(&mut self) -> CoreResult<Response> {
+        if self.pending_start.is_some() {
+            // The prompt never reached the agent; just end the turn.
+            self.pending_start = None;
+            self.stop_setup();
+            if self.setup_asked.take().is_some() {
+                let _ = self.resolve_request(Self::SETUP_REQUEST, Some(DecisionKind::DenyAndStop));
+            }
+            if self.files_asked.take().is_some() {
+                let _ = self.resolve_request(Self::FILES_REQUEST, Some(DecisionKind::DenyAndStop));
+            }
+            return self
+                .finish_turn(TurnStatus::Interrupted, None, None)
+                .map(|_| Response::Ok);
+        }
+        match (&self.session, &self.turn) {
+            (Some(s), Some(_)) => {
+                let _ = s.commands.send(SessionCommand::Interrupt);
+                Ok(Response::Ok)
+            }
+            _ => Err(ErrorBody::new(ErrorCode::Conflict, "no running turn")),
+        }
+    }
+
+    fn put_card(&mut self, id: ItemId, body: ItemBody, step: StepDone) -> CoreResult<Response> {
+        let item = match self.load_item(&id)? {
+            Some(there) => Item {
+                body,
+                updated_at_ms: now_ms(),
+                ..there
+            },
+            None => Item {
+                id,
+                ..self.new_item(None, body, ItemStatus::Completed)?
+            },
+        };
+        self.core
+            .commit_step(vec![Event::ItemUpserted { item }], Some(step))?;
+        Ok(Response::Ok)
+    }
+
+    /// What a tool does may be there before the step that says so.
+    fn write_down_that_it_acts(&mut self) -> CoreResult<Response> {
+        if let Some(turn) = self.turn.as_ref().filter(|turn| !turn.acted) {
+            let turn = Turn {
+                acted: true,
+                ..turn.clone()
+            };
+            self.core
+                .commit(vec![Event::TurnUpdated { turn: turn.clone() }])?;
+            self.turn = Some(turn);
+        }
+        Ok(Response::Ok)
+    }
+
+    /// Nothing of a deleted thread stays on them.
+    fn clear_cards(&mut self, ids: &[ItemId]) -> CoreResult<()> {
+        let mut events = Vec::new();
+        for id in ids {
+            if let Some(mut item) = self.load_item(id)?
+                && matches!(item.body, ItemBody::Card { .. })
+            {
+                item.body = ItemBody::Card {
+                    card: serde_json::Value::Null,
+                    words: String::new(),
+                };
+                item.updated_at_ms = now_ms();
+                events.push(Event::ItemUpserted { item });
+            }
+        }
+        self.core.commit(events).map(|_| ())
+    }
+
+    fn ask_person(&mut self, question: loft_protocol::Question) -> CoreResult<Response> {
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        let waiting = requests.iter().filter(|r| projects::is_ask_person(r));
+        let waiting = waiting.filter(|r| r.status == RequestStatus::Open).count();
+        if waiting >= aere_tools::limits::QUESTIONS {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "enough questions wait for the person",
+            ));
+        }
+        let request = RuntimeRequest {
+            id: RequestId::new(),
+            thread_id: self.thread.id.clone(),
+            turn_id: self.turn_id(),
+            item_id: None,
+            kind: RequestKind::Question,
+            title: format!("Question: {}", question.question),
+            detail: projects::ask_person_detail(&question),
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: now_ms(),
+            reply: None,
+        };
+        self.core.commit(vec![Event::RequestOpened { request }])?;
+        Ok(Response::Ok)
+    }
+
+    /// What the agent asked with `ask_person`, if `id` is that and waits.
+    fn asked_person(&self, id: &RequestId) -> CoreResult<Option<RuntimeRequest>> {
+        Ok(self.open_request(id)?.filter(projects::is_ask_person))
+    }
+
+    /// The answer goes to the agent as its next message, written down in
+    /// the same stroke.
+    fn answer_person_asked(
+        &mut self,
+        mut request: RuntimeRequest,
+        decision: DecisionKind,
+        answer: Option<loft_protocol::RequestReply>,
+        step: Option<StepDone>,
+    ) -> CoreResult<Response> {
+        let text = projects::ask_person_answered(&request, decision, answer.as_ref());
+        request.status = RequestStatus::Resolved;
+        request.decision = Some(decision);
+        request.reply = answer;
+        let answered = Event::RequestUpdated { request };
+        let message = Outgoing {
+            text,
+            attachments: Vec::new(),
+            from: Some(MessageFrom::Answer),
+            most: None,
+        };
+        // What other agents wrote waits behind it.
+        if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
+            let with = With {
+                step: step.clone(),
+                left_queue: false,
+                also: vec![answered.clone()],
+            };
+            match self.send(message.clone(), with) {
+                Err(_) if self.turn.is_none() => {}
+                sent => return sent,
+            }
+        }
+        // It waits for the turn that runs, or for an agent that can't start
+        // now.
+        let message = self.queued(message);
+        self.queue.push(message);
+        let written = self
+            .core
+            .commit_step(vec![answered, self.queue_now()], step);
+        if let Err(err) = written {
+            self.queue.pop();
+            return Err(err);
+        }
+        // Behind what the person wrote it waits for them.
+        if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
+            self.core.start_later(&self.thread.id);
+        }
+        Ok(Response::Ok)
     }
 
     // -- usage limits -------------------------------------------------------
@@ -1008,14 +1534,24 @@ impl ThreadActor {
 
     /// The limit reset and the thread was to carry on: do, unless the user
     /// got there first (a turn since clears the limit).
-    fn on_limit_reset(&mut self) {
-        if self.turn.is_some() || !self.thread.limit.is_some_and(|l| l.resume) {
+    fn on_limit_reset(&mut self, at: i64) {
+        let limit = self.thread.limit.filter(|l| l.resume);
+        if self.turn.is_some() || limit.and_then(|l| l.resets_at_ms) != Some(at) {
             return;
         }
         self.resumed = true;
-        if let Err(err) = self.send_message("Continue where you left off.".to_owned(), Vec::new()) {
+        let on = Outgoing {
+            // In a project the person's word allows more than going on.
+            from: self.thread.role.is_some().then_some(MessageFrom::Updates),
+            ..Outgoing::typed("Continue where you left off.".to_owned(), Vec::new())
+        };
+        if let Err(err) = self.send(on, With::default()) {
             self.resumed = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "resume after limit reset");
+            // Later and later: from a minute to an hour.
+            let wait = self.core.soon() * (30 << self.limit_tries.min(6));
+            self.limit_tries += 1;
+            self.tell_later(wait, ThreadCmd::LimitReset { at });
         }
     }
 
@@ -1135,6 +1671,7 @@ impl ThreadActor {
             thread: self.thread.clone(),
         });
         self.core.commit(events)?;
+        self.holds_others();
         Ok(Response::Thread {
             thread: self.thread.clone(),
         })
@@ -1163,8 +1700,8 @@ impl ThreadActor {
         let clear_turn_ids: HashSet<&TurnId> = items
             .iter()
             .filter_map(|i| match (&i.turn_id, &i.body) {
-                (Some(tid), ItemBody::UserMessage { text, .. })
-                    if text.split_whitespace().next() == Some("/clear") =>
+                (Some(tid), ItemBody::UserMessage { text, from, .. })
+                    if from.is_none() && text.split_whitespace().next() == Some("/clear") =>
                 {
                     Some(tid)
                 }
@@ -1322,11 +1859,16 @@ impl ThreadActor {
         }))
     }
 
-    fn send_message(
-        &mut self,
-        text: String,
-        attachments: Vec<AttachmentRef>,
-    ) -> CoreResult<Response> {
+    /// Begin a turn with `message`.
+    fn send(&mut self, message: Outgoing, with: With) -> CoreResult<Response> {
+        let text = message.prompt();
+        let attachments = message.attachments.clone();
+        let is_persons = message.from.is_none();
+        if self.is_too_much(message.most) {
+            return Err(too_much());
+        }
+        // The end of the last one comes first.
+        self.write_end()?;
         if self.turn.is_some() {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
@@ -1390,6 +1932,8 @@ impl ThreadActor {
             checkpoint_before: None,
             checkpoint_after: None,
             native_turn: None,
+            acted: false,
+            most: message.most,
             changes: None,
             context: None,
             model: None,
@@ -1432,8 +1976,9 @@ impl ThreadActor {
             ordinal: next_ord,
             status: ItemStatus::Completed,
             body: ItemBody::UserMessage {
-                text: text.clone(),
-                attachments: attachments.clone(),
+                text: message.text,
+                attachments: message.attachments,
+                from: message.from,
             },
             updated_at_ms: now,
             parent_id: None,
@@ -1465,22 +2010,23 @@ impl ThreadActor {
             }
             None => None,
         };
-        if ordinal == 1 && self.thread.title == "New thread" {
+        let before = self.thread.clone();
+        let is_new = ordinal == 1 && self.thread.title == "New thread";
+        if is_new {
             self.thread.title = title_from(&text);
             self.given_title = Some(self.thread.title.clone());
-            self.generate_title(&text, &attachments);
         } else if ordinal == 1 && !self.named && self.thread.title == title_from(&text) {
             // An agent started this thread and gave it no title.
             self.given_title = Some(self.thread.title.clone());
         }
         self.thread.status = ThreadStatus::Running;
         self.thread.updated_at_ms = now;
+        self.set_resolved(false);
+        self.resolves_after = false;
         // The agent may change the worktree; looked at again when it ends.
         self.thread.landed = false;
         self.limit_hit = None;
-        if self.thread.limit.take().is_some() {
-            self.core.limit_changed(&self.thread.id, None);
-        }
+        self.thread.limit = None;
         self.thread.suggestion = None;
         self.suggest_after = None;
         self.core.sites_turn_ended(&self.thread.id);
@@ -1491,9 +2037,35 @@ impl ThreadActor {
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
         });
-        self.core.commit(events)?;
+        if with.left_queue {
+            events.push(self.queue_now());
+        }
+        events.extend(with.also);
+        if let Err(err) = self.core.commit_step(events, with.step) {
+            // None of it happened.
+            self.thread = before;
+            return Err(err);
+        }
+        if before.limit.is_some() {
+            self.core.limit_changed(&self.thread.id, None);
+            self.limit_tries = 0;
+        }
+        if is_new {
+            self.generate_title(&text, &attachments);
+        }
         self.turn = Some(turn.clone());
+        self.is_persons = is_persons;
 
+        let begun = self.begin(&turn, compact_first, (text, attachments));
+        self.or_fails(begun)
+    }
+
+    fn begin(
+        &mut self,
+        turn: &Turn,
+        compact_first: Option<String>,
+        message: (String, Vec<AttachmentRef>),
+    ) -> CoreResult<()> {
         // Compact a conversation that sat idle first; the message follows
         // once that's done.
         let prompt = match compact_first {
@@ -1508,30 +2080,81 @@ impl ThreadActor {
                 )?;
                 self.core
                     .commit(vec![Event::ItemUpserted { item: notice }])?;
-                self.after_compact = Some((text, attachments));
+                self.after_compact = Some(message);
                 ("/compact".to_owned(), Vec::new())
             }
-            None => (text, attachments),
+            None => message,
         };
         // Snapshot the work tree first; the prompt goes out once that's done
         // so the turn's diff covers exactly the agent's changes.
         self.pending_start = Some(prompt);
         // A new worktree's setup runs first, so the turn's checkpoint (and
         // diff) start after it.
-        match self.core.take_pending_setup(&self.thread.id) {
-            Some(cmd) if self.setup_needs_asking(&cmd) => self.ask_setup(&turn, cmd)?,
-            Some(cmd) => self.run_setup(&turn, cmd)?,
-            None => self.capture_checkpoint(&turn, true),
+        match self.setup_to_do()? {
+            Some(cmd) if self.setup_needs_asking(&cmd) => self.ask_setup(turn, cmd),
+            Some(cmd) => self.run_setup(turn, cmd),
+            None => {
+                self.capture_checkpoint(turn, true);
+                Ok(())
+            }
         }
-        Ok(Response::Ok)
+    }
+
+    /// What still has to set up this thread's worktree. It stays to do until
+    /// it ran to its end or the person said no: stopped, or cut off with the
+    /// daemon, it comes before the next turn.
+    fn setup_to_do(&self) -> CoreResult<Option<String>> {
+        if !matches!(
+            self.thread.workspace,
+            loft_protocol::ThreadWorkspace::Worktree { .. }
+        ) {
+            return Ok(None);
+        }
+        self.core.with_store(|s| s.setup(&self.thread.id))
+    }
+
+    fn setup_is_done(&self) {
+        let done = self.core.with_store(|s| s.set_setup(&self.thread.id, None));
+        if let Err(err) = done {
+            // It comes once more.
+            tracing::warn!(err = %err.message, "the worktree's setup is done");
+        }
+    }
+
+    /// Ends the setup that runs, with all it started.
+    fn stop_setup(&mut self) {
+        let Some((item, cmd, _)) = self.setup_runs.take() else {
+            return;
+        };
+        self.setup_says(&item, false, format!("Worktree setup stopped: `{cmd}`"));
+    }
+
+    /// How the setup went, in the row that said it began.
+    fn setup_says(&self, item: &ItemId, is_well: bool, text: String) {
+        if let Ok(Some(mut item)) = self.load_item(item) {
+            item.status = ItemStatus::Completed;
+            let level = if is_well {
+                loft_protocol::NoticeLevel::Info
+            } else {
+                loft_protocol::NoticeLevel::Warning
+            };
+            item.body = ItemBody::Notice { level, text };
+            item.updated_at_ms = now_ms();
+            let _ = self.core.commit(vec![Event::ItemUpserted { item }]);
+        }
     }
 
     /// A message into the running turn, without stopping it: it shows in
     /// the turn now, and the agent takes it in at its next step. With no
     /// turn running it's an ordinary message.
-    fn steer(&mut self, text: String, attachments: Vec<AttachmentRef>) -> CoreResult<Response> {
+    /// `left_queue`: it was in the queue, and isn't any more.
+    fn steer(&mut self, message: Outgoing, left_queue: bool) -> CoreResult<Response> {
         let Some(turn) = self.turn.clone() else {
-            return self.send_message(text, attachments);
+            let with = With {
+                left_queue,
+                ..With::default()
+            };
+            return self.send(message, with);
         };
         let can_steer = self
             .core
@@ -1540,27 +2163,38 @@ impl ThreadActor {
         // Not sent yet (the checkpoint is being taken, or the conversation
         // is being compacted first): it joins the prompt.
         let joins_prompt = self.pending_start.is_some() || self.after_compact.is_some();
+        // The agent is told who wrote the prompt: what the person adds would
+        // count as that one's words.
+        if joins_prompt && !self.is_persons && message.from.is_none() && !left_queue {
+            return self.enqueue(message);
+        }
         if !can_steer && !joins_prompt {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "this agent can't take a message mid-turn; it will be sent when the turn ends",
             ));
         }
+        let (text, attachments) = (message.prompt(), message.attachments.clone());
         let item = self.new_item(
             Some(turn.id.clone()),
             ItemBody::UserMessage {
-                text: text.clone(),
-                attachments: attachments.clone(),
+                text: message.text,
+                attachments: message.attachments,
+                from: message.from,
             },
             ItemStatus::Completed,
         )?;
         self.thread.updated_at_ms = now_ms();
-        self.core.commit(vec![
+        let mut events = vec![
             Event::ItemUpserted { item },
             Event::ThreadUpdated {
                 thread: self.thread.clone(),
             },
-        ])?;
+        ];
+        if left_queue {
+            events.push(self.queue_now());
+        }
+        self.core.commit(events)?;
         if let Some((prompt, images)) = self.after_compact.as_mut().or(self.pending_start.as_mut())
         {
             prompt.push_str("\n\n");
@@ -1605,10 +2239,15 @@ impl ThreadActor {
     }
 
     fn started_by_an_agent(&self) -> bool {
-        self.thread
-            .parent
-            .as_ref()
-            .is_some_and(|p| p.kind == loft_protocol::ForkKind::Spawned)
+        let by_agent = matches!(
+            self.thread.role,
+            Some(ThreadRole::Thread {
+                started_by: StartedBy::Coordinator | StartedBy::Automation,
+                ..
+            })
+        );
+        let spawned = |p: &loft_protocol::ThreadParent| p.kind == ForkKind::Spawned;
+        by_agent || self.thread.parent.as_ref().is_some_and(spawned)
     }
 
     const SETUP_REQUEST: &'static str = "agentloft-worktree-setup";
@@ -1641,20 +2280,29 @@ impl ThreadActor {
             opened_at_ms: now_ms(),
             reply: None,
         };
+        self.open_card(request, key.clone())?;
+        self.agent_asked.insert(key, decided);
+        Ok(())
+    }
+
+    /// The person is asked, or nothing has changed.
+    fn open_card(&mut self, request: RuntimeRequest, native: String) -> CoreResult<()> {
+        let before = (self.thread.status, self.thread.updated_at_ms);
         let id = request.id.clone();
-        let mut thread = self.thread.clone();
-        thread.status = ThreadStatus::WaitingApproval;
-        thread.updated_at_ms = now_ms();
-        // A card that can't be put up isn't waited for: `decided` goes.
-        self.core.commit(vec![
+        self.requests.insert(id.clone(), native);
+        self.thread.status = ThreadStatus::WaitingApproval;
+        self.thread.updated_at_ms = now_ms();
+        let opened = self.core.commit(vec![
             Event::RequestOpened { request },
             Event::ThreadUpdated {
-                thread: thread.clone(),
+                thread: self.thread.clone(),
             },
-        ])?;
-        self.thread = thread;
-        self.requests.insert(id, key.clone());
-        self.agent_asked.insert(key, decided);
+        ]);
+        if let Err(err) = opened {
+            self.requests.remove(&id);
+            (self.thread.status, self.thread.updated_at_ms) = before;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1682,16 +2330,8 @@ impl ThreadActor {
             opened_at_ms: now_ms(),
             reply: None,
         };
-        self.requests.insert(request.id.clone(), key.clone());
+        self.open_card(request, key.clone())?;
         self.secret_asked.insert(key, (prompt, decided));
-        self.thread.status = ThreadStatus::WaitingApproval;
-        self.thread.updated_at_ms = now_ms();
-        self.core.commit(vec![
-            Event::RequestOpened { request },
-            Event::ThreadUpdated {
-                thread: self.thread.clone(),
-            },
-        ])?;
         Ok(())
     }
 
@@ -1714,7 +2354,10 @@ impl ThreadActor {
             ));
         };
         let Some(secret) = value else {
-            self.resolve_request(&native, Some(DecisionKind::Deny))?;
+            if let Err(err) = self.resolve_request(&native, Some(DecisionKind::Deny)) {
+                self.secret_asked.insert(native, (prompt, decided));
+                return Err(err);
+            }
             let _ = decided.send(Err(ErrorBody::new(
                 ErrorCode::Forbidden,
                 format!(
@@ -1724,9 +2367,14 @@ impl ThreadActor {
             )));
             return Ok(Response::Ok);
         };
-        match crate::secrets::deliver_secret(&self.core.opts().secrets_dir, &prompt, &secret) {
+        let delivered =
+            crate::secrets::deliver_secret(&self.core.opts().secrets_dir, &prompt, &secret);
+        let resolved = delivered.and_then(|meta| {
+            self.resolve_request(&native, Some(DecisionKind::AllowOnce))
+                .map(|()| meta)
+        });
+        match resolved {
             Ok(meta) => {
-                self.resolve_request_with(&native, Some(DecisionKind::AllowOnce), None)?;
                 let _ = decided.send(Ok(meta));
                 Ok(Response::Ok)
             }
@@ -1770,17 +2418,9 @@ impl ThreadActor {
             opened_at_ms: now_ms(),
             reply: None,
         };
-        self.requests
-            .insert(request.id.clone(), Self::SETUP_REQUEST.to_owned());
-        self.setup_asked = Some((request.id.clone(), cmd));
-        self.thread.status = ThreadStatus::WaitingApproval;
-        self.thread.updated_at_ms = now_ms();
-        self.core.commit(vec![
-            Event::RequestOpened { request },
-            Event::ThreadUpdated {
-                thread: self.thread.clone(),
-            },
-        ])?;
+        let id = request.id.clone();
+        self.open_card(request, Self::SETUP_REQUEST.to_owned())?;
+        self.setup_asked = Some((id, cmd));
         Ok(())
     }
 
@@ -1792,15 +2432,35 @@ impl ThreadActor {
         is_elsewhere: bool,
     ) -> CoreResult<Response> {
         self.resolve_request_with(Self::SETUP_REQUEST, Some(decision), None)?;
+        self.setup_asked = None;
         let Some(turn) = self.turn.clone() else {
             return Ok(Response::Ok);
         };
+        let went_on = self.after_setup_asked(&turn, cmd, decision, is_elsewhere);
+        self.or_fails(went_on)
+    }
+
+    /// A turn that couldn't begin has to end, or it would run for ever.
+    fn or_fails(&mut self, begun: CoreResult<()>) -> CoreResult<Response> {
+        if let Err(err) = begun {
+            self.finish_turn(TurnStatus::Failed, None, Some(err.message))?;
+        }
+        Ok(Response::Ok)
+    }
+
+    fn after_setup_asked(
+        &mut self,
+        turn: &Turn,
+        cmd: String,
+        decision: DecisionKind,
+        is_elsewhere: bool,
+    ) -> CoreResult<()> {
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !self.started_by_an_agent() && !is_elsewhere {
                     self.core.approve_setup(&self.thread.project_id, &cmd);
                 }
-                self.run_setup(&turn, cmd)?;
+                self.run_setup(turn, cmd)?;
             }
             DecisionKind::Deny => {
                 let notice = self.new_item(
@@ -1811,21 +2471,22 @@ impl ThreadActor {
                     },
                     ItemStatus::Completed,
                 )?;
-                self.core
-                    .commit(vec![Event::ItemUpserted { item: notice }])?;
                 self.pending_note = Some(
                     "[Agentloft: the person chose not to run this project's worktree setup \
                      command, so dependencies may be missing.]"
                         .to_owned(),
                 );
-                self.capture_checkpoint(&turn, true);
+                self.core
+                    .commit(vec![Event::ItemUpserted { item: notice }])?;
+                self.setup_is_done();
+                self.capture_checkpoint(turn, true);
             }
             DecisionKind::DenyAndStop => {
                 self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
         }
-        Ok(Response::Ok)
+        Ok(())
     }
 
     const FILES_REQUEST: &'static str = "agentloft-project-files";
@@ -1833,17 +2494,9 @@ impl ThreadActor {
     fn ask_files(&mut self, harness: &dyn Harness, brought: Vec<Brought>) -> CoreResult<()> {
         let request =
             crate::project_files::request(&self.thread.id, self.turn_id(), harness, &brought);
-        self.requests
-            .insert(request.id.clone(), Self::FILES_REQUEST.to_owned());
-        self.files_asked = Some((request.id.clone(), brought));
-        self.thread.status = ThreadStatus::WaitingApproval;
-        self.thread.updated_at_ms = now_ms();
-        self.core.commit(vec![
-            Event::RequestOpened { request },
-            Event::ThreadUpdated {
-                thread: self.thread.clone(),
-            },
-        ])?;
+        let id = request.id.clone();
+        self.open_card(request, Self::FILES_REQUEST.to_owned())?;
+        self.files_asked = Some((id, brought));
         Ok(())
     }
 
@@ -1855,9 +2508,21 @@ impl ThreadActor {
         is_elsewhere: bool,
     ) -> CoreResult<Response> {
         self.resolve_request_with(Self::FILES_REQUEST, Some(decision), None)?;
+        self.files_asked = None;
         let Some(turn) = self.turn.clone() else {
             return Ok(Response::Ok);
         };
+        let went_on = self.after_files_asked(&turn, brought, decision, is_elsewhere);
+        self.or_fails(went_on)
+    }
+
+    fn after_files_asked(
+        &mut self,
+        turn: &Turn,
+        brought: Vec<Brought>,
+        decision: DecisionKind,
+        is_elsewhere: bool,
+    ) -> CoreResult<()> {
         let leaves_out = self
             .core
             .harness(&self.thread.harness)
@@ -1872,7 +2537,7 @@ impl ThreadActor {
                 self.files_answered =
                     Some((self.thread.harness.clone(), brought, ProjectFiles::Allowed));
                 // Once more: the files may have changed while it was asked.
-                self.capture_checkpoint(&turn, true);
+                self.capture_checkpoint(turn, true);
             }
             DecisionKind::Deny if leaves_out => {
                 let notice = self.new_item(
@@ -1887,14 +2552,14 @@ impl ThreadActor {
                     .commit(vec![Event::ItemUpserted { item: notice }])?;
                 self.files_answered =
                     Some((self.thread.harness.clone(), brought, ProjectFiles::LeftOut));
-                self.capture_checkpoint(&turn, true);
+                self.capture_checkpoint(turn, true);
             }
             DecisionKind::Deny | DecisionKind::DenyAndStop => {
                 self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
         }
-        Ok(Response::Ok)
+        Ok(())
     }
 
     fn run_setup(&mut self, turn: &Turn, cmd: String) -> CoreResult<()> {
@@ -1923,7 +2588,10 @@ impl ThreadActor {
         let cwd = self.thread.cwd.clone();
         let tx = self.self_tx.clone();
         let turn_id = turn.id.clone();
-        tokio::spawn(async move {
+        // Dropped, it ends.
+        let mut runs = tokio::task::JoinSet::new();
+        let what = (item_id.clone(), cmd.clone());
+        runs.spawn(async move {
             let started = std::time::Instant::now();
             let mut run = tokio::process::Command::new(&shell);
             run.args([flag, &cmd])
@@ -1969,22 +2637,17 @@ impl ThreadActor {
                 });
             }
         });
+        self.setup_runs = Some((what.0, what.1, runs));
         Ok(())
     }
 
     fn on_setup_done(&mut self, turn_id: TurnId, item_id: ItemId, ok: bool, text: String) {
-        if let Ok(Some(mut item)) = self.load_item(&item_id) {
-            item.status = ItemStatus::Completed;
-            item.body = ItemBody::Notice {
-                level: if ok {
-                    loft_protocol::NoticeLevel::Info
-                } else {
-                    loft_protocol::NoticeLevel::Warning
-                },
-                text: text.clone(),
-            };
-            item.updated_at_ms = now_ms();
-            let _ = self.core.commit(vec![Event::ItemUpserted { item }]);
+        self.setup_says(&item_id, ok, text.clone());
+        // One that was stopped as it ended says nothing about the next.
+        let runs = self.setup_runs.as_ref();
+        if runs.is_none_or(|(item, ..)| *item == item_id) {
+            self.setup_is_done();
+            self.setup_runs = None;
         }
         // Stopped while setting up: nothing more to do.
         let Some(turn) = self.turn.clone().filter(|t| t.id == turn_id) else {
@@ -2237,22 +2900,22 @@ impl ThreadActor {
         error: Option<String>,
         text: String,
         attachments: Vec<AttachmentRef>,
-    ) -> CoreResult<()> {
+    ) {
         if status != TurnStatus::Completed {
             let why = error.unwrap_or_else(|| "the agent didn't say why".into());
-            let item = self.new_item(
-                self.turn_id(),
-                ItemBody::Notice {
-                    level: loft_protocol::NoticeLevel::Warning,
-                    text: format!("Couldn't compact ({why}); sending the message as it is"),
-                },
-                ItemStatus::Completed,
-            )?;
-            self.core.commit(vec![Event::ItemUpserted { item }])?;
+            let text = format!("Couldn't compact ({why}); sending the message as it is");
+            let level = loft_protocol::NoticeLevel::Warning;
+            let notice = ItemBody::Notice { level, text };
+            let written = self
+                .new_item(self.turn_id(), notice, ItemStatus::Completed)
+                .and_then(|item| self.core.commit(vec![Event::ItemUpserted { item }]));
+            if let Err(err) = written {
+                // The message goes all the same.
+                tracing::warn!(thread = %self.thread.id, err = %err.message, "say that it wasn't compacted");
+            }
         }
         let note = self.pending_note.take();
         self.start_prompt(text, attachments, note);
-        Ok(())
     }
 
     fn respond(
@@ -2260,22 +2923,24 @@ impl ThreadActor {
         request_id: RequestId,
         decision: DecisionKind,
         answer: Option<loft_protocol::RequestReply>,
+        step: Option<StepDone>,
         is_elsewhere: bool,
     ) -> CoreResult<Response> {
-        if self
-            .setup_asked
-            .as_ref()
-            .is_some_and(|(id, _)| *id == request_id)
-            && let Some((_, cmd)) = self.setup_asked.take()
+        if !self.requests.contains_key(&request_id)
+            && let Some(asked) = self.asked_person(&request_id)?
         {
+            return self.answer_person_asked(asked, decision, answer, step);
+        }
+        if let Some((id, cmd)) = &self.setup_asked
+            && *id == request_id
+        {
+            let cmd = cmd.clone();
             return self.answer_setup(cmd, decision, is_elsewhere);
         }
-        if self
-            .files_asked
-            .as_ref()
-            .is_some_and(|(id, _)| *id == request_id)
-            && let Some((_, brought)) = self.files_asked.take()
+        if let Some((id, brought)) = &self.files_asked
+            && *id == request_id
         {
+            let brought = brought.clone();
             return self.answer_files(brought, decision, is_elsewhere);
         }
         let native = self
@@ -2297,9 +2962,11 @@ impl ThreadActor {
                 "this answer was not among the choices",
             ));
         }
-        if let Some(decided) = self.agent_asked.remove(&native) {
+        if self.agent_asked.contains_key(&native) {
             self.resolve_request(&native, Some(decision))?;
-            decided(decision);
+            if let Some(decided) = self.agent_asked.remove(&native) {
+                decided(decision);
+            }
             return Ok(Response::Ok);
         }
         if self.secret_asked.contains_key(&native) {
@@ -2311,20 +2978,21 @@ impl ThreadActor {
                 "secret requests must be answered with submit_secret",
             ));
         }
-        let session = self
+        let commands = self
             .session
             .as_ref()
+            .map(|session| session.commands.clone())
             .ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, "session is not running"))?;
         let plan = request.kind == RequestKind::Plan;
-        session
-            .commands
+        // Written down first: an answer the agent has can't be given again.
+        self.resolve_request_with(&native, Some(decision), answer.clone())?;
+        commands
             .send(SessionCommand::Respond {
                 native_request_id: native.clone(),
                 decision,
-                reply: answer.clone(),
+                reply: answer,
             })
             .map_err(|_| internal("harness session closed"))?;
-        self.resolve_request_with(&native, Some(decision), answer)?;
         // An approved plan ends planning: the thread leaves read-only mode
         // (edits asked about, or accepted with "approve & accept edits").
         if plan {
@@ -2342,6 +3010,7 @@ impl ThreadActor {
             if let Some(mode) = mode.filter(|_| !keep) {
                 self.thread.permission_mode = Some(mode);
                 self.save_thread()?;
+                self.holds_others();
             }
             // The agent leaves plan mode for the thread's mode (one it
             // entered planning from on its own, e.g. Full access, stays).
@@ -2487,7 +3156,8 @@ impl ThreadActor {
         let standing_note = (self.thread.harness.as_str() == HarnessId::CODEX
             && opts.mcp_bridge.is_some()
             && self.core.config().threads.codex_note)
-            .then(|| CODEX_NOTE.to_owned());
+            .then(|| Core::seat(&self.thread).note_for_codex(false))
+            .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
         let cfg = SessionConfig {
@@ -2754,6 +3424,7 @@ impl ThreadActor {
             // A turn the agent started itself (Codex working toward a goal):
             // track it like one we started, without a message from the user.
             HarnessEvent::TurnStarted if self.turn.is_none() && self.pending_start.is_none() => {
+                self.write_end()?;
                 let now = now_ms();
                 let ordinal = self
                     .core
@@ -2770,6 +3441,8 @@ impl ThreadActor {
                     checkpoint_before: None,
                     checkpoint_after: None,
                     native_turn: None,
+                    acted: false,
+                    most: None,
                     changes: None,
                     context: None,
                     model: None,
@@ -2981,15 +3654,17 @@ impl ThreadActor {
                     opened_at_ms: now_ms(),
                     reply: None,
                 };
-                self.requests.insert(request.id.clone(), native_id);
-                self.thread.status = ThreadStatus::WaitingApproval;
-                self.thread.updated_at_ms = now_ms();
-                self.core.commit(vec![
-                    Event::RequestOpened { request },
-                    Event::ThreadUpdated {
-                        thread: self.thread.clone(),
-                    },
-                ])?;
+                if let Err(err) = self.open_card(request, native_id.clone()) {
+                    // Nobody will see it, and the agent waits for an answer.
+                    if let Some(s) = &self.session {
+                        let _ = s.commands.send(SessionCommand::Respond {
+                            native_request_id: native_id,
+                            decision: DecisionKind::Deny,
+                            reply: None,
+                        });
+                    }
+                    return Err(err);
+                }
             }
             HarnessEvent::RequestResolved { native_id } => {
                 self.resolve_request(&native_id, None)?;
@@ -2999,7 +3674,7 @@ impl ThreadActor {
                 if status != TurnStatus::Interrupted && self.after_compact.is_some() =>
             {
                 let (text, attachments) = self.after_compact.take().unwrap_or_default();
-                self.after_compaction(status, error, text, attachments)?;
+                self.after_compaction(status, error, text, attachments);
             }
             HarnessEvent::TurnCompleted {
                 status,
@@ -3106,6 +3781,9 @@ impl ThreadActor {
     /// waited on any more, and subagents it left working (and their steps)
     /// are closed, since nothing more will come from them.
     fn background_work_gone(&mut self) {
+        if self.turn.is_none() && !self.thread.waiting_on.is_empty() {
+            self.core.project_agent_ended(&self.thread);
+        }
         self.cannot_resume = false;
         let mut events = Vec::new();
         if std::mem::take(&mut self.holds) {
@@ -3225,14 +3903,18 @@ impl ThreadActor {
         self.items = keep;
         // First, so that a store that fails can't leave the turn's yeses standing.
         self.core.sites_turn_ended(&self.thread.id);
-        events.extend(self.expire_requests()?);
-        if let Some(error) = error.clone().filter(|_| status == TurnStatus::Failed) {
-            let item = self.new_item(
-                self.turn_id(),
-                ItemBody::Error { text: error },
-                ItemStatus::Completed,
-            )?;
-            events.push(Event::ItemUpserted { item });
+        // What can't be read now doesn't keep the turn from ending.
+        let unread = |err: &ErrorBody| tracing::warn!(err = %err.message, "end a turn");
+        events.extend(
+            self.expire_requests()
+                .inspect_err(unread)
+                .unwrap_or_default(),
+        );
+        if let Some(text) = error.clone().filter(|_| status == TurnStatus::Failed) {
+            let error = ItemBody::Error { text };
+            let item = self.new_item(self.turn_id(), error, ItemStatus::Completed);
+            let item = item.inspect_err(unread).ok();
+            events.extend(item.map(|item| Event::ItemUpserted { item }));
         }
         self.pending_start = None;
         self.after_compact = None;
@@ -3242,7 +3924,7 @@ impl ThreadActor {
         let handoff_succeeded = status == TurnStatus::Completed
             || (status == TurnStatus::Interrupted && was_turn_started);
         if let Some((handoff_id, had_prior_session)) = self.active_handoff.take()
-            && let Some(mut item) = self.load_item(&handoff_id)?
+            && let Ok(Some(mut item)) = self.load_item(&handoff_id).inspect_err(unread)
             && let ItemBody::Handoff { delivery, .. } = &mut item.body
         {
             if handoff_succeeded {
@@ -3312,10 +3994,36 @@ impl ThreadActor {
             self.thread.limit = limit;
             self.core.limit_changed(&self.thread.id, limit);
         }
+        if std::mem::take(&mut self.resolves_after) {
+            self.set_resolved(true);
+            self.restart_session = true;
+        }
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
         });
-        self.core.commit(events)?;
+        // The end of an earlier one comes first.
+        let written = self.write_end();
+        if let Err(err) = written.and_then(|()| self.core.commit(events.clone())) {
+            // A turn that nobody hears the end of would run for ever.
+            tracing::error!(thread = %self.thread.id, err = %err.message, "a turn's end isn't written down yet");
+            events.pop();
+            let end = self.unwritten_end.get_or_insert_with(|| UnwrittenEnd {
+                events: Vec::new(),
+                finished: None,
+                is_completed: false,
+            });
+            end.events.extend(events);
+            end.finished = finished.or(end.finished.take());
+            end.is_completed = status == TurnStatus::Completed;
+            self.write_end_later();
+            return Ok(());
+        }
+        self.after_turn(finished, status == TurnStatus::Completed);
+        Ok(())
+    }
+
+    /// What follows a turn's end once it is written down.
+    fn after_turn(&mut self, finished: Option<Turn>, is_completed: bool) {
         crate::pull_requests::turn_ended(&self.core, &self.thread);
         crate::cleanup::turn_ended(&self.core, &self.thread);
         let finished_id = finished.as_ref().map(|t| t.id.clone());
@@ -3324,14 +4032,43 @@ impl ThreadActor {
         }
         // The run loop sends it, after a session restart that was waiting
         // for the thread to be idle.
-        self.send_next = status == TurnStatus::Completed && !self.queue.is_empty();
-        if status == TurnStatus::Completed
+        self.send_next = is_completed && !self.queue.is_empty();
+        if is_completed
             && self.queue.is_empty()
             && let Some(turn_id) = finished_id
         {
             self.ask_for_suggestion(turn_id);
         }
+    }
+
+    /// The end of a turn that couldn't be written down at first.
+    fn write_end(&mut self) -> CoreResult<()> {
+        let Some(end) = &self.unwritten_end else {
+            return Ok(());
+        };
+        let mut events = end.events.clone();
+        events.push(Event::ThreadUpdated {
+            thread: self.thread.clone(),
+        });
+        self.core.commit(events)?;
+        if let Some(end) = self.unwritten_end.take() {
+            self.after_turn(end.finished, end.is_completed);
+        }
         Ok(())
+    }
+
+    fn tell_later(&self, wait: std::time::Duration, cmd: ThreadCmd) {
+        let tx = self.self_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(tx) = tx.upgrade() {
+                let _ = tx.send(cmd);
+            }
+        });
+    }
+
+    fn write_end_later(&self) {
+        self.tell_later(self.core.soon(), ThreadCmd::WriteEnd);
     }
 
     /// Offer `text` as the next message, if nothing has been sent since,
@@ -3377,14 +4114,21 @@ impl ThreadActor {
                 _ => None,
             })?;
             let prompt = s.find_item_newest_first(thread, |i| match i.body {
-                ItemBody::UserMessage { text, .. } if i.turn_id.as_ref() == Some(&turn_id) => {
-                    Some(text)
+                ItemBody::UserMessage { text, from, .. }
+                    if i.turn_id.as_ref() == Some(&turn_id) =>
+                {
+                    Some((text, from))
                 }
                 _ => None,
             })?;
             Ok((prompt, reply))
         });
-        let Ok((prompt, Some(reply))) = exchange else {
+        // The person has no next message in a conversation between agents.
+        if matches!(exchange, Ok((Some((_, Some(_))), _))) {
+            return;
+        }
+        let prompt = |p: Option<(String, _)>| p.map(|(text, _)| text);
+        let Ok((prompt, Some(reply))) = exchange.map(|(p, r)| (prompt(p), r)) else {
             tracing::debug!(thread = %self.thread.id, "no reply to suggest a next message after");
             return;
         };
@@ -3511,9 +4255,15 @@ impl ThreadActor {
     /// The open request the agent knows as `native`; none when it was
     /// answered already, whatever else is open.
     fn find_open_request(&self, native: &str) -> CoreResult<Option<RuntimeRequest>> {
-        let Some((id, _)) = self.requests.iter().find(|(_, n)| n.as_str() == native) else {
-            return Ok(None);
-        };
+        let app_id = self
+            .requests
+            .iter()
+            .find(|(_, n)| n.as_str() == native)
+            .map(|(id, _)| id.clone());
+        app_id.map_or(Ok(None), |id| self.open_request(&id))
+    }
+
+    fn open_request(&self, id: &RequestId) -> CoreResult<Option<RuntimeRequest>> {
         let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
         Ok(requests
             .into_iter()
@@ -3529,9 +4279,9 @@ impl ThreadActor {
         if self.requests.is_empty() {
             return Ok(Vec::new());
         }
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id));
         let open = std::mem::take(&mut self.requests);
-        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
-        Ok(requests
+        Ok(requests?
             .into_iter()
             .filter(|r| r.status == RequestStatus::Open && open.contains_key(&r.id))
             .map(|mut request| {
@@ -3554,6 +4304,7 @@ impl ThreadActor {
         let Some(mut request) = self.find_open_request(native)? else {
             return Ok(());
         };
+        let before = (self.requests.clone(), self.thread.status);
         self.requests.retain(|_, n| n != native);
         request.status = RequestStatus::Resolved;
         if decision.is_some() {
@@ -3580,7 +4331,11 @@ impl ThreadActor {
                 thread: self.thread.clone(),
             });
         }
-        self.core.commit(events)?;
+        if let Err(err) = self.core.commit(events) {
+            // Still open: its answer may be given again.
+            (self.requests, self.thread.status) = before;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -3645,16 +4400,6 @@ impl ThreadActor {
         Ok(())
     }
 }
-
-/// What `threads.codex_note` says to Codex.
-const CODEX_NOTE: &str = "You are running inside Agentloft, which shows each \
-conversation as a thread in its sidebar. When the user asks you to spawn, start or create \
-threads (or Agentloft agents), use the `agentloft` MCP tools: `spawn_thread` for each, then \
-`wait_for_threads` for their replies. Do not use your built-in subagents for that; use them \
-only when the user asks for subagents. Spawned threads use this thread's agent, model, \
-reasoning effort and permissions unless the user names others. They run in this thread's own \
-project: another one is the user's to start something in. For a chat with no project, pass \
-`chat`.";
 
 /// How long this agent may have nothing to do before it is ended.
 pub(crate) fn idle_time(

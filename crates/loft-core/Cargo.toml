@@ -10,6 +10,10 @@ publish.workspace = true
 [dependencies]
 # A Chrome of our own where there is none (browser_app.rs).
 aere-chrome.workspace = true
+# Projects (projects.rs): what a coordinator hears, and its agents' tools.
+aere-inbox.workspace = true
+aere-tools.workspace = true
+aere-wire.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true
 loft-page-script.workspace = true
@@ -55,6 +59,8 @@ prost = { version = "0.14", default-features = false, features = ["derive", "std
 [dev-dependencies]
 # The zip file a browser comes in (browser_app_tests.rs).
 zip.workspace = true
+loft-store = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The headless browser's DevTools pipes, on its fds 3 and 4 (pages/cdp.rs).

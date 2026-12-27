@@ -1,11 +1,12 @@
+// Changed for Aere Agents.
 //! Another thread as context for a message. In the composer it is a chip
 //! ("thread: Title"); sent, it is a line of text the agent can act on:
 //!
 //! ```text
-//! [Agentloft thread "Title" (thread_id 0193…): read it with the agentloft read_thread tool if it is relevant]
+//! [Agentloft thread "Title" (thread_id 0193…): read it with the agentloft read_chat tool if it is relevant]
 //! ```
 //!
-//! `thread_id` is the argument Agentloft's `read_thread` tool takes
+//! `thread_id` is the argument Agentloft's `read_chat` tool takes
 //! (`crates/loftd/src/mcp.rs`). A message already sent draws such lines as
 //! chips again ([`split`]).
 
@@ -169,7 +170,7 @@ mod tests {
         assert_eq!(
             r.to_text(),
             "[Agentloft thread \"Fix the login flow\" (thread_id t-42): read it with the \
-             agentloft read_thread tool if it is relevant]"
+             agentloft read_chat tool if it is relevant]"
         );
         assert_eq!(r.label(), "thread: Fix the login flow");
         assert_eq!(parse(&r.to_text()), Some(r));

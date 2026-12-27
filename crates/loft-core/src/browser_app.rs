@@ -447,7 +447,9 @@ impl Core {
             // Answered or gone meanwhile is as good. It begins nothing: the
             // person may have stopped what they just began.
             let (thread, yes) = (request.thread_id, DecisionKind::AllowOnce);
-            let _ = self.respond(&thread, request.id, yes, None).await;
+            let _ = self
+                .respond(&thread, request.id, yes, None, None, false)
+                .await;
         }
     }
 

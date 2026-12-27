@@ -2817,6 +2817,7 @@ impl WorkspaceView {
             .iter()
             .enumerate()
             .filter(|(_, o)| first.is_none_or(|first| o.message.ordinal < first))
+            .filter(|(_, o)| !crate::store::is_news(&o.message.body))
             .map(|(outline, o)| TurnMark::Earlier {
                 outline,
                 id: o.message.id.clone(),
@@ -2833,7 +2834,7 @@ impl WorkspaceView {
                         if matches!(
                             items[*i].body,
                             loft_protocol::ItemBody::UserMessage { .. }
-                        ) =>
+                        ) && !crate::store::is_news(&items[*i].body) =>
                     {
                         Some(TurnMark::Row {
                             row: row_ix,
@@ -8542,7 +8543,10 @@ fn turn_peek(items: &[loft_protocol::Item], message: usize) -> (String, String) 
 
 /// A turn's card: `message` (the user's) and `reply`, the agent's last.
 fn peek_text(item: &loft_protocol::Item, reply: Option<&str>) -> (String, String) {
-    let loft_protocol::ItemBody::UserMessage { text, attachments } = &item.body else {
+    let loft_protocol::ItemBody::UserMessage {
+        text, attachments, ..
+    } = &item.body
+    else {
         return Default::default();
     };
     let title = text

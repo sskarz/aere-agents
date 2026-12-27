@@ -692,7 +692,7 @@ async fn agents_drive_the_browser_through_the_mcp_bridge() {
         "{nav}"
     );
     let threads = bridge.tool("list_threads", serde_json::json!({})).await;
-    assert_eq!(threads["isError"], false);
+    assert_ne!(threads["isError"], true, "{threads}");
 
     bridge.stop().await;
     env.daemon.shutdown().await;
@@ -2201,13 +2201,13 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
 
     // Reads stay in the project.
     let listed = bridge.tool("list_threads", json!({})).await;
-    assert_eq!(listed["isError"], false, "{listed}");
-    assert!(text(&listed).contains(thread.id.as_str()), "{listed}");
-    assert!(!text(&listed).contains(hidden.id.as_str()), "{listed}");
+    assert_ne!(listed["isError"], true, "{listed}");
+    assert!(text(&listed).contains("- t1 "), "{listed}");
+    assert!(!text(&listed).contains("Private plans"), "{listed}");
     for (tool, args) in [
-        ("read_thread", json!({ "thread_id": hidden.id })),
+        ("read_chat", json!({ "thread_id": hidden.id })),
+        ("read_thread", json!({ "thread": hidden.id })),
         ("get_thread_diff", json!({ "thread_id": hidden.id })),
-        ("thread_status", json!({ "thread_id": hidden.id })),
     ] {
         let r = bridge.tool(tool, args).await;
         assert_eq!(r["isError"], true, "{tool}: {r}");
@@ -2215,20 +2215,10 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
 
     // It is told that there is no starting anything elsewhere, rather than
     // finding it here.
-    for (tool, args) in [
-        (
-            "spawn_thread",
-            json!({ "prompt": "look", "project": "Elsewhere" }),
-        ),
-        (
-            "create_automation",
-            json!({ "name": "x", "prompt": "x", "every_minutes": 60, "project": "Elsewhere" }),
-        ),
-    ] {
-        let r = bridge.tool(tool, args).await;
-        assert_eq!(r["isError"], true, "{tool}: {r}");
-        assert!(text(&r).contains("project"), "{tool}: {r}");
-    }
+    let there = json!({ "name": "x", "prompt": "x", "every_minutes": 60, "project": "Elsewhere" });
+    let r = bridge.tool("create_automation", there).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(text(&r).contains("project"), "{r}");
 
     // An automation it can't raise above its own mode, created or changed;
     // within it, it is asked about.
@@ -2262,7 +2252,7 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
     // Full access: nothing asked. Another project is still another project.
     set_mode(PermissionMode::FullAccess).await.unwrap();
     let r = bridge
-        .tool("read_thread", json!({ "thread_id": hidden.id }))
+        .tool("read_chat", json!({ "thread_id": hidden.id }))
         .await;
     assert_eq!(r["isError"], true, "{r}");
     let deleted = bridge.tool("delete_automation", nightly).await;

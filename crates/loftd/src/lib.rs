@@ -76,6 +76,8 @@ pub struct Daemon {
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     web_task: tokio::task::JoinHandle<()>,
+    /// Does what projects' coordinators are to be told, when it is time.
+    projects_task: tokio::task::JoinHandle<()>,
     /// Deletes archived threads past `threads.delete_archived_after_days`.
     cleanup_task: tokio::task::JoinHandle<()>,
     /// Starts automations' runs when they are due.
@@ -210,6 +212,7 @@ impl Daemon {
         // status asked at once is true; then it follows the config.
         web.follow().await;
         let web_task = web.follow_config();
+        let projects_task = core.spawn_projects();
         let cleanup_task = core.spawn_archive_cleanup();
         let automations_task = core.spawn_automations();
         let limits_task = core.spawn_limit_resumes();
@@ -221,6 +224,7 @@ impl Daemon {
             shutdown_tx,
             task,
             web_task,
+            projects_task,
             cleanup_task,
             automations_task,
             limits_task,
@@ -238,6 +242,7 @@ impl Daemon {
 
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
+        self.projects_task.abort();
         self.cleanup_task.abort();
         self.automations_task.abort();
         self.limits_task.abort();

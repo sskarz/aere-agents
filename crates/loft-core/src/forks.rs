@@ -9,7 +9,7 @@ use crate::{Core, CoreResult, handoff};
 use loft_git::worktree as wt;
 use loft_protocol::{
     DiffScope, ErrorBody, ErrorCode, Event, ForkKind, HarnessId, Item, ItemBody, ItemId,
-    ItemStatus, Response, Thread, ThreadId, ThreadParent, ThreadStatus, ThreadWorkspace,
+    ItemStatus, Response, StartedBy, Thread, ThreadId, ThreadParent, ThreadStatus, ThreadWorkspace,
 };
 use loft_store::now_ms;
 use std::path::{Path, PathBuf};
@@ -222,6 +222,7 @@ impl Core {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -398,6 +399,7 @@ impl Core {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: self.role_in(&self.project(&parent.project_id)?, StartedBy::Person)?,
         };
         let mut events = vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -463,14 +465,7 @@ impl Core {
             .join(slug_or(&project.name, "project"));
         let ref_name = format!("{}/{}/fork", loft_git::REF_PREFIX, child);
         let project_cfg = loft_config::ProjectConfig::load(&repo);
-        if let Some(cmd) = project_cfg
-            .worktree
-            .setup
-            .clone()
-            .filter(|c| !c.trim().is_empty())
-        {
-            crate::lock(&self.pending_setup).insert(child.clone(), cmd);
-        }
+        let setup = project_cfg.worktree.setup.clone();
         let workspace = blocking(move || {
             let base = base
                 .or_else(|| wt::current_branch(&repo))
@@ -501,6 +496,9 @@ impl Core {
             })
         })
         .await?;
+        if let Some(command) = setup.filter(|c| !c.trim().is_empty()) {
+            self.with_store(|s| s.set_setup(child, Some(&command)))?;
+        }
         let cwd = match &workspace {
             ThreadWorkspace::Worktree { path, .. } => path.clone(),
             _ => parent.cwd.clone(),

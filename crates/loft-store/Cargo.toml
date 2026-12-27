@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-store"
 description = "SQLite persistence (ADR-0006)"
@@ -5,6 +6,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+# A store that stops taking writes at a chosen point (`Life`).
+test-support = []
 
 [dependencies]
 loft-protocol.workspace = true

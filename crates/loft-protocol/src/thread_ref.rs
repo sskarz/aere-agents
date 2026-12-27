@@ -3,7 +3,7 @@
 //! is sent as, one line the agent can act on:
 //!
 //! ```text
-//! [Agentloft thread "Title" (thread_id 0193…): read it with the agentloft read_thread tool if it is relevant]
+//! [Agentloft thread "Title" (thread_id 0193…): read it with the agentloft read_chat tool if it is relevant]
 //! ```
 //!
 //! The core reads it back too: a thread the person named this way in a
@@ -14,7 +14,7 @@ use crate::ThreadId;
 
 pub const OPEN: &str = "[Agentloft thread \"";
 pub const ID: &str = "\" (thread_id ";
-pub const CLOSE: &str = "): read it with the agentloft read_thread tool if it is relevant]";
+pub const CLOSE: &str = "): read it with the agentloft read_chat tool if it is relevant]";
 
 /// `line` as a thread reference (its title and thread), if it is exactly one.
 pub fn parse(line: &str) -> Option<(&str, ThreadId)> {

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Threads their agent's usage limit stopped (`Thread::limit`) carry on
 //! when the limit resets, if they were told to: each on its own
 //! (`Request::ResumeAtReset`) or all of them (`threads.resume_at_reset`).
@@ -75,19 +76,19 @@ impl Core {
     /// Tell every thread whose limit has reset to carry on; returns when
     /// the next one is due.
     pub(crate) fn resume_due(self: &Arc<Self>, now: i64) -> Option<i64> {
-        let due: Vec<ThreadId> = {
+        let due: Vec<(ThreadId, i64)> = {
             let mut resumes = lock(&self.limit_resumes);
-            let due: Vec<ThreadId> = resumes
+            let due: Vec<(ThreadId, i64)> = resumes
                 .iter()
                 .filter(|(_, at)| **at + AFTER_RESET_MS <= now)
-                .map(|(id, _)| id.clone())
+                .map(|(id, at)| (id.clone(), *at))
                 .collect();
-            for id in &due {
+            for (id, _) in &due {
                 resumes.remove(id);
             }
             due
         };
-        for id in due {
+        for (id, at) in due {
             // Archived or deleted since: nothing carries on.
             let live = self
                 .with_store(|s| s.thread(&id))
@@ -100,7 +101,7 @@ impl Core {
             tracing::info!(thread = %id, "usage limit reset: carrying on");
             match self.thread_handle(&id) {
                 Ok(handle) => {
-                    let _ = handle.send(ThreadCmd::LimitReset);
+                    let _ = handle.send(ThreadCmd::LimitReset { at });
                 }
                 Err(err) => tracing::warn!(thread = %id, err = %err.message, "limit resume"),
             }

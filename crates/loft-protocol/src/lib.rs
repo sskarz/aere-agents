@@ -752,7 +752,8 @@ pub enum Request {
     /// An agent starts another thread (orchestration): a child of `from`,
     /// with `from`'s agent, model, effort and permissions unless given, in
     /// `from`'s workspace (or a new worktree from it), sent `prompt` at
-    /// once. Answers `Response::Thread`.
+    /// once. Answers `Response::Thread`. agentloft's own, kept for merges
+    /// from there: agents start threads with their project's tools.
     SpawnThread {
         from: ThreadId,
         prompt: String,
@@ -884,7 +885,8 @@ pub enum Request {
         #[serde(default)]
         code: String,
     },
-    /// Agent-facing thread queries (Agentloft MCP server, ADR-0013).
+    /// Agent-facing thread queries (ADR-0013). agentloft's own, kept for
+    /// merges from there, as `SpawnThread` is.
     ListThreads {
         #[serde(default)]
         query: Option<String>,
@@ -1099,6 +1101,41 @@ pub enum Request {
     ListVerifyChecks {
         project_id: ProjectId,
     },
+    // -- projects: the coordinator and its threads --------------------------
+    /// The project's coordinator, made if it has none yet (with `harness`,
+    /// or the project's own default). Always the same chat, whoever asks
+    /// (`Response::Thread`).
+    OpenCoordinator {
+        project_id: ProjectId,
+        harness: HarnessId,
+    },
+    /// The person's answer on a card in the coordinator's chat, to what one
+    /// of the project's threads (or the coordinator) asks. `NotFound` if it
+    /// isn't waiting any more, or if that can't be answered there: a card
+    /// that can't show all of what it asks for takes only a no.
+    PressCard {
+        project_id: ProjectId,
+        /// The chat that asks, and its request, as the card names them.
+        thread_id: ThreadId,
+        request_id: RequestId,
+        press: CardPress,
+    },
+    /// A thread of a project is done, or isn't after all
+    /// (`Response::Thread`).
+    SetThreadResolved {
+        thread_id: ThreadId,
+        resolved: bool,
+    },
+    /// What this agent can call, and what it is told of its part
+    /// (`Response::Json`: `tools` and `instructions`, as MCP has them).
+    AgentTools,
+    /// An agent's call of one of those tools, as it came. Answers with the
+    /// call's MCP result (`Response::Json`), refusals too.
+    AgentToolCall {
+        name: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+    },
     /// Run one or all `[[verify]]` verification gates in `thread_id`'s working
     /// directory (`Response::VerifyResults`). None runs while the person has
     /// not allowed every one of them (`Response::VerifyAsk`).
@@ -1113,6 +1150,23 @@ pub enum Request {
         project_id: ProjectId,
         commands: Vec<String>,
     },
+}
+
+/// What the person pressed (or typed) on a card.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CardPress {
+    AllowOnce,
+    Deny,
+    /// Which of the question's choices, from 0.
+    Choices {
+        picked: Vec<usize>,
+    },
+    /// Their own words.
+    Words {
+        text: String,
+    },
+    Skip,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

@@ -103,7 +103,8 @@ pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Messa
     None
 }
 
-/// After a turn that was stopped or failed the messages in line wait for the person. They wrote another one: now they go.
+/// After a turn that was stopped or failed the messages in line wait for the person. They wrote another one: now theirs go. What an
+/// agent wrote never goes this way: sent like that it would have the person's word.
 async fn go_on(engine: &dyn Engine, thread_id: ThreadId) {
     let Ok(Snapshot::Thread { turns, queue, .. }) =
         engine.look(Topic::Thread(thread_id.clone())).await
@@ -111,7 +112,8 @@ async fn go_on(engine: &dyn Engine, thread_id: ThreadId) {
         return;
     };
     let is_busy = turns.iter().any(|turn| turn.status == TurnStatus::Running);
-    if let Some(first) = queue.first().filter(|_| !is_busy) {
+    let first = queue.iter().find(|one| one.from.is_none());
+    if let Some(first) = first.filter(|_| !is_busy) {
         let id = first.id;
         engine.ask(Request::SendQueued { thread_id, id }).await.ok();
     }

@@ -9,7 +9,6 @@
 //! door gets wrong, a device reaches no file, no terminal, no setting and no
 //! browser. A new request is refused until somebody adds it.
 
-use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     Attachment,
@@ -66,14 +65,9 @@ impl Core {
                 {
                     return Err(no("A browser can only be set up on the computer itself"));
                 }
-                let respond = |reply| ThreadCmd::Respond {
-                    request_id,
-                    decision,
-                    answer,
-                    is_elsewhere: true,
-                    reply,
-                };
-                return self.thread_call(&thread_id, respond).await;
+                return self
+                    .respond(&thread_id, request_id, decision, answer, None, true)
+                    .await;
             }
             other => other,
         };
@@ -113,7 +107,7 @@ impl Core {
                 let project = self
                     .with_store(|s| s.project(project))?
                     .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-                self.new_thread(id, &project, harness, None)?
+                self.create_in(id, &project, harness, None)?
             }
         };
         Ok((thread, true))
