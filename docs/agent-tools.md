@@ -18,9 +18,9 @@ The lists, roles and skills are the same. Reading a call is stricter, and answer
 
 - A field of the wrong kind is refused in words. The Mac app takes it for a missing one, so `"done": "true"` reports without being done.
 - What doesn't show is left out of messages, questions to the coordinator, reports and tasks. The Mac app lets it through to the other agent.
-- What stands on a card (a question, its choices, a plan, a title, a status) is refused with such characters, as there, and the refusal names the character. Also an artifact's summary and note. Gaps are closed up, a choice is one line, and no two choices are the same.
+- What stands on a card (a question, its choices, a plan, a title, a status) is refused with such characters, as there, and the refusal names the character. Also an artifact's summary and note. The marks that Mongolian and Japanese names need pass; a zero-width space in Khmer, a direction mark in Hebrew and the flags of England, Scotland and Wales don't, and in a message they are lost. Gaps are closed up, a choice is one line, and no two choices are the same.
 - A report has the limit of a message, 8,000 characters, and all the edits of one call together that of an artifact, 2 MB. They had none.
-- `read_reports` has a limit of 24,000 characters in all. Long reports are cut, none is left out.
+- `read_reports` has a limit of 24,000 characters in all. Long reports are cut, none is left out. `read_thread` says how many older messages it doesn't show.
 - `resolve_thread` refuses `reopen` together with `stop`.
 - A blank `summary` in `update_artifact` counts as none. There it clears the summary, but agents fill in fields they don't need.
 - Names of files, folders and branches, and a thread's title and state, stand inside the fence, not among Aere's words.

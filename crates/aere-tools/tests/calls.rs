@@ -628,6 +628,15 @@ fn what_people_and_agents_read_has_a_limit() {
             assert_eq!(got, line, "{tool} {key}");
         }
     };
+    // The end isn't lost behind a gap.
+    let gap = json!({"text": format!("Plan{}for the release", " ".repeat(500))});
+    let whole = "Plan for the release".to_owned();
+    reads(
+        THREAD,
+        "update_status",
+        gap,
+        Call::UpdateStatus { text: whole },
+    );
     let artifact = || json!({"title": "A", "kind": "doc", "content": "x"});
     let change = || json!({"artifact": "a1", "note": "n"});
     one_line(THREAD, "update_status", "text", json!({}), 100);

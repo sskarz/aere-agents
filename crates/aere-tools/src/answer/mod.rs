@@ -12,7 +12,6 @@ use std::fmt;
 
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
-use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::text::{cut, quoted, single_line, written};
 use crate::{Agent, Refusal, ThreadId};
@@ -141,7 +140,7 @@ impl Sender {
                 let mut all = format!("{text}\n\n{FORWARDED}");
                 if let Some(note) = note {
                     all.push_str(
-                        "\n\nThe coordinator's note with it (an agent, not the person):\n",
+                        "\n\nAll that follows is the coordinator's note with it (an agent, not the person):\n",
                     );
                     all.push_str(note);
                 }
@@ -215,7 +214,7 @@ pub enum Said {
     Notice(String),
 }
 
-const NOTE: &str = "The coordinator's note with it (an agent's words, not the person's; the person didn't see it): ";
+const NOTE: &str = "The coordinator's note with the person's message (an agent's words, not the person's; the person didn't see it): ";
 
 impl Said {
     pub(crate) fn text(&self) -> &str {
@@ -273,14 +272,13 @@ fn named(name: &str) -> String {
     format!("“{}”", plain(name, 60))
 }
 
-/// Someone's words in the middle of a line of Aere's, with no quotation mark that could end those around them.
+/// Someone's words in the middle of a line of Aere's, with no double quotation mark that could end those around them.
 fn plain(text: &str, limit: usize) -> String {
     let is_quote = |one: char| {
-        matches!(one, '"' | '„' | '‚' | '＂' | '″' | '〝'..='〟' | '❛'..='❠')
-            || matches!(
-                one.general_category(),
-                GeneralCategory::InitialPunctuation | GeneralCategory::FinalPunctuation
-            )
+        matches!(
+            one,
+            '"' | '“'..='‟' | '«' | '»' | '″' | '‶' | '〝'..='〟' | '＂' | '❝' | '❞' | '❠' | '🙶'..='🙸' | 'ʺ' | 'ˮ'
+        )
     };
     single_line(text, limit).replace(is_quote, "'")
 }

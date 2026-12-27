@@ -40,12 +40,10 @@ pub(crate) fn single_line(text: &str, limit: usize) -> String {
     let mut line = String::new();
     // Longer than any line: the rest can't be part of it, and a text may have megabytes.
     let most = limit.saturating_mul(16).saturating_add(1024);
-    let mut too_long = false;
     let mut blank = false;
     let mut seen = Seen::default();
     for one in text.chars() {
         if line.len() > most {
-            too_long = true;
             break;
         }
         if one.is_whitespace() || one.is_control() {
@@ -59,7 +57,7 @@ pub(crate) fn single_line(text: &str, limit: usize) -> String {
             line.push(one);
         }
     }
-    if !too_long && fits(&line, limit) {
+    if fits(&line, limit) {
         return line;
     }
     let mut short = prefix(&line, limit.saturating_sub(1)).to_owned();
@@ -111,6 +109,16 @@ impl Seen {
                     matches!(last, '#' | '*' | '0'..='9' | '©' | '®') || last >= '\u{2000}'
                 }
             },
+            // Which form of a letter is meant, in Mongolian and in Japanese names.
+            '\u{180B}'..='\u{180F}' if matches!(self.last, Some('\u{1820}'..='\u{18AA}')) => true,
+            '\u{E0100}'..='\u{E01EF}'
+                if matches!(
+                    self.last,
+                    Some('\u{3400}'..='\u{9FFF}' | '\u{20000}'..='\u{3FFFF}')
+                ) =>
+            {
+                true
+            }
             // Letters, marks and signs by their kind, but nothing is drawn for them.
             '\u{034F}'
             | '\u{115F}'
@@ -199,8 +207,10 @@ pub(crate) fn closed_up(text: &str) -> String {
     let (mut lines, mut blanks) = (0, 0);
     let keep = |one: &char| match one {
         '\n' => {
-            blanks = 0;
             lines += 1;
+            if lines <= 2 {
+                blanks = 0;
+            }
             lines <= 2
         }
         one if one.is_whitespace() => {
@@ -271,19 +281,22 @@ impl Words {
         let at = self.first_in(text);
         let from = text.floor_char_boundary(at.saturating_sub(NEAR));
         let to = text.ceil_char_boundary(at + NEAR);
-        let before: Vec<_> = text[from..at].graphemes(true).collect();
-        let after: Vec<_> = text[at..to].graphemes(true).collect();
+        // Each side by itself: cleaned and cut together, the word could be what is cut off.
+        let mut before = single_line(&text[from..at], usize::MAX);
+        if text[..at].ends_with(char::is_whitespace) && !before.is_empty() {
+            before.push(' ');
+        }
+        let after = single_line(&text[at..to], usize::MAX);
+        let before: Vec<_> = before.graphemes(true).collect();
+        let after: Vec<_> = after.graphemes(true).collect();
         let start = LENGTH.saturating_sub(after.len()).max(BEFORE);
         let start = before.len().saturating_sub(start);
         let end = after.len().min(LENGTH - (before.len() - start));
-        let middle = before[start..].concat() + &after[..end].concat();
+        let whole = end == after.len();
+        let (before, after) = (before[start..].concat(), after[..end].concat());
         let head = if from + start == 0 { "" } else { "…" };
-        let tail = if to == text.len() && end == after.len() {
-            ""
-        } else {
-            "…"
-        };
-        format!("{head}{}{tail}", single_line(&middle, LENGTH))
+        let tail = if to == text.len() && whole { "" } else { "…" };
+        format!("{head}{}{after}{tail}", before.trim_start())
     }
 
     /// Where in `text` the first word begins.
@@ -433,6 +446,8 @@ mod tests {
             "ی\u{200C}\u{200C}",
             "ی\u{200D}\u{200D}",
             "ی\u{200D}\u{FE0F}",
+            "葛\u{E0100}\u{E0101}",
+            "ᠠ\u{180B}\u{180B}",
         ] {
             assert!(hides_text(hides), "{hides:?}");
         }
@@ -445,6 +460,8 @@ mod tests {
             "٣\u{6DD} \u{600}١",
             "བོད་སྐད",
             "ភាសាខ្មែរ",
+            "葛\u{E0100}城",
+            "ᠠ\u{180B}ᠨ\u{180E}ᠠ",
             "e\u{301}\u{302}",
         ] {
             assert_eq!(hidden(shows), None, "{shows}");
@@ -498,10 +515,16 @@ mod tests {
         let text = "needle".to_owned() + &"b".repeat(234);
         assert_eq!(find(&text), text);
         assert_eq!(find("a\u{202E}\u{2028}needle"), "a needle");
+        assert_eq!(find(&("\n".repeat(400) + "needle")), "needle");
+        // Characters of many bytes each don't push the word out.
+        let text = "👩‍👩‍👧‍👦".repeat(400) + "needle";
+        assert!(find(&text).ends_with("👦needle"));
     }
 
     #[test]
     fn a_card_has_no_long_gaps() {
+        let gap = ("\n".to_owned() + &" ".repeat(20)).repeat(40);
+        assert_eq!(closed_up(&format!("a{gap}b")).len(), 2 + 2 + 40);
         assert_eq!(closed_up("a\n\n\n \n\nb\n\nc\n  d"), "a\n\n b\n\nc\n  d");
         assert_eq!(
             closed_up(&format!("a{}b", " ".repeat(90))),

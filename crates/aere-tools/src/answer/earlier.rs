@@ -38,6 +38,9 @@ pub fn message(said: &[Said], number: usize, nonce: Nonce) -> Answer {
 
 /// The messages before the one with the number `before`, or the latest: as many as fit.
 pub fn page(chats: &[Chat], said: &[Said], before: Option<usize>, nonce: Nonce) -> Answer {
+    if said.is_empty() {
+        return gone().into();
+    }
     let mut first = end(said, before);
     let mut left = limits::READ;
     let mut lines = Vec::new();
@@ -93,7 +96,11 @@ pub fn find(said: &[Said], words: &Words, before: Option<usize>, nonce: Nonce) -
                 Some(note) if !words.begin_in(one.text()) => (NOTE.to_owned(), note),
                 _ => (one.who(), one.text()),
             };
-            lines.push(format!("{last}. {who}{}", words.snippet(text)));
+            let found = words.snippet(text);
+            lines.push(match one {
+                Said::Did(_) => format!("{last}. ({found})"),
+                _ => format!("{last}. {who}{found}"),
+            });
         }
     }
     if lines.is_empty() {

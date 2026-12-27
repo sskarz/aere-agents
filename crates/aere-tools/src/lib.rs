@@ -19,6 +19,8 @@
 //!   message without a line of Aere's is the person's own.
 //! - Log a [`Call`], an [`Answer`] or a [`Refusal`] with `{:?}` only: that has no words of the person's or an agent's. The
 //!   other types with words in them have no `Debug`.
+//! - Find another project by the name an answer gave: there a double quotation mark is written `'`, and in a message a
+//!   name longer than 60 characters ends in "…".
 //! - Know a note by its name without its case: `Release.md` and `release.md` are one file on most Macs and on Windows.
 
 pub mod answer;

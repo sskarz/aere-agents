@@ -407,6 +407,14 @@ pub fn read(thread: &Thread, said: &[Said], last: usize, nonce: Nonce) -> Answer
         left = rest;
         lines.push(line);
     }
+    match said.len() - lines.len() {
+        0 => {}
+        // The thread's agent can write so much that the person's words don't fit.
+        older => head.push_str(&format!(
+            "\n{} before these.",
+            counted(older, "more message")
+        )),
+    }
     if lines.is_empty() {
         lines.push("(nothing in this thread yet)".to_owned());
     }
@@ -660,33 +668,45 @@ pub fn reports(reports: &[Report], last: usize, nonce: Nonce) -> Answer {
     if shown.is_empty() {
         return Answer::said("No reports yet.");
     }
+    let texts: Vec<_> = shown.iter().map(|report| quoted(&report.text)).collect();
+    // The room is shared out from the shortest one up, so what they leave goes to the long ones.
+    let mut sizes: Vec<_> = texts.iter().map(|text| length(text)).collect();
+    sizes.sort_unstable();
     let mut left = limits::READ_REPORTS;
-    let mut lines = Vec::new();
-    for (index, report) in shown.iter().enumerate().rev() {
+    let mut share = 0;
+    for (index, size) in sizes.iter().enumerate() {
+        share = left / (sizes.len() - index);
+        left -= share.min(*size);
+    }
+    let mut are_cut = false;
+    let rows = shown.iter().zip(&texts).map(|(report, text)| {
         let seen = if report.seen {
             ", seen by the person"
         } else {
             ""
         };
-        // Its share of what the newer ones left; `index` older ones come after it.
-        let share = left / (index + 1);
-        let (text, more) = cut(&report.text, share);
-        let text = quoted(text);
-        let text = match cut(&text, share) {
-            (_, false) if !more => text,
-            (head, _) => format!("{head}{SHORTENED}"),
+        let (text, end) = match cut(text, share) {
+            (text, false) => (text, ""),
+            (text, true) => {
+                are_cut = true;
+                (text, SHORTENED)
+            }
         };
-        left = left.saturating_sub(length(&text));
-        lines.push(format!(
-            "- {} ({}{seen}): {text}",
+        format!(
+            "- {} ({}{seen}): {text}{end}",
             report.thread,
             ago(report.seconds_ago)
-        ));
-    }
-    lines.reverse();
+        )
+    });
+    let rows: Vec<_> = rows.collect();
+    let more = if are_cut {
+        " (long ones are cut: a smaller last shows more of them)"
+    } else {
+        ""
+    };
     Answer::said(format!(
-        "{}, newest last:\n{}",
-        counted(lines.len(), "report"),
-        nonce.fence(&lines.join("\n"))
+        "{}, newest last{more}:\n{}",
+        counted(rows.len(), "report"),
+        nonce.fence(&rows.join("\n"))
     ))
 }

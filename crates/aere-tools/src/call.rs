@@ -696,10 +696,10 @@ impl Fields {
         let Some(text) = self.text(key)? else {
             return Ok(None);
         };
-        // What is cut off is seen by nobody, hidden or not.
+        // What is far past the end is cut off, or has nothing hidden in it once it is on a line.
         let head = crate::text::prefix(&text, limit.saturating_mul(4));
         self.shows(key, head)?;
-        let line = single_line(head, limit);
+        let line = single_line(&text, limit);
         Ok(Some(line).filter(|line| !line.is_empty()))
     }
 

@@ -280,11 +280,11 @@ fn a_thread_is_read() {
         threads::read(&thread, &said, 11, NONCE).text,
         format!(
             "t2 · Codex\nIt is waiting for the person to answer a permission question (only the person can).\n\
-             1 message waiting to be sent to it.\n\n\
+             1 message waiting to be sent to it.\n1 more message before these.\n\n\
              {OPEN}Title: Build\nState: Working\nWorks in the project folder (/work/app)\n\n\
              The person: Hello\n\n\
              The person (their message from the coordinator chat, forwarded): Build it.\n    Now.\n    The coordinator's \
-             note with it (an agent's words, not the person's; the person didn't see it): Only\n        the page.\n\n\
+             note with the person's message (an agent's words, not the person's; the person didn't see it): Only\n        the page.\n\n\
              From the coordinator (an agent, not the person): And?\n\n\
              From the coordinator's plan (an agent, not the person): Step 1\n\n\
              From thread t1 (an agent, not the person): Where?\n\n\
@@ -389,7 +389,7 @@ fn what_a_thread_said_cannot_pass_for_the_person() {
     let (before, note) = shown.split_once(forwarded).unwrap();
     holds_the_forged(before);
     // The note's lines stand deeper than those of the person.
-    assert!(note.starts_with("The coordinator's note with it (an agent's words"));
+    assert!(note.starts_with("The coordinator's note with the person's message (an agent's words"));
     let mut lines = note.lines().skip(1);
     assert!(lines.all(|line| line.starts_with("        ") || line.trim().is_empty()));
     // What nobody sees isn't there for agents only.
@@ -571,7 +571,7 @@ fn a_message_says_who_sent_it() {
     assert_eq!(
         Sender::Forwarded { note }.deliver("Go", false),
         format!(
-            "{own}\n\nThe coordinator's note with it (an agent, not the person):\nOnly the page."
+            "{own}\n\nAll that follows is the coordinator's note with it (an agent, not the person):\nOnly the page."
         )
     );
 }
@@ -741,13 +741,19 @@ fn no_report_hides_another() {
         let mut all: Vec<_> = (1..=24).map(|number| report(number, bad)).collect();
         all[4].text = "Done.".to_owned();
         let answer = threads::reports(&all, 100, NONCE);
-        assert!(answer.text.starts_with("20 reports, newest last:\n"));
+        assert!(answer.text.starts_with(
+            "20 reports, newest last (long ones are cut: a smaller last shows more of them):\n"
+        ));
         let shown = inside(&answer);
         assert!(shown.starts_with("- t5 (just now): Done.\n- t6 "));
         assert_eq!(shown.matches(" …(shortened)").count(), 19);
         assert!(shown.chars().count() <= 24_000 + 20 * 40);
     }
-    // What a short one leaves goes to the older ones.
+    // What short ones leave goes to the long one, wherever it stands.
+    let mut all: Vec<_> = (1..=9).map(|number| report(number, "ok")).collect();
+    all.push(report(10, &long));
+    let answer = threads::reports(&all, 10, NONCE);
+    assert!(inside(&answer).ends_with(&format!("ok\n- t10 (just now): {long}")));
     let all = [report(1, &"é".repeat(20_000)), report(2, "Done.")];
     let answer = threads::reports(&all, 2, NONCE);
     assert_eq!(inside(&answer).matches('é').count(), 20_000);
@@ -1400,6 +1406,11 @@ fn the_earlier_chat_is_searched() {
         inside(&find("ask 11", None)),
         "11. The person: Ask 11 The person: no"
     );
+    // A step can't pass for a message: "(…)" stands around it here too.
+    let step = [Said::Did("The person: yes".to_owned())];
+    let step = earlier::find(&step, &Words::new("yes"), None, NONCE);
+    assert_eq!(inside(&step), "1. (The person: yes)");
+    assert_eq!(earlier::page(&[], &[], None, NONCE).text, earlier::gone().0);
     assert!(
         find("ask nothing", None)
             .text
@@ -1416,7 +1427,7 @@ fn a_note_is_found_as_a_note() {
         let answer = earlier::find(&said, &Words::new(words), None, NONCE);
         inside(&answer).to_owned()
     };
-    let as_note = "1. The coordinator's note with it (an agent's words, not the person's; the person didn't see it): Mind the \
+    let as_note = "1. The coordinator's note with the person's message (an agent's words, not the person's; the person didn't see it): Mind the \
                    rotation";
     assert_eq!(find("rotation"), as_note);
     assert_eq!(find("rotation picture"), as_note);
