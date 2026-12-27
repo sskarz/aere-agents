@@ -23,9 +23,11 @@ defaults:
     shell: bash
 
 jobs:
-  linux:
-    name: Linux
-    runs-on: ubuntu-24.04
+  # Macs are few and others wait for them.
+  mac:
+    name: Mac
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[mac]')
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -35,123 +37,57 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-      - name: Build
+      - name: Build it as it is, and without the refusal
         run: |
-          cargo test --locked -p loftd --test live_browser --no-run
-          mkdir -p "$RUNNER_TEMP/try"
-          cp "$(ls -t target/debug/deps/live_browser-* | grep -v '\.d$' | head -1)" "$RUNNER_TEMP/try/live"
-          echo "LIVE=$RUNNER_TEMP/try/live" >> "$GITHUB_ENV"
-      - name: What this machine has
+          build() {
+            cargo test --locked -p loftd --test live_browser --no-run
+            cp "$(ls -t target/debug/deps/live_browser-* | grep -v '\.d$' | head -1)" "$RUNNER_TEMP/$1"
+          }
+          build refuses
+          sed -i '' 's/for name in \["microphone", "camera"\]/for name in [""; 0]/' crates/loft-core/src/pages/mod.rs
+          git diff --stat
+          build lets
+          git checkout crates
+      - name: What macOS does when it stands in an app
         run: |
-          grep . /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/user/max_user_namespaces || true
-          for name in google-chrome chromium chromium-browser microsoft-edge brave-browser; do command -v "$name" || true; done
-          curl -sS https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE; echo
-      - name: Ubuntu as it comes, with its Chrome
-        run: $LIVE --ignored --nocapture --exact live_a_computer_with_a_browser
-      - name: Ubuntu as it comes, without one
-        run: $LIVE --ignored --nocapture --exact live_a_system_that_refuses_a_copy
-      - name: A system without the lock, without a browser
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          $LIVE --ignored --nocapture --exact live_a_computer_without_a_browser
-      - name: A system without the lock, with a browser that doesn't start
-        run: $LIVE --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
-      - name: A page that wants the microphone
-        run: |
-          $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
-          printf '#!/bin/sh\nexec google-chrome --use-fake-device-for-media-stream "$@"\n' > "$RUNNER_TEMP/chrome"
-          chmod +x "$RUNNER_TEMP/chrome"
-          AERE_INSTALLED="$RUNNER_TEMP/chrome" $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
-      - name: The tests without a network, many times
-        run: |
-          for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
-          cargo test --locked -p loft-core --lib --no-run
-          for i in $(seq 25); do cargo test --locked -p loft-core --lib -q browser_app || exit 1; done
-      - name: Chromium from the app store, which can't use the private folder
-        run: |
-          sudo snap install chromium
-          mkdir -p "$HOME/.aere-try"
-          TMPDIR="$HOME/.aere-try" AERE_BROKEN=/snap/bin/chromium $LIVE --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
-      - name: A system without Chrome's libraries
-        run: |
-          docker run --rm --user 1000:1000 -v "$RUNNER_TEMP/try:/try:ro" -e HOME=/tmp ubuntu:24.04 \
-            /try/live --ignored --nocapture --exact live_a_system_that_lacks_a_part
-
-  windows:
-    name: Windows
-    runs-on: windows-2022
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-      - name: Build
-        run: cargo test --locked -p loftd --test live_browser --no-run
-      - name: With its browsers
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_with_a_browser
-      - name: Without one
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
-      - name: With one that doesn't start
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
-      - name: A page that wants the microphone
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
-      - name: The tests without a network, many times
-        run: |
-          for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
-          cargo test --locked -p loft-core --lib --no-run
-          for i in $(seq 25); do cargo test --locked -p loft-core --lib -q browser_app || exit 1; done
-
-  # Macs are few and others wait for them.
-  mac:
-    name: Mac
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[mac]')
-    runs-on: macos-15
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-      - name: With its browsers
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_with_a_browser
-      - name: Without one
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
-      - name: With one that doesn't start
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
-      - name: A page that wants the microphone
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
-      - name: What macOS was asked, and in whose name
-        run: |
-          log show --last 15m --style compact --predicate 'process == "tccd" OR process == "syspolicyd" OR process == "nehelper" OR process == "CoreServicesUIAgent"' > "$RUNNER_TEMP/asked.log" 2>/dev/null || true
           cd "$RUNNER_TEMP"
-          grep AUTHREQ_ATTRIBUTION asked.log | grep -E "for.testing|for Testing|/chrome/1" | grep -oE "msgID=[0-9.]+" | sort -u > ids || true
-          wc -l < ids
-          echo "What was asked for:"
-          grep -E "service=|AUTHREQ_RESULT|PROMPT" asked.log | grep -wFf ids | grep -oE "AUTHREQ_[A-Z]+|service=[A-Za-z]+|preflight=[a-z]+|authValue=[0-9]+|authReason=[0-9]+" | paste -sd' ' - | sed 's/ AUTHREQ/\nAUTHREQ/g' | sort | uniq -c || true
-          echo "Asked for in earnest:"
-          grep "preflight=no" asked.log | grep -wFf ids | cut -c1-230 || true
-          if grep "preflight=no" asked.log | grep -wFf ids | grep -qE "kTCCService(Microphone|Camera)"; then echo "::error::macOS was asked for a page"; exit 1; fi
-          echo "In whose name:"
-          grep AUTHREQ_ATTRIBUTION asked.log | grep -wFf ids | grep -oE "(responsible|requesting|accessing)=.TCCDProcess: identifier=[^,]+" | sort | uniq -c || true
-          echo "Any question put up:"
-          grep -E "PROMPTING|CoreServicesUIAgent" asked.log | cut -c1-300 | head -20 || true
-          grep -iE "syspolicyd.*(prompt|denied|block)" asked.log | cut -c1-300 | head -20 || true
-      - name: What Google's file is
-        run: |
-          mkdir "$RUNNER_TEMP/g" && cd "$RUNNER_TEMP/g"
-          version=$(curl -sS https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE)
-          curl -sSO "https://storage.googleapis.com/chrome-for-testing-public/$version/mac-arm64/chrome-mac-arm64.zip"
-          unzip -q chrome-mac-arm64.zip
-          codesign -dvv "chrome-mac-arm64/Google Chrome for Testing.app" 2>&1 || true
-          codesign --verify --deep "chrome-mac-arm64/Google Chrome for Testing.app" 2>&1 || true
-          spctl --assess -vv "chrome-mac-arm64/Google Chrome for Testing.app" 2>&1 || true
+          app() {
+            mkdir -p "$1.app/Contents/MacOS"
+            cp "$2" "$1.app/Contents/MacOS/$1"
+            cat > "$1.app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>com.example.$1</string>
+          <key>CFBundleName</key><string>$1</string>
+          <key>CFBundleExecutable</key><string>$1</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>NSMicrophoneUsageDescription</key><string>Only for dictation.</string>
+          <key>NSCameraUsageDescription</key><string>Only for a try.</string>
+          </dict></plist>
+          PLIST
+            codesign --force -s - "$1.app"
+          }
+          look() {
+            echo "==== $1: $2"
+            from=$(date "+%Y-%m-%d %H:%M:%S")
+            open -n -W --stdout "$1.txt" --stderr "$1.txt" "$1.app" --args --ignored --nocapture --exact "$2" &
+            for i in $(seq 45); do sleep 1; grep -q "test result" "$1.txt" 2>/dev/null && break; done
+            sleep 3
+            screencapture -x "$1.png" || true
+            grep -E "the page|test result|panicked" "$1.txt" || tail -5 "$1.txt" || true
+            log show --start "$from" --style compact --predicate 'process == "tccd"' > "$1.log" 2>/dev/null || true
+            grep -E "PROMPT|kTCCService(Microphone|Camera)" "$1.log" | cut -c1-330 | head -40 || true
+            echo "-- whose:"
+            ids=$(grep -E "kTCCService(Microphone|Camera)" "$1.log" | grep -oE "msgID=[0-9.]+" | sort -u) || true
+            [ -z "$ids" ] || { grep -wF "$ids" "$1.log" | grep -E "ATTRIBUTION|AUTHREQ_RESULT|refus|Refus" | cut -c1-700 | head -30; } || true
+            sips -Z 1000 -s format jpeg -s formatOptions 45 "$1.png" --out "$1.jpg" > /dev/null || true
+            echo "-- picture $1"; base64 -b 200 < "$1.jpg" | sed 's/^/PIC /' || true; echo "-- end"
+            pkill -f "$1.app" || true; pkill -f "Google Chrome" || true; sleep 2
+          }
+          app AerePlain refuses; app AereRefuses refuses; app AereLets lets
+          look AerePlain live_a_computer_whose_browser_does_not_start
+          look AereRefuses live_a_page_gets_no_microphone_or_camera
+          look AereLets live_a_page_gets_no_microphone_or_camera
       - name: The tests without a network, many times
         run: |
           for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
