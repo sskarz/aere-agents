@@ -798,6 +798,10 @@ impl ThreadActor {
                         self.send_next = false;
                         if std::mem::take(&mut self.reset_waits) {
                             self.thread.limit = None;
+                            // Before the agent has ended, which takes a while.
+                            if let Err(err) = self.save_quietly() {
+                                tracing::warn!(thread = %self.thread.id, err = %err.message, "forget a reset");
+                            }
                         }
                     }
                     match changing || starts_again {
@@ -3672,7 +3676,10 @@ impl ThreadActor {
         // A newer limit has a reset of its own, and after a stop nothing goes
         // on by itself.
         self.reset_waits &= limit.is_none() && status != TurnStatus::Interrupted;
-        if limit != self.thread.limit {
+        // Kept until its reset has been used: an engine that is started again
+        // knows of it only from this.
+        let keeps = self.reset_waits && self.thread.limit.is_some();
+        if limit != self.thread.limit && !keeps {
             self.thread.limit = limit;
             self.core.limit_changed(&self.thread.id, limit);
         }

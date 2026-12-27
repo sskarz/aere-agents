@@ -149,7 +149,8 @@ impl Harness for StandIn {
         let (handle, mut ends) = SessionHandle::pair();
         let (id, log, go) = (self.id, self.log.clone(), self.go.clone());
         let (used, door) = (self.used.clone(), self.door.clone());
-        *lock(&self.events) = Some(ends.events.clone());
+        let events = self.events.clone();
+        *lock(&events) = Some(ends.events.clone());
         let mode = serde_json::to_value(cfg.permission_mode)?;
         if let Some(conversation) = &cfg.resume {
             lock(&log).push(format!("{id}: back in {conversation}"));
@@ -249,6 +250,8 @@ impl Harness for StandIn {
                     }
                     SessionCommand::Shutdown => {
                         lock(&log).push(format!("{id}: ended"));
+                        // Whoever stopped it waits until nothing can come.
+                        *lock(&events) = None;
                         break;
                     }
                     _ => {}
@@ -361,8 +364,6 @@ async fn desk_waiting(
             harnesses.clone(),
             CoreOptions {
                 flush_interval: Duration::from_millis(20),
-                // The stand-ins don't say when they have ended.
-                stop_wait: Duration::from_millis(20),
                 idle_timeout: rest,
                 word_wait,
                 config: config.clone(),
@@ -995,7 +996,6 @@ async fn agents_whose_limits_stop_them_do_not_pass_a_chat_around() {
         CoreOptions {
             config: d.core.config(),
             env: d.core.env(),
-            stop_wait: Duration::from_millis(20),
             ..Default::default()
         },
     );
@@ -2078,13 +2078,17 @@ impl Desk {
     }
 
     async fn ends_as(&self, n: usize, status: TurnStatus) {
+        self.completes(status);
+        self.turns(n).await;
+    }
+
+    fn completes(&self, status: TurnStatus) {
         let ended = HarnessEvent::TurnCompleted {
             status,
             usage: None,
             error: None,
         };
         self.emit(CLAUDE, ended);
-        self.turns(n).await;
     }
 
     /// Whoever has answered this is done with all that came before.
@@ -2293,13 +2297,12 @@ async fn an_agent_that_could_not_say_it_is_not_taken_to_have() {
 /// It had begun, and may take as long as it likes.
 #[tokio::test]
 async fn an_agent_that_says_what_came_of_its_work_is_not_cut_short() {
-    let wait = Duration::from_millis(300);
-    let d = desk_waiting(None, wait, "ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    // It has no time at all to begin another turn, but this one runs.
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
     d.starts_again_after("background").await;
+    d.begins(2).await;
     d.works_on(&[]);
-    d.emit(CLAUDE, HarnessEvent::TurnStarted);
-    d.until(|_, turns| turns.len() == 2).await;
-    tokio::time::sleep(wait * 2).await;
+    d.is_through().await;
     assert!(!d.has_ended());
     // Nor does it get anything new to do in it.
     let steer = Request::Steer {
@@ -2310,14 +2313,6 @@ async fn an_agent_that_says_what_came_of_its_work_is_not_cut_short() {
     assert_eq!(d.ask(steer).await.unwrap_err().code, ErrorCode::Conflict);
     d.ends(2).await;
     d.heard("claude: ended").await;
-    assert_eq!(d.said(), [""; 0]);
-
-    // One that says nothing is ended after that time.
-    let d = desk_waiting(None, wait, "ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
-    d.starts_again_after("background").await;
-    d.works_on(&[]);
-    d.heard("claude: ended").await;
-    assert_eq!(d.said().len(), 1);
 }
 
 /// Nothing takes the thread for one at rest, nor ends the agent for another
@@ -2458,13 +2453,14 @@ async fn a_reset_is_not_lost_on_an_agent_that_has_to_start_again() {
         "goes on",
         "says a word",
         "says it as the reset comes",
+        "says it as the engine ends",
         "is stopped",
         "has another limit",
     ] {
         let says = then.starts_with("says");
         let word_wait = if says { NEVER } else { Duration::ZERO };
         let agents = [(CLAUDE, Some(1.0))];
-        let d = desk_waiting(None, word_wait, "ask", &agents, |c| {
+        let mut d = desk_waiting(None, word_wait, "ask", &agents, |c| {
             c.threads.resume_at_reset = true;
         })
         .await;
@@ -2493,18 +2489,28 @@ async fn a_reset_is_not_lost_on_an_agent_that_has_to_start_again() {
                     CLAUDE,
                     HarnessEvent::LimitReached(LimitHit { resets_at_ms }),
                 );
-                let ended = HarnessEvent::TurnCompleted {
-                    status: TurnStatus::Failed,
-                    usage: None,
-                    error: None,
-                };
-                d.emit(CLAUDE, ended);
-                d.turns(2).await;
+                d.ends_as(2, TurnStatus::Failed).await;
                 d.works_on(&[]);
                 d.heard("claude: ended").await;
                 d.is_through().await;
                 assert!(d.thread().limit.unwrap().resume);
                 d.turns(2).await;
+            }
+            "says it as the engine ends" => {
+                // It may still say it in another turn, so it isn't ended.
+                d.begins(2).await;
+                d.works_on(&[]);
+                d.ends(2).await;
+                d.is_through().await;
+                assert!(!d.has_ended() && d.thread().limit.unwrap().resume);
+                d.core.shutdown().await;
+                d.restart();
+                assert_eq!(d.core.resume_due(reset() + 60_000), None);
+                d.answer(DecisionKind::AllowOnce).await;
+                d.turns(3).await;
+                assert!(d.sent().pop().unwrap().ends_with(CARRY_ON));
+                d.is_through().await;
+                assert_eq!(d.thread().limit, None);
             }
             _ => {
                 d.works_on(&[]);
@@ -2513,7 +2519,8 @@ async fn a_reset_is_not_lost_on_an_agent_that_has_to_start_again() {
                     if !is_late {
                         d.begins(n).await;
                     }
-                    d.ends(n).await;
+                    // The next one may begin at once.
+                    d.completes(TurnStatus::Completed);
                     n += 1;
                 }
                 d.answer(DecisionKind::AllowOnce).await;
