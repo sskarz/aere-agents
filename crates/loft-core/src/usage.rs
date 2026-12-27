@@ -97,12 +97,14 @@ pub(crate) struct Before {
 /// its own conversation, and knows nothing of another one the chat had before.
 /// `conversation` is the agent's id of the one it is in.
 pub(crate) fn settle(usage: &mut Usage, conversation: Option<&str>, before: &Before) {
+    let was = before.whole.as_ref();
     if let Some(whole) = usage.whole.as_mut() {
         whole.conversation = conversation.map(str::to_owned);
+        // The account may have changed since: some of it is still at rates.
+        whole.at_rates = usage.at_rates || was.is_some_and(|was| was.at_rates);
     }
     // Once a count isn't the chat's it never is again: an empty one says so.
     let not_the_chat_s = Box::new(ChatCount::default());
-    let was = before.whole.as_ref();
     if before.had_another
         || was == Some(&not_the_chat_s)
         || (usage.whole.as_ref().zip(was)).is_some_and(|(now, was)| is_another(now, was))
@@ -467,8 +469,37 @@ mod tests {
         Some(Box::new(ChatCount {
             tokens: Some(all(total)),
             cost_usd: cost,
+            at_rates: false,
             conversation: Some("one".into()),
         }))
+    }
+
+    /// On a plan first, then with a key.
+    #[test]
+    fn a_whole_cost_is_spent_only_if_all_of_it_was() {
+        let mut last = None;
+        for (cost, at_rates, is_whole_at_rates) in
+            [(0.1, false, false), (5., true, true), (5.1, false, true)]
+        {
+            let mut usage = Usage {
+                reply: Some(all(1)),
+                whole: whole(10, Some(cost)),
+                at_rates,
+                ..Usage::default()
+            };
+            let before = Before {
+                whole: last,
+                had_another: false,
+            };
+            settle(&mut usage, Some("one"), &before);
+            let said = loft_protocol::ChatUse::said(&usage);
+            assert_eq!(
+                (said.cost_usd, said.at_rates),
+                (Some(cost), is_whole_at_rates)
+            );
+            assert_eq!(usage.at_rates, at_rates, "the turn's own is its own");
+            last = usage.whole;
+        }
     }
 
     #[test]

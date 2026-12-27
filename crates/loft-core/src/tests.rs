@@ -5033,6 +5033,39 @@ async fn an_agent_is_started_once_for_its_limits() {
         assert_eq!(err.code, ErrorCode::Harness);
     }
     assert_eq!(held.calls.load(Ordering::SeqCst), 1);
+
+    // Its turn lasts as long as the program, also when nobody waits for it.
+    held.go.forget_permits(1);
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let mut left = Box::pin(core.handle(ask));
+    while held.calls.load(Ordering::SeqCst) == 1 {
+        let once = |cx: &mut std::task::Context<'_>| Poll::Ready(left.as_mut().poll(cx));
+        assert!(std::future::poll_fn(once).await.is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(left);
+    let mut next = Box::pin(core.plan_use.start(&codex));
+    let once = |cx: &mut std::task::Context<'_>| Poll::Ready(next.as_mut().poll(cx));
+    assert!(std::future::poll_fn(once).await.is_pending());
+    held.go.add_permits(1);
+    next.await;
+}
+
+#[tokio::test]
+async fn nothing_is_kept_of_an_agent_that_doesn_t_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Store::open(&dir.path().join("db")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions::default(),
+    );
+    let ask = Request::PlanLimits {
+        harness: HarnessId("nobody".into()),
+        refresh: true,
+    };
+    let err = core.handle(ask).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(lock(&core.plan_limits).is_empty());
 }
 
 /// The fake agent, as several.

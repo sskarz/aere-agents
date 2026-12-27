@@ -1294,11 +1294,18 @@ impl Core {
         if let Some(kept) = kept() {
             return kept;
         }
-        let _one = self.plan_use.start(harness).await;
+        // (Nothing is kept of a name no agent has.)
+        let h = self.harness(harness).ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("unknown harness `{harness}`"),
+            )
+        })?;
+        let turn = Arc::new(self.plan_use.start(harness).await);
         if let Some(kept) = kept() {
             return kept;
         }
-        let said = self.start_for_limits(harness).await;
+        let said = self.start_for_limits(harness, h, turn.clone()).await;
         if let Ok(info) = &said {
             self.plan_use.heard(harness, info);
         }
@@ -1307,13 +1314,12 @@ impl Core {
         said.map(|info| Response::AgentInfo { info })
     }
 
-    async fn start_for_limits(&self, harness: &HarnessId) -> CoreResult<serde_json::Value> {
-        let h = self.harness(harness).ok_or_else(|| {
-            ErrorBody::new(
-                ErrorCode::BadRequest,
-                format!("unknown harness `{harness}`"),
-            )
-        })?;
+    async fn start_for_limits(
+        &self,
+        harness: &HarnessId,
+        h: Arc<dyn Harness>,
+        turn: impl Send + 'static,
+    ) -> CoreResult<serde_json::Value> {
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), harness);
         if !hcfg.enabled {
@@ -1324,7 +1330,12 @@ impl Core {
         }
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
-        let got = tokio::task::spawn_blocking(move || h.plan_limits(&env, binary))
+        let program = move || {
+            // Until it ends, also when nobody waits for it any more.
+            let _turn = turn;
+            h.plan_limits(&env, binary)
+        };
+        let got = tokio::task::spawn_blocking(program)
             .await
             .map_err(internal)?
             .map_err(|err| ErrorBody::new(ErrorCode::Harness, format!("{err:#}")))?;

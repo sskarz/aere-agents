@@ -1020,6 +1020,9 @@ pub struct ChatCount {
     pub tokens: Option<Tokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// As [`Usage::at_rates`], for any part of the cost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_rates: bool,
     /// The agent's own id of the conversation this is of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<String>,
@@ -1106,7 +1109,7 @@ impl<'a> ChatUse<'a> {
             reply: usage.reply.as_ref(),
             whole: whole.and_then(|w| w.tokens.as_ref()),
             cost_usd: whole.and_then(|w| w.cost_usd),
-            at_rates: usage.at_rates,
+            at_rates: usage.at_rates || whole.is_some_and(|w| w.at_rates),
         }
     }
 

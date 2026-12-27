@@ -135,9 +135,11 @@ pub struct Translator {
     cost_before: Option<f64>,
     /// Our question for that total, asked as the session starts.
     cost_query: Option<String>,
-    /// The account is known to be on no plan. On one, what Claude calls a cost
-    /// is only what the same would cost at API rates.
-    is_charged: bool,
+    /// It said that the account is on no plan. It says so too when it was
+    /// given a plan's token.
+    says_no_plan: bool,
+    /// It works with an API key.
+    has_key: bool,
     /// Whether Claude has produced anything in this process: a total that
     /// arrives after that may already count some of the first turn.
     replied: bool,
@@ -396,8 +398,9 @@ impl Translator {
                 status: TurnStatus::Interrupted,
                 usage: self.carried.take().map(|used| {
                     let mut usage = used.usage();
-                    if let Some((result, _)) = &self.parked_result {
-                        self.add_whole(&mut usage, result);
+                    if let Some((result, _)) = self.parked_result.take() {
+                        self.add_whole(&mut usage, &result);
+                        usage.cost_usd = self.cost_since(&result);
                     }
                     usage
                 }),
@@ -405,6 +408,19 @@ impl Translator {
             }));
         }
         out
+    }
+
+    /// What was added to the conversation's cost until `result`, since this
+    /// was last asked.
+    fn cost_since(&mut self, result: &Value) -> Option<f64> {
+        let total = dollars(result.get("total_cost_usd"))?;
+        let before = self.cost_before.replace(total)?;
+        // A total below the last one is a count that started over.
+        Some(if total >= before {
+            total - before
+        } else {
+            total
+        })
     }
 
     /// What the whole conversation used, as `result` says it. Its subagents
@@ -420,7 +436,9 @@ impl Translator {
         usage.whole = Some(whole)
             .filter(|w| *w != ChatCount::default())
             .map(Box::new);
-        usage.at_rates = !self.is_charged;
+        // On a plan, what Claude calls a cost is only what the same would cost
+        // at API rates. Whether it is on one isn't always known.
+        usage.at_rates = !(self.says_no_plan && self.has_key);
     }
 
     /// Ask Claude for a report; the answer comes back as `Out::Reply`
@@ -911,6 +929,8 @@ impl Translator {
     fn on_system(&mut self, v: &Value) -> Vec<Out> {
         match str_at(v, "subtype") {
             Some("init") => {
+                let key = str_at(v, "apiKeySource");
+                self.has_key = key.is_some_and(|key| !matches!(key, "" | "none" | "oauth"));
                 let mut out = self.mode_said(v);
                 out.push(Out::Event(HarnessEvent::SessionReady {
                     models: vec![],
@@ -1624,7 +1644,7 @@ impl Translator {
             // just leaves the first turn without a cost.
             self.cost_query = None;
             let plan = v.pointer("/response/response/subscription_type");
-            self.is_charged = plan.is_some_and(|p| p.as_str().is_none_or(str::is_empty));
+            self.says_no_plan = plan.is_some_and(|p| p.as_str().is_none_or(str::is_empty));
             if self.cost_before.is_none() && !self.replied {
                 self.cost_before = dollars(v.pointer("/response/response/session/total_cost_usd"));
             }
@@ -1874,19 +1894,9 @@ impl Translator {
         if let Some(usage) = usage.as_mut() {
             self.add_whole(usage, v);
         }
-        if let Some(total) = dollars(v.get("total_cost_usd")) {
-            let cost = self.cost_before.map(|before| {
-                // A total below the last one is a count that started over.
-                if total >= before {
-                    total - before
-                } else {
-                    total
-                }
-            });
-            self.cost_before = Some(total);
-            if let Some(usage) = usage.as_mut() {
-                usage.cost_usd = cost;
-            }
+        let cost = self.cost_since(v);
+        if let Some(usage) = usage.as_mut() {
+            usage.cost_usd = cost;
         }
         // A turn of Claude's own ended; ours hasn't gone out.
         if self.turn_held.is_some() {
@@ -3487,19 +3497,18 @@ mod tests {
     }
 
     #[test]
-    fn on_a_plan_the_cost_is_only_what_it_would_be() {
+    fn a_cost_is_spent_only_with_a_key_and_no_plan() {
         let session = json!({"total_cost_usd": 0.0});
-        for (answer, at_rates) in [
-            (
-                json!({"session": session, "subscription_type": "max"}),
-                true,
-            ),
-            (
-                json!({"session": session, "subscription_type": null}),
-                false,
-            ),
+        let no_plan = json!({"session": session, "subscription_type": null});
+        let on_plan = json!({"session": session, "subscription_type": "max"});
+        for (answer, key, at_rates) in [
+            (&no_plan, Some("ANTHROPIC_API_KEY"), false),
+            (&on_plan, Some("ANTHROPIC_API_KEY"), true),
+            // What 2.1.358 says with a plan's token in its environment.
+            (&no_plan, Some("none"), true),
             // An older Claude doesn't say: then nobody claims it was spent.
-            (json!({"session": session}), true),
+            (&no_plan, None, true),
+            (&json!({"session": session}), Some("user"), true),
         ] {
             let mut t = Translator::new();
             let ask = t.ask_cost_so_far();
@@ -3507,6 +3516,7 @@ mod tests {
                 "subtype": "success", "request_id": ask["request_id"], "response": answer,
             }}));
             t.start_turn("x");
+            t.on_value(&json!({"type": "system", "subtype": "init", "session_id": "s", "apiKeySource": key}));
             let usage = used(&t.on_line(&result(10, 900, 0.25)));
             assert_eq!((usage.cost_usd, usage.at_rates), (Some(0.25), at_rates));
         }
@@ -3748,8 +3758,13 @@ mod tests {
         t.echoes = true;
         assert!(!completed(&t.on_line(&result(10, 900, 0.75))));
         let usage = used(&t.interrupt());
+        assert_eq!(cents(&usage), Some(50));
         assert_eq!(usage.whole.unwrap().cost_usd, Some(0.75));
         assert!(usage.reply.is_some() && usage.at_rates, "{:?}", usage.reply);
+        // The next turn is given only its own.
+        t.start_turn("z");
+        t.echoes = false;
+        assert_eq!(cents(&used(&t.on_line(&result(10, 900, 0.80)))), Some(5));
     }
 
     #[test]
