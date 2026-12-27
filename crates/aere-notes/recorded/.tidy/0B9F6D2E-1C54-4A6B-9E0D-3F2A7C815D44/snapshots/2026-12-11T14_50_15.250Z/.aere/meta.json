@@ -1,0 +1,59 @@
+{
+  "files" : {
+    "MEMORY.md" : {
+      "at" : "2026-12-11T14:46:09Z",
+      "by" : {
+        "label" : "the person"
+      },
+      "createdAt" : "2026-12-11T14:41:01Z",
+      "createdBy" : {
+        "agent" : "Claude Code",
+        "label" : "coordinator"
+      },
+      "digest" : "1bc36f5ad9ee8699870a7a2d84fb7003f25a7d3e7a44e1ecd5ad7c41b99bc807",
+      "isRule" : false
+    },
+    "Units.md" : {
+      "at" : "2026-12-11T14:42:03Z",
+      "by" : {
+        "agent" : "Antigravity",
+        "label" : "t3"
+      },
+      "createdAt" : "2026-12-11T14:42:03Z",
+      "createdBy" : {
+        "agent" : "Antigravity",
+        "label" : "t3"
+      },
+      "digest" : "38753ed5ee54688aa1a11ee280e8f89e232af1ed091655da8454621890226ff7",
+      "isRule" : false
+    },
+    "release-flow.md" : {
+      "at" : "2026-12-11T14:44:06Z",
+      "by" : {
+        "agent" : "Antigravity",
+        "label" : "t3"
+      },
+      "createdAt" : "2026-12-11T14:41:01Z",
+      "createdBy" : {
+        "agent" : "Claude Code",
+        "label" : "coordinator"
+      },
+      "digest" : "149712267719cb63bfdb15cb8da03ba4aa1fc76ad3c03efd20cde441e4b6fef7",
+      "isRule" : false
+    },
+    "review.md" : {
+      "at" : "2026-12-11T14:43:04Z",
+      "by" : {
+        "agent" : "Antigravity",
+        "label" : "t3"
+      },
+      "createdAt" : "2026-12-11T14:43:04Z",
+      "createdBy" : {
+        "agent" : "Antigravity",
+        "label" : "t3"
+      },
+      "digest" : "b53e894c434c9c1ab9ecf5c7c7a8f9827aeafef5ebf4ecf3ccc48fd15790fb2b",
+      "isRule" : true
+    }
+  }
+}

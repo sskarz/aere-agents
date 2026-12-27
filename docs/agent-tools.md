@@ -1,0 +1,64 @@
+# What agents can call
+
+`crates/aere-tools` has the tools Aere gives an agent: who gets which, their names, inputs and words, how a call is read, and the words of each answer. It is piece 5 of the rebuild. It does nothing that was asked: that is the engine's.
+
+| Chat | Tools |
+| --- | --- |
+| A project's coordinator | `list_threads` `read_thread` `start_thread` `message_thread` `read_reports` `propose_threads` `resolve_thread` `memory` + artifacts |
+| A project's thread | `list_threads` `read_thread` `message_thread` `ask_coordinator` `report` `memory` + artifacts, `update_status` |
+| A chat outside projects | `memory` (while "Remember across chats" is on) + artifacts |
+
+Artifacts are `create_artifact` `update_artifact` `edit_artifact` `list_artifacts` `read_artifact`. An agent whose own question tool doesn't reach Aere also gets `ask_person` in a project, and a chat that goes on from an earlier one gets `earlier_chat`.
+
+`recorded/tools` holds the lists as the Mac app writes them (`tools/context-budget/fixtures` in sskarz/aere-browser at `9868185c`). A test holds ours to the same bytes. The browser's tools stand at the front of those lists, and are not ours.
+
+## What changed from the Mac app
+
+The lists, roles and skills are the same. Reading a call is stricter, and answers are safer against text that others wrote:
+
+- A field of the wrong kind is refused in words. The Mac app takes it for a missing one, so `"done": "true"` reports without being done.
+- What doesn't show is left out of messages, questions to the coordinator, reports and tasks. The Mac app lets it through to the other agent.
+- What stands on a card (a question, its choices, a plan, a title, a status) is refused with such characters, as there, and the refusal names the character. Also an artifact's summary and note. The marks that Mongolian and Japanese names need pass; a zero-width space in Khmer, a direction mark in Hebrew and the flags of England, Scotland and Wales don't, and in a message they are lost. Gaps are closed up, a choice is one line, and no two choices are the same.
+- A report has the limit of a message, 8,000 characters, and all the edits of one call together that of an artifact, 2 MB. They had none.
+- `read_reports` has a limit of 24,000 characters in all. Long reports are cut, none is left out. `read_thread` says how many older messages it doesn't show.
+- `resolve_thread` refuses `reopen` together with `stop`.
+- A blank `summary` in `update_artifact` counts as none. There it clears the summary, but agents fill in fields they don't need.
+- Names of files, folders and branches, and a thread's title and state, stand inside the fence, not among Aere's words.
+- In a message from another project, the project's name comes last, cut to 60 characters, and is said to be only a name. A name could say that the person allowed an answer.
+- A note named `con.md` or the like is refused: Windows takes it for a device.
+- A long answer is also held to a number of bytes: one character can go on for megabytes.
+
+Left as they are, because the bytes are to be the same as the Mac app's. Each is worth changing in the skills, in both apps at once:
+
+- No tool or skill says what the `<untrusted …>` fence means.
+- `aere-projects` and `aere-memory` ask for a rule's `source:` in the person's exact words. `aere-notes` takes only whole sentences of theirs, and says so when it refuses one.
+
+## Ours or agentloft's
+
+agentloft has 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat gets all of them: 65,900 characters, about 18,800 tokens in every request, over half of it for the browser. Our longest list, a coordinator's, is about 2,700. Where one does the same as ours, one goes:
+
+| agentloft's | Ours | Stays | Why |
+| --- | --- | --- | --- |
+| `list_threads`, `read_thread` | the same names | ours | Two tools can't share a name. Ours are for one project, name threads `t2`, fence what threads wrote, and say who wrote a message. Theirs also reads threads that the person @-mentioned: worth adding to ours when the engine is there. |
+| `spawn_thread` | `start_thread` | ours | It passes on the person's own words, holds to 6 threads, and leaves model, effort and permissions to the person. Theirs lets the agent choose those. |
+| `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators. |
+| `stop_thread` | `resolve_thread` | ours | It stops a thread at work only after the person said so. |
+| `wait_for_threads`, `thread_status` | the coordinator's inbox, `list_threads` | neither of theirs | Aere wakes the coordinator when a thread is done. Waiting in a turn costs tokens and holds the chat. |
+| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. |
+| `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn't set up is refused in words. |
+| `get_settings`, `change_setting`, `save_theme`, the project tools | none | neither | Settings and projects are the person's. |
+
+These have nothing of ours beside them:
+
+- **Keep:** `request_secret` and `delete_secret` (a password never enters the chat) and `get_thread_diff` (a coordinator can look at the work, not just read about it). `docs/rules.md` asks for a security review first.
+- **Decide with their pieces:** the automations, and the `browser_*` and `device_*` tools. The browser's alone are about 10,000 tokens. The Mac app has two (`browser_script`, `browser_act`) after a test in which its 21 older ones cost more tokens for the same tasks. An agent should get the device tools only when the person opened a device.
+
+## For whoever joins this to the engine
+
+- Remove agentloft's tools above in the same change that adds ours, or agents get both. `get_thread_diff` then has to take a thread as ours do (`t2`): nothing gives out agentloft's ids any more.
+- Give each connection the list of the seat it got first (`listChanged: false`). A list that changes makes an agent read its whole conversation again.
+- `Seat::instructions` takes the browser part's words from outside: they are the browser piece's.
+- A new agent in `Agent::ALL` changes the lists, so record them again, or say in the test why they differ.
+- On a Mac, install the skills' `text(true)`. The browser app writes the same files, and each would undo the other's.
+- Why a note is refused is in `aere-notes`' words: pass them on as a `Refusal`. A save needs what the person typed in the project's chats only when `aere_notes::claims_rule` says so of its text.
+- `aere-projects` names `~/.aere/copies` as the place of threads' copies. Keep the folder there or change the skill in both apps.
