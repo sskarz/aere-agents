@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Pure-Rust reading of documents into models, and pictures, a UI can show.
 //!
 //! * Word (`.docx` and friends) becomes Markdown plus the embedded images.
@@ -23,6 +24,7 @@ mod dom;
 mod md;
 mod opc;
 pub mod pdf;
+pub mod pictures;
 mod pptx;
 pub mod scene;
 mod sheets;

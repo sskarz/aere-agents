@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Timeline rows: user bubbles, assistant prose, collapsible reasoning,
 //! grouped tool activity with first-class approval prompts, turn footers.
 
@@ -31,14 +32,30 @@ pub(crate) fn local_image_path(raw: &str, cwd: &str) -> Option<std::path::PathBu
         return None;
     }
     let path = raw.strip_prefix("file://").unwrap_or(raw);
-    Some(match path.strip_prefix("~/") {
+    let path = match path.strip_prefix("~/") {
         Some(rest) => crate::host::user_home().join(rest),
         None => std::path::Path::new(cwd).join(path),
-    })
+    };
+    (!on_another_computer(&path, std::path::Path::new(cwd))).then_some(path)
+}
+
+/// Whether opening `path` would connect to another computer (or a device) that
+/// the thread's folder isn't on: `\\computer\share\…` on Windows.
+fn on_another_computer(path: &std::path::Path, cwd: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    let prefix = |path: &std::path::Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            _ => Some(prefix.as_os_str().to_ascii_lowercase()),
+        },
+        _ => None,
+    };
+    let there = prefix(path);
+    there.is_some() && there != prefix(cwd)
 }
 
 /// Where Markdown images in a reply come from: files on this Mac load
-/// from disk (see [`local_image_path`]); web addresses load as usual.
+/// from disk (see [`local_image_path`]); nothing is loaded from the web.
 pub(crate) fn local_images(
     cwd: String,
     thread: Option<loft_protocol::ThreadId>,
@@ -47,7 +64,8 @@ pub(crate) fn local_images(
         // From this computer's disk, or through the daemon in a browser or
         // a window on another computer.
         Some(path) => crate::host::image_or_blank(&path, thread.as_ref()),
-        None => gpui_kit::ImageSource::from(uri.clone()),
+        // What an agent says never makes the app fetch an address by itself.
+        None => crate::host::blank_image(),
     }
 }
 
@@ -64,6 +82,8 @@ pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
             .borrow_mut()
             .entry(path.to_path_buf())
             .or_insert_with(|| {
+                // Opening a pipe would wait for its other end.
+                std::fs::metadata(path).ok().filter(|file| file.is_file())?;
                 let size = imagesize::size(path).ok()?;
                 (size.width > 0 && size.height > 0).then(|| size.width as f32 / size.height as f32)
             })

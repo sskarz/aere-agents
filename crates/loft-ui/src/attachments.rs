@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Composer attachments: from the clipboard (⌘V), dropped files or the
 //! paperclip picker. Sent with the message; the daemon stores them. Images
 //! reach the agent natively (Claude image blocks, Codex `localImage`); other
@@ -8,9 +9,9 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex};
 use gpui_kit::{
-    AnyElement, ClipboardEntry, ClipboardItem, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, div, img, px,
+    AnyElement, ClipboardEntry, ClipboardItem, ImageFormat, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, div, img, px,
 };
 use loft_protocol::Attachment;
 use std::path::Path;
@@ -51,7 +52,7 @@ pub struct PendingImage {
     /// (e.g. screen recordings) don't need to be read into memory or copied.
     pub local_path: Option<std::path::PathBuf>,
     /// `None` for a file that isn't an image.
-    pub preview: Option<Arc<Image>>,
+    pub preview: Option<crate::pictures::SafeImage>,
 }
 
 impl PendingImage {
@@ -65,7 +66,7 @@ impl PendingImage {
             name,
             mime,
             local_path: None,
-            preview: Some(Arc::new(Image::from_bytes(format, data.to_vec()))),
+            preview: crate::pictures::SafeImage::new(format, data.to_vec()),
             data,
         })
     }

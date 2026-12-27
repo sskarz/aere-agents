@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-docs"
 description = "Pure-Rust reading of documents (docx, xlsx/ods/csv, pptx, pdf) into models and pictures a UI can show"
@@ -15,6 +16,11 @@ cfb.workspace = true
 csv.workspace = true
 hayro.workspace = true
 hayro-jbig2.workspace = true
+# Looking pictures over before they are drawn (pictures.rs), with what GPUI
+# decodes them with: the same versions, so nothing is built twice.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+roxmltree = "0.21"
+data-url = "0.3"
 
 [dev-dependencies]
 tempfile.workspace = true

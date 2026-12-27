@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Document previews (loft-docs): Word as rendered Markdown with its images,
 //! spreadsheets as a virtualized grid with sheet tabs, slide decks as the
 //! slides themselves (drawn by [`super::slides`]) with speaker notes, PDFs as
@@ -11,6 +12,7 @@
 //! next message.
 
 use crate::panel::slides::{self, Marks, PIN, Pointer, Spot};
+use crate::pictures::SafeImage;
 use crate::spinner::Spinner;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -19,12 +21,12 @@ use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Entity,
-    EventEmitter, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, RenderImage, ScrollHandle,
-    SharedString, SharedUri, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, canvas, div, img, point,
-    prelude::FluentBuilder as _, px, relative, size, uniform_list,
+    EventEmitter, FontWeight, ImageFormat, ImageSource, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, SharedUri,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, canvas, div, img, point, prelude::FluentBuilder as _, px, relative, size,
+    uniform_list,
 };
 use loft_docs::pdf::PdfDoc;
 use loft_docs::{Cell, Document, EmbeddedImage, Sheet};
@@ -121,7 +123,7 @@ enum State {
     Loading,
     Word {
         md: Entity<TextViewState>,
-        images: Arc<HashMap<String, Arc<Image>>>,
+        images: Arc<HashMap<String, SafeImage>>,
     },
     Sheets {
         sheets: Vec<Sheet>,
@@ -131,7 +133,7 @@ enum State {
         slides: Vec<SlideView>,
         /// Slide width and height in points.
         size: (f32, f32),
-        images: Arc<HashMap<String, Arc<Image>>>,
+        images: Arc<HashMap<String, SafeImage>>,
     },
     Pdf {
         doc: Arc<PdfDoc>,
@@ -1728,37 +1730,32 @@ impl DocPreview {
     }
 }
 
-fn image_map(images: &[EmbeddedImage]) -> HashMap<String, Arc<Image>> {
-    images
-        .iter()
-        .filter_map(|img| {
-            let format = match img.mime.as_str() {
-                "image/png" => ImageFormat::Png,
-                "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
-                "image/gif" => ImageFormat::Gif,
-                "image/webp" => ImageFormat::Webp,
-                "image/svg+xml" => ImageFormat::Svg,
-                "image/bmp" => ImageFormat::Bmp,
-                "image/tiff" => ImageFormat::Tiff,
-                _ => return None,
-            };
-            Some((
-                img.name.clone(),
-                Arc::new(Image::from_bytes(format, img.bytes.clone())),
-            ))
-        })
-        .collect()
+fn image_map(images: &[EmbeddedImage]) -> HashMap<String, SafeImage> {
+    crate::pictures::of_document(images.iter().filter_map(|img| {
+        let format = match img.mime.as_str() {
+            "image/png" => ImageFormat::Png,
+            "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+            "image/gif" => ImageFormat::Gif,
+            "image/webp" => ImageFormat::Webp,
+            "image/svg+xml" => ImageFormat::Svg,
+            "image/bmp" => ImageFormat::Bmp,
+            "image/tiff" => ImageFormat::Tiff,
+            _ => return None,
+        };
+        Some((img.name.as_str(), format, img.bytes.as_slice()))
+    }))
 }
 
 /// Resolve `![x](name)` references to the document's embedded images.
 fn resolver(
-    images: Arc<HashMap<String, Arc<Image>>>,
+    images: Arc<HashMap<String, SafeImage>>,
 ) -> impl Fn(&SharedUri) -> ImageSource + Send + Sync + 'static {
     move |uri: &SharedUri| {
         let key = uri.as_ref().trim_start_matches("./");
         match images.get(key) {
-            Some(img) => ImageSource::Image(img.clone()),
-            None => ImageSource::from(uri.clone()),
+            Some(img) => img.clone().into(),
+            // Nothing a document only names is fetched.
+            None => crate::host::blank_image(),
         }
     }
 }
@@ -2406,7 +2403,9 @@ impl Render for DocPreview {
                                             .build(window, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| match &to {
-                                        LinkTo::Url(url) => cx.open_url(url),
+                                        LinkTo::Url(url) => {
+                                            crate::file_links::open_outside(url, cx)
+                                        }
                                         LinkTo::Page(n) => {
                                             this.show_page(*n);
                                             cx.notify();
