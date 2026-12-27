@@ -1,4 +1,4 @@
-# Aere's own crates (aere-*), on the three systems. agentloft's are in ci.yml.
+# Aere's own crates (aere-*) on Linux and Windows. On a Mac they are tested with agentloft's in ci.yml: GitHub has few free Macs.
 name: Aere
 
 on:
@@ -26,12 +26,12 @@ defaults:
 jobs:
   test:
     name: Aere on ${{ matrix.system }}
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
         include:
           - { system: Linux, machine: ubuntu-24.04 }
-          - { system: Mac, machine: macos-15 }
           - { system: Windows, machine: windows-2022 }
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 60
@@ -41,6 +41,11 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Licence of our crates
+        run: |
+          for crate in crates/aere-*/Cargo.toml; do
+            grep -qx 'license = "GPL-3.0-only"' "$crate" || { echo "$crate must say GPL-3.0-only"; exit 1; }
+          done
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A thread's pull request: found when Agentloft opens it or when the agent
 //! did (asked for by branch as a turn ends), then kept current by asking
 //! `gh pr view` while it is open. Everything here is quiet: no `gh`, not
@@ -1280,7 +1281,6 @@ mod tests {
 
     impl Fixture {
         async fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt as _;
             let dir = tempfile::tempdir().unwrap();
             let repo = dir.path().join("repo");
             std::fs::create_dir_all(&repo).unwrap();
@@ -1312,8 +1312,7 @@ mod tests {
                  esac\n",
                 d = dir.path().display()
             );
-            std::fs::write(&gh, script).unwrap();
-            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            loft_config::write_program(&gh, script).unwrap();
             // Only the tools this fixture needs. Removing PATH directories
             // containing the real gh also hides git and cat on Ubuntu,
             // where all three live in /usr/bin. Keep the stand-in as the

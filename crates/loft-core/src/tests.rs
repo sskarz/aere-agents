@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 use super::*;
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{
@@ -1359,7 +1360,6 @@ async fn config_reload_applies_to_new_threads() {
 #[cfg(unix)]
 #[tokio::test]
 async fn pull_request_pushes_branch_and_calls_gh() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -1392,15 +1392,12 @@ async fn pull_request_pushes_branch_and_calls_gh() {
     std::fs::create_dir_all(&bin).unwrap();
     let gh = bin.join("gh");
     let log = dir.path().join("gh.log");
-    std::fs::write(
-        &gh,
+    loft_config::write_program(&gh,
         format!(
             "#!/bin/sh\n[ \"$2\" = create ] || {{ echo 'no pull requests found' >&2; exit 1; }}\necho \"$@\" > '{log}'\ncat >> '{log}'\necho https://github.com/acme/repo/pull/7\n",
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ).unwrap();
     let mut env: HashMap<String, String> = std::env::vars().collect();
     let path = format!(
         "{}:{}",
@@ -1809,13 +1806,13 @@ fn agents_get_the_device_command_on_their_path() {
     #[cfg(unix)]
     {
         // The script runs the daemon's binary with the home and its words.
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(
+        loft_config::write_program(
             &bridge.exe,
             "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\n",
         )
         .unwrap();
-        std::fs::set_permissions(&bridge.exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The same text, written so that it can be started at once.
+        loft_config::write_program(&script, &text).unwrap();
         let out = std::process::Command::new(&script)
             .args(["tap", "ios:X", "1 2"])
             .output()
@@ -4065,7 +4062,6 @@ async fn only_full_access_opens_any_local_file() {
 #[cfg(unix)]
 #[tokio::test]
 async fn one_off_prompts_go_on_stdin_never_the_command_line() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
     std::fs::create_dir_all(&log).unwrap();
@@ -4073,7 +4069,7 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
     let mut config = String::new();
     for name in names {
         let script = dir.path().join(name);
-        std::fs::write(
+        loft_config::write_program(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -4084,7 +4080,6 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         config += &format!("[harness.{name}]\npath = \"{}\"\n", script.display());
     }
     let config_file = dir.path().join("config.toml");
@@ -5573,4 +5568,52 @@ async fn session_uses_updated_login_env_after_cold_boot() {
     let seen = seen_paths.lock().unwrap().clone();
     assert_eq!(seen, vec!["/fresh/login/bin:/usr/bin:/bin".to_owned()]);
     core.shutdown().await;
+}
+
+// The agent is a shell script and says through a FIFO whether anything of it
+// still runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_question_nobody_waits_for_ends_the_agent_and_what_it_started() {
+    use std::io::{BufRead as _, Read as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, alive) = (dir.path().join("claude"), dir.path().join("alive"));
+    let made = std::process::Command::new("mkfifo").arg(&alive).status();
+    assert!(made.unwrap().success());
+    let script = format!(
+        "#!/bin/sh\nexec 9> '{}'\nsleep 600 &\necho started >&9\nwait\n",
+        alive.display()
+    );
+    loft_config::write_program(&agent, script).unwrap();
+    let mut config = loft_config::Config::default();
+    config.harness.claude.path = agent.display().to_string();
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            env: Arc::new([("PATH".into(), "/usr/bin:/bin".into())].into()),
+            config,
+            ..Default::default()
+        },
+    );
+    let asker = core.clone();
+    let question = tokio::spawn(async move {
+        let claude = HarnessId(HarnessId::CLAUDE.into());
+        asker.ask_once("hello".into(), claude, None).await
+    });
+    let started = tokio::task::spawn_blocking(move || {
+        let mut from = std::io::BufReader::new(std::fs::File::open(alive).unwrap());
+        let mut line = String::new();
+        from.read_line(&mut line).unwrap();
+        assert_eq!(line, "started\n");
+        from
+    });
+    let mut from = started.await.unwrap();
+    question.abort();
+    // Its end comes when the last program that has the FIFO open is gone.
+    let ended = tokio::task::spawn_blocking(move || from.read_to_end(&mut Vec::new()).unwrap());
+    tokio::time::timeout(Duration::from_secs(60), ended)
+        .await
+        .expect("the agent or what it started still runs")
+        .unwrap();
 }

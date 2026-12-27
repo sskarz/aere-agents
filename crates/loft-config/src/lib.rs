@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Paths under `~/.agentloft`, the user's `config.toml`, and the login-shell
 //! environment used to spawn agent CLIs (PLAN §1.7, §4.1, §4.5).
 
@@ -178,6 +179,27 @@ pub fn private_temp_dir(name: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(name);
     private_dir(&dir)?;
     Ok(dir)
+}
+
+/// Writes a program (a script, for the tests' stand-ins) that can be started
+/// at once. `cat` writes it, not this process: while a file is open for
+/// writing here, a child another thread starts inherits it for a moment, and
+/// Linux then refuses to run the file ("Text file busy"). Not over a program
+/// that runs: it is written in place.
+#[cfg(unix)]
+pub fn write_program(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut cat = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    // Taken, so that it is closed before the wait.
+    let written = cat.stdin.take().map(|mut to| to.write_all(text.as_ref()));
+    if !cat.wait()?.success() {
+        return Err(std::io::Error::other("the program couldn't be written"));
+    }
+    written.unwrap_or(Ok(()))
 }
 
 /// [`private_temp_dir`] for any folder whose parent is safe.
