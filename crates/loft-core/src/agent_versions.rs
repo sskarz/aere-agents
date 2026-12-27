@@ -116,7 +116,12 @@ impl Core {
         match tried.get(agent) {
             Some((_, Tried::Changed { at, times })) => {
                 // It may change with every start: then it would be started for ever.
-                if *times >= MOST_CHANGES && at.elapsed() < AGAIN {
+                let pause = if *times < MOST_CHANGES {
+                    CHANGES
+                } else {
+                    AGAIN
+                };
+                if at.elapsed() < pause {
                     return Installed::Unsure;
                 }
                 changed = *times;

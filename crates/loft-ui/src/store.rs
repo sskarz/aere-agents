@@ -3904,10 +3904,32 @@ impl AppStore {
     /// it then, whether or not this window is still open). If the daemon
     /// doesn't take it, it goes back to the composer.
     pub fn enqueue(&mut self, thread_id: ThreadId, message: Outgoing, cx: &mut Context<Self>) {
+        self.queue(thread_id, message, false, cx);
+    }
+
+    /// The same with what the person typed in the message box: it answers
+    /// the question the agent waits with.
+    pub fn enqueue_typed(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
+        self.queue(thread_id, message, true, cx);
+    }
+
+    fn queue(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        typed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let body = Request::Enqueue {
             thread_id: thread_id.clone(),
             text: message.text.clone(),
             attachments: message.attachments(),
+            typed,
         };
         self.hand_over(thread_id, message, body, cx, |_, _, _, _| false);
     }
@@ -3965,7 +3987,13 @@ impl AppStore {
         .detach();
     }
 
-    fn give_back(&mut self, thread_id: ThreadId, message: Outgoing, cx: &mut Context<Self>) {
+    /// A message that reached nobody goes back to the message box.
+    pub(crate) fn give_back(
+        &mut self,
+        thread_id: ThreadId,
+        message: Outgoing,
+        cx: &mut Context<Self>,
+    ) {
         self.unsent
             .entry(thread_id.clone())
             .or_default()

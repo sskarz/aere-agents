@@ -55,6 +55,9 @@ pub(crate) struct Outgoing {
     /// The agent that wrote it: it starts nothing in a thread that may do
     /// more.
     pub most: Option<Writer>,
+    /// The person typed it in the message box, for when the agent is done or
+    /// as the answer to what it asks ([`ThreadActor::question_for`]).
+    pub may_answer: bool,
 }
 
 impl Outgoing {
@@ -65,6 +68,10 @@ impl Outgoing {
             attachments,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn beside_an_answer(files: Vec<AttachmentRef>) -> Self {
+        Self::typed("This goes with my answer.".into(), files)
     }
 
     /// As its agent gets it: who wrote it, if that wasn't the person.
@@ -80,6 +87,7 @@ impl From<QueuedMessage> for Outgoing {
             attachments: message.attachments,
             from: message.from,
             most: message.most,
+            may_answer: false,
         }
     }
 }
@@ -1467,7 +1475,7 @@ impl ThreadActor {
     /// for them. (What a project's chats ask is the project's:
     /// `Core::person_typed`.)
     fn question_for(&self, message: &Outgoing) -> CoreResult<Option<RuntimeRequest>> {
-        let is_none = message.from.is_some()
+        let is_none = !message.may_answer
             || self.thread.role.is_some()
             || self.requests.is_empty()
             || !loft_protocol::can_be_answer(&message.text);
@@ -1483,7 +1491,7 @@ impl ThreadActor {
         };
         let is_it = asked.questions().len() == 1
             && self.requests.contains_key(&asked.id)
-            && asked.takes_a_message(&self.thread.harness, now_ms());
+            && asked.takes_a_message(&self.thread.harness);
         Ok(is_it.then_some(asked))
     }
 
@@ -1493,7 +1501,7 @@ impl ThreadActor {
         // the turn where the agent takes nothing meanwhile.
         let files = std::mem::take(&mut message.attachments);
         if !files.is_empty() {
-            let files = Outgoing::typed("This goes with my answer.".into(), files);
+            let files = Outgoing::beside_an_answer(files);
             if self.steer(files.clone(), false).is_err() {
                 self.enqueue(files)?;
             }
@@ -2061,6 +2069,7 @@ impl ThreadActor {
             attachments: Vec::new(),
             from: Some(MessageFrom::Answer),
             most: None,
+            may_answer: false,
         };
         // What other agents wrote waits behind it.
         if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
@@ -2931,10 +2940,14 @@ impl ThreadActor {
                 "the agent has to start again for its mode before it takes a message",
             ));
         }
-        let can_steer = self
-            .core
-            .harness(&self.thread.harness)
-            .is_some_and(|h| h.capabilities().steer);
+        // Kiro takes no pictures into a turn.
+        let loses_files =
+            self.thread.harness.as_str() == HarnessId::KIRO && !message.attachments.is_empty();
+        let can_steer = !loses_files
+            && self
+                .core
+                .harness(&self.thread.harness)
+                .is_some_and(|h| h.capabilities().steer);
         // Not sent yet (the checkpoint is being taken, or the conversation
         // is being compacted first): it joins the prompt.
         let joins_prompt = self.pending_start.is_some() || self.after_compact.is_some();

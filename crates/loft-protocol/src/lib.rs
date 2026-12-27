@@ -251,6 +251,10 @@ pub enum Request {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<Attachment>,
+        /// The person typed it in the message box, not a button for them: it
+        /// answers the question the agent waits with.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        typed: bool,
     },
     /// Take a queued message out: dropped, or back to the composer.
     Dequeue {
@@ -2098,8 +2102,7 @@ mod tests {
             { "id": "a", "question": "Which?", "options": options, "allow_other": true },
         ]);
         let asks = request("question", "open", which.clone());
-        assert!(asks.takes_a_message(&claude, 3_000));
-        assert!(!asks.takes_a_message(&claude, 2_999), "nobody read it yet");
+        assert!(asks.takes_a_message(&claude));
 
         let only_these =
             serde_json::json!([{ "id": "a", "question": "Which?", "options": options }]);
@@ -2113,14 +2116,14 @@ mod tests {
             request("question", "open", secret),
             request("question", "open", serde_json::json!([])),
         ] {
-            assert!(!not.takes_a_message(&claude, 9_000), "{not:?}");
+            assert!(!not.takes_a_message(&claude), "{not:?}");
         }
         // A field of a form, which may be a number for some tool's server.
         let field =
             serde_json::json!([{ "id": "a", "question": "How many?", "allow_other": true }]);
         let field = request("question", "open", field);
-        assert!(!field.takes_a_message(&claude, 9_000));
-        assert!(field.takes_a_message(&codex, 9_000));
+        assert!(!field.takes_a_message(&claude));
+        assert!(field.takes_a_message(&codex));
 
         assert!(can_be_answer("Neither") && can_be_answer(" /usr/local is fine"));
         for not in ["", "  ", "/compact", "/model opus a/b"] {

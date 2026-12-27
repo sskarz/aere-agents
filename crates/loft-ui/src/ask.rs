@@ -69,6 +69,8 @@ pub struct AskForm {
     expanded: bool,
     /// Answered; waiting for the request to close.
     sent: bool,
+    /// What was written in the message box for it.
+    said: Vec<String>,
     /// Keys for the form itself: 1–9 pick, ↩ next/submit, ←/→ questions.
     focus: gpui_kit::FocusHandle,
     _subs: Vec<Subscription>,
@@ -211,6 +213,7 @@ impl AskForm {
             clear_secret_on_render: false,
             expanded: false,
             sent: false,
+            said: Vec::new(),
             _subs: subs,
         }
     }
@@ -251,12 +254,21 @@ impl AskForm {
     /// They answered the question that is shown in the message box.
     pub(crate) fn say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.current;
+        self.said.push(text.clone());
+        // Beside what they had begun to write on the card.
+        let text = self.typed(at, cx).into_iter().chain([text]);
+        let text = text.collect::<Vec<_>>().join("\n");
         self.other[at].update(cx, |field, cx| field.set_value(text, window, cx));
         if !self.questions[at].multi_select {
             self.picked[at].clear();
         }
         self.next_or_submit(window, cx);
         cx.notify();
+    }
+
+    /// The question went away before the agent got that.
+    pub(crate) fn said_in_vain(&self) -> Option<String> {
+        (!self.sent && !self.said.is_empty()).then(|| self.said.join("\n\n"))
     }
 
     fn typed(&self, ix: usize, cx: &App) -> Option<String> {

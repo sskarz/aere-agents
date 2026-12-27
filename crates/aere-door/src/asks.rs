@@ -168,10 +168,16 @@ impl Waiting {
 
     /// Its id, when a message to `harness` is the answer to the question shown now. Only with several of them: with one, the engine
     /// itself takes the message for the answer.
-    pub fn form_for_a_message(&self, harness: &HarnessId, now: Now) -> Option<String> {
-        let now_ms = now.unix.saturating_mul(1_000);
-        let takes_it = self.questions.len() > 1 && self.request.takes_a_message(harness, now_ms);
+    pub fn form_for_a_message(&self, harness: &HarnessId) -> Option<String> {
+        let takes_it = self.questions.len() > 1 && self.request.takes_a_message(harness);
         takes_it.then(|| self.id())
+    }
+
+    /// Nobody can have read it on a device yet: a message sent just before it came was about something else.
+    pub fn just_came(&self, now: Now) -> bool {
+        const READ_MS: i64 = 2_000;
+        let now_ms = now.unix.saturating_mul(1_000);
+        now_ms.saturating_sub(self.request.opened_at_ms) < READ_MS
     }
 
     pub fn item(&self) -> Option<&ItemId> {

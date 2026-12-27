@@ -592,6 +592,7 @@ async fn the_persons_message_waits_behind_an_agents() {
         thread_id: lead.chat.clone(),
         text: "Paint it red.\ndo: pass".into(),
         attachments: vec![],
+        typed: true,
     };
     lead.core().handle(enqueue).await.unwrap();
     // It hasn't read that one, and the one before isn't the newest.
@@ -894,6 +895,7 @@ async fn a_message_that_waits_gets_no_more_rights() {
         thread_id: thread.id.clone(),
         text: "Mine.".into(),
         attachments: vec![],
+        typed: true,
     };
     lead.core().handle(enqueue).await.unwrap();
     until("theirs was read", || {
@@ -1159,6 +1161,7 @@ async fn an_answer_sends_nothing_the_person_left_waiting() {
         thread_id: thread.clone(),
         text: "Delete the branch.".into(),
         attachments: vec![],
+        typed: true,
     };
     lead.core().handle(enqueue).await.unwrap();
     let (_key, agent) = crate::tests::agent_of(lead.core(), &thread);
@@ -1320,6 +1323,7 @@ async fn a_disk_that_was_full_loses_nothing() {
         thread_id: thread.id.clone(),
         text: "Lost too.".into(),
         attachments: vec![],
+        typed: true,
     };
     assert!(lead.core().handle(enqueue).await.is_err());
     let gone = Event::ThreadDeleted {
@@ -1450,6 +1454,7 @@ async fn a_turn_ends_also_when_that_cant_be_written_down() {
         thread_id: lead.chat.clone(),
         text: "do: full twice".into(),
         attachments: vec![],
+        typed: true,
     };
     lead.core().handle(enqueue).await.unwrap();
     lead.log(|log| log.holds = false);
@@ -1903,6 +1908,7 @@ async fn the_person_puts_a_stopped_thread_away() {
         thread_id: thread.id.clone(),
         text: "Mine.".into(),
         attachments: vec![],
+        typed: true,
     };
     lead.core().handle(enqueue).await.unwrap();
     let stop = Request::Interrupt {

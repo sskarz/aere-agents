@@ -753,6 +753,21 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("enter");
     assert_eq!(app.message("a"), "");
     assert_eq!(built::sent(), [], "the second question is still to come");
+    // It goes away before the agent has all: what was written isn't lost.
+    let requests = |app: &mut Shown, status: loft_protocol::RequestStatus| {
+        app.state("a").update(app.cx, |state, cx| {
+            state.model.as_mut().unwrap().requests[0].status = status;
+            cx.notify();
+        });
+        app.draws();
+    };
+    requests(&mut app, loft_protocol::RequestStatus::Expired);
+    assert_eq!(app.message("a"), "Neither");
+    requests(&mut app, loft_protocol::RequestStatus::Open);
+    app.waits(5_000);
+    built::sent();
+    app.cx.simulate_keystrokes("enter");
+    assert_eq!(built::sent(), []);
     app.cx.simulate_input("Both");
     app.cx.simulate_keystrokes("enter");
     let sent = built::sent();

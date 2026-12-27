@@ -1439,22 +1439,19 @@ impl RuntimeRequest {
             .unwrap_or_default()
     }
 
-    /// Whether a message the person writes to `harness` at `now_ms` is the
-    /// answer to this, as typed under "something else" ([`can_be_answer`]).
-    pub fn takes_a_message(&self, harness: &HarnessId, now_ms: i64) -> bool {
-        /// One sent sooner was about something else.
-        const READ_MS: i64 = 2_000;
+    /// Whether a message the person writes to `harness` is the answer to this,
+    /// as typed under "something else" ([`can_be_answer`]).
+    pub fn takes_a_message(&self, harness: &HarnessId) -> bool {
         let questions = self.questions();
         // A field without choices may want a number, or be some tool server's
         // (Codex refuses those forms itself).
-        let is_codex = harness.as_str() == HarnessId::CODEX;
+        let is_agents = harness.as_str() == HarnessId::CODEX || self.is_ask_person();
         self.kind == RequestKind::Question
             && self.status == RequestStatus::Open
-            && now_ms.saturating_sub(self.opened_at_ms) >= READ_MS
             && !questions.is_empty()
             && questions.iter().all(|q| {
                 let takes_words = q.allow_other || q.options.is_empty();
-                takes_words && !q.secret && (is_codex || !q.options.is_empty())
+                takes_words && !q.secret && (is_agents || !q.options.is_empty())
             })
     }
 

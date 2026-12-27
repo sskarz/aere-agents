@@ -481,20 +481,34 @@ async fn question_answers_reach_the_agent_and_stay_on_record() {
 async fn a_message_answers_the_question_that_is_open() {
     let f = fixture();
     let thread = new_thread(&f.core, f._dir.path()).await;
-    let id = &thread.id;
+    answers_with_a_message(&f, &thread.id).await;
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let chat = f.core.handle(Request::CreateChat { harness }).await;
+    let Response::Thread { thread } = chat.unwrap() else {
+        panic!()
+    };
+    assert_eq!(thread.role, None);
+    answers_with_a_message(&f, &thread.id).await;
+}
+
+async fn answers_with_a_message(f: &Fixture, id: &ThreadId) {
     let says = |text: &str, attachments| Request::Enqueue {
         thread_id: id.clone(),
         text: text.into(),
         attachments,
+        typed: true,
     };
     let is_asked =
         |t: &Thread, _: &[loft_protocol::Turn]| t.status == ThreadStatus::WaitingApproval;
     f.core.handle(says("one question", vec![])).await.unwrap();
     wait_for(&f.core, id, is_asked).await;
-    // Long enough to have read it.
-    tokio::time::sleep(Duration::from_millis(2_100)).await;
-    // A command isn't meant for it.
+    // A command isn't meant for it, nor what a button says for the person.
     f.core.handle(says("/compact", vec![])).await.unwrap();
+    let mut button = says("Review the changes", vec![]);
+    if let Request::Enqueue { typed, .. } = &mut button {
+        *typed = false;
+    }
+    f.core.handle(button).await.unwrap();
     let requests = thread_snapshot(&f.core, id).3;
     assert_eq!(requests[0].status, RequestStatus::Open);
 
@@ -507,18 +521,59 @@ async fn a_message_answers_the_question_that_is_open() {
         |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == "Neither");
     assert!(!items.iter().any(is_message), "said once");
     wait_for(&f.core, id, |t, turns| {
-        turns.len() == 2 && turn_done(t, turns)
+        turns.len() == 3 && turn_done(t, turns)
     })
     .await;
     assert!(!thread_snapshot(&f.core, id).2.iter().any(is_message));
+}
 
-    // An approval is no question.
-    f.core.handle(says("approve", vec![])).await.unwrap();
-    wait_for(&f.core, id, is_asked).await;
-    tokio::time::sleep(Duration::from_millis(2_100)).await;
-    f.core.handle(says("Neither", vec![])).await.unwrap();
+/// An answer is words: its files are a message beside it.
+#[tokio::test]
+async fn files_with_an_answer_are_not_lost() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let chat = f.core.handle(Request::CreateChat { harness }).await;
+    let Response::Thread { thread: chat } = chat.unwrap() else {
+        panic!()
+    };
+    for id in [&thread.id, &chat.id] {
+        its_files_come_beside_it(&f, id).await;
+    }
+}
+
+async fn its_files_come_beside_it(f: &Fixture, id: &ThreadId) {
+    let says = |text: &str, attachments| Request::Enqueue {
+        thread_id: id.clone(),
+        text: text.into(),
+        attachments,
+        typed: true,
+    };
+    f.core.handle(says("one question", vec![])).await.unwrap();
+    wait_for(&f.core, id, |t, _| {
+        t.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    let file = f._dir.path().join("notes.txt");
+    std::fs::write(&file, "one").unwrap();
+    let file = loft_protocol::Attachment {
+        name: "notes.txt".into(),
+        mime: "text/plain".into(),
+        data: loft_protocol::Bytes(Vec::new()),
+        path: Some(file.to_string_lossy().into_owned()),
+    };
+    f.core.handle(says("Neither", vec![file])).await.unwrap();
     let requests = thread_snapshot(&f.core, id).3;
-    assert!(requests.iter().any(|r| r.status == RequestStatus::Open));
+    let reply = requests[0].reply.as_ref().expect("an answer");
+    assert_eq!(reply.answers[0].answers, ["Neither"]);
+    let is_beside = |i: &Item| matches!(&i.body, ItemBody::UserMessage { attachments, .. } if attachments.len() == 1);
+    loop {
+        let (_, _, items, _) = thread_snapshot(&f.core, id);
+        if items.iter().any(is_beside) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
@@ -3293,6 +3348,7 @@ async fn enqueue(core: &Arc<Core>, id: &ThreadId, text: &str) {
         thread_id: id.clone(),
         text: text.into(),
         attachments: vec![],
+        typed: true,
     })
     .await
     .unwrap();

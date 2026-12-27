@@ -469,15 +469,32 @@ async fn an_agent_that_has_to_start_again_can_be_stopped() {
 #[tokio::test]
 async fn a_message_answers_the_question_that_is_shown() {
     let mut room = Room::new();
+    // Sent before anybody can have read the question: it is about something else.
+    let mut new = request("new", RequestKind::Question, json!({}));
+    new.opened_at_ms = i64::MAX;
+    room.engine.state().requests.push(new);
     let options = json!([{ "label": "One" }]);
     let detail = json!({ "questions": [
         { "id": "a", "question": "Which?", "options": options, "allow_other": true },
         { "id": "b", "question": "And?", "options": options, "allow_other": true },
     ] });
     let asks = request("r", RequestKind::Question, detail);
-    room.engine.state().requests.push(asks);
     let conn = room.phone().await;
     room.engine.told();
+    assert_eq!(room.press(conn, &send("s0", "Early")).await, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(&told[..], [Request::Enqueue { typed: false, .. }]),
+        "{told:?}"
+    );
+    room.engine.state().requests = vec![asks.clone()];
+    room.engine
+        .happen(EngineEvent::RequestUpdated { request: asks });
+    let mut over = request("new", RequestKind::Question, json!({}));
+    over.status = loft_protocol::RequestStatus::Resolved;
+    room.engine
+        .happen(EngineEvent::RequestUpdated { request: over });
+    room.settle().await;
 
     assert_eq!(room.press(conn, &send("s1", "Neither")).await, None);
     assert_eq!(room.engine.told(), []);

@@ -24,10 +24,10 @@ use aere_inbox::{NotForwarded, Report, Reported, Talk, Wants};
 use aere_tools::answer::Sender;
 use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND, PlanStep};
 use loft_protocol::{
-    AttachmentRef, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId,
-    ItemBody, ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage,
-    RequestId, RequestKind, RequestReply, RequestStatus, Response, RuntimeRequest, StartedBy,
-    Thread, ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus, Writer,
+    CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, ItemBody,
+    ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage, RequestId,
+    RequestKind, RequestReply, RequestStatus, Response, RuntimeRequest, StartedBy, Thread,
+    ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::{InboxWrite, Store, now_ms};
 use serde::Deserialize as _;
@@ -1633,19 +1633,13 @@ impl Core {
     // MARK: The person
 
     /// The person typed `text` in the box of thread `id`.
-    pub(crate) async fn person_typed(
-        self: &Arc<Self>,
-        id: &ThreadId,
-        text: &str,
-        attachments: &[AttachmentRef],
-    ) -> Heard {
+    pub(crate) async fn person_typed(self: &Arc<Self>, id: &ThreadId, text: &str) -> Heard {
         let heard = self.with_projects(|state| {
             let now = state.clock.now();
             let known = state.chats.get(id)?;
             let (project, chat) = (known.project.clone(), known.chat());
             let home = state.homes.get_mut(&project)?;
-            let is_command = text.starts_with('/');
-            let typed = if is_command || !attachments.is_empty() {
+            let typed = if !loft_protocol::can_be_answer(text) {
                 home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
                 Typed::Message
             } else {

@@ -2903,8 +2903,10 @@ impl WorkspaceView {
             self.store.update(cx, |store, cx| {
                 if steer {
                     store.steer(id, message, cx);
-                } else {
+                } else if is_typed {
                     // The daemon sends it when the current turn completes.
+                    store.enqueue_typed(id, message, cx);
+                } else {
                     store.enqueue(id, message, cx);
                 }
             });
@@ -2916,7 +2918,7 @@ impl WorkspaceView {
     }
 
     /// The form of the question that is open in the thread, when `message`
-    /// goes into it. (In a project the engine says what answers what.)
+    /// goes into it. (With one question the engine takes it for the answer.)
     fn form_for(
         &self,
         thread_id: &ThreadId,
@@ -2925,8 +2927,7 @@ impl WorkspaceView {
     ) -> Option<Entity<crate::ask::AskForm>> {
         let thread = self.store.read(cx).threads.get(thread_id)?.read(cx);
         let model = thread.model.as_ref()?;
-        let asked = question_in(model).filter(|_| model.thread.role.is_none())?;
-        let form = self.ask_forms.get(&asked.id)?;
+        let form = self.ask_forms.get(&question_in(model)?.id)?;
         let takes_it = loft_protocol::can_be_answer(message) && form.read(cx).takes_a_message(cx);
         takes_it.then(|| form.clone())
     }
@@ -3521,14 +3522,31 @@ impl WorkspaceView {
         };
         // Drop forms whose request is no longer open anywhere.
         let store = self.store.read(cx);
+        let mut unsent = Vec::new();
         self.ask_forms.retain(|id, form| {
-            let thread_id = &form.read(cx).request.thread_id;
-            store
+            let form = form.read(cx);
+            let thread_id = &form.request.thread_id;
+            let is_open = store
                 .threads
                 .get(thread_id)
                 .and_then(|t| t.read(cx).model.as_ref())
-                .is_some_and(|m| m.open_requests().any(|r| &r.id == id))
+                .is_some_and(|m| m.open_requests().any(|r| &r.id == id));
+            if !is_open && let Some(words) = form.said_in_vain() {
+                unsent.push((thread_id.clone(), words));
+            }
+            is_open
         });
+        if !unsent.is_empty() {
+            let store = self.store.clone();
+            cx.defer(move |cx| {
+                store.update(cx, |store, cx| {
+                    for (thread_id, words) in unsent {
+                        let words = crate::store::Outgoing::new(words, Vec::new());
+                        store.give_back(thread_id, words, cx);
+                    }
+                });
+            });
+        }
         let mut forms = Vec::new();
         for req in open {
             let form = match self.ask_forms.get(&req.id) {
@@ -7394,7 +7412,7 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
 fn question_in(model: &loft_client::model::ThreadModel) -> Option<&loft_protocol::RuntimeRequest> {
     let harness = &model.thread.harness;
     let asked = model.only_open_request();
-    asked.filter(|asked| asked.takes_a_message(harness, i64::MAX))
+    asked.filter(|asked| asked.takes_a_message(harness))
 }
 
 fn composer_placeholder(model: &loft_client::model::ThreadModel) -> String {

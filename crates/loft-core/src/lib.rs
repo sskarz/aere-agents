@@ -794,25 +794,54 @@ impl Core {
             attachments: images,
             from: by.flatten(),
             most: None,
+            may_answer: false,
         })
     }
 
-    /// The person wrote a message.
+    /// Whether the agent waits with a question of its own that a message is no
+    /// answer to, such as the fields of a tool server's form.
+    fn asks_for_no_words(&self, id: &ThreadId) -> CoreResult<bool> {
+        let Some(thread) = self.with_store(|s| s.thread(id))? else {
+            return Ok(false);
+        };
+        let requests = self.with_store(|s| s.requests(id))?;
+        Ok(requests.iter().any(|asked| {
+            asked.status == RequestStatus::Open
+                && asked.kind == loft_protocol::RequestKind::Question
+                && !asked.takes_a_message(&thread.harness)
+        }))
+    }
+
+    /// The person wrote a message. `is_typed`: in the message box, for when
+    /// the agent is done, or as the answer to what it asks.
     async fn person_sends(
         self: &Arc<Self>,
         id: &ThreadId,
         text: String,
         attachments: Vec<loft_protocol::Attachment>,
         way: Way,
+        is_typed: bool,
     ) -> CoreResult<Response> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
         }
         let attachments = self.store_attachments(id, attachments).await?;
-        if let projects::Heard::Answer = self.person_typed(id, &text, &attachments).await {
-            return Ok(Response::Ok);
+        if !is_typed || self.asks_for_no_words(id)? {
+            self.person_wrote(id).await;
+        } else if let projects::Heard::Answer = self.person_typed(id, &text).await {
+            if attachments.is_empty() {
+                return Ok(Response::Ok);
+            }
+            // An answer is words. Its files come right after it.
+            let files = Outgoing::beside_an_answer(attachments);
+            let now = self.send_in(id, files.clone(), Way::Steer).await;
+            return match now {
+                Ok(told) => Ok(told),
+                Err(_) => self.send_in(id, files, Way::Queue).await,
+            };
         }
-        let message = Outgoing::typed(text, attachments);
+        let mut message = Outgoing::typed(text, attachments);
+        message.may_answer = is_typed && way == Way::Queue;
         let mut sent = self.send_in(id, message.clone(), way).await;
         // Their coordinator, or a thread, wrote there a moment ago.
         if matches!(&sent, Err(err) if err.code == ErrorCode::Conflict)
@@ -2190,7 +2219,7 @@ impl Core {
                 text,
                 attachments,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Send)
+                self.person_sends(&thread_id, text, attachments, Way::Send, true)
                     .await
             }
             Request::Steer {
@@ -2198,15 +2227,16 @@ impl Core {
                 text,
                 attachments,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Steer)
+                self.person_sends(&thread_id, text, attachments, Way::Steer, false)
                     .await
             }
             Request::Enqueue {
                 thread_id,
                 text,
                 attachments,
+                typed,
             } => {
-                self.person_sends(&thread_id, text, attachments, Way::Queue)
+                self.person_sends(&thread_id, text, attachments, Way::Queue, typed)
                     .await
             }
             Request::OpenCoordinator {

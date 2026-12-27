@@ -87,7 +87,13 @@ impl Message {
     }
 }
 
-pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Problem {
+/// `may_answer`: the question that is open there, if any, could have been read before it was sent.
+pub(crate) async fn send(
+    engine: Arc<dyn Engine>,
+    thread: Thread,
+    message: Message,
+    may_answer: bool,
+) -> Problem {
     let attachments = message
         .received()
         .attachments(&message.device, &message.files);
@@ -105,6 +111,7 @@ pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Messa
         thread_id: thread_id.clone(),
         text: message.text.clone(),
         attachments,
+        typed: may_answer,
     };
     match engine.ask(request).await {
         Err(error) => return Some(why(&error, CANT_TAKE)),
@@ -154,7 +161,7 @@ pub(crate) async fn send_to_coordinator(
             return Some(why(&error, CANT_START));
         }
     }
-    send(engine, thread, message).await
+    send(engine, thread, message, true).await
 }
 
 /// A thread of a project is done, or isn't after all.
@@ -503,7 +510,7 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     }
     let id = thread.id.clone();
     if problem.is_none() {
-        problem = send(engine.clone(), thread, start.message).await;
+        problem = send(engine.clone(), thread, start.message, true).await;
     }
     if problem.is_some() {
         // Without its first message, or set up otherwise than the person meant, it is nothing. The device can ask again.
@@ -529,7 +536,7 @@ async fn begun(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Pro
     if said.any(|text| *text == message.text) || queue.iter().any(|one| one.text == message.text) {
         return None;
     }
-    send(engine, thread, message).await
+    send(engine, thread, message, true).await
 }
 
 pub(crate) async fn add_project(
