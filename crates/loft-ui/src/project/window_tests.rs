@@ -2,6 +2,8 @@
 //! A project's page in the whole window: its coordinator's chat, the cards in it, its threads beside it, and its row in the sidebar.
 //! What takes work is counted, not timed.
 
+mod made_tests;
+
 use super::*;
 use loft_protocol::{CardPress, EventEnvelope, Item, Request, RequestId, Thread};
 

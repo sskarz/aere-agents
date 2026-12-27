@@ -574,17 +574,53 @@ pub(crate) fn plain_markdown(text: &str) -> String {
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) mod built {
     use loft_protocol::ThreadId;
-    use std::{cell::RefCell, collections::HashMap};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::HashMap,
+    };
 
     thread_local! {
         static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default();
         static SENT: RefCell<Vec<loft_protocol::Request>> = Default::default();
+        static HOLDS: Cell<bool> = Default::default();
+        static HELD: RefCell<Vec<futures::channel::oneshot::Sender<()>>> = Default::default();
+    }
+
+    /// What the stand-in for the engine answers from now on stays on its way, until it [`arrives`].
+    pub(crate) fn is_on_its_way() {
+        HOLDS.set(true);
+    }
+
+    /// What is asked from now on is answered at once again. What was on its way still is.
+    pub(crate) fn but_no_more() {
+        HOLDS.set(false);
+    }
+
+    pub(crate) fn arrives() {
+        HOLDS.set(false);
+        // (Whoever waits hears that nobody will tell them more.)
+        HELD.take();
+    }
+
+    pub(crate) fn held() -> impl Future<Output = ()> {
+        let held = HOLDS.get().then(|| {
+            let (tell, wait) = futures::channel::oneshot::channel();
+            HELD.with_borrow_mut(|held| held.push(tell));
+            wait
+        });
+        async move {
+            if let Some(held) = held {
+                _ = held.await;
+            }
+        }
     }
 
     /// What earlier tests on this thread left.
     pub(crate) fn clear() {
         BUILT.take();
         SENT.take();
+        HOLDS.set(false);
+        HELD.take();
     }
 
     /// The engine was asked for this, or would have been.

@@ -616,6 +616,22 @@ impl WorkspaceView {
                     panel.open_turn_diff(&t, u, path, window, cx)
                 });
             }
+            StoreEvent::OpenArtifact { artifact_id } => {
+                if let Some(thread_id) = self.store.read(cx).selected.clone() {
+                    self.open_panel();
+                    let id = artifact_id.clone();
+                    self.panel.update(cx, |panel, cx| {
+                        panel.open_artifact(&thread_id, id, window, cx)
+                    });
+                }
+            }
+            StoreEvent::ArtifactsChanged {
+                artifact_id,
+                open_in: Some(thread_id),
+                ..
+            } => self.show_artifact(thread_id, artifact_id, window, cx),
+            // (The project's own tabs hear of these.)
+            StoreEvent::ArtifactsChanged { .. } | StoreEvent::NotesChanged { .. } => {}
             StoreEvent::OpenAgent { thread_id, item_id } => {
                 self.open_panel();
                 let (t, i) = (thread_id.clone(), item_id.clone());
@@ -2493,7 +2509,7 @@ impl WorkspaceView {
         let already =
             self.sides.is_out() && self.panel.read(cx).active_tab(cx).as_ref() == Some(&tab);
         if already {
-            self.sides.open = false;
+            self.toggle_panel(cx);
         } else {
             self.open_panel();
             self.panel
@@ -3522,6 +3538,19 @@ impl WorkspaceView {
         use gpui_kit::component::WindowExt as _;
         // The card is drawn, but behind something.
         if crate::settings::covers_the_window(cx) || window.has_active_dialog(cx) {
+            return;
+        }
+        // What has the keys is somebody else's page, or a device: the key is
+        // for that, and may have been asked for there. Or it is a note or a
+        // comment that is being written.
+        let elsewhere = [
+            crate::panel::page::KEY_CONTEXT,
+            crate::panel::device::KEY_CONTEXT,
+            crate::project::KEY_CONTEXT,
+        ];
+        let within = window.context_stack();
+        if (within.iter()).any(|at| elsewhere.iter().any(|name| at.contains(name))) {
+            cx.propagate();
             return;
         }
         let on_screen = self.store.read(cx).requests_on_screen.clone();
@@ -4929,7 +4958,7 @@ impl WorkspaceView {
                     self.sides.is_out(),
                     p,
                     cx.listener(|this, _, _, cx| {
-                        this.toggle_panel();
+                        this.toggle_panel(cx);
                         cx.notify();
                     }),
                 )))
@@ -7015,7 +7044,7 @@ impl Render for WorkspaceView {
                 this.answer(loft_protocol::DecisionKind::Deny, window, cx)
             }))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.toggle_panel();
+                this.toggle_panel(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ShowFiles, w, cx| this.show_tab(Tab::Files, w, cx)))

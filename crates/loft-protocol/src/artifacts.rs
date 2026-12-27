@@ -57,6 +57,10 @@ pub struct ArtifactVersion {
     pub at_ms: i64,
     /// How it can be saved, its own files first.
     pub formats: Vec<ArtifactFormat>,
+    /// Which kind of picture it is, as its file ends ("jpg"), where it can be
+    /// saved as one ([`ArtifactFormat::Image`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub picture: String,
 }
 
 /// A way to save a version (`Request::SaveArtifact`).

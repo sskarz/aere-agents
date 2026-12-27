@@ -300,6 +300,9 @@ pub(crate) fn render(
             };
             line(who, &format!("{how}{}", text.trim()))
         }
+        Ok(CardKind::Artifact { artifact }) if artifact.artifact.is_some() => {
+            super::artifact::chat_card(artifact, item, store, p)
+        }
         _ => quiet(p)
             .child(crate::command_text::words(words))
             .into_any_element(),
