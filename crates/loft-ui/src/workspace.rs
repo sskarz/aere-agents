@@ -203,8 +203,9 @@ pub struct WorkspaceView {
     welcomed: bool,
     /// Until the first chat is there.
     first_start: Option<Entity<crate::first_start::FirstStart>>,
-    /// To be run in the terminal of the chat that is being opened.
-    runs_when_open: Option<String>,
+    /// To be run in the terminal of this chat once it is open; without one, of
+    /// the new chat that is being made for it.
+    pub(crate) runs_when_open: Option<(Option<ThreadId>, String)>,
     /// The empty chat whose box got the keys when it came up.
     ready_to_type: Option<ThreadId>,
     /// The sidebar lists archived threads too.
@@ -619,6 +620,10 @@ impl WorkspaceView {
                     .update(cx, |panel, cx| panel.open_agent(&t, i, window, cx));
             }
             StoreEvent::Notify { message, error } => {
+                if *error {
+                    // (The chat for it couldn't be made.)
+                    self.runs_when_open = None;
+                }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
                 let note = Notification::new().message(message.clone());
@@ -764,7 +769,13 @@ impl WorkspaceView {
                 use gpui_kit::component::button::{Button, ButtonVariants as _};
                 use gpui_kit::component::notification::Notification;
                 struct MachineToast;
-                if let Some(asking) = &self.store.read(cx).machines.asks {
+                // The one before was answered, or gave up.
+                window.remove_notification::<MachineToast>(cx);
+                // (On its page it can be answered at once.)
+                let is_shown = crate::settings::shows(crate::settings::Section::Machines, cx);
+                if let Some(asking) = self.store.read(cx).machines.asks.clone()
+                    && !is_shown
+                {
                     let store = self.store.clone();
                     let note = Notification::new()
                         .id::<MachineToast>()
@@ -787,21 +798,27 @@ impl WorkspaceView {
                 }
             }
             StoreEvent::RunCommand(command) => {
-                self.runs_when_open = Some(command.clone());
+                let open = self.store.read(cx).selected.clone();
+                self.runs_when_open = Some((open, command.clone()));
                 self.run_when_open(window, cx);
             }
         }
         cx.notify();
     }
 
-    /// What was to be run once a chat is open, if one is.
+    /// Run what waits for a chat, if that chat is open. In another than it was
+    /// meant for nobody expects it.
     fn run_when_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        let open = (store.selected_thread())
-            .filter(|thread| thread.read(cx).model.is_some())
-            .map(|thread| thread.read(cx).id.clone());
-        if let Some(id) = open
-            && let Some(command) = self.runs_when_open.take()
+        let Some(open) = store.selected_thread().map(|thread| thread.read(cx)) else {
+            return;
+        };
+        let Some(model) = &open.model else {
+            return;
+        };
+        let (id, is_new) = (open.id.clone(), model.turns.is_empty());
+        if let Some((meant, command)) = self.runs_when_open.take()
+            && meant.map_or(is_new, |meant| meant == id)
         {
             self.panel.update(cx, |p, cx| {
                 p.run_action(&id, "Sign in", command, window, cx)

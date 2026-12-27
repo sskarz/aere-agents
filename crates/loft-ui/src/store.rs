@@ -1826,7 +1826,8 @@ impl AppStore {
         cx.emit(StoreEvent::AgentUpdate {
             harness: harness.clone(),
             version: update.version,
-            can_update: update.command.is_some(),
+            can_update: update.command.is_some()
+                || (self.harness_status.get(harness)).is_some_and(|status| status.is_ours),
         });
     }
 

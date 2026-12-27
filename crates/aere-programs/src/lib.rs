@@ -188,6 +188,7 @@ impl Copies {
             let started = (job.start)(&copy.program);
             stopped(job)?;
             if started.is_ok() {
+                self.leave_newer(version)?;
                 return Ok(copy);
             }
         }
@@ -195,7 +196,7 @@ impl Copies {
         stopped(job)?;
         fs::create_dir_all(&self.dir)?;
         let part = self.dir.join(format!("{version}.{PART}"));
-        self.clear_unfinished(Some(&part));
+        self.clear_parts(Some(&part));
         self.delete(version)?;
         let done = Fetch {
             source: job.source,
@@ -219,7 +220,16 @@ impl Copies {
         if !matches!(done, Err(Error::Unreachable(_))) {
             let _ = fs::remove_file(&part);
         }
-        done
+        let copy = done?;
+        self.leave_newer(version)?;
+        Ok(copy)
+    }
+
+    /// npm took back what came after `version`: it no longer counts. An
+    /// agent may still run from it, so the rest goes with [`Self::tidy`].
+    fn leave_newer(&self, version: Version) -> io::Result<()> {
+        let mut newer = self.versions().into_iter().filter(|v| *v > version);
+        newer.try_for_each(|v| gone(fs::remove_file(self.folder(v).join(READY))))
     }
 
     fn put_in_place(&self, version: Version, part: &Path, job: &Job) -> Result<Copy, Error> {
@@ -248,13 +258,8 @@ impl Copies {
         delete_folder(&folder)
     }
 
-    /// Delete what earlier tries left, but the download `keep`.
-    fn clear_unfinished(&self, keep: Option<&Path>) {
-        for version in self.versions() {
-            if self.ready(version).is_none() {
-                let _ = self.delete(version);
-            }
-        }
+    /// Delete what earlier downloads left, but `keep`.
+    fn clear_parts(&self, keep: Option<&Path>) {
         let entries = fs::read_dir(&self.dir).into_iter().flatten().flatten();
         for path in entries.map(|entry| entry.path()) {
             if path.extension().is_some_and(|e| e == PART) && Some(&*path) != keep {
@@ -268,7 +273,12 @@ impl Copies {
     /// is at work starts its own program again now and then.
     pub fn tidy(&self) {
         let _alone = self.changing();
-        self.clear_unfinished(None);
+        self.clear_parts(None);
+        for version in self.versions() {
+            if self.ready(version).is_none() {
+                let _ = self.delete(version);
+            }
+        }
         for old in self.versions().into_iter().skip(1) {
             let _ = self.delete(old);
         }

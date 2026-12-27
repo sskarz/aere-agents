@@ -545,6 +545,8 @@ async fn it_listens_only_while_the_page_is_open() {
     assert!(said.is_empty(), "{said:?}");
 
     env.app.subscribe(Topic::Door);
+    // Every window follows this one, whatever it shows: that opens nothing.
+    env.app.subscribe(Topic::DoorAsks);
     env.app.unsubscribe(env.page);
     let status = env
         .shows(|status| !status.is_looking && status.port.is_none())

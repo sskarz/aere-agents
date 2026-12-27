@@ -36,7 +36,10 @@ pub(crate) fn is_due(store: &AppStore) -> bool {
     if store.conn != ConnState::Connected || !store.has_workspace() || store.selected.is_some() {
         return false;
     }
-    let is_new = store.workspace.threads.is_empty() && !crate::host::IS_WEB;
+    // (The first chat made a project for chats, which stays when they go.)
+    let workspace = &store.workspace;
+    let is_new = workspace.threads.is_empty() && workspace.projects.is_empty();
+    let is_new = is_new && !crate::host::IS_WEB;
     let known = |id: &str| store.harness_status.get(&HarnessId(id.into()));
     let all = crate::settings::agents().iter().map(|(id, _)| known(id));
     let none = all

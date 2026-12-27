@@ -68,10 +68,9 @@ impl AppStore {
         if self.machines.page == Some(sub) {
             self.machines.status = Some(status);
         } else if self.machines.unasked == Some(sub) {
-            let is_new = status.asking.is_some() && status.asking != self.machines.asks;
+            let is_other = status.asking != self.machines.asks;
             self.machines.asks = status.asking;
-            // (On the page it can be answered at once.)
-            if is_new && !self.machines.is_open {
+            if is_other {
                 cx.emit(crate::store::StoreEvent::MachineAsks);
             }
         }
@@ -94,6 +93,8 @@ pub(super) struct MachinesView {
     /// The invite as a picture, with what it says.
     picture: Option<(String, Arc<Image>)>,
     copied: bool,
+    /// Until when nobody new may ask, and what redraws the page then.
+    full: Option<(i64, gpui_kit::Task<()>)>,
     _subs: [Subscription; 2],
 }
 
@@ -165,6 +166,7 @@ impl MachinesView {
             removes: None,
             picture: None,
             copied: false,
+            full: None,
         }
     }
 
@@ -256,7 +258,12 @@ impl MachinesView {
                 "Then it can open this computer\u{2019}s projects, work with its agents and answer their questions.",
                 p,
             ))
-            .children(warning.map(|words| div().text_sm().child(super::selectable(words))))
+            .children(warning.map(|words| {
+                div()
+                    .text_sm()
+                    .child(super::selectable(words))
+                    .debug_selector(|| "machine-warning".into())
+            }))
             .children(Self::comes_along(status, p))
             .child(
                 h_flex()
@@ -441,6 +448,7 @@ impl MachinesView {
                         .danger()
                         .cursor_pointer()
                         .label("Remove")
+                        .debug_selector(move || format!("machine-removed-{at}"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.removes = None;
                             this.ask(Request::DoorRemove { id: id.clone() }, cx);
@@ -453,6 +461,7 @@ impl MachinesView {
                 .ghost()
                 .cursor_pointer()
                 .label("Remove\u{2026}")
+                .debug_selector(move || format!("machine-remove-{at}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.removes = Some(id.clone());
                     cx.notify();
@@ -594,8 +603,20 @@ impl Render for MachinesView {
                 .child(super::selectable(words))
         };
         let problems = (status.problem.iter()).chain(&self.error).cloned();
-        let now = chrono::Utc::now().timestamp();
-        let is_full = status.full_until.is_some_and(|until| until > now);
+        let left = (status.full_until).map(|until| until - chrono::Utc::now().timestamp());
+        let is_full = left.is_some_and(|left| left > 0);
+        // It goes when that is over.
+        if status.full_until != self.full.as_ref().map(|(until, _)| *until) {
+            self.full = status.full_until.zip(left).map(|(until, left)| {
+                let over = std::time::Duration::from_secs(left.max(0).cast_unsigned());
+                let over = cx.background_executor().timer(over);
+                let redraw = cx.spawn(async move |this, cx| {
+                    over.await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                });
+                (until, redraw)
+            });
+        }
         let full = is_full.then(|| {
             "Too many tried to connect. A new one can ask again in a few minutes.".to_owned()
         });

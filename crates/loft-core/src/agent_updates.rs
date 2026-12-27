@@ -255,6 +255,11 @@ pub(crate) fn is_newer(latest: &str, installed: &str) -> bool {
     pad(&a) > pad(&b)
 }
 
+/// Whether `latest` isn't what is installed, newer or not.
+pub(crate) fn is_another(latest: &str, installed: &str) -> bool {
+    is_newer(latest, installed) || is_newer(installed, latest)
+}
+
 /// Per release URL: when it was asked, and the answer (`None`: failed).
 type Answers = HashMap<String, (Instant, Option<String>)>;
 
@@ -265,6 +270,11 @@ pub(crate) struct Latest {
 }
 
 impl Latest {
+    /// Ask again the next time.
+    pub fn forget(&self) {
+        crate::lock(&self.answers).clear();
+    }
+
     /// The latest release `source` publishes (blocking: it may fetch).
     pub fn get(&self, source: &Source, fetch: &Fetcher) -> Option<String> {
         let url = source.url();
@@ -305,6 +315,8 @@ mod tests {
         assert!(!is_newer("0.68.0", "0.69.0-preview.0"));
         assert!(is_newer("1.0.1", "1.0"));
         assert!(!is_newer("garbage", "1.0.0"));
+        assert!(is_another("2.1.311", "2.1.326 (Claude Code)"));
+        assert!(!is_another("2.1.326", "2.1.326 (Claude Code)"));
     }
 
     #[test]

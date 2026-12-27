@@ -54,6 +54,18 @@ pub fn dev_scroll_to_end() {
 
 /// Open the settings window (optionally at a section), or bring the open
 /// one to the front.
+/// Whether the window is open, at `section`.
+pub(crate) fn shows(section: Section, cx: &mut App) -> bool {
+    let window = cx.try_global::<SettingsWindow>();
+    let Some((handle, view)) = window.map(|w| (w.0, w.1.clone())) else {
+        return false;
+    };
+    let is_there = view
+        .upgrade()
+        .is_some_and(|view| view.read(cx).section == section);
+    is_there && handle.update(cx, |_, _, _| ()).is_ok()
+}
+
 pub fn open(store: Entity<AppStore>, section: Option<Section>, cx: &mut App) {
     // Settings are this computer's, even from a window on another one.
     let store = if store.read(cx).remote().is_some() {

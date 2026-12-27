@@ -1,14 +1,19 @@
+// Changed for Aere Agents: new here.
 //! Signing in to an agent out of sight: its own command for that, whose page
 //! and code the app shows instead of a terminal.
 //!
 //! The agent opens the page, waits for the person and keeps what it is given;
 //! none of that passes through here. Of what it prints only the address of
 //! the page and the code to type there are read, and nothing is logged.
+//!
+//! The browser may be a program that the agent started: it stays when the
+//! agent ends, however that comes.
 
 use loft_protocol::{HarnessId, SecretString};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
@@ -18,6 +23,13 @@ const MOST: usize = 64 * 1024;
 const LONGEST_PAGE: usize = 4096;
 /// Of what the person reads when it failed.
 const LONGEST_LINE: usize = 200;
+
+/// How long an agent that is stopped gets to end what it started for itself.
+#[cfg(unix)]
+const ENDS_WITHIN: Duration = Duration::from_secs(2);
+/// How long what it said last is waited for, once it has ended: what it left
+/// running may hold the line open.
+const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// How an agent is signed in to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,22 +56,21 @@ impl Way {
     }
 }
 
-/// Run it until it ends. `said` hears the page, and the code to type there.
-/// Dropped, it ends with all it started.
+/// Run it until it ends, or until `over` does, whose answer counts then.
+/// `said` hears the page, and the code to type there.
 pub(crate) async fn run(
     program: &Path,
     way: &Way,
     env: &HashMap<String, String>,
     mut codes: mpsc::Receiver<SecretString>,
     said: impl Fn(Option<String>, Option<String>),
+    over: impl Future<Output = Result<(), String>>,
 ) -> Result<(), String> {
-    // It reads a project's settings from where it runs.
-    let dir = loft_config::private_temp_dir("agentloft-sign-in").map_err(|err| err.to_string())?;
     let mut command = tokio::process::Command::new(program);
     loft_harness::process::configure_group(&mut command);
+    crate::in_no_project(command.as_std_mut(), env);
     let mut child = command
         .args(way.args)
-        .current_dir(dir)
         .env_clear()
         .envs(env)
         .env("NO_COLOR", "1")
@@ -68,11 +79,11 @@ pub(crate) async fn run(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("It couldn't be started: {err}."))?;
-    let _group = child.id().map(loft_harness::process::Group::of);
     let mut stdin = child.stdin.take();
     let (mut out, mut err) = (child.stdout.take(), child.stderr.take());
     let mut heard = Heard::default();
     let mut shown = (None, None);
+    let mut over = std::pin::pin!(over);
     loop {
         tokio::select! {
             more = some_of(&mut out) => heard.add(&more),
@@ -83,11 +94,33 @@ pub(crate) async fn run(
                     // As in a terminal, where what comes next has a line of its own.
                     heard.add(b"\n");
                     // One that ended says why below.
-                    let _ = stdin.write_all(line.expose().as_bytes()).await;
-                    let _ = stdin.flush().await;
+                    let gives = async {
+                        let _ = stdin.write_all(line.expose().as_bytes()).await;
+                        let _ = stdin.flush().await;
+                    };
+                    tokio::select! {
+                        () = gives => {}
+                        why = &mut over => {
+                            end(&mut child).await;
+                            return why;
+                        }
+                    }
                 }
             }
-            ended = child.wait(), if out.is_none() && err.is_none() => {
+            why = &mut over => {
+                end(&mut child).await;
+                return why;
+            }
+            ended = child.wait() => {
+                let rest = async {
+                    while out.is_some() || err.is_some() {
+                        tokio::select! {
+                            more = some_of(&mut out) => heard.add(&more),
+                            more = some_of(&mut err) => heard.add(&more),
+                        }
+                    }
+                };
+                let _ = tokio::time::timeout(LAST_WORDS, rest).await;
                 return match ended {
                     Ok(status) if status.success() => Ok(()),
                     Ok(_) => Err(last_line(&heard.plain())),
@@ -101,6 +134,24 @@ pub(crate) async fn run(
             said(now.0, now.1);
         }
     }
+}
+
+/// End the agent. One that is started by a script of its own is told by that.
+async fn end(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        loft_harness::process::ask_to_end(pid);
+        if (tokio::time::timeout(ENDS_WITHIN, child.wait()).await).is_ok() {
+            return;
+        }
+    }
+    // (On Windows a script of its own can't tell it: all that it started ends.)
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        use loft_harness::process::{SIGKILL, signal_group};
+        let _ = tokio::task::spawn_blocking(move || signal_group(pid, SIGKILL)).await;
+    }
+    let _ = child.kill().await;
 }
 
 /// What comes next. At its end `from` is taken.

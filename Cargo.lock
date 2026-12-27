@@ -12410,6 +12410,7 @@ dependencies = [
  "subtle",
  "syn 2.0.119",
  "syn 3.0.10",
+ "tar",
  "thiserror 2.0.21",
  "time",
  "tiny-skia",

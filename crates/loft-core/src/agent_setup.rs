@@ -10,6 +10,7 @@
 
 use crate::browser_app::Stop;
 use crate::sign_in::{self, Way};
+use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, agent_env, harness_config, lock};
 use aere_programs::{Computer, Copies, Error, Job, Program, Source, Step};
 use loft_protocol::{
@@ -17,6 +18,7 @@ use loft_protocol::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -61,6 +63,8 @@ pub(crate) struct Setups {
     /// What goes on, by agent: one thing for each.
     runs: Mutex<HashMap<HarnessId, Run>>,
     stands: watch::Sender<Vec<AgentSetup>>,
+    /// The sign-ins whose agents still run, also those that were stopped.
+    signing_in: Mutex<tokio::task::JoinSet<()>>,
     /// The login shell's environment, without what [`Self::with_own`] adds.
     login: Mutex<Env>,
 }
@@ -95,6 +99,7 @@ impl Setups {
             dir,
             runs: Mutex::default(),
             stands: watch::channel(Vec::new()).0,
+            signing_in: Mutex::default(),
             login: Mutex::new(login),
         }
     }
@@ -104,6 +109,11 @@ impl Setups {
         self.dir
             .as_ref()
             .is_some_and(|dir| program.starts_with(dir))
+    }
+
+    /// Whether something goes on that would end with the engine.
+    pub fn is_busy(&self) -> bool {
+        !lock(&self.runs).is_empty()
     }
 
     pub fn can_set_up(&self, agent: &HarnessId) -> bool {
@@ -209,6 +219,15 @@ impl Setups {
         }
     }
 
+    /// Stop all of it. What is given back is over once no agent runs any more
+    /// that somebody would sign in with.
+    pub fn shutdown(&self) -> tokio::task::JoinSet<()> {
+        for (_, run) in lock(&self.runs).drain() {
+            run.stop.stop();
+        }
+        std::mem::take(&mut *lock(&self.signing_in))
+    }
+
     fn cancel(&self, agent: &HarnessId) {
         let mut runs = lock(&self.runs);
         if let Some(run) = runs.remove(agent) {
@@ -248,6 +267,8 @@ impl Core {
                     .harness_bin(agent)
                     .is_ok_and(|program| !self.setups.holds(&program))
                 {
+                    // (Since somebody looked.)
+                    self.forget_agent(agent);
                     return Err(refused("It is installed already."));
                 }
                 self.download_agent(agent)?;
@@ -260,6 +281,8 @@ impl Core {
                     return Ok(Response::Ok);
                 };
                 self.setups.cancel(agent);
+                // What has nothing to do still runs from there.
+                self.rest_all(agent).await;
                 let removed = tokio::task::spawn_blocking(move || copies.remove())
                     .await
                     .map_err(crate::internal)?;
@@ -299,6 +322,23 @@ impl Core {
         })
     }
 
+    /// End the processes of `agent` that have nothing to do, now. The next
+    /// message starts one again.
+    pub(crate) async fn rest_all(&self, agent: &HarnessId) {
+        let threads: Vec<_> = lock(&self.threads).values().cloned().collect();
+        let mut waits = Vec::new();
+        for thread in threads {
+            let (done, over) = tokio::sync::oneshot::channel();
+            let agent = agent.clone();
+            if thread.send(ThreadCmd::Rest { agent, done }).is_ok() {
+                waits.push(over);
+            }
+        }
+        for over in waits {
+            let _ = over.await;
+        }
+    }
+
     /// Programs came or went: where agents are looked for changes, and
     /// what was known of this one is no longer true.
     fn programs_changed(&self, agent: &HarnessId) {
@@ -307,8 +347,8 @@ impl Core {
     }
 
     /// Fetch the newest version of `agent`'s program, unless it is being
-    /// fetched.
-    pub(crate) fn download_agent(self: &Arc<Self>, agent: &HarnessId) -> CoreResult<()> {
+    /// fetched. Gives what stops that.
+    pub(crate) fn download_agent(self: &Arc<Self>, agent: &HarnessId) -> CoreResult<Arc<Stop>> {
         let setups = &self.setups;
         let (Some(source), Some(copies)) = (
             setups.source.clone(),
@@ -326,8 +366,9 @@ impl Core {
                     AgentStep::Downloading { .. } | AgentStep::Unpacking | AgentStep::Starting
                 )
         });
-        if is_on {
-            return Ok(());
+        let on = || lock(&setups.runs).get(agent).map(|run| run.stop.clone());
+        if let Some(on) = is_on.then(on).flatten() {
+            return Ok(on);
         }
         let stop = setups.begin(agent, AgentStep::Downloading { done: 0, total: 0 }, None);
         let (core, runtime) = (self.clone(), tokio::runtime::Handle::current());
@@ -342,7 +383,7 @@ impl Core {
         if let Err(err) = started {
             self.agent_fetched(agent, &stop, Err(err.into()));
         }
-        Ok(())
+        Ok(stop)
     }
 
     fn fetch_agent(
@@ -378,6 +419,8 @@ impl Core {
         let failed = match done {
             Ok(copy) => {
                 tracing::info!(agent = agent.as_str(), version = %copy.version, "an agent was set up");
+                // What npm said hours ago may be older than what it gave now.
+                self.latest_releases.forget();
                 None
             }
             Err(Error::Stopped) => None,
@@ -418,16 +461,16 @@ impl Core {
             .begin(agent, step(None, None), way.takes_code.then_some(to));
         let within = self.opts.agents.sign_in_within;
         let (core, agent) = (self.clone(), agent.clone());
-        tokio::spawn(async move {
+        let mut signing_in = lock(&self.setups.signing_in);
+        while signing_in.try_join_next().is_some() {}
+        signing_in.spawn(async move {
             let done = {
                 let said = |page, code| core.setups.say(&agent, &stop, step(page, code));
-                let run = sign_in::run(&program, &way, &env, codes, said);
-                tokio::select! {
-                    done = tokio::time::timeout(within, run) => {
-                        done.unwrap_or_else(|_| Err("It took too long.".into()))
-                    }
-                    () = stop.told() => Ok(()),
-                }
+                let over = async {
+                    let told = tokio::time::timeout(within, stop.told()).await;
+                    told.map_err(|_| "It took too long.".to_owned())
+                };
+                sign_in::run(&program, &way, &env, codes, said, over).await
             };
             let failed = done.err().map(|reason| AgentStep::Failed {
                 reason,
@@ -440,8 +483,9 @@ impl Core {
         Ok(())
     }
 
-    /// Once `agent` is no longer being set up: whether that failed.
-    pub(crate) async fn agent_stood(&self, agent: &HarnessId) -> CoreResult<()> {
+    /// Once `agent` is no longer being set up: why that failed, or whether
+    /// it is there and nobody pressed `stop`.
+    pub(crate) async fn agent_stood(&self, agent: &HarnessId, stop: &Stop) -> CoreResult<bool> {
         let mut stands = self.agent_setups();
         let is_over = |all: &Vec<AgentSetup>| {
             !all.iter()
@@ -453,7 +497,7 @@ impl Core {
                 step: AgentStep::Failed { reason, .. },
                 ..
             }) => Err(ErrorBody::new(ErrorCode::Internal, reason.clone())),
-            _ => Ok(()),
+            _ => Ok(!stop.flag().load(Ordering::Relaxed)),
         }
     }
 }
@@ -467,6 +511,7 @@ async fn says_its_version(
     let ask = async || {
         let mut command = tokio::process::Command::new(program);
         command.arg("--version").env_clear().envs(env);
+        crate::in_no_project(command.as_std_mut(), env);
         command.stdin(std::process::Stdio::null());
         loft_harness::process::output_within(&mut command, FIRST_START).await
     };

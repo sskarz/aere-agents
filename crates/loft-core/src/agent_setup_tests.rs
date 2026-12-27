@@ -3,7 +3,7 @@
 //! happens before they say so.
 
 use super::*;
-use crate::tests::{new_thread, wait_for};
+use crate::tests::{handed, new_thread, thread_snapshot, wait_for};
 use aere_programs::{Body, Computer, Source};
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{AgentAction, AgentSetup, AgentStep, HarnessStatus, SecretString};
@@ -122,9 +122,16 @@ fn lab_with(change: impl FnOnce(&mut CoreOptions)) -> Lab {
     for dir in [&bin, &user] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    // The system's own programs, and no agents of whoever runs this.
-    let path = format!("{}:/usr/bin:/bin", bin.display());
-    let env = [("PATH", path), ("HOME", user.display().to_string())];
+    // Only what the scripts start: whoever runs this may have an agent beside
+    // the system's own programs.
+    for tool in ["mkdir", "mv", "sleep"] {
+        let program = loft_config::which(tool, "/usr/bin:/bin").unwrap();
+        std::os::unix::fs::symlink(program, bin.join(tool)).unwrap();
+    }
+    let env = [
+        ("PATH", bin.display().to_string()),
+        ("HOME", user.display().to_string()),
+    ];
     let mut opts = CoreOptions {
         env: Arc::new(env.map(|(k, v)| (k.to_owned(), v)).into()),
         paths: Some(loft_config::Paths::new(dir.path().join("home"))),
@@ -154,7 +161,10 @@ impl Lab {
     }
 
     async fn ask(&self, action: AgentAction) -> CoreResult<Response> {
-        let harness = claude();
+        self.ask_of(claude(), action).await
+    }
+
+    async fn ask_of(&self, harness: HarnessId, action: AgentAction) -> CoreResult<Response> {
         let ask = self.core.handle(Request::SetUpAgent { harness, action });
         tokio::time::timeout(EVER, ask).await.unwrap()
     }
@@ -302,13 +312,55 @@ async fn updating_ours_fetches_it_again() {
     assert!(lab.probe().await.installed, "the one before stays");
 }
 
-/// As Claude Code does it: a page, and a code to bring back from it.
+/// What npm said a while ago is no news once it was asked again.
+#[tokio::test]
+async fn after_an_update_nothing_older_is_offered() {
+    let newest = Arc::new(Mutex::new("2.1.359"));
+    let says = newest.clone();
+    let lab = lab_with(|opts| {
+        opts.fetch = Some(Arc::new(move |_| {
+            Ok(format!(r#"{{"latest":"{}"}}"#, lock(&says)))
+        }));
+    });
+    lab.ask(AgentAction::SetUp).await.unwrap();
+    assert_eq!(lab.over().await, None);
+    let offered = lab.probe().await.update.unwrap();
+    assert_eq!(offered.version, "2.1.359");
+    *lock(&newest) = "2.1.358";
+    let harness = claude();
+    let update = Request::UpdateHarness { harness };
+    let Ok(Response::HarnessStatus { status }) = lab.core.handle(update).await else {
+        panic!("no status");
+    };
+    assert_eq!(status.update, None);
+}
+
+/// Nobody is signed in after the engine ended.
+#[tokio::test]
+async fn a_sign_in_ends_before_the_engine_does() {
+    let lab = lab();
+    let pid = lab.dir.path().join("pid");
+    // It needs a moment to end what it started itself.
+    lab.installed(&format!(
+        "#!/bin/sh\ntrap 'sleep 0.2; exit 1' TERM\necho $$ > '{0}.part' && mv '{0}.part' '{0}'\nwhile :; do sleep 0.05; done\n",
+        pid.display()
+    ));
+    lab.ask(SIGN_IN).await.unwrap();
+    let pid = until(|| std::fs::read_to_string(&pid).ok()).await;
+    // (Stopped by the person a moment before.)
+    lab.ask(AgentAction::Cancel).await.unwrap();
+    lab.core.shutdown().await;
+    assert!(!runs(pid.trim()));
+}
+
+/// As Claude Code does it: a page, and a code to bring back from it. The page
+/// and the question are written at once: the code comes as soon as the page is
+/// there.
 const SIGNS_IN: &str = r#"#!/bin/sh
 [ "$1 $2" = "auth status" ] && exit 1
 [ "$1 $2" = "auth login" ] || { echo 1.0.0; exit; }
-echo "If the browser didn't open, visit:"
-echo "https://claude.example/authorize?state=1"
-printf 'Paste code here if prompted > '
+printf '%s\n%s\n%s' "If the browser didn't open, visit:" \
+  "https://claude.example/authorize?state=1" "Paste code here if prompted > "
 read -r code
 [ "$code" = "bad" ] && { echo "Login failed" >&2; exit 1; }
 [ "$code" = "the code" ] || { echo "Wrong code https://claude.example/x?code=$code" >&2; echo "Login failed" >&2; exit 1; }
@@ -354,20 +406,249 @@ async fn signing_in_shows_the_page_and_takes_the_code() {
     assert!(lab.probe().await.auth.unwrap().signed_in);
 }
 
-/// Stopped, nothing of the agent's runs on.
+/// Its browser is on this computer, which is of no use to a person who isn't:
+/// they get a page for theirs, and a code to type there.
 #[tokio::test]
-async fn a_sign_in_that_is_stopped_ends_with_all_it_started() {
+async fn codex_is_signed_in_to_from_elsewhere_with_a_code_for_its_page() {
+    let lab = lab();
+    let script = r#"#!/bin/sh
+[ "$*" = "login --device-auth" ] || { echo "It was: $*" >&2; exit 1; }
+printf 'Open https://codex.example/device\nand type AB12-CD34E\n'
+exec sleep 600
+"#;
+    loft_config::write_program(&lab.dir.path().join("bin/codex"), script).unwrap();
+    let codex = || HarnessId(HarnessId::CODEX.into());
+    let sign_in = |from_elsewhere| AgentAction::SignIn { from_elsewhere };
+    lab.ask_of(codex(), sign_in(true)).await.unwrap();
+    let shown = lab
+        .until(|step| {
+            !matches!(
+                step,
+                Some(
+                    AgentStep::SigningIn { page: None, .. }
+                        | AgentStep::SigningIn { code: None, .. }
+                )
+            )
+        })
+        .await;
+    assert_eq!(
+        shown,
+        Some(AgentStep::SigningIn {
+            page: Some("https://codex.example/device".into()),
+            code: Some("AB12-CD34E".into()),
+            takes_code: false,
+        })
+    );
+    // There is none to bring back.
+    let refused = lab.ask_of(codex(), code("AB12-CD34E")).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    lab.ask_of(codex(), sign_in(false)).await.unwrap();
+    assert_eq!(lab.over().await, failed("It was: login", true));
+}
+
+/// What the engine itself was started with is nobody's business, and a
+/// project's own settings don't count when somebody signs in.
+#[tokio::test]
+async fn it_runs_in_the_persons_environment_and_in_no_project() {
+    let lab = lab();
+    let script = "#!/bin/sh\n{ pwd; export -p; } > \"$HOME/$1\"\n";
+    *lock(&lab.npm.program) = script.into();
+    lab.ask(AgentAction::SetUp).await.unwrap();
+    assert_eq!(lab.over().await, None);
+    lab.ask(SIGN_IN).await.unwrap();
+    assert_eq!(lab.over().await, None);
+    let said = |name: &str| std::fs::read_to_string(lab.dir.path().join("user").join(name));
+    let (started, signed_in) = (said("--version").unwrap(), said("auth").unwrap());
+    // (These a shell sets itself.)
+    let known = ["PATH", "HOME", "PWD", "OLDPWD", "SHLVL", "_", "NO_COLOR"];
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if !known.contains(&&*name) {
+            for said in [&started, &signed_in] {
+                assert!(!said.contains(&format!(" {name}=")), "{name}");
+            }
+        }
+    }
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let there = std::path::Path::new(signed_in.lines().next().unwrap()).canonicalize();
+    assert_ne!(there.unwrap(), here);
+}
+
+/// What an engine that ended left of a download takes up no room for ever.
+#[tokio::test]
+async fn what_was_left_half_done_is_deleted_at_the_start() {
+    let mut left = PathBuf::new();
+    let _lab = lab_with(|opts| {
+        let agents = opts.paths.as_ref().unwrap().agents_dir();
+        left = agents.join("claude/2.0.0.part");
+        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, "half").unwrap();
+    });
+    until(|| (!left.exists()).then_some(())).await;
+}
+
+/// What was just downloaded is started once. The person doesn't want it any
+/// more: it ends, and goes.
+#[tokio::test]
+async fn a_first_start_that_is_stopped_is_over() {
+    let lab = lab();
+    let script =
+        "#!/bin/sh\necho $$ > \"$HOME/part\" && mv \"$HOME/part\" \"$HOME/pid\"\nexec sleep 600\n";
+    *lock(&lab.npm.program) = script.into();
+    lab.ask(AgentAction::SetUp).await.unwrap();
+    let pid = lab.dir.path().join("user/pid");
+    let pid = until(|| std::fs::read_to_string(&pid).ok()).await;
+    lab.ask(AgentAction::Cancel).await.unwrap();
+    // Half of what it would be given to answer.
+    let ends = until(|| (!runs(pid.trim())).then_some(()));
+    tokio::time::timeout(EVER / 2, ends).await.unwrap();
+    let left = lab.dir.path().join("home/agents/claude/2.1.358");
+    until(|| (!left.exists()).then_some(())).await;
+}
+
+/// Stopped, or begun again, the agent is gone. What it started stays: that
+/// may be the person's browser, with all that is open in it.
+#[tokio::test]
+async fn a_sign_in_that_is_stopped_ends_the_agent_and_no_browser() {
+    let lab = lab();
+    let pids = lab.dir.path().join("pids");
+    lab.installed(&format!(
+        "#!/bin/sh\nsleep 600 &\necho $$ $! > '{0}.part' && mv '{0}.part' '{0}'\nwait\n",
+        pids.display()
+    ));
+    let started = async || {
+        let started = until(|| std::fs::read_to_string(&pids).ok()).await;
+        std::fs::remove_file(&pids).unwrap();
+        let (agent, browser) = started.trim().split_once(' ').unwrap();
+        (agent.to_owned(), Browser(browser.to_owned()))
+    };
+    lab.ask(SIGN_IN).await.unwrap();
+    let (first, first_browser) = started().await;
+    lab.ask(SIGN_IN).await.unwrap();
+    until(|| (!runs(&first)).then_some(())).await;
+    let (second, second_browser) = started().await;
+    lab.ask(AgentAction::Cancel).await.unwrap();
+    assert!(lab.core.agent_setups().borrow().is_empty());
+    until(|| (!runs(&second)).then_some(())).await;
+    assert!(runs(&first_browser.0) && runs(&second_browser.0));
+}
+
+/// The number of one that a test's agent left running.
+struct Browser(String);
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill").arg(&self.0).status();
+    }
+}
+
+/// Signed in is signed in, also while the browser still holds what the agent
+/// would have said more on.
+#[tokio::test]
+async fn a_sign_in_is_over_when_the_agent_is() {
     let lab = lab();
     let pid = lab.dir.path().join("pid");
     lab.installed(&format!(
-        "#!/bin/sh\nsleep 600 &\necho $! > '{0}.part' && mv '{0}.part' '{0}'\nwait\n",
+        "#!/bin/sh\nsleep 600 &\necho $! > '{}'\necho Denied >&2\nread -r ends < \"$HOME/ends\"\nexit $ends\n",
         pid.display()
     ));
-    lab.ask(SIGN_IN).await.unwrap();
-    let started = until(|| std::fs::read_to_string(&pid).ok()).await;
+    for (ends, is) in [("0\n", None), ("1\n", failed("Denied", true))] {
+        std::fs::write(lab.dir.path().join("user/ends"), ends).unwrap();
+        lab.ask(SIGN_IN).await.unwrap();
+        assert_eq!(lab.over().await, is);
+        let browser = Browser(std::fs::read_to_string(&pid).unwrap().trim().to_owned());
+        assert!(runs(&browser.0));
+    }
+}
+
+/// An update that the person takes back is no update, and nothing to say.
+#[tokio::test]
+async fn an_update_that_is_stopped_says_nothing() {
+    let lab = lab();
+    lab.ask(AgentAction::SetUp).await.unwrap();
+    assert_eq!(lab.over().await, None);
+    lab.npm.hold(true);
+    // (What is here no longer runs: it is fetched again.)
+    let here = lab.probe().await.path.unwrap();
+    std::fs::write(here, "#!/bin/sh\nexit 1\n").unwrap();
+    let core = lab.core.clone();
+    let harness = claude();
+    let update = tokio::spawn(async move { core.handle(Request::UpdateHarness { harness }).await });
+    let is_fetched = |step: Option<&AgentStep>| matches!(step, Some(AgentStep::Downloading { total, .. }) if *total > 0);
+    lab.until(is_fetched).await;
+    assert!(
+        lab.core.is_busy(),
+        "the engine isn't changed for a new one now"
+    );
     lab.ask(AgentAction::Cancel).await.unwrap();
-    assert!(lab.core.agent_setups().borrow().is_empty());
-    until(|| (!runs(started.trim())).then_some(())).await;
+    let said = tokio::time::timeout(EVER, update).await.unwrap().unwrap();
+    assert_eq!(said.unwrap(), Response::Ok);
+    lab.npm.hold(false);
+    assert!(!lab.core.is_busy());
+}
+
+/// The person installed it in a terminal since the app looked.
+#[tokio::test]
+async fn one_that_was_installed_meanwhile_is_seen_at_once() {
+    let lab = lab();
+    assert!(!lab.probe().await.installed);
+    lab.installed(SIGNS_IN);
+    assert!(!lab.probe().await.installed, "it looks once a minute");
+    assert!(lab.ask(AgentAction::SetUp).await.is_err());
+    assert!(lab.probe().await.installed);
+}
+
+/// Whose account it is, and that there is none, as the agents' own files say.
+#[tokio::test]
+async fn who_is_signed_in_is_read_where_the_agent_keeps_it() {
+    let lab = lab();
+    let user = lab.dir.path().join("user");
+    let env = HashMap::from([
+        ("HOME".to_owned(), user.display().to_string()),
+        ("PATH".to_owned(), String::new()),
+    ]);
+    let auth =
+        |id: &str| crate::probe_harness_auth(id, std::path::Path::new("/nowhere/agent"), &env);
+    let writes = |name: &str, text: &str| {
+        let file = user.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    assert!(!auth(HarnessId::COPILOT).unwrap().signed_in);
+    let first = "// Managed automatically.\n{\n  \"firstLaunchAt\": \"2026\"\n}\n";
+    writes(".copilot/config.json", first);
+    assert!(!auth(HarnessId::COPILOT).unwrap().signed_in);
+    let since = r#"{"loggedInUsers":[{"host":"https://github.com","login":"somebody"}]}"#;
+    writes(
+        ".copilot/config.json",
+        &format!("// Managed automatically.\n{since}"),
+    );
+    let copilot = auth(HarnessId::COPILOT).unwrap();
+    assert!(copilot.signed_in);
+    assert_eq!(copilot.account.as_deref(), Some("somebody"));
+    // Without a sign-in of its own it takes the one of GitHub's program.
+    writes(".copilot/config.json", first);
+    let hosts = |of: &str| format!("{of}:\n    users:\n        other:\n    user: another\n");
+    writes(".config/gh/hosts.yml", &hosts("github.example"));
+    assert!(!auth(HarnessId::COPILOT).unwrap().signed_in);
+    let both = hosts("github.example") + &hosts("github.com");
+    writes(".config/gh/hosts.yml", &both);
+    let copilot = auth(HarnessId::COPILOT).unwrap();
+    assert_eq!(copilot.account.as_deref(), Some("another"));
+
+    assert!(!auth(HarnessId::CODEX).unwrap().signed_in);
+    writes(".codex/config.toml", "model_provider = \"openai\"\n");
+    assert!(!auth(HarnessId::CODEX).unwrap().signed_in);
+    writes(".codex/config.toml", "model_provider = \"mine\"\n");
+    assert_eq!(
+        auth(HarnessId::CODEX),
+        None,
+        "there is nothing to sign in to"
+    );
+    let before_openai =
+        "model_provider = \"mine\"\n[model_providers.mine]\nrequires_openai_auth = true\n";
+    writes(".codex/config.toml", before_openai);
+    assert!(!auth(HarnessId::CODEX).unwrap().signed_in);
 }
 
 async fn until<T>(look: impl Fn() -> Option<T>) -> T {
@@ -425,6 +706,67 @@ async fn one_that_is_at_work_is_not_taken_away() {
     .await;
     let refused = lab.core.handle(remove()).await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::Conflict);
+}
+
+/// One that waits for the next message ends before its program is deleted, one
+/// that is in a turn doesn't.
+#[tokio::test]
+async fn those_that_have_nothing_to_do_end() {
+    let (f, thread, ends) = handed().await;
+    let (fake, codex) = (HarnessId::FAKE, HarnessId::CODEX);
+    let is_open = |ends: &loft_harness::SessionEnds| !ends.commands.is_closed();
+    f.core.rest_all(&HarnessId(fake.into())).await;
+    assert!(is_open(&ends));
+    ends.emit(loft_harness::HarnessEvent::TurnCompleted {
+        status: loft_protocol::TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    wait_for(&f.core, &thread.id, |_, turns| {
+        turns.iter().all(|turn| turn.status.is_terminal())
+    })
+    .await;
+    f.core.rest_all(&HarnessId(codex.into())).await;
+    assert!(is_open(&ends), "that is another one");
+    // It is over once the agent is gone.
+    let rest = async { f.core.rest_all(&HarnessId(fake.into())).await };
+    let agent = async move {
+        // (All of it goes at the end.)
+        let mut ends = ends;
+        let is_over = |told: &_| matches!(told, loft_harness::SessionCommand::Shutdown);
+        while !is_over(&ends.commands.recv().await.unwrap()) {}
+    };
+    tokio::time::timeout(EVER, async { tokio::join!(rest, agent) })
+        .await
+        .unwrap();
+}
+
+/// Nor is one whose turn is over, but not what it started.
+#[tokio::test]
+async fn one_that_works_in_the_background_is_not_taken_away() {
+    let lab = lab();
+    let project = lab.dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let thread = new_thread(&lab.core, &project).await.id;
+    let message = Request::SendMessage {
+        thread_id: thread.clone(),
+        text: "bgagents".into(),
+        attachments: Vec::new(),
+    };
+    lab.core.handle(message).await.unwrap();
+    wait_for(&lab.core, &thread, |t, turns| {
+        !t.waiting_on.is_empty() && turns.iter().all(|turn| turn.status.is_terminal())
+    })
+    .await;
+    let harness = HarnessId(HarnessId::FAKE.into());
+    match lab.ask_of(harness, AgentAction::Remove).await {
+        Err(refused) => assert_eq!(refused.code, ErrorCode::Conflict),
+        // This computer was so slow that they are done.
+        Ok(_) => {
+            let (now, _, _, _) = thread_snapshot(&lab.core, &thread);
+            assert!(now.waiting_on.is_empty());
+        }
+    }
 }
 
 /// npm has no program of these, and nobody could try their sign-in.

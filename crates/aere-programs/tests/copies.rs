@@ -79,6 +79,8 @@ struct Npm {
     latest: String,
     /// What it says instead of the file's own hash.
     sum: Option<String>,
+    /// How long it says the file is, if not as long as it is.
+    size: Option<u64>,
     package: Vec<u8>,
     /// After how many bytes the next downloads break off.
     breaks: RefCell<Vec<usize>>,
@@ -94,6 +96,7 @@ impl Shared {
         Self(Mutex::new(Npm {
             latest: "2.1.358".into(),
             sum: None,
+            size: None,
             package,
             breaks: RefCell::default(),
             asked: RefCell::default(),
@@ -141,7 +144,7 @@ impl Source for Shared {
     fn file(&self, address: &str, from: u64) -> Result<Body, String> {
         let npm = self.0.lock().unwrap();
         npm.asked.borrow_mut().push((address.into(), from));
-        let size = npm.package.len() as u64;
+        let size = npm.size.unwrap_or(npm.package.len() as u64);
         let rest = npm.package[from as usize..].to_vec();
         let mut breaks = npm.breaks.borrow_mut();
         let bytes: Box<dyn Read + Send> = match breaks.is_empty() {
@@ -164,6 +167,8 @@ struct Lab {
     starts: bool,
     heard: RefCell<Vec<Step>>,
     started: RefCell<Vec<PathBuf>>,
+    /// The one that counted while each was started.
+    counted: RefCell<Vec<Option<Version>>>,
 }
 
 impl Lab {
@@ -177,6 +182,7 @@ impl Lab {
             starts: true,
             heard: RefCell::default(),
             started: RefCell::default(),
+            counted: RefCell::default(),
         }
     }
 
@@ -193,6 +199,10 @@ impl Lab {
             },
             start: &|program| {
                 self.started.borrow_mut().push(program.to_owned());
+                let counts = self.copies.current();
+                self.counted
+                    .borrow_mut()
+                    .push(counts.map(|copy| copy.version));
                 match self.starts {
                     true => Ok(()),
                     false => Err("No.".into()),
@@ -338,6 +348,8 @@ fn one_is_fetched_checked_unpacked_started_once_and_then_there() {
     assert_eq!(fs::read(&copy.program).unwrap(), noise(4_000));
     assert_eq!(lab.copies.current().as_ref(), Some(&copy));
     assert_eq!(*lab.started.borrow(), [copy.program]);
+    // An engine that ends then leaves none behind that nobody saw running.
+    assert_eq!(*lab.counted.borrow(), [None], "only once it ran");
     assert_eq!(lab.names(), ["2.1.358"], "no download is left");
     let heard = lab.heard.borrow();
     assert!(matches!(heard[0], Step::Fetching { done: 0, .. }));
@@ -369,8 +381,9 @@ fn only_programs_run_and_none_as_someone_else() {
     let copy = Lab::new();
     let program = copy.set_up(&npm).unwrap().program;
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
-    assert_eq!(mode(&program) & 0o7111, 0o111);
-    assert_eq!(mode(&program) & 0o022, 0, "nobody else changes it");
+    // What the system takes away by itself (umask) may be missing.
+    assert_eq!(mode(&program) & 0o7100, 0o100);
+    assert_eq!(mode(&program) & !0o755, 0, "nobody else changes it");
     assert_eq!(mode(&program.with_file_name("text")) & 0o7133, 0);
 }
 
@@ -515,6 +528,54 @@ fn a_newer_one_takes_over_and_the_old_one_goes_when_tidied() {
     lab.copies.tidy();
     assert_eq!(lab.names(), ["2.1.1000"]);
     assert_eq!(lab.copies.current(), Some(new));
+}
+
+/// npm took a version back, for whatever was in it: the one before counts
+/// again, whether it is still here or fetched anew.
+#[test]
+fn one_that_npm_took_back_no_longer_counts() {
+    for is_there in [true, false] {
+        let (lab, npm) = (Lab::new(), Shared::with(honest()));
+        if is_there {
+            lab.set_up(&npm).unwrap();
+        }
+        npm.set(|npm| npm.latest = "2.1.1000".into());
+        let bad = lab.set_up(&npm).unwrap();
+        npm.set(|npm| npm.latest = "2.1.358".into());
+        let good = lab.set_up(&npm).unwrap();
+        assert_eq!(lab.copies.current().as_ref(), Some(&good));
+        npm.set(|npm| npm.latest = "2.1.1001".into());
+        let next = lab.set_up(&npm).unwrap();
+        for before in [bad, good] {
+            assert!(before.program.is_file(), "an agent may still run from it");
+        }
+        lab.copies.tidy();
+        assert_eq!(lab.names(), ["2.1.1001"]);
+        assert_eq!(lab.copies.current(), Some(next));
+    }
+}
+
+/// Nobody's disk is filled: no agent is larger than a gigabyte.
+#[test]
+fn one_that_is_too_large_is_not_fetched() {
+    let (lab, npm) = (Lab::new(), Shared::with(honest()));
+    npm.set(|npm| npm.size = Some((1 << 30) + 1));
+    let refused = lab.set_up(&npm);
+    assert!(matches!(refused, Err(Error::Damaged(_))), "{refused:?}");
+    assert!(lab.heard.borrow().is_empty(), "nothing of it was read");
+    assert!(lab.names().is_empty());
+}
+
+/// Stopped while the one that is here is tried, it is still here.
+#[test]
+fn a_stop_takes_nothing_away() {
+    let (mut lab, npm) = (Lab::new(), Shared::with(honest()));
+    let copy = lab.set_up(&npm).unwrap();
+    lab.stops_at = Some(Step::Starting);
+    // What is stopped doesn't say that it runs.
+    lab.starts = false;
+    assert!(matches!(lab.set_up(&npm), Err(Error::Stopped)));
+    assert_eq!(lab.copies.current(), Some(copy));
 }
 
 /// One that fails takes nothing away from the one that is there.

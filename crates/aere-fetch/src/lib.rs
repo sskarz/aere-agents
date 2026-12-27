@@ -246,6 +246,82 @@ mod tests {
         assert!(matches!(done, Err(Error::Stopped)), "{done:?}");
     }
 
+    /// A server with `says.0` as where its answer begins, `says.1` as how
+    /// long the file is, and this to read.
+    struct Server<R>((u64, u64), std::sync::Mutex<Option<R>>);
+
+    impl<R: Read + Send + 'static> Source for Server<R> {
+        fn text(&self, _: &str) -> Result<String, String> {
+            unreachable!()
+        }
+
+        fn file(&self, _: &str, _: u64) -> Result<Body, String> {
+            let bytes = Box::new(self.1.lock().unwrap().take().unwrap());
+            let (from, size) = self.0;
+            Ok(Body { from, size, bytes })
+        }
+    }
+
+    fn fetch<R: Read + Send + 'static>(
+        says: (u64, u64),
+        bytes: R,
+        stop: &AtomicBool,
+        part: &Path,
+    ) -> Result<(), Error> {
+        let source = &Server(says, std::sync::Mutex::new(Some(bytes)));
+        let (address, largest, heard) = ("", 10, &|_, _| {});
+        Fetch {
+            source,
+            address,
+            largest,
+            stop,
+            heard,
+        }
+        .to(part)
+    }
+
+    /// What is here stays as it was, and nothing more is read.
+    #[test]
+    fn an_answer_that_does_not_fit_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("part");
+        // (3 bytes of it are here.)
+        for (says, bytes) in [
+            ((2, 5), &b"cde"[..]),
+            ((4, 5), b"e"),
+            ((3, 0), b""),
+            ((3, 11), b"defghijk"),
+            ((3, 2), b""),
+        ] {
+            fs::write(&part, "abc").unwrap();
+            let done = fetch(says, bytes, &AtomicBool::new(false), &part);
+            assert!(matches!(done, Err(Error::Damaged(_))), "{says:?}: {done:?}");
+            assert_eq!(fs::read(&part).unwrap(), b"abc", "{says:?}");
+        }
+        let done = fetch((3, 5), &b"de"[..], &AtomicBool::new(false), &part);
+        done.unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"abcde");
+    }
+
+    /// Or a download that nobody wants any more goes on to its end.
+    #[test]
+    fn a_download_stops_in_the_middle() {
+        /// The person stops it while its first byte arrives.
+        struct Slow(std::sync::Arc<AtomicBool>);
+        impl Read for Slow {
+            fn read(&mut self, some: &mut [u8]) -> io::Result<usize> {
+                assert!(!self.0.swap(true, Ordering::Relaxed), "read on");
+                some[0] = 0;
+                Ok(1)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let bytes = Slow(stop.clone());
+        let done = fetch((0, 10), bytes, &stop, &dir.path().join("part"));
+        assert!(matches!(done, Err(Error::Stopped)), "{done:?}");
+    }
+
     #[test]
     fn a_name_is_one_step_down_on_every_system() {
         for name in ["claude", "a b.txt", ".hidden", "console", "com10"] {

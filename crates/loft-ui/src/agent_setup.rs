@@ -44,6 +44,14 @@ fn needs_sign_in(status: &HarnessStatus, agent: &HarnessId) -> bool {
     signed_out && agent.as_str() != HarnessId::OPENCODE
 }
 
+/// The site that `page` is on, as the person knows it.
+fn site(page: &str) -> &str {
+    let rest = page.split_once("://").map_or(page, |(_, rest)| rest);
+    let place = rest.split(['/', '\\', '?', '#']).next().unwrap_or(rest);
+    let host = place.rsplit('@').next().unwrap_or(place);
+    host.split(':').next().unwrap_or(host)
+}
+
 /// How much of the bar is full.
 fn share(step: &AgentStep) -> f32 {
     match step {
@@ -192,7 +200,7 @@ impl AgentCard {
         })
     }
 
-    fn button(&self, what: &str, label: &'static str) -> Button {
+    fn button(&self, what: &str, label: impl Into<SharedString>) -> Button {
         let id = self.id(what);
         Button::new(id.clone())
             .small()
@@ -223,8 +231,10 @@ impl AgentCard {
                 .small()
                 .color(p.muted_foreground)
         };
-        let again = |label| match step {
-            Some(AgentStep::Failed { .. }) => "Try again",
+        let again = |label, of_signing_in| match step {
+            Some(AgentStep::Failed { signing_in, .. }) if *signing_in == of_signing_in => {
+                "Try again"
+            }
             _ => label,
         };
         match (step, status) {
@@ -246,7 +256,7 @@ impl AgentCard {
                     return quiet("Not installed");
                 }
                 let does = self.does(|s, a, cx| s.agent_action(a, AgentAction::SetUp, cx), cx);
-                self.button("agent-set-up", again("Set up"))
+                self.button("agent-set-up", again("Set up", false))
                     .outline()
                     .on_click(does)
                     .into_any_element()
@@ -280,7 +290,7 @@ impl AgentCard {
                     let label = if auth.signed_in {
                         "Sign in again"
                     } else {
-                        again("Sign in")
+                        again("Sign in", true)
                     };
                     Some(self.button("agent-sign-in", label).outline().on_click(does))
                 });
@@ -304,8 +314,17 @@ impl AgentCard {
         let (page, code, takes_code) = match step? {
             AgentStep::Failed { reason, .. } => {
                 let reason = crate::settings::selectable(reason.clone());
-                let words = div().text_sm().text_color(p.danger).child(reason);
-                return Some(("failed", words.into_any_element()));
+                let words = div().flex_1().min_w_0().text_sm().text_color(p.danger);
+                // Seen, it goes: from every window.
+                let seen = self.does(|s, a, cx| s.agent_action(a, AgentAction::Cancel, cx), cx);
+                let close = self.button("agent-seen", "").ghost().icon(IconName::X);
+                let line = h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(words.child(reason))
+                    .child(close.tooltip("Close").on_click(seen))
+                    .debug_selector(|| "agent-failed".into());
+                return Some(("failed", line.into_any_element()));
             }
             AgentStep::SigningIn {
                 page,
@@ -319,10 +338,9 @@ impl AgentCard {
         let open = self
             .button(
                 "agent-page",
-                if is_open {
-                    "Open it again"
-                } else {
-                    "Open the page"
+                match is_open {
+                    true => format!("Open {} again", site(&page)),
+                    false => format!("Open {}", site(&page)),
                 },
             )
             .map(|b| if is_open { b.ghost() } else { b.outline() })
@@ -368,7 +386,8 @@ impl AgentCard {
                     .font_family(p.mono.clone())
                     .font_weight(FontWeight::BOLD)
                     .text_lg()
-                    .child(crate::settings::selectable(code)),
+                    .child(crate::settings::selectable(code))
+                    .debug_selector(|| "agent-shown-code".into()),
             )
             .child(
                 Button::new(self.id("agent-copy"))
@@ -511,6 +530,19 @@ impl Render for AgentCard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_button_names_the_site_it_leads_to() {
+        for (page, is_on) in [
+            ("https://claude.ai/oauth/authorize?code=true", "claude.ai"),
+            ("https://github.com", "github.com"),
+            ("https://claude.ai@evil.example:8443/x", "evil.example"),
+            ("https://evil.example?@claude.ai/", "evil.example"),
+            ("https://evil.example\\@claude.ai/", "evil.example"),
+        ] {
+            assert_eq!(site(page), is_on);
+        }
+    }
 
     #[test]
     fn the_bar_only_grows() {
