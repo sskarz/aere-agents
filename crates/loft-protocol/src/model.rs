@@ -949,6 +949,20 @@ pub struct Turn {
     pub harness: Option<HarnessId>,
 }
 
+impl Turn {
+    /// Whether it says anything that [`ChatUse`] is made of.
+    pub fn says_use(&self) -> bool {
+        self.usage.as_ref().is_some_and(Usage::is_of_chat)
+    }
+
+    /// It is over, and an agent other than `earlier`'s did it: what that one
+    /// said the chat used isn't so any more.
+    pub fn is_by_another_than(&self, earlier: &Turn) -> bool {
+        let agents = self.harness.as_ref().zip(earlier.harness.as_ref());
+        self.status.is_terminal() && agents.is_some_and(|(now, was)| now != was)
+    }
+}
+
 /// Tokens in the agent's context, and the most it holds when it says.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ContextUse {
@@ -985,9 +999,9 @@ pub struct Usage {
     pub reply: Option<Tokens>,
     /// The agent's own count of the whole chat, as the turn ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub whole: Option<ChatCount>,
+    pub whole: Option<Box<ChatCount>>,
     /// The costs are what the work would cost at API rates: the account is
-    /// on a plan that doesn't charge them.
+    /// on a plan that doesn't charge them, or may be.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_rates: bool,
 }
@@ -1006,6 +1020,9 @@ pub struct ChatCount {
     pub tokens: Option<Tokens>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// The agent's own id of the conversation this is of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
 }
 
 /// What tokens went to, as the agent counts them. A part it doesn't report
@@ -1046,12 +1063,19 @@ pub struct DayTokens {
     pub tokens: u64,
 }
 
+const MAX_DAYS: usize = 31;
+const MAX_DATE: usize = 10;
+
 impl DayTokens {
     /// The last days in an agent's report about its plan, the oldest first.
     /// Empty: it says nothing of them.
     pub fn in_report(report: &serde_json::Value) -> Vec<Self> {
         let days = report.get("days").cloned().unwrap_or_default();
-        serde_json::from_value(days).unwrap_or_default()
+        let mut days: Vec<Self> = serde_json::from_value(days).unwrap_or_default();
+        // (It may come from another computer.)
+        days.retain(|day| day.date.len() <= MAX_DATE);
+        days.drain(..days.len().saturating_sub(MAX_DAYS));
+        days
     }
 }
 
@@ -1068,9 +1092,11 @@ pub struct ChatUse<'a> {
 impl<'a> ChatUse<'a> {
     /// Of the chat with these turns, the oldest first.
     pub fn of(turns: &'a [Turn]) -> Self {
-        let mut said = turns.iter().rev().filter_map(|turn| turn.usage.as_ref());
-        let last = said.find(|usage| usage.is_of_chat());
-        last.map_or_else(Self::default, Self::said)
+        let last = turns.iter().rposition(Turn::says_use);
+        let last = last.map(|at| (&turns[at], &turns[at + 1..]));
+        let last = last.filter(|(last, later)| !later.iter().any(|t| t.is_by_another_than(last)));
+        let usage = last.and_then(|(turn, _)| turn.usage.as_ref());
+        usage.map_or_else(Self::default, Self::said)
     }
 
     /// As it was when a turn with this usage ended.

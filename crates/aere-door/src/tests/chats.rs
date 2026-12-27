@@ -360,6 +360,7 @@ async fn a_phone_sees_what_a_chat_used_as_its_agent_says_it() {
 
     // One that pays for each token.
     let mut ended = turn(2, TurnStatus::Completed);
+    ended.harness = Some(loft_protocol::HarnessId("claude".into()));
     usage["at_rates"] = json!(false);
     ended.usage = serde_json::from_value(usage).expect("usage");
     room.engine.happen(EngineEvent::TurnUpdated { turn: ended });
@@ -369,6 +370,15 @@ async fn a_phone_sees_what_a_chat_used_as_its_agent_says_it() {
     let price = said.remove("atRates").expect("a price");
     said.insert("spent".into(), price);
     assert_eq!(used(room.events(conn)), expected);
+
+    // Another agent went on, and says nothing: what the first one said is over.
+    let mut ended = turn(3, TurnStatus::Completed);
+    ended.harness = Some(loft_protocol::HarnessId("kiro".into()));
+    room.engine.happen(EngineEvent::TurnUpdated { turn: ended });
+    room.settle().await;
+    room.wait(Duration::from_secs(1)).await;
+    let nothing = json!({ "agent": "claude", "chat": chat, "limits": [], "days": days });
+    assert_eq!(used(room.events(conn)), nothing);
 }
 
 #[tokio::test]

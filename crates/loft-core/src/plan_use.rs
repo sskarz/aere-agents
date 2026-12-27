@@ -40,7 +40,9 @@ pub(crate) struct PlanUse {
     stopped: Mutex<HashMap<String, i64>>,
     /// Held while an agent is asked: one question at a time, and whoever
     /// waited goes by its answer.
-    asking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    asking: Turns,
+    /// Whoever holds an agent's has started it to ask.
+    starting: Turns,
     /// Threads a limit stopped where another agent may be about to go on.
     changing: Mutex<HashSet<ThreadId>>,
     /// How many looks at a thread's agent are over.
@@ -72,7 +74,20 @@ pub(crate) struct Other {
     pub signed_in: bool,
 }
 
+/// One at a time for each agent.
+type Turns = Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>;
+
+async fn turn_in(turns: &Turns, harness: &HarnessId) -> tokio::sync::OwnedMutexGuard<()> {
+    let one = lock(turns).entry(harness.to_string()).or_default().clone();
+    one.lock_owned().await
+}
+
 impl PlanUse {
+    /// Whoever gets this may start `harness` to ask it; the others wait.
+    pub(crate) async fn start(&self, harness: &HarnessId) -> tokio::sync::OwnedMutexGuard<()> {
+        turn_in(&self.starting, harness).await
+    }
+
     /// `harness` said how much of its plan is used.
     pub(crate) fn heard(&self, harness: &HarnessId, report: &serde_json::Value) {
         let heard = Heard {
@@ -119,11 +134,7 @@ impl PlanUse {
         harness: &HarnessId,
         model: Option<&str>,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        let one = lock(&self.asking)
-            .entry(harness.to_string())
-            .or_default()
-            .clone();
-        let one = one.lock_owned().await;
+        let one = turn_in(&self.asking, harness).await;
         if !self.due(harness, model) {
             return None;
         }

@@ -223,23 +223,20 @@ impl Agent {
         })
     }
 
-    /// How `full` a chat is and what it `used`. `None`: its agent said nothing of it.
+    /// How `full` a chat is and what it `used`, as far as its agent said it.
     pub fn wire_use(
         &self,
         kind: &HarnessId,
         chat: Id,
         full: Option<f64>,
         used: ChatUse<'_>,
-    ) -> Option<Usage> {
-        if full.is_none() && used.is_empty() {
-            return None;
-        }
+    ) -> Usage {
         let price = used.cost_usd.map(dollars);
         let (at_rates, spent) = match used.at_rates {
             true => (price, None),
             false => (None, price),
         };
-        Some(Usage {
+        Usage {
             agent: kind.to_string(),
             chat: Some(chat),
             // In hundredths: it needn't be said again for each word.
@@ -250,7 +247,7 @@ impl Agent {
             at_rates,
             days: (!self.days.is_empty()).then(|| self.days.clone()),
             ..Usage::default()
-        })
+        }
     }
 }
 

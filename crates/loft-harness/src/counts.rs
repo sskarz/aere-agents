@@ -8,9 +8,13 @@ use loft_protocol::{ModelTokens, Tokens, Usage};
 use serde_json::Value;
 
 /// More than any chat has: a number like that is no count.
-const MOST: u64 = 1_000_000_000_000_000;
+pub const MOST: u64 = 1_000_000_000_000_000;
 const MAX_MODELS: usize = 8;
+/// So many are looked at to find the most used.
+const MAX_ROWS: usize = 64;
 const MAX_NAME: usize = 60;
+/// More dollars than anybody spends in a chat.
+const MOST_DOLLARS: f64 = 1e9;
 
 /// One set of counts. A part that isn't reported is `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,6 +43,12 @@ fn count(value: &Value, key: &str) -> Option<u64> {
     value.get(key)?.as_u64().filter(|n| *n < MOST)
 }
 
+/// A price in dollars.
+pub fn dollars(value: Option<&Value>) -> Option<f64> {
+    let amount = value?.as_f64()?;
+    (0.0..=MOST_DOLLARS).contains(&amount).then_some(amount)
+}
+
 /// What both have, added up; what only one has.
 fn plus(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     match (a, b) {
@@ -51,12 +61,10 @@ impl Counts {
     /// ACP's `Usage`.
     pub fn acp(usage: &Value) -> Option<Self> {
         let n = |key| count(usage, key);
-        let (input, output) = (n("inputTokens"), n("outputTokens"));
         Some(Self {
-            // An agent that leaves it out has it in the parts it sent.
-            total: n("totalTokens").or_else(|| Some(input? + output?))?,
-            input,
-            output,
+            total: n("totalTokens")?,
+            input: n("inputTokens"),
+            output: n("outputTokens"),
             thinking: n("thoughtTokens"),
             cache_read: n("cachedReadTokens"),
             cache_write: n("cachedWriteTokens"),
@@ -141,14 +149,18 @@ impl Counts {
         })
     }
 
+    fn cache(&self) -> u64 {
+        plus(self.cache_read, self.cache_write).unwrap_or(0)
+    }
+
     fn shape(&self) -> Option<Shape> {
         let own = self.input?.checked_add(self.output?)?;
-        let cache = self.cache_read.unwrap_or(0) + self.cache_write.unwrap_or(0);
-        let thinking = self.thinking.unwrap_or(0);
+        let with_cache = own.checked_add(self.cache())?;
+        let with_all = with_cache.checked_add(self.thinking.unwrap_or(0))?;
         match self.total {
             total if total == own => Some(Shape::CacheInInput),
-            total if total == own + cache => Some(Shape::CacheBeside),
-            total if total == own + cache + thinking => Some(Shape::ThinkingBeside),
+            total if total == with_cache => Some(Shape::CacheBeside),
+            total if total == with_all => Some(Shape::ThinkingBeside),
             _ => None,
         }
     }
@@ -163,7 +175,7 @@ impl Counts {
         models.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.name.cmp(&b.name)));
         models.truncate(MAX_MODELS);
         let shape = self.shape();
-        let cache = self.cache_read.unwrap_or(0) + self.cache_write.unwrap_or(0);
+        let cache = self.cache();
         let thinking = self.thinking.filter(|n| *n > 0);
         let new_input = self.input.filter(|_| shape.is_some());
         let is_inside = matches!(shape, Some(Shape::CacheInInput | Shape::CacheBeside));
@@ -207,11 +219,32 @@ impl Counts {
 
 /// What went to one model, by the name the agent has for it.
 pub fn model(name: &str, total: u64) -> ModelTokens {
-    let name = name.chars().filter(|c| !c.is_control()).take(MAX_NAME);
     ModelTokens {
-        name: name.collect::<String>().trim().to_owned(),
+        name: crate::modes::line(name, MAX_NAME),
         total,
     }
+}
+
+/// `more` added to the rows of the same models in `all`.
+pub fn add_models(all: &mut Vec<ModelTokens>, more: Vec<ModelTokens>) {
+    for model in more {
+        let same = all.iter_mut().find(|m| m.name == model.name);
+        if let Some(same) = same {
+            same.total = same.total.saturating_add(model.total);
+        } else if all.len() < MAX_ROWS {
+            all.push(model);
+        }
+    }
+}
+
+/// ACP's counts by model, `[{ "model": …, "usage": {…} }]`.
+pub fn acp_models(rows: &Value) -> Vec<ModelTokens> {
+    let rows = rows.as_array().into_iter().flatten().take(MAX_ROWS);
+    let models = rows.filter_map(|row| {
+        let counts = Counts::acp(row.get("usage")?)?;
+        Some(model(row.get("model")?.as_str()?, counts.total))
+    });
+    models.collect()
 }
 
 /// Counts by model as Claude Code has them, `{"<model>": {…}}`: all of them
@@ -219,7 +252,7 @@ pub fn model(name: &str, total: u64) -> ModelTokens {
 pub fn claude_models(by_model: &Value) -> Option<(Counts, Vec<ModelTokens>)> {
     let mut all: Option<Counts> = None;
     let mut models = Vec::new();
-    for (name, usage) in by_model.as_object()? {
+    for (name, usage) in by_model.as_object()?.iter().take(MAX_ROWS) {
         let Some(counts) = Counts::claude_model(usage) else {
             continue;
         };
@@ -279,7 +312,9 @@ mod tests {
     #[test]
     fn what_is_not_reported_is_left_out() {
         assert_eq!(Counts::acp(&json!({})), None);
-        assert_eq!(Counts::acp(&json!({ "inputTokens": 5 })), None);
+        // Whether the cache is in the input isn't known without a total.
+        let parts_only = json!({ "inputTokens": 40, "outputTokens": 20, "cachedReadTokens": 60 });
+        assert_eq!(Counts::acp(&parts_only), None);
         assert_eq!(Counts::codex(&json!({ "inputTokens": 5 })), None);
         assert_eq!(Counts::claude(&json!({ "speed": "standard" })), None);
         assert_eq!(claude_models(&json!({})), None);
@@ -313,9 +348,10 @@ mod tests {
     #[test]
     fn the_models_are_named_the_most_used_first() {
         let row = |n: u64| json!({ "inputTokens": n, "outputTokens": 1 });
-        let mut by_model = json!({ "small": row(1), "large\n[1m]": row(9), "none": {} });
+        let mut by_model = json!({ "small": row(1), "large\u{202e}\u{200b}[1m]": row(9),
+            "none": {}, "\u{200b}": row(3) });
         let (all, models) = claude_models(&by_model).unwrap();
-        assert_eq!(all.total, 12);
+        assert_eq!(all.total, 16);
         let tokens = all.tokens(models).unwrap();
         assert_eq!(tokens.models, [model("large[1m]", 10), model("small", 2)]);
         // An agent could name any number of them.
@@ -326,5 +362,37 @@ mod tests {
         let tokens = all.tokens(models).unwrap();
         assert_eq!(tokens.models.len(), MAX_MODELS);
         assert!(tokens.models.iter().all(|m| m.name.len() <= MAX_NAME));
+    }
+
+    /// Whatever a broken or hostile agent says: no overflow, no endless work.
+    #[test]
+    fn huge_counts_and_long_lists_stay_within_bounds() {
+        let big = json!({ "inputTokens": MOST - 1, "outputTokens": MOST - 1,
+            "cacheReadInputTokens": MOST - 1, "cacheCreationInputTokens": MOST - 1 });
+        let rows = (0..100_000).map(|n| (n.to_string(), big.clone()));
+        let (mut all, models) = claude_models(&Value::Object(rows.collect())).unwrap();
+        assert_eq!(models.len(), MAX_ROWS);
+        for _ in 0..70 {
+            all.add(&all.clone());
+        }
+        assert_eq!(all.usage(models).reply.unwrap().total, u64::MAX);
+
+        let row = |n: usize| json!({ "model": n.to_string(), "usage": { "totalTokens": 1 } });
+        let mut some = acp_models(&(0..1_000).map(row).collect());
+        assert_eq!(some.len(), MAX_ROWS);
+        let more = (900..2_000).map(|n| model(&n.to_string(), 1)).collect();
+        add_models(&mut some, more);
+        add_models(&mut some, vec![model("0", 2)]);
+        assert_eq!((some.len(), some[0].total), (MAX_ROWS, 3));
+    }
+
+    #[test]
+    fn only_a_price_somebody_could_pay_is_one() {
+        assert_eq!(dollars(Some(&json!(0.25))), Some(0.25));
+        assert_eq!(dollars(Some(&json!(0))), Some(0.0));
+        for no in [json!(-5), json!(1e300), json!("7"), json!(null)] {
+            assert_eq!(dollars(Some(&no)), None, "{no}");
+        }
+        assert_eq!(dollars(None), None);
     }
 }

@@ -17,9 +17,14 @@ fn said(app: &mut Shown, usage: Value) {
     app.draws();
 }
 
-fn words(app: &Shown) -> Vec<String> {
-    app.cx
-        .read(|cx| app.view.read(cx).usage_card.read(cx).words(cx))
+/// These lines of the card are drawn, and none of `others`.
+fn shows(app: &mut Shown, lines: &[&'static str], others: &[&'static str]) {
+    for line in lines {
+        assert!(app.sees(line), "{line}");
+    }
+    for other in others {
+        assert!(!app.sees(other), "{other}");
+    }
 }
 
 fn usage(more: Value) -> Value {
@@ -51,31 +56,29 @@ fn a_chat_says_only_what_its_agent_said_it_used(cx: &mut TestAppContext) {
         "answer": 60, "models": [{ "name": "one", "total": 1_000 }] });
     said(&mut app, usage(json!({ "reply": reply })));
     app.clicks("usage");
-    assert_eq!(words(&app), ["Tokens 1k"]);
+    let parts = ["Read from cache 900", "New input 40", "Answer 60", "one 1k"];
+    shows(&mut app, &["Tokens 1k"], &parts);
     app.clicks("usage-tokens");
-    let unfolded = [
-        "Tokens 1k",
-        "Read from cache 900",
-        "New input 40",
-        "Answer 60",
-        "one 1k",
-    ];
-    assert_eq!(words(&app), unfolded);
+    shows(&mut app, &parts, &["Written to cache 0", "Thinking 0"]);
     assert!(!app.sees("Whole chat"), "the agent doesn't count that");
 
     // Now it does, and has a price for it.
     let whole = json!({ "tokens": { "total": 84_000 }, "cost_usd": 1.5 });
     said(&mut app, usage(json!({ "reply": reply, "whole": whole })));
     app.clicks("Whole chat");
-    assert_eq!(words(&app), ["Tokens 84k", "Spent $1.50"]);
+    shows(&mut app, &["Tokens 84k", "Spent $1.50"], &parts);
     app.clicks("Last reply");
-    app.clicks("usage-tokens");
-    assert_eq!(words(&app), ["Tokens 1k", "Spent $1.50"]);
+    shows(&mut app, &["Tokens 1k", "Spent $1.50"], &[]);
+    shows(&mut app, &parts, &[]);
 
     // On a plan nothing was spent.
     let on_a_plan = json!({ "reply": reply, "whole": whole, "at_rates": true });
     said(&mut app, usage(on_a_plan));
-    assert_eq!(words(&app), ["Tokens 1k", "This chat at API rates $1.50"]);
+    let at_rates = "This chat at API rates $1.50";
+    shows(&mut app, &[at_rates], &["Spent $1.50"]);
+    app.clicks("usage-tokens");
+    shows(&mut app, &["Tokens 1k"], &parts);
+    shows(&mut app, &[], &[at_rates]);
 }
 
 /// Only the price, as an agent without counts may say it.
@@ -87,7 +90,7 @@ fn a_price_alone_is_shown_too(cx: &mut TestAppContext) {
         usage(json!({ "whole": { "cost_usd": 0.004 }, "at_rates": true })),
     );
     app.clicks("usage");
-    assert_eq!(words(&app), ["This chat at API rates $0.004"]);
+    shows(&mut app, &["This chat at API rates $0.004"], &[]);
     assert!(!app.sees("usage-tokens"));
 }
 
@@ -112,7 +115,8 @@ fn only_codex_is_asked_for_the_days(cx: &mut TestAppContext) {
     let reply = json!({ "reply": { "total": 10 } });
     said(&mut app, usage(reply.clone()));
     app.clicks("usage");
-    assert_eq!((asked.get(), words(&app)), (0, vec!["Tokens 10".into()]));
+    shows(&mut app, &["Tokens 10"], &[]);
+    assert_eq!(asked.get(), 0);
     app.clicks("usage");
 
     app.state("chat").update(app.cx, |state, cx| {
@@ -124,6 +128,14 @@ fn only_codex_is_asked_for_the_days(cx: &mut TestAppContext) {
     assert_eq!(asked.get(), 0, "nobody looks");
     app.clicks("usage");
     assert_eq!(asked.get(), 1);
-    let expected = ["Tokens 10", "All chats, by day: Nov 3, 7k"];
-    assert_eq!(words(&app), expected);
+    app.clicks("usage-tokens");
+    shows(&mut app, &["All chats, by day Nov 3, 7k"], &[]);
+
+    // One that is turned off isn't started for that.
+    app.clicks("usage");
+    app.store.update(app.cx, |store, _| {
+        store.disabled_agents.insert(HarnessId::CODEX.into());
+    });
+    app.clicks("usage");
+    assert_eq!(asked.get(), 1);
 }

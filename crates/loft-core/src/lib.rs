@@ -363,7 +363,7 @@ pub struct Core {
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
-    plan_limits: Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
+    plan_limits: Mutex<HashMap<String, (std::time::Instant, CoreResult<serde_json::Value>)>>,
     /// What the agents have used of their plans (`plan_use.rs`).
     plan_use: plan_use::PlanUse,
     /// The worktree setup command the user allowed per project (by id),
@@ -1284,12 +1284,30 @@ impl Core {
     /// share the same answer.
     async fn plan_limits(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
         const FRESH: Duration = Duration::from_secs(30);
-        if !refresh
-            && let Some((at, info)) = lock(&self.plan_limits).get(harness.as_str()).cloned()
-            && at.elapsed() < FRESH
-        {
-            return Ok(Response::AgentInfo { info });
+        let came = std::time::Instant::now();
+        let kept = || {
+            let (at, said) = lock(&self.plan_limits).get(harness.as_str()).cloned()?;
+            // What another one was told meanwhile will do, a failure too.
+            let is_new = at > came || (!refresh && said.is_ok() && at.elapsed() < FRESH);
+            is_new.then(|| said.map(|info| Response::AgentInfo { info }))
+        };
+        if let Some(kept) = kept() {
+            return kept;
         }
+        let _one = self.plan_use.start(harness).await;
+        if let Some(kept) = kept() {
+            return kept;
+        }
+        let said = self.start_for_limits(harness).await;
+        if let Ok(info) = &said {
+            self.plan_use.heard(harness, info);
+        }
+        let kept = (std::time::Instant::now(), said.clone());
+        lock(&self.plan_limits).insert(harness.as_str().to_owned(), kept);
+        said.map(|info| Response::AgentInfo { info })
+    }
+
+    async fn start_for_limits(&self, harness: &HarnessId) -> CoreResult<serde_json::Value> {
         let h = self.harness(harness).ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::BadRequest,
@@ -1298,24 +1316,24 @@ impl Core {
         })?;
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), harness);
+        if !hcfg.enabled {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "this agent is turned off",
+            ));
+        }
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
         let got = tokio::task::spawn_blocking(move || h.plan_limits(&env, binary))
             .await
             .map_err(internal)?
             .map_err(|err| ErrorBody::new(ErrorCode::Harness, format!("{err:#}")))?;
-        let Some(info) = got else {
-            return Err(ErrorBody::new(
+        got.ok_or_else(|| {
+            ErrorBody::new(
                 ErrorCode::Unsupported,
                 "this agent doesn't report plan limits",
-            ));
-        };
-        self.plan_use.heard(harness, &info);
-        lock(&self.plan_limits).insert(
-            harness.as_str().to_owned(),
-            (std::time::Instant::now(), info.clone()),
-        );
-        Ok(Response::AgentInfo { info })
+            )
+        })
     }
 
     async fn list_models(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {

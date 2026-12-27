@@ -8,7 +8,7 @@
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
 use crate::subagents::SubagentNotice;
-use loft_harness::counts::{Counts, model};
+use loft_harness::counts::{self, Counts};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, HarnessEvent, McpServer, ToolResult, says_nothing};
 use loft_protocol::{
@@ -1868,6 +1868,7 @@ impl Translator {
         let whole = ChatCount {
             tokens: self.whole_tokens.clone(),
             cost_usd: self.cost_now,
+            ..ChatCount::default()
         };
         let whole = Some(whole).filter(|w| *w != ChatCount::default());
         if counts.is_none() && whole.is_none() {
@@ -1875,7 +1876,7 @@ impl Translator {
         }
         Some(Usage {
             cost_usd: cost.filter(|cost| *cost >= 0.0),
-            whole,
+            whole: whole.map(Box::new),
             ..counts.unwrap_or_default().usage(vec![])
         })
     }
@@ -2190,17 +2191,12 @@ impl Translator {
             }
             Some("usage_update") => {
                 if u.pointer("/cost/currency").and_then(Value::as_str) == Some("USD") {
-                    let amount = u.pointer("/cost/amount").and_then(Value::as_f64);
-                    self.cost_now = amount.filter(|amount| *amount >= 0.0);
+                    self.cost_now = counts::dollars(u.pointer("/cost/amount"));
                 }
                 // (It is told of what changed: left out, it still counts.)
                 if let Some(whole) = u.get("cumulativeUsage") {
-                    let models = whole.get("models").and_then(Value::as_array);
-                    let models = models.into_iter().flatten().filter_map(|row| {
-                        let counts = Counts::acp(row.get("usage")?)?;
-                        Some(model(row.get("model")?.as_str()?, counts.total))
-                    });
-                    self.whole_tokens = Counts::acp(whole).and_then(|c| c.tokens(models.collect()));
+                    let models = counts::acp_models(&whole["models"]);
+                    self.whole_tokens = Counts::acp(whole).and_then(|c| c.tokens(models));
                 }
                 if self.is_antigravity {
                     // Antigravity emits `usage_update` once at the end of an
@@ -4431,7 +4427,10 @@ mod tests {
         assert_eq!(whole.cost_usd, Some(0.5));
         let tokens = whole.tokens.clone().unwrap();
         assert_eq!((tokens.total, tokens.new_input), (30, Some(20)));
-        assert_eq!(tokens.models, [model("b", 21), model("a", 9)]);
+        assert_eq!(
+            tokens.models,
+            [counts::model("b", 21), counts::model("a", 9)]
+        );
         // An update that says less leaves the rest as it was.
         let less = json!({"sessionUpdate": "usage_update", "used": 2, "size": 10});
         assert_eq!(turn(&[less]).unwrap().whole, Some(whole));

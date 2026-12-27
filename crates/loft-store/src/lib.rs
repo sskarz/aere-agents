@@ -11,7 +11,7 @@
 
 use anyhow::{Context as _, Result};
 use loft_protocol::{
-    Automation, AutomationId, Event, EventEnvelope, Item, ItemId, Project, ProjectId,
+    Automation, AutomationId, Event, EventEnvelope, HarnessId, Item, ItemId, Project, ProjectId,
     RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn,
 };
 use rusqlite::types::ValueRef;
@@ -657,14 +657,29 @@ impl Store {
         )
     }
 
-    /// The thread's latest turn whose agent counted what it used.
-    pub fn last_counted_turn(&self, thread: &ThreadId) -> Result<Option<Turn>> {
+    /// The thread's latest turn that says anything of the whole chat's use.
+    pub fn last_whole_count(&self, thread: &ThreadId) -> Result<Option<Turn>> {
         self.query_one(
             "SELECT data FROM turns WHERE thread_id = ?1 \
-             AND coalesce(json_extract(data, '$.usage.reply'), json_extract(data, '$.usage.whole')) \
-             IS NOT NULL ORDER BY ordinal DESC LIMIT 1",
+             AND json_extract(data, '$.usage.whole') IS NOT NULL ORDER BY ordinal DESC LIMIT 1",
             [thread.as_str()],
         )
+    }
+
+    /// Whether another agent than `harness` did a turn of the thread after the
+    /// turn `after`. (Turns from before that was kept say nothing.)
+    pub fn had_another_agent(
+        &self,
+        thread: &ThreadId,
+        harness: &HarnessId,
+        after: Option<u32>,
+    ) -> Result<bool> {
+        let after = after.map_or(-1, i64::from);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM turns WHERE thread_id = ?1 AND ordinal > ?2 \
+             AND json_extract(data, '$.harness') <> ?3 LIMIT 1",
+        )?;
+        Ok(stmt.exists(params![thread.as_str(), after, harness.as_str()])?)
     }
 
     /// Every automation, oldest first.

@@ -676,7 +676,7 @@ async fn run_turn(
         } else {
             TurnStatus::Completed
         },
-        usage: Some(fake_usage(&script, reply.len() as u64)),
+        usage: Some(fake_usage(script, reply.len() as u64)),
         error: failed.then(|| match limit {
             Some(_) => "You've hit your usage limit (fake).".into(),
             None => "fake failure".into(),
@@ -698,7 +698,7 @@ fn fake_usage(text: &str, output_tokens: u64) -> Usage {
         output_tokens,
         ..Default::default()
     };
-    let said = text.split_once("used:").and_then(|(_, rest)| {
+    let said = text.rsplit_once("used:").and_then(|(_, rest)| {
         let mut said = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
         said.next()?.ok()
     });

@@ -466,6 +466,23 @@ fn cost(v: &Value) -> Option<f64> {
     v.get("cost").and_then(Value::as_f64)
 }
 
+/// "$3.42", and that nobody was charged that, if so.
+fn cost_words(v: &Value) -> Option<String> {
+    let cost = dollars(cost(v)?);
+    Some(match v["at_rates"] == true {
+        true => format!("{cost} at API rates"),
+        false => cost,
+    })
+}
+
+/// Over the costs of `v`.
+fn cost_heading(v: &Value) -> &'static str {
+    match v["at_rates"] == true {
+        true => "At API rates",
+        false => "Cost",
+    }
+}
+
 fn percent(share: f64) -> String {
     match share * 100. {
         x if x > 0. && x < 0.1 => "<0.1%".into(),
@@ -529,7 +546,7 @@ fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> An
         let id = a["key"].as_str().unwrap_or_default();
         let share = if total > 0. { metric.of(a) / total } else { 0. };
         let other = match metric {
-            Metric::Tokens => cost(a).map(dollars),
+            Metric::Tokens => cost_words(a),
             Metric::Cost => Some(format!("{} tokens", count(n(a, "tokens")))),
         };
         let what = match metric {
@@ -655,8 +672,8 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
             day_label(day, true)
         };
         let mut tip = format!("{when}\n{} tokens", count(n(d, "tokens")));
-        if let Some(c) = cost(d) {
-            tip.push_str(&format!(" · {}", dollars(c)));
+        if let Some(cost) = cost_words(d) {
+            tip.push_str(&format!(" · {cost}"));
         }
         tip.push_str(&format!(" · {} turns", n(d, "turns")));
         for id in &order {
@@ -676,7 +693,7 @@ fn day_chart(r: &Value, metric: Metric, p: &Palette) -> AnyElement {
                 stack = stack.child(
                     div()
                         .w_full()
-                        .h(px(((v / top) as f32 * height).max(1.)))
+                        .h(px(((v / top).min(1.) as f32 * height).max(1.)))
                         .bg(agent_color(id, p)),
                 );
             }
@@ -784,7 +801,7 @@ fn totals(range: &Value, narrow: bool, p: &Palette) -> AnyElement {
         .child(cell("Cached input", count(n(range, "cache_read"))))
         .child(cell("Uncached input", count(n(range, "input"))))
         .child(cell("Output", count(n(range, "output"))))
-        .children(cost(range).map(|c| cell("Cost", dollars(c))))
+        .children(cost(range).map(|c| cell(cost_heading(range), dollars(c))))
         .into_any_element()
 }
 
@@ -796,7 +813,8 @@ fn by_type(range: &Value, p: &Palette) -> AnyElement {
         ("Cache write", "cache_write", p.info),
         ("Output", "output", p.foreground.opacity(0.85)),
     ];
-    let all = kinds.iter().map(|(_, k, _)| n(range, k)).sum::<u64>();
+    let counts = kinds.iter().map(|(_, k, _)| n(range, k));
+    let all = counts.fold(0, u64::saturating_add);
     if all == 0 {
         return div()
             .py_2()
@@ -890,7 +908,11 @@ fn table(r: &Value, by: By, metric: Metric, narrow: bool, p: &Palette) -> AnyEle
                 .child(div().w(px(20.)).child("#"))
                 .child(div().flex_1().child(by.label()))
                 .when(has_cost, |d| {
-                    d.child(num(80., "Cost".into(), p.muted_foreground))
+                    d.child(num(
+                        80.,
+                        cost_heading(&r["range"]).into(),
+                        p.muted_foreground,
+                    ))
                 })
                 .child(num(56., "Share".into(), p.muted_foreground))
                 .child(num(64., "Tokens".into(), p.muted_foreground)),

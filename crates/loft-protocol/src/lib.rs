@@ -1988,7 +1988,7 @@ mod tests {
 
     #[test]
     fn a_chat_used_what_its_last_turn_that_says_so_says() {
-        use super::{ChatCount, ChatUse, Tokens, Turn, Usage};
+        use super::{ChatCount, ChatUse, HarnessId, Tokens, Turn, TurnStatus, Usage};
         let turn = |n: u32, usage: Option<Usage>| -> Turn {
             let turn = serde_json::json!({ "id": n.to_string(), "thread_id": "t", "ordinal": n,
                 "status": "completed", "started_at_ms": 0, "ended_at_ms": null,
@@ -2002,7 +2002,7 @@ mod tests {
         let said = |reply: u64, whole: Option<ChatCount>| {
             Some(Usage {
                 reply: Some(tokens(reply)),
-                whole,
+                whole: whole.map(Box::new),
                 at_rates: true,
                 ..Usage::default()
             })
@@ -2010,6 +2010,7 @@ mod tests {
         let whole = |total: u64| ChatCount {
             tokens: Some(tokens(total)),
             cost_usd: Some(0.5),
+            ..ChatCount::default()
         };
         assert!(ChatUse::of(&[]).is_empty());
         // One from before agents' own counts were kept says nothing.
@@ -2027,6 +2028,15 @@ mod tests {
         let used = ChatUse::of(&turns);
         assert_eq!((used.reply, used.whole), (Some(&tokens(7)), None));
         assert_eq!(used.cost_usd, None);
+        // Another agent goes on, and says nothing when it is done.
+        turns[2].harness = Some(HarnessId("one".into()));
+        let mut other = turn(4, None);
+        other.harness = Some(HarnessId("other".into()));
+        other.status = TurnStatus::Running;
+        turns.push(other);
+        assert_eq!(ChatUse::of(&turns).reply, Some(&tokens(7)));
+        turns[3].status = TurnStatus::Completed;
+        assert!(ChatUse::of(&turns).is_empty());
     }
 
     use super::*;

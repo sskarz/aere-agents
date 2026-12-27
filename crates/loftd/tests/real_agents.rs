@@ -709,6 +709,12 @@ async fn an_agent_goes_on_counting_when_it_comes_back() {
                 let mut cfg = computer.session(None);
                 cfg.resume = session.id.clone();
                 session.close().await;
+                // Another chat in the same folder meanwhile.
+                let mut other = computer.session(None);
+                other.new_session_id = Some(uuid());
+                let mut other = Session::open(agent, other);
+                other.turn(&computer).await;
+                other.close().await;
                 session = Session::open(agent, cfg);
             }
             session.turn(&computer).await;

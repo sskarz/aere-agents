@@ -4960,6 +4960,182 @@ async fn plan_limits_caches_until_refreshed() {
     assert_eq!(err.code, ErrorCode::Unsupported);
 }
 
+/// However many ask at once, or how often it fails: one of its programs runs.
+/// And none of an agent that is turned off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_started_once_for_its_limits() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::task::Poll;
+
+    #[derive(Clone)]
+    struct Held {
+        calls: Arc<AtomicU32>,
+        go: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Harness for Held {
+        fn id(&self) -> HarnessId {
+            HarnessId(HarnessId::CODEX.into())
+        }
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            Default::default()
+        }
+        fn open_session(
+            &self,
+            _cfg: loft_harness::SessionConfig,
+        ) -> anyhow::Result<loft_harness::SessionHandle> {
+            anyhow::bail!("unused")
+        }
+        fn plan_limits(
+            &self,
+            _env: &HashMap<String, String>,
+            _binary: Option<PathBuf>,
+        ) -> anyhow::Result<Option<serde_json::Value>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            drop(tokio::runtime::Handle::current().block_on(self.go.acquire())?);
+            anyhow::bail!("nobody answers")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = Held {
+        calls: Arc::default(),
+        go: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let core = |name: &str, options| {
+        let store = Store::open(&dir.path().join(name)).unwrap();
+        Core::new(store, vec![Arc::new(held.clone())], options)
+    };
+    let ask = Request::PlanLimits {
+        harness: HarnessId(HarnessId::CODEX.into()),
+        refresh: false,
+    };
+
+    let mut off = CoreOptions::default();
+    off.config.harness.codex.enabled = false;
+    let err = core("off", off).handle(ask.clone()).await.unwrap_err();
+    assert_eq!(err.message, "this agent is turned off");
+    assert_eq!(held.calls.load(Ordering::SeqCst), 0);
+
+    let core = core("on", CoreOptions::default());
+    let mut asked: Vec<_> = (0..3).map(|_| Box::pin(core.handle(ask.clone()))).collect();
+    // All of them wait, on the program or on each other, before it ends.
+    while held.calls.load(Ordering::SeqCst) == 0 {
+        for one in &mut asked {
+            let once = |cx: &mut std::task::Context<'_>| Poll::Ready(one.as_mut().poll(cx));
+            assert!(std::future::poll_fn(once).await.is_pending());
+        }
+        tokio::task::yield_now().await;
+    }
+    held.go.add_permits(1);
+    for one in asked {
+        let err = one.await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Harness);
+    }
+    assert_eq!(held.calls.load(Ordering::SeqCst), 1);
+}
+
+/// The fake agent, as several.
+struct Named(&'static str);
+
+impl Harness for Named {
+    fn id(&self) -> HarnessId {
+        HarnessId(self.0.into())
+    }
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        FakeHarness.capabilities()
+    }
+    fn open_session(
+        &self,
+        cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        FakeHarness.open_session(cfg)
+    }
+}
+
+#[tokio::test]
+async fn a_whole_chat_s_count_is_kept_only_of_a_chat_one_agent_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents = [HarnessId::FAKE, "other"].map(|id| Arc::new(Named(id)) as Arc<dyn Harness>);
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        agents.into(),
+        CoreOptions::default(),
+    );
+    // The first message's agent, what it says it used, and the whole count kept of that.
+    use serde_json::json;
+    let says = |reply: u64, whole: u64| {
+        let whole = json!({ "tokens": { "total": whole }, "cost_usd": 0.5 });
+        format!(
+            "used:{}",
+            json!({ "reply": { "total": reply }, "whole": whole })
+        )
+    };
+    let nothing = "hello".to_owned();
+    for (name, turns) in [
+        (
+            "one agent",
+            vec![
+                (HarnessId::FAKE, says(5, 5), Some(5)),
+                (HarnessId::FAKE, says(6, 11), Some(11)),
+            ],
+        ),
+        (
+            "a silent one first",
+            vec![
+                ("other", nothing.clone(), None),
+                (HarnessId::FAKE, says(5, 5), None),
+            ],
+        ),
+        (
+            "a silent one between",
+            vec![
+                (HarnessId::FAKE, says(5, 5), Some(5)),
+                ("other", nothing.clone(), None),
+                (HarnessId::FAKE, says(6, 11), None),
+                (HarnessId::FAKE, says(6, 17), None),
+            ],
+        ),
+    ] {
+        let thread = new_thread(&core, dir.path()).await.id;
+        for (nth, (agent, text, kept)) in turns.into_iter().enumerate() {
+            let harness = HarnessId(agent.into());
+            if thread_snapshot(&core, &thread).0.harness != harness {
+                let to = Request::SetThreadHarness {
+                    thread_id: thread.clone(),
+                    harness,
+                    model: None,
+                    effort: None,
+                };
+                core.handle(to).await.unwrap();
+            }
+            let send = Request::SendMessage {
+                thread_id: thread.clone(),
+                text,
+                attachments: vec![],
+            };
+            core.handle(send).await.unwrap();
+            wait_for(&core, &thread, |t, turns| {
+                turns.len() == nth + 1 && turn_done(t, turns)
+            })
+            .await;
+            let (now, turns, ..) = thread_snapshot(&core, &thread);
+            let used = loft_protocol::ChatUse::of(&turns);
+            assert_eq!(
+                used.whole.map(|tokens| tokens.total),
+                kept,
+                "{name}, turn {nth}"
+            );
+            assert_eq!(used.cost_usd, kept.map(|_| 0.5), "{name}, turn {nth}");
+            if kept.is_some() {
+                let usage = turns.last().unwrap().usage.as_ref().unwrap();
+                let of = &usage.whole.as_ref().unwrap().conversation;
+                assert!(of.is_some() && *of == now.native_session_id, "{of:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn list_models_caches_until_refreshed() {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

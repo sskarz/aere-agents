@@ -1305,9 +1305,11 @@ impl Translator {
         }
         let gained = before.and_then(|before| now.since(&before));
         Some(Usage {
-            whole: now.tokens(vec![]).map(|tokens| ChatCount {
-                tokens: Some(tokens),
-                cost_usd: None,
+            whole: now.tokens(vec![]).map(|tokens| {
+                Box::new(ChatCount {
+                    tokens: Some(tokens),
+                    ..ChatCount::default()
+                })
             }),
             ..gained.unwrap_or_default().usage(vec![])
         })

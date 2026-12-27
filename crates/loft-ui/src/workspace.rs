@@ -6304,18 +6304,19 @@ impl WorkspaceView {
     ) -> Option<AnyElement> {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::popover::Popover;
-        let said = crate::usage_card::Said::of(self.store.read(cx), thread_id, cx)?;
+        let full = crate::usage_card::glance(self.store.read(cx), thread_id, cx)?;
         let trigger = Button::new("usage").cursor_pointer().ghost().small();
         #[cfg(all(test, feature = "test-support"))]
         let trigger = trigger.debug_selector(|| "usage".into());
-        let trigger = match said.full().filter(|full| *full >= crate::usage_card::FULL) {
-            Some(full) => trigger.child(
+        let trigger = if full >= crate::usage_card::FULL {
+            trigger.child(
                 div()
                     .text_sm()
                     .text_color(crate::usage_card::full_color(full, p))
                     .child(format!("Context {}%", (full * 100.).round() as i64)),
-            ),
-            None => trigger.icon(Icon::new(IconName::Gauge).text_color(p.muted_foreground)),
+            )
+        } else {
+            trigger.icon(Icon::new(IconName::Gauge).text_color(p.muted_foreground))
         };
         let card = self.usage_card.clone();
         let (id, harness) = (thread_id.clone(), harness.clone());

@@ -4756,8 +4756,17 @@ impl ThreadActor {
             turn.usage = usage;
             if let Some((usage, harness)) = turn.usage.as_mut().zip(turn.harness.as_ref()) {
                 let id = &self.thread.id;
-                match self.core.with_store(|s| s.last_counted_turn(id)) {
-                    Ok(earlier) => crate::usage::settle(usage, harness, earlier.as_ref()),
+                let conversation = self.thread.native_session_id.as_deref();
+                let before = self.core.with_store(|s| {
+                    let last = s.last_whole_count(id)?;
+                    let after = last.as_ref().map(|turn| turn.ordinal);
+                    Ok(crate::usage::Before {
+                        had_another: s.had_another_agent(id, harness, after)?,
+                        whole: last.and_then(|turn| turn.usage?.whole),
+                    })
+                });
+                match before {
+                    Ok(before) => crate::usage::settle(usage, conversation, &before),
                     // Whether the count is the whole chat's isn't known.
                     Err(err) => {
                         unread(&err);

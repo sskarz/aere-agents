@@ -3,7 +3,7 @@
 //! in total, per day, per agent, model, project and thread (the Usage page).
 
 use crate::{Core, CoreResult};
-use loft_protocol::{ChatCount, HarnessId, Response, Turn, Usage};
+use loft_protocol::{ChatCount, Response, Turn, Usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -36,34 +36,38 @@ impl Sum {
             u.cache_read_tokens,
             u.cache_write_tokens,
         ];
+        // From before the counts were the agents' own: many a cost of nothing
+        // that no agent said, and none is known to have been spent.
+        let is_old = !u.is_of_chat();
+        let cost = u.cost_usd.filter(|cost| *cost > 0. || !is_old);
         self.merge(&Sum {
             tokens: match &u.reply {
                 Some(reply) => reply.total,
-                None => parts.into_iter().sum(),
+                None => parts.into_iter().fold(0, u64::saturating_add),
             },
             input: u.input_tokens,
             output: u.output_tokens,
             cache_read: u.cache_read_tokens,
             cache_write: u.cache_write_tokens,
-            cost: u.cost_usd,
-            at_rates: u.at_rates && u.cost_usd.is_some(),
+            cost,
+            at_rates: cost.is_some() && (u.at_rates || is_old),
             turns: 1,
             duration_ms: u.duration_ms.unwrap_or(0),
         });
     }
 
     fn merge(&mut self, o: &Sum) {
-        self.tokens += o.tokens;
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_read += o.cache_read;
-        self.cache_write += o.cache_write;
+        self.tokens = self.tokens.saturating_add(o.tokens);
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+        self.cache_write = self.cache_write.saturating_add(o.cache_write);
         if let Some(cost) = o.cost {
             *self.cost.get_or_insert(0.) += cost;
         }
         self.at_rates |= o.at_rates;
         self.turns += o.turns;
-        self.duration_ms += o.duration_ms;
+        self.duration_ms = self.duration_ms.saturating_add(o.duration_ms);
     }
 
     fn json(&self) -> Value {
@@ -81,33 +85,44 @@ impl Sum {
     }
 }
 
+/// The chat until the turn that ends now.
+pub(crate) struct Before {
+    /// The last thing an agent said of the whole chat.
+    pub whole: Option<Box<ChatCount>>,
+    /// Another agent has done a turn since, or ever if none said anything.
+    pub had_another: bool,
+}
+
 /// Make sure that what `usage` says of the whole chat is that: an agent counts
 /// its own conversation, and knows nothing of another one the chat had before.
-/// `earlier` is the chat's latest turn before this one that said anything.
-pub(crate) fn settle(usage: &mut Usage, harness: &HarnessId, earlier: Option<&Turn>) {
+/// `conversation` is the agent's id of the one it is in.
+pub(crate) fn settle(usage: &mut Usage, conversation: Option<&str>, before: &Before) {
+    if let Some(whole) = usage.whole.as_mut() {
+        whole.conversation = conversation.map(str::to_owned);
+    }
     // Once a count isn't the chat's it never is again: an empty one says so.
-    let not_the_chat_s = ChatCount::default();
-    let Some(earlier) = earlier else { return };
-    let was = earlier.usage.as_ref().and_then(|u| u.whole.as_ref());
-    let is_less = |now: &ChatCount, was: &ChatCount| {
-        let total = |count: &ChatCount| count.tokens.as_ref().map(|t| t.total);
-        let tokens = total(now).zip(total(was));
-        let cost = now.cost_usd.zip(was.cost_usd);
-        tokens.is_some_and(|(now, was)| now < was) || cost.is_some_and(|(now, was)| now < was)
-    };
-    if earlier.harness.as_ref() != Some(harness)
+    let not_the_chat_s = Box::new(ChatCount::default());
+    let was = before.whole.as_ref();
+    if before.had_another
         || was == Some(&not_the_chat_s)
-        || usage
-            .whole
-            .as_ref()
-            .zip(was)
-            .is_some_and(|(now, was)| is_less(now, was))
+        || (usage.whole.as_ref().zip(was)).is_some_and(|(now, was)| is_another(now, was))
     {
         usage.whole = Some(not_the_chat_s);
     } else if usage.reply.is_none() && usage.whole.as_ref() == was {
         // A command that took no tokens: the reply before is still the last.
         usage.whole = None;
     }
+}
+
+/// Whether `now` counts another conversation than `was`.
+fn is_another(now: &ChatCount, was: &ChatCount) -> bool {
+    let ids = now.conversation.as_ref().zip(was.conversation.as_ref());
+    let total = |count: &ChatCount| count.tokens.as_ref().map(|t| t.total);
+    let tokens = total(now).zip(total(was));
+    let cost = now.cost_usd.zip(was.cost_usd);
+    ids.is_some_and(|(now, was)| now != was)
+        || tokens.is_some_and(|(now, was)| now < was)
+        || cost.is_some_and(|(now, was)| now < was)
 }
 
 /// The model as it is named here: without a context size (`[1m]`) or a
@@ -160,7 +175,8 @@ fn report(
         .map(|t| day_of(t.started_at_ms))
         .min()
         .unwrap_or(today);
-    let last = to.unwrap_or(today);
+    // (Whoever asks may be ahead of this computer's day.)
+    let last = to.unwrap_or(today).min(today + 1);
     let first = from.unwrap_or(first_turn).max(first_turn).min(last);
     let bucket = if last - first + 1 > DAILY_UP_TO { 7 } else { 1 };
 
@@ -311,7 +327,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loft_protocol::{ProjectId, ThreadId, Tokens, TurnId, TurnStatus};
+    use loft_protocol::{HarnessId, ProjectId, ThreadId, Tokens, TurnId, TurnStatus};
 
     fn turn(thread: &ThreadId, at: i64, tokens: u64, cost: Option<f64>) -> Turn {
         Turn {
@@ -412,19 +428,31 @@ mod tests {
         assert_eq!(weekly["days"].as_array().unwrap().len(), 29);
     }
 
-    /// What `harness` said it counted, as the engine keeps it, after `before`.
+    /// What an agent said it counted, as the engine keeps it, after `was`.
     fn settled(
-        before: &[Turn],
-        harness: &str,
+        was: Option<Box<ChatCount>>,
         reply: Option<u64>,
-        whole: Option<ChatCount>,
-    ) -> Option<ChatCount> {
+        whole: Option<Box<ChatCount>>,
+    ) -> Option<Box<ChatCount>> {
+        settled_in("one", was, reply, whole)
+    }
+
+    fn settled_in(
+        conversation: &str,
+        was: Option<Box<ChatCount>>,
+        reply: Option<u64>,
+        whole: Option<Box<ChatCount>>,
+    ) -> Option<Box<ChatCount>> {
         let mut usage = Usage {
             reply: reply.map(all),
             whole,
             ..Usage::default()
         };
-        settle(&mut usage, &HarnessId(harness.into()), before.last());
+        let before = Before {
+            whole: was,
+            had_another: false,
+        };
+        settle(&mut usage, Some(conversation), &before);
         usage.whole
     }
 
@@ -435,64 +463,71 @@ mod tests {
         }
     }
 
-    fn whole(total: u64, cost: Option<f64>) -> Option<ChatCount> {
-        Some(ChatCount {
+    fn whole(total: u64, cost: Option<f64>) -> Option<Box<ChatCount>> {
+        Some(Box::new(ChatCount {
             tokens: Some(all(total)),
             cost_usd: cost,
-        })
+            conversation: Some("one".into()),
+        }))
     }
 
     #[test]
-    fn a_count_is_the_whole_chat_s_only_while_one_agent_had_all_of_it() {
-        let nothing = Some(ChatCount::default());
-        let then = |harness: &str, whole: Option<ChatCount>| {
-            let mut turn = turn(&ThreadId::new(), 0, 0, None);
-            turn.harness = Some(HarnessId(harness.into()));
-            turn.usage = Some(Usage {
-                reply: Some(all(5)),
-                whole,
-                ..Usage::default()
-            });
-            [turn]
-        };
+    fn a_count_is_the_whole_chat_s_only_while_it_is_of_one_conversation() {
+        let nothing = Some(Box::default());
         // The chat's first turn, and more of it.
         let first = whole(10, Some(0.5));
-        assert_eq!(settled(&[], "claude", Some(10), first.clone()), first);
-        let claude = then("claude", first);
+        assert_eq!(settled(None, Some(10), first.clone()), first);
         let more = whole(30, Some(0.7));
-        assert_eq!(settled(&claude, "claude", Some(20), more.clone()), more);
-        // Stopped before it said how much: the count after that has it.
-        let stopped = then("claude", None);
-        assert_eq!(settled(&stopped, "claude", Some(20), more.clone()), more);
-        // Another agent goes on, and then the first one again.
-        assert_eq!(settled(&claude, "codex", Some(20), more.clone()), nothing);
-        let apart = then("codex", nothing.clone());
-        assert_eq!(settled(&apart, "codex", Some(9), whole(99, None)), nothing);
-        assert_eq!(settled(&apart, "codex", Some(9), None), nothing);
-        assert_eq!(settled(&apart, "claude", Some(9), more.clone()), nothing);
-        // One that says nothing of the whole chat was there first.
-        let opencode = then("opencode", None);
-        assert_eq!(settled(&opencode, "claude", Some(9), more), nothing);
-        // It counts from the beginning again: another conversation.
+        assert_eq!(settled(first.clone(), Some(20), more.clone()), more);
+        // It went on in another one, however much it used there.
+        let other = settled_in("two", first.clone(), Some(20), more.clone());
+        assert_eq!(other, nothing);
+        // It counts from the beginning again.
         for less in [whole(9, Some(0.6)), whole(11, Some(0.1))] {
-            assert_eq!(settled(&claude, "claude", Some(3), less), nothing);
+            assert_eq!(settled(first.clone(), Some(3), less), nothing);
         }
+        // Once it isn't the chat's, it never is again.
+        assert_eq!(settled(nothing.clone(), Some(9), more), nothing);
+        assert_eq!(settled(nothing.clone(), Some(9), None), nothing);
     }
 
     #[test]
     fn a_command_that_took_no_tokens_is_no_reply() {
-        let mut turn = turn(&ThreadId::new(), 0, 0, None);
-        turn.harness = Some(HarnessId("claude".into()));
-        turn.usage = Some(Usage {
-            reply: Some(all(10)),
-            whole: whole(10, None),
-            ..Usage::default()
-        });
-        let before = [turn];
-        let same = whole(10, None);
-        assert_eq!(settled(&before, "claude", None, same.clone()), None);
+        let was = whole(10, None);
+        assert_eq!(settled(was.clone(), None, was.clone()), None);
         // Not known how much it took, but it did.
         let more = whole(11, None);
-        assert_eq!(settled(&before, "claude", None, more.clone()), more);
+        assert_eq!(settled(was, None, more.clone()), more);
+    }
+
+    /// Turns from before the agents' own counts were kept.
+    #[test]
+    fn an_old_cost_is_not_said_to_have_been_spent() {
+        let sum = |cost: f64, reply: Option<Tokens>| {
+            let mut sum = Sum::default();
+            sum.add(&Usage {
+                cost_usd: Some(cost),
+                reply,
+                ..Usage::default()
+            });
+            (sum.cost, sum.at_rates)
+        };
+        assert_eq!(sum(0.5, None), (Some(0.5), true));
+        assert_eq!(sum(0., None), (None, false), "no agent said that");
+        assert_eq!(sum(0.5, Some(all(1))), (Some(0.5), false));
+        assert_eq!(sum(0., Some(all(1))), (Some(0.), false));
+    }
+
+    #[test]
+    fn no_report_is_without_end() {
+        let now = 100 * DAY_MS;
+        let mut huge = turn(&ThreadId::new(), now, u64::MAX, None);
+        huge.usage.as_mut().unwrap().duration_ms = Some(u64::MAX);
+        let turns = [huge.clone(), huge];
+        let (threads, projects) = Default::default();
+        let range = (Some(i64::MIN), Some(i64::MAX));
+        let r = report(&turns, &threads, &projects, now, 0, range);
+        assert_eq!(r["days"].as_array().unwrap().len(), 2);
+        assert_eq!(r["total"]["tokens"], u64::MAX);
     }
 }

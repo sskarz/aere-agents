@@ -4,7 +4,7 @@
 //! No I/O lives here, so recorded CLI transcripts (`fixtures/`) can be replayed
 //! in tests. Unknown message types are ignored (tolerant parsing, PLAN §2.10).
 
-use loft_harness::counts::{Counts, claude_models};
+use loft_harness::counts::{Counts, add_models, claude_models, dollars};
 use loft_harness::modes::{Picked, fits, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
@@ -135,9 +135,9 @@ pub struct Translator {
     cost_before: Option<f64>,
     /// Our question for that total, asked as the session starts.
     cost_query: Option<String>,
-    /// The account is on a plan: what Claude calls a cost is what the same
-    /// would cost at API rates.
-    on_plan: bool,
+    /// The account is known to be on no plan. On one, what Claude calls a cost
+    /// is only what the same would cost at API rates.
+    is_charged: bool,
     /// Whether Claude has produced anything in this process: a total that
     /// arrives after that may already count some of the first turn.
     replied: bool,
@@ -394,11 +394,33 @@ impl Translator {
             out.extend(self.deny_open());
             out.push(Out::Event(HarnessEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
-                usage: self.carried.take().map(Used::usage),
+                usage: self.carried.take().map(|used| {
+                    let mut usage = used.usage();
+                    if let Some((result, _)) = &self.parked_result {
+                        self.add_whole(&mut usage, result);
+                    }
+                    usage
+                }),
                 error: None,
             }));
         }
         out
+    }
+
+    /// What the whole conversation used, as `result` says it. Its subagents
+    /// and what it did by itself are in it, and what the conversation used
+    /// before it was resumed.
+    fn add_whole(&self, usage: &mut Usage, result: &Value) {
+        let whole = result.get("modelUsage").and_then(claude_models);
+        let whole = ChatCount {
+            tokens: whole.and_then(|(counts, models)| counts.tokens(models)),
+            cost_usd: dollars(result.get("total_cost_usd")),
+            ..ChatCount::default()
+        };
+        usage.whole = Some(whole)
+            .filter(|w| *w != ChatCount::default())
+            .map(Box::new);
+        usage.at_rates = !self.is_charged;
     }
 
     /// Ask Claude for a report; the answer comes back as `Out::Reply`
@@ -1602,11 +1624,9 @@ impl Translator {
             // just leaves the first turn without a cost.
             self.cost_query = None;
             let plan = v.pointer("/response/response/subscription_type");
-            self.on_plan = plan.and_then(Value::as_str).is_some_and(|p| !p.is_empty());
+            self.is_charged = plan.is_some_and(|p| p.as_str().is_none_or(str::is_empty));
             if self.cost_before.is_none() && !self.replied {
-                self.cost_before = v
-                    .pointer("/response/response/session/total_cost_usd")
-                    .and_then(Value::as_f64);
+                self.cost_before = dollars(v.pointer("/response/response/session/total_cost_usd"));
             }
             return vec![];
         }
@@ -1852,17 +1872,9 @@ impl Translator {
         self.parked_result = None;
         let mut usage = used.map(Used::usage);
         if let Some(usage) = usage.as_mut() {
-            // Its subagents and what it did by itself are in these, and what
-            // the conversation used before it was resumed.
-            let whole = v.get("modelUsage").and_then(claude_models);
-            let whole = ChatCount {
-                tokens: whole.and_then(|(counts, models)| counts.tokens(models)),
-                cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
-            };
-            usage.whole = Some(whole).filter(|w| *w != ChatCount::default());
-            usage.at_rates = self.on_plan;
+            self.add_whole(usage, v);
         }
-        if let Some(total) = v.get("total_cost_usd").and_then(Value::as_f64) {
+        if let Some(total) = dollars(v.get("total_cost_usd")) {
             let cost = self.cost_before.map(|before| {
                 // A total below the last one is a count that started over.
                 if total >= before {
@@ -1973,12 +1985,7 @@ fn both(first: Option<Used>, then: Option<Used>) -> Option<Used> {
         return first.or(then);
     };
     all.counts.add(&then.counts);
-    for model in then.models {
-        match all.models.iter_mut().find(|m| m.name == model.name) {
-            Some(same) => same.total = same.total.saturating_add(model.total),
-            None => all.models.push(model),
-        }
-    }
+    add_models(&mut all.models, then.models);
     all.duration_ms = match (all.duration_ms, then.duration_ms) {
         (Some(a), Some(b)) => Some(a.saturating_add(b)),
         (a, b) => a.or(b),
@@ -3448,8 +3455,9 @@ mod tests {
         let whole = ChatCount {
             tokens: Some(whole),
             cost_usd: Some(0.0698289),
+            ..ChatCount::default()
         };
-        assert_eq!(usage.whole, Some(whole));
+        assert_eq!(usage.whole, Some(whole.into()));
 
         // The thinking is told apart from the answer that Claude counts it in.
         let (_, out) = replay(include_str!("../fixtures/2.1.323-resumed-subagent.jsonl"));
@@ -3480,12 +3488,23 @@ mod tests {
 
     #[test]
     fn on_a_plan_the_cost_is_only_what_it_would_be() {
-        for (plan, at_rates) in [(json!("max"), true), (Value::Null, false)] {
+        let session = json!({"total_cost_usd": 0.0});
+        for (answer, at_rates) in [
+            (
+                json!({"session": session, "subscription_type": "max"}),
+                true,
+            ),
+            (
+                json!({"session": session, "subscription_type": null}),
+                false,
+            ),
+            // An older Claude doesn't say: then nobody claims it was spent.
+            (json!({"session": session}), true),
+        ] {
             let mut t = Translator::new();
             let ask = t.ask_cost_so_far();
             t.on_value(&json!({"type": "control_response", "response": {
-                "subtype": "success", "request_id": ask["request_id"],
-                "response": {"session": {"total_cost_usd": 0.0}, "subscription_type": plan},
+                "subtype": "success", "request_id": ask["request_id"], "response": answer,
             }}));
             t.start_turn("x");
             let usage = used(&t.on_line(&result(10, 900, 0.25)));
@@ -3715,6 +3734,22 @@ mod tests {
         t.give_up_echo();
         let out = t.on_line(&echo("late"));
         assert!(events(&out).is_empty(), "already given up on: not ours");
+    }
+
+    /// Stopped between two parts of a turn: the first had its result.
+    #[test]
+    fn a_turn_stopped_while_a_message_is_on_its_way_says_what_it_used() {
+        let mut t = Translator::new();
+        cost_so_far(&mut t, 0.0);
+        t.start_turn("x");
+        t.on_line(&result(10, 900, 0.25));
+        t.start_turn("y");
+        t.steer_with("and this", &[]);
+        t.echoes = true;
+        assert!(!completed(&t.on_line(&result(10, 900, 0.75))));
+        let usage = used(&t.interrupt());
+        assert_eq!(usage.whole.unwrap().cost_usd, Some(0.75));
+        assert!(usage.reply.is_some() && usage.at_rates, "{:?}", usage.reply);
     }
 
     #[test]

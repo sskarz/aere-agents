@@ -407,7 +407,13 @@ mod sockets {
         assert_eq!(engine.programs_started(), [""; 0]);
 
         // The rule holds: getting an agent ends it, before a word is said.
-        let mut engine = Engine::start("", no_internet).await;
+        // (Through a proxy, whose address is one of numbers: nobody else is
+        // asked for a name.)
+        let mut engine = Engine::start("", |command| {
+            through("http://127.0.0.1:1")(command);
+            no_internet(command);
+        })
+        .await;
         engine.sets_up_an_agent().await;
         assert_eq!(engine.ended().await.signal(), Some(libc::SIGSYS));
     }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use aere_wire::{Card, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool};
 use loft_protocol::{
     ChatUse, Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
-    RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus, Usage,
+    RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -28,7 +28,7 @@ pub(crate) struct LiveChat {
     seq: u64,
     turn: Option<Turn>,
     /// Of the last turn whose agent said what it used.
-    used: Option<Usage>,
+    used: Option<Turn>,
     items: BTreeMap<u64, Item>,
     queue: Vec<QueuedMessage>,
     is_cut: bool,
@@ -44,10 +44,6 @@ struct Line {
     last: u64,
     entry: Entry,
     bytes: usize,
-}
-
-fn says_use(turn: &Turn) -> bool {
-    turn.usage.as_ref().is_some_and(Usage::is_of_chat)
 }
 
 impl LiveChat {
@@ -66,20 +62,34 @@ impl LiveChat {
         else {
             return None;
         };
-        let of_turns = turns.iter().filter(|turn| says_use(turn));
+        let mut turns = turns;
+        turns.sort_by_key(|turn| turn.ordinal);
         let mut chat = Self {
-            used: (of_turns.max_by_key(|turn| turn.ordinal)).and_then(|turn| turn.usage.clone()),
+            used: None,
             thread,
             seq,
-            turn: turns.into_iter().max_by_key(|turn| turn.ordinal),
+            turn: None,
             items: items.into_iter().map(|item| (item.ordinal, item)).collect(),
             queue,
             is_cut: older,
             lines: Vec::new(),
             changed_from: Some(0),
         };
+        for turn in turns {
+            chat.hear_turn(turn);
+        }
         chat.trim();
         Some((chat, requests))
+    }
+
+    fn hear_turn(&mut self, turn: Turn) {
+        let is_other = |used: &Turn| turn.is_by_another_than(used);
+        if turn.says_use() {
+            self.used = Some(turn.clone());
+        } else if self.used.as_ref().is_some_and(is_other) {
+            self.used = None;
+        }
+        self.turn = Some(turn);
     }
 
     /// Whether the snapshot, or what was heard since, had it already.
@@ -103,10 +113,7 @@ impl LiveChat {
                 {
                     return false;
                 }
-                if says_use(turn) {
-                    self.used.clone_from(&turn.usage);
-                }
-                self.turn = Some(turn.clone());
+                self.hear_turn(turn.clone());
             }
             Event::ItemUpserted { item } => {
                 // Older than what is kept.
@@ -190,9 +197,8 @@ impl LiveChat {
 
     /// What it used, as its agent says it.
     pub fn used(&self) -> ChatUse<'_> {
-        self.used
-            .as_ref()
-            .map_or_else(ChatUse::default, ChatUse::said)
+        let usage = self.used.as_ref().and_then(|turn| turn.usage.as_ref());
+        usage.map_or_else(ChatUse::default, ChatUse::said)
     }
 
     /// The step that `ask` is about.

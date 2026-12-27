@@ -1109,7 +1109,14 @@ impl Host {
         let usual = self.engine.usual_mode(kind);
         let options = agent.wire_options(kind, Some((thread, chat)), usual);
         let commands = agent.wire_commands(kind, Some((thread, chat)));
-        let usage = agent.wire_use(kind, chat, live.chat.full(), live.chat.used());
+        let (full, used) = (live.chat.full(), live.chat.used());
+        // Another agent that says nothing takes back what the one before said.
+        let was_said = self.conns.get(&conn).is_some_and(|one| {
+            let mut said = one.said.keys();
+            said.any(|(what, _, of)| *what == Said::Usage && *of == Some(chat))
+        });
+        let has_use = full.is_some() || !used.is_empty() || was_said;
+        let usage = has_use.then(|| agent.wire_use(kind, chat, full, used));
         let of = |said| (said, kind.to_string(), Some(chat));
         let (of_options, of_commands, of_usage) =
             (of(Said::Options), of(Said::Commands), of(Said::Usage));

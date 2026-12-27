@@ -417,6 +417,8 @@ fn app_server_calls(
 
 /// So many days of an account are shown.
 const DAYS: usize = 14;
+/// How long the plan's limits wait for them.
+const DAYS_WAIT: Duration = Duration::from_secs(4);
 
 /// The last days in the answer to `account/usage/read`, the oldest first.
 /// Empty: it says none, or nothing was used on them.
@@ -433,7 +435,9 @@ fn days(answer: &serde_json::Value) -> Vec<DayTokens> {
             let date = bucket["startDate"].as_str().filter(|date| is_date(date))?;
             Some(DayTokens {
                 date: date.to_owned(),
-                tokens: bucket["tokens"].as_u64()?,
+                tokens: bucket["tokens"]
+                    .as_u64()
+                    .filter(|n| *n < loft_harness::counts::MOST)?,
             })
         })
         .collect();
@@ -468,11 +472,12 @@ fn probe_plan_limits(
     let stdout = child.stdout.take().context("stdout")?;
     let rx = answers(stdout);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let recv = || -> Result<serde_json::Value> {
+    let recv_until = |deadline: std::time::Instant| -> Result<serde_json::Value> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         rx.recv_timeout(left)
             .context("codex app-server didn't answer")
     };
+    let recv = || recv_until(deadline);
     let mut send = |v: serde_json::Value| -> Result<()> {
         writeln!(stdin, "{v}")?;
         Ok(stdin.flush()?)
@@ -499,20 +504,29 @@ fn probe_plan_limits(
         let mut account = None;
         let mut rate_limits = None;
         let mut used = None;
+        let mut extra_until = None;
         while account.is_none() || rate_limits.is_none() || used.is_none() {
-            let mut v = match recv() {
-                Ok(v) => v,
-                // The days are only an extra.
-                Err(_) if account.is_some() && rate_limits.is_some() => break,
-                Err(err) => return Err(err),
+            let mut v = if account.is_some() && rate_limits.is_some() {
+                // The days are only an extra: nobody waits long for them.
+                let until = extra_until
+                    .get_or_insert_with(|| deadline.min(std::time::Instant::now() + DAYS_WAIT));
+                match recv_until(*until) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                }
+            } else {
+                recv()?
             };
-            let answer = v["result"].take();
+            let answer = v.get_mut("result").map(serde_json::Value::take);
+            let answer = answer.unwrap_or_default();
             match v["id"].as_u64() {
                 Some(2) => {
                     // Any other account has no such count.
                     if answer["account"]["type"] == "chatgpt" {
                         let ask = serde_json::json!({"id": 4, "method": "account/usage/read", "params": {}});
-                        send(ask)?;
+                        if send(ask).is_err() {
+                            used = Some(Vec::new());
+                        }
                     } else {
                         used = Some(Vec::new());
                     }
@@ -1013,7 +1027,13 @@ echo '{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":35,"windowDuratio
         let known = r#"[{"date":"2026-12-25","tokens":10},{"date":"2026-12-26","tokens":20}]"#;
         let known: serde_json::Value = serde_json::from_str(known).unwrap();
         let unknown = r#""error":{"code":-32600,"message":"unknown variant"}"#;
-        for (name, answer, days) in [("new", &*used, Some(&known)), ("old", unknown, None)] {
+        let new = format!(r#"echo '{{"id":4,{used}}}'"#);
+        let old = format!(r#"echo '{{"id":4,{unknown}}}'"#);
+        for (name, answer, days) in [
+            ("new", &*new, Some(&known)),
+            ("old", &old, None),
+            ("gone", "exit", None),
+        ] {
             let fake = dir.join(name);
             let script = format!(
                 r#"#!/bin/sh
@@ -1022,10 +1042,11 @@ echo '{{"id":1,"result":{{}}}}'
 read -r initialized
 read -r account
 read -r limits
+printf '%s\n' 42 '[]' '"no answer"' '{{"id":7}}'
 echo '{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":35}}}}}}}}'
 echo '{{"id":2,"result":{{"account":{{"type":"chatgpt","planType":"plus"}}}}}}'
 read -r usage
-case "$usage" in *account/usage/read*) echo '{{"id":4,{answer}}}';; esac
+case "$usage" in *account/usage/read*) {answer};; esac
 "#
             );
             loft_config::write_program(&fake, &script).unwrap();

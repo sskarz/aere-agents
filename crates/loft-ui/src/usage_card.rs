@@ -192,7 +192,7 @@ impl Span {
 
 /// What its agent said of a chat until now.
 #[derive(Clone, Default)]
-pub(crate) struct Said {
+struct Said {
     context: Option<ContextUse>,
     reply: Option<Tokens>,
     whole: Option<Tokens>,
@@ -200,20 +200,42 @@ pub(crate) struct Said {
     at_rates: bool,
 }
 
+/// What is in the agent's context, as it said last.
+fn context_of(model: &loft_client::model::ThreadModel) -> Option<ContextUse> {
+    let agent = &model.thread.harness;
+    let of_agent = || {
+        let turns = model.turns.iter().rev();
+        turns.filter(move |turn| turn.harness.as_ref().unwrap_or(agent) == agent)
+    };
+    let mut context = of_agent().find_map(|turn| turn.context)?;
+    // A window said once (Claude says it at a turn's end) still holds.
+    if context.window.is_none() {
+        context.window = of_agent().find_map(|turn| turn.context?.window);
+    }
+    Some(context)
+}
+
+/// How full a context is, 0 to 1.
+fn fullness(context: ContextUse) -> Option<f32> {
+    let window = context.window.filter(|window| *window > 0)?;
+    Some(context.tokens as f32 / window as f32)
+}
+
+/// For the message box, which is drawn with every word of an answer: how full
+/// the context is, 0 if that isn't known. `None`: there is nothing to show.
+pub(crate) fn glance(store: &AppStore, id: &ThreadId, cx: &App) -> Option<f32> {
+    let model = store.threads.get(id)?.read(cx).model.as_ref()?;
+    match context_of(model) {
+        Some(context) => Some(fullness(context).unwrap_or(0.)),
+        None => (!ChatUse::of(&model.turns).is_empty()).then_some(0.),
+    }
+}
+
 impl Said {
     /// `None`: nothing.
-    pub fn of(store: &AppStore, id: &ThreadId, cx: &App) -> Option<Self> {
+    fn of(store: &AppStore, id: &ThreadId, cx: &App) -> Option<Self> {
         let model = store.threads.get(id)?.read(cx).model.as_ref()?;
-        let agent = &model.thread.harness;
-        let of_agent = || {
-            let turns = model.turns.iter().rev();
-            turns.filter(move |turn| turn.harness.as_ref().unwrap_or(agent) == agent)
-        };
-        let mut context = of_agent().find_map(|turn| turn.context);
-        // A window said once (Claude says it at a turn's end) still holds.
-        if let Some(context) = context.as_mut().filter(|c| c.window.is_none()) {
-            context.window = of_agent().find_map(|turn| turn.context?.window);
-        }
+        let context = context_of(model);
         let used = ChatUse::of(&model.turns);
         if context.is_none() && used.is_empty() {
             return None;
@@ -227,11 +249,8 @@ impl Said {
         })
     }
 
-    /// How full the context is, 0 to 1.
-    pub fn full(&self) -> Option<f32> {
-        let context = self.context?;
-        let window = context.window.filter(|window| *window > 0)?;
-        Some(context.tokens as f32 / window as f32)
+    fn full(&self) -> Option<f32> {
+        self.context.and_then(fullness)
     }
 
     fn tokens(&self, span: Span) -> Option<&Tokens> {
@@ -321,7 +340,8 @@ impl UsageCard {
             self.days_of = Some(agent.clone());
         }
         // The one agent that says what its account used day by day, in its report about the plan.
-        if agent.as_str() == HarnessId::CODEX {
+        let is_off = (self.store.read(cx).disabled_agents).contains(agent.as_str());
+        if agent.as_str() == HarnessId::CODEX && !is_off {
             let (card, agent) = (cx.weak_entity(), agent.clone());
             let ask = Request::PlanLimits {
                 harness: agent.clone(),
@@ -364,7 +384,7 @@ impl UsageCard {
         ))
     }
 
-    fn context(&self, said: &Said, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn context(&self, said: &Said, compact: Option<AnyElement>, p: &Palette) -> Option<AnyElement> {
         let context = said.context?;
         let full = said.full();
         let numbers = match (context.window, full) {
@@ -385,7 +405,6 @@ impl UsageCard {
                     .bg(full_color(full, p)),
             )
         });
-        let compact = self.compact_button(full, cx);
         Some(
             v_flex()
                 .gap_1()
@@ -462,7 +481,7 @@ impl UsageCard {
                     .font_weight(FontWeight::MEDIUM)
                     .child("Tokens"),
             )
-            .child(div().child(total))
+            .child(line(div(), "Tokens", &total).child(total))
             .when(has_more, |head| {
                 head.cursor_pointer()
                     .hover(|d| d.bg(p.hover))
@@ -480,21 +499,16 @@ impl UsageCard {
             });
         #[cfg(all(test, feature = "test-support"))]
         let head = head.debug_selector(|| "usage-tokens".into());
-        let (details, height) = self.details(said, span, width, p, window, cx);
-        Some(
-            v_flex()
-                .child(head)
-                .when(open > 0., |d| {
-                    d.child(
-                        div()
-                            .h(px(height * open))
-                            .overflow_hidden()
-                            .opacity(open)
-                            .child(details),
-                    )
-                })
-                .into_any_element(),
-        )
+        let details = (open > 0.).then(|| {
+            let (details, height) = self.details(said, span, width, p, window, cx);
+            div()
+                .h(px(height * open))
+                .overflow_hidden()
+                .opacity(open)
+                .child(details)
+        });
+        let all = v_flex().child(head).children(details);
+        Some(all.into_any_element())
     }
 
     /// What unfolds, and how high it is now.
@@ -710,46 +724,28 @@ impl UsageCard {
             }))
             .into_any_element()
     }
-
-    /// All of it that shows.
-    #[cfg(all(test, feature = "test-support"))]
-    pub fn words(&self, cx: &App) -> Vec<String> {
-        let id = self.thread.as_ref().expect("a chat");
-        let said = Said::of(self.store.read(cx), id, cx).unwrap_or_default();
-        let mut words = Vec::new();
-        let full = said.full().map(|full| (full * 100.).round());
-        words.extend(full.map(|full| format!("Context {full}%")));
-        if let Some(tokens) = said.span(self.span).and_then(|span| said.tokens(span)) {
-            words.push(format!("Tokens {}", count(tokens.total)));
-            if self.is_open {
-                words
-                    .extend(parts(tokens).map(|(kind, n)| format!("{} {}", kind.name(), count(n))));
-                let models = tokens.models.iter();
-                words.extend(models.map(|model| format!("{} {}", model.name, count(model.total))));
-            }
-        }
-        words.extend(
-            said.price_at_rates()
-                .map(|price| format!("{AT_RATES} {price}")),
-        );
-        words.extend(said.spent().map(|price| format!("{SPENT} {price}")));
-        words.extend(self.day_line().map(|day| format!("{ALL_CHATS}: {day}")));
-        words
-    }
 }
 
 const AT_RATES: &str = "This chat at API rates";
 const ALL_CHATS: &str = "All chats, by day";
 const SPENT: &str = "Spent";
 
+/// A test finds a line by its words.
+fn line(line: gpui_kit::Div, _name: &str, _value: &str) -> gpui_kit::Div {
+    #[cfg(all(test, feature = "test-support"))]
+    let line = line.debug_selector(|| format!("{_name} {_value}"));
+    line
+}
+
 /// A name, and its number at the right end.
 fn row(name: impl Into<SharedString>, value: String, p: &Palette) -> gpui_kit::Div {
-    h_flex()
+    let name = name.into();
+    line(h_flex(), &name, &value)
         .h(px(LINE))
         .gap_2()
         .items_center()
         .text_xs()
-        .child(div().flex_1().min_w_0().truncate().child(name.into()))
+        .child(div().flex_1().min_w_0().truncate().child(name))
         .child(
             div()
                 .flex_none()
@@ -820,7 +816,8 @@ fn legend(tokens: &Tokens, columns: (bool, bool), p: &Palette) -> AnyElement {
     let column = |written: bool| {
         let own = parts(tokens).filter(move |(kind, _)| kind.is_written() == written);
         v_flex().flex_1().min_w_0().children(own.map(|(kind, n)| {
-            h_flex()
+            let n = count(n);
+            line(h_flex(), kind.name(), &n)
                 .h(px(LINE))
                 .gap_1p5()
                 .items_center()
@@ -833,12 +830,7 @@ fn legend(tokens: &Tokens, columns: (bool, bool), p: &Palette) -> AnyElement {
                         .bg(kind.color(p)),
                 )
                 .child(div().flex_1().min_w_0().truncate().child(kind.name()))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(count(n)),
-                )
+                .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(n))
         }))
     };
     h_flex()
@@ -863,8 +855,9 @@ impl Render for UsageCard {
         let id = self.thread.as_ref();
         let said = id.and_then(|id| Said::of(self.store.read(cx), id, cx));
         let said = said.unwrap_or_default();
-        let context = self.context(&said, &p, cx);
-        let compacts = context.is_some() && self.compact_button(said.full(), cx).is_some();
+        let compact = self.compact_button(said.full(), cx);
+        let compacts = compact.is_some();
+        let context = self.context(&said, compact, &p);
         let tokens = self.tokens(&said, width, &p, window, cx);
         // Nothing to unfold them from.
         let price = said.price_at_rates().filter(|_| tokens.is_none());
