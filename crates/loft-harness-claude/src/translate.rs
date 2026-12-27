@@ -1671,6 +1671,36 @@ mod tests {
         assert!(models[1].efforts.is_empty());
     }
 
+    /// A line can hold anything the agent read, a key too.
+    #[test]
+    fn a_line_that_is_not_json_stays_out_of_the_log() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for line in ["hunter2", "{\"key\": \"hunter2\"", "{\"key\": hunter2}"] {
+                assert!(Translator::new().on_line(line).is_empty());
+            }
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("unparseable").count(), 3, "{log}");
+        assert!(!log.contains("hunter2"), "{log}");
+    }
+
     fn replay(fixture: &str) -> (Translator, Vec<Out>) {
         let mut t = Translator::new();
         let mut out = t.start_turn("prompt");

@@ -300,10 +300,20 @@ fn device_backends(
     loft_core::devices::system_backends(env)
 }
 
-/// What is kept of the login environment between runs: where programs are,
-/// so that agents and devices are found before the login shell has answered.
-/// Nothing else: people keep keys in it. An agent starts once it is all here.
-const KEPT_ENV: [&str; 4] = ["PATH", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DEVELOPER_DIR"];
+/// What is kept of the login environment between runs: where programs and
+/// devices are, which is asked before the login shell has answered. Nothing
+/// else: people keep keys in it. An agent starts once it is all here.
+const KEPT_ENV: [&str; 9] = [
+    "PATH",
+    "DEVELOPER_DIR",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "ANDROID_USER_HOME",
+    "ANDROID_AVD_HOME",
+    "ANDROID_EMULATOR_HOME",
+    "ANDROID_ADB_SERVER_PORT",
+    "ADB_VENDOR_KEYS",
+];
 
 fn load_env_cache(path: &std::path::Path) -> std::collections::HashMap<String, String> {
     let kept: std::collections::HashMap<String, String> = std::fs::read(path)

@@ -159,6 +159,8 @@ impl Core {
         if !needs_workspace(&self.load_thread(id)?.workspace) {
             return Ok(());
         }
+        // Before the lock: right after a start the login shell is still busy.
+        let env = self.env_async().await;
         let _guard = self.worktree_lock.lock().await;
         let mut thread = self.load_thread(id)?;
         let (requested, again) = match thread.workspace.clone() {
@@ -168,7 +170,6 @@ impl Core {
             } => (None, Some((path, branch, base))),
             _ => return Ok(()),
         };
-        let env = self.env_async().await;
         let project = self
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;

@@ -1399,26 +1399,38 @@ fn stable_path_var(path: &str) -> String {
         .join(&PATH_SEPARATOR.to_string())
 }
 
+fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let mut cmd = std::process::Command::new(&shell);
+    cmd.args(["-l", "-i", "-c", "env -0"]);
+    printed_env(&mut cmd, timeout).with_context(|| format!("run {shell}"))
+}
+
+/// The environment that `cmd` prints (as `env -0` does).
 // Runs a shell: never in a browser, so std's clock is fine here.
 #[allow(clippy::disallowed_methods)]
-fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
+fn printed_env(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Result<HashMap<String, String>> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let mut child = Command::new(&shell)
-        .args(["-l", "-i", "-c", "env -0"])
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("spawn {shell}"))?;
+        .spawn()?;
 
     let mut stdout = child.stdout.take().context("no stdout")?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+    let (read, reading) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut part = [0; 8192];
+        while let Ok(n @ 1..) = stdout.read(&mut part) {
+            if read.send(part[..n].to_vec()).is_err() {
+                break;
+            }
+        }
     });
 
     let deadline = std::time::Instant::now() + timeout;
@@ -1433,7 +1445,13 @@ fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let buf = reader.join().unwrap_or_default();
+    // To the end, but a program that the shell's own files started can hold
+    // the output open for as long as it runs.
+    let mut buf = Vec::new();
+    let left = || deadline.saturating_duration_since(std::time::Instant::now());
+    while let Ok(part) = reading.recv_timeout(left()) {
+        buf.extend(part);
+    }
     Ok(parse_env_nul(&buf))
 }
 
@@ -1610,10 +1628,38 @@ mod tests {
         assert_eq!(mode(&home), 0o700);
         write_setting(&paths, &["ui", "theme"], SettingValue::Str("dark".into())).unwrap();
         assert_eq!(mode(&paths.config_file()), 0o600, "a new one");
-        std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o600))
+        // One the person opened to others stays as they made it.
+        std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o640))
             .unwrap();
         write_setting(&paths, &["ui", "theme"], SettingValue::Str("dark".into())).unwrap();
-        assert_eq!(mode(&paths.config_file()), 0o600);
+        assert_eq!(mode(&paths.config_file()), 0o640);
+    }
+
+    /// A shell's own files can start a program that never ends and has the
+    /// output open.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_environment_does_not_wait_for_what_the_shell_started() {
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.args(["-c", "sleep 40 & printf 'A=1\\0'"]);
+        let begun = std::time::Instant::now();
+        let env = printed_env(&mut shell, Duration::from_secs(5)).unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(30));
+        assert_eq!(env, [("A".to_owned(), "1".to_owned())].into());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_replaces_one_left_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new");
+        std::fs::write(&file, "left by another, and longer").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&file, b"mine").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

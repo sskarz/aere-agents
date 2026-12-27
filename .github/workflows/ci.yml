@@ -154,9 +154,9 @@ jobs:
         run: zig fetch "git+https://github.com/Vexu/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b"
       - name: Clippy (app and daemon)
         run: cargo clippy -p loft-app -p loftd --all-targets -- -D warnings
-      - name: Test (config, client, daemon end to end)
+      - name: Test (config, client, git, processes, daemon end to end)
         run: |
-          cargo test -p loft-config -p loft-client --lib
+          cargo test -p loft-config -p loft-client -p loft-git -p loft-harness --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p loftd --test e2e
 

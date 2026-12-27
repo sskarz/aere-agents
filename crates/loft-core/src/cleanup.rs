@@ -200,6 +200,8 @@ impl Core {
             let thread = self.load_thread(id)?;
             let _ = self.look_landed(&thread, true).await;
         }
+        // Before the lock: right after a start the login shell is still busy.
+        let env = self.env_async().await;
         let _guard = self.worktree_lock.lock().await;
         let thread = self.load_thread(id)?;
         let ThreadWorkspace::Worktree { path, branch, base } = thread.workspace.clone() else {
@@ -261,7 +263,6 @@ impl Core {
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         let cfg = self.config().worktrees.clone();
-        let env = self.env_async().await;
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""));
         let pr_merged = merged_head(&thread).is_some();
         let (repo, dir, b) = (
@@ -360,6 +361,8 @@ impl Core {
         &self,
         wanted: Vec<WorktreeLeftover>,
     ) -> CoreResult<Response> {
+        // Waits for the login shell, before the lock.
+        self.env_async().await;
         let _guard = self.worktree_lock.lock().await;
         let (mut folders, mut branches, mut kept) = (0, 0, 0);
         for (project, scan) in self.leftover_scans().await? {

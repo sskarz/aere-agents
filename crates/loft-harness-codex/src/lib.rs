@@ -1,5 +1,4 @@
 // Changed for Aere Agents.
-// Changed for Aere Agents.
 //! Codex harness (ADR-0004): one `codex app-server` child per active thread,
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.

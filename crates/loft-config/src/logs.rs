@@ -1,5 +1,7 @@
 //! Log files that stay small: past [`LIMIT`] the file is set aside as
-//! `<name>.1`, over the one set aside before, and a new one begun.
+//! `<name>.1`, over the one set aside before, and a new one begun. (A program
+//! that writes little to a log shared with others can lose lines: it keeps
+//! writing to the file it opened, which others may have set aside twice.)
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -51,6 +53,9 @@ fn append_to(path: &Path) -> io::Result<(File, u64)> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(path)?;
+    // One from before could be read by others.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let len = file.metadata()?.len();
     Ok((file, len))
 }
@@ -88,6 +93,10 @@ mod tests {
             last = format!("line {i:04}\n");
             let log = if i % 3 == 0 { &mut two } else { &mut one };
             log.write_all(last.as_bytes()).unwrap();
+            // What was just begun is never set aside by the other.
+            if let Ok(aside) = std::fs::metadata(dir.path().join("a.log.1")) {
+                assert!(aside.len() >= 100, "line {i}: {}", aside.len());
+            }
         }
         let files: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -122,8 +131,24 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.log");
-        LogFile::open(path.clone()).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0);
+        for _ in 0..2 {
+            LogFile::open(path.clone()).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0);
+            // And one from before that others could read.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_set_aside_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.log");
+        std::fs::create_dir_all(dir.path().join("a.log.1/in-the-way")).unwrap();
+        let mut log = LogFile::with_limit(path.clone(), 100).unwrap();
+        for _ in 0..20 {
+            log.write_all(b"a line of 20 letters").unwrap();
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 400);
     }
 }

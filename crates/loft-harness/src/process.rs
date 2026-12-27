@@ -65,7 +65,9 @@ pub const SIGKILL: i32 = 9;
 /// the program itself is gone and only what it started still runs.
 ///
 /// For a program started in a group of its own (`process_group(0)`), made
-/// from its number before anyone waits for it.
+/// from its number before anyone waits for it. What leaves the group
+/// (`setsid`) isn't found, nor on Windows what the program started in the
+/// instant before this was made.
 pub struct Group {
     pid: u32,
     /// `None` when Windows refused it: then as [`signal_group`] does it.
@@ -92,9 +94,10 @@ impl Group {
     }
 
     /// The program did its work: what it left running may go on.
-    pub fn leave(self) {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    pub fn leave(mut self) {
         #[cfg(windows)]
-        if let Some(job) = &self.job {
+        if let Some(job) = self.job.take() {
             job.let_go();
         }
         self.forget();
@@ -127,6 +130,31 @@ pub fn end_groups() {
     for pid in std::mem::take(&mut *GROUPS.lock().unwrap_or_else(|e| e.into_inner())) {
         signal_group(pid, SIGKILL);
     }
+}
+
+/// What a command prints, or `None` when it takes longer than `limit`: then
+/// it ends with all it started.
+pub async fn output_within(
+    cmd: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    configure_group(cmd);
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let mut output = std::pin::pin!(child.wait_with_output());
+    // After `output`, so dropped before it: while the program still has its
+    // number.
+    let group = pid.map(Group::of);
+    let Ok(output) = tokio::time::timeout(limit, &mut output).await else {
+        return Ok(None);
+    };
+    if let Some(group) = group {
+        group.leave();
+    }
+    output.map(Some)
 }
 
 /// A program started to be asked something, off the async runtime: dropped,
@@ -251,7 +279,8 @@ mod job {
 }
 
 /// Graceful stop: the caller has already closed stdin. Wait `grace`, then
-/// SIGTERM the group, wait `term_grace`, then SIGKILL.
+/// SIGTERM the group, wait `term_grace`, then SIGKILL. An agent that stops by
+/// itself decides what it leaves running (a dev server, say).
 pub async fn stop_child(child: &mut Child, grace: Duration, term_grace: Duration) {
     if tokio::time::timeout(grace, child.wait()).await.is_ok() {
         return;
@@ -302,37 +331,27 @@ impl StderrTail {
 #[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
-    use std::io::Read as _;
+    use std::io::{Read as _, Write as _};
     use std::process::Stdio;
 
-    /// A program that starts another, which holds its output open, and ends
-    /// at once itself: when the output ends, neither runs any more.
-    fn starts_another_and_ends() -> std::process::Command {
+    /// Runs a shell line, which gets its input and output from us.
+    fn shell(unix: &str, windows: &str) -> std::process::Command {
         let mut cmd;
         if cfg!(windows) {
             cmd = std::process::Command::new("cmd");
-            cmd.args(["/C", "start", "/B", "ping", "-n", "600", "127.0.0.1"]);
+            cmd.args(["/C", windows]);
         } else {
             cmd = std::process::Command::new("/bin/sh");
-            cmd.args(["-c", "sleep 600 & echo started"]);
+            cmd.args(["-c", unix]);
         }
-        cmd.stdin(Stdio::null())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         cmd
     }
 
-    /// Waits until something was written, and gives back the rest.
-    fn started(child: &mut Asked) -> std::process::ChildStdout {
-        let mut out = child.stdout.take().unwrap();
-        out.read_exact(&mut [0]).unwrap();
-        // The first program is gone: only its number is left to go by.
-        child.wait().unwrap();
-        out
-    }
-
     /// Whether everything that had the output open ends.
-    fn ends(mut out: std::process::ChildStdout) -> bool {
+    fn ends(mut out: impl std::io::Read + Send + 'static) -> bool {
         let (done, is_done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = out.read_to_end(&mut Vec::new());
@@ -343,29 +362,84 @@ mod tests {
 
     #[test]
     fn what_a_program_started_ends_after_the_program_itself() {
-        let mut child = Asked::spawn(&mut starts_another_and_ends()).unwrap();
-        let out = started(&mut child);
+        // Not before it is told to: on Windows its job is made by then.
+        let mut child = Asked::spawn(&mut shell(
+            "read go; sleep 600 & echo started",
+            "set /p go=& start /B ping -n 600 127.0.0.1",
+        ))
+        .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\r\n").unwrap();
+        let mut out = child.stdout.take().unwrap();
+        out.read_exact(&mut [0]).unwrap();
+        // The first program is gone: only its number is left to go by.
+        child.wait().unwrap();
+        let group = child.id();
         drop(child);
         assert!(ends(out));
+        // Its number can be another program's from now on.
+        assert!(!GROUPS.lock().unwrap().contains(&group));
     }
 
     #[test]
     fn a_program_that_did_its_work_leaves_what_it_started() {
-        let mut child = Asked::spawn(&mut starts_another_and_ends()).unwrap();
-        #[cfg_attr(unix, allow(unused_mut, unused_variables))]
-        let mut out = started(&mut child);
+        // On unix what is left answers; on Windows it goes on line by line.
+        let mut child = Asked::spawn(&mut shell(
+            "read go; exec 3<&0; cat <&3 & echo started",
+            "set /p go=& start /B ping -n 20 127.0.0.1",
+        ))
+        .unwrap();
+        // Held here: waiting for the program would close it.
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\r\n").unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut said = [0; 8];
+        out.read_exact(&mut said).unwrap();
+        child.wait().unwrap();
         let group = child.id();
         child.leave();
         drop(child);
         assert!(!GROUPS.lock().unwrap().contains(&group));
-        // Still there.
-        #[cfg(unix)]
-        {
-            assert!(signal_group(group, 0), "it was ended");
-            signal_group(group, SIGKILL);
+        if cfg!(windows) {
+            out.read_exact(&mut [0; 200]).unwrap();
+        } else {
+            assert_eq!(&said, b"started\n");
+            stdin.write_all(b"still there\n").unwrap();
+            let mut answer = [0; 12];
+            out.read_exact(&mut answer).unwrap();
+            assert_eq!(&answer, b"still there\n");
         }
-        // More than it says at its start: it goes on line by line.
-        #[cfg(windows)]
-        out.read_exact(&mut [0; 200]).unwrap();
+        drop(stdin);
+        assert!(ends(out));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_takes_too_long_ends_with_all_it_started() {
+        let (mut theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Open in the one it starts, too: read to its end when both are gone.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 600 & echo started >&0; wait"])
+            .stdin(std::os::fd::OwnedFd::from(ours));
+        let run = tokio::spawn(async move {
+            let limit = Duration::from_millis(300);
+            output_within(&mut cmd, limit).await.unwrap().is_none()
+        });
+        assert!(run.await.unwrap(), "it ended by itself");
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let mut rest = Vec::new();
+        theirs.read_to_end(&mut rest).expect("something still runs");
+    }
+
+    #[tokio::test]
+    async fn a_command_in_time_gives_what_it_printed() {
+        let mut cmd = Command::from(shell("echo out; exit 3", "echo out& exit 3"));
+        cmd.stdin(Stdio::null());
+        let limit = Duration::from_secs(60);
+        let out = output_within(&mut cmd, limit).await.unwrap().unwrap();
+        assert_eq!(out.stdout.trim_ascii(), b"out");
+        assert_eq!(out.status.code(), Some(3));
     }
 }

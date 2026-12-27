@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-harness-claude"
 description = "Claude Code harness: stream-json + control protocol (ADR-0003)"
@@ -16,6 +17,9 @@ tokio.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
 
 # One build of each dependency whatever the cargo command (.config/hakari.toml).
 [target.'cfg(target_os = "macos")'.dependencies]

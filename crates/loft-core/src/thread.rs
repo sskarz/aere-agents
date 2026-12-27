@@ -1626,43 +1626,41 @@ impl ThreadActor {
         let turn_id = turn.id.clone();
         tokio::spawn(async move {
             let started = std::time::Instant::now();
-            let run = tokio::process::Command::new(&shell)
-                .args([flag, &cmd])
+            let mut run = tokio::process::Command::new(&shell);
+            run.args([flag, &cmd])
                 .current_dir(&cwd)
                 .env_clear()
                 .envs(env.iter())
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output();
-            let (ok, text) =
-                match tokio::time::timeout(std::time::Duration::from_secs(15 * 60), run).await {
-                    Ok(Ok(out)) if out.status.success() => (
-                        true,
-                        format!(
-                            "Worktree set up: `{cmd}` ({:.1}s)",
-                            started.elapsed().as_secs_f64()
-                        ),
+                .stdin(std::process::Stdio::null());
+            let limit = std::time::Duration::from_secs(15 * 60);
+            let (ok, text) = match loft_harness::process::output_within(&mut run, limit).await {
+                Ok(Some(out)) if out.status.success() => (
+                    true,
+                    format!(
+                        "Worktree set up: `{cmd}` ({:.1}s)",
+                        started.elapsed().as_secs_f64()
                     ),
-                    Ok(Ok(out)) => {
-                        let all = format!(
-                            "{}{}",
-                            String::from_utf8_lossy(&out.stdout),
-                            String::from_utf8_lossy(&out.stderr)
-                        );
-                        let tail: Vec<&str> = all.lines().rev().take(12).collect();
-                        let tail: Vec<&str> = tail.into_iter().rev().collect();
-                        (
-                            false,
-                            format!(
-                                "Setup failed ({}): `{cmd}`\n{}",
-                                out.status,
-                                tail.join("\n")
-                            ),
-                        )
-                    }
-                    Ok(Err(err)) => (false, format!("Setup couldn't start: `{cmd}`: {err}")),
-                    Err(_) => (false, format!("Setup timed out after 15 minutes: `{cmd}`")),
-                };
+                ),
+                Ok(Some(out)) => {
+                    let all = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    let tail: Vec<&str> = all.lines().rev().take(12).collect();
+                    let tail: Vec<&str> = tail.into_iter().rev().collect();
+                    (
+                        false,
+                        format!(
+                            "Setup failed ({}): `{cmd}`\n{}",
+                            out.status,
+                            tail.join("\n")
+                        ),
+                    )
+                }
+                Err(err) => (false, format!("Setup couldn't start: `{cmd}`: {err}")),
+                Ok(None) => (false, format!("Setup timed out after 15 minutes: `{cmd}`")),
+            };
             if let Some(tx) = tx.upgrade() {
                 let _ = tx.send(ThreadCmd::SetupDone {
                     turn_id,
