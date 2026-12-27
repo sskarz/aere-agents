@@ -68,8 +68,8 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | Request | |
 |---|---|
 | `enqueue` | Speaks as the person. Only files that the device itself sent go with it |
-| `send_queued` | |
-| `dequeue` | |
+| `send_queued` | Only what the person wrote: the device doesn't show what agents left in line |
+| `dequeue` | The same |
 | `interrupt` | |
 | `respond_request` | A phone: allows once, never for good. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
@@ -81,6 +81,9 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `archive_thread` | |
 | `unarchive_thread` | |
 | `delete_thread` | |
+| `open_coordinator` | For the first message to a project's own chat. From a phone it asks first there, as in every chat a phone begins |
+| `press_card` | On a card in that chat. Only what the card shows all of can be allowed, and never setting up a browser. A yes from there counts once |
+| `set_thread_resolved` | |
 | `rename_project` | |
 | `remove_project` | Its files stay |
 | `probe_harness` | |

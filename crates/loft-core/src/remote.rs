@@ -16,8 +16,8 @@
 
 use crate::{Core, CoreResult, expand_tilde, internal};
 use loft_protocol::{
-    DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus, Request,
-    Response, ThreadId, ToolKind, Topic,
+    CardPress, DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus,
+    Request, Response, ThreadId, ToolKind, Topic,
 };
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -593,7 +593,6 @@ impl Core {
             | Request::CreateChat { .. }
             | Request::CreateThread { .. }
             | Request::OpenCoordinator { .. }
-            | Request::PressCard { .. }
             | Request::SetThreadResolved { .. }
             | Request::Dequeue { .. }
             | Request::MoveQueued { .. }
@@ -698,7 +697,15 @@ impl Core {
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
             }
-            Request::RespondRequest { .. } => Ok(()),
+            Request::PressCard {
+                thread_id,
+                request_id,
+                press: CardPress::AllowOnce,
+                ..
+            } if self.asks_for_a_browser(thread_id, request_id)? => {
+                Err(forbidden("Setting up a browser"))
+            }
+            Request::RespondRequest { .. } | Request::PressCard { .. } => Ok(()),
             // Which program runs here, and downloading one.
             Request::BrowserApp { .. } => Err(forbidden("Setting up a browser")),
 

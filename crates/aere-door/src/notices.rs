@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
-use crate::seen::{Doubts, Search, Seen, Sightings, instance};
+use crate::seen::{Search, Seen, Sightings, Tried, instance};
 
 pub(crate) const SERVICE: &str = "_aere-direct._tcp.local";
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
@@ -200,21 +200,21 @@ pub(crate) struct Notices {
 }
 
 impl Notices {
-    pub fn say(notice: Notice, doubts: Doubts) -> io::Result<Self> {
+    pub fn say(notice: Notice, tried: Tried) -> io::Result<Self> {
         // On Linux what comes for this machine alone goes to one of those who have the port: to the system's own, then.
         let own = match cfg!(target_os = "linux") {
             true => GROUP,
             false => Ipv4Addr::UNSPECIFIED,
         };
         let socket = open((own, PORT).into())?;
-        Ok(Self::say_on(socket, (GROUP, PORT).into(), notice, doubts))
+        Ok(Self::say_on(socket, (GROUP, PORT).into(), notice, tried))
     }
 
-    fn say_on(socket: UdpSocket, to: SocketAddr, notice: Notice, doubts: Doubts) -> Self {
+    fn say_on(socket: UdpSocket, to: SocketAddr, notice: Notice, tried: Tried) -> Self {
         let (notice, changes) = watch::channel(notice);
         let (search, searches) = watch::channel(Search::default());
         let (sees, seen) = watch::channel(Vec::new());
-        let task = tokio::spawn(run(Line { socket, to }, changes, searches, sees, doubts));
+        let task = tokio::spawn(run(Line { socket, to }, changes, searches, sees, tried));
         Self {
             notice,
             search,
@@ -327,7 +327,7 @@ async fn run(
     mut changes: watch::Receiver<Notice>,
     mut searches: watch::Receiver<Search>,
     sees: watch::Sender<Vec<Seen>>,
-    doubts: Doubts,
+    tried: Tried,
 ) {
     let mut notice = changes.borrow_and_update().clone();
     line.say(&notice, &notice.places, LIFETIME).await;
@@ -336,7 +336,7 @@ async fn run(
     let mut answered = Answered::default();
     let mut packet = [0; MAX_QUESTION];
     let mut search = Search::default();
-    let mut sightings = Sightings::new(doubts);
+    let mut sightings = Sightings::new(tried);
     // When to ask, and how long to wait after that.
     let mut asks: Option<(Instant, Duration)> = None;
     loop {
@@ -596,7 +596,7 @@ mod tests {
             socket,
             hear.local_addr().expect("a port"),
             notice(),
-            Doubts::default(),
+            Tried::default(),
         );
         let mut packet = [0; 2_000];
         let next = async |packet: &mut [u8; 2_000]| {
@@ -639,7 +639,7 @@ mod tests {
             socket,
             hear.local_addr().expect("a port"),
             notice(),
-            Doubts::default(),
+            Tried::default(),
         );
         let mut seen = notices.seen();
         let sign = "fedcba9876543210".to_owned();

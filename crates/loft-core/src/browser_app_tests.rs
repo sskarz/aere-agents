@@ -627,6 +627,16 @@ async fn nobody_elsewhere_sets_one_up() {
             let err = lab.core.handle_device(answer(yes), received).await;
             assert_eq!(err.unwrap_err().code, ErrorCode::Forbidden);
         }
+        let on_a_card = Request::PressCard {
+            project_id: lab.core.load_thread(&lab.thread).unwrap().project_id,
+            thread_id: lab.thread.clone(),
+            request_id: card.id.clone(),
+            press: loft_protocol::CardPress::AllowOnce,
+        };
+        let err = lab.core.handle_remote(on_a_card.clone(), &everything).await;
+        assert_eq!(err.unwrap_err().code, ErrorCode::Forbidden);
+        let err = lab.core.handle_device(on_a_card, received).await;
+        assert_eq!(err.unwrap_err().code, ErrorCode::Forbidden);
         assert_eq!(lab.cards().len(), 1);
         let no = answer(DecisionKind::Deny);
         lab.core.handle_device(no, received).await.unwrap();

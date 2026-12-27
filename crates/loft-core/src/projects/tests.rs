@@ -68,6 +68,8 @@ fn a_card_says_all_or_that_there_is_more() {
         json!({ "tool": "look", "input": { "description": "rm" } }),
         json!({ "tool": "look", "input": {}, "decision_reason": "rm" }),
         json!({ "input": { "command": "rm" } }),
+        // A yes to it begins the download, which only the chat's own card does.
+        json!({ "decision_reason": "why", "ask": "Set up a browser?", "sets_up_browser": true }),
     ] {
         assert_eq!(shows(detail.clone()), more, "{detail}");
     }

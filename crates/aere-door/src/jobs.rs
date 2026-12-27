@@ -8,13 +8,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use aere_secure::Now;
-use aere_wire::{FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST};
+use aere_wire::{
+    Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP,
+};
 use loft_protocol::{
-    ErrorBody, ErrorCode, HarnessId, ItemBody, ModeInfo, ModelInfo, PermissionMode, ProjectId,
-    Request, Response, Snapshot, Thread, ThreadId, ThreadStatus, Topic, TurnStatus,
+    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ModeInfo, ModelInfo, PermissionMode,
+    ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
+    ThreadStatus, Topic, TurnStatus,
 };
 
 use crate::agents::{self, Agent, MODE, OWN};
+use crate::asks::NOT_WAITING;
+use crate::chat::{self, engine_id};
 use crate::engine::{Engine, Made, NewChat};
 use crate::files::{self, Files, NOT_THERE};
 use crate::folders;
@@ -27,6 +32,13 @@ pub(crate) const NO_PROJECT: &str = "This project is archived, or was removed.";
 const CANT_TAKE: &str = "This chat can't take a message right now.";
 pub(crate) const CANT_DO: &str = "That couldn\u{2019}t be done on that machine.";
 pub(crate) const NO_AGENT: &str = "No agent is ready on that machine. Set one up there first.";
+const CANT_START: &str = "The chat couldn't be started on that machine.";
+const AT_WORK: &str = "It\u{2019}s still working. Stop it first.";
+const MESSAGE_WAITS: &str = "A message still waits there. Send or remove it first.";
+const CANT_THAT_WAY: &str =
+    "That question can't be answered that way from here. Open its thread and answer it there.";
+const CANT_ANSWER_HERE: &str =
+    "That question can't be answered from here right now. Open its thread and answer it there.";
 const LOOK_TIME: Duration = Duration::from_secs(6);
 const USED_TIME: Duration = Duration::from_secs(1);
 /// Of the folders used last, those that are looked at. Some may be gone.
@@ -102,6 +114,176 @@ pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Messa
     }
     message.received().are_done(&message.device, &message.files);
     None
+}
+
+/// To the project's own chat, which is made if there is none yet.
+pub(crate) async fn send_to_coordinator(
+    engine: Arc<dyn Engine>,
+    project_id: ProjectId,
+    harness: HarnessId,
+    is_phone: bool,
+    message: Message,
+) -> Problem {
+    if !message.has_all() {
+        return Some(NOT_THERE.into());
+    }
+    let open = Request::OpenCoordinator {
+        project_id,
+        harness,
+    };
+    let thread = match engine.ask(open).await {
+        Ok(Response::Thread { thread }) => thread,
+        Ok(_) => return Some(CANT_DO.into()),
+        Err(error) => return Some(why(&error, CANT_START)),
+    };
+    // As with every other chat that a phone begins.
+    if is_phone && !thread.is_started() {
+        // Its mode is the usual one, or was picked here already. As it is by itself, the agent may never ask.
+        let is_usual = || engine.usual_mode(&thread.harness).is_none();
+        let never_asks = match thread.permission_mode {
+            None => !is_usual(),
+            Some(mode) => {
+                mode == PermissionMode::FullAccess || thread.mode_unsure && !thread.mode_open
+            }
+        };
+        let ask_first = agents::level_value(PermissionMode::AskAll);
+        if never_asks
+            && let Some(request) = agents::set(&thread, MODE, &ask_first)
+            && let Err(error) = engine.ask(request).await
+        {
+            return Some(why(&error, CANT_START));
+        }
+    }
+    send(engine, thread, message).await
+}
+
+/// A thread of a project is done, or isn't after all.
+pub(crate) async fn resolve(engine: Arc<dyn Engine>, thread: Thread, resolved: bool) -> Problem {
+    let thread_id = thread.id.clone();
+    let mut requests = Vec::new();
+    if !resolved && thread.status == ThreadStatus::Archived {
+        let thread_id = thread_id.clone();
+        requests.push(Request::UnarchiveThread { thread_id });
+    }
+    if resolved != thread.is_resolved() {
+        requests.push(Request::SetThreadResolved {
+            thread_id,
+            resolved,
+        });
+    }
+    for request in requests {
+        match engine.ask(request).await {
+            Err(error) if error.code == ErrorCode::Conflict => {
+                let is_idle = thread.status == ThreadStatus::Idle && !thread.is_waiting();
+                let is_idle = is_idle || thread.status == ThreadStatus::Error;
+                return Some(if is_idle { MESSAGE_WAITS } else { AT_WORK }.into());
+            }
+            Err(error) => return Some(why(&error, CANT_DO)),
+            Ok(_) => {}
+        }
+    }
+    None
+}
+
+/// A button on one of the cards in `chat`, or words typed into it. `known`: the card, where the chat is held here.
+pub(crate) async fn press_card(
+    engine: Arc<dyn Engine>,
+    chat: Thread,
+    card: Id,
+    known: Option<Card>,
+    action: Option<String>,
+    words: Vec<String>,
+) -> Problem {
+    let card = match known {
+        Some(card) => Some(card),
+        None => match engine.look(Topic::Thread(chat.id.clone())).await {
+            Ok(Snapshot::Thread { items, .. }) => chat::card(items.iter().rev(), card),
+            _ => None,
+        },
+    };
+    let Some(card) = card else {
+        return Some(GONE.into());
+    };
+    let (thread, request, press, otherwise) = match card.kind {
+        CardKind::Permission {
+            thread,
+            request,
+            answer: None,
+            ..
+        } => {
+            let press = match action.as_deref() {
+                Some("allowOnce") => Some(CardPress::AllowOnce),
+                Some("deny") => Some(CardPress::Deny),
+                _ => None,
+            };
+            (thread, request, press, CANT_THAT_WAY)
+        }
+        CardKind::Question {
+            thread,
+            request,
+            question,
+            answer: None,
+            ..
+        } => {
+            let press = answer_on_card(&question, action.as_deref(), &words);
+            (thread, request, press, CANT_ANSWER_HERE)
+        }
+        CardKind::Permission { .. } | CardKind::Question { .. } => {
+            return Some(NOT_WAITING.into());
+        }
+        // The engine makes no plans to press.
+        CardKind::Plan { .. } => return Some(CANT_DO.into()),
+        // The others are only looked at.
+        _ => return None,
+    };
+    let Some(press) = press.filter(|_| chat.is_coordinator()) else {
+        return Some(otherwise.into());
+    };
+    let thread_id = ThreadId(engine_id(thread));
+    let request_id = RequestId(request.to_lowercase());
+    let request = Request::PressCard {
+        project_id: chat.project_id,
+        thread_id: thread_id.clone(),
+        request_id: request_id.clone(),
+        press,
+    };
+    let error = engine.ask(request).await.err()?;
+    // Somebody was faster, or it can't be answered on its card.
+    let is_answered = error.code == ErrorCode::Conflict
+        && match engine.look(Topic::Thread(thread_id)).await {
+            Ok(Snapshot::Thread { requests, .. }) => !requests
+                .iter()
+                .any(|one| one.id == request_id && one.status == RequestStatus::Open),
+            _ => true,
+        };
+    Some(if is_answered { NOT_WAITING } else { otherwise }.into())
+}
+
+fn answer_on_card(
+    question: &Question,
+    action: Option<&str>,
+    words: &[String],
+) -> Option<CardPress> {
+    match action {
+        Some(SKIP) => return Some(CardPress::Skip),
+        Some(action) => {
+            let picked = action.strip_prefix("choice.")?.parse().ok()?;
+            let picked = vec![picked];
+            return Some(CardPress::Choices { picked });
+        }
+        None => {}
+    }
+    // Several choices come back as the words that were shown.
+    let place = |word: &String| question.options.iter().position(|it| it.label == *word);
+    let picked: Option<Vec<_>> = words.iter().map(place).collect();
+    match picked {
+        _ if words.is_empty() => None,
+        Some(picked) => Some(CardPress::Choices { picked }),
+        None => {
+            let text = words.join(", ");
+            Some(CardPress::Words { text })
+        }
+    }
 }
 
 /// After a turn that was stopped or failed the messages in line wait for the person. They wrote another one: now theirs go. What an
@@ -220,7 +402,7 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     let thread = match engine.new_chat(new).await {
         Ok(Made::New(thread)) => thread,
         Ok(Made::There(thread)) => return begun(engine, thread, start.message).await,
-        Err(error) => return Some(why(&error, "The chat couldn't be started on that machine.")),
+        Err(error) => return Some(why(&error, CANT_START)),
     };
     let mut requests = Vec::new();
     if let Some(worktree) = start.own_copy {

@@ -3,7 +3,8 @@ use super::*;
 use loft_config::Paths;
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{
-    DecisionKind, ItemBody, PermissionMode, RequestStatus, Snapshot, ThreadWorkspace,
+    DecisionKind, ItemBody, MessageFrom, PermissionMode, QueuedMessage, RequestStatus, Snapshot,
+    ThreadWorkspace,
 };
 use std::time::Duration;
 
@@ -3140,6 +3141,42 @@ async fn queued_messages_go_one_per_completed_turn_in_their_order() {
         ["slow one two three four five six", "third", "second"]
     );
     assert!(queue_of(&f.core, &thread.id).is_empty());
+}
+
+/// A phone or another machine shows only what the person wrote.
+#[tokio::test]
+async fn what_an_agent_left_in_line_is_not_a_devices_to_send() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let waits = |id, from| QueuedMessage {
+        id,
+        text: "Push it".into(),
+        attachments: vec![],
+        queued_at_ms: 1,
+        from,
+        most: None,
+        is_held: false,
+    };
+    let queue = vec![waits(1, Some(MessageFrom::Coordinator)), waits(2, None)];
+    let thread_id = thread.id.clone();
+    let queued = Event::QueueUpdated { thread_id, queue };
+    f.core.commit(vec![queued]).unwrap();
+    let send = |id| Request::SendQueued {
+        thread_id: thread.id.clone(),
+        id,
+    };
+    let remove = |id| Request::Dequeue {
+        thread_id: thread.id.clone(),
+        id,
+    };
+    for request in [send(1), remove(1)] {
+        let no = f.core.handle_device(request, f._dir.path()).await;
+        assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden);
+    }
+    let theirs = f.core.handle_device(remove(2), f._dir.path()).await;
+    theirs.unwrap();
+    let left: Vec<u64> = queue_of(&f.core, &thread.id).iter().map(|m| m.id).collect();
+    assert_eq!(left, [1]);
 }
 
 #[tokio::test]

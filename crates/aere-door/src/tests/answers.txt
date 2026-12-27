@@ -3,7 +3,7 @@ watch: chat, 0 entries // Mac: RemoteHostConnection.swift, take .watch
 unwatch: // Mac: RemoteHostConnection.swift, take .unwatch
 seen: // Mac: RemoteHostConnection.swift, take .seen
 send: p1 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000001","text":"Hi / \"you\"","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}]} // Mac: RemoteHostActions.swift, send
-send: p1: Projects have no coordinator on that machine yet. Start a thread in it instead. // Ours: no coordinators until piece 12 (the Mac writes to the project's own)
+send: p1 done | {"op":"open_coordinator","project_id":"ab12cd34-0000-4000-8000-000000000002","harness":"claude"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000003","text":"Hi"} // Mac: RemoteHostActions.swift, writeToCoordinator
 stop: p2 done | {"op":"interrupt","thread_id":"ab12cd34-0000-4000-8000-000000000001"} // Mac: RemoteHostActions.swift, perform .stop
 answer: p3: That question was already answered, or the agent moved on. // Mac: RemoteHostActions.swift, perform .answer
 answer: p3 done | {"op":"respond_request","thread_id":"ab12cd34-0000-4000-8000-000000000001","request_id":"ask-1","decision":"allow_once","reply":{"answers":[{"id":"q","answers":["a","b"]}]}} // Mac: RemoteHostActions.swift, perform .answer
@@ -50,8 +50,8 @@ project: p20: That machine can't do that. // Ours: no settings of a project unti
 project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
 project: p20: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, changeFromPhone .lookForAgents
 edit: p21 done | {"op":"rename_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001","title":"New"} // Mac: RemoteHostEdits.swift, make .rename
-edit: p21 done | {"op":"archive_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001","force":false} // Mac: RemoteHostEdits.swift, make .resolve
-edit: p21 done | {"op":"unarchive_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001"} // Mac: RemoteHostEdits.swift, make .reopen
+edit: p21 done | {"op":"set_thread_resolved","thread_id":"ab12cd34-0000-4000-8000-000000000001","resolved":true} // Mac: RemoteHostEdits.swift, make .resolve
+edit: p21 done | {"op":"set_thread_resolved","thread_id":"ab12cd34-0000-4000-8000-000000000001","resolved":false} // Mac: RemoteHostEdits.swift, make .reopen
 edit: p21: A thread is resolved or deleted, not closed. // Mac: RemoteHostEdits.swift, make .close
 edit: p21 done | {"op":"delete_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001"} // Mac: RemoteHostEdits.swift, make .delete
 edit: p21: There’s nothing new on that thread’s branch to bring in. // Mac: RemoteHostEdits.swift, make .bringIn, with nothing to bring in

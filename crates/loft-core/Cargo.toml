@@ -61,6 +61,7 @@ prost = { version = "0.14", default-features = false, features = ["derive", "std
 loft-store = { workspace = true, features = ["test-support"] }
 # The zip file a browser comes in (browser_app_tests.rs).
 zip.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # The headless browser's DevTools pipes, on its fds 3 and 4 (pages/cdp.rs).

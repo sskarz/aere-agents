@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use aere_wire::{Id, Project as WireProject, Thread as WireThread};
 use loft_protocol::{
-    Event, EventEnvelope, ItemBody, ItemStatus, Project, ProjectId, Snapshot, Thread, ThreadId,
-    ThreadStatus,
+    Event, EventEnvelope, ItemBody, ItemStatus, Project, ProjectId, RuntimeRequest, Snapshot,
+    Thread, ThreadId, ThreadStatus,
 };
 
 use crate::asks::Asks;
@@ -34,8 +34,9 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    /// Everything anew. What was seen and said stays, and so do answers to some of several questions.
-    pub fn load(&mut self, snapshot: Snapshot, engine: &dyn Engine) {
+    /// Everything anew. What was seen and said stays, and so do answers to some of several questions. `open` was asked for after the
+    /// snapshot was made: what changed in between comes once more.
+    pub fn load(&mut self, snapshot: Snapshot, open: Vec<RuntimeRequest>, engine: &dyn Engine) {
         let Snapshot::Workspace {
             seq,
             projects,
@@ -57,16 +58,7 @@ impl Work {
             .collect();
         self.words.retain(|id, _| self.threads.contains_key(id));
         self.unseen.retain(|id| self.threads.contains_key(id));
-        let threads = &self.threads;
-        let waits = |thread: &Thread| thread.status == ThreadStatus::WaitingApproval;
-        self.asks.keep(|id| threads.get(id).is_some_and(waits));
-    }
-
-    /// Those with a question that hasn't been heard yet.
-    pub fn waiting(&self) -> Vec<ThreadId> {
-        let waits = |thread: &&Thread| thread.status == ThreadStatus::WaitingApproval;
-        let threads = self.threads.values().filter(waits);
-        threads.map(|thread| thread.id.clone()).collect()
+        self.asks.load(open);
     }
 
     /// Returns whether the list may look different. `is_watched`: a device shows that chat now.
@@ -145,6 +137,12 @@ impl Work {
         }
     }
 
+    /// `None`: nobody has opened it yet.
+    pub fn coordinator(&self, project: &ProjectId) -> Option<&Thread> {
+        let mut threads = self.threads.values();
+        threads.find(|thread| thread.is_coordinator() && thread.project_id == *project)
+    }
+
     pub fn is_plain(&self, thread: &Thread) -> bool {
         self.chats.as_ref() == Some(&thread.project_id)
     }
@@ -188,6 +186,10 @@ impl Work {
         let projects = self.shown_projects().map(|project| {
             let mut threads = of(&project.id);
             threads.sort_by(|a, b| (a.created_at_ms, &a.id).cmp(&(b.created_at_ms, &b.id)));
+            let coordinator = threads.iter().find(|thread| thread.is_coordinator());
+            let coordinator = coordinator.map(|thread| self.row(thread));
+            threads.retain(|thread| !thread.is_coordinator());
+            let is_resolved = |thread: &&Thread| self.is_resolved(thread);
             let (resolved, open): (Vec<_>, Vec<_>) = threads.into_iter().partition(is_resolved);
             let resolved = &resolved[resolved.len().saturating_sub(MAX_RESOLVED)..];
             let threads: Vec<_> = open
@@ -195,6 +197,7 @@ impl Work {
                 .chain(resolved)
                 .map(|one| self.row(one))
                 .collect();
+            let rows = threads.iter().chain(&coordinator);
             let folder = one_line(folder_name(&project.root_path), 100);
             WireProject {
                 id: wire_id(project.id.as_str()),
@@ -202,8 +205,8 @@ impl Work {
                 icon: None,
                 folder_line: folder,
                 profile: None,
-                needs_you: threads.iter().filter(|row| row.group == "needsYou").count() as i64,
-                coordinator: None,
+                needs_you: rows.filter(|row| row.group == "needsYou").count() as i64,
+                coordinator,
                 threads,
                 thread_models: None,
                 is_muted: None,
@@ -213,7 +216,7 @@ impl Work {
         let mut chats = self.chats.as_ref().map(of).unwrap_or_default();
         // The newest first.
         chats.sort_by(|a, b| (b.updated_at_ms, &b.id).cmp(&(a.updated_at_ms, &a.id)));
-        chats.retain(|chat| !is_resolved(chat));
+        chats.retain(|chat| !self.is_resolved(chat));
         chats.truncate(MAX_CHATS);
         (
             projects,
@@ -221,12 +224,21 @@ impl Work {
         )
     }
 
+    /// With a question open it waits for the person, whatever it said before.
+    fn is_resolved(&self, thread: &Thread) -> bool {
+        thread.status == ThreadStatus::Archived
+            || thread.is_resolved() && self.asks.of(&thread.id).is_empty()
+    }
+
     fn row(&self, thread: &Thread) -> WireThread {
         let ask = self.asks.of(&thread.id).first();
-        let is_unseen = self.is_unseen(&thread.id);
+        // The coordinator's chat is the project's own: it is never one to look through.
+        let is_unseen = self.is_unseen(&thread.id) && !thread.is_coordinator();
         let said = self.words.get(&thread.id).cloned();
         let (group, line) = if let Some(ask) = ask {
             ("needsYou", format!("Needs you \u{00B7} {}", ask.words()))
+        } else if self.is_resolved(thread) {
+            ("resolved", "Resolved".into())
         } else {
             match thread.status {
                 ThreadStatus::WaitingApproval => ("needsYou", "Needs you".to_owned()),
@@ -235,11 +247,10 @@ impl Work {
                 }
                 ThreadStatus::Error => ("needsYou", "It stopped with a problem".into()),
                 ThreadStatus::Running => ("working", "Working\u{2026}".into()),
-                ThreadStatus::Archived => ("resolved", "Resolved".into()),
                 ThreadStatus::Idle if thread.is_waiting() => {
                     ("working", "Working in the background\u{2026}".into())
                 }
-                ThreadStatus::Idle => {
+                ThreadStatus::Idle | ThreadStatus::Archived => {
                     let group = if is_unseen { "review" } else { "idle" };
                     (group, said.unwrap_or_else(|| ASLEEP.into()))
                 }
@@ -249,7 +260,7 @@ impl Work {
         let pull = thread.pull_request.as_ref().map(|pull| pull.url.clone());
         WireThread {
             id,
-            label: None,
+            label: thread.number().map(|number| format!("t{number}")),
             title: title(thread),
             agent: thread.harness.to_string(),
             agent_name: agent_name(thread.harness.as_str()),
@@ -268,10 +279,6 @@ impl Work {
 /// A thread that somebody only opened, with nothing said in it yet, is that window's own.
 fn is_begun(thread: &Thread) -> bool {
     thread.is_started() || !matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Archived)
-}
-
-fn is_resolved(thread: &&Thread) -> bool {
-    thread.status == ThreadStatus::Archived
 }
 
 fn folder_name(path: &str) -> &str {

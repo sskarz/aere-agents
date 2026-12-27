@@ -355,17 +355,12 @@ pub(crate) fn delivered(from: Option<&MessageFrom>, text: &str) -> String {
 
 // MARK: Questions that don't hold up a turn
 
-const ASKED_WITH: &str = "asked_with";
-const ASK_PERSON: &str = "ask_person";
-
-/// Asked with our `ask_person`: it outlives its turn, and restarts.
 pub(crate) fn is_ask_person(request: &RuntimeRequest) -> bool {
-    request.kind == RequestKind::Question
-        && request.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON)
+    request.is_ask_person()
 }
 
 pub(crate) fn ask_person_detail(question: &Question) -> serde_json::Value {
-    serde_json::json!({ "questions": [question], ASKED_WITH: ASK_PERSON })
+    serde_json::json!({ "questions": [question], loft_protocol::ASKED_WITH: loft_protocol::ASK_PERSON })
 }
 
 /// The person's answer, for the agent.

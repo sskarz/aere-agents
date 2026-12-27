@@ -13,7 +13,7 @@ use loft_config::Paths;
 use loft_core::{BusMsg, Core};
 use loft_protocol::{
     DoorStatus, ErrorBody, ErrorCode, HarnessId, PermissionMode, Project, ProjectId, Request,
-    Response, ServerMsg, Snapshot, Topic,
+    Response, RuntimeRequest, ServerMsg, Snapshot, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -165,6 +165,10 @@ impl Engine for OnCore {
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>> {
         std::future::ready(self.core.device_look(&topic)).boxed()
+    }
+
+    fn open_requests(&self) -> BoxFuture<'_, Result<Vec<RuntimeRequest>, ErrorBody>> {
+        std::future::ready(self.core.open_requests()).boxed()
     }
 
     fn follow(&self) -> BoxStream<'static, Change> {

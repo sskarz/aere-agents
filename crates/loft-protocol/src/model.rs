@@ -1148,10 +1148,20 @@ pub struct RuntimeRequest {
 /// Agents' own requests have nothing of theirs at this level.
 pub const SETS_UP_BROWSER: &str = "sets_up_browser";
 
+/// The same for a question an agent asked with our `ask_person`.
+pub const ASKED_WITH: &str = "asked_with";
+pub const ASK_PERSON: &str = "ask_person";
+
 impl RuntimeRequest {
     /// Whether a yes to it sets up a browser.
     pub fn sets_up_a_browser(&self) -> bool {
         self.detail.get(SETS_UP_BROWSER).is_some()
+    }
+
+    /// Asked with our `ask_person`: it outlives its turn, and restarts.
+    pub fn is_ask_person(&self) -> bool {
+        self.kind == RequestKind::Question
+            && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON)
     }
 
     /// A question request's questions (`detail.questions`).
