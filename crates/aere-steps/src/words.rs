@@ -57,6 +57,12 @@ pub struct Words {
 const NAME: usize = 160;
 /// The longest search.
 const QUERY: usize = 60;
+/// So much of what an agent sends is looked at, in bytes.
+const LOOKED_AT: usize = 4096;
+
+pub(crate) fn beginning(text: &str) -> &str {
+    &text[..text.floor_char_boundary(LOOKED_AT)]
+}
 
 /// `verb`: as it stands on the line ("Reading").
 pub(crate) fn say(verb: &'static str, rest: impl Into<String>, group: Group) -> Words {
@@ -86,10 +92,10 @@ pub fn words(step: Step) -> Words {
     let input = |keys: &[&str]| {
         (keys.iter())
             .filter_map(|key| step.input.get(*key)?.as_str())
-            .map(|text| one_line(text, NAME))
+            .map(|text| one_line(text, LOOKED_AT))
             .find(|text| !text.is_empty())
     };
-    let title = one_line(step.title, NAME);
+    let title = one_line(step.title, LOOKED_AT);
     // What the title says besides the tool's name.
     let named = Some(&title)
         .filter(|title| !title.is_empty() && !title.eq_ignore_ascii_case(step.tool))
@@ -206,7 +212,7 @@ fn web(step: &Step, input: impl Fn(&[&str]) -> Option<String>, named: Option<Str
     }
 }
 
-/// `mcp__linear__list_issues`: "Using list issues". The engine's own tools say what they do: "Listing threads".
+/// `mcp__linear__list_issues`: "Using linear: list issues". The engine's own tools say what they do: "Listing threads".
 fn mcp(tool: &str) -> Words {
     let name = tool.strip_prefix("mcp__").unwrap_or(tool);
     let (server, tool) = name.split_once("__").unwrap_or(("", name));
@@ -226,13 +232,19 @@ fn mcp(tool: &str) -> Words {
             return own;
         }
     }
-    say("Using", words, Group::Tool)
+    let named = if server.is_empty() {
+        words
+    } else {
+        one_line(&format!("{server}: {words}"), NAME)
+    };
+    say("Using", named, Group::Tool)
 }
 
 /// Code that calls one tool reads as that tool ("Using linear: list issues"), other code as a script.
 fn script(code: &str) -> Words {
     let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let mut called: Option<String> = None;
+    let code = beginning(code);
     for (at, _) in code.match_indices("tools.") {
         if code[..at].ends_with(is_name) {
             continue;
@@ -263,7 +275,7 @@ fn script(code: &str) -> Words {
 /// The agent's own sentence ("Show working tree status"): its first word as something that goes on, when it is a verb Aere knows. Else there is no
 /// verb, and the sentence is as it was.
 pub(crate) fn described(sentence: &str, group: Group) -> Words {
-    let sentence = without_addresses(sentence);
+    let sentence = one_line(&without_addresses(sentence), NAME);
     let (first, rest) = sentence.split_once(' ').unwrap_or((&sentence, ""));
     match going_on(first) {
         Some(verb) => Words {
@@ -340,9 +352,7 @@ pub(crate) fn one_line(text: &str, limit: usize) -> String {
     let mut length = 0;
     // (A command may be megabytes long.)
     for c in text.chars().take(limit * 8) {
-        // They turn the letters after them around, or show nothing.
-        if matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        {
+        if is_hidden(c) {
             continue;
         }
         let is_gap = c.is_whitespace() || c.is_control();
@@ -361,14 +371,21 @@ pub(crate) fn one_line(text: &str, limit: usize) -> String {
     line
 }
 
+/// It turns the letters after it around, or shows nothing.
+fn is_hidden(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e01ef}')
+}
+
 pub(crate) fn quoted(text: &str) -> String {
     format!("“{}”", one_line(&without_addresses(text), QUERY))
 }
 
 /// "/a/b/File.swift": "File.swift".
 pub(crate) fn last_part(path: &str) -> String {
-    if let Some(page) = page(path) {
-        return page;
+    if path.contains("://") {
+        return page(path).unwrap_or_else(|| "a page".to_owned());
     }
     let is_slash = |c| c == '/' || c == '\\';
     let name = path.trim_end_matches(is_slash).rsplit(is_slash).next();
@@ -379,15 +396,17 @@ pub(crate) fn last_part(path: &str) -> String {
 /// "?" or "#", and a long part of letters and digits.
 pub(crate) fn page(address: &str) -> Option<String> {
     let (scheme, rest) = address.split_once("://")?;
-    if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric()) {
+    let is_scheme = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    if scheme.is_empty() || !scheme.chars().all(is_scheme) {
         return None;
     }
-    let rest = rest.split(['?', '#']).next()?;
+    let rest = rest.split(['?', '#', ';']).next()?;
     let (site, path) = rest.split_once('/').unwrap_or((rest, ""));
     let site = site.rsplit('@').next()?;
     let host = site.split_once(':').map_or(site, |(host, _)| host);
     let host = host.strip_prefix("www.").unwrap_or(host);
-    if host.is_empty() {
+    // (A longer one is no site: a password whose "@" was cut off.)
+    if host.is_empty() || host.len() > 253 {
         return None;
     }
     let may_be_key = |part: &str| {

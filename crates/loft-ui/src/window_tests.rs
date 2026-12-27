@@ -707,9 +707,10 @@ fn steps(app: &mut Shown, name: &str, item: &str, status: &str, body: Value) {
     state.update(app.cx, |state, cx| {
         let model = state.model.as_ref().unwrap();
         let (turn, ordinal) = (model.turns.last().unwrap().id.clone(), model.items.len());
+        let now = state.engine_ms(cx);
         let item = json!({
             "id": item, "thread_id": name, "turn_id": turn, "ordinal": ordinal, "status": status, "body": body,
-            "updated_at_ms": crate::items::now_ms(), "started_at_ms": crate::items::now_ms(),
+            "updated_at_ms": now, "started_at_ms": now,
         });
         let event = json!({
             "seq": model.seq + 1, "thread_id": name, "at_ms": 0,
@@ -778,6 +779,36 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
     press(&mut app);
     assert_eq!(rows(&app), "line 2");
 
+    // Its sentence stays a moment, and nothing but time takes it away.
+    app.waits(1_250);
+    assert_eq!(says(&app), "Reading a.rs");
+    app.waits(100);
+    assert_eq!(says(&app), "Working");
+    // A search finds a step behind the line, too.
+    let row_of = |app: &Shown, item: &str| {
+        app.state("chat").read_with(app.cx, |state, _| {
+            let row = state.row_of_item(&ItemId(item.to_owned())).unwrap();
+            state.rows[row].clone()
+        })
+    };
+    assert!(matches!(row_of(&app, "a"), Row::Work { .. }));
+
+    // While it asks there is no line, and nothing looks at one.
+    app.asks("chat", "r");
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    assert_eq!(rows(&app), "fold 2");
+    app.state("chat").read_with(app.cx, |state, _| {
+        assert!(state.ticker.is_none() && state.now_line.shown().is_none());
+    });
+    app.hears("chat", "r");
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    assert_eq!(
+        (says(&app).as_str(), rows(&app).as_str()),
+        ("Working", "line 2")
+    );
+
     // Words of the agent's fold what is above them, and it goes on under them.
     let words = json!({ "kind": "assistant_message", "text": "Now the other." });
     steps(&mut app, "chat", "w", "completed", words);
@@ -790,6 +821,16 @@ fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContex
             .count()
     });
     assert_eq!(folds, 1);
+    assert!(matches!(row_of(&app, "a"), Row::WorkRollup { .. }));
+    // Opened, the step has its own row there.
+    app.state("chat").update(app.cx, |state, cx| {
+        let fold = state.rows.iter().find_map(|row| match row {
+            Row::WorkRollup { key, .. } => Some(key.clone()),
+            _ => None,
+        });
+        state.toggle_rollup(fold.unwrap(), cx);
+    });
+    assert!(matches!(row_of(&app, "a"), Row::WorkStep { .. }));
 
     // When the turn is over the line is, too, and nothing looks at it again.
     app.ends("chat");

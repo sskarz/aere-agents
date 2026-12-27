@@ -1,4 +1,5 @@
-use crate::{Kind, Step, words};
+use crate::words::{Group, last_part, one_line, page, quoted, several};
+use crate::{Kind, Step, Words, words};
 use serde_json::{Value, json};
 
 fn said(kind: Kind, tool: &str, title: &str, input: Value) -> String {
@@ -8,14 +9,17 @@ fn said(kind: Kind, tool: &str, title: &str, input: Value) -> String {
         title,
         input: &input,
     });
-    let parts = [&*words.verb, words.link, &words.rest];
-    let mut said: String = (parts.into_iter().filter(|part| !part.is_empty()))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut said = whole(&words);
     if words.is_vague {
         said.push('?');
     }
     said
+}
+
+fn whole(words: &Words) -> String {
+    let parts = [&*words.verb, words.link, &words.rest];
+    let parts = parts.into_iter().filter(|part| !part.is_empty());
+    parts.collect::<Vec<_>>().join(" ")
 }
 
 fn shell(line: &str) -> String {
@@ -109,7 +113,7 @@ fn a_step_of_every_kind_and_agent() {
             "mcp__linear__list_issues",
             "mcp__linear__list_issues",
             none(),
-            "Using list issues",
+            "Using linear: list issues",
         ),
         // Codex.
         (
@@ -220,6 +224,41 @@ fn a_step_of_every_kind_and_agent() {
             none(),
             "Starting thread",
         ),
+        (
+            Kind::Command,
+            "Shell",
+            "ls",
+            json!({ "CommandLine": "ls" }),
+            "Listing files",
+        ),
+        (
+            Kind::Command,
+            "Shell",
+            "git diff",
+            none(),
+            "Looking at the changes",
+        ),
+        (
+            Kind::Change,
+            "Delete",
+            "a.rs",
+            json!({ "file_path": "a.rs", "paths": ["a.rs"] }),
+            "Deleting a.rs",
+        ),
+        (
+            Kind::Read,
+            "Read",
+            "",
+            json!({ "file_path": "C:\\a\\b.rs" }),
+            "Reading b.rs",
+        ),
+        (
+            Kind::Other,
+            "mcp__linear__list_issues",
+            "",
+            none(),
+            "Using linear: list issues",
+        ),
         // Nothing to go by.
         (
             Kind::Command,
@@ -275,6 +314,34 @@ fn a_command_is_said_in_plain_words() {
         ("git frobnicate secret", "Using git"),
         ("frobnicate --key abc", "Running a command"),
         ("export A=1; B=2", "Running a command"),
+        // Where it goes to, or comes from, is no part of it.
+        ("cat src/a.rs 2>/dev/null", "Reading a.rs"),
+        ("sed -n 1,20p a.rs 2> /dev/null", "Reading a.rs"),
+        ("tail -n 50 log.txt 2>&1", "Reading log.txt"),
+        ("cat a.rs > /dev/null", "Reading a.rs"),
+        ("rm -f a.txt &>/dev/null", "Deleting a.txt"),
+        ("touch a.txt >&2", "Creating a.txt"),
+        ("cat < a.txt", "Reading a file"),
+        ("echo a 2>/dev/null >>c\\ d.txt", "Writing c d.txt"),
+        ("cd a <<EOF\nrm b\nEOF", "Running a command"),
+        ("grep '2>1' a.txt", "Searching for “2>1”"),
+        ("echo a | tee -a b.txt", "Printing a message"),
+        ("tee b.txt", "Writing b.txt"),
+        ("cd a; ls", "Listing files"),
+        ("set -e\nls", "Listing files"),
+        ("export A=1|ls", "Listing files"),
+        ("source a.sh && env A=1 time ls", "Listing files"),
+        ("grep \"a\\\"b\" x", "Searching for “a\"b”"),
+        ("head -n 5 a.txt", "Reading a.txt"),
+        ("rg --files", "Listing files"),
+        ("rm a b", "Deleting files"),
+        ("sed -i s/a/b/ a.rs", "Editing a.rs"),
+        ("npm install x", "Installing packages"),
+        ("npm run test:unit", "Running the tests"),
+        ("make test", "Running the tests"),
+        ("make", "Building the project"),
+        ("bash tools/a.sh 'ls'", "Running a.sh"),
+        ("cat https://h/a?key=1", "Reading h/a"),
         // Cut inside a quote.
         ("grep 'half a", "Searching for “half a”"),
     ] {
@@ -319,12 +386,41 @@ fn no_key_in_an_address() {
             "aere.app/s/…",
         ),
         ("https://aere.app?key=1", "aere.app"),
+        ("https://aere.app/a#token=x", "aere.app/a"),
+        ("https://aere.app/a;session=x", "aere.app/a"),
+        ("git+https://aere.app/a?key=1", "aere.app/a"),
+        (
+            "https://aere.app/file_4f9a8b7c6d5e4f3a2b1c0d9e",
+            "aere.app/…",
+        ),
+        (
+            "https://aere.app/internationalizationssss/12345678901234567890",
+            "aere.app/internationalizationssss/12345678901234567890",
+        ),
     ] {
         let input = json!({ "url": address });
         assert_eq!(
             said(Kind::Page, "WebFetch", address, input),
             format!("Reading {expected}")
         );
+    }
+    // Its "@" is far away, or there is no site.
+    let token = format!("https://{}@aere.app/a", "aB1".repeat(200));
+    assert_eq!(
+        said(Kind::Page, "WebFetch", "", json!({ "url": token })),
+        "Reading aere.app/a"
+    );
+    for hidden in [
+        "https://?key=1".to_owned(),
+        format!("https://{}", "aB1".repeat(200)),
+    ] {
+        let input = json!({ "description": format!("Fetch {hidden} now") });
+        assert_eq!(
+            said(Kind::Command, "Bash", "", input),
+            "Fetching a page now"
+        );
+        let input = json!({ "file_path": hidden });
+        assert_eq!(said(Kind::Read, "Read", "", input), "Reading a page");
     }
     let input = json!({ "query": "what is https://a.b/c?key=1" });
     assert_eq!(
@@ -334,8 +430,50 @@ fn no_key_in_an_address() {
 }
 
 #[test]
+fn several_of_each_kind() {
+    use Group::{Change, Command, Helper, Page, Read, Script, Search, Tool, Web};
+    for (group, expected) in [
+        (Web, "Searching the web for 2 things"),
+        (Page, "Reading 2 web pages"),
+        (Read, "Reading 2 files"),
+        (Change, "Changing 2 files"),
+        (Command, "Running 2 commands"),
+        (Script, "Running 2 scripts"),
+        (Search, "Searching for 2 things"),
+        (Helper, "2 helpers at work"),
+        (Tool, "Using 2 tools"),
+    ] {
+        assert_eq!(whole(&several(group, 2)), expected);
+    }
+}
+
+#[test]
+fn a_text_is_cut_and_shows_all_it_holds() {
+    assert_eq!(
+        one_line(" a\u{200b}\u{7}\n  b\u{feff}\u{3164}c ", 10),
+        "a bc"
+    );
+    assert_eq!(one_line("abcdef", 6), "abcdef");
+    assert_eq!(one_line("abcde fgh", 6), "abcde…");
+    assert_eq!(quoted(&"a".repeat(99)).chars().count(), 63);
+    assert_eq!(last_part(&"a".repeat(99)).chars().count(), 81);
+    let page = page(&format!("https://a.b/{}", "a/".repeat(99)));
+    assert_eq!(page.unwrap().chars().count(), 101);
+    // Only the beginning of a long command is read, but enough of it.
+    assert_eq!(shell(&("cd a;".repeat(200) + "ls")), "Listing files");
+    assert_eq!(shell(&("cd a;".repeat(1000) + "ls")), "Running a command");
+}
+
+#[test]
+fn no_input_takes_long() {
+    // Once this was read again for each of its parts: minutes.
+    let code = json!({ "code": "tools.".repeat(200_000) });
+    assert_eq!(said(Kind::Other, "Execute", "", code), "Running a script");
+}
+
+#[test]
 fn whatever_an_agent_sends_is_short_and_on_one_line() {
-    let long = "é\n\u{202e}".repeat(3_000_000);
+    let long = "é\n\u{202e}".repeat(100_000);
     let input = |key: &str| json!({ key: long });
     for (kind, key) in [
         (Kind::Command, "command"),

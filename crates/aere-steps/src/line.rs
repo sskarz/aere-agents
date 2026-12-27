@@ -23,6 +23,8 @@ pub struct Shown {
     /// It goes where there is little room.
     pub link: &'static str,
     pub rest: String,
+    /// So many other steps run beside it.
+    pub more: usize,
     from: i64,
     /// Its step is over since.
     to: Option<i64>,
@@ -37,6 +39,7 @@ impl Shown {
             verb: words.verb.into_owned(),
             link: words.link,
             rest: words.rest,
+            more: 0,
             from,
             to: None,
             count: 1,
@@ -50,6 +53,7 @@ impl Shown {
             verb: "Working".to_owned(),
             link: "",
             rest: String::new(),
+            more: 0,
             from: began,
             to: None,
             count: 0,
@@ -59,11 +63,23 @@ impl Shown {
 
     /// How long it takes already. `None`: too short to say.
     pub fn clock(&self, now: i64) -> Option<i64> {
-        Some(self.to.unwrap_or(now) - self.from).filter(|gone| *gone >= CLOCK_FROM)
+        Some(self.to.unwrap_or(now).saturating_sub(self.from)).filter(|gone| *gone >= CLOCK_FROM)
+    }
+
+    /// "and 2 more steps", which stands after `rest` and is never cut.
+    pub fn others(&self) -> Option<String> {
+        match self.more {
+            0 => None,
+            1 => Some("and 1 more step".to_owned()),
+            more => Some(format!("and {more} more steps")),
+        }
     }
 
     fn says_the_same(&self, other: &Self) -> bool {
-        (&self.verb, self.link, &self.rest) == (&other.verb, other.link, &other.rest)
+        self.verb == other.verb
+            && self.link == other.link
+            && self.rest == other.rest
+            && self.more == other.more
     }
 }
 
@@ -72,6 +88,8 @@ impl Shown {
 pub struct Line {
     shown: Option<Shown>,
     shown_at: i64,
+    /// When it was looked at last.
+    looked_at: i64,
     /// The step it is about: it stays named until it ends.
     step: String,
     /// The sentence of what ran last, and since when nothing runs.
@@ -93,6 +111,11 @@ impl Line {
 
     /// What stands there now, with what runs (the oldest first). Answers when to look again if nothing happens before.
     pub fn look(&mut self, now: i64, runs: &[Running], turn_began: i64) -> i64 {
+        // The clock was put back: nothing it remembers is of use.
+        if now < self.looked_at {
+            *self = Self::default();
+        }
+        self.looked_at = now;
         let mut again = now + 1000;
         let mut look_at = |at: i64| {
             if at > now {
@@ -167,8 +190,9 @@ impl Line {
         }
         if want.to.is_none() {
             // Its next whole second.
-            let gone = (now - want.from).max(0);
-            look_at(want.from + (gone / 1000 * 1000 + 1000).max(CLOCK_FROM));
+            let gone = now.saturating_sub(want.from).max(0);
+            let next = (gone / 1000).saturating_mul(1000).saturating_add(1000);
+            look_at(want.from.saturating_add(next.max(CLOCK_FROM)));
         }
         self.shown = Some(want);
         again
@@ -187,12 +211,9 @@ impl Line {
         let one = named.iter().find(|step| step.id == self.step);
         let one = one.copied().unwrap_or(oldest);
         self.step.clone_from(&one.id);
-        let mut shown = Shown::of(one.words.clone(), one.began);
-        match named.len() - 1 {
-            0 => {}
-            1 => shown.rest.push_str(" and 1 more step"),
-            more => shown.rest.push_str(&format!(" and {more} more steps")),
+        Shown {
+            more: named.len() - 1,
+            ..Shown::of(one.words.clone(), one.began)
         }
-        shown
     }
 }

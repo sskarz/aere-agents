@@ -1611,7 +1611,7 @@ impl WorkspaceView {
             _ => match dev {
                 "branches" => self.branch_picker_open = true,
                 "work" => {
-                    // Unfold every finished turn's work.
+                    // Unfold every turn's work.
                     self.panel_open = false;
                     let turns: Vec<_> = thread
                         .read(cx)

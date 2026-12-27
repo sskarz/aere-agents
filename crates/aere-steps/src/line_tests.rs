@@ -1,32 +1,42 @@
-use crate::{Kind, Line, Running, Step, words};
+use crate::{Kind, Line, Running, Step, Words, words};
 use serde_json::{Value, json};
 
 const BEGAN: i64 = 1_000_000;
 
-/// A line and the steps that run, with a clock that is moved by hand.
+/// A line and the steps that run, with a clock that is moved by hand. It looks when a step starts or ends, and else only when the line asked.
 #[derive(Default)]
 struct Turn {
     line: Line,
     runs: Vec<Running>,
-    now: i64,
+    /// Milliseconds into the turn.
+    looked: i64,
+    next: i64,
+}
+
+fn named(kind: Kind, input: &Value) -> Words {
+    words(Step {
+        kind,
+        tool: "Tool",
+        title: "",
+        input,
+    })
 }
 
 impl Turn {
-    /// `now`: milliseconds into the turn.
+    fn look(&mut self, now: i64) {
+        self.looked = now;
+        self.next = self.line.look(BEGAN + now, &self.runs, BEGAN) - BEGAN;
+        assert!(self.next > now, "it looks again and again");
+    }
+
     fn starts(&mut self, now: i64, id: &str, kind: Kind, input: &Value) {
         self.at(now);
-        let step = Step {
-            kind,
-            tool: "Tool",
-            title: "",
-            input,
-        };
         self.runs.push(Running {
             id: id.to_owned(),
-            words: words(step),
+            words: named(kind, input),
             began: BEGAN + now,
         });
-        self.at(now);
+        self.look(now);
     }
 
     fn reads(&mut self, now: i64, id: &str) {
@@ -36,32 +46,28 @@ impl Turn {
     fn ends(&mut self, now: i64, id: &str) {
         self.at(now);
         self.runs.retain(|step| step.id != id);
-        self.at(now);
+        self.look(now);
     }
 
-    /// Looks as often as the line asks to until then, and answers what stands there.
+    /// What stands there then.
     fn at(&mut self, now: i64) -> String {
-        loop {
-            let again = self.line.look(BEGAN + self.now, &self.runs, BEGAN);
-            assert!(again > BEGAN + self.now, "it looks again and again");
-            if self.now == now {
-                break;
-            }
-            self.now = (again - BEGAN).min(now);
+        while self.next <= now {
+            self.look(self.next);
         }
-        let shown = self.line.shown().unwrap();
-        let clock = shown
-            .clock(BEGAN + now)
-            .map(|gone| (gone / 1000).to_string());
+        let Some(shown) = self.line.shown() else {
+            return String::new();
+        };
+        let clock = shown.clock(BEGAN + self.looked);
+        let clock = clock.map(|gone| (gone / 1000).to_string());
         let parts = [
-            shown.verb.as_str(),
-            shown.link,
-            &shown.rest,
-            clock.as_deref().unwrap_or(""),
+            Some(shown.verb.clone()),
+            Some(shown.link.to_owned()),
+            Some(shown.rest.clone()),
+            shown.others(),
+            clock,
         ];
-        (parts.into_iter().filter(|part| !part.is_empty()))
-            .collect::<Vec<_>>()
-            .join(" ")
+        let parts = parts.into_iter().flatten().filter(|part| !part.is_empty());
+        parts.collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -177,20 +183,43 @@ fn a_helper_that_is_done_is_over() {
 }
 
 #[test]
+fn the_one_that_is_named_stays_named_until_it_ends() {
+    let mut turn = Turn::default();
+    turn.starts(100, "x", Kind::Command, &json!({}));
+    turn.reads(200, "a.rs");
+    assert_eq!(turn.at(1300), "Reading a.rs");
+    // The older one has waited long enough for a name, and is said beside it.
+    assert_eq!(turn.at(1500), "Reading a.rs and 1 more step");
+}
+
+#[test]
+fn a_step_that_gets_its_name_is_said_at_once() {
+    let mut turn = Turn::default();
+    turn.starts(100, "x", Kind::Command, &json!({}));
+    assert_eq!(turn.at(600), "Working");
+    turn.runs[0].words = named(Kind::Command, &json!({ "command": "ls" }));
+    turn.look(600);
+    assert_eq!(turn.at(600), "Listing files");
+}
+
+#[test]
 fn a_clock_that_was_put_back_does_no_harm() {
-    let mut line = Line::default();
-    let step = Running {
-        id: "a".into(),
-        words: words(Step {
-            kind: Kind::Read,
-            tool: "Read",
-            title: "a.rs",
-            input: &Value::Null,
-        }),
-        began: BEGAN + 60_000,
-    };
-    for now in [BEGAN, BEGAN - 90_000, i64::from(i32::MIN)] {
-        assert!(line.look(now, std::slice::from_ref(&step), BEGAN) > now);
-        assert_eq!(line.shown().unwrap().clock(now), None);
+    let mut turn = Turn::default();
+    turn.reads(60_000, "a.rs");
+    turn.runs.clear();
+    turn.look(-3_600_000);
+    assert_eq!(turn.at(-3_600_000), "Working");
+    turn.reads(-3_500_000, "b.rs");
+    assert_eq!(turn.at(-3_500_000), "Reading b.rs");
+
+    for began in [i64::MIN, 0, i64::MAX] {
+        let mut line = Line::default();
+        let step = Running {
+            id: "a".into(),
+            words: named(Kind::Read, &json!({ "file_path": "a.rs" })),
+            began,
+        };
+        assert!(line.look(BEGAN, &[step], began) > BEGAN);
+        assert!(line.look(BEGAN + 9000, &[], began) > BEGAN);
     }
 }

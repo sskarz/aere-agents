@@ -303,6 +303,55 @@ mod steer_tests {
     }
 
     #[test]
+    fn the_line_names_what_the_agent_does_itself_and_does_now() {
+        use loft_protocol::ToolKind::{Command, FileRead, Subagent};
+        let (old, turn) = (TurnId::new(), TurnId::new());
+        let mut helper = tool(&turn, Subagent, ItemStatus::InProgress);
+        let mut its = tool(&turn, Command, ItemStatus::InProgress);
+        its.parent_id = Some(helper.id.clone());
+        let mut loads = tool(&turn, FileRead, ItemStatus::InProgress);
+        if let ItemBody::ToolCall { tool, .. } = &mut loads.body {
+            *tool = "ToolSearch".into();
+        }
+        let server = tool(&turn, Command, ItemStatus::InProgress);
+        let mut reads = tool(&turn, FileRead, ItemStatus::InProgress);
+        (reads.started_at_ms, reads.updated_at_ms) = (Some(5), 9);
+        helper.updated_at_ms = 7;
+        let mut items = vec![
+            tool(&old, Command, ItemStatus::InProgress),
+            server.clone(),
+            helper.clone(),
+            its,
+            loads,
+            tool(&turn, Command, ItemStatus::Completed),
+            note(&turn, "It runs. Now the code."),
+        ];
+        let named = |items: &[Item]| -> Vec<(String, i64)> {
+            let thread = blank(HarnessId::claude(), None);
+            let model = ThreadModel::from_snapshot(Snapshot::Thread {
+                seq: 1,
+                thread,
+                turns: vec![],
+                items: items.to_vec(),
+                requests: vec![],
+                queue: vec![],
+                older: false,
+                outline: vec![],
+            });
+            let steps = running_steps(&model.unwrap(), &turn);
+            steps.into_iter().map(|s| (s.id, s.began)).collect()
+        };
+        let id = |item: &Item| item.id.0.clone();
+        // One from before its last words goes on, until something newer runs.
+        assert_eq!(named(&items), [(id(&server), 0)]);
+        items.push(reads.clone());
+        assert_eq!(named(&items), [(id(&reads), 5)]);
+        // Helpers are named while nothing else runs.
+        items.retain(|item| ![&server.id, &reads.id].contains(&&item.id));
+        assert_eq!(named(&items), [(id(&helper), 7)]);
+    }
+
+    #[test]
     fn a_step_that_asks_is_never_folded() {
         use loft_protocol::ToolKind;
         let turn = TurnId::new();
@@ -323,7 +372,12 @@ mod steer_tests {
                 matches!(&rows[1], Row::WorkStep { tools, .. } if tools[..] == [3]),
                 "{rows:?}"
             );
-            assert_eq!(behind.len() + rows.len(), 3);
+            match open {
+                Some(_) => assert_eq!((rows.len(), &behind[..]), (2, &[4][..])),
+                None => assert!(
+                    matches!(&rows[2..], [Row::WorkRollup { steps, .. }] if steps[..] == [4])
+                ),
+            }
         }
     }
 
@@ -4299,6 +4353,8 @@ pub struct ThreadState {
     pub cards: Vec<InfoCard>,
     /// What a running turn's line says, and when to look at it again.
     pub(crate) now_line: NowLine,
+    /// How far the clock of the computer the engine is on is ahead of ours.
+    engine_ahead_ms: i64,
     ticker: Option<gpui_kit::Task<()>>,
     /// A message to scroll to once the thread has loaded (a search hit).
     reveal: Option<ItemId>,
@@ -4355,6 +4411,7 @@ impl ThreadState {
             views: HashMap::new(),
             expanded: HashMap::new(),
             now_line: NowLine::default(),
+            engine_ahead_ms: 0,
             ticker: None,
             cards: Vec::new(),
             reveal: None,
@@ -4609,7 +4666,10 @@ impl ThreadState {
             Row::WorkStep {
                 reasoning, tools, ..
             } => *reasoning == Some(ix) || tools.contains(&ix),
-            Row::WorkRollup { steps, .. } => steps.contains(&ix),
+            // (Opened, each has a row of its own.)
+            Row::WorkRollup {
+                steps, expanded, ..
+            } => !expanded && steps.contains(&ix),
             Row::Work { behind, .. } => behind.contains(&ix),
             Row::Waiting
             | Row::TurnFooter { .. }
@@ -4772,6 +4832,7 @@ impl ThreadState {
                     Row::WorkRollup { steps, .. } => {
                         steps.first().is_some_and(|i| *i >= card.after)
                     }
+                    Row::Work { behind, .. } => behind.last().is_some_and(|i| *i >= card.after),
                     _ => false,
                 })
                 .unwrap_or(rows.len());
@@ -4924,32 +4985,41 @@ impl ThreadState {
         cx.notify();
     }
 
+    /// The engine's time, for what began there.
+    pub(crate) fn engine_ms(&self, cx: &App) -> i64 {
+        clock_ms(cx) + self.engine_ahead_ms
+    }
+
     /// While a turn runs: what its line says now, and a look at it again
     /// when something on it may change, a second later at most.
     fn look_at_line(&mut self, cx: &mut Context<Self>) {
+        self.ticker = None;
+        let now_ms = self.engine_ms(cx);
         let running = self.model.as_ref().and_then(|model| {
             let turn = model.running_turn()?;
-            Some((model, turn, !waits_itself(model)))
+            Some((model, turn))
         });
-        let Some((model, turn, has_line)) = running else {
-            self.now_line = NowLine::default();
-            self.ticker = None;
-            return;
-        };
         // After a wait for the person it starts anew.
-        if !has_line || self.now_line.turn.as_ref() != Some(&turn.id) {
+        let has_line = running.is_some_and(|(model, _)| !waits_itself(model));
+        if !has_line || self.now_line.turn.as_ref() != running.map(|(_, turn)| &turn.id) {
             self.now_line = NowLine::default();
         }
+        let Some((model, turn)) = running else {
+            return;
+        };
         let mut wait = Duration::from_secs(1);
         if has_line {
             self.now_line.turn = Some(turn.id.clone());
             let steps = running_steps(model, &turn.id);
-            wait = self.now_line.look(crate::items::now_ms(), &steps, turn);
+            wait = self.now_line.look(now_ms, &steps, turn, cx);
+        } else if !(model.items.iter()).any(|i| i.status == ItemStatus::InProgress && is_agent(i)) {
+            // (A helper's card counts its seconds.)
+            return;
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |t, cx| {
-                t.sync_rows(None, cx);
+                t.look_at_line(cx);
                 cx.notify();
             });
         }));
@@ -5208,6 +5278,12 @@ impl ThreadState {
         let Some(model) = self.model.as_mut() else {
             return;
         };
+        // (Not for the moment an event was on its way: the line's clock is
+        // to go on evenly.)
+        let ahead = env.at_ms - clock_ms(cx);
+        if self.elsewhere && (ahead - self.engine_ahead_ms).abs() > 2000 {
+            self.engine_ahead_ms = ahead;
+        }
         let queued = model.queue.len();
         if !model.apply_event(env) {
             return;
@@ -5662,6 +5738,7 @@ impl WorkUnit {
 pub(crate) struct NowLine {
     turn: Option<loft_protocol::TurnId>,
     line: aere_steps::Line,
+    /// By GPUI's clock.
     verb_since: Option<Instant>,
     rest_since: Option<Instant>,
 }
@@ -5673,15 +5750,18 @@ impl NowLine {
         now_ms: i64,
         steps: &[aere_steps::Running],
         turn: &loft_protocol::Turn,
+        cx: &App,
     ) -> Duration {
+        let now = cx.background_executor().now();
         let before = self.line.shown().cloned();
         let again = self.line.look(now_ms, steps, turn.started_at_ms);
         let (before, shown) = (before.as_ref(), self.line.shown());
         if before.map(|s| &s.verb) != shown.map(|s| &s.verb) {
-            self.verb_since = Some(Instant::now());
+            self.verb_since = Some(now);
         }
-        if before.map(|s| (s.link, &s.rest)) != shown.map(|s| (s.link, &s.rest)) {
-            self.rest_since = Some(Instant::now());
+        let rest = |s: &aere_steps::Shown| (s.link, s.rest.clone(), s.more);
+        if before.map(rest) != shown.map(rest) {
+            self.rest_since = Some(now);
         }
         Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
     }
@@ -5691,31 +5771,59 @@ impl NowLine {
     }
 
     /// How far its verb and what follows it have faded in, 0 to 1.
-    pub(crate) fn fades(&self) -> (f32, f32) {
+    pub(crate) fn fades(&self, cx: &App) -> (f32, f32) {
         const FADE: f32 = 0.18;
+        let now = cx.background_executor().now();
         let fade = |since: Option<Instant>| {
-            since.map_or(1., |at| (at.elapsed().as_secs_f32() / FADE).min(1.))
+            since.map_or(1., |at| {
+                (now.duration_since(at).as_secs_f32() / FADE).min(1.)
+            })
         };
         (fade(self.verb_since), fade(self.rest_since))
     }
 }
 
-/// What the agent does in its running turn, for its line. Its helpers have
-/// cards of their own in the chat: they are named only while it does nothing
-/// else itself.
+/// What the agent does in its running turn, for its line. One that still
+/// runs from before its last words counts only while nothing newer runs.
+/// Helpers have cards of their own in the chat: they are named only while
+/// the agent does nothing else itself.
 fn running_steps(model: &ThreadModel, turn: &loft_protocol::TurnId) -> Vec<aere_steps::Running> {
-    let runs = |item: &&loft_protocol::Item| {
-        item.status == ItemStatus::InProgress
-            && item.turn_id.as_ref() == Some(turn)
-            && item.parent_id.is_none()
-            && (is_step_tool(item) || is_agent(item))
-            && !is_noise(item)
-            && !has_open_approval(model, item)
-    };
-    let (helpers, own): (Vec<_>, Vec<_>) =
-        model.items.iter().filter(runs).partition(|i| is_agent(i));
+    /// So many at most: they are read at every event.
+    const NAMED: usize = 50;
+    let is_open = |item: &&loft_protocol::Item| item.status == ItemStatus::InProgress;
+    let (mut own, mut helpers) = (Vec::new(), Vec::new());
+    let items = (model.items.iter().rev())
+        .filter(|item| item.turn_id.as_ref() == Some(turn) && item.parent_id.is_none());
+    for item in items {
+        let is_words = matches!(
+            item.body,
+            ItemBody::AssistantMessage { .. } | ItemBody::UserMessage { .. }
+        );
+        if is_words && !own.is_empty() || own.len() == NAMED {
+            break;
+        }
+        if is_agent(item) {
+            helpers.extend(Some(item).filter(is_open));
+        } else if is_step_tool(item) && !is_noise(item) {
+            own.extend(Some(item).filter(is_open));
+        }
+    }
+    helpers.truncate(NAMED);
     let named = if own.is_empty() { helpers } else { own };
-    named.into_iter().filter_map(running_step).collect()
+    named.into_iter().rev().filter_map(running_step).collect()
+}
+
+/// This computer's time.
+fn clock_ms(cx: &App) -> i64 {
+    // A test puts it forward with GPUI's clock.
+    if cfg!(test) {
+        static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let now = cx.background_executor().now();
+        let began = *BEGAN.get_or_init(|| now);
+        let (after, before) = (now.duration_since(began), began.duration_since(now));
+        return 1_700_000_000_000 + after.as_millis() as i64 - before.as_millis() as i64;
+    }
+    crate::items::now_ms()
 }
 
 fn running_step(item: &loft_protocol::Item) -> Option<aere_steps::Running> {
@@ -5860,7 +5968,6 @@ fn work_stats(items: &[loft_protocol::Item], work: &[usize], units: &[WorkUnit])
 /// since the last of them are answered instead: they are behind the line at
 /// the end, or on a rail over it when it is `open` (`None`: there is no such
 /// line now). A step that asks for permission is always there.
-#[allow(clippy::too_many_arguments)]
 fn push_live_rows(
     rows: &mut Vec<Row>,
     items: &[loft_protocol::Item],

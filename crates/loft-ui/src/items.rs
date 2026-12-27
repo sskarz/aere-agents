@@ -1342,7 +1342,7 @@ fn render_now_line(
     let Some(shown) = state.now_line.shown() else {
         return div().into_any_element();
     };
-    let (mut verb, mut rest) = state.now_line.fades();
+    let (mut verb, mut rest) = state.now_line.fades(cx);
     if cx.reduce_motion() {
         (verb, rest) = (1., 1.);
     } else if verb.min(rest) < 1. {
@@ -1386,9 +1386,13 @@ fn render_now_line(
                             .opacity(rest)
                             .child(shown.rest.clone()),
                     )
-                }),
+                })
+                .children((shown.others()).map(|more| div().flex_none().opacity(rest).child(more))),
         )
-        .children((shown.clock(now_ms())).map(|took| div().flex_none().child(human_duration(took))))
+        .children(
+            (shown.clock(state.engine_ms(cx)))
+                .map(|took| div().flex_none().child(human_duration(took))),
+        )
         .when(open || !behind.is_empty(), |d| {
             d.child(chevron(open))
                 .cursor_pointer()
@@ -1473,6 +1477,46 @@ fn render_work_header(
     }
 }
 
+/// "Read 2 files, ran 1 command · 1 failed · 12s".
+fn folded_label(tools: &[&Item]) -> String {
+    let is_failed = |item: &&Item| {
+        item.status == ItemStatus::Failed
+            || matches!(&item.body, ItemBody::ToolCall { is_error: true, .. })
+    };
+    let of = |status: ItemStatus| tools.iter().filter(move |item| item.status == status);
+    let declined = of(ItemStatus::Declined).count();
+    let runs = of(ItemStatus::InProgress).count();
+    let failed = (tools.iter())
+        .filter(|item| item.status != ItemStatus::Declined && is_failed(item))
+        .count();
+    let done: Vec<&Item> = (tools.iter().copied())
+        .filter(|item| !matches!(item.status, ItemStatus::Declined | ItemStatus::InProgress))
+        .collect();
+    let mut said = vec![summarize(&done)];
+    for (n, what) in [
+        (failed, "failed"),
+        (declined, "not allowed"),
+        (runs, "running"),
+    ] {
+        said.push(if n > 0 {
+            format!("{n} {what}")
+        } else {
+            String::new()
+        });
+    }
+    let began = tools.iter().filter_map(|item| item.started_at_ms).min();
+    let ended = tools.iter().map(|item| item.updated_at_ms).max();
+    let took = began.zip(ended).map_or(0, |(began, ended)| ended - began);
+    if runs == 0 && took >= 1000 {
+        said.push(human_duration(took));
+    }
+    said.retain(|part| !part.is_empty());
+    if tools.is_empty() {
+        return "Thought".to_owned();
+    }
+    said.join(" · ")
+}
+
 /// Steps of a running turn that something else came after, folded: like the
 /// line over a finished turn's work.
 fn render_work_rollup(
@@ -1487,11 +1531,6 @@ fn render_work_rollup(
     let tools: Vec<&Item> = steps
         .filter(|item| matches!(item.body, ItemBody::ToolCall { .. }))
         .collect();
-    let label = if tools.is_empty() {
-        "Thought".to_owned()
-    } else {
-        summarize(&tools)
-    };
     let toggle_key = key.clone();
     let thread = thread.clone();
     let line = h_flex()
@@ -1504,7 +1543,7 @@ fn render_work_rollup(
         .text_color(p.muted_foreground)
         .cursor_pointer()
         .hover(|d| d.text_color(p.foreground))
-        .child(div().min_w_0().truncate().child(label))
+        .child(div().min_w_0().truncate().child(folded_label(&tools)))
         .child(chevron(expanded))
         .on_click(move |_, _, cx| {
             let key = toggle_key.clone();
@@ -4366,6 +4405,32 @@ mod tests {
         let refs: Vec<&Item> = items.iter().collect();
         assert_eq!(summarize(&refs), "Ran 2 commands, read 1 file");
         assert_eq!(summarize(&[&tool(ToolKind::FileChange)]), "Edited 1 file");
+    }
+
+    #[test]
+    fn a_fold_says_what_did_not_go_well() {
+        let step = |status, began, ended| {
+            let mut item = tool(ToolKind::Command);
+            item.status = status;
+            (item.started_at_ms, item.updated_at_ms) = (Some(began), ended);
+            item
+        };
+        let label = |items: &[Item]| folded_label(&items.iter().collect::<Vec<_>>());
+        let mut items = vec![step(ItemStatus::Completed, 1000, 1900)];
+        assert_eq!(label(&items), "Ran 1 command");
+        items.push(step(ItemStatus::Failed, 2000, 13_000));
+        items.push(step(ItemStatus::Declined, 3000, 3000));
+        assert_eq!(
+            label(&items),
+            "Ran 2 commands · 1 failed · 1 not allowed · 12s"
+        );
+        items.push(step(ItemStatus::InProgress, 4000, 4000));
+        assert_eq!(
+            label(&items),
+            "Ran 2 commands · 1 failed · 1 not allowed · 1 running"
+        );
+        assert_eq!(label(&items[2..3]), "1 not allowed");
+        assert_eq!(label(&[]), "Thought");
     }
 
     #[test]

@@ -1,19 +1,20 @@
 //! A shell line in plain words: what its main command does ("Listing files", from `cd src && ls -la`), never the line itself.
 
-use crate::words::{Group, Words, last_part, page, quoted, say};
+use crate::words::{Group, Words, beginning, last_part, page, quoted, say};
 
-/// So much of a line is looked at, in bytes.
-const LOOKED_AT: usize = 4096;
+/// One command of a line, without the quotes.
+#[derive(Debug, Default)]
+struct Command {
+    words: Vec<String>,
+    /// The file that what it prints goes to.
+    writes: Option<String>,
+}
 
 pub(crate) fn words(line: &str) -> Words {
-    let mut line = line.trim();
-    if line.len() > LOOKED_AT {
-        line = &line[..line.floor_char_boundary(LOOKED_AT)];
-    }
-    let mut commands = split(line);
+    let mut commands = split(beginning(line.trim()));
     // What a shell was given to run: `/bin/zsh -lc 'ls -la'`.
     if let [only] = commands.as_slice()
-        && let [shell, flag, inner, ..] = only.as_slice()
+        && let [shell, flag, inner, ..] = only.words.as_slice()
         && ["sh", "bash", "zsh"].contains(&last_part(shell).as_str())
         && flag.starts_with('-')
         && flag.contains('c')
@@ -21,7 +22,7 @@ pub(crate) fn words(line: &str) -> Words {
         commands = split(inner);
     }
     for command in &commands {
-        let mut words = command.as_slice();
+        let mut words = command.words.as_slice();
         while let Some((first, rest)) = words.split_first() {
             let is_before = ["env", "sudo", "time", "nohup"].contains(&first.as_str())
                 || first.contains('=') && !first.starts_with('-');
@@ -35,28 +36,58 @@ pub(crate) fn words(line: &str) -> Words {
         };
         let program = last_part(first);
         if !["cd", "export", "source", "set"].contains(&program.as_str()) {
-            return command_words(&program, args);
+            return command_words(&program, args, command.writes.as_deref());
         }
     }
     say("Running", "a command", Group::Command)
 }
 
-/// The commands of a line and their words, without the quotes. A line that was cut may end inside a quote.
-fn split(line: &str) -> Vec<Vec<String>> {
-    let mut commands = vec![Vec::new()];
+/// The commands of a line. One that was cut may end inside a quote. What follows a line with "<<" is text, not commands.
+fn split(line: &str) -> Vec<Command> {
+    let mut commands = vec![Command::default()];
     let mut word: Option<String> = None;
     let mut quote = None;
+    // The next word is where something goes to (`true`) or comes from.
+    let mut goes: Option<bool> = None;
+    let mut has_text = false;
     let mut letters = line.chars().peekable();
-    while let Some(c) = letters.next() {
-        let ends = quote.is_none() && (c.is_whitespace() || ";&|".contains(c));
-        if ends {
+    loop {
+        let c = letters.next();
+        let is_arrow = quote.is_none()
+            && (matches!(c, Some('<' | '>')) || c == Some('&') && letters.peek() == Some(&'>'));
+        let is_end = quote.is_none() && c.is_some_and(|c| c.is_whitespace() || ";&|".contains(c));
+        let (Some(c), false) = (c, is_arrow || is_end) else {
             let command = commands.last_mut().expect("there is always one");
-            command.extend(word.take());
-            if ";&|\n".contains(c) {
-                commands.push(Vec::new());
+            // (The 2 of "2>" belongs to the arrow.)
+            let is_number = |word: &String| word.chars().all(|c| c.is_ascii_digit());
+            match (word.take(), goes) {
+                (None, _) => {}
+                (Some(file), Some(to)) => {
+                    goes = None;
+                    if to && !file.starts_with("/dev/") {
+                        command.writes = Some(file);
+                    }
+                }
+                (Some(word), None) if is_arrow && is_number(&word) => {}
+                (Some(word), None) => command.words.push(word),
+            }
+            let Some(c) = c else { break };
+            if is_arrow {
+                let mut arrow = c.to_string();
+                while let Some(more) = letters.next_if(|c| "<>&|-".contains(*c)) {
+                    arrow.push(more);
+                }
+                has_text |= arrow.starts_with("<<") && !arrow.starts_with("<<<");
+                goes = Some(arrow.contains('>') && !arrow.ends_with('&'));
+            } else if ";&|\n".contains(c) {
+                if c == '\n' && has_text {
+                    break;
+                }
+                goes = None;
+                commands.push(Command::default());
             }
             continue;
-        }
+        };
         let word = word.get_or_insert_default();
         match (c, quote) {
             ('\'' | '"', Some(open)) if c == open => quote = None,
@@ -68,13 +99,11 @@ fn split(line: &str) -> Vec<Vec<String>> {
             _ => word.push(c),
         }
     }
-    let command = commands.last_mut().expect("there is always one");
-    command.extend(word);
-    commands.retain(|command| !command.is_empty());
+    commands.retain(|command| !command.words.is_empty());
     commands
 }
 
-fn command_words(program: &str, args: &[String]) -> Words {
+fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words {
     let say = |verb, rest: &str| say(verb, rest, Group::Command);
     // Flags whose next word is theirs: `git -C dir`, `rg -t swift`, `head -n 20`.
     let valued: &[&str] = match program {
@@ -103,9 +132,7 @@ fn command_words(program: &str, args: &[String]) -> Words {
     };
     let written = match program {
         // `cat > notes.md << 'EOF'`, `echo hi >> log.txt`.
-        "cat" | "echo" | "printf" => (args.iter().position(|arg| arg == ">" || arg == ">>"))
-            .and_then(|at| args.get(at + 1))
-            .map(String::as_str),
+        "cat" | "echo" | "printf" => writes,
         "tee" => plain.first().copied(),
         _ => None,
     };
