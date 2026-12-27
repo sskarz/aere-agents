@@ -339,7 +339,6 @@ impl ThreadActor {
                 cmd = rx.recv() => match cmd {
                     Some(ThreadCmd::Shutdown { done }) => {
                         self.agent_asked.clear();
-                        self.core.sites_turn_ended(&self.thread.id);
                         self.secret_asked.clear();
                         self.stop_session().await;
                         // What was asked in a turn that nothing ends now.
@@ -1460,6 +1459,9 @@ impl ThreadActor {
         options: Vec<DecisionKind>,
         decided: Decided,
     ) -> CoreResult<()> {
+        if self.core.sites.agent_left(&self.thread.id) {
+            return Ok(());
+        }
         let key = format!("agentloft-ask-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
             id: RequestId::new(),
@@ -1500,6 +1502,9 @@ impl ThreadActor {
         prompt: loft_protocol::SecretPrompt,
         decided: oneshot::Sender<CoreResult<serde_json::Value>>,
     ) -> CoreResult<()> {
+        if self.core.sites.agent_left(&self.thread.id) {
+            return Ok(());
+        }
         let key = format!("agentloft-secret-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
             id: RequestId::new(),
@@ -2187,6 +2192,7 @@ impl ThreadActor {
         }
         self.session = Some(session);
         self.session_key = key;
+        self.core.sites.agent_came(&self.thread.id);
         self.session_harness = Some(self.thread.harness.clone());
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
@@ -2201,6 +2207,7 @@ impl ThreadActor {
         self.session_harness = None;
         self.session_key = None;
         if let Some(session) = self.session.take() {
+            self.core.sites_agent_left(&self.thread.id);
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
             let mut events = session.events;
@@ -2659,6 +2666,7 @@ impl ThreadActor {
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.session = None;
         self.session_key = None;
+        self.core.sites_agent_left(&self.thread.id);
         self.session_harness = None;
         self.background_work_gone();
         if let Some(pid) = self.session_pid.take() {
@@ -2684,8 +2692,6 @@ impl ThreadActor {
     /// waited on any more, and subagents it left working (and their steps)
     /// are closed, since nothing more will come from them.
     fn background_work_gone(&mut self) {
-        // Nor does a yes for the turn outlive who it was given to.
-        self.core.sites_turn_ended(&self.thread.id);
         let mut events = Vec::new();
         if self.turn.is_none() {
             let subagents: HashSet<&ItemId> = self.subagents.values().collect();

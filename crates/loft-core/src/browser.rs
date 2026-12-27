@@ -85,6 +85,10 @@ impl Core {
         let thread = self
             .with_store(|s| s.thread(thread_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such thread"))?;
+        // A script goes on after its agent: up to its next step.
+        if self.sites.agent_left(thread_id) {
+            return Err(crate::agent_role::over());
+        }
         let tab = tab.map(str::trim).filter(|t| !t.is_empty());
         let gate = self.site_gate(thread_id);
         match command {

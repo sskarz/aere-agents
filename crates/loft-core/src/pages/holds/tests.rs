@@ -638,28 +638,6 @@ async fn live_a_page_goes_nowhere_by_itself() {
     lab.pages.shutdown().await;
 }
 
-/// An agent that has gone leaves no question behind.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "starts a real browser"]
-async fn live_nobody_is_asked_for_an_agent_that_has_gone() {
-    let bank = Server::start(|_| Ok(page("money"))).await;
-    let home = Server::start(|_| Ok(page(""))).await;
-    let lab = Lab::open().await;
-    lab.person.allow(&home.url(""));
-    lab.run(go(home.url("/"))).await.unwrap();
-    let later = format!(
-        "fetch('/held').then(() => location.href = '{}'); return 1",
-        bank.url("/")
-    );
-    lab.eval(&later).await.unwrap();
-    lab.person.agent_leaves();
-    home.release.send_replace(true);
-    lab.told(&bank.url("")).await;
-    assert_eq!(bank.log(), Vec::<String>::new());
-    assert_eq!(lab.person.asked(), Vec::<String>::new());
-    lab.pages.shutdown().await;
-}
-
 /// A window nobody could be asked about, and one the person says no to,
 /// close; nothing they were for goes out.
 #[tokio::test(flavor = "multi_thread")]

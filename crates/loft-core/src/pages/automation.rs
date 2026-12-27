@@ -1211,9 +1211,6 @@ mod tests {
         fn waited(&self) -> Duration {
             self.0
         }
-        fn runs(&self) -> bool {
-            true
-        }
     }
 
     #[test]

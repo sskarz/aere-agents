@@ -109,13 +109,6 @@ impl AgentKeys {
         }
     }
 
-    /// Whether a session of `thread` runs.
-    pub(crate) fn runs(&self, thread: &ThreadId) -> bool {
-        self.lock()
-            .iter()
-            .any(|(_, pass)| pass.thread == *thread && !pass.is_over())
-    }
-
     pub(crate) fn whose(&self, key: &str) -> Option<AgentPass> {
         self.lock()
             .iter()
@@ -148,7 +141,10 @@ impl Drop for SessionKey {
 /// A name in a question to the person: it may be an agent's words, and ends
 /// the quotes it stands in nowhere but at its end.
 pub(crate) fn quoted(name: &str) -> String {
-    let name = one_line(name, MAX_NAME).replace(['“', '”'], "\"");
+    let name = one_line(name, MAX_NAME).replace(
+        ['“', '”', '„', '‟', '❝', '❞', '〝', '〞', '〟', '\u{ff02}'],
+        "\"",
+    );
     format!("“{name}”")
 }
 
@@ -159,7 +155,7 @@ fn not_an_agents(what: &str) -> ErrorBody {
     )
 }
 
-fn over() -> ErrorBody {
+pub(crate) fn over() -> ErrorBody {
     ErrorBody::new(ErrorCode::Forbidden, "this agent's session has ended")
 }
 

@@ -585,7 +585,6 @@ impl Browser {
                 {
                     Verdict::LoadForPerson
                 }
-                Verdict::Ask if gate.as_ref().is_some_and(|g| !g.runs()) => Verdict::Refuse,
                 other => other,
             };
             let mut heading = Some(heading(used));

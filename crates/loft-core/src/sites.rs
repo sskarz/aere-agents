@@ -160,9 +160,6 @@ pub trait Gate: Send + Sync + std::fmt::Debug {
     /// How long the thread's cards have been waiting for the person, in all:
     /// time that doesn't count against a command.
     fn waited(&self) -> Duration;
-    /// Whether the agent is still there: for a page it left behind, nobody
-    /// is asked.
-    fn runs(&self) -> bool;
 }
 
 /// At most this many cards of one thread are up at once: a page can cause
@@ -176,6 +173,11 @@ struct Answers {
     session: Vec<Site>,
     turn: Vec<Site>,
     declined: Vec<Site>,
+    /// How many of its sessions run: for a moment two, where one begins
+    /// while the last is still ending.
+    sessions: usize,
+    /// The last of them has ended, and no other began.
+    left: bool,
     /// The cards that are up, with who waits for them.
     asking: Vec<(Site, watch::Receiver<Option<bool>>)>,
     /// Since when a card is up, and how long others were.
@@ -268,6 +270,28 @@ impl Sites {
         })
     }
 
+    pub(crate) fn agent_came(&self, thread: &ThreadId) {
+        let mut threads = lock(&self.0);
+        let answers = threads.entry(thread.clone()).or_default();
+        answers.sessions += 1;
+        answers.left = false;
+    }
+
+    /// One of its sessions ended. Whether that was the last.
+    fn session_ended(&self, thread: &ThreadId) -> bool {
+        let mut threads = lock(&self.0);
+        let answers = threads.entry(thread.clone()).or_default();
+        answers.sessions = answers.sessions.saturating_sub(1);
+        answers.left = answers.sessions == 0;
+        answers.left
+    }
+
+    /// Whether a question would be for an agent that is there no more: a
+    /// script or a page it left behind may still want something.
+    pub(crate) fn agent_left(&self, thread: &ThreadId) -> bool {
+        lock(&self.0).get(thread).is_some_and(|a| a.left)
+    }
+
     /// The thread is gone.
     fn thread_deleted(&self, thread: &ThreadId) {
         lock(&self.0).remove(thread);
@@ -322,12 +346,6 @@ impl Gate for ThreadGate {
             .upgrade()
             .map_or(Duration::ZERO, |core| core.sites.waited(&self.thread))
     }
-
-    fn runs(&self) -> bool {
-        self.core
-            .upgrade()
-            .is_some_and(|core| core.agent_keys.runs(&self.thread))
-    }
 }
 
 impl Core {
@@ -344,6 +362,14 @@ impl Core {
     pub(crate) fn sites_turn_ended(self: &Arc<Self>, thread: &ThreadId) {
         if self.sites.turn_ended(thread) {
             self.sites_narrowed(thread);
+        }
+    }
+
+    /// The agent's session ended: so did what it was allowed for the turn,
+    /// and nobody is asked for it any more.
+    pub(crate) fn sites_agent_left(self: &Arc<Self>, thread: &ThreadId) {
+        if self.sites.session_ended(thread) {
+            self.sites_turn_ended(thread);
         }
     }
 
@@ -470,9 +496,6 @@ pub(crate) mod testing {
         fn waited(&self) -> Duration {
             Duration::ZERO
         }
-        fn runs(&self) -> bool {
-            true
-        }
     }
 
     /// Someone who answers when the test says so ([`Person::answer`]).
@@ -489,14 +512,9 @@ pub(crate) mod testing {
         forms: Vec<String>,
         since: Option<Instant>,
         waited: Duration,
-        agent_left: bool,
     }
 
     impl Person {
-        pub(crate) fn agent_leaves(&self) {
-            lock(&self.0).agent_left = true;
-        }
-
         pub(crate) fn allow(&self, url: &str) {
             lock(&self.0).allowed.push(Site::of(url).unwrap());
         }
@@ -567,9 +585,6 @@ pub(crate) mod testing {
         fn waited(&self) -> Duration {
             let cards = lock(&self.0);
             cards.waited + cards.since.map_or(Duration::ZERO, |s| s.elapsed())
-        }
-        fn runs(&self) -> bool {
-            !lock(&self.0).agent_left
         }
     }
 }
@@ -667,6 +682,23 @@ mod tests {
         assert!(unasked(&sites, &thread, &no));
         assert_eq!(sites.forget(), std::slice::from_ref(&thread));
         assert!(!sites.allows(&thread, &always));
+    }
+
+    #[test]
+    fn an_agent_is_there_until_its_last_session_ends() {
+        let sites = Sites::default();
+        let (thread, other) = (ThreadId::new(), ThreadId::new());
+        // One that never ran hasn't left.
+        assert!(!sites.agent_left(&thread));
+        sites.agent_came(&thread);
+        sites.agent_came(&other);
+        // The next one began before the last had ended.
+        sites.agent_came(&thread);
+        assert!(!sites.session_ended(&thread) && !sites.agent_left(&thread));
+        assert!(sites.session_ended(&thread) && sites.agent_left(&thread));
+        assert!(!sites.agent_left(&other));
+        sites.agent_came(&thread);
+        assert!(!sites.agent_left(&thread));
     }
 
     #[test]

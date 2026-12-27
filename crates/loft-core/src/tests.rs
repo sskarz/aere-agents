@@ -3841,12 +3841,6 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
     let gate = f.core.drive_options(Some(&thread)).gate.unwrap();
     let site = |url: &str| crate::sites::Site::of(url).unwrap();
     let bank = site("https://bank.example/login");
-    // Whether it runs, which decides about a page it left behind.
-    assert!(!gate.runs());
-    let session = agent_of(&f.core, &thread.id);
-    assert!(gate.runs() && !f.core.site_gate(&other.id).runs());
-    drop(session);
-    assert!(!gate.runs());
     let turn = async |text: &str| {
         f.core
             .handle(Request::SendMessage {
@@ -3960,6 +3954,24 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
     f.core.forget_sites();
     assert!(!gate.allows(&bank));
 
+    // Nobody is asked while no agent is there, and somebody is once one
+    // came again.
+    let id = || thread.id.clone();
+    let away = Request::ArchiveThread {
+        thread_id: id(),
+        force: true,
+    };
+    f.core.handle(away).await.unwrap();
+    let back = Request::UnarchiveThread { thread_id: id() };
+    f.core.handle(back).await.unwrap();
+    gate.ask(bank.clone(), false).await.unwrap_err();
+    turn("four").await;
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    yes.unwrap();
+
     // An agent that may do anything on this computer isn't asked.
     f.core
         .handle(Request::SetPermissionMode {
@@ -4028,6 +4040,10 @@ async fn a_yes_for_a_site_ends_with_its_session() {
     })
     .await
     .expect("the yes outlived the session");
+    // Nobody is asked for an agent that has gone.
+    let asked = thread_snapshot(&f.core, &thread.id).3.len();
+    gate.ask(bank.clone(), false).await.unwrap_err();
+    assert_eq!(thread_snapshot(&f.core, &thread.id).3.len(), asked);
 
     let (f, thread, ends) = handed().await;
     let gate = f.core.site_gate(&thread.id);
@@ -4041,8 +4057,16 @@ async fn a_yes_for_a_site_ends_with_its_session() {
         t.status == ThreadStatus::WaitingApproval
     })
     .await;
-    drop(ends);
     assert!(gate.allows(&bank));
+    // It ends when it is told to, and not before.
+    let mut ends = ends;
+    tokio::spawn(async move {
+        while !matches!(
+            ends.commands.recv().await,
+            Some(loft_harness::SessionCommand::Shutdown) | None
+        ) {}
+        drop(ends);
+    });
     f.core
         .handle(Request::ArchiveThread {
             thread_id: thread.id.clone(),
@@ -4051,7 +4075,17 @@ async fn a_yes_for_a_site_ends_with_its_session() {
         .await
         .unwrap();
     assert!(!gate.allows(&bank));
-    let (_, _, _, requests) = thread_snapshot(&f.core, &thread.id);
+    // Nor for one whose chat was put away: it stays where it is, also when
+    // a script the agent left behind calls the person.
+    gate.ask(bank.clone(), false).await.unwrap_err();
+    let come = loft_page_script::BrowserCommand::Handoff {
+        reason: "come".into(),
+        timeout_secs: Some(1),
+    };
+    let over = f.core.browser_call(&thread.id, None, come).await;
+    assert_eq!(over.unwrap_err().code, ErrorCode::Forbidden);
+    let (t, _, _, requests) = thread_snapshot(&f.core, &thread.id);
+    assert_eq!(t.status, ThreadStatus::Archived);
     assert!(
         requests.iter().all(|r| r.status != RequestStatus::Open),
         "{requests:?}"

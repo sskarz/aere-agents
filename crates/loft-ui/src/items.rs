@@ -3261,7 +3261,8 @@ fn shows_its_command(req: &RuntimeRequest) -> bool {
 /// Whose request a card is, when a subagent asks: the title is an agent's.
 pub(crate) fn subagent_asks(title: &str) -> String {
     // Nor does it end the quotes it stands in.
-    let title = title.replace('\n', " ⏎ ").replace(['“', '”'], "\"");
+    const QUOTES: [char; 10] = ['“', '”', '„', '‟', '❝', '❞', '〝', '〞', '〟', '\u{ff02}'];
+    let title = title.replace('\n', " ⏎ ").replace(QUOTES, "\"");
     let title = shortened(&title, 120);
     format!("Subagent “{title}” asks")
 }
