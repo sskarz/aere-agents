@@ -1780,7 +1780,8 @@ pub(super) mod tests {
     /// it, goes out by itself: none of a view's reaches the network, this
     /// computer included. Each way has a port of its own here, so one that
     /// got out is a connection that came in. The same page in a tab, where
-    /// a site may do this, shows that the ways are real.
+    /// a site may do this, shows that the ways are real, but for those the
+    /// whole browser is told to leave out (`network_prediction_options`).
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "starts a real browser"]
     async fn live_a_view_reaches_nothing_ahead_of_time() {
@@ -1794,6 +1795,12 @@ pub(super) mod tests {
             "framed_preload_link",
             "websocket",
             "framed_websocket",
+        ];
+        const LEFT_OUT: [&str; 4] = [
+            "prefetch_rule",
+            "prerender_rule",
+            "preconnect_link",
+            "framed_preconnect_link",
         ];
         type Reached = Arc<Mutex<std::collections::BTreeSet<&'static str>>>;
         /// A port per way, and the ways whose port was connected to.
@@ -1913,7 +1920,7 @@ pub(super) mod tests {
         // Opened after the view: once its own have all come, the view's
         // have had longer.
         let _ = tokio::time::timeout(Duration::from_secs(10), async {
-            while lock(&from_tab).len() < WAYS.len() {
+            while lock(&from_tab).len() < WAYS.len() - LEFT_OUT.len() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
@@ -1922,7 +1929,9 @@ pub(super) mod tests {
         let (view, tab) = (lock(&from_view).clone(), lock(&from_tab).clone());
         eprintln!("view: {view:?}\ntab: {tab:?}");
         assert!(view.is_empty(), "{view:?}");
-        assert_eq!(tab.len(), WAYS.len(), "a way that isn't one: {tab:?}");
+        for way in WAYS {
+            assert_eq!(tab.contains(way), !LEFT_OUT.contains(&way), "{way}");
+        }
         pages.shutdown().await;
     }
 }

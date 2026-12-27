@@ -35,7 +35,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - It gives nothing more than it has: a thread it starts, an automation it saves and the thread that one goes on in get no more than its own mode. Should the person give that thread more later, an automation an agent saved last starts a new one.
 - For a thread it starts in a new worktree, the project's setup command is asked about each time, below full access.
 - At most eight threads it started run at once, those it writes to again among them.
-- A phone of the person's plugged in to this computer is asked about, below full access. A yes holds for the session.
+- A phone of the person's plugged in to this computer is asked about before it is used, and any device, a simulator too, before an app is installed or removed there or its permissions change; below full access. A yes holds as one to a site does, for that device.
 - What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most. They have 64 connections at most, and 64 MB of answers waiting to be read. A program that takes nothing of its answers for 30 seconds is cut off.
 - A web site is asked about before its browser uses it, below full access. A yes holds until the turn ends or until the engine stops, as the person chooses, for that thread only (ADR-0017 §11).
 - The browser it drives doesn't reach the engine's own web page at its port or names, unless a proxy set for the whole computer takes it there; it would still have to pair. When web access is turned on or changed, that browser starts again and its tabs close.
@@ -228,8 +228,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `device_shutdown` | yes | browser | |
 | `device_input` | own | browser | |
 | `device_capture` | own | browser | |
-| `device_app` | own | browser | Elsewhere: installs nothing |
-| `device_set` | yes | browser | |
+| `device_app` | own | browser | An agent: installing and removing once asked. Elsewhere: installs nothing |
+| `device_set` | yes | browser | An agent: an app's permissions once asked |
 | `device_settings` | yes | browser | |
 
 ### Web access and dictation

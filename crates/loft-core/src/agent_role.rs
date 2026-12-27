@@ -13,15 +13,15 @@
 //! thread's permission mode, is in `agent_limits`.
 
 use crate::agent_limits::{label as mode_label, one_line, shorten};
+use crate::devices::check_install_path;
+use crate::sites::Wanted;
 use crate::{Core, CoreResult};
 use loft_protocol::{
-    Automation, AutomationId, AutomationSpec, DeviceId, ErrorBody, ErrorCode, ForkKind,
-    MAX_AGENT_FRAME_LEN, PermissionMode, Request, Response, Schedule, SecretString, Thread,
-    ThreadId, thread_ref,
+    Automation, AutomationId, AutomationSpec, DeviceApp, DeviceId, DevicePlatform, DeviceSetting,
+    ErrorBody, ErrorCode, ForkKind, MAX_AGENT_FRAME_LEN, PermissionMode, Request, Response,
+    Schedule, SecretString, Thread, ThreadId, thread_ref,
 };
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -52,16 +52,6 @@ pub struct AgentPass {
     /// Held while a thread is started, so that how many run is counted
     /// before the next one.
     starting: Arc<tokio::sync::Mutex<()>>,
-    /// What the person said about their phones, held while they are asked.
-    phones: Arc<tokio::sync::Mutex<Phones>>,
-}
-
-/// The person's phones an agent asked to use.
-#[derive(Debug, Default)]
-struct Phones {
-    allowed: HashSet<DeviceId>,
-    /// When they last said no.
-    refused: HashMap<DeviceId, Instant>,
 }
 
 impl AgentPass {
@@ -75,7 +65,6 @@ impl AgentPass {
             unread: Arc::new(Semaphore::new(MAX_UNREAD)),
             unheard: Arc::new(Semaphore::new(MAX_AGENT_FRAME_LEN)),
             starting: Arc::default(),
-            phones: Arc::default(),
         }
     }
 
@@ -257,15 +246,34 @@ impl Core {
             | Request::RequestSecret { thread_id, .. } => own(me, thread_id)?,
             Request::DeviceBoot { id, thread_id, .. }
             | Request::DeviceInput { id, thread_id, .. }
-            | Request::DeviceCapture { id, thread_id }
-            | Request::DeviceApp { id, thread_id, .. } => {
+            | Request::DeviceCapture { id, thread_id } => {
                 as_own(me, thread_id)?;
                 self.ask_about_phone(agent, id).await?;
             }
+            Request::DeviceApp { id, app, thread_id } => {
+                as_own(me, thread_id)?;
+                self.ask_about_phone(agent, id).await?;
+                match app {
+                    DeviceApp::Install { path } => {
+                        // Nobody is asked about one that isn't there.
+                        check_install_path(path)?;
+                        self.ask_about_apps(agent, id).await?;
+                    }
+                    DeviceApp::Uninstall { .. } => self.ask_about_apps(agent, id).await?,
+                    DeviceApp::Launch { .. }
+                    | DeviceApp::Terminate { .. }
+                    | DeviceApp::OpenUrl { .. } => {}
+                }
+            }
             // Devices are the computer's, not a thread's.
             Request::DeviceShutdown { id }
-            | Request::DeviceSet { id, .. }
             | Request::DeviceSettings { id } => self.ask_about_phone(agent, id).await?,
+            Request::DeviceSet { id, setting } => {
+                self.ask_about_phone(agent, id).await?;
+                if matches!(setting, DeviceSetting::Permission { .. }) {
+                    self.ask_about_apps(agent, id).await?;
+                }
+            }
             Request::DeviceList
             // The file it names is one of those `RequestSecret` made.
             | Request::DeleteSecret { .. }
@@ -525,45 +533,67 @@ impl Core {
             })
     }
 
-    /// One of the person's own phones, plugged in to this computer: asked
-    /// about once in a session for each. A simulator is a thing to try
-    /// programs on, a phone has the person's life on it.
+    /// One of the person's own phones, plugged in to this computer, has
+    /// their life on it. A simulator is a thing to try programs on.
     async fn ask_about_phone(self: &Arc<Self>, agent: &AgentPass, id: &DeviceId) -> CoreResult<()> {
         if id.phone_serial().is_none() {
             return Ok(());
         }
-        // Held while the person is asked: another request that comes
-        // meanwhile waits for the same answer instead of asking again.
-        let came = Instant::now();
-        let mut phones = agent.phones.lock().await;
-        if phones.refused.get(id).is_some_and(|at| *at > came) {
-            return Err(not_an_agents("Using this phone"));
-        }
-        if !phones.allowed.contains(id) {
-            if self.devices.info(id).is_none() {
-                self.devices.refresh().await;
+        let name = self.device_name(id).await?;
+        self.ask_about_device(
+            agent,
+            Wanted::Phone(id.clone()),
+            format!("use your phone “{name}”"),
+            "The agent sees and does there what you can.",
+        )
+        .await
+    }
+
+    /// What is on a device, and what it may do there.
+    async fn ask_about_apps(self: &Arc<Self>, agent: &AgentPass, id: &DeviceId) -> CoreResult<()> {
+        let name = self.device_name(id).await?;
+        // Nothing the agent is held in holds what it installs there.
+        let reason = match id.platform() {
+            Some(DevicePlatform::Ios) => {
+                "An app on a simulator can read and change your files on this computer."
             }
-            let phone = self
-                .devices
-                .info(id)
-                .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))?;
-            let name = one_line(&phone.name, MAX_NAME);
-            let answer = self
-                .ask(
-                    agent,
-                    format!("use your phone “{name}”"),
-                    "The agent asked to see and use this phone, with everything that is on it. \
-                 Allowed, it may until its session ends."
-                        .into(),
-                )
-                .await;
-            if let Err(no) = answer {
-                phones.refused.insert(id.clone(), Instant::now());
-                return Err(no);
-            }
-            phones.allowed.insert(id.clone());
+            _ => "Removing an app deletes what it has stored.",
+        };
+        self.ask_about_device(
+            agent,
+            Wanted::Apps(id.clone()),
+            format!("install and remove apps on “{name}”, and set what they may do there"),
+            reason,
+        )
+        .await
+    }
+
+    async fn ask_about_device(
+        self: &Arc<Self>,
+        agent: &AgentPass,
+        wanted: Wanted,
+        title: String,
+        reason: &str,
+    ) -> CoreResult<()> {
+        let declined = format!(
+            "The user declined: {title}. Don't try another way to do it; ask them what they want instead."
+        );
+        self.ask_for(agent.thread(), wanted, title, reason.into(), declined)
+            .await?;
+        // An answer that comes after its session ended allows it nothing.
+        if agent.is_over() { Err(over()) } else { Ok(()) }
+    }
+
+    /// What a card calls device `id`.
+    async fn device_name(&self, id: &DeviceId) -> CoreResult<String> {
+        if self.devices.info(id).is_none() {
+            self.devices.refresh().await;
         }
-        Ok(())
+        let device = self
+            .devices
+            .info(id)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))?;
+        Ok(one_line(&device.name, MAX_NAME))
     }
 
     /// An automation an agent wants to create (`id: None`) or change.

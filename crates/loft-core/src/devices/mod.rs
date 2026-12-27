@@ -651,7 +651,7 @@ impl Devices {
 
 /// An app to install must be on this computer, named by its whole path
 /// (the daemon has no folder of its own to resolve a relative one in).
-fn check_install_path(path: &str) -> Result<()> {
+pub(crate) fn check_install_path(path: &str) -> Result<()> {
     let p = std::path::Path::new(path);
     if !p.is_absolute() {
         return Err(ErrorBody::new(
