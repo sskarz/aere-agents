@@ -5,8 +5,8 @@
 
 use crate::store::AppStore;
 use gpui_kit::{
-    App, Bounds, DispatchPhase, Entity, HitboxBehavior, IntoElement, MouseDownEvent, Pixels, Point,
-    ScrollEvent, Styled as _, canvas,
+    App, Bounds, ClickEvent, DispatchPhase, Entity, HitboxBehavior, IntoElement, MouseDownEvent,
+    Pixels, Point, ScrollEvent, Styled as _, canvas,
 };
 use loft_protocol::RequestId;
 use std::time::Duration;
@@ -81,22 +81,35 @@ impl JustCame {
     /// Whether a key comes too soon for this one. Then the next ones do too, as long as they keep coming.
     pub(crate) fn ignores_key(&mut self, id: &RequestId, now: Instant) -> bool {
         let ignores = self.is_too_soon(id, 1, now);
-        if ignores && let Some(card) = self.now.iter_mut().find(|card| card.id == *id) {
-            card.since = now;
+        if ignores {
+            for card in self.now.iter_mut().filter(|card| card.id == *id) {
+                card.since = now;
+            }
         }
         ignores
     }
 
-    /// Whether a key, or the `clicks`th press in a row, comes too soon for this one.
+    /// Whether a key, or the `clicks`th press in a row, comes too soon for this one. A request may be on the screen twice, in its chat and
+    /// on its coordinator's card: then the one that came last counts.
     fn is_too_soon(&self, id: &RequestId, clicks: usize, now: Instant) -> bool {
-        self.now
-            .iter()
-            .find(|card| card.id == *id)
-            .is_none_or(|card| {
-                let age = now.duration_since(card.since);
-                age < ALL || (clicks > 1 && age < DOUBLE)
-            })
+        let cards = self.now.iter().filter(|card| card.id == *id);
+        cards.map(|card| card.since).max().is_none_or(|since| {
+            let age = now.duration_since(since);
+            age < ALL || (clicks > 1 && age < DOUBLE)
+        })
     }
+}
+
+/// A button of the card was pressed with a key, which was meant for something else. (Presses of the pointer never get to one too soon.)
+pub(crate) fn ignores(
+    store: &Entity<AppStore>,
+    id: &RequestId,
+    pressed: &ClickEvent,
+    cx: &App,
+) -> bool {
+    let now = cx.background_executor().now();
+    let cards = &store.read(cx).requests_just_came;
+    matches!(pressed, ClickEvent::Keyboard(_)) && cards.borrow_mut().ignores_key(id, now)
 }
 
 /// Goes under all that a request's card shows, as large as the card.
@@ -140,4 +153,40 @@ pub(crate) fn guard(
     .top_0()
     .left_0()
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{point, px, size};
+
+    fn at(y: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(0.), px(y)), size(px(100.), px(50.)))
+    }
+
+    #[test]
+    fn a_request_on_the_screen_twice_waits_for_the_one_that_came_last() {
+        let id = RequestId("a".into());
+        let (away, on_the_second) = (point(px(500.), px(500.)), point(px(50.), px(220.)));
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let mut cards = JustCame::default();
+        cards.drawn(&id, at(0.), away, time(0));
+        assert!(!cards.is_too_soon(&id, 1, time(5_000)));
+        // The other one comes under the pointer.
+        cards.next_frame();
+        cards.drawn(&id, at(0.), on_the_second, time(5_000));
+        cards.drawn(&id, at(200.), on_the_second, time(5_000));
+        assert!(cards.is_too_soon(&id, 1, time(5_600)));
+        // A key that comes too soon puts both off.
+        assert!(cards.ignores_key(&id, time(5_600)));
+        assert!(cards.is_too_soon(&id, 1, time(6_200)));
+        assert!(!cards.is_too_soon(&id, 1, time(6_400)));
+    }
+
+    #[test]
+    fn a_request_that_isnt_on_the_screen_takes_nothing() {
+        let id = RequestId("a".into());
+        assert!(JustCame::default().is_too_soon(&id, 1, Instant::now()));
+    }
 }

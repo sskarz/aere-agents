@@ -441,7 +441,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.panel_open = true;
+        self.open_panel();
         let browser = self.panel.update(cx, |p, cx| {
             p.show(crate::panel::Tab::Browser, window, cx);
             p.browser_for(thread_id, window, cx)

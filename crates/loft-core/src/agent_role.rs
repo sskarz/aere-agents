@@ -358,6 +358,25 @@ impl Core {
             | Request::SaveNote { .. }
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. } => return Err(not_an_agents("Handling notes for the person")),
+            Request::ListArtifacts { .. }
+            | Request::ReadArtifact { .. }
+            | Request::ArtifactOpen { .. }
+            | Request::ArtifactPicture { .. }
+            | Request::RenameArtifact { .. }
+            | Request::MakeArtifactLatest { .. }
+            | Request::DuplicateArtifact { .. }
+            | Request::DeleteArtifact { .. }
+            | Request::RestoreArtifact { .. }
+            | Request::SaveArtifact { .. }
+            | Request::ArtifactAt { .. }
+            | Request::ArtifactPins { .. }
+            | Request::AddArtifactComment { .. }
+            | Request::EditArtifactComment { .. }
+            | Request::RemoveArtifactComments { .. }
+            | Request::RestoreArtifactComments { .. }
+            | Request::SendArtifactComments { .. } => {
+                return Err(not_an_agents("Handling artifacts for the person"));
+            }
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }

@@ -18,6 +18,7 @@ pub mod terminal;
 pub mod viewer;
 
 use crate::press::ClaimsPress as _;
+use crate::project::threads::ThreadsView;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
@@ -32,7 +33,7 @@ use gpui_kit::{
     IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{FsRoot, ItemId, Request, Response, ThreadId, TurnId};
+use loft_protocol::{FsRoot, ItemId, ProjectId, Request, Response, ThreadId, TurnId};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -42,6 +43,8 @@ use viewer::FileViewer;
 /// A kind of panel tab (title-bar shortcuts, the palette, the + menu).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tab {
+    /// A project's threads, beside its coordinator.
+    Threads,
     Files,
     Changes,
     Terminal,
@@ -56,6 +59,7 @@ pub enum Tab {
 
 /// An open tab.
 enum Open {
+    Threads(Entity<ThreadsView>),
     Files,
     Changes,
     Btw,
@@ -85,6 +89,7 @@ enum Open {
 impl Open {
     fn kind(&self) -> Tab {
         match self {
+            Open::Threads(_) => Tab::Threads,
             Open::Files => Tab::Files,
             Open::Changes => Tab::Changes,
             Open::Btw => Tab::Btw,
@@ -98,6 +103,8 @@ impl Open {
 }
 
 struct ThreadPanel {
+    /// The project whose page this is part of.
+    project: Option<ProjectId>,
     files: Entity<FileTree>,
     changes: Entity<ChangesView>,
     btw: Entity<crate::btw::BtwView>,
@@ -118,6 +125,13 @@ struct ThreadPanel {
 }
 
 impl ThreadPanel {
+    fn always(&self) -> &'static [Tab] {
+        match self.project {
+            Some(_) => BESIDE_A_PROJECT,
+            None => BESIDE_A_CHAT,
+        }
+    }
+
     fn active_tab(&self) -> Option<&Open> {
         self.tabs.get(self.active)
     }
@@ -404,9 +418,14 @@ impl WorkbenchPanel {
                 .filter(|t| t.status.is_terminal())
                 .map(|t| t.id.clone());
             let cwd = model.map(|m| m.thread.cwd.clone()).unwrap_or_default();
+            let shown = self.store.read(cx).workspace.thread(thread_id);
+            let project = shown
+                .filter(|t| t.is_coordinator())
+                .map(|t| t.project_id.clone());
             self.threads.insert(
                 thread_id.clone(),
                 ThreadPanel {
+                    project,
                     files,
                     changes,
                     btw,
@@ -1022,6 +1041,22 @@ impl WorkbenchPanel {
             return;
         };
         match kind {
+            // (Only a project's page has them.)
+            Tab::Threads => {
+                let Some(project) = panel.project.clone() else {
+                    return;
+                };
+                match panel.tabs.iter().position(|t| t.kind() == kind) {
+                    Some(ix) => self.activate(thread_id, ix, window, cx),
+                    None => {
+                        let store = self.store.clone();
+                        let view = cx.new(|cx| ThreadsView::new(store, project, cx));
+                        let panel = self.threads.get_mut(thread_id).expect("ensured above");
+                        panel.tabs.push(Open::Threads(view));
+                        panel.active = panel.tabs.len() - 1;
+                    }
+                }
+            }
             Tab::Files | Tab::Changes | Tab::Btw => {
                 if let Some(ix) = panel.tabs.iter().position(|t| t.kind() == kind) {
                     self.activate(thread_id, ix, window, cx);
@@ -1278,8 +1313,18 @@ impl WorkbenchPanel {
         cx: &mut Context<Self>,
     ) {
         use loft_browser::menu::{self, Entry};
-        let kinds: Vec<Tab> = (self.threads.get(thread_id)).map_or(Vec::new(), |p| kinds(&p.tabs));
-        let (count, right) = (kinds.len(), right_of(&kinds, ix));
+        let Some(panel) = self.threads.get(thread_id) else {
+            return;
+        };
+        let kinds = kinds(&panel.tabs);
+        // Its threads are what a project's page has the panel for.
+        if kinds.get(ix) == Some(&Tab::Threads) {
+            return;
+        }
+        let right = right_of(&kinds, panel.always(), ix);
+        let all: Vec<usize> = (0..kinds.len())
+            .filter(|i| kinds[*i] != Tab::Threads)
+            .collect();
         let panel = cx.weak_entity();
         let item = |label: &str, icon: IconName, close: Vec<usize>| {
             let (panel, id) = (panel.clone(), thread_id.clone());
@@ -1289,13 +1334,13 @@ impl WorkbenchPanel {
             })
             .disabled(none)
         };
-        let others = (0..count).filter(|i| *i != ix).collect();
+        let others = all.iter().copied().filter(|i| *i != ix).collect();
         let mut entries = vec![
             item("Close", IconName::X, vec![ix]),
             item("Close Others", IconName::Minus, others),
             item("Close to the Right", IconName::ArrowRight, right),
             Entry::Separator,
-            item("Close All", IconName::Trash, (0..count).collect()),
+            item("Close All", IconName::Trash, all),
         ];
         // A shell can move under the conversation.
         if let Some(Open::Terminal { .. }) =
@@ -1361,7 +1406,8 @@ impl WorkbenchPanel {
         let active = ix == panel.active;
         let tab = &panel.tabs[ix];
         // There anyway: nothing to close, and its name says it all.
-        let always = matches!(tab, Open::Changes | Open::Files);
+        let kind = tab.kind();
+        let always = kind != Tab::Browser && panel.always().contains(&kind);
         let is_device = matches!(tab, Open::Device { .. });
         let (icon, label) = tab_face(tab, p, cx);
         let label = match renaming {
@@ -1456,21 +1502,34 @@ impl WorkbenchPanel {
         if self.store.read(cx).pages_allowed() {
             entries.insert(1, item("Device", IconName::Smartphone, 'p', Tab::Device));
         }
+        let project = self.threads.get(thread_id).and_then(|p| p.project.clone());
+        if let Some(project) = project {
+            let store = self.store.downgrade();
+            let new = Entry::item("New Thread", IconName::SquarePen, move |cx| {
+                let project = project.clone();
+                _ = store.update(cx, |s, cx| s.new_thread(project, None, cx));
+            });
+            entries.splice(0..0, [new, Entry::Separator]);
+        }
         menu::open(window, at, entries, cx);
     }
 }
 
-/// The tabs as the strip has them: Changes, Files and Browser first, there
+/// The tabs that are there beside a chat, whether they were opened or not.
+const BESIDE_A_CHAT: &[Tab] = &[Tab::Changes, Tab::Files, Tab::Browser];
+/// And beside a project's coordinator.
+const BESIDE_A_PROJECT: &[Tab] = &[Tab::Threads];
+
+/// The tabs as the strip has them: those of `always` first, there
 /// even while nothing of the kind is open (`Err`), then the others.
-fn strip_order(open: &[Tab]) -> Vec<Result<usize, Tab>> {
+fn strip_order(open: &[Tab], always: &[Tab]) -> Vec<Result<usize, Tab>> {
     let of = |kind: &Tab| {
         (0..open.len())
             .filter(|ix| open[*ix] == *kind)
             .collect::<Vec<_>>()
     };
-    let always = [Tab::Changes, Tab::Files, Tab::Browser];
     let mut order = Vec::with_capacity(open.len() + always.len());
-    for kind in &always {
+    for kind in always {
         let there = of(kind);
         if there.is_empty() {
             order.push(Err(kind.clone()));
@@ -1490,8 +1549,8 @@ fn kinds(tabs: &[Open]) -> Vec<Tab> {
 }
 
 /// The open tabs that stand right of tab `ix` in the strip.
-fn right_of(open: &[Tab], ix: usize) -> Vec<usize> {
-    (strip_order(open).into_iter().flatten())
+fn right_of(open: &[Tab], always: &[Tab], ix: usize) -> Vec<usize> {
+    (strip_order(open, always).into_iter().flatten())
         .skip_while(|i| *i != ix)
         .skip(1)
         .collect()
@@ -1566,6 +1625,7 @@ fn terminal_title(title: &str) -> String {
 fn tab_face(tab: &Open, p: &Palette, cx: &gpui_kit::App) -> (AnyElement, String) {
     let icon = |name: IconName| Icon::new(name).xsmall().into_any_element();
     match tab {
+        Open::Threads(_) => (icon(IconName::MessagesSquare), "Threads".into()),
         Open::Files => (icon(IconName::FolderTree), "Files".into()),
         Open::Changes => (icon(IconName::GitCompare), "Changes".into()),
         Open::Btw => (icon(IconName::Sparkles), "Side-chat".into()),
@@ -1639,7 +1699,8 @@ impl Render for WorkbenchPanel {
         self.ensure(&thread_id, &thread, window, cx);
         // Nothing opened yet, or the last tab closed.
         if self.threads[&thread_id].tabs.is_empty() {
-            self.add(&thread_id, Tab::Changes, window, cx);
+            let first = self.threads[&thread_id].always()[0].clone();
+            self.add(&thread_id, first, window, cx);
         }
         let renaming: Vec<_> = self.threads[&thread_id]
             .tabs
@@ -1660,7 +1721,7 @@ impl Render for WorkbenchPanel {
             .items_center()
             .overflow_x_scroll()
             .track_scroll(&tab_scroll);
-        let strip = strip_order(&kinds(&panel.tabs));
+        let strip = strip_order(&kinds(&panel.tabs), panel.always());
         let place = strip.iter().position(|at| *at == Ok(active));
         let touch = window.last_input_was_touch();
         let faces: Vec<AnyElement> = strip
@@ -1673,6 +1734,7 @@ impl Render for WorkbenchPanel {
                 Err(kind) => {
                     let id = thread_id.clone();
                     let label = match kind {
+                        Tab::Threads => "Threads",
                         Tab::Changes => "Changes",
                         Tab::Files => "Files",
                         _ => "Browser",
@@ -1824,6 +1886,10 @@ impl Render for WorkbenchPanel {
 
         let panel = self.threads.get(&thread_id).expect("ensured");
         let body: AnyElement = match panel.active_tab() {
+            // Drawn again only when something in it changed.
+            Some(Open::Threads(view)) => gpui_kit::AnyView::from(view.clone())
+                .cached(gpui_kit::StyleRefinement::default().size_full())
+                .into_any_element(),
             Some(Open::Files) => panel.files.clone().into_any_element(),
             Some(Open::Changes) => panel.changes.clone().into_any_element(),
             Some(Open::Btw) => panel.btw.clone().into_any_element(),
@@ -1852,7 +1918,8 @@ mod tests {
 
     #[test]
     fn what_stands_right_of_a_tab_goes_by_the_strip() {
-        use super::{Tab, right_of};
+        use super::{BESIDE_A_CHAT, Tab};
+        let right_of = |open: &[Tab], ix| super::right_of(open, BESIDE_A_CHAT, ix);
         let open = [Tab::Terminal, Tab::Changes, Tab::Browser];
         assert_eq!(right_of(&open, 0), [0; 0]);
         assert_eq!(right_of(&open, 1), [2, 0]);
@@ -1862,7 +1929,8 @@ mod tests {
 
     #[test]
     fn changes_files_and_browser_are_always_there() {
-        use super::{Tab, strip_order};
+        use super::{BESIDE_A_CHAT, BESIDE_A_PROJECT, Tab};
+        let strip_order = |open: &[Tab]| super::strip_order(open, BESIDE_A_CHAT);
         let (changes, files, browser) = (Tab::Changes, Tab::Files, Tab::Browser);
         assert_eq!(
             strip_order(&[]),
@@ -1882,6 +1950,10 @@ mod tests {
         ];
         let shown = [Err(changes), Ok(2), Ok(1), Ok(3), Ok(0), Ok(4)];
         assert_eq!(strip_order(&open), shown);
+        // On a project's page only its threads are; the others when they are opened.
+        let on_a_project = |open: &[Tab]| super::strip_order(open, BESIDE_A_PROJECT);
+        assert_eq!(on_a_project(&[]), [Err(Tab::Threads)]);
+        assert_eq!(on_a_project(&[Tab::Changes, Tab::Threads]), [Ok(1), Ok(0)]);
     }
 
     #[test]

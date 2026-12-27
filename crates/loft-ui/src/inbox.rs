@@ -410,6 +410,7 @@ impl Render for InboxPage {
             for entry in shown {
                 let tid = entry.thread.id.clone();
                 let tid_open = tid.clone();
+                let title = self.store.read(cx).title_of(&entry.thread);
                 let (badge_icon, badge_col, badge_text) = match entry.kind {
                     Kind::Approval => (IconName::ShieldAlert, p.warning, "Approval"),
                     Kind::PullRequest => (IconName::GitPullRequest, p.danger, "Pull request"),
@@ -610,7 +611,7 @@ impl Render for InboxPage {
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate()
-                                    .child(entry.thread.title.clone()),
+                                    .child(title),
                             )
                             .when(!entry.project_name.is_empty(), |d| {
                                 d.child(

@@ -576,7 +576,26 @@ pub(crate) mod built {
     use loft_protocol::ThreadId;
     use std::{cell::RefCell, collections::HashMap};
 
-    thread_local!(static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default());
+    thread_local! {
+        static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default();
+        static SENT: RefCell<Vec<loft_protocol::Request>> = Default::default();
+    }
+
+    /// What earlier tests on this thread left.
+    pub(crate) fn clear() {
+        BUILT.take();
+        SENT.take();
+    }
+
+    /// The engine was asked for this, or would have been.
+    pub(crate) fn send(request: &loft_protocol::Request) {
+        SENT.with_borrow_mut(|sent| sent.push(request.clone()));
+    }
+
+    /// Since it was asked last.
+    pub(crate) fn sent() -> Vec<loft_protocol::Request> {
+        SENT.take()
+    }
 
     pub(crate) fn one(thread: &ThreadId, what: &'static str) {
         BUILT.with_borrow_mut(|built| *built.entry((thread.clone(), what)).or_default() += 1);
@@ -600,6 +619,7 @@ pub fn render_row(
     built::one(&thread.read(cx).id, "row");
     // A view's page is made the first time its row is drawn.
     crate::view::ensure(thread, store, ix, window, cx);
+    crate::project::cards::ensure(thread, store, ix, window, cx);
     // Lazily parse Markdown only when an assistant reply enters the viewport.
     if thread.read(cx).needs_markdown_for_row(ix) {
         thread.update(cx, |s, cx| s.ensure_markdown_for_row(ix, cx));
@@ -665,6 +685,9 @@ pub fn render_row(
                     .size_full(),
                 )
                 .into_any_element()
+        }
+        Row::Item(i) if matches!(model.items[*i].body, ItemBody::Card { .. }) => {
+            crate::project::cards::render(thread, store, state, model, &model.items[*i], p, cx)
         }
         Row::Item(i) => render_item(thread, state, &model.items[*i], p),
         Row::ToolGroup { members } => {
@@ -1107,14 +1130,8 @@ fn render_item_spaced(
             render_doing(IconName::FoldVertical, text.clone(), p)
         }
 
-        // What happened in the project. One about a deleted thread is empty.
-        ItemBody::Card { words, .. } if words.is_empty() => div().into_any_element(),
-        ItemBody::Card { words, .. } => h_flex()
-            .justify_center()
-            .text_xs()
-            .text_color(p.muted_foreground)
-            .child(words.clone())
-            .into_any_element(),
+        // Drawn in the coordinator's chat (`project::cards`), and nowhere else.
+        ItemBody::Card { .. } => div().into_any_element(),
 
         ItemBody::Notice { level, text } => h_flex()
             .justify_center()
@@ -1172,6 +1189,9 @@ fn render_news(
     else {
         return div().into_any_element();
     };
+    if *from == MessageFrom::Updates {
+        return crate::project::cards::caught_up(thread, state, item, text, p);
+    }
     let sender = match from {
         MessageFrom::Thread { number } => {
             let threads = &store.read(cx).workspace.threads;
@@ -1182,28 +1202,67 @@ fn render_news(
     let title = sender.map(|t| plain(&t.title).trim().to_owned());
     let title = title.filter(|t| !t.is_empty());
     let title = title.map_or_else(|| written_by(from), SharedString::from);
+    let who = Who {
+        name: format!("{title}:").into(),
+        opens: sender.map(|t| t.id.clone()),
+        cwd: sender.map(|t| t.cwd.clone()),
+    };
+    news_line(thread, store, state, model, item, who, text, p)
+}
+
+/// Whose news a line is.
+pub(crate) struct Who {
+    /// With no hidden characters in it.
+    pub name: SharedString,
+    /// The thread a press on the name shows.
+    pub opens: Option<loft_protocol::ThreadId>,
+    /// Where it works: the files it names are there.
+    pub cwd: Option<String>,
+}
+
+/// The name that news begin with.
+pub(crate) fn news_name(
+    who: Who,
+    item: &Item,
+    store: &Entity<AppStore>,
+    p: &Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let name = div()
         .id(SharedString::from(format!("news-from-{}", item.id)))
-        .flex_none()
-        .max_w(relative(0.4))
         .truncate()
         .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .child(SharedString::from(format!("{title}:")));
+        .child(who.name);
     #[cfg(all(test, feature = "test-support"))]
     let name = name.debug_selector(|| "news from".into());
-    let name = match sender.map(|t| t.id.clone()) {
-        Some(id) => {
-            let store = store.clone();
-            name.cursor_pointer()
-                .hover(|d| d.text_color(p.foreground).underline())
-                .on_click(move |_, _, cx| {
-                    let id = id.clone();
-                    store.update(cx, |s, cx| s.select_thread(id, cx));
-                })
-        }
-        None => name,
-    };
+    let Some(id) = who.opens else { return name };
+    let (store, color) = (store.clone(), p.foreground);
+    name.cursor_pointer()
+        .hover(move |d| d.text_color(color).underline())
+        .on_click(move |_, _, cx| {
+            let id = id.clone();
+            store.update(cx, |s, cx| s.select_thread(id, cx));
+        })
+}
 
+/// "Name: words". The words are an agent's Markdown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn news_line(
+    thread: &Entity<ThreadState>,
+    store: &Entity<AppStore>,
+    state: &ThreadState,
+    model: &ThreadModel,
+    item: &Item,
+    who: Who,
+    text: &str,
+    p: &Palette,
+) -> AnyElement {
+    let (cwd, id) = match (&who.cwd, &who.opens) {
+        (Some(cwd), Some(id)) => (cwd.clone(), id.clone()),
+        _ => (model.thread.cwd.clone(), model.thread.id.clone()),
+    };
+    let name = news_name(who, item, store, p)
+        .flex_none()
+        .max_w(relative(0.4));
     let text = text.trim();
     let is_long = text.lines().count() > NEWS_LINES || text.chars().count() > NEWS_CHARS;
     let key = loft_protocol::ItemId(format!("fold:{}", item.id.0));
@@ -1226,6 +1285,7 @@ fn render_news(
         let start: String = plain(text).chars().take(2 * NEWS_CHARS).collect();
         words
             .line_clamp(NEWS_LINES)
+            .text_ellipsis()
             .cursor_pointer()
             .hover(|d| d.text_color(p.foreground))
             .on_click(toggle)
@@ -1239,7 +1299,6 @@ fn render_news(
             )
             .selectable(true),
         };
-        let (cwd, id) = (model.thread.cwd.clone(), model.thread.id.clone());
         words
             .child(reply_text_view(view, cwd, Some(id)))
             .when(is_long, |d| {
@@ -3255,7 +3314,7 @@ const ASKED_FIELDS: usize = 20;
 
 /// `text` with the characters that hide or reorder what stands around them
 /// spelled out.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -3621,7 +3680,10 @@ pub(crate) fn approval_card(
         };
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| format!("{decision:?}"));
-        buttons = buttons.child(button.on_click(move |_, _, cx| {
+        buttons = buttons.child(button.on_click(move |e, _, cx| {
+            if crate::just_came::ignores(&store, &request_id, e, cx) {
+                return;
+            }
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
             store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
         }));
@@ -3871,7 +3933,9 @@ fn render_turn_footer(
             .map(crate::workspace::pretty_model)
             .unwrap_or_else(|| crate::workspace::harness_name(&turn_harness).to_owned())
     });
-    let fork = idle.then(|| {
+    // (A project has one coordinator.)
+    let may_fork = idle && !model.thread.is_coordinator();
+    let fork = may_fork.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
         let current = turn_harness.clone();
         Button::new(SharedString::from(format!("fork-turn-{}", turn.id)))

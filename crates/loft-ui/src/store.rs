@@ -52,10 +52,16 @@ pub fn is_news(body: &ItemBody) -> bool {
         if attachments.is_empty())
 }
 
+/// Word of one of the project's threads, which came while the agent worked: no step of its work.
+fn is_card(item: &loft_protocol::Item) -> bool {
+    matches!(item.body, ItemBody::Card { .. })
+}
+
 /// What of a turn's `work` stays in view while it is folded under "Worked
 /// for …": what the user said along the way (a steer is part of the
-/// conversation, not of the agent's work), agents still at work, and views
-/// the agent drew (they are part of its answer, not a step towards it).
+/// conversation, not of the agent's work), agents still at work, views
+/// the agent drew (they are part of its answer, not a step towards it), and
+/// what came from the project's threads meanwhile.
 fn shown_when_folded(
     items: &[loft_protocol::Item],
     work: &[usize],
@@ -63,7 +69,10 @@ fn shown_when_folded(
 ) -> Vec<usize> {
     work.iter()
         .copied()
-        .filter(|&i| is_said(&items[i]) || crate::view::is_view(&items[i]) || still_running(i))
+        .filter(|&i| {
+            let item = &items[i];
+            is_said(item) || is_card(item) || crate::view::is_view(item) || still_running(i)
+        })
         .collect()
 }
 
@@ -79,6 +88,7 @@ pub fn is_steer(items: &[loft_protocol::Item], ix: usize) -> bool {
     items[..ix]
         .iter()
         .rev()
+        .filter(|earlier| !is_card(earlier))
         .take_while(|earlier| earlier.turn_id.as_ref() == Some(turn))
         .any(|earlier| {
             earlier.parent_id.is_none()
@@ -967,6 +977,8 @@ impl Picked {
 fn is_blank(t: &Thread, set_aside: &HashSet<ThreadId>) -> bool {
     t.status != ThreadStatus::Archived
         && t.parent.is_none()
+        // The project's own chat, however new, is nobody's new thread.
+        && !t.is_coordinator()
         && !t.is_started()
         && t.draft_text().is_none()
         && !set_aside.contains(&t.id)
@@ -1060,10 +1072,8 @@ pub struct AppStore {
     /// it measures itself).
     pub max_cols: usize,
     pub max_rows: usize,
-    /// Projects whose threads show in the sidebar (shared by every window, kept across
+    /// Threads whose forks / spawned threads are folded in the sidebar (shared by every window, kept across
     /// launches).
-    pub unfolded_projects: std::collections::HashSet<ProjectId>,
-    /// Threads whose forks / spawned threads are folded in the sidebar.
     pub folded_threads: std::collections::HashSet<ThreadId>,
     /// Projects pinned to the top (sidebar and pickers), in pin order.
     pub pinned_projects: Vec<ProjectId>,
@@ -1217,7 +1227,6 @@ impl AppStore {
         remote: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let unfolded_projects = load_list::<ProjectId>(&paths, "unfolded_projects");
         let set_aside = load_list::<ThreadId>(&paths, "set_aside");
         let folded_threads = load_folded_threads(&paths);
         let pinned_projects = load_list::<ProjectId>(&paths, "pinned_projects");
@@ -1240,7 +1249,6 @@ impl AppStore {
             layout: Vec::new(),
             max_cols: 4,
             max_rows: 2,
-            unfolded_projects: unfolded_projects.into_iter().collect(),
             folded_threads,
             pinned_projects,
             pinned_threads,
@@ -2241,7 +2249,7 @@ impl AppStore {
         }
         if finished || needs_you {
             let thread = self.workspace.threads.iter().find(|t| &t.id == id);
-            let title = thread.map(|t| t.title.clone()).unwrap_or_default();
+            let title = thread.map(|t| self.title_of(t)).unwrap_or_default();
             let agent = thread
                 .map(|t| crate::workspace::harness_name(&t.harness))
                 .unwrap_or("The agent");
@@ -2465,19 +2473,6 @@ impl AppStore {
         self.next_in_new_pane = true;
     }
 
-    /// Fold or unfold projects in the sidebar (and remember it).
-    pub fn set_folded(&mut self, projects: &[ProjectId], folded: bool, cx: &mut Context<Self>) {
-        for p in projects {
-            if folded {
-                self.unfolded_projects.remove(p);
-            } else {
-                self.unfolded_projects.insert(p.clone());
-            }
-        }
-        self.save_sidebar();
-        cx.notify();
-    }
-
     /// Fold or unfold the threads under `thread` in the sidebar.
     pub fn set_thread_folded(&mut self, thread: ThreadId, folded: bool, cx: &mut Context<Self>) {
         if folded {
@@ -2541,7 +2536,6 @@ impl AppStore {
     }
 
     fn save_sidebar(&self) {
-        let unfolded: Vec<&str> = self.unfolded_projects.iter().map(|p| p.as_str()).collect();
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
@@ -2556,7 +2550,7 @@ impl AppStore {
             .map(|(id, &at)| (id.as_str(), at))
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&serde_json::json!({
-            "unfolded_projects": unfolded, "folded_threads": threads, "pinned_projects": pinned,
+            "folded_threads": threads, "pinned_projects": pinned,
             "pinned_threads": pinned_threads, "inbox_read": inbox_read, "set_aside": set_aside,
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
@@ -2752,6 +2746,8 @@ impl AppStore {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Response, &mut Context<Self>) + 'static,
     ) {
+        #[cfg(all(test, feature = "test-support"))]
+        crate::items::built::send(&body);
         // Not connected: the "reconnecting" banner already says so.
         let Some(client) = self.client.clone() else {
             return;
@@ -2953,7 +2949,6 @@ impl AppStore {
     /// Remove a project from Agentloft (its threads too; files stay).
     pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         self.pinned_projects.retain(|p| *p != project_id);
-        self.unfolded_projects.remove(&project_id);
         self.save_sidebar();
         self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
     }
@@ -3071,6 +3066,119 @@ impl AppStore {
         );
     }
 
+    /// The chat that plans `project`'s work, once there is one.
+    pub fn coordinator(&self, project: &ProjectId) -> Option<&Thread> {
+        (self.workspace.threads.iter()).find(|t| t.is_coordinator() && &t.project_id == project)
+    }
+
+    /// The project whose page shows: its coordinator's chat has the focus.
+    pub fn project_shown(&self) -> Option<&ProjectId> {
+        let thread = self.workspace.thread(self.selected.as_ref()?)?;
+        thread.is_coordinator().then_some(&thread.project_id)
+    }
+
+    /// What `thread` goes by: a coordinator is its project's own chat, and is called what the project is.
+    pub fn title_of(&self, thread: &Thread) -> String {
+        let project = thread.is_coordinator().then(|| {
+            let mut projects = self.workspace.projects.iter();
+            projects.find(|p| p.id == thread.project_id)
+        });
+        match project.flatten() {
+            Some(project) => project.name.clone(),
+            None => thread.title.clone(),
+        }
+    }
+
+    /// The project's page. No agent starts: its coordinator does with the first message.
+    pub fn open_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        if let Some(id) = self.coordinator(&project_id).map(|t| t.id.clone()) {
+            self.select_thread(id, cx);
+            return;
+        }
+        let revision = self.selection_revision;
+        let new_pane = std::mem::take(&mut self.next_in_new_pane);
+        let open = Request::OpenCoordinator {
+            project_id,
+            harness: self.default_harness.clone(),
+        };
+        self.request(open, cx, move |store, resp, cx| {
+            if let Response::Thread { thread } = resp
+                && store.selection_revision == revision
+            {
+                store.next_in_new_pane = new_pane;
+                store.select_thread(thread.id, cx);
+            }
+        });
+    }
+
+    /// The person answers one of the project's threads on its card in the coordinator's chat.
+    pub fn press_card(
+        &mut self,
+        project_id: ProjectId,
+        thread_id: ThreadId,
+        request_id: RequestId,
+        press: loft_protocol::CardPress,
+        cx: &mut Context<Self>,
+        not_taken: impl FnOnce(&mut Context<Self>) + 'static,
+    ) {
+        #[cfg(all(test, feature = "test-support"))]
+        crate::items::built::one(&thread_id, "answer");
+        self.requests_just_came.borrow_mut().start_over();
+        let request = Request::PressCard {
+            project_id,
+            thread_id,
+            request_id,
+            press,
+        };
+        self.request_result(request, cx, |store, result, cx| {
+            if let Err(err) = result {
+                store.fail(err.message, cx);
+                not_taken(cx);
+            }
+        });
+    }
+
+    /// Nothing is left for a thread to do, or there is again: one of a project is resolved, a chat is put away.
+    pub fn set_done(&mut self, thread_id: ThreadId, resolved: bool, cx: &mut Context<Self>) {
+        let thread = self.workspace.thread(&thread_id);
+        // A project keeps its own chat.
+        if thread.is_some_and(Thread::is_coordinator) {
+            return;
+        }
+        if !resolved && thread.is_some_and(|t| t.status == ThreadStatus::Archived) {
+            if thread.is_some_and(|t| t.number().is_none()) {
+                self.unarchive_thread(thread_id, cx);
+                return;
+            }
+            // The project's page stays. It may have been done besides.
+            let is_resolved = thread.is_some_and(Thread::is_resolved);
+            let request = Request::UnarchiveThread {
+                thread_id: thread_id.clone(),
+            };
+            self.request_result(request, cx, move |store, result, cx| match result {
+                Ok(_) if is_resolved => {
+                    let request = Request::SetThreadResolved {
+                        thread_id,
+                        resolved: false,
+                    };
+                    store.request(request, cx, |_, _, _| {});
+                }
+                Ok(_) => {}
+                Err(err) => store.notify_result(Err(err), cx),
+            });
+            return;
+        }
+        if resolved && thread.is_some_and(|t| t.number().is_none()) {
+            self.archive_thread(thread_id, false, cx);
+            return;
+        }
+        let request = Request::SetThreadResolved {
+            thread_id,
+            resolved,
+        };
+        self.request(request, cx, |_, _, _| {});
+    }
+
     /// Another window may have set some aside meanwhile.
     fn hear_of_set_aside(&mut self) {
         let there = load_list::<ThreadId>(&self.paths, "set_aside");
@@ -3078,7 +3186,7 @@ impl AppStore {
     }
 
     fn is_unstarted(&self, id: &ThreadId) -> bool {
-        self.workspace.thread(id).is_some_and(|t| !t.is_started())
+        (self.workspace.thread(id)).is_some_and(|t| !t.is_started() && !t.is_coordinator())
     }
 
     /// The blank thread `to` is for what was begun in the chat `from`. It
@@ -3286,6 +3394,8 @@ impl AppStore {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Result<Response, ErrorBody>, &mut Context<Self>) + 'static,
     ) {
+        #[cfg(all(test, feature = "test-support"))]
+        crate::items::built::send(&body);
         let fut: std::pin::Pin<Box<dyn Future<Output = Result<Response, ErrorBody>>>> =
             match self.client.clone() {
                 Some(client) => Box::pin(client.request(body)),
@@ -4353,6 +4463,10 @@ pub struct ThreadState {
     /// Tool groups / reasoning items the user expanded or collapsed,
     /// keyed by their first item id. `true` = expanded.
     pub expanded: HashMap<ItemId, bool>,
+    /// The forms of questions on cards from the project's threads.
+    pub(crate) card_forms: HashMap<RequestId, Entity<crate::ask::AskForm>>,
+    /// Goes up when a card from the project's threads comes or changes.
+    pub(crate) card_changes: usize,
     /// Reports asked for in this window (`/context`, `/usage`); not saved.
     pub cards: Vec<InfoCard>,
     /// Repaints while a turn runs (its elapsed time).
@@ -4413,6 +4527,8 @@ impl ThreadState {
             expanded: HashMap::new(),
             ticker: None,
             cards: Vec::new(),
+            card_forms: HashMap::new(),
+            card_changes: 0,
             reveal: None,
             live_spawned: Default::default(),
             drawn_messages: Default::default(),
@@ -4500,6 +4616,14 @@ impl ThreadState {
         if self.model.is_none() {
             return;
         }
+        let top = self.scroller.read(cx).logical_scroll_top().item_ix;
+        let bookmark = self.scroll_bookmark(top);
+        // Cards belong to no turn, so a page may begin in the middle of one, whose rows then change too.
+        let first = (self.model.iter().flat_map(|m| &m.items)).find(|i| i.parent_id.is_none());
+        let is_cut = first.is_some_and(|first| {
+            let turn = &first.turn_id;
+            is_card(first) || items.iter().any(|i| is_card(i) || i.turn_id == *turn)
+        });
         self.merge_keeping_cards(items.clone());
         if let Some(model) = self.model.as_mut() {
             model.older = older;
@@ -4508,10 +4632,17 @@ impl ThreadState {
             self.sync_markdown(&item.id, &item.body, cx);
             self.sync_view(item, cx);
         }
+        if items.iter().any(is_card) {
+            self.cards_changed();
+        }
         self.drawn_messages.borrow_mut().clear();
         self.visible_messages.borrow_mut().clear();
         let before = self.rows.len();
-        self.rebuild_rows();
+        if is_cut {
+            self.sync_rows_from(None, bookmark, cx);
+        } else {
+            self.rebuild_rows();
+        }
         let added = self.rows.len().saturating_sub(before);
         tracing::debug!(
             items = items.len(),
@@ -4519,9 +4650,11 @@ impl ThreadState {
             older,
             "earlier turns came"
         );
-        self.scroller.update(cx, |s, cx| {
-            s.prepend(added, cx);
-        });
+        if !is_cut {
+            self.scroller.update(cx, |s, cx| {
+                s.prepend(added, cx);
+            });
+        }
         // A message asked to be shown may be in what came.
         if let Some(id) = self.reveal.take() {
             match self.row_of_item(&id) {
@@ -4556,6 +4689,18 @@ impl ThreadState {
                 None => model.items.len(),
             };
         }
+    }
+
+    /// The forms of questions that no card asks any more go.
+    fn cards_changed(&mut self) {
+        self.card_changes += 1;
+        let (Some(model), false) = (self.model.as_ref(), self.card_forms.is_empty()) else {
+            return;
+        };
+        let open: std::collections::HashSet<RequestId> = (model.items.iter())
+            .filter_map(crate::project::cards::open_request)
+            .collect();
+        self.card_forms.retain(|request, _| open.contains(request));
     }
 
     /// A subagent's whole run came (for its tab).
@@ -4687,12 +4832,26 @@ impl ThreadState {
         let top: Vec<usize> = (0..items.len())
             .filter(|&i| items[i].parent_id.is_none() && !is_noise(&items[i]))
             .collect();
+        let runs = |turn: &Option<loft_protocol::TurnId>| {
+            (model.turns.iter()).any(|t| Some(&t.id) == turn.as_ref() && !t.status.is_terminal())
+        };
         let mut k = 0;
         while k < top.len() {
             let turn_id = items[top[k]].turn_id.clone();
             let mut end = k + 1;
             while end < top.len() && turn_id.is_some() && items[top[end]].turn_id == turn_id {
                 end += 1;
+                // Cards belong to no turn: those that came during this one
+                // stand in it, so that it stays one.
+                let cards = top[end..].iter().take_while(|&&i| is_card(&items[i]));
+                let after = end + cards.count();
+                let goes_on = match top.get(after) {
+                    Some(&i) => items[i].turn_id == turn_id,
+                    None => runs(&turn_id),
+                };
+                if goes_on {
+                    end = after;
+                }
             }
             let run = &top[k..end];
             k = end;
@@ -4743,7 +4902,8 @@ impl ThreadState {
                 .filter(|&i| !(done && is_error(i)))
                 .collect();
             // A finished turn that only drew views has nothing to unfold.
-            let only_views = done && work.iter().all(|&i| crate::view::is_view(&items[i]));
+            let only_views = done
+                && (work.iter()).all(|&i| crate::view::is_view(&items[i]) || is_card(&items[i]));
             if only_views {
                 push_runs(&mut rows, items, &work);
             } else if !done || !work.is_empty() {
@@ -5197,6 +5357,7 @@ impl ThreadState {
         self.views
             .retain(|id, _| model.items.iter().any(|i| &i.id == id));
         self.model = Some(model);
+        self.cards_changed();
         let old = self.rebuild_rows();
         self.ensure_ticker(cx);
         self.fetch_turn_diffs(cx);
@@ -5272,6 +5433,9 @@ impl ThreadState {
                     self.sync_markdown(&item.id, &item.body, cx);
                 }
                 self.sync_view(item, cx);
+                if is_card(item) {
+                    self.cards_changed();
+                }
                 Some(item.id.clone())
             }
             Event::RequestOpened { request } | Event::RequestUpdated { request } => {
@@ -5767,7 +5931,9 @@ fn work_stats(items: &[loft_protocol::Item], work: &[usize], units: &[WorkUnit])
         match unit {
             WorkUnit::Step { .. } => stats.steps += 1,
             WorkUnit::Other(Row::Item(i))
-                if !is_said(&items[*i]) && !crate::view::is_view(&items[*i]) =>
+                if !is_said(&items[*i])
+                    && !is_card(&items[*i])
+                    && !crate::view::is_view(&items[*i]) =>
             {
                 stats.steps += 1;
             }

@@ -652,6 +652,22 @@ impl Core {
             | Request::SaveNote { .. }
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. }
+            | Request::ListArtifacts { .. }
+            | Request::ReadArtifact { .. }
+            | Request::ArtifactOpen { .. }
+            | Request::ArtifactPicture { .. }
+            | Request::RenameArtifact { .. }
+            | Request::MakeArtifactLatest { .. }
+            | Request::DuplicateArtifact { .. }
+            | Request::DeleteArtifact { .. }
+            | Request::RestoreArtifact { .. }
+            | Request::ArtifactAt { .. }
+            | Request::ArtifactPins { .. }
+            | Request::AddArtifactComment { .. }
+            | Request::EditArtifactComment { .. }
+            | Request::RemoveArtifactComments { .. }
+            | Request::RestoreArtifactComments { .. }
+            | Request::SendArtifactComments { .. }
             | Request::GitHubLogin
             // Reads scoped to a project or thread folder by `FsRoot`.
             | Request::ListDir { .. }
@@ -790,6 +806,8 @@ impl Core {
             {
                 Ok(())
             }
+            // It takes a path on the daemon's computer.
+            Request::SaveArtifact { .. } => Err(forbidden("Saving an artifact there")),
             // Only an agent's own bridge says what an agent showed.
             Request::ShowView { .. } => Err(forbidden("Showing a view")),
             // A browser is shown the daemon's own page of a view, which

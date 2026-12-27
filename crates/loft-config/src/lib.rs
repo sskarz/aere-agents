@@ -178,6 +178,12 @@ impl Paths {
         self.private_dir().join("notes")
     }
 
+    /// What agents made for the person, with their comments (private;
+    /// `crates/aere-artifacts`).
+    pub fn artifacts_file(&self) -> PathBuf {
+        self.private_dir().join("artifacts.db")
+    }
+
     /// Other machines and the person's iPhone: this machine's key and who was
     /// allowed in (private; `crates/aere-door`).
     pub fn door_dir(&self) -> PathBuf {

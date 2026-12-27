@@ -488,6 +488,7 @@ fn an_image_is_replaced_not_edited() {
         base: Some(roots[0].path()),
         home: None,
         roots: &roots,
+        closed: None,
     };
     let image = reach.read("a.png", Kind::Image).unwrap();
     let id = s.id();
@@ -657,6 +658,7 @@ fn a_file_is_found_as_the_disk_of_a_mac_or_of_windows_finds_it() {
         base: Some(roots[0].path()),
         home: None,
         roots: &roots,
+        closed: None,
     };
     let id = s.id();
     let payload = reach.read(".", Kind::Page).unwrap();
@@ -912,6 +914,7 @@ fn a_file_that_is_no_text_is_not_read() {
         base: None,
         home: None,
         roots: &[Folder::chosen(&site).unwrap()],
+        closed: None,
     };
     let id = s.id();
     let made = s

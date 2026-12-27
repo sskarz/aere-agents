@@ -6,6 +6,9 @@
 //! A long chat opens and switches at once: only the rows on the screen are built, nothing is built twice, and nothing for a chat nobody sees.
 //! Counts, not times.
 
+#[path = "project/window_tests.rs"]
+mod project;
+
 use super::*;
 use crate::items::built;
 use crate::workspace::WorkspaceView;
@@ -88,6 +91,7 @@ fn id(chat: &str) -> ThreadId {
 
 impl<'a> Shown<'a> {
     fn new(cx: &'a mut TestAppContext) -> Self {
+        built::clear();
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::new(home.path());
         let runtime = tokio::runtime::Runtime::new().unwrap();

@@ -5439,6 +5439,7 @@ dependencies = [
 name = "loft-core"
 version = "0.0.13"
 dependencies = [
+ "aere-artifacts",
  "aere-chrome",
  "aere-inbox",
  "aere-limits",
@@ -5690,8 +5691,10 @@ name = "loft-ui"
 version = "0.0.13"
 dependencies = [
  "aere-cue",
+ "aere-inbox",
  "aere-ink",
  "aere-reader",
+ "aere-wire",
  "anyhow",
  "base64 0.22.1",
  "block2 0.6.2",
@@ -5728,6 +5731,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "usvg 0.46.0",
+ "uuid",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

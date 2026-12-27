@@ -346,7 +346,7 @@ impl WorkspaceView {
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.device_preview = false;
-                                    this.panel_open = true;
+                                    this.open_panel();
                                     if let Some(t) = this.store.read(cx).selected.clone() {
                                         this.panel.update(cx, |p, cx| {
                                             p.show_floated_device(&t, window, cx)

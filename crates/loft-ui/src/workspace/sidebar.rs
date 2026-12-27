@@ -8,10 +8,6 @@ use std::collections::HashSet;
 const ROW_HEIGHT: f32 = 34.;
 const ROW_PAD: f32 = 9.;
 
-/// What a run of rows ends with when some threads weren't touched for a
-/// while: a line that shows them. The project they are of, if any.
-type Older = Option<ProjectId>;
-
 impl WorkspaceView {
     /// Open the search field and type in it.
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -34,24 +30,25 @@ impl WorkspaceView {
     fn render_rows(
         &mut self,
         rows: Vec<Nested<'_>>,
-        older: Option<Older>,
+        older: bool,
         indent: usize,
         drawn: &mut Vec<ThreadId>,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
-        let (recent, old) = match &older {
-            Some(_) => split_older(rows, &self.store.read(cx).unread, now_ms()),
-            None => (rows, Vec::new()),
+        let (recent, old) = if older {
+            split_older(rows, &self.store.read(cx).unread, now_ms())
+        } else {
+            (rows, Vec::new())
         };
         let mut list = v_flex();
         for row in &recent {
             list = list.child(self.sidebar_row(row, indent, drawn, p, cx));
         }
-        let Some(key) = older.filter(|_| !old.is_empty()) else {
+        if old.is_empty() {
             return list;
-        };
-        let open = self.show_older.contains(&key);
+        }
+        let open = self.show_older;
         if open {
             for row in &old {
                 list = list.child(self.sidebar_row(row, indent, drawn, p, cx));
@@ -59,7 +56,7 @@ impl WorkspaceView {
         }
         let count = old.iter().filter(|r| r.depth == 0).count();
         list.child(quiet_row(
-            format!("older-{}", key.as_ref().map_or("chats", |k| k.as_str())),
+            "older-chats",
             if open {
                 "Fewer".into()
             } else {
@@ -67,10 +64,8 @@ impl WorkspaceView {
             },
             14. * indent as f32,
             p,
-            cx.listener(move |this, _, _, cx| {
-                if !this.show_older.remove(&key) {
-                    this.show_older.insert(key.clone());
-                }
+            cx.listener(|this, _, _, cx| {
+                this.show_older = !this.show_older;
                 cx.notify();
             }),
         ))
@@ -141,7 +136,7 @@ impl WorkspaceView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (mut projects, mut threads, unread, unfolded, selected) = {
+        let (mut projects, mut threads, unread, selected) = {
             let store = self.store.read(cx);
             (
                 store.workspace.projects.clone(),
@@ -152,10 +147,12 @@ impl WorkspaceView {
                     .workspace
                     .threads
                     .iter()
-                    .map(loft_protocol::Thread::without_commands)
+                    .map(|thread| loft_protocol::Thread {
+                        title: store.title_of(thread),
+                        ..thread.without_commands()
+                    })
                     .collect::<Vec<_>>(),
                 store.unread.clone(),
-                store.unfolded_projects.clone(),
                 store.selected.clone(),
             )
         };
@@ -213,49 +210,51 @@ impl WorkspaceView {
                     ..r
                 })
                 .collect();
-            let rows = self.render_rows(rows, None, 0, &mut drawn, p, cx);
+            let rows = self.render_rows(rows, false, 0, &mut drawn, p, cx);
             list = list.child(section(heading("Needs you").text_color(p.red), rows));
         }
 
         let (pinned, rest) = self.split_pinned(rest, cx);
         if !pinned.is_empty() {
             let rows = nest_forks(pinned, &folded_threads);
-            let rows = self.render_rows(rows, None, 0, &mut drawn, p, cx);
+            let rows = self.render_rows(rows, false, 0, &mut drawn, p, cx);
             list = list.child(section(heading("Pinned"), rows));
         }
 
+        // The project of the open chat, unless that stands further up already.
+        let selected = selected.filter(|id| !drawn.contains(id));
+        let selected =
+            selected.and_then(|id| Some(&threads.iter().find(|t| t.id == id)?.project_id));
         let (mut rows, mut projects_shown) = (v_flex(), false);
-        let ids: Vec<ProjectId> = projects.iter().map(|p| p.id.clone()).collect();
+        let ids: HashSet<&ProjectId> = projects.iter().map(|p| &p.id).collect();
         for project in &projects {
-            let mut threads: Vec<_> = rest
-                .iter()
-                .copied()
-                .filter(|t| t.project_id == project.id)
+            let of_it = |t: &&loft_protocol::Thread| t.project_id == project.id;
+            // Its threads stand on its page, and here only for a search.
+            // Its own chat is the row itself, unless a message in there matched.
+            let has_hit = |t: &loft_protocol::Thread| {
+                !t.is_coordinator() || self.search_hits.contains_key(&t.id)
+            };
+            let found: Vec<_> = (rest.iter().chain(&archived).copied())
+                .filter(|t| searching && of_it(t) && has_hit(t))
                 .collect();
-            if searching && threads.is_empty() {
+            let is_found = project.name.to_lowercase().contains(&self.query);
+            if searching && found.is_empty() && !is_found {
                 continue;
             }
-            // Searching shows every match, folded or not.
-            let folded = !searching && !unfolded.contains(&project.id);
             projects_shown = true;
+            let threads: Vec<_> = threads.iter().filter(of_it).collect();
             rows = rows.child(project_row(
                 &self.store,
                 project,
                 &threads,
-                folded,
+                selected == Some(&project.id),
                 &unread,
-                &ids,
                 window.last_input_was_touch(),
                 p,
                 cx,
             ));
-            if folded {
-                // The open one stays in sight.
-                threads.retain(|t| Some(&t.id) == selected.as_ref());
-            }
-            let older = (!searching && !folded).then(|| Some(project.id.clone()));
-            let threads = nest_forks(threads, &folded_threads);
-            rows = rows.child(self.render_rows(threads, older, 1, &mut drawn, p, cx));
+            let found = nest_forks(found, &folded_threads);
+            rows = rows.child(self.render_rows(found, false, 1, &mut drawn, p, cx));
         }
         if !searching || projects_shown {
             let add = icon_button(
@@ -276,16 +275,18 @@ impl WorkspaceView {
             .copied()
             .filter(|t| !ids.contains(&t.project_id))
             .collect();
+        let archived: Vec<_> = (archived.into_iter())
+            .filter(|t| !ids.contains(&t.project_id))
+            .collect();
         if !own.is_empty() || !archived.is_empty() {
             let any_old = !searching && {
                 let rows = nest_forks(own.clone(), &folded_threads);
                 !split_older(rows, &unread, now_ms()).1.is_empty()
             };
             let rows = nest_forks(own, &folded_threads);
-            let mut rows =
-                self.render_rows(rows, (!searching).then_some(None), 0, &mut drawn, p, cx);
+            let mut rows = self.render_rows(rows, !searching, 0, &mut drawn, p, cx);
             // Past the oldest: what was put away.
-            if !archived.is_empty() && (!any_old || self.show_older.contains(&None)) {
+            if !archived.is_empty() && (!any_old || self.show_older) {
                 rows = rows.children(self.archived_rows(&archived, p, cx));
             }
             list = list.child(section(heading("Chats"), rows));
@@ -554,15 +555,14 @@ impl WorkspaceView {
     }
 }
 
-/// A project's row: click it for its threads. Folded, it says what you'd otherwise miss.
+/// A project's row: click it for its page. It says how its threads stand; those that need the person are in the list above.
 #[allow(clippy::too_many_arguments)]
 fn project_row(
     store: &Entity<AppStore>,
     project: &loft_protocol::Project,
     threads: &[&loft_protocol::Thread],
-    folded: bool,
+    open: bool,
     unread: &HashSet<ThreadId>,
-    all_projects: &[ProjectId],
     touch: bool,
     p: &Palette,
     cx: &mut Context<WorkspaceView>,
@@ -570,77 +570,82 @@ fn project_row(
     let id = project.id.clone();
     let group = SharedString::from(format!("project-{}", project.id));
     let any = |is: fn(&loft_protocol::Thread) -> bool| threads.iter().any(|t| is(t));
-    let mark = folded.then(|| {
-        if any(at_work) {
-            Some(working(p))
-        } else if any(|t| t.status == ThreadStatus::Error) {
-            Some(failed(p))
-        } else {
-            (threads.iter().any(|t| unread.contains(&t.id))).then(|| fresh(p))
-        }
-    });
-    let toggle = {
-        let (store, id) = (store.clone(), id.clone());
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+    let mark = if any(at_work) {
+        Some(working(p))
+    } else if any(|t| t.status == ThreadStatus::Error && !t.is_resolved()) {
+        Some(failed(p))
+    } else {
+        // (What is done tells nobody anything any more.)
+        let is_over =
+            |t: &loft_protocol::Thread| t.is_resolved() || t.status == ThreadStatus::Archived;
+        let mut open = threads.iter().filter(|t| !is_over(t));
+        open.any(|t| unread.contains(&t.id)).then(|| fresh(p))
+    };
+    let show = {
+        let id = id.clone();
+        cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| {
             let id = id.clone();
-            store.update(cx, |s, cx| s.set_folded(&[id], !folded, cx));
-        }
+            let beside = e.modifiers().secondary(cx);
+            this.multi.clear();
+            this.store.update(cx, |s, cx| {
+                if beside {
+                    s.expect_new_pane();
+                }
+                s.open_project(id, cx);
+            });
+            // On a phone the sidebar covers what was picked.
+            if this.sidebar_width != SIDEBAR_WIDTH {
+                this.sidebar_open = false;
+            }
+            cx.notify();
+        })
     };
     let menu = {
-        let (store, all) = (store.clone(), all_projects.to_vec());
+        let store = store.clone();
         let (this_id, this_name) = (id.clone(), project.name.clone());
         move |menu: gpui_kit::component::menu::PopupMenu,
               _: &mut Window,
               cx: &mut Context<gpui_kit::component::menu::PopupMenu>| {
             use gpui_kit::component::menu::PopupMenuItem;
-            let (s1, a1, s2, a2) = (store.clone(), all.clone(), store.clone(), all.clone());
             let pinned = store.read(cx).pinned_projects.contains(&this_id);
             let (s3, i3) = (store.clone(), this_id.clone());
             let (s4, i4) = (store.clone(), this_id.clone());
             let (s5, i5, n5) = (store.clone(), this_id.clone(), this_name.clone());
-            let menu = menu
-                .item(
-                    PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" })
-                        .icon(if pinned {
-                            IconName::PinOff
-                        } else {
-                            IconName::Pin
-                        })
-                        .on_click(move |_, _, cx| {
-                            let id = i3.clone();
-                            s3.update(cx, |s, cx| s.toggle_pinned(id, cx));
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Project Settings…")
-                        .icon(IconName::Settings)
-                        .on_click(move |_, _, cx| {
-                            crate::settings::open_project(s4.clone(), i4.clone(), cx)
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Remove Project…")
-                        .icon(IconName::Trash)
-                        .on_click(move |_, window, cx| {
-                            confirm_remove_project(s5.clone(), i5.clone(), n5.clone(), window, cx)
-                        }),
-                )
-                .separator();
             menu.item(
-                PopupMenuItem::new("Collapse All")
-                    .icon(IconName::ChevronsDownUp)
-                    .on_click(move |_, _, cx| s1.update(cx, |s, cx| s.set_folded(&a1, true, cx))),
+                PopupMenuItem::new(if pinned { "Unpin" } else { "Pin" })
+                    .icon(if pinned {
+                        IconName::PinOff
+                    } else {
+                        IconName::Pin
+                    })
+                    .on_click(move |_, _, cx| {
+                        let id = i3.clone();
+                        s3.update(cx, |s, cx| s.toggle_pinned(id, cx));
+                    }),
             )
             .item(
-                PopupMenuItem::new("Expand All")
-                    .icon(IconName::ChevronsUpDown)
-                    .on_click(move |_, _, cx| s2.update(cx, |s, cx| s.set_folded(&a2, false, cx))),
+                PopupMenuItem::new("Project Settings…")
+                    .icon(IconName::Settings)
+                    .on_click(move |_, _, cx| {
+                        crate::settings::open_project(s4.clone(), i4.clone(), cx)
+                    }),
+            )
+            .item(
+                PopupMenuItem::new("Remove Project…")
+                    .icon(IconName::Trash)
+                    .on_click(move |_, window, cx| {
+                        confirm_remove_project(s5.clone(), i5.clone(), n5.clone(), window, cx)
+                    }),
             )
         }
     };
-    h_flex()
-        .id(SharedString::from(format!("project-head-{}", project.id)))
-        .group(group.clone())
+    let row = h_flex().id(SharedString::from(format!("project-head-{}", project.id)));
+    #[cfg(all(test, feature = "test-support"))]
+    let row = {
+        let name = project.name.clone();
+        row.debug_selector(move || format!("project {name}"))
+    };
+    row.group(group.clone())
         .gap(px(10.))
         .items_center()
         .pl(px(ROW_PAD))
@@ -649,7 +654,11 @@ fn project_row(
         .rounded(px(aere_ink::Corners::Row.radius()))
         .cursor_pointer()
         .text_base()
-        .hover(|d| d.bg(p.hover))
+        .when(open, |d| {
+            d.font_weight(FontWeight::SEMIBOLD)
+                .child(ink::outline(aere_ink::Corners::Row, p.foreground))
+        })
+        .when(!open, |d| d.hover(|d| d.bg(p.hover)))
         .child(crate::project_icon::badge(project, 21., p))
         .child(
             div()
@@ -658,7 +667,7 @@ fn project_row(
                 .truncate()
                 .child(project.name.clone()),
         )
-        .children(mark.flatten().map(|mark| {
+        .children(mark.map(|mark| {
             div()
                 .flex_none()
                 .group_hover(group.clone(), |d| d.invisible())
@@ -685,7 +694,7 @@ fn project_row(
                 )),
         )
         .relative()
-        .on_click(toggle)
+        .on_click(show)
         .context_menu(menu)
         .into_any_element()
 }
@@ -697,11 +706,11 @@ fn at_work(thread: &loft_protocol::Thread) -> bool {
 
 /// Still, unlike the one in the open chat: a list full of busy threads
 /// costs no more to show than any other.
-fn working(p: &Palette) -> AnyElement {
+pub(crate) fn working(p: &Palette) -> AnyElement {
     ink::mark(&aere_ink::WORKING, p.muted_foreground)
 }
 
-fn failed(p: &Palette) -> AnyElement {
+pub(crate) fn failed(p: &Palette) -> AnyElement {
     Icon::new(IconName::CircleAlert)
         .small()
         .text_color(p.danger)
@@ -709,7 +718,7 @@ fn failed(p: &Palette) -> AnyElement {
 }
 
 /// Something in it you haven't seen.
-fn fresh(p: &Palette) -> AnyElement {
+pub(crate) fn fresh(p: &Palette) -> AnyElement {
     div()
         .flex_none()
         .size(px(8.))
@@ -759,6 +768,10 @@ fn thread_row(
 ) -> AnyElement {
     let id = thread.id.clone();
     let editing = renaming.is_some();
+    let view = cx.weak_entity();
+    let rename = move |id, window: &mut Window, cx: &mut App| {
+        _ = view.update(cx, |view, cx| view.start_rename(id, window, cx));
+    };
     let trailing = match thread.status {
         ThreadStatus::WaitingApproval => Some(ink::needs_you(p)),
         ThreadStatus::Error => Some(failed(p)),
@@ -841,9 +854,13 @@ fn thread_row(
             .when(u.busy, |d| d.child(working(p)))
             .child(format!("+{}", u.count))
     });
-    h_flex()
-        .id(SharedString::from(format!("thread-{}", thread.id)))
-        .relative()
+    let row = h_flex().id(SharedString::from(format!("thread-{}", thread.id)));
+    #[cfg(all(test, feature = "test-support"))]
+    let row = {
+        let title = thread.title.clone();
+        row.debug_selector(move || format!("chat {title}"))
+    };
+    row.relative()
         .gap(px(10.))
         .items_center()
         .group("thread-row")
@@ -861,12 +878,11 @@ fn thread_row(
         })
         .when(picked, |d| d.bg(p.selected))
         .when(!open && !picked, |d| d.hover(|d| d.bg(p.hover)))
-        // Which agent runs it.
-        .child(div().flex_none().child(crate::brand::agent_logo(
-            thread.harness.as_str(),
-            px(17.),
-            p,
-        )))
+        .child(
+            div()
+                .flex_none()
+                .child(mark_of(thread, store.read(cx), 17., p)),
+        )
         .child(match (renaming, hit) {
             // Renaming: the title is a field; Esc puts it back.
             (Some(input), _) => div()
@@ -950,21 +966,31 @@ fn thread_row(
                         .gap(px(2.))
                         .claims_press()
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .child({
+                        // (A project keeps its own chat.)
+                        .when(!thread.is_coordinator(), |d| {
                             use gpui_kit::component::button::{Button, ButtonVariants as _};
                             let (store, id) = (store.clone(), thread.id.clone());
-                            Button::new(SharedString::from(format!("row-archive-{}", thread.id)))
+                            let (icon, words) = match thread.number() {
+                                Some(_) => (IconName::Check, "Resolve"),
+                                None => (IconName::Archive, "Archive"),
+                            };
+                            d.child(
+                                Button::new(SharedString::from(format!(
+                                    "row-archive-{}",
+                                    thread.id
+                                )))
                                 .cursor_pointer()
-                                .icon(IconName::Archive)
+                                .icon(icon)
                                 .ghost()
                                 .xsmall()
-                                .tooltip("Archive")
+                                .tooltip(words)
                                 .claims_press()
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
                                     let id = id.clone();
-                                    store.update(cx, |s, cx| s.archive_thread(id, false, cx));
-                                })
+                                    store.update(cx, |s, cx| s.set_done(id, true, cx));
+                                }),
+                            )
                         })
                         .child({
                             use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -978,7 +1004,7 @@ fn thread_row(
                                 .xsmall()
                                 .dropdown_menu_with_anchor(
                                     gpui_kit::Anchor::TopRight,
-                                    thread_menu_items(thread, store, cx.entity().downgrade()),
+                                    thread_menu_items(thread, store, rename.clone()),
                                 )
                                 .on_open_change(move |open, _, cx| {
                                     let row = row.clone();
@@ -1041,7 +1067,7 @@ fn thread_row(
                 .context_menu(bulk_menu_items(ids, store, cx.entity().downgrade()))
                 .into_any_element(),
             None => d
-                .context_menu(thread_menu_items(thread, store, cx.entity().downgrade()))
+                .context_menu(thread_menu_items(thread, store, rename.clone()))
                 .into_any_element(),
         })
         .into_any_element()

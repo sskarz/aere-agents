@@ -31,6 +31,9 @@ pub enum Wants {
     Question(Question),
 }
 
+/// What a permission's words end with where a card doesn't say all there is to allow: it takes only a no.
+pub const NOT_ALL: &str = " (not all of it: read it in the thread)";
+
 impl Wants {
     /// The agent's words, as short as a card takes them, and whether that is all of what a permission is about.
     pub(crate) fn fitted(self) -> (Self, bool) {
@@ -47,7 +50,7 @@ impl Wants {
                     line
                 } else {
                     // Its end, or a second line, could be the part that matters.
-                    format!("{line} (not all of it: read it in the thread)")
+                    format!("{line}{NOT_ALL}")
                 };
                 let offers_always = offers_always && is_whole;
                 (
