@@ -1916,6 +1916,12 @@ mod tests {
             ran(&mut t, "w4", "ScheduleWakeup", Value::Null, false),
             [true]
         );
+        // One whose time has come is over with the turn it began.
+        let mut t = Translator::new();
+        let now = json!({"scheduledFor": PAST, "clampedDelaySeconds": 60, "wasClamped": false});
+        assert_eq!(ran(&mut t, "w5", "ScheduleWakeup", now, false), [true]);
+        let done = json!({"type": "result", "subtype": "success", "is_error": false, "result": ""});
+        assert_eq!(wakes(&turn_events(&mut t, &[done])), [false]);
         // Another tool sets nothing.
         let mut t = Translator::new();
         assert_eq!(ran(&mut t, "b1", "Bash", json!({"id": "a"}), false), NONE);

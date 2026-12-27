@@ -40,6 +40,9 @@ enum Pending {
     Skills,
     /// `/goal <objective>`: Codex starts working toward it by itself.
     GoalStart,
+    /// The model, effort and mode, ahead of this request (its kind, method
+    /// and params).
+    Settings(Box<(Pending, &'static str, Value)>),
     /// The commands Codex left running; an older Codex can't say.
     Terminals,
     /// `/goal`: show the goal that comes back.
@@ -641,6 +644,65 @@ impl Translator {
         )
     }
 
+    /// Put the picked model and mode into what opens a thread.
+    fn choose(&self, params: &mut Value) {
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
+        if let Some(mode) = self.mode {
+            let (approval, sandbox) = thread_policy(mode);
+            params["approvalPolicy"] = json!(approval);
+            params["sandbox"] = json!(sandbox);
+        }
+    }
+
+    /// Put the picked model, effort and mode into `params`, for this turn
+    /// and those after it. Whether there was any.
+    fn choose_for_turns(&self, params: &mut Value) -> bool {
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &self.effort {
+            params["effort"] = json!(effort);
+        }
+        if let Some(mode) = self.mode {
+            let (approval, sandbox) = turn_policy(mode);
+            params["approvalPolicy"] = approval;
+            params["sandboxPolicy"] = sandbox;
+        }
+        self.model.is_some() || self.effort.is_some() || self.mode.is_some()
+    }
+
+    /// A request that sets Codex to work without a `turn/start` of ours,
+    /// which would say the model, the effort and the mode: they are said
+    /// first, and the request goes out once Codex has taken them.
+    fn settled(&mut self, then: Pending, method: &'static str, params: Value) -> Vec<Out> {
+        let mut settings = json!({ "threadId": params["threadId"] });
+        vec![Out::Send(if self.choose_for_turns(&mut settings) {
+            let then = Box::new((then, method, params));
+            self.request(Pending::Settings(then), "thread/settings/update", settings)
+        } else {
+            self.request(then, method, params)
+        })]
+    }
+
+    /// A pick for the turns Codex starts by itself toward a goal; for
+    /// others it goes with our next `turn/start`.
+    fn tell_goal(&mut self) -> Vec<Out> {
+        let Some(thread) = self.thread_id.clone().filter(|_| self.goal_active) else {
+            return vec![];
+        };
+        let mut settings = json!({ "threadId": thread });
+        if !self.choose_for_turns(&mut settings) {
+            return vec![];
+        }
+        vec![Out::Send(self.request(
+            Pending::Other,
+            "thread/settings/update",
+            settings,
+        ))]
+    }
+
     fn open_thread(&mut self) -> Value {
         let instructions = self.standing_note.clone();
         match (self.resume.clone(), self.fork_from.clone()) {
@@ -649,6 +711,8 @@ impl Translator {
                 if let Some(text) = instructions {
                     params["developerInstructions"] = json!(text);
                 }
+                // Without them Codex goes on as it was last told to.
+                self.choose(&mut params);
                 self.request(Pending::ThreadResume, "thread/resume", params)
             }
             (None, Some(parent)) => {
@@ -660,14 +724,7 @@ impl Translator {
                 if let Some(text) = instructions {
                     params["developerInstructions"] = json!(text);
                 }
-                if let Some(model) = &self.model {
-                    params["model"] = json!(model);
-                }
-                if let Some(mode) = self.mode {
-                    let (approval, sandbox) = thread_policy(mode);
-                    params["approvalPolicy"] = json!(approval);
-                    params["sandbox"] = json!(sandbox);
-                }
+                self.choose(&mut params);
                 self.request(Pending::ThreadFork, "thread/fork", params)
             }
             (None, None) => {
@@ -675,14 +732,7 @@ impl Translator {
                 if let Some(text) = instructions {
                     params["developerInstructions"] = json!(text);
                 }
-                if let Some(model) = &self.model {
-                    params["model"] = json!(model);
-                }
-                if let Some(mode) = self.mode {
-                    let (approval, sandbox) = thread_policy(mode);
-                    params["approvalPolicy"] = json!(approval);
-                    params["sandbox"] = json!(sandbox);
-                }
+                self.choose(&mut params);
                 self.request(Pending::ThreadStart, "thread/start", params)
             }
         }
@@ -694,6 +744,21 @@ impl Translator {
             && (rest.is_empty() || rest.starts_with(char::is_whitespace))
         {
             return self.goal_command(rest.trim(), thread);
+        }
+        if let Some(rest) = trimmed.strip_prefix("/review")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let rest = rest.trim();
+            let target = if rest.is_empty() {
+                json!({ "type": "uncommittedChanges" })
+            } else {
+                json!({ "type": "custom", "instructions": rest })
+            };
+            return self.settled(
+                Pending::TurnStart,
+                "review/start",
+                json!({ "threadId": thread, "target": target }),
+            );
         }
         vec![Out::Send(self.turn_start_request(text, images, thread))]
     }
@@ -713,11 +778,11 @@ impl Translator {
                 "thread/goal/set",
                 set("paused"),
             ))],
-            "resume" => vec![Out::Send(self.request(
+            "resume" => self.settled(
                 Pending::GoalSay("Goal resumed: Codex picks it back up."),
                 "thread/goal/set",
                 set("active"),
-            ))],
+            ),
             "clear" => vec![Out::Send(self.request(
                 Pending::GoalSay("Goal cleared."),
                 "thread/goal/clear",
@@ -725,11 +790,11 @@ impl Translator {
             ))],
             objective => {
                 // Codex starts a turn of its own toward an active goal.
-                vec![Out::Send(self.request(
+                self.settled(
                     Pending::GoalStart,
                     "thread/goal/set",
                     json!({ "threadId": thread, "objective": objective, "status": "active", "origin": "user" }),
-                ))]
+                )
             }
         }
     }
@@ -782,28 +847,12 @@ impl Translator {
     }
 
     fn turn_start_request(&mut self, text: &str, images: &[String], thread: &str) -> Value {
-        // Codex commands, run through the app-server as turns of their own.
-        let trimmed = text.trim();
-        if trimmed == "/compact" {
+        // A Codex command, run through the app-server as a turn of its own.
+        if text.trim() == "/compact" {
             return self.request(
                 Pending::TurnStart,
                 "thread/compact/start",
                 json!({ "threadId": thread }),
-            );
-        }
-        if let Some(rest) = trimmed.strip_prefix("/review")
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            let rest = rest.trim();
-            let target = if rest.is_empty() {
-                json!({ "type": "uncommittedChanges" })
-            } else {
-                json!({ "type": "custom", "instructions": rest })
-            };
-            return self.request(
-                Pending::TurnStart,
-                "review/start",
-                json!({ "threadId": thread, "target": target }),
             );
         }
         let mut input = vec![json!({ "type": "text", "text": text })];
@@ -827,17 +876,7 @@ impl Translator {
             "threadId": thread,
             "input": input,
         });
-        if let Some(model) = &self.model {
-            params["model"] = json!(model);
-        }
-        if let Some(effort) = &self.effort {
-            params["effort"] = json!(effort);
-        }
-        if let Some(mode) = self.mode {
-            let (approval, sandbox) = turn_policy(mode);
-            params["approvalPolicy"] = approval;
-            params["sandboxPolicy"] = sandbox;
-        }
+        self.choose_for_turns(&mut params);
         self.request(Pending::TurnStart, "turn/start", params)
     }
 
@@ -979,12 +1018,12 @@ impl Translator {
 
     pub fn set_model(&mut self, model: Option<String>) -> Vec<Out> {
         self.model = model; // applied on the next turn/start
-        vec![]
+        self.tell_goal()
     }
 
     pub fn set_permission_mode(&mut self, mode: Option<PermissionMode>) -> Vec<Out> {
         self.mode = mode;
-        vec![]
+        self.tell_goal()
     }
 
     pub fn respond(
@@ -1063,7 +1102,21 @@ impl Translator {
             return vec![];
         };
         match kind {
+            Pending::Settings(then) => {
+                let (then, method, params) = *then;
+                let Some(err) = v.get("error") else {
+                    return vec![Out::Send(self.request(then, method, params))];
+                };
+                let why = err.get("message").and_then(Value::as_str);
+                return self.say(format!(
+                    "Codex didn't take this thread's model and mode, so nothing was started: {}",
+                    why.unwrap_or("it didn't say why")
+                ));
+            }
             Pending::Terminals => {
+                if self.pending.values().any(|p| *p == Pending::Terminals) {
+                    return vec![]; // a later answer is on its way
+                }
                 self.terminals = v
                     .pointer("/result/data")
                     .and_then(Value::as_array)
@@ -1206,6 +1259,7 @@ impl Translator {
                     codex_commands(&[]),
                 ))],
                 Pending::GoalStart
+                | Pending::Settings(_)
                 | Pending::Terminals
                 | Pending::GoalShow
                 | Pending::GoalSay(_) => vec![],
@@ -1282,6 +1336,7 @@ impl Translator {
             | Pending::Steer(..)
             | Pending::Query { .. }
             | Pending::GoalStart
+            | Pending::Settings(_)
             | Pending::Terminals
             | Pending::GoalShow
             | Pending::GoalSay(_) => vec![],
@@ -2524,6 +2579,8 @@ mod tests {
         ] {
             let (called, params) = started(None, resume, fork);
             assert_eq!(called, method);
+            // Nor which mode to run in, unless one was picked.
+            assert!(params.get("approvalPolicy").is_none(), "{params}");
             assert!(params.get("developerInstructions").is_none(), "{params}");
             let (_, params) = started(Some("Be brief."), resume, fork);
             assert_eq!(params["developerInstructions"], "Be brief.");
@@ -2857,15 +2914,23 @@ mod tests {
     #[test]
     fn commands_and_skills() {
         let mut t = Translator::new("/w".into(), None, None, None);
-        let review = t.turn_start_request("/review", &[], "T1");
+        let only = |out: Vec<Out>| match <[Out; 1]>::try_from(out) {
+            Ok([Out::Send(v)]) => v,
+            other => panic!("{other:?}"),
+        };
+        let review = only(t.turn_start("/review", &[], "T1"));
         assert_eq!(review["method"], "review/start");
         assert_eq!(review["params"]["target"]["type"], "uncommittedChanges");
-        let custom = t.turn_start_request("/review look at auth", &[], "T1");
+        let custom = only(t.turn_start("/review look at auth", &[], "T1"));
         assert_eq!(custom["params"]["target"]["instructions"], "look at auth");
         assert_eq!(
             t.turn_start_request("/compact", &[], "T1")["method"],
             "thread/compact/start"
         );
+        // One Codex doesn't offer here is a message like any other.
+        let init = only(t.turn_start("/init", &[], "T1"));
+        assert_eq!(init["method"], "turn/start");
+        assert_eq!(init["params"]["input"][0]["text"], "/init");
         // Skills arrive as commands that insert `$name`, and a mention sends the skill.
         let id = t.request(Pending::Skills, "skills/list", json!({}))["id"]
             .as_u64()
@@ -2951,6 +3016,91 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_opens_with_the_picked_model_and_mode() {
+        for (resume, fork) in [(None, None), (Some("T"), None), (None, Some("T"))] {
+            let mode = Some(PermissionMode::ReadOnly);
+            let mut t = Translator::new(
+                "/w".into(),
+                Some("m".into()),
+                mode,
+                resume.map(str::to_owned),
+            );
+            t.fork_from = fork.map(str::to_owned);
+            t.initialize();
+            let out = t.on_line(r#"{"id":1,"result":{}}"#);
+            let Out::Send(open) = &out[1] else { panic!() };
+            let params = &open["params"];
+            assert_eq!(params["model"], "m");
+            assert_eq!(params["approvalPolicy"], "untrusted");
+            assert_eq!(params["sandbox"], "read-only");
+        }
+    }
+
+    /// What sets Codex to work without a `turn/start` of ours runs with the
+    /// mode picked last, not the one of the turn before.
+    #[test]
+    fn a_goal_or_a_review_runs_with_the_picked_mode() {
+        let only = |out: &[Out]| {
+            let sent: Vec<Value> = out
+                .iter()
+                .filter_map(|o| match o {
+                    Out::Send(v) => Some(v.clone()),
+                    _ => None,
+                })
+                .collect();
+            let [v] = sent.as_slice() else {
+                panic!("{sent:?}")
+            };
+            v.clone()
+        };
+        for (command, method) in [
+            ("/goal make the tests pass", "thread/goal/set"),
+            ("/goal resume", "thread/goal/set"),
+            ("/review", "review/start"),
+        ] {
+            let mode = Some(PermissionMode::FullAccess);
+            let mut t = Translator::new("/w".into(), Some("m".into()), mode, None);
+            t.thread_id = Some("T1".into());
+            t.effort = Some("high".into());
+            assert!(
+                t.set_permission_mode(Some(PermissionMode::ReadOnly))
+                    .is_empty()
+            );
+            let settings = only(&t.start_turn(command));
+            assert_eq!(settings["method"], "thread/settings/update");
+            assert_eq!(
+                settings["params"],
+                json!({"threadId": "T1", "model": "m", "effort": "high",
+                    "approvalPolicy": "untrusted", "sandboxPolicy": {"type": "readOnly"}})
+            );
+            let taken = json!({"id": settings["id"], "result": {}});
+            assert_eq!(only(&t.on_value(&taken))["method"], method);
+
+            // Refused: nothing starts, and the thread says why.
+            let settings = only(&t.start_turn(command));
+            let refused = json!({"id": settings["id"], "error": {"message": "unknown method"}});
+            let out = t.on_value(&refused);
+            assert!(!out.iter().any(|o| matches!(o, Out::Send(_))));
+            assert!(events(&out).iter().any(|e| matches!(e,
+                HarnessEvent::ItemCompleted { body: Some(ItemBody::AssistantMessage { text }), .. }
+                    if text.contains("nothing was started: unknown method"))));
+            assert!(matches!(
+                events(&out).last(),
+                Some(HarnessEvent::TurnCompleted { .. })
+            ));
+        }
+
+        // A goal it is at hears of a new pick at once.
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        t.on_value(&json!({"method": "thread/goal/updated",
+            "params": {"threadId": "T1", "goal": {"status": "active"}}}));
+        let told = only(&t.set_permission_mode(Some(PermissionMode::ReadOnly)));
+        assert_eq!(told["method"], "thread/settings/update");
+        assert_eq!(told["params"]["approvalPolicy"], "untrusted");
+    }
+
+    #[test]
     fn a_goal_or_a_command_left_running_keeps_codex() {
         let mut t = Translator::new("/w".into(), None, None, None);
         t.thread_id = Some("T1".into());
@@ -2994,6 +3144,17 @@ mod tests {
         let none = json!({"id": id, "result": {"data": []}});
         assert_eq!(holds(&t.on_value(&none)), [false]);
         assert!(asked(&t.on_value(&command)).is_none());
+        // Of two answers the later one counts.
+        let id = asked(&t.on_value(&ended)).unwrap();
+        assert_eq!(
+            holds(&t.on_value(&json!({"id": id, "result": {"data": [{"processId": "1"}]}}))),
+            [true]
+        );
+        let first = asked(&t.on_value(&command)).unwrap();
+        let second = asked(&t.on_value(&command)).unwrap();
+        let answer = |id: Value| json!({"id": id, "result": {"data": []}});
+        assert!(t.on_value(&answer(first)).is_empty());
+        assert_eq!(holds(&t.on_value(&answer(second))), [false]);
         // A Codex that can't say has nothing to report.
         let id = asked(&t.on_value(&ended)).unwrap();
         let old = json!({"id": id, "error": {"code": -32601, "message": "unknown method"}});
@@ -3011,6 +3172,7 @@ mod tests {
         let out = t.on_value(&named("T1", json!("Fix the login")));
         assert!(matches!(&events(&out)[..], [HarnessEvent::Title(n)] if n == "Fix the login"));
         assert!(t.on_value(&named("T1", Value::Null)).is_empty());
+        assert!(t.on_value(&named("T1", json!(" "))).is_empty());
         // A subagent's name isn't the thread's.
         assert!(t.on_value(&named("T2", json!("Other"))).is_empty());
     }

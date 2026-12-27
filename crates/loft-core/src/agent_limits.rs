@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What an agent may grant through Agentloft's own tools (its MCP server).
 //!
 //! Those tools are allowed without asking in every permission mode (the
@@ -54,10 +55,16 @@ fn refused(message: String) -> ErrorBody {
 }
 
 /// Settings an agent below full access may change: how Agentloft looks and
-/// behaves, and agents' defaults; not which programs run or with what.
+/// behaves, and agents' defaults; not which programs run or with what, nor
+/// what only the person turns on (`docs/agents.md`).
 fn harmless(key: &str) -> bool {
     let parts: Vec<&str> = key.split('.').collect();
     match parts.as_slice() {
+        ["titles", "generate"]
+        | [
+            "threads",
+            "compact_when_idle" | "suggest_next" | "codex_note",
+        ] => false,
         ["ui", ..] | ["worktrees", _] | ["titles", _] | ["threads", _] => true,
         ["browser", "search" | "home" | "human_input"] => true,
         ["projects", "new_dir" | "base_dir"] => true,
@@ -260,6 +267,11 @@ mod tests {
             "usage.price_catalog",
             "web.enabled",
             "anything.else",
+            "harness.codex.idle_timeout_minutes",
+            "titles.generate",
+            "threads.compact_when_idle",
+            "threads.suggest_next",
+            "threads.codex_note",
         ] {
             assert!(!harmless(key), "{key}");
         }
@@ -270,6 +282,7 @@ mod tests {
             "browser.home",
             "projects.new_dir",
             "titles.model",
+            "threads.resume_at_reset",
         ] {
             assert!(harmless(key), "{key}");
         }

@@ -7,7 +7,7 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 - The person's own environment, the way their login shell sets it up, and the folder of the thread.
 - Aere's tools, as one MCP server named `agentloft`. The notes that say when to use them come with the server, not with the prompt.
 - The model, the effort and the mode the person picked. Nothing is sent for one they didn't pick.
-- What the person wrote. Aere adds words of its own only when something changed under the agent that it can't know: files were put back, the worktree is a new one, the conversation comes from another agent.
+- What the person wrote. Aere adds words of its own only when something changed under the agent that it can't know: files were put back, the worktree is a new one or its setup failed or was refused, the conversation comes from another agent. After a usage limit it goes on with "Continue where you left off." if the person asked for that (`threads.resume_at_reset`).
 
 ## What only happens when the person turns it on
 
@@ -22,6 +22,8 @@ Claude Code isn't started with `--allow-dangerously-skip-permissions`. It takes 
 
 Claude Code names a conversation only when its app asks (`generate_session_title`, what its own apps send). Aere asks once, with the first message.
 
+A model or mode picked before a Codex goal or review goes to Codex first (`thread/settings/update`): those start turns that carry neither.
+
 ## When an agent is ended
 
 An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (10; 0 is never) and comes back with the next message, in the same conversation. It has something to do while
@@ -29,6 +31,8 @@ An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (1
 - a turn runs, or a question waits for the person;
 - something runs in the background: commands, subagents;
 - it holds something that would end with it: a job it scheduled, a goal it works toward, a command it left running (`HarnessEvent::Holds`).
+
+Changing the agent, or a setting it takes only from its start, ends it all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again.
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
 
@@ -42,6 +46,8 @@ One that can't open a conversation again in a new process isn't ended (`HarnessE
 | Antigravity | `agy acp` | a second `session/prompt` | `session_info_update` |
 | Kiro | `kiro-cli acp` | `_session/steer` | `session_info_update` |
 | GitHub Copilot | `copilot --acp --stdio` | `_session/steering` | `session_info_update` |
+
+A thread takes the agent's title until the person names it or the engine is started again.
 
 Copilot was tried only up to its sign-in (1.0.129), without an account. Everything after that is tested with a stand-in.
 

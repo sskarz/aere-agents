@@ -90,7 +90,9 @@ pub(crate) fn clean(reply: &str) -> Option<String> {
     let line = line
         .trim_start_matches(['"', '\'', '`', '*', '“', '‘', ' '])
         .trim_end_matches(['"', '\'', '`', '*', '”', '’', '.', '!', ':', ';', ',', ' ']);
-    let title = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Nothing that can hide or turn around what stands beside it.
+    let seen: String = line.chars().filter(|c| !steers_text(*c)).collect();
+    let title = seen.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
         return None;
     }
@@ -101,6 +103,13 @@ pub(crate) fn clean(reply: &str) -> Option<String> {
     cut.truncate(cut.trim_end().len());
     cut.push('…');
     Some(cut)
+}
+
+/// Control characters (not white space) and those that set the direction of
+/// the text around them.
+fn steers_text(c: char) -> bool {
+    (c.is_control() && !c.is_whitespace())
+        || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 #[cfg(test)]
@@ -126,6 +135,11 @@ mod tests {
             Some("Web client pairing")
         );
         assert_eq!(clean("  \n\"\"\n"), None);
+        assert_eq!(
+            clean("\u{1b}[31mFix\tthe \u{202e}login\u{2069}").as_deref(),
+            Some("[31mFix the login")
+        );
+        assert_eq!(clean("\u{202e}\u{7}"), None);
         let long = clean(&"word ".repeat(30)).unwrap();
         assert!(long.ends_with('…') && long.chars().count() <= MAX_CHARS);
     }

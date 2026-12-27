@@ -158,6 +158,19 @@ enum RunEnd {
     Eof,
 }
 
+/// A message, and the question for a name if the conversation has none.
+fn start_turn(
+    t: &mut Translator,
+    input: &loft_harness::TurnInput,
+    images: &[(String, String)],
+) -> Vec<Out> {
+    let mut outs = t.start_turn_with(&input.prompt_text(), images);
+    if let Some(said) = &input.name_for {
+        outs.extend(t.ask_name(said));
+    }
+    outs
+}
+
 async fn run(
     mut ends: SessionEnds,
     mut stdin: ChildStdin,
@@ -196,12 +209,7 @@ async fn run(
                 let outs = match cmd {
                     Some(SessionCommand::StartTurn(input)) => {
                         let images = read_images(&input.images).await;
-                        let text = input.prompt_text();
-                        let mut outs = t.start_turn_with(&text, &images);
-                        if input.name_wanted {
-                            outs.extend(t.ask_name(&input.text));
-                        }
-                        outs
+                        start_turn(&mut t, &input, &images)
                     }
                     Some(SessionCommand::Steer(input)) => {
                         let images = read_images(&input.images).await;
@@ -620,6 +628,32 @@ mod tests {
             allowed_tools: vec![],
             standing_note: None,
         }
+    }
+
+    #[test]
+    fn a_name_is_asked_for_only_when_one_is_wanted() {
+        let started = |name_for: Option<&str>| {
+            let input = loft_harness::TurnInput {
+                text: "[A note.]\n\nfix the login".into(),
+                images: Vec::new(),
+                handoff: None,
+                name_for: name_for.map(str::to_owned),
+            };
+            let asked: Vec<_> = start_turn(&mut Translator::new(), &input, &[])
+                .into_iter()
+                .filter_map(|out| match out {
+                    Out::Send(v) if v["type"] == "control_request" => Some(v["request"].clone()),
+                    _ => None,
+                })
+                .collect();
+            asked
+        };
+        assert!(started(None).is_empty());
+        assert_eq!(
+            started(Some("fix the login")),
+            [serde_json::json!({"subtype": "generate_session_title",
+                "description": "fix the login", "persist": true})]
+        );
     }
 
     #[test]

@@ -786,6 +786,7 @@ mod tests {
     fn only_known_keys_with_the_right_values() {
         assert!(rule("ui.theme").is_some());
         assert!(rule("harness.codex.default_model").is_some());
+        assert!(rule("harness.copilot.path").is_some());
         assert!(rule("harness.nope.default_model").is_none());
         assert!(rule("ui.secret").is_none());
         assert!(rule("ui.keys.new_thread").is_some());

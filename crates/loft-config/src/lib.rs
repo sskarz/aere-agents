@@ -2208,6 +2208,11 @@ name = "No command"
         let cfg = Config::load(&Paths::new(dir.path())).unwrap();
         assert_eq!(cfg.harness.claude.path, "/x/claude");
         assert_eq!(cfg.harness.claude.idle_timeout_minutes, 10);
+        // What asks or tells an agent something is off until turned on.
+        assert!(!cfg.threads.compact_when_idle);
+        assert!(!cfg.threads.suggest_next);
+        assert!(!cfg.threads.codex_note);
+        assert!(!cfg.titles.generate);
     }
 
     #[test]

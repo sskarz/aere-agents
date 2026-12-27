@@ -265,7 +265,7 @@ Notice{level, text}   Error{fatal, text}   SessionExited{code, signal}
 
 ### 2.4 Claude Code ([ADR-0003](adr/0003-claude-stream-json-in-rust.md))
 
-**Spawn.** One process per *active* thread. It stays alive across turns because stream-json input keeps stdin open. It is closed after an idle timeout (default 15 min) and reopened with `--resume`.
+**Spawn.** One process per *active* thread. It stays alive across turns because stream-json input keeps stdin open. It is closed after an idle timeout (default 10 min) and reopened with `--resume`.
 
 ```
 claude -p --output-format stream-json --input-format stream-json --verbose \

@@ -94,9 +94,10 @@ pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageInput>,
     pub handoff: Option<HandoffContext>,
-    /// The thread has no name yet: an agent that names a conversation only
-    /// when its app asks (Claude Code) is asked to.
-    pub name_wanted: bool,
+    /// The conversation has no name yet, and this is what the person wrote:
+    /// an agent that names one only when its app asks (Claude Code) is
+    /// asked to.
+    pub name_for: Option<String>,
 }
 
 impl TurnInput {

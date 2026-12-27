@@ -106,23 +106,7 @@ impl Harness for CodexHarness {
         if let Some(stderr) = child.stderr.take() {
             tail.collect(stderr, cfg.thread_label.clone());
         }
-        let mut translator = Translator::new(
-            cfg.cwd.to_string_lossy().into_owned(),
-            cfg.model.clone(),
-            cfg.permission_mode,
-            cfg.resume.clone(),
-        );
-        translator.effort = cfg.effort.clone();
-        // `mcp__agentloft` in allowed_tools → auto-approve that server's tools.
-        translator.fork_from = cfg.fork_from.clone();
-        translator.fork_at = cfg.fork_at.clone();
-        translator.standing_note = cfg.standing_note.clone();
-        translator.auto_allow_mcp = cfg
-            .allowed_tools
-            .iter()
-            .filter_map(|t| t.strip_prefix("mcp__"))
-            .map(|s| s.split("__").next().unwrap_or(s).to_owned())
-            .collect();
+        let translator = translator_for(&cfg);
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         tokio::spawn(async move {
@@ -149,6 +133,28 @@ impl Harness for CodexHarness {
 enum RunEnd {
     Shutdown(ChildStdin),
     Eof,
+}
+
+/// What `cfg` says, in Codex's words.
+fn translator_for(cfg: &SessionConfig) -> Translator {
+    let mut translator = Translator::new(
+        cfg.cwd.to_string_lossy().into_owned(),
+        cfg.model.clone(),
+        cfg.permission_mode,
+        cfg.resume.clone(),
+    );
+    translator.effort = cfg.effort.clone();
+    // `mcp__agentloft` in allowed_tools → auto-approve that server's tools.
+    translator.fork_from = cfg.fork_from.clone();
+    translator.fork_at = cfg.fork_at.clone();
+    translator.standing_note = cfg.standing_note.clone();
+    translator.auto_allow_mcp = cfg
+        .allowed_tools
+        .iter()
+        .filter_map(|t| t.strip_prefix("mcp__"))
+        .map(|s| s.split("__").next().unwrap_or(s).to_owned())
+        .collect();
+    translator
 }
 
 async fn run(
@@ -530,7 +536,7 @@ mod tests {
 
     #[test]
     fn mcp_servers_become_config_overrides() {
-        let cfg = SessionConfig {
+        let mut cfg = SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),
             model: None,
@@ -558,6 +564,10 @@ mod tests {
         ));
         assert!(args.contains(&r#"mcp_servers.agentloft.args=["mcp","--thread","T"]"#.to_owned()));
         assert!(args.contains(&"mcp_servers.agentloft.tool_timeout_sec=3600".to_owned()));
+        assert_eq!(translator_for(&cfg).standing_note, None);
+        cfg.standing_note = Some("Be brief.".into());
+        let note = translator_for(&cfg).standing_note;
+        assert_eq!(note.as_deref(), Some("Be brief."));
     }
 
     #[cfg(unix)]
