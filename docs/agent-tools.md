@@ -60,5 +60,5 @@ These have nothing of ours beside them:
 - `Seat::instructions` takes the browser part's words from outside: they are the browser piece's.
 - A new agent in `Agent::ALL` changes the lists, so record them again, or say in the test why they differ.
 - On a Mac, install the skills' `text(true)`. The browser app writes the same files, and each would undo the other's.
-- Why a note is refused is in `aere-notes`' words: pass them on as a `Refusal`. A save needs what the person typed in the project's chats only when `aere_notes::claims_rule` says so of its text. Pass each message as an entry of its own, whole and without what was pasted.
+- Why a note is refused is in `aere-notes`' words: pass them on as a `Refusal`. A save needs what the person typed in the project's chats only when `aere_notes::claims_rule` says so of its text. Pass each message whole, as an entry of its own, and leave out any with something pasted in it: what is left of one could mean the opposite.
 - `aere-projects` names `~/.aere/copies` as the place of threads' copies. Keep the folder there or change the skill in both apps.
