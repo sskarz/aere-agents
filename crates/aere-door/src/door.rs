@@ -420,8 +420,8 @@ impl Seat {
         self.to.send(Msg::IsNow { conn, is }).await.ok();
     }
 
-    pub(crate) async fn opened(&self, binding: String, at: Option<SocketAddr>) {
-        let (conn, binding) = (self.conn, Some(binding));
+    pub(crate) async fn opened(&self, binding: String, at: SocketAddr) {
+        let (conn, binding, at) = (self.conn, Some(binding), Some(at));
         self.to.send(Msg::Opened { conn, binding, at }).await.ok();
     }
 
@@ -825,6 +825,7 @@ impl Running {
                 self.boxes.insert(conn, to);
                 let (near, far) = (self.on_network.borrow().clone(), self.tailscale());
                 there.routes.extend(finder::ways(&there.sign, &near, &far));
+                there.routes.extend(self.lines.tried.found(&there.sign));
                 let (lines, is_over) = (self.lines.clone(), self.is_over.subscribe());
                 self.links.spawn(net::reach(there, seat, lines, is_over));
             }
@@ -834,7 +835,7 @@ impl Running {
                 self.tell(conn, ToLine::End);
                 self.boxes.remove(&conn);
             }
-            Do::IsAt { there } => self.lines.tried.is_it(there),
+            Do::IsAt { sign, there } => self.lines.tried.is_it(&sign, there),
             Do::Save => self.save(),
             Do::Refuse { guest } => self.host.refuse(guest, Refusal::TryLater, now()),
             Do::Changed => {}

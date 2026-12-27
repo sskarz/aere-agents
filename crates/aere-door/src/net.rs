@@ -32,6 +32,8 @@ const SEND_SIZE: usize = 64 * 1024;
 const DIAL_TIME: Duration = Duration::from_secs(20);
 /// For one address.
 const CONNECT_TIME: Duration = Duration::from_secs(8);
+/// It has to say who it is by then too.
+const MEET_TIME: Duration = Duration::from_secs(12);
 /// A name may lead to many addresses.
 const MAX_OF_NAME: usize = 4;
 /// Or who doesn't even say that it arrived.
@@ -285,7 +287,7 @@ pub(crate) async fn reach(
         // Nothing is said to it before there is a line, but that it is over.
         _ = seat.next() => return,
     };
-    let Ok(Some((socket, mut line))) = found else {
+    let Ok(Some((socket, mut line, at))) = found else {
         return;
     };
     if goal.is_to_connect {
@@ -293,7 +295,7 @@ pub(crate) async fn reach(
     }
     let binding = line.binding().map(str::to_owned);
     if let Some(binding) = binding.filter(|_| line.begin_use()) {
-        let at = socket.peer_addr().ok();
+        // Not the socket's word for it: when the other side has closed it already there is none.
         seat.opened(binding, at).await;
         talk(socket, line, None, None, Some(seat), lines, is_over).await;
     }
@@ -304,9 +306,9 @@ async fn dial(
     goal: &There,
     tried: &Tried,
     is_this_machine: &IsThisMachine,
-) -> Option<(TcpStream, DirectLine)> {
+) -> Option<(TcpStream, DirectLine, SocketAddr)> {
     for there in &goal.passed_over {
-        tried.doubt(*there);
+        tried.doubt(&goal.sign, *there);
     }
     let mut tries = JoinSet::new();
     for (address, port) in places(&goal.routes) {
@@ -319,15 +321,16 @@ async fn dial(
                 if goal.passed_over.contains(&there) || is_this_machine(there.ip().to_canonical()) {
                     continue;
                 }
-                // Until it answers as it should.
-                tried.doubt(there);
-                if let Some(found) = meet(there, &goal).await {
+                let met = tokio::time::timeout(MEET_TIME, meet(there, &goal)).await;
+                if let Ok(Some((socket, line))) = met {
                     // Without its key anybody may have said that. The greeting shows it.
                     if goal.host.is_some() {
-                        tried.is_it(there);
+                        tried.is_it(&goal.sign, there);
                     }
-                    return Some(found);
+                    return Some((socket, line, there));
                 }
+                // Not where another one was faster: nothing is known of that place then.
+                tried.doubt(&goal.sign, there);
             }
             None
         });
@@ -651,7 +654,6 @@ fn prepare(socket: &TcpStream) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seen::Standing;
 
     fn is_gone(one: &Stranger) -> bool {
         let all = one.all.lock().expect("no test broke while it held this");
@@ -709,8 +711,17 @@ mod tests {
                 addresses: vec![there.ip().to_string()],
                 port: there.port(),
             };
+            // Another one takes its time. Nothing is known of it when this one was faster.
+            let takes_long = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+            let takes_long = takes_long.expect("a port");
+            let silent = Route {
+                port: takes_long.local_addr().expect("an address").port(),
+                ..route.clone()
+            };
+            let mut routes = vec![route.clone()];
+            routes.extend(is_met.then(|| silent.clone()));
             let goal = There {
-                routes: vec![route.clone()],
+                routes,
                 sign: sign_of(wanted.id()),
                 host: is_known.then(|| wanted.id().to_owned()),
                 is_to_connect: false,
@@ -731,15 +742,17 @@ mod tests {
             };
             let tried = Tried::default();
             let is_this_machine: IsThisMachine = Arc::new(|_| false);
-            let dial = async { dial(&goal, &tried, &is_this_machine).await.is_some() };
+            let dial = async {
+                let found = dial(&goal, &tried, &is_this_machine).await;
+                found.map(|(.., at)| at)
+            };
             let both = async { tokio::join!(dial, answer) };
             let both = tokio::time::timeout(Duration::from_secs(60), both).await;
-            assert_eq!(both.expect("in time"), (is_met, None));
-            let standing = match is_known && is_met {
-                true => Standing::Proved,
-                false => Standing::Doubted,
-            };
-            assert_eq!(tried.standing(&route), standing);
+            assert_eq!(both.expect("in time"), (is_met.then_some(there), None));
+            assert_eq!(tried.is_doubted(&goal.sign, &route), !is_met);
+            assert!(!tried.is_doubted(&goal.sign, &silent));
+            let found = (is_known && is_met).then_some(route);
+            assert_eq!(tried.found(&goal.sign), Vec::from_iter(found));
         }
     }
 

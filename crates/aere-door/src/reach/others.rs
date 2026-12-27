@@ -23,7 +23,7 @@ use crate::tailscale::is_tailscale_text;
 const IDLE_TIME: Duration = Duration::from_secs(60);
 
 /// So many addresses are tried where another one answers.
-const MAX_PASSED_OVER: usize = 8;
+const MAX_PASSED_OVER: usize = 32;
 
 /// Where a machine was the last time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +64,7 @@ pub(crate) enum Do {
     },
     /// The machine that is being connected proved that it is there.
     IsAt {
+        sign: String,
         there: SocketAddr,
     },
     /// After what was sent.
@@ -556,9 +557,11 @@ impl Others {
                 match act {
                     Act::Dial => self.dial(&mut one, there.clone()),
                     Act::Reached(step) => {
-                        let at = self.new.as_ref().and_then(|new| new.at);
-                        if let (DeviceStep::Send(_), Some(there)) = (&step, at) {
-                            self.out.push(Do::IsAt { there });
+                        if let (DeviceStep::Send(_), Some(new)) = (&step, &self.new)
+                            && let Some(there) = new.at
+                        {
+                            let sign = new.found.sign.clone();
+                            self.out.push(Do::IsAt { sign, there });
                         }
                         nexts.push(gate.reached(line, &step, now));
                     }

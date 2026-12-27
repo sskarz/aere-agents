@@ -9,7 +9,7 @@ use aere_wire::{About, DeviceKind, Ending, Event, Greeting, Numbered, Refusal, R
 /// A line has to be there by then, and the greeting done.
 const REACH_TIME: Duration = Duration::from_secs(40);
 /// One that is being connected says at once who it is, if it is there.
-const GREETING_TIME: Duration = Duration::from_secs(10);
+const GREETING_TIME: Duration = Duration::from_secs(5);
 /// Where something was asked and nothing at all comes back, the line is dead.
 const ANSWER_TIME: Duration = Duration::from_secs(20);
 /// Between two tries, where somebody says that it is there.

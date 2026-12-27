@@ -204,7 +204,10 @@ impl Two {
                 room.host.refuse(guest, why, room.now);
             }
             Do::Welcome { peer, .. } => assert_eq!(peer, self.id(there)),
-            Do::IsAt { there } => self.proved.push(there),
+            Do::IsAt { sign, there: at } => {
+                assert_eq!(sign, sign_of(&self.id(there)));
+                self.proved.push(at);
+            }
             Do::Save | Do::Changed => {}
         }
     }
@@ -431,6 +434,12 @@ async fn whoever_says_it_is_that_machine_doesnt_keep_it_away() {
         two.wait(1).await;
         two.are_connected();
     }
+    // Nor do many of them.
+    let mut two = Two::new().await;
+    two.liars = vec![Refuses(Refusal::TryLater); 16];
+    two.press_connect(0);
+    two.settle().await;
+    assert!(two.connecting(0).is_some_and(|one| one.code.is_some()));
     // It isn't there: then the person hears what was wrong.
     let texts = [
         (HasAnotherKey, "Another machine answers"),
@@ -509,7 +518,7 @@ async fn what_the_person_hears_is_about_the_right_machine() {
 
     // Nor among very many.
     let mut two = Two::new().await;
-    two.liars = vec![Lie::HasAnotherKey; 20];
+    two.liars = vec![Lie::HasAnotherKey; 40];
     two.press_connect(0);
     two.settle().await;
     let problem = two.problem(0).expect("it is over");

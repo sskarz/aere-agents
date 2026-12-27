@@ -232,7 +232,7 @@ fn a_line_that_stays_silent_is_given_up() {
     let key = Identity::new().id().to_owned();
     let new = Link::connecting(identity.clone(), "Laptop", None);
     let known = Link::new(identity, "Laptop", key);
-    for (mut link, patience) in [(new, 10), (known, 40)] {
+    for (mut link, patience) in [(new, 5), (known, 40)] {
         link.connect(now);
         link.opened(Some("a line".into()), now);
         link.tick(now + Duration::from_secs(patience - 1));
