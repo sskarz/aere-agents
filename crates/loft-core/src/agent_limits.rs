@@ -43,6 +43,15 @@ pub(crate) fn thread_level(mode: Option<PermissionMode>) -> PermissionMode {
     mode.unwrap_or(PermissionMode::AskAll)
 }
 
+/// How much a thread's agent may do at most: everything, in a mode of its own
+/// nobody knows, or as it works by itself.
+pub(crate) fn thread_reach(thread: &Thread) -> PermissionMode {
+    thread
+        .permission_mode
+        .filter(|_| !thread.mode_unsure)
+        .unwrap_or(PermissionMode::FullAccess)
+}
+
 pub(crate) fn label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => "read-only",
@@ -98,19 +107,6 @@ impl Core {
         Ok(())
     }
 
-    /// How much a thread's agent may do at most: everything, in a mode of its
-    /// own nobody knows, or as it works by itself.
-    pub(crate) fn thread_reach(&self, thread: &Thread) -> PermissionMode {
-        let known = |id: &String| {
-            let mode = self.mode_of(thread, id);
-            mode.is_some_and(|m| m.level.is_some() && !m.at_least)
-        };
-        let level = thread.permission_mode;
-        level
-            .filter(|_| thread.mode_id.as_ref().is_none_or(known))
-            .unwrap_or(PermissionMode::FullAccess)
-    }
-
     /// Refuse what thread `from`'s agent would have `other` do if that may do
     /// more than it. Two of the same agent in the same mode may do the same.
     pub(crate) fn check_agent_reaches(
@@ -124,7 +120,7 @@ impl Core {
         if mode(&caller) == mode(other) {
             return Ok(());
         }
-        self.check_agent_grants(from, self.thread_reach(other), what)
+        self.check_agent_grants(from, thread_reach(other), what)
     }
 
     /// Which other threads thread `from`'s agent may read.

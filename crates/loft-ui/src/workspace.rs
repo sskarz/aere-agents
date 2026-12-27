@@ -5757,10 +5757,12 @@ impl WorkspaceView {
             .as_deref()
             .map(|e| crate::model_picker::effort_label(e).to_owned());
         let current_mode = {
-            use crate::model_picker::{known_level, mode_name, mode_of};
+            use crate::model_picker::{mode_name, mode_of};
             let modes = self.store.read(cx).modes_of(&model.thread);
             let (level, id) = mode_of(&model.thread, modes);
-            level.map(|_| (known_level(modes, level, id), mode_name(modes, level, id)))
+            // One of unknown reach is shown by its name alone.
+            let known = level.filter(|_| !model.thread.mode_unsure);
+            level.map(|_| (known, mode_name(modes, level, id)))
         };
         let harness = model.thread.harness.clone();
         let scroller_state = state.scroller.clone();

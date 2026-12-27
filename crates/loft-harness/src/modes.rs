@@ -58,6 +58,11 @@ pub fn name(id: &str) -> String {
     if out.is_empty() { id.to_owned() } else { out }
 }
 
+/// Whether an agent's id for a mode can be kept and shown.
+pub fn fits(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID && !id.chars().any(unseen)
+}
+
 /// A list from an agent, fit to keep and show: no empty, endless or repeated
 /// entries, and not too many.
 pub fn tidy(modes: impl IntoIterator<Item = ModeInfo>) -> Vec<ModeInfo> {
@@ -67,11 +72,12 @@ pub fn tidy(modes: impl IntoIterator<Item = ModeInfo>) -> Vec<ModeInfo> {
             break;
         }
         // An id has to go back as it came, so a long one is left out.
-        let fits = mode
-            .id
-            .as_ref()
-            .is_none_or(|id| !id.is_empty() && id.len() <= MAX_ID && !id.chars().any(unseen));
-        if !fits || out.iter().any(|m| m.id == mode.id) {
+        let fits = mode.id.as_deref().is_none_or(fits);
+        let is_there = |m: &ModeInfo| match &mode.id {
+            Some(_) => m.id == mode.id,
+            None => m.id.is_none() && m.level == mode.level,
+        };
+        if !fits || out.iter().any(is_there) {
             continue;
         }
         mode.name = line(&mode.name, MAX_NAME);
@@ -95,9 +101,27 @@ pub struct Picked {
     pub id: Option<String>,
     /// Nobody picked one: the agent's own Auto, else what it has by itself.
     pub open: bool,
+    /// The agent may do more in it than `level` says.
+    pub unsure: bool,
 }
 
 impl Picked {
+    /// Whether the same was picked. How sure its level is is no part of that.
+    pub fn same_as(&self, other: &Picked) -> bool {
+        (self.level, &self.id, self.open) == (other.level, &other.id, other.open)
+    }
+
+    /// The agent's mode `mode`, picked by its id: as the least there is if
+    /// nobody knows it.
+    pub fn by_id(mode: &ModeInfo) -> Picked {
+        Picked {
+            level: Some(mode.level.unwrap_or(PermissionMode::ReadOnly)),
+            id: mode.id.clone(),
+            open: false,
+            unsure: mode.level.is_none() || mode.at_least,
+        }
+    }
+
     /// What it comes to in the agent's mode `mode`, which stands in for it
     /// (`None`: the agent names none).
     pub fn stands_for(&self, mode: Option<&ModeInfo>) -> Picked {
@@ -111,11 +135,15 @@ impl Picked {
                 level: Some(most),
                 ..self.clone()
             },
-            Some(mode) => Picked {
-                level: Some(mode.level.unwrap_or(PermissionMode::ReadOnly).min(most)),
-                id: mode.id.clone(),
-                open: self.open,
-            },
+            Some(mode) => {
+                let is = Picked::by_id(mode);
+                Picked {
+                    level: is.level.min(Some(most)),
+                    open: self.open,
+                    unsure: is.unsure || is.level > Some(most),
+                    ..is
+                }
+            }
             None => Picked {
                 open: self.open,
                 ..Default::default()
@@ -278,6 +306,7 @@ mod tests {
             level,
             id: id.map(str::to_owned),
             open,
+            unsure: false,
         }
     }
 
@@ -287,51 +316,60 @@ mod tests {
             at_least: true,
             ..mode(id)
         };
-        for (pick, is, now) in [
+        for (pick, is, unsure, now) in [
             // The very level: still picked by it.
             (
                 picked(Some(Auto), None, false),
                 Some(mode("auto")),
+                false,
                 picked(Some(Auto), None, false),
             ),
             (
                 picked(None, None, true),
                 Some(mode("auto")),
+                false,
                 picked(Some(Auto), None, true),
             ),
             (
                 picked(Some(Auto), None, false),
                 Some(mode("default")),
+                false,
                 picked(Some(AskAll), Some("default"), false),
             ),
             // One that may do more than it says goes by its name.
             (
                 picked(Some(AskAll), None, false),
                 Some(at_least("default")),
+                true,
                 picked(Some(AskAll), Some("default"), false),
             ),
             (
                 picked(Some(AskAll), None, false),
                 Some(mode("yolo")),
+                true,
                 picked(Some(AskAll), Some("yolo"), false),
             ),
             (
                 picked(None, None, true),
                 Some(mode("yolo")),
+                true,
                 picked(Some(Auto), Some("yolo"), true),
             ),
             // Of one nobody knows the least is said.
             (
                 picked(Some(Auto), None, true),
                 Some(mode("mine")),
+                true,
                 picked(Some(ReadOnly), Some("mine"), true),
             ),
             (
                 picked(Some(Auto), None, true),
                 None,
+                false,
                 picked(None, None, true),
             ),
         ] {
+            let now = Picked { unsure, ..now };
             assert_eq!(pick.stands_for(is.as_ref()), now, "{pick:?} {is:?}");
         }
     }

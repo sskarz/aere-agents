@@ -36,7 +36,7 @@ pub use automations::{describe as describe_schedule, local_text, parse_local};
 
 pub use agent_role::AgentPass;
 use anyhow::Result;
-use loft_harness::Harness;
+use loft_harness::{Harness, modes};
 use loft_protocol::{
     Delta, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
     Project, ProjectId, Request, RequestStatus, Response, Snapshot, Thread, ThreadId, ThreadStatus,
@@ -1058,9 +1058,9 @@ impl Core {
         }
     }
 
-    /// The modes a thread's agent offers: in its own conversation, if it said
-    /// so there, else as `harness` was last heard to.
-    pub(crate) fn mode_of(&self, thread: &Thread, id: &str) -> Option<loft_protocol::ModeInfo> {
+    /// The mode `id` of a thread's agent: of those it offers in this
+    /// conversation, if it said so, else as it was last heard to.
+    fn mode_of(&self, thread: &Thread, id: &str) -> Option<loft_protocol::ModeInfo> {
         let own = thread.harness_sessions.get(thread.harness.as_str());
         let modes = match own {
             Some(own) if !own.modes.is_empty() => own.modes.clone(),
@@ -1077,14 +1077,9 @@ impl Core {
             .unwrap_or_default()
     }
 
-    /// How much the mode `id` of a thread's agent lets it do, by the list
-    /// the agent gives: one it doesn't say, or whose name nobody knows,
-    /// counts as the least. Refused if the agent has no such mode.
-    async fn mode_level(
-        &self,
-        thread: &ThreadId,
-        id: &str,
-    ) -> CoreResult<loft_protocol::PermissionMode> {
+    /// The mode `id` of a thread's agent, with how much it lets it do by the
+    /// list the agent gives. Refused if the agent has no such mode.
+    async fn mode_by_id(&self, thread: &ThreadId, id: &str) -> CoreResult<modes::Picked> {
         let thread = self
             .with_store(|s| s.thread(thread))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
@@ -1098,9 +1093,7 @@ impl Core {
                 "the agent has no such mode (any more)",
             )
         })?;
-        Ok(mode
-            .level
-            .unwrap_or(loft_protocol::PermissionMode::ReadOnly))
+        Ok(modes::Picked::by_id(&mode))
     }
 
     /// Slash commands a live session reported for `(harness, cwd)`.
@@ -1985,13 +1978,15 @@ impl Core {
             } => {
                 // How much one of the agent's own modes allows is what the
                 // agent's list says, never the caller.
-                let mode = match &id {
-                    Some(id) => Some(self.mode_level(&thread_id, id).await?),
-                    None => mode,
+                let picked = match &id {
+                    Some(id) => self.mode_by_id(&thread_id, id).await?,
+                    None => modes::Picked {
+                        level: mode,
+                        ..Default::default()
+                    },
                 };
                 self.thread_call(&thread_id, |reply| ThreadCmd::SetPermissionMode {
-                    mode,
-                    id,
+                    picked,
                     reply,
                 })
                 .await
@@ -2892,6 +2887,7 @@ impl Core {
             permission_mode,
             mode_id: None,
             mode_open: mode_open(permission_mode),
+            mode_unsure: false,
             effort,
             native_session_id: None,
             status: ThreadStatus::Idle,

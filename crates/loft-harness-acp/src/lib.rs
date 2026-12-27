@@ -646,6 +646,7 @@ impl Harness for AcpHarness {
         translator.id = self.id.clone();
         translator.mode_id = cfg.mode_id.clone();
         translator.mode_open = cfg.mode_open;
+        translator.known_modes = cfg.modes.clone();
         translator.own_mode = cfg.own_mode.clone();
         translator.left_mode = cfg.left_mode;
         translator.is_antigravity = self.id == HarnessId::ANTIGRAVITY;
@@ -927,7 +928,7 @@ async fn run(
                     }) => t.respond_with(&native_request_id, decision, reply.as_ref()),
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
                     Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
-                    Some(SessionCommand::SetPermissionMode(mode, id)) => t.set_mode(mode, id),
+                    Some(SessionCommand::SetPermissionMode(picked)) => t.set_picked(picked),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }
@@ -1627,8 +1628,10 @@ read l
         let say = |command| session.commands.send(command).unwrap();
         was_told(&log, &[r#""modeId":"plan""#]).await;
         say(SessionCommand::SetPermissionMode(
-            None,
-            Some("build".into()),
+            loft_harness::modes::Picked {
+                id: Some("build".into()),
+                ..Default::default()
+            },
         ));
         say(SessionCommand::StartTurn(says("go")));
         was_told(&log, &[r#""modeId":"build""#, r#""session/prompt""#]).await;

@@ -244,7 +244,7 @@ async fn run(
                     Some(SessionCommand::SetModel(model)) => t.set_model(model.as_deref()),
                     // The core restarts the session with `--effort` instead.
                     Some(SessionCommand::SetEffort(_)) => vec![],
-                    Some(SessionCommand::SetPermissionMode(mode, id)) => t.set_mode(mode, id),
+                    Some(SessionCommand::SetPermissionMode(picked)) => t.set_picked(picked),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
                 if dispatch(&events, &mut stdin, &mut waiting, outs).await.is_err() {
@@ -936,7 +936,11 @@ mod tests {
             // Left to the agent, and it has no automatic one.
             assert_eq!(told.contains("--permission-mode new\n"), !open, "{told}");
             let pick = |level, id: Option<&str>| {
-                let pick = SessionCommand::SetPermissionMode(level, id.map(str::to_owned));
+                let pick = SessionCommand::SetPermissionMode(loft_harness::modes::Picked {
+                    level,
+                    id: id.map(str::to_owned),
+                    ..Default::default()
+                });
                 session.commands.send(pick).unwrap();
             };
             pick(None, Some("newer"));

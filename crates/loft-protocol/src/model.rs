@@ -166,6 +166,10 @@ pub struct Thread {
     /// one it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mode_open: bool,
+    /// The agent's mode may let it do more than `permission_mode` says: one
+    /// of its own that nobody knows, or that it works in by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_unsure: bool,
     /// Reasoning effort (`low` … `max`); `None` = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -294,6 +298,7 @@ impl Thread {
             permission_mode,
             mode_id,
             mode_open,
+            mode_unsure,
             effort,
             native_session_id,
             status,
@@ -324,6 +329,7 @@ impl Thread {
             permission_mode: *permission_mode,
             mode_id: mode_id.clone(),
             mode_open: *mode_open,
+            mode_unsure: *mode_unsure,
             effort: effort.clone(),
             native_session_id: native_session_id.clone(),
             status: *status,

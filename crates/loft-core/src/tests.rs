@@ -6527,8 +6527,8 @@ async fn an_agents_own_mode_is_picked_by_its_name() {
     let told = s.command().await;
     assert!(matches!(
         &told,
-        loft_harness::SessionCommand::SetPermissionMode(Some(PermissionMode::Auto), Some(id))
-            if id == "auto"
+        loft_harness::SessionCommand::SetPermissionMode(m)
+            if m.level == Some(PermissionMode::Auto) && m.id.as_deref() == Some("auto")
     ));
     s.ends.emit(completed());
     s.is_ended().await;
@@ -6634,10 +6634,14 @@ async fn a_thread_shows_the_mode_its_agent_works_in() {
         level,
         id: id.map(str::to_owned),
         open,
+        unsure: false,
     };
     let now = |p: &Played| {
         let t = p.now();
-        picked(t.permission_mode, t.mode_id.as_deref(), t.mode_open)
+        Picked {
+            unsure: t.mode_unsure,
+            ..picked(t.permission_mode, t.mode_id.as_deref(), t.mode_open)
+        }
     };
     let own = picked(Some(PermissionMode::AskAll), Some("default"), true);
     s.turn(vec![HarnessEvent::InMode {
@@ -6667,7 +6671,10 @@ async fn a_thread_shows_the_mode_its_agent_works_in() {
 
     // What was said of the mode before the pick doesn't undo it.
     pick(&p, None, Some("mine")).await.unwrap();
-    let mine = picked(Some(PermissionMode::ReadOnly), Some("mine"), false);
+    let mine = Picked {
+        unsure: true,
+        ..picked(Some(PermissionMode::ReadOnly), Some("mine"), false)
+    };
     assert_eq!(now(&p), mine);
     let nothing = picked(None, None, false);
     s.ends.emit(HarnessEvent::InMode {
@@ -6750,10 +6757,10 @@ async fn an_approved_plan_leaves_only_a_mode_for_planning() {
         let is = (p.now().permission_mode, p.now().mode_id);
         assert_eq!(is, (Some(level), now.map(str::to_owned)), "{id}");
         if decision != DecisionKind::Deny {
-            let SessionCommand::SetPermissionMode(told, by_name) = s.command().await else {
+            let SessionCommand::SetPermissionMode(told) = s.command().await else {
                 panic!("not told of its mode")
             };
-            assert_eq!((told, by_name), is, "{id}");
+            assert_eq!((told.level, told.id), is, "{id}");
         }
     }
 }
@@ -6849,6 +6856,9 @@ async fn a_mode_of_unknown_reach_counts_as_the_most() {
         ("default", "mine", false),
         ("mine", "mine", true),
         ("mine", "default", false),
+        // As low by its name's level, but nobody knows.
+        ("plan", "mine", false),
+        ("mine", "plan", true),
         ("yolo", "mine", true),
     ] {
         for (thread, id) in [(&me, own), (&child.id, childs)] {
@@ -6867,6 +6877,138 @@ async fn a_mode_of_unknown_reach_counts_as_the_most() {
         let answer = p.core.handle_agent(steer, &agent).await;
         let refused = matches!(&answer, Err(e) if e.code == ErrorCode::Forbidden);
         assert_eq!(refused, !may, "{own} to {childs}: {answer:?}");
+    }
+}
+
+/// An agent that may do more than its mode says is taken to, also after the
+/// daemon started again.
+#[tokio::test]
+async fn a_mode_that_may_allow_more_is_remembered_as_one() {
+    use loft_harness::{HarnessEvent, modes::Picked};
+    let mut p = Played::new(NEVER, |_| {}).await;
+    let ask = Some(PermissionMode::AskAll);
+    pick(&p, ask, None).await.unwrap();
+    p.send("go").await;
+    let asked = Picked {
+        level: ask,
+        ..Default::default()
+    };
+    let now = Picked {
+        id: Some("build".into()),
+        unsure: true,
+        ..asked.clone()
+    };
+    let mut s = p.session().await;
+    s.turn(vec![HarnessEvent::InMode { asked, now }]).await;
+    p.until(turn_done).await;
+    drop(s);
+    for again in [false, true] {
+        if again {
+            p.restart().await;
+        }
+        let t = p.now();
+        assert_eq!((t.permission_mode, t.mode_unsure), (ask, true), "{again}");
+        assert_eq!(
+            crate::agent_limits::thread_reach(&t),
+            PermissionMode::FullAccess
+        );
+    }
+    // With a mode that is known it is no longer so.
+    pick(&p, None, Some("default")).await.unwrap();
+    assert!(!p.now().mode_unsure);
+}
+
+/// Picked before the first message, it holds for another agent too. One that
+/// nobody picked is that agent's own default.
+#[tokio::test]
+async fn a_mode_picked_first_stays_with_another_agent() {
+    use PermissionMode::*;
+    for (mode, id, is, open) in [
+        (None, None, Some(Auto), true),
+        (Some(ReadOnly), None, Some(ReadOnly), false),
+        (None, Some("plan"), Some(ReadOnly), false),
+        (None, Some("yolo"), Some(FullAccess), false),
+    ] {
+        let p = Played::new(NEVER, |_| {}).await;
+        if mode.is_some() || id.is_some() {
+            pick(&p, mode, id).await.unwrap();
+        }
+        p.run_with(HarnessId::CLAUDE).await;
+        let t = p.now();
+        assert_eq!(
+            (t.permission_mode, t.mode_open),
+            (is, open),
+            "{mode:?} {id:?}"
+        );
+        assert_eq!(t.mode_id, None);
+    }
+}
+
+/// An agent's list of modes is kept only as far as it fits.
+#[tokio::test]
+async fn an_endless_list_of_modes_is_cut() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    let mode = |id: String| loft_protocol::ModeInfo {
+        name: id.repeat(100),
+        id: Some(id),
+        ..Default::default()
+    };
+    let modes = (0..5000).map(|n| mode(format!("m{n}")));
+    let long = mode("x".repeat(1 << 16));
+    let modes = std::iter::once(long).chain(modes).collect();
+    s.turn(vec![loft_harness::HarnessEvent::ModesAvailable(modes)])
+        .await;
+    p.until(turn_done).await;
+    let kept = p.core.modes(&HarnessId(HarnessId::CODEX.into()));
+    assert!((1..100).contains(&kept.len()), "{}", kept.len());
+    assert!(kept.iter().all(|m| m.name.len() < 100));
+    assert!(kept[0].id.as_ref().unwrap().len() < 100);
+}
+
+/// A message that was stopped before it reached the agent takes along what
+/// the agent must know of the talk before, the next time.
+#[tokio::test]
+async fn a_message_that_never_went_out_leaves_its_handoff_to_the_next() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    for unsent in [true, false] {
+        let mut p = Played::new(NEVER, |_| {}).await;
+        p.send("remember this").await;
+        p.session().await.turn(vec![]).await;
+        p.until(turn_done).await;
+        p.run_with(HarnessId::CLAUDE).await;
+        p.send("and now").await;
+        let mut s = p.session().await;
+        let SessionCommand::StartTurn(input) = s.command().await else {
+            panic!("not a message")
+        };
+        assert!(input.handoff.is_some());
+        s.ready("S");
+        s.ends.emit(HarnessEvent::TurnStarted);
+        if unsent {
+            s.ends.emit(HarnessEvent::Unsent);
+        }
+        s.ends.emit(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Interrupted,
+            usage: None,
+            error: None,
+        });
+        p.until(|_, turns| turns.len() == 2 && turns[1].status.is_terminal())
+            .await;
+        p.send("again").await;
+        // A session that never got anything is opened anew.
+        let next = loop {
+            match s.command().await {
+                SessionCommand::StartTurn(input) => break input,
+                SessionCommand::Shutdown => {
+                    drop(s);
+                    s = p.session().await;
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(next.handoff.is_some(), unsent);
     }
 }
 

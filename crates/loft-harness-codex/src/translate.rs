@@ -137,6 +137,13 @@ pub struct Translator {
     pub mode: Option<PermissionMode>,
     /// The picked mode by Codex's own id, a permission profile.
     pub mode_id: Option<String>,
+    /// The mode the running turn was started in, if another was picked since.
+    turn_mode: Option<(Option<PermissionMode>, Option<String>)>,
+    /// The conversation is opened again, with the sandbox for the picked
+    /// profile's level in place of that: Codex wouldn't open it with it.
+    without_profile: bool,
+    /// The conversation couldn't be started: the next message tries again.
+    not_opened: bool,
     /// Codex may still have a model, an effort or a mode of ours though none
     /// is picked any more: it keeps the last one, also over a resume.
     left_model: bool,
@@ -696,7 +703,7 @@ impl Translator {
             let (approval, sandbox) = thread_policy(mode);
             params["approvalPolicy"] = json!(approval);
             params["approvalsReviewer"] = json!(reviewer(mode));
-            match &self.mode_id {
+            match self.mode_id.as_ref().filter(|_| !self.without_profile) {
                 Some(id) => {
                     params["approvalPolicy"] = json!(profile_approval(mode));
                     params["permissions"] = json!(id);
@@ -1025,6 +1032,9 @@ impl Translator {
         self.stop_asked = false;
         self.queued.clear();
         let mut out = self.deny_open();
+        if status == TurnStatus::Interrupted {
+            out.push(Out::Event(HarnessEvent::Unsent));
+        }
         out.push(Out::Event(HarnessEvent::TurnCompleted {
             status,
             usage: None,
@@ -1171,15 +1181,21 @@ impl Translator {
         self.interrupted = false;
         self.stop_asked = false;
         self.usage = None;
+        self.turn_mode = None;
         self.own_turn_pending = true;
         let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
         match self.thread_id.clone() {
             Some(thread) => {
                 out.extend(self.turn_start_with_handoff(text, images, handoff, &thread))
             }
-            None => self
-                .queued
-                .push_back((text.to_owned(), images.to_vec(), handoff)),
+            None => {
+                self.queued
+                    .push_back((text.to_owned(), images.to_vec(), handoff));
+                // It couldn't be opened for the message before.
+                if std::mem::take(&mut self.not_opened) {
+                    out.extend(self.open_thread());
+                }
+            }
         }
         out
     }
@@ -1195,6 +1211,15 @@ impl Translator {
             }
             return self.start_turn_with(text, images);
         };
+        // Codex takes another mode with the next turn only.
+        if self.turn_allows_more() {
+            self.steer_backlog.push((text.to_owned(), images.to_vec()));
+            return vec![Out::Event(HarnessEvent::Notice {
+                level: NoticeLevel::Info,
+                text: "Codex takes this message in the mode you picked, once it is done here."
+                    .into(),
+            })];
+        }
         let mut input = vec![json!({ "type": "text", "text": text })];
         input.extend(
             images
@@ -1206,6 +1231,17 @@ impl Translator {
             "turn/steer",
             json!({ "threadId": thread, "expectedTurnId": turn, "input": input }),
         ))]
+    }
+
+    /// Whether the running turn may do more than the mode picked since.
+    fn turn_allows_more(&self) -> bool {
+        let Some(runs_in) = &self.turn_mode else {
+            return false;
+        };
+        match (runs_in, (self.mode, &self.mode_id)) {
+            ((Some(runs), None), (Some(picked), None)) => *runs > picked,
+            ((mode, id), picked) => (*mode, id) != picked,
+        }
     }
 
     /// Send the messages that waited for the turn's id.
@@ -1257,6 +1293,7 @@ impl Translator {
             "turn/interrupt",
             json!({ "threadId": thread, "turnId": turn }),
         )));
+        out.extend(self.unsent());
         out
     }
 
@@ -1273,6 +1310,11 @@ impl Translator {
     }
 
     pub fn set_mode(&mut self, mode: Option<PermissionMode>, id: Option<String>) -> Vec<Out> {
+        // One that is on its way has its mode already.
+        if self.turn_id.is_some() || (self.own_turn_pending && self.queued.is_empty()) {
+            let runs_in = (self.mode, self.mode_id.clone());
+            self.turn_mode.get_or_insert(runs_in);
+        }
         self.mode_id = id;
         self.set_permission_mode(mode)
     }
@@ -1501,8 +1543,17 @@ impl Translator {
                 .unwrap_or("request failed")
                 .to_owned();
             return match kind {
+                // Perhaps only for the profile: without it first, and the
+                // turn, which has it, says what is wrong with that.
+                Pending::ThreadResume | Pending::ThreadFork
+                    if self.mode_id.is_some() && !self.without_profile =>
+                {
+                    self.without_profile = true;
+                    self.open_thread()
+                }
                 // A lost/unknown thread: start fresh rather than failing forever.
                 Pending::ThreadResume => {
+                    self.without_profile = false;
                     self.resume = None;
                     // If a delta handoff was queued for the resumed session,
                     // upgrade it to its full-thread fallback for the fresh one.
@@ -1521,6 +1572,7 @@ impl Translator {
                     out
                 }
                 Pending::ThreadFork => {
+                    self.without_profile = false;
                     self.fork_from = None;
                     let mut out = vec![Out::Event(HarnessEvent::Notice {
                         level: NoticeLevel::Warning,
@@ -1557,6 +1609,7 @@ impl Translator {
                 }
                 Pending::Initialize | Pending::ThreadStart | Pending::TurnStart => {
                     self.told = None;
+                    self.not_opened = kind == Pending::ThreadStart;
                     self.not_begun(TurnStatus::Failed, Some(format!("Codex: {msg}")))
                 }
                 // The turn ended before the message got in: it starts the
@@ -1733,6 +1786,7 @@ impl Translator {
                     self.begun()
                 } else {
                     // Codex started this one itself (e.g. working toward a goal).
+                    self.turn_mode = None;
                     self.interrupted = false;
                     self.usage = None;
                     let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
@@ -1853,6 +1907,7 @@ impl Translator {
                     out.extend(self.finish_spawn(&spawn, false));
                 }
                 self.turn_id = None;
+                self.turn_mode = None;
                 self.interrupted = false;
                 out.extend(marker);
                 if status == TurnStatus::Failed
@@ -4061,6 +4116,7 @@ mod tests {
             // Stopped meanwhile: nothing starts, nor what was written into it.
             t.steer_with("only the login", &[]);
             assert!(matches!(events(&t.interrupt())[..], [
+                HarnessEvent::Unsent,
                 HarnessEvent::TurnCompleted { status: TurnStatus::Interrupted, .. },
                 HarnessEvent::Notice { text, .. },
             ] if text == "Not sent: only the login"));
@@ -4336,6 +4392,169 @@ mod tests {
         let id = asked(&t.on_value(&ended)).unwrap();
         let old = json!({"id": id, "error": {"code": -32601, "message": "unknown method"}});
         assert!(t.on_value(&old).is_empty());
+    }
+
+    fn sent_to<'a>(out: &'a [Out], method: &str) -> Vec<&'a Value> {
+        out.iter()
+            .filter_map(|o| match o {
+                Out::Send(v) if v["method"] == method => Some(v),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Codex takes another mode with a turn only, so what is written into one
+    /// that may do more waits for the next.
+    #[test]
+    fn a_message_never_runs_in_a_freer_mode_than_the_picked_one() {
+        use PermissionMode::*;
+        for (began, picked, waits) in [
+            ((Some(FullAccess), None), (Some(ReadOnly), None), true),
+            ((Some(ReadOnly), None), (Some(FullAccess), None), false),
+            ((Some(Auto), None), (Some(Auto), None), false),
+            ((None, None), (Some(AskAll), None), true),
+            ((Some(Auto), None), (None, None), true),
+            // How much a profile allows compared with another nobody knows.
+            ((Some(ReadOnly), Some("a")), (Some(Auto), None), true),
+            (
+                (Some(ReadOnly), Some("a")),
+                (Some(ReadOnly), Some("b")),
+                true,
+            ),
+            (
+                (Some(ReadOnly), Some("a")),
+                (Some(ReadOnly), Some("a")),
+                false,
+            ),
+        ] {
+            for id_first in [true, false] {
+                let case = format!("{began:?} {picked:?} {id_first}");
+                let id = |id: Option<&str>| id.map(str::to_owned);
+                let mut t = Translator::new("/w".into(), None, began.0, None);
+                t.mode_id = id(began.1);
+                t.thread_id = Some("T1".into());
+                t.defaults = Some(json!({"approvalPolicy": "on-request",
+                    "sandbox": {"type": "readOnly"}}));
+                let out = t.start_turn_with("go", &[]);
+                let turn = sent_to(&out, "turn/start")[0]["id"].clone();
+                let begun = json!({"id": turn, "result": {"turn": {"id": "U1"}}});
+                if id_first {
+                    t.on_value(&begun);
+                    t.set_mode(picked.0, id(picked.1));
+                } else {
+                    t.set_mode(picked.0, id(picked.1));
+                }
+                // Another in between doesn't change what the turn began in.
+                t.set_mode(Some(AskAll), id(Some("c")));
+                t.set_mode(picked.0, id(picked.1));
+                let mut out = t.steer_with("and", &[]);
+                if !id_first {
+                    out.extend(t.on_value(&begun));
+                }
+                assert_eq!(sent_to(&out, "turn/steer").is_empty(), waits, "{case}");
+                let ended = json!({"method": "turn/completed",
+                    "params": {"turn": {"id": "U1", "status": "completed"}}});
+                let out = t.on_value(&ended);
+                let next = sent_to(&out, "turn/start");
+                assert_eq!(next.len(), usize::from(waits), "{case}");
+                if waits {
+                    assert_eq!(next[0]["params"]["input"][0]["text"], "and");
+                    assert_eq!(next[0]["params"]["permissions"].as_str(), picked.1);
+                    // That one runs in it, so more goes right in.
+                    let id = next[0]["id"].clone();
+                    t.on_value(&json!({"id": id, "result": {"turn": {"id": "U2"}}}));
+                    let out = t.steer_with("more", &[]);
+                    assert_eq!(sent_to(&out, "turn/steer").len(), 1, "{case}");
+                }
+            }
+        }
+        // Stopped, it is said that it never went.
+        let mut t = Translator::new("/w".into(), None, Some(FullAccess), None);
+        t.thread_id = Some("T1".into());
+        let out = t.start_turn_with("go", &[]);
+        let turn = sent_to(&out, "turn/start")[0]["id"].clone();
+        t.on_value(&json!({"id": turn, "result": {"turn": {"id": "U1"}}}));
+        t.set_mode(Some(ReadOnly), None);
+        t.steer_with("and", &[]);
+        assert!(matches!(events(&t.interrupt())[..],
+            [HarnessEvent::Notice { text, .. }] if text == "Not sent: and"));
+        let out = t.on_value(&json!({"method": "turn/completed",
+            "params": {"turn": {"id": "U1", "status": "interrupted"}}}));
+        assert!(sent_to(&out, "turn/start").is_empty());
+    }
+
+    /// A conversation isn't given up because a profile is gone, nor does it
+    /// go on in another mode.
+    #[test]
+    fn a_profile_that_is_gone_does_not_lose_the_conversation() {
+        for fork in [false, true] {
+            let resume = (!fork).then(|| "T1".to_owned());
+            let mode = Some(PermissionMode::ReadOnly);
+            let mut t = Translator::new("/w".into(), None, mode, resume);
+            t.fork_from = fork.then(|| "T1".to_owned());
+            t.mode_id = Some("gone".into());
+            t.initialize();
+            let method = if fork { "thread/fork" } else { "thread/resume" };
+            let no = |id: &Value| json!({"id": id, "error": {"code": -32600, "message": "no such profile"}});
+            let out = t.on_value(&json!({"id": 1, "result": {}}));
+            let first = sent_to(&out, method)[0].clone();
+            assert_eq!(first["params"]["permissions"], "gone");
+            t.start_turn_with("go", &[]);
+            let out = t.on_value(&no(&first["id"]));
+            let again = sent_to(&out, method)[0].clone();
+            assert!(events(&out).is_empty());
+            assert_eq!(again["params"]["threadId"], "T1");
+            assert_eq!(again["params"]["sandbox"], "read-only");
+            assert!(again["params"].get("permissions").is_none());
+            // The turn asks for the picked one, and says what is wrong.
+            let opened = json!({"id": again["id"], "result": {"thread": {"id": "T2"}}});
+            let out = t.on_value(&opened);
+            let turn = sent_to(&out, "turn/start")[0].clone();
+            assert_eq!(turn["params"]["permissions"], "gone");
+            let out = t.on_value(&no(&turn["id"]));
+            assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed, error: Some(e), .. }] if e.contains("no such profile")));
+        }
+        // Gone itself: a new one, in the picked mode again.
+        let mode = Some(PermissionMode::ReadOnly);
+        let mut t = Translator::new("/w".into(), None, mode, Some("T1".into()));
+        t.mode_id = Some("mine".into());
+        t.initialize();
+        let mut out = t.on_value(&json!({"id": 1, "result": {}}));
+        for _ in 0..2 {
+            let id = sent_to(&out, "thread/resume")[0]["id"].clone();
+            out = t.on_value(&json!({"id": id, "error": {"message": "not found"}}));
+        }
+        let start = sent_to(&out, "thread/start")[0];
+        assert_eq!(start["params"]["permissions"], "mine");
+    }
+
+    /// A conversation that couldn't be started is tried again with the next
+    /// message, which would wait for ever.
+    #[test]
+    fn a_message_after_a_failed_start_starts_it_again() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.initialize();
+        let mut out = t.on_value(&json!({"id": 1, "result": {}}));
+        for n in 0..3 {
+            let start = sent_to(&out, "thread/start")[0]["id"].clone();
+            if n == 0 {
+                t.start_turn_with("go", &[]);
+            }
+            let failed = t.on_value(&json!({"id": start, "error": {"message": "not now"}}));
+            assert!(matches!(
+                events(&failed)[..],
+                [HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    ..
+                }]
+            ));
+            out = t.start_turn_with("go", &[]);
+            assert_eq!(sent_to(&out, "thread/start").len(), 1, "{n}");
+        }
+        let start = sent_to(&out, "thread/start")[0]["id"].clone();
+        let out = t.on_value(&json!({"id": start, "result": {"thread": {"id": "T"}}}));
+        assert_eq!(sent_to(&out, "turn/start").len(), 1);
     }
 
     #[test]

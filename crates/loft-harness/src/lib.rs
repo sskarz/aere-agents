@@ -75,6 +75,7 @@ impl SessionConfig {
             level: self.permission_mode,
             id: self.mode_id.clone(),
             open: self.mode_open,
+            unsure: false,
         }
     }
 }
@@ -174,8 +175,7 @@ pub enum SessionCommand {
     },
     SetModel(Option<String>),
     SetEffort(Option<String>),
-    /// The mode, and the agent's own id for it (`SessionConfig::mode_id`).
-    SetPermissionMode(Option<PermissionMode>, Option<String>),
+    SetPermissionMode(modes::Picked),
     Shutdown,
 }
 
@@ -234,6 +234,8 @@ pub enum HarnessEvent {
         /// `configOptions`); feeds the model picker.
         models: Vec<loft_protocol::ModelInfo>,
     },
+    /// The turn ends without its message having reached the agent.
+    Unsent,
     /// The modes the agent offers in this session.
     ModesAvailable(Vec<loft_protocol::ModeInfo>),
     /// The agent works in the mode `now`, and not in the one it was `asked`

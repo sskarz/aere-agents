@@ -152,8 +152,8 @@ fn starts_in(cfg: &SessionConfig) -> Picked {
         || (cfg.modes.iter()).any(|m| m.level == Some(PermissionMode::Auto) && !m.at_least);
     Picked {
         level: has.then_some(PermissionMode::Auto),
-        id: None,
         open: true,
+        ..Default::default()
     }
 }
 
@@ -241,7 +241,7 @@ async fn run(
                     }
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
                     Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
-                    Some(SessionCommand::SetPermissionMode(mode, id)) => t.set_mode(mode, id),
+                    Some(SessionCommand::SetPermissionMode(p)) => t.set_mode(p.level, p.id),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
                 if dispatch(&events, &mut stdin, &mut waiting, outs).await.is_err() {
@@ -625,6 +625,25 @@ mod tests {
         assert_eq!(note.as_deref(), Some("Be brief."));
     }
 
+    /// With none picked it is Codex's Auto, unless it is known to have none.
+    #[test]
+    fn a_mode_nobody_picked_is_codexs_own_automatic_one() {
+        let auto = Some(PermissionMode::Auto);
+        let mut cfg = cfg();
+        cfg.permission_mode = auto;
+        cfg.mode_open = true;
+        assert_eq!(starts_in(&cfg).level, auto);
+        cfg.modes = loft_harness::modes::tidy([loft_protocol::ModeInfo {
+            id: Some("mine".into()),
+            ..Default::default()
+        }]);
+        assert_eq!(starts_in(&cfg).level, None, "as it works by itself");
+        assert!(starts_in(&cfg).open);
+        assert_eq!(translator_for(&cfg).mode, None);
+        cfg.mode_open = false;
+        assert_eq!(starts_in(&cfg).level, auto, "picked");
+    }
+
     /// Codex as the engine starts it, with our own tools allowed.
     #[cfg(unix)]
     #[tokio::test]
@@ -715,7 +734,11 @@ mod tests {
         assert!(opened.contains(r#""permissions":"mine""#), "{opened}");
         let pick = |id: &str| {
             let level = Some(PermissionMode::ReadOnly);
-            let pick = SessionCommand::SetPermissionMode(level, Some(id.into()));
+            let pick = SessionCommand::SetPermissionMode(Picked {
+                level,
+                id: Some(id.into()),
+                ..Default::default()
+            });
             session.commands.send(pick).unwrap();
         };
         pick("another");

@@ -96,9 +96,7 @@ pub(crate) enum ThreadCmd {
         reply: Reply,
     },
     SetPermissionMode {
-        mode: Option<PermissionMode>,
-        /// The agent's own mode that was picked; `mode` is its level.
-        id: Option<String>,
+        picked: Picked,
         reply: Reply,
     },
     SetModel {
@@ -689,7 +687,8 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.respond(request_id, decision, answer));
             }
-            ThreadCmd::SetPermissionMode { mode, id, reply } => {
+            ThreadCmd::SetPermissionMode { picked, reply } => {
+                let mode = picked.level;
                 let matches = self.session_matches_harness();
                 let restart = matches
                     && self.core.harness(&self.thread.harness).is_some_and(|h| {
@@ -703,11 +702,7 @@ impl ThreadActor {
                     return;
                 }
                 let previous = self.picked();
-                self.set_picked(Picked {
-                    level: mode,
-                    id: id.clone(),
-                    open: false,
-                });
+                self.set_picked(picked.clone());
                 if (previous.level.is_some() || previous.open) && mode.is_none() {
                     self.thread
                         .harness_sessions
@@ -721,7 +716,7 @@ impl ThreadActor {
                 } else if restart {
                     self.restart_session = true;
                 } else if matches && let Some(s) = &self.session {
-                    let _ = s.commands.send(SessionCommand::SetPermissionMode(mode, id));
+                    let _ = s.commands.send(SessionCommand::SetPermissionMode(picked));
                 }
                 let _ = reply.send(res);
             }
@@ -1032,12 +1027,21 @@ impl ThreadActor {
         self.thread.effort = effort
             .or_else(|| saved.as_ref().and_then(|s| s.effort.clone()))
             .or(default_effort);
-        // The other agent's name for the mode means nothing to this one.
-        self.thread.mode_id = None;
-        if !started || self.thread.mode_open {
-            self.thread.permission_mode = default_mode;
-            self.thread.mode_open = crate::mode_open(default_mode);
-        }
+        // The other agent's name for the mode means nothing to this one. What
+        // nobody picked is this one's own default.
+        let old_default = crate::thread_defaults(&self.core.config(), &old_harness).1;
+        let as_it_was =
+            !started && self.thread.mode_id.is_none() && self.thread.permission_mode == old_default;
+        let (level, open) = if as_it_was || self.thread.mode_open {
+            (default_mode, crate::mode_open(default_mode))
+        } else {
+            (self.thread.permission_mode, false)
+        };
+        self.set_picked(Picked {
+            level,
+            open,
+            ..Default::default()
+        });
         self.thread.slash_commands.clear();
         self.thread.command_info.clear();
         // The one the thread leaves is done here: nothing it still does or
@@ -2128,12 +2132,8 @@ impl ThreadActor {
                 _ => None,
             };
             let current = self.thread.permission_mode;
-            // One of the agent's own of unknown reach isn't for planning.
-            let other = self.thread.mode_id.as_deref().is_some_and(|id| {
-                let mode = self.core.mode_of(&self.thread, id);
-                !mode.is_some_and(|m| m.level.is_some() && !m.at_least)
-            });
-            let keep = other
+            // One of unknown reach isn't for planning.
+            let keep = self.thread.mode_unsure
                 || (current.is_some() && current == mode)
                 || matches!(
                     current,
@@ -2153,10 +2153,8 @@ impl ThreadActor {
             if mode.is_some()
                 && let Some(s) = &self.session
             {
-                let _ = s.commands.send(SessionCommand::SetPermissionMode(
-                    self.thread.permission_mode,
-                    self.thread.mode_id.clone(),
-                ));
+                let back = SessionCommand::SetPermissionMode(self.picked());
+                let _ = s.commands.send(back);
             }
         }
         Ok(Response::Ok)
@@ -2168,6 +2166,7 @@ impl ThreadActor {
             level: self.thread.permission_mode,
             id: self.thread.mode_id.clone(),
             open: self.thread.mode_open,
+            unsure: self.thread.mode_unsure,
         }
     }
 
@@ -2175,6 +2174,7 @@ impl ThreadActor {
         self.thread.permission_mode = picked.level;
         self.thread.mode_id = picked.id;
         self.thread.mode_open = picked.open;
+        self.thread.mode_unsure = picked.unsure;
     }
 
     /// Whether `thread`'s agent ran in a mode that is no longer picked.
@@ -2786,9 +2786,10 @@ impl ThreadActor {
                     self.on_modes(modes)?;
                 }
             }
+            HarnessEvent::Unsent => self.turn_started = false,
             HarnessEvent::InMode { asked, now } => {
                 // Unless the person picked another since.
-                if self.session_matches_harness() && self.picked() == asked {
+                if self.session_matches_harness() && self.picked().same_as(&asked) {
                     self.set_picked(now);
                     self.save_thread()?;
                 }

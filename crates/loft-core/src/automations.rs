@@ -69,7 +69,7 @@ impl Core {
             return Ok(None);
         };
         Ok(self.with_store(|s| s.thread(last))?.filter(|t| {
-            let has = self.thread_reach(t);
+            let has = agent_limits::thread_reach(t);
             t.status != ThreadStatus::Archived
                 && t.project_id == a.spec.project_id
                 && (a.spec.permission_mode.filter(|_| a.saved_by_agent))
@@ -328,6 +328,7 @@ impl Core {
             permission_mode: a.spec.permission_mode.or(mode),
             mode_id: None,
             mode_open: a.spec.permission_mode.is_none() && crate::mode_open(mode),
+            mode_unsure: false,
             effort: a
                 .spec
                 .effort

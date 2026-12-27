@@ -647,10 +647,14 @@ impl ModelPicker {
                 picked == Some(mode)
             };
             let name = own_name(mode);
-            let tip = match &mode.description {
-                Some(what) => SharedString::from(format!("{name}: {what}")),
-                None => name.clone(),
+            let mut tip = match &mode.description {
+                Some(what) => format!("{name}: {what}"),
+                None => name.to_string(),
             };
+            if !is_own && (mode.level.is_none() || mode.at_least) {
+                tip.push_str(" (how much it allows isn't known)");
+            }
+            let tip = SharedString::from(tip);
             let (level, id) = (mode.level.filter(|_| !mode.at_least), mode.id.clone());
             strip = strip.child(
                 div()
@@ -763,23 +767,10 @@ pub fn mode_of<'a>(
     (thread.permission_mode, thread.mode_id.as_deref())
 }
 
-/// How much a thread's mode allows, if that is known: the agent may have
-/// one that allows more than it says.
-pub fn known_level(
-    modes: &[ModeInfo],
-    level: Option<PermissionMode>,
-    id: Option<&str>,
-) -> Option<PermissionMode> {
-    match (picked_mode(modes, level, id), id) {
-        (Some(mode), _) => mode.level.filter(|_| !mode.at_least),
-        (None, Some(_)) => None,
-        (None, None) => level,
-    }
-}
-
 /// `mode`'s name, which always tells if it never asks.
 fn own_name(mode: &ModeInfo) -> SharedString {
-    let tells = mode.name.to_lowercase().contains("full access");
+    let name = mode.name.to_lowercase();
+    let tells = matches!(&*name, "full access" | "danger full access");
     if mode.level == Some(PermissionMode::FullAccess) && !tells {
         format!("{} (full access)", mode.name).into()
     } else {
@@ -1111,11 +1102,6 @@ mod tests {
         assert_eq!(name(Some(AcceptEdits), None), "Auto-accept edits");
         assert_eq!(name(None, None), "The agent's own default");
         assert_eq!(mode_name(&[], Some(Auto), None).to_string(), "Auto");
-        let level = |level, id| known_level(&modes, level, id);
-        assert_eq!(level(Some(Auto), None), Some(Auto));
-        assert_eq!(level(Some(AcceptEdits), None), Some(AcceptEdits));
-        assert_eq!(level(Some(ReadOnly), Some("mine")), None);
-        assert_eq!(level(Some(ReadOnly), Some("gone")), None);
         // One that says it asks, and may do more without.
         let build = ModeInfo {
             at_least: true,
@@ -1125,8 +1111,10 @@ mod tests {
         let modes = [build, yolo];
         let name = |level, id| mode_name(&modes, level, id).to_string();
         assert_eq!(name(Some(AskAll), None), "Ask before acting");
-        assert_eq!(known_level(&modes, Some(AskAll), Some("build")), None);
         assert_eq!(name(Some(FullAccess), None), "YOLO (full access)");
+        let sly = [mode(None, "No full access", Some(FullAccess))];
+        let name = mode_name(&sly, Some(FullAccess), None);
+        assert_eq!(name.to_string(), "No full access (full access)");
     }
 
     /// A mode nobody picked isn't said to be automatic when the agent has no

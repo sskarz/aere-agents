@@ -337,6 +337,7 @@ mod tests {
             permission_mode: None,
             mode_id: None,
             mode_open: false,
+            mode_unsure: false,
             effort: None,
             native_session_id: None,
             status: ThreadStatus::Running,

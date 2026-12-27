@@ -125,7 +125,7 @@ impl Core {
             // Left unset, another agent would go by its own habits.
             None => Some(crate::agent_limits::thread_level(parent.permission_mode)),
         };
-        let mode_open = same && spec.permission_mode.is_none() && parent.mode_open;
+        let mode_unsure = same && spec.permission_mode.is_none() && parent.mode_unsure;
         // The parent's own mode by the agent's name for it, for the same agent.
         let mode_id = (same && spec.permission_mode.is_none())
             .then(|| parent.mode_id.clone())
@@ -194,7 +194,10 @@ impl Core {
             model,
             permission_mode,
             mode_id,
-            mode_open,
+            // What the parent has is the most: not left to the agent, which
+            // could find itself a freer one with another model.
+            mode_open: false,
+            mode_unsure,
             effort,
             native_session_id: None,
             status: ThreadStatus::Idle,
@@ -366,6 +369,7 @@ impl Core {
             permission_mode,
             mode_id: same.then(|| parent.mode_id.clone()).flatten(),
             mode_open,
+            mode_unsure: same && parent.mode_unsure,
             effort: same.then(|| parent.effort.clone()).flatten(),
             native_session_id: None,
             status: ThreadStatus::Idle,

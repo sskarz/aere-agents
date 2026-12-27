@@ -737,23 +737,35 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
         let (saved, _) = f.with_a_yes(save(Some(&made.id), spec), &agent).await;
         let saved = automation_in(saved);
         assert_eq!(saved.spec.permission_mode, Some(PermissionMode::AskAll));
-        let next = thread_in(f.core.handle(run()).await);
-        assert_eq!(next.permission_mode, Some(PermissionMode::AskAll));
-        assert_eq!(next.id == first.id, goes_on, "{had:?}");
-        f.at_rest(&next).await;
-        // The person gives that thread more: it is for what they do there.
-        f.core
-            .handle(Request::SetPermissionMode {
-                thread_id: next.id.clone(),
-                mode: Some(PermissionMode::FullAccess),
-                id: None,
-            })
-            .await
-            .unwrap();
-        let after = thread_in(f.core.handle(run()).await);
-        assert_ne!(after.id, next.id);
+        let mut after = thread_in(f.core.handle(run()).await);
         assert_eq!(after.permission_mode, Some(PermissionMode::AskAll));
+        assert_eq!(after.id == first.id, goes_on, "{had:?}");
         f.at_rest(&after).await;
+        // The person gives that thread more, or perhaps more: it is for what
+        // they do there.
+        let mine = loft_protocol::ModeInfo {
+            id: Some("mine".into()),
+            ..Default::default()
+        };
+        f.core.set_modes(&after.harness, vec![mine]);
+        for (mode, id) in [
+            (Some(PermissionMode::FullAccess), None),
+            (None, Some("mine")),
+        ] {
+            f.core
+                .handle(Request::SetPermissionMode {
+                    thread_id: after.id.clone(),
+                    mode,
+                    id: id.map(str::to_owned),
+                })
+                .await
+                .unwrap();
+            let next = thread_in(f.core.handle(run()).await);
+            assert_ne!(after.id, next.id, "{mode:?}");
+            assert_eq!(next.permission_mode, Some(PermissionMode::AskAll));
+            f.at_rest(&next).await;
+            after = next;
+        }
         // One the person saved last goes on wherever they let it.
         let spec = saved.spec.clone();
         automation_in(f.core.handle(save(Some(&made.id), spec)).await);
@@ -876,10 +888,11 @@ async fn another_agent_is_told_its_mode() {
         }
         req
     };
-    // Nobody picked one yet: the agent's own automatic mode.
+    // Nobody picked one yet: the agent's own automatic mode. For an agent it
+    // starts that is the most, not left to that one.
     let auto = Some(PermissionMode::Auto);
     let same = thread_in(f.core.handle_agent(spawn(&f.me), &agent).await);
-    assert_eq!((same.permission_mode, same.mode_open), (auto, true));
+    assert_eq!((same.permission_mode, same.mode_open), (auto, false));
     let other = thread_in(f.core.handle_agent(to_another(), &agent).await);
     assert_eq!((other.permission_mode, other.mode_open), (auto, false));
     let unset = Request::SetPermissionMode {

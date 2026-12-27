@@ -32,6 +32,10 @@ pub enum Out {
 /// How much of an agent's own words goes into a line about its mode.
 const MAX_SAID: usize = 300;
 
+/// How often an agent that changes its list of modes is put into the picked
+/// one with one message.
+const MAX_RELISTED: u8 = 5;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Initialize,
@@ -274,6 +278,11 @@ pub struct Translator {
     pub(crate) mode_id: Option<String>,
     /// None was picked (`SessionConfig::mode_open`).
     pub(crate) mode_open: bool,
+    /// The modes the agent is known to have (`SessionConfig::modes`).
+    pub(crate) known_modes: Vec<ModeInfo>,
+    /// How often this message's agent was put into the mode again because it
+    /// gave another list.
+    relisted: u8,
     /// The one its conversation began in by itself.
     pub(crate) own_mode: Option<String>,
     /// It was moved out of that one.
@@ -582,6 +591,10 @@ impl Translator {
     }
 
     fn session_ready(&mut self, models: Vec<loft_protocol::ModelInfo>) -> Vec<Out> {
+        // One that doesn't list its modes again with an earlier conversation.
+        if self.modes.is_empty() && self.mode.is_some() && !self.mode_open {
+            self.modes.clone_from(&self.known_modes);
+        }
         let mut out = vec![Out::Event(HarnessEvent::SessionReady {
             models,
             native_session_id: self.session_id.clone().unwrap_or_default(),
@@ -716,6 +729,7 @@ impl Translator {
     /// A prompt with images as `(mime, base64)`.
     pub fn start_turn_with(&mut self, text: &str, images: Vec<(String, String)>) -> Vec<Out> {
         self.put_back = false;
+        self.relisted = 0;
         self.interrupted = false;
         self.autonomous_turn = false;
         self.autonomous_spoke = false;
@@ -856,6 +870,7 @@ impl Translator {
                 return vec![];
             }
             let mut out = self.cancel_approvals();
+            out.push(Out::Event(HarnessEvent::Unsent));
             out.push(Out::Event(HarnessEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
                 usage: None,
@@ -914,15 +929,25 @@ impl Translator {
         self.apply_effort(true)
     }
 
+    #[cfg(test)]
+    fn set_mode(&mut self, level: Option<PermissionMode>, id: Option<String>) -> Vec<Out> {
+        self.set_picked(Picked {
+            level,
+            id,
+            ..Default::default()
+        })
+    }
+
     /// The mode that was picked, and the agent's own id for it if it was
     /// picked by that.
-    pub fn set_mode(&mut self, mode: Option<PermissionMode>, id: Option<String>) -> Vec<Out> {
+    pub fn set_picked(&mut self, picked: Picked) -> Vec<Out> {
         self.left_mode |= self.mode.is_some() || self.mode_open;
-        self.mode = mode;
-        self.mode_id = id;
-        self.mode_open = false;
+        self.mode = picked.level;
+        self.mode_id = picked.id;
+        self.mode_open = picked.open;
         self.put_back = false;
-        if self.session_id.is_none() {
+        self.relisted = 0;
+        if self.session_id.is_none() || self.awaiting_models {
             return vec![];
         }
         self.apply_mode(true)
@@ -1029,6 +1054,7 @@ impl Translator {
             level: self.mode,
             id: self.mode_id.clone(),
             open: self.mode_open,
+            unsure: false,
         }
     }
 
@@ -1040,6 +1066,11 @@ impl Translator {
     fn mode_now(&self) -> Option<&str> {
         let now = self.mode_setting.as_ref().map(Setting::current);
         now.filter(|id| !id.is_empty())
+    }
+
+    /// Nobody picked a mode, or the freest one: none is too much.
+    fn takes_any_mode(&self) -> bool {
+        self.mode_open || (self.mode == Some(PermissionMode::FullAccess) && self.mode_id.is_none())
     }
 
     /// A switch was asked for and isn't answered.
@@ -1056,12 +1087,14 @@ impl Translator {
         let agent = &self.agent;
         let id_of = |mode: Option<&ModeInfo>| mode.and_then(|m| m.id.clone());
         let own = || id_of(self.own_mode.as_ref().and_then(|id| self.mode_named(id)));
+        // Where nothing was kept about its own: the usual one, which asks.
+        let usual = || own().or_else(|| id_of(fitting(modes, PermissionMode::AskAll)));
         if self.mode_open {
             return Ok(id_of(unpicked(modes)).or_else(own));
         }
         match (self.mode, &self.mode_id) {
             // Applied by the session's policy preset.
-            (Some(PermissionMode::FullAccess), None) if self.is_kiro => Ok(None),
+            (Some(PermissionMode::FullAccess), None) if self.is_kiro => Ok(usual()),
             // One that doesn't list them again with an earlier conversation
             // still knows them, or says no.
             (_, Some(id)) if modes.is_empty() || self.mode_named(id).is_some() => {
@@ -1073,13 +1106,12 @@ impl Translator {
             )),
             // Never moved out of it by us: left alone.
             (None, None) if !self.left_mode || modes.is_empty() => Ok(None),
-            // Where nothing was kept about its own: the usual one, which asks.
-            (None, None) => own()
-                .or_else(|| id_of(fitting(modes, PermissionMode::AskAll)))
+            (None, None) => usual()
                 .map(Some)
                 .ok_or_else(|| format!("Nobody knows which mode {agent} has by itself.")),
             (Some(level), None) => match fitting(modes, level) {
-                Some(mode) => Ok(mode.id.clone()),
+                // One without a name of its own is how the agent was started.
+                Some(mode) => Ok(mode.id.clone().or_else(usual)),
                 None if level == PermissionMode::FullAccess => Ok(own()),
                 None => Err(format!(
                     "{agent} has no mode for “{}”.",
@@ -1102,8 +1134,8 @@ impl Translator {
             Err(why) => return self.block_mode(why, say),
         };
         let mut out = Vec::new();
-        let full = self.mode == Some(PermissionMode::FullAccess)
-            && (self.is_kiro || self.modes.iter().any(|m| m.id.is_none()));
+        let full =
+            self.mode == Some(PermissionMode::FullAccess) && (self.is_kiro || self.is_antigravity);
         if self.mode_open || (self.mode.is_some() && self.mode_id.is_none() && !full) {
             let mode = wanted.as_deref().or_else(|| self.mode_now());
             let mode = mode.and_then(|id| self.mode_named(id)).cloned();
@@ -1129,7 +1161,7 @@ impl Translator {
     fn in_mode(&mut self, mode: Option<&ModeInfo>) -> Vec<Out> {
         let asked = self.picked();
         let now = asked.stands_for(mode);
-        if now == asked {
+        if now.same_as(&asked) {
             return vec![];
         }
         self.mode = now.level;
@@ -1181,6 +1213,12 @@ impl Translator {
                 out.extend(self.in_mode(Some(&is)));
                 out
             }
+            None if self.takes_any_mode() => {
+                let is = is.cloned();
+                let mut out = vec![Self::notice(NoticeLevel::Warning, text)];
+                out.extend(self.in_mode(is.as_ref()));
+                out
+            }
             None => self.block_mode(text, true),
         }
     }
@@ -1219,7 +1257,18 @@ impl Translator {
             return out;
         }
         if listed || self.mode_blocked.is_some() {
-            out.extend(self.apply_mode(true));
+            let blocked = self.mode_blocked.is_some();
+            if self.relisted == MAX_RELISTED {
+                if !blocked {
+                    let why = format!("{} keeps changing its modes.", self.agent);
+                    out.extend(self.block_mode(why, true));
+                }
+                return out;
+            }
+            let switch = self.apply_mode(true);
+            let asked = switch.iter().any(|o| matches!(o, Out::Send(_)));
+            self.relisted += u8::from(asked);
+            out.extend(switch);
             return out;
         }
         let now = self.mode_now().and_then(|id| self.mode_named(id)).cloned();
@@ -1228,11 +1277,17 @@ impl Translator {
             out.extend(self.in_mode(now.as_ref()));
             return out;
         }
+        if !self.mode_open && self.takes_any_mode() {
+            return out;
+        }
         let Ok(Some(wanted)) = self.wanted_mode() else {
             return out;
         };
         let wanted = self.mode_named(&wanted).cloned().unwrap_or_default();
-        if now.is_some_and(|now| now == wanted || no_more_than(&now, &wanted)) {
+        if let Some(now) = now.filter(|now| *now == wanted || no_more_than(now, &wanted)) {
+            if self.mode_open {
+                out.extend(self.in_mode(Some(&now)));
+            }
             return out;
         }
         if self.put_back {
@@ -4923,11 +4978,15 @@ mod tests {
                 t.queued.push_back(("another".into(), vec![]));
                 let out = t.interrupt();
                 assert!(matches!(
-                    events(&out)[0],
-                    HarnessEvent::TurnCompleted {
-                        status: TurnStatus::Interrupted,
+                    events(&out)[..],
+                    [
+                        HarnessEvent::Unsent,
+                        HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Interrupted,
+                            ..
+                        },
                         ..
-                    }
+                    ]
                 ));
                 assert_eq!(notices(&out), ["Not sent: another"]);
             }
@@ -5239,6 +5298,7 @@ mod tests {
             events(&out).as_slice(),
             [
                 HarnessEvent::RequestResolved { native_id },
+                HarnessEvent::Unsent,
                 HarnessEvent::TurnCompleted { .. }
             ] if *native_id == name
         ));
@@ -5976,6 +6036,129 @@ mod tests {
         }
     }
 
+    /// Nobody picked a mode, so an agent that won't switch to its Auto goes on
+    /// in the one it has.
+    #[test]
+    fn a_mode_nobody_picked_holds_nothing_back() {
+        for (now, level) in [
+            ("yolo", PermissionMode::Auto),
+            ("mine", PermissionMode::ReadOnly),
+        ] {
+            let mut t = translator(None);
+            t.mode = Some(PermissionMode::Auto);
+            t.mode_open = true;
+            t.start_turn("go");
+            let out = with_modes(&mut t, now, &["auto", "mine", "yolo"]);
+            let (to, id) = asked_mode(&out).unwrap();
+            assert_eq!((to.as_str(), prompts(&out)), ("auto", 0));
+            let out = t.on_line(&refused(&id));
+            assert_eq!(in_mode(&out), Some((Some(level), Some(now.into()))));
+            assert_eq!(prompts(&out), 1, "{now}");
+        }
+    }
+
+    /// Full access is how these two are started: no mode of theirs. They
+    /// leave one for planning, and none is too much.
+    #[test]
+    fn full_access_leaves_the_mode_for_planning() {
+        for (agent, own, goes_to) in [
+            (HarnessId::KIRO, "mine", "mine"),
+            (HarnessId::ANTIGRAVITY, "gone", "default"),
+        ] {
+            let mut t = translator(Some("S"));
+            t.id = agent.into();
+            t.is_kiro = agent == HarnessId::KIRO;
+            t.is_antigravity = !t.is_kiro;
+            t.mode = Some(PermissionMode::FullAccess);
+            t.own_mode = Some(own.into());
+            let mut out = with_modes(&mut t, "plan", &["default", "mine", "plan", "other"]);
+            if t.awaiting_models {
+                out = t.finish_model_wait();
+            }
+            let (to, id) = asked_mode(&out).unwrap();
+            assert_eq!(to, goes_to, "{agent}");
+            assert_eq!(in_mode(&out), None, "it is still full access");
+            t.on_line(&taken(&id));
+            for to in ["other", "plan", "other"] {
+                assert!(t.on_line(&moved(to)).is_empty(), "{agent}");
+            }
+            assert_eq!(prompts(&t.start_turn("go")), 1, "{agent}");
+        }
+        // Nobody knows how much one of Kiro's modes allows, whatever its name.
+        let modes = offered_modes(
+            &json!({"modes": {"availableModes": [{"id": "plan"}, {"id": "default"}]}}),
+            HarnessId::KIRO,
+        );
+        let levels: Vec<_> = modes.iter().map(|m| m.level).collect();
+        assert_eq!(levels, [None, None, Some(PermissionMode::FullAccess)]);
+    }
+
+    /// Each new list may ask for the mode again, but not for ever.
+    #[test]
+    fn an_agent_that_keeps_changing_its_modes_is_not_followed_for_ever() {
+        let list = |n: usize| {
+            let own = format!("m{n}");
+            let options = json!([{"value": "yolo"}, {"value": "default"}, {"value": own}]);
+            update(
+                json!({"sessionUpdate": "config_option_update", "configOptions": [
+                    {"id": "mode", "category": "mode", "type": "select",
+                     "currentValue": "yolo", "options": options}]}),
+            )
+        };
+        let mut t = translator(None);
+        t.mode = Some(PermissionMode::AskAll);
+        with_modes(&mut t, "default", &["default", "yolo"]);
+        let follow = |t: &mut Translator, from: usize| {
+            let asked = |n: &usize| {
+                let out = t.on_line(&list(*n));
+                let Some(Out::Send(ask)) = out.iter().find(|o| matches!(o, Out::Send(_))) else {
+                    return false;
+                };
+                assert_eq!(ask["params"]["value"], "default");
+                t.on_line(&taken(&ask["id"]));
+                true
+            };
+            (from..from + 50).filter(asked).count()
+        };
+        assert_eq!(follow(&mut t, 0), usize::from(MAX_RELISTED));
+        assert_eq!(prompts(&t.start_turn("go")), 0);
+        assert!(
+            failed(&t.start_turn("go"))
+                .unwrap()
+                .contains("keeps changing")
+        );
+        // Picked again, it is tried again.
+        let out = t.set_mode(Some(PermissionMode::AskAll), None);
+        if let Some(Out::Send(ask)) = out.iter().find(|o| matches!(o, Out::Send(_))) {
+            t.on_line(&taken(&ask["id"]));
+        }
+        assert_eq!(prompts(&t.start_turn("go")), 1);
+        assert_eq!(follow(&mut t, 100), usize::from(MAX_RELISTED));
+    }
+
+    /// An earlier conversation may come without the list: the one that is
+    /// known tells which mode to ask for.
+    #[test]
+    fn a_list_the_agent_leaves_out_is_the_one_known() {
+        let known = offered_modes(
+            &json!({"modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]}}),
+            "a",
+        );
+        for (level, open, goes_to) in [
+            (Some(PermissionMode::ReadOnly), false, Some("plan")),
+            (Some(PermissionMode::Auto), true, None),
+            (None, false, None),
+        ] {
+            let mut t = translator(Some("S"));
+            t.known_modes.clone_from(&known);
+            t.mode = level;
+            t.mode_open = open;
+            let out = with_modes(&mut t, "", &[]);
+            let asked = asked_mode(&out).map(|(to, _)| to);
+            assert_eq!(asked.as_deref(), goes_to, "{level:?}");
+        }
+    }
+
     /// What an agent calls its own mode is kept only if it is in its list,
     /// which has its limits.
     #[test]
@@ -6493,10 +6676,13 @@ mod tests {
         let out = t.interrupt();
         assert!(matches!(
             events(&out)[..],
-            [HarnessEvent::TurnCompleted {
-                status: TurnStatus::Interrupted,
-                ..
-            }]
+            [
+                HarnessEvent::Unsent,
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Interrupted,
+                    ..
+                }
+            ]
         ));
         t.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}"#);
         let out = t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
