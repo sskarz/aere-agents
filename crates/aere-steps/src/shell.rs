@@ -59,7 +59,9 @@ fn split(line: &str) -> Vec<Command> {
         let (Some(c), false) = (c, is_arrow || is_end) else {
             let command = commands.last_mut().expect("there is always one");
             // (The 2 of "2>" belongs to the arrow.)
-            let is_number = |word: &String| word.chars().all(|c| c.is_ascii_digit());
+            let is_number =
+                |word: &String| !word.is_empty() && word.chars().all(|c| c.is_ascii_digit());
+            let mut is_output = true;
             match (word.take(), goes) {
                 (None, _) => {}
                 (Some(file), Some(to)) => {
@@ -68,7 +70,7 @@ fn split(line: &str) -> Vec<Command> {
                         command.writes = Some(file);
                     }
                 }
-                (Some(word), None) if is_arrow && is_number(&word) => {}
+                (Some(word), None) if is_arrow && is_number(&word) => is_output = word == "1",
                 (Some(word), None) => command.words.push(word),
             }
             let Some(c) = c else { break };
@@ -78,7 +80,7 @@ fn split(line: &str) -> Vec<Command> {
                     arrow.push(more);
                 }
                 has_text |= arrow.starts_with("<<") && !arrow.starts_with("<<<");
-                goes = Some(arrow.contains('>') && !arrow.ends_with('&'));
+                goes = Some(is_output && arrow.contains('>') && !arrow.ends_with('&'));
             } else if ";&|\n".contains(c) {
                 if c == '\n' && has_text {
                     break;

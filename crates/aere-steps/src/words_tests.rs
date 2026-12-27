@@ -318,6 +318,8 @@ fn a_command_is_said_in_plain_words() {
         ("cat src/a.rs 2>/dev/null", "Reading a.rs"),
         ("sed -n 1,20p a.rs 2> /dev/null", "Reading a.rs"),
         ("tail -n 50 log.txt 2>&1", "Reading log.txt"),
+        ("cat a.rs 2>errors.txt", "Reading a.rs"),
+        ("cat a.rs 1> b.rs", "Writing b.rs"),
         ("cat a.rs > /dev/null", "Reading a.rs"),
         ("rm -f a.txt &>/dev/null", "Deleting a.txt"),
         ("touch a.txt >&2", "Creating a.txt"),
