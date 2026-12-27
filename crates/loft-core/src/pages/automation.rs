@@ -106,6 +106,9 @@ pub struct DriveOptions {
     /// Who says which sites the agent may use (`crate::sites`; `None`:
     /// any, for tests).
     pub gate: Option<Arc<dyn Gate>>,
+    /// The engine's own folder: nothing in it is uploaded, nor opened below
+    /// full access.
+    pub private_dir: Option<PathBuf>,
 }
 
 /// The main frame's loads, as the browser reports them.
@@ -1027,7 +1030,9 @@ impl<'a> Agent<'a> {
         if let Ok(captures) = super::capture::folder(self.page) {
             roots.push(captures);
         }
+        let private = self.options.private_dir.as_deref();
         super::uploads::check_open(&path, &super::uploads::real_roots(&roots))
+            .and_then(|real| super::uploads::not_private(real, private))
             .map(|_| ())
             .map_err(BrowserError::Blocked)
     }

@@ -834,9 +834,14 @@ impl Agent<'_> {
             return Err(BrowserError::Action("upload needs files".into()));
         }
         let roots = uploads::upload_roots(&self.options.file_roots);
+        let private = self.options.private_dir.as_deref();
         let paths = files
             .iter()
-            .map(|f| uploads::check_upload(f, &roots).map_err(BrowserError::Blocked))
+            .map(|f| {
+                uploads::check_upload(f, &roots)
+                    .and_then(|real| uploads::not_private(real, private))
+                    .map_err(BrowserError::Blocked)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let args = json!({ "target": element_json(target) });
         let object = self.element_object(&script::file_input_call(&args)).await?;

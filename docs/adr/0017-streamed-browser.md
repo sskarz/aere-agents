@@ -16,7 +16,7 @@
 ### 1. The browser
 
 - A Chromium-family browser that is already installed (Chrome, Chromium, Edge or Brave; `[browser] executable` picks one). Agentloft doesn't ship one.
-- Headless, with profiles of its own under the Agentloft home (mode 0700), so its cookies and logins are separate from the user's everyday browser. In Aere Agents each project has one (`browser/projects/<project>`, §11).
+- Headless, with profiles of its own in the private folder of the Agentloft home (mode 0700), so its cookies and logins are separate from the user's everyday browser. In Aere Agents each project has one (`private/browser/projects/<project>`, §11).
 - Driven over the DevTools protocol on a **pipe** (`--remote-debugging-pipe`), not a port. Only the daemon holds the pipe; no other program on the machine, and no web page, can attach to it.
 - Started with the first page, asked to close when the daemon stops, and stopped five minutes after its last page closes (sooner when another project's starts: each is a program of its own).
 - Settings ▸ Browser (`[browser]` in `config.toml`) holds what both browser panels share, the search engine and the home page, and which browser the daemon runs. A browser session may change the first two, not the last.
