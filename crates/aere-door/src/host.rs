@@ -48,6 +48,8 @@ const CHAT_PAUSE: Duration = Duration::from_millis(100);
 const LIST_PAUSE: Duration = Duration::from_millis(300);
 /// A device that lost its connection comes back and asks for what it missed.
 const STREAM_LIFETIME: Duration = Duration::from_secs(600);
+/// For one project's notes, or what was made in it.
+const LOOK_TIME: Duration = Duration::from_secs(30);
 /// All notes go in one line, which may be 8 MB. Quotes and the like take twice their bytes there.
 const MAX_NOTES_BYTES: usize = 3 << 20;
 const PRESS_TIME: Duration = Duration::from_secs(120);
@@ -1341,26 +1343,20 @@ impl Host {
         }
         if let Some((look, projects)) = self.notes.due(now.steady) {
             let engine = self.engine.clone();
-            let job = async move {
-                let mut found = Vec::new();
-                for project in projects {
-                    let list = notes::list(&*engine, project.clone()).await;
-                    found.push((project, list.ok()));
-                }
-                Done::Notes(look, found)
-            };
+            let found = look_up(projects, move |project| {
+                let engine = engine.clone();
+                async move { notes::list(&*engine, project).await }
+            });
+            let job = found.map(move |found| Done::Notes(look, found));
             self.out.push(Out::Start(job.boxed()));
         }
         if let Some((look, projects)) = self.artifacts.due(now.steady) {
             let engine = self.engine.clone();
-            let job = async move {
-                let mut found = Vec::new();
-                for project in projects {
-                    let list = artifacts::list(&*engine, project.clone()).await;
-                    found.push((project, list.ok()));
-                }
-                Done::Artifacts(look, found)
-            };
+            let found = look_up(projects, move |project| {
+                let engine = engine.clone();
+                async move { artifacts::list(&*engine, project).await }
+            });
+            let job = found.map(move |found| Done::Artifacts(look, found));
             self.out.push(Out::Start(job.boxed()));
         }
     }
@@ -2426,6 +2422,25 @@ impl Host {
             | ProjectChange::Model { .. } => Begun::no(CANT),
         }
     }
+}
+
+/// The list of each project. It always answers: the next look waits for that.
+async fn look_up<T, L>(
+    projects: Vec<ProjectId>,
+    list: impl Fn(ProjectId) -> L + Send + 'static,
+) -> Looked<T>
+where
+    T: Send + 'static,
+    L: Future<Output = Result<Vec<T>, ErrorBody>> + Send + 'static,
+{
+    let mut found = Vec::new();
+    for project in projects {
+        let look = tokio::spawn(list(project.clone()));
+        let looked = tokio::time::timeout(LOOK_TIME, look).await;
+        let list = looked.ok().and_then(Result::ok).and_then(Result::ok);
+        found.push((project, list));
+    }
+    found
 }
 
 /// Whether a card in `chat`, as devices have it, is about `artifact`.

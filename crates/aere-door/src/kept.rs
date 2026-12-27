@@ -20,16 +20,14 @@ pub(crate) type Looked<T> = Vec<(ProjectId, Option<Vec<T>>)>;
 pub(crate) struct Kept<T> {
     is_followed: bool,
     lists: BTreeMap<ProjectId, Arc<Vec<T>>>,
-    /// Those to ask for.
-    wanted: BTreeSet<ProjectId>,
-    /// When.
-    at: Option<Instant>,
+    /// Those to ask for, and when.
+    wanted: BTreeMap<ProjectId, Instant>,
     /// The number of the look that is under way, and what of it is still wanted. There is never a second one.
     coming: Option<(u64, BTreeSet<ProjectId>)>,
     look: u64,
     has_looked: bool,
-    /// How many looks in a row couldn't say all.
-    failed: u32,
+    /// Those that couldn't be said, and how often in a row.
+    failed: BTreeMap<ProjectId, u32>,
 }
 
 impl<T> Default for Kept<T> {
@@ -37,12 +35,11 @@ impl<T> Default for Kept<T> {
         Self {
             is_followed: false,
             lists: BTreeMap::new(),
-            wanted: BTreeSet::new(),
-            at: None,
+            wanted: BTreeMap::new(),
             coming: None,
             look: 0,
             has_looked: false,
-            failed: 0,
+            failed: BTreeMap::new(),
         }
     }
 }
@@ -53,14 +50,11 @@ impl<T> Kept<T> {
         self.is_followed = true;
         let all: BTreeSet<_> = all.collect();
         self.lists.retain(|project, _| all.contains(project));
-        self.wanted.retain(|project| all.contains(project));
+        self.wanted.retain(|project, _| all.contains(project));
+        self.failed.retain(|project, _| all.contains(project));
         for project in all {
-            let is_coming = |(_, them): &(u64, BTreeSet<_>)| them.contains(project);
-            if !self.lists.contains_key(project)
-                && !self.coming.as_ref().is_some_and(is_coming)
-                && self.wanted.insert(project.clone())
-            {
-                self.at = Some(now);
+            if !self.is_there(project) {
+                self.want(project.clone(), now);
             }
         }
     }
@@ -74,25 +68,30 @@ impl<T> Kept<T> {
         };
     }
 
+    /// Its list, or that it was or will be asked for.
+    fn is_there(&self, project: &ProjectId) -> bool {
+        let is_coming = |(_, them): &(u64, BTreeSet<_>)| them.contains(project);
+        self.lists.contains_key(project)
+            || self.wanted.contains_key(project)
+            || self.coming.as_ref().is_some_and(is_coming)
+    }
+
     /// Also one that is being asked for: the answer may be from before.
     pub fn is_different(&mut self, project: &ProjectId, at: Instant) {
-        let is_coming = |(_, them): &(u64, BTreeSet<_>)| them.contains(project);
-        if self.lists.contains_key(project)
-            || self.wanted.contains(project)
-            || self.coming.as_ref().is_some_and(is_coming)
-        {
+        if self.is_there(project) {
             self.want(project.clone(), at);
         }
     }
 
     fn want(&mut self, project: ProjectId, at: Instant) {
-        self.wanted.insert(project);
-        self.at = Some(self.at.map_or(at, |sooner| sooner.min(at)));
+        let when = self.wanted.entry(project).or_insert(at);
+        *when = at.min(*when);
     }
 
     pub fn all_are_different(&mut self, at: Instant) {
         let coming = self.coming.iter().flat_map(|(_, them)| them);
-        let all: Vec<_> = self.lists.keys().chain(coming).cloned().collect();
+        let all = self.lists.keys().chain(self.wanted.keys()).chain(coming);
+        let all: Vec<_> = all.cloned().collect();
         for project in all {
             self.is_different(&project, at);
         }
@@ -100,17 +99,17 @@ impl<T> Kept<T> {
 
     /// When there is something to ask for. While a look is under way that waits.
     pub fn deadline(&self) -> Option<Instant> {
-        self.at.filter(|_| self.coming.is_none())
+        let first = self.wanted.values().min().copied();
+        first.filter(|_| self.coming.is_none())
     }
 
     /// A look to begin now: its number, and the projects.
     pub fn due(&mut self, now: Instant) -> Option<(u64, Vec<ProjectId>)> {
         self.deadline().filter(|at| now >= *at)?;
-        self.at = None;
-        let them = std::mem::take(&mut self.wanted);
-        if them.is_empty() {
-            return None;
-        }
+        let is_due = |(_, at): &(&ProjectId, &Instant)| **at <= now;
+        let them = self.wanted.iter().filter(is_due);
+        let them: BTreeSet<_> = them.map(|(project, _)| project.clone()).collect();
+        self.wanted.retain(|project, _| !them.contains(project));
         self.look += 1;
         self.coming = Some((self.look, them.clone()));
         Some((self.look, them.into_iter().collect()))
@@ -121,28 +120,21 @@ impl<T> Kept<T> {
         let Some((_, them)) = self.coming.take_if(|(coming, _)| *coming == look) else {
             return false;
         };
-        let mut again = Vec::new();
+        // Else nobody waited for any of it.
+        self.has_looked |= !them.is_empty();
         for (project, list) in found {
             if !them.contains(&project) {
                 continue;
             }
-            match list {
-                Some(list) => {
-                    self.lists.insert(project, Arc::new(list));
-                }
-                None => again.push(project),
+            if let Some(list) = list {
+                self.failed.remove(&project);
+                self.lists.insert(project, Arc::new(list));
+            } else {
+                let failed = self.failed.entry(project.clone()).or_default();
+                let pause = AGAIN_PAUSE * 2_u32.pow((*failed).min(10));
+                *failed += 1;
+                self.want(project, now + pause.min(MAX_PAUSE));
             }
-        }
-        // Else nobody waited for any of it.
-        self.has_looked |= !them.is_empty();
-        if again.is_empty() {
-            self.failed = 0;
-            return true;
-        }
-        let pause = AGAIN_PAUSE * 2_u32.pow(self.failed.min(10));
-        self.failed += 1;
-        for project in again {
-            self.want(project, now + pause.min(MAX_PAUSE));
         }
         true
     }
@@ -199,10 +191,10 @@ mod tests {
         assert!(kept.take(look, both(1), now));
         assert!(kept.is_known());
         let (again, them) = kept.due(now).expect("a look");
-        // The other one couldn't be said: it is asked for with it.
-        assert_eq!(them, [a.clone(), b.clone()]);
+        // The other one couldn't be said: it has its own time.
+        assert_eq!(them, std::slice::from_ref(&a));
         assert!(!kept.take(look, both(0), now));
-        assert!(kept.take(again, both(2), now));
+        assert!(kept.take(again, vec![(a.clone(), Some(vec![2]))], now));
         assert_eq!(of(&kept, &a), Some(2));
         assert!(kept.due(now).is_none());
         // It is no project any more.
@@ -241,6 +233,33 @@ mod tests {
         kept.take(look, vec![(a.clone(), None)], now);
         assert_eq!(kept.deadline(), Some(now + AGAIN_PAUSE));
         assert_eq!(of(&kept, &a), Some(1));
+    }
+
+    #[test]
+    fn one_that_cant_be_said_isnt_asked_for_with_the_others() {
+        let mut now = Instant::now();
+        let (a, b) = (id("a"), id("b"));
+        let mut kept = Kept::default();
+        kept.follow([&a, &b].into_iter(), now);
+        let (look, _) = kept.due(now).expect("a look");
+        kept.take(
+            look,
+            vec![(a.clone(), Some(vec![1])), (b.clone(), None)],
+            now,
+        );
+        let again = kept.deadline().expect("another look");
+        // An agent writes one after the other.
+        for n in 0..10 {
+            now += SURE_PAUSE;
+            kept.is_different(&a, now);
+            let (look, them) = kept.due(now).expect("a look");
+            assert_eq!(them, std::slice::from_ref(&a));
+            kept.take(look, vec![(a.clone(), Some(vec![n]))], now);
+        }
+        assert_eq!(kept.deadline(), Some(again));
+        // Changes were lost, and with them maybe the one that mended it.
+        kept.all_are_different(now);
+        assert_eq!(kept.due(now).expect("a look").1, [a, b]);
     }
 
     #[test]

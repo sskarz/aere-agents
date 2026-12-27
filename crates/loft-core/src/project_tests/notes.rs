@@ -487,7 +487,6 @@ async fn the_person_writes_changes_and_restores_notes() {
     assert!(!is_there());
 }
 
-/// The windows ask again when they hear of it: never because somebody asked.
 /// Its phone saves over it without knowing: a rule that was written by hand
 /// isn't shown as one.
 #[tokio::test]
@@ -515,21 +514,41 @@ async fn a_device_neither_makes_nor_loses_a_rule() {
 
     let folder = lead.machine.path("notes");
     let folder = folder.join(lead.project.as_str().to_uppercase());
-    let by_hand = "---\nname: Units\ndescription: x\ntype: rule\n---\nKelvin\n";
-    std::fs::write(folder.join("units.md"), by_hand).unwrap();
-    let over = NoteSeen {
-        file: "units.md".into(),
-        text: by_hand.into(),
+    let write = |text: &str| std::fs::write(folder.join("units.md"), text).unwrap();
+    let said = async |body: &str| {
+        let (_, now, ..) = lead.note(lead.read("units.md")).await;
+        let over = NoteSeen {
+            file: "units.md".into(),
+            text: now,
+        };
+        text(
+            core.handle_device(save(body, false, Some(over)), received)
+                .await,
+        )
     };
-    let saved = core.handle_device(save("Kelvin, never Celsius", false, Some(over)), received);
-    let saved = text(saved.await);
+    let refuses = async || {
+        let change = json!({ "command": "str_replace", "path": "/memories/units.md",
+            "old_str": "name: Units", "new_str": "name: Unit" });
+        let refused = lead.mate().memory(change).await;
+        assert!(
+            refused.text.contains("the person's rule"),
+            "{}",
+            refused.text
+        );
+    };
+    write("---\nname: Units\ndescription: x\ntype: rule\n---\nKelvin\n");
+    let saved = said("Kelvin, always").await;
     assert!(saved.contains("type: rule"), "{saved}");
-    let change = json!({ "command": "str_replace", "path": "/memories/units.md",
-        "old_str": "never", "new_str": "or" });
-    let refused = lead.mate().memory(change).await;
-    assert!(refused.is_error, "{}", refused.text);
+    refuses().await;
+    // The line went when somebody edited the file. Aere knows it all the same.
+    write("---\nname: Units\ndescription: x\n---\nKelvin\n");
+    refuses().await;
+    let saved = said("Kelvin, always").await;
+    assert!(saved.contains("type: rule"), "{saved}");
+    refuses().await;
 }
 
+/// The windows ask again when they hear of it: never because somebody asked.
 #[tokio::test]
 async fn each_change_is_told_once() {
     let lead = Lead::new(rest).await;

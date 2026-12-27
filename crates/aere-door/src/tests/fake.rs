@@ -373,9 +373,10 @@ impl State {
                 let is_it =
                     |one: &FakeNote| one.project == project_id.as_str() && is_called(one, &file);
                 let old = self.notes.iter().find(|one| is_it(one) && !one.is_gone);
+                let is_gone = old.is_none() && over.as_ref().is_some_and(|it| !it.text.is_empty());
                 let has_changed =
                     |old: &FakeNote| over.is_none_or(|it| it.text != format!("---\n{}", old.body));
-                if old.is_some_and(has_changed) {
+                if is_gone || old.is_some_and(has_changed) {
                     let words = "This note was changed meanwhile.";
                     return Err(ErrorBody::new(ErrorCode::Conflict, words));
                 }

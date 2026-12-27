@@ -482,7 +482,9 @@ async fn a_phone_keeps_notes_here() {
     let config = std::fs::read_to_string(env.paths.config_file()).unwrap();
     assert!(config.contains("remember_chats = false"), "{config}");
 
-    // The person turns it on again here.
+    // The person turns it on again here, when nothing else is told any more.
+    let quiet = tokio::time::timeout(Duration::from_secs(2), line.told(|_| None::<()>)).await;
+    assert!(quiet.is_err());
     let on = Request::ChangeSetting {
         key: "threads.remember_chats".into(),
         value: json!(true),

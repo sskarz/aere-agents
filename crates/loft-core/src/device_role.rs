@@ -90,15 +90,27 @@ impl Core {
                     .press_card(&project_id, &thread_id, &request_id, &press, true)
                     .await;
             }
-            // The device can't make a rule, nor lose one by not knowing: one
-            // that was written by hand isn't shown as one.
+            // The device can't make a rule, nor lose one by not knowing. It
+            // is one if Aere wrote down that it is, or if it says so itself,
+            // as one that was written by hand does.
             Request::SaveNote {
                 project_id,
                 draft,
                 over,
             } => {
-                let text = over.as_ref().map(|over| &*over.text);
-                let is_rule = text.is_some_and(aere_notes::says_rule);
+                let is_rule = match &over {
+                    None => false,
+                    Some(over) if aere_notes::says_rule(&over.text) => true,
+                    Some(over) => {
+                        match self.read_note(&project_id, over.file.clone()).await {
+                            Ok(Response::Note { note, .. }) => note.is_rule,
+                            Ok(_) => false,
+                            // It was deleted, and is made again.
+                            Err(err) if err.code == ErrorCode::NotFound => false,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                };
                 Request::SaveNote {
                     project_id,
                     draft: NoteDraft { is_rule, ..draft },

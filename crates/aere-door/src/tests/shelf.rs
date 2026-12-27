@@ -318,12 +318,14 @@ async fn a_phone_deletes_a_note_and_takes_it_back() {
 async fn the_index_isnt_a_note() {
     let mut room = Room::new();
     let index = note(PROJECT, aere_notes::INDEX, "All of them");
-    room.engine.state().notes = vec![index];
+    let mut gone = index.clone();
+    gone.is_gone = true;
+    room.engine.state().notes = vec![index, gone];
     let conn = room.phone().await;
     for file in [aere_notes::INDEX, "memory.md"] {
         assert_eq!(text_of(&mut room, conn, PROJECT, file).await, None);
     }
-    let file = aere_notes::INDEX.to_lowercase();
+    let file = aere_notes::INDEX;
     let save = json!({ "save": { "owner": PROJECT, "file": file, "name": "x", "text": "y" } });
     let put = json!({ "putBack": { "owner": PROJECT, "file": file } });
     let delete = json!({ "delete": { "owner": PROJECT, "file": file } });
