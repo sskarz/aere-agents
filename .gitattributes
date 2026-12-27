@@ -1,2 +1,4 @@
 # The recorded lines are compared byte for byte: no Windows line ends anywhere.
 * text=auto eol=lf
+# As it was published, whose checksum is in THIRD_PARTY_NOTICES.md.
+crates/aere-artifacts/assets/mermaid.min.js -text -diff linguist-vendored

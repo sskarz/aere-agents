@@ -1,0 +1,18 @@
+[package]
+name = "aere-tools"
+description = "What agents can call: the names, inputs and words of the tools Aere gives them"
+version = "0.0.0"
+edition.workspace = true
+license = "GPL-3.0-only"
+repository = "https://github.com/sskarz/aere-agents"
+publish.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+unicode-normalization = { workspace = true }
+unicode-properties = { workspace = true }
+unicode-segmentation = { workspace = true }
+
+[lints]
+workspace = true
