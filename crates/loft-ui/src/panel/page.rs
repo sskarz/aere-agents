@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A page of the daemon's own browser (ADR-0017), shown as the pictures the
 //! daemon streams and driven by sending the viewer's mouse and keys back.
 //! This is every browser tab: the desktop app's, the web client's and the
@@ -27,7 +28,7 @@ use gpui_kit::{
 };
 use loft_protocol::{
     FsRoot, ItemId, PageAction, PageButton, PageId, PageInfo, PageInput, PageMouse, PageNav,
-    Request, Response, ThreadId, ViewTheme, page_modifiers,
+    Request, Response, ThreadId, ViewTheme, page_modifiers, thread_ref,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -164,7 +165,9 @@ pub(crate) fn act(store: &Entity<AppStore>, thread: &ThreadId, action: PageActio
     let (store, thread) = (store.clone(), thread.clone());
     match action {
         PageAction::Send { text } => {
-            let text = text.trim().to_owned();
+            // The person's click, but the agent's words: they can't name a
+            // thread for it to read.
+            let text = thread_ref::without_ids(text.trim()).into_owned();
             if !text.is_empty() {
                 cx.defer(move |cx| store.update(cx, |store, cx| store.say(thread, text, cx)));
             }

@@ -85,6 +85,8 @@ class Line:
         else:
             raise SystemExit("the engine never answered")
         self.number = 0
+        with open(os.path.join(HOME, "run", "app.key"), encoding="ascii") as key:
+            self.say({"type": "key", "key": key.read().strip()})
         self.say({"type": "hello", "protocol_version": 1, "client_kind": "test", "client_build": "probe"})
         assert self.hear()["type"] == "welcome"
 

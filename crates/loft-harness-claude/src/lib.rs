@@ -328,6 +328,8 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     if let Some(mode) = cfg.permission_mode {
         args.extend(["--permission-mode".into(), permission_mode_arg(mode).into()]);
     }
+    // Claude Code hands its own environment on to the servers it starts, so
+    // what they need of it (`McpServer::env`) isn't named here.
     if !cfg.mcp_servers.is_empty() {
         let servers: serde_json::Map<String, serde_json::Value> = cfg
             .mcp_servers
@@ -637,6 +639,7 @@ mod tests {
             name: "agentloft".into(),
             command: "/bin/agentloftd".into(),
             args: vec!["mcp".into()],
+            env: vec!["OUR_PASS".into()],
         });
         c.allowed_tools.push("mcp__agentloft".into());
         let args = build_args(&c);
