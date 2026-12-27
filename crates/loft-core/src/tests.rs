@@ -4092,6 +4092,54 @@ async fn a_yes_for_a_site_ends_with_its_session() {
     );
 }
 
+/// A thread's new session may begin before its old one has ended, and that
+/// end takes nothing from it. A thread that is being stopped has no agent
+/// from the first moment on.
+#[tokio::test]
+async fn an_old_sessions_late_end_is_not_the_new_ones() {
+    let (f, thread, mut old, mut sessions) = handed_on().await;
+    let gate = f.core.site_gate(&thread.id);
+    let bank = crate::sites::Site::of("https://bank.example/").unwrap();
+    old.emit(loft_harness::HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    wait_for(&f.core, &thread.id, turn_done).await;
+    // As when the thread moves to another folder, but slower to end.
+    let actor = crate::lock(&f.core.threads).remove(&thread.id).unwrap();
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "on".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    let _new = sessions.recv().await.unwrap();
+    drop(actor);
+    while !matches!(
+        old.commands.recv().await.expect("the old session is told"),
+        loft_harness::SessionCommand::Shutdown
+    ) {}
+    drop(old);
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    yes.unwrap();
+    assert!(gate.allows(&bank));
+
+    let stop = f.core.stop_thread_actor(&thread.id);
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        () = &mut stop => panic!("it ended before it was told"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(f.core.sites.agent_left(&thread.id));
+}
+
 /// A project's browser keeps its sign-ins in a folder of its own, which
 /// goes when the project does.
 #[tokio::test]
@@ -6173,6 +6221,17 @@ impl Harness for HandedHarness {
 
 /// A thread in a turn, and the agent's side of it.
 async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
+    let (f, thread, ends, _) = handed_on().await;
+    (f, thread, ends)
+}
+
+/// The same, with the sessions that come after.
+async fn handed_on() -> (
+    Fixture,
+    Thread,
+    loft_harness::SessionEnds,
+    tokio::sync::mpsc::UnboundedReceiver<loft_harness::SessionEnds>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db.sqlite");
     let (tx, mut sessions) = tokio::sync::mpsc::unbounded_channel();
@@ -6196,7 +6255,7 @@ async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
         _dir: dir,
         db,
     };
-    (f, thread, ends)
+    (f, thread, ends, sessions)
 }
 
 fn asks(name: &str) -> loft_harness::HarnessEvent {

@@ -221,6 +221,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         thread,
         session: None,
         session_key: None,
+        agent_there: None,
         session_harness: None,
         session_pid: None,
         restart_session: false,
@@ -272,6 +273,8 @@ struct ThreadActor {
     session: Option<SessionHandle>,
     /// What `session`'s own programs show the daemon; goes when it does.
     session_key: Option<crate::agent_role::SessionKey>,
+    /// Kept as long as `session` is.
+    agent_there: Option<crate::sites::AgentThere>,
     /// Which harness owns `self.session` (may differ from `self.thread.harness`
     /// while the thread is idle after switching harnesses before sending).
     session_harness: Option<HarnessId>,
@@ -2192,7 +2195,7 @@ impl ThreadActor {
         }
         self.session = Some(session);
         self.session_key = key;
-        self.core.sites.agent_came(&self.thread.id);
+        self.agent_there = Some(self.core.agent_came(&self.thread.id));
         self.session_harness = Some(self.thread.harness.clone());
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
@@ -2206,8 +2209,8 @@ impl ThreadActor {
         self.flush_dirty();
         self.session_harness = None;
         self.session_key = None;
+        self.agent_there = None;
         if let Some(session) = self.session.take() {
-            self.core.sites_agent_left(&self.thread.id);
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
             let mut events = session.events;
@@ -2666,7 +2669,7 @@ impl ThreadActor {
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.session = None;
         self.session_key = None;
-        self.core.sites_agent_left(&self.thread.id);
+        self.agent_there = None;
         self.session_harness = None;
         self.background_work_gone();
         if let Some(pid) = self.session_pid.take() {

@@ -176,7 +176,7 @@ struct Answers {
     /// How many of its sessions run: for a moment two, where one begins
     /// while the last is still ending.
     sessions: usize,
-    /// The last of them has ended, and no other began.
+    /// The last of them has ended or is being stopped, and no other began.
     left: bool,
     /// The cards that are up, with who waits for them.
     asking: Vec<(Site, watch::Receiver<Option<bool>>)>,
@@ -270,20 +270,27 @@ impl Sites {
         })
     }
 
-    pub(crate) fn agent_came(&self, thread: &ThreadId) {
+    fn session_began(&self, thread: &ThreadId) {
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
         answers.sessions += 1;
         answers.left = false;
     }
 
-    /// One of its sessions ended. Whether that was the last.
+    /// One of its sessions ended. Whether no agent is there now.
     fn session_ended(&self, thread: &ThreadId) -> bool {
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
         answers.sessions = answers.sessions.saturating_sub(1);
-        answers.left = answers.sessions == 0;
+        answers.left |= answers.sessions == 0;
         answers.left
+    }
+
+    /// The thread is being stopped: its agent counts as gone from now on,
+    /// however long its session takes to end.
+    pub(crate) fn stopping(&self, thread: &ThreadId) {
+        let mut threads = lock(&self.0);
+        threads.entry(thread.clone()).or_default().left = true;
     }
 
     /// Whether a question would be for an agent that is there no more: a
@@ -305,6 +312,24 @@ impl Sites {
             answers.turn.clear();
         }
         threads.keys().cloned().collect()
+    }
+}
+
+/// One session of a thread's agent, for as long as this is kept. Dropping
+/// it ends what the agent was allowed for the turn, and nobody is asked for
+/// it any more, unless another session of the thread runs.
+pub(crate) struct AgentThere {
+    core: Weak<Core>,
+    thread: ThreadId,
+}
+
+impl Drop for AgentThere {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.upgrade()
+            && core.sites.session_ended(&self.thread)
+        {
+            core.sites_turn_ended(&self.thread);
+        }
     }
 }
 
@@ -365,11 +390,12 @@ impl Core {
         }
     }
 
-    /// The agent's session ended: so did what it was allowed for the turn,
-    /// and nobody is asked for it any more.
-    pub(crate) fn sites_agent_left(self: &Arc<Self>, thread: &ThreadId) {
-        if self.sites.session_ended(thread) {
-            self.sites_turn_ended(thread);
+    /// A session of the thread's agent began.
+    pub(crate) fn agent_came(self: &Arc<Self>, thread: &ThreadId) -> AgentThere {
+        self.sites.session_began(thread);
+        AgentThere {
+            core: Arc::downgrade(self),
+            thread: thread.clone(),
         }
     }
 
@@ -690,15 +716,23 @@ mod tests {
         let (thread, other) = (ThreadId::new(), ThreadId::new());
         // One that never ran hasn't left.
         assert!(!sites.agent_left(&thread));
-        sites.agent_came(&thread);
-        sites.agent_came(&other);
+        sites.session_began(&thread);
+        sites.session_began(&other);
         // The next one began before the last had ended.
-        sites.agent_came(&thread);
+        sites.session_began(&thread);
         assert!(!sites.session_ended(&thread) && !sites.agent_left(&thread));
         assert!(sites.session_ended(&thread) && sites.agent_left(&thread));
         assert!(!sites.agent_left(&other));
-        sites.agent_came(&thread);
+        sites.session_began(&thread);
         assert!(!sites.agent_left(&thread));
+        // One that is being stopped is gone at once, and stays so when its
+        // session ends; the next one isn't touched by that end.
+        sites.stopping(&thread);
+        assert!(sites.agent_left(&thread));
+        sites.session_began(&thread);
+        assert!(!sites.session_ended(&thread) && !sites.agent_left(&thread));
+        sites.stopping(&thread);
+        assert!(sites.session_ended(&thread) && sites.agent_left(&thread));
     }
 
     #[test]
