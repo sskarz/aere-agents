@@ -385,6 +385,13 @@ impl AskForm {
         cx.notify();
     }
 
+    /// The keys were meant for what had them before the form came.
+    fn just_came(&self, cx: &App) -> bool {
+        let cards = self.store.read(cx).requests_just_came.clone();
+        let now = cx.background_executor().now();
+        cards.borrow().is_too_soon(&self.request.id, 1, now)
+    }
+
     /// Keys while the form itself has focus (not one of its fields).
     fn on_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.request.kind != RequestKind::Question || self.questions.is_empty() {
@@ -1055,12 +1062,14 @@ impl Render for AskForm {
         div()
             .relative()
             .child(crate::items::mark_seen(&self.store, &self.request.id, cx))
+            .child(crate::just_came::guard(&self.store, &self.request.id, cx))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 // Only when the form itself is focused, not a field in it.
                 let m = &e.keystroke.modifiers;
                 if this.focus.is_focused(window)
                     && !(m.platform || m.control || m.alt)
+                    && !this.just_came(cx)
                     && this.on_key(&e.keystroke.key, window, cx)
                 {
                     cx.stop_propagation();

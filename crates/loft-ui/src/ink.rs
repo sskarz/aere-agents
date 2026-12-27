@@ -225,25 +225,3 @@ pub(crate) fn wave(p: &Palette) -> AnyElement {
     })
     .into_any_element()
 }
-
-/// Cue, looking over the upper edge of what comes under him.
-pub(crate) fn cue(p: &Palette) -> AnyElement {
-    let layers = [
-        (&aere_ink::CUE_SHADE, p.foreground),
-        (&aere_ink::CUE_PAPER, p.background),
-        (&aere_ink::CUE_BAND, p.red),
-        (&aere_ink::CUE_INK, p.foreground),
-        (&aere_ink::CUE_GLINT, p.background),
-    ];
-    div()
-        .relative()
-        .flex_none()
-        .w(px(aere_ink::CUE_INK.width))
-        .h(px(aere_ink::CUE_INK.height))
-        .children(
-            layers
-                .into_iter()
-                .map(|(piece, color)| div().absolute().top_0().left_0().child(mark(piece, color))),
-        )
-        .into_any_element()
-}

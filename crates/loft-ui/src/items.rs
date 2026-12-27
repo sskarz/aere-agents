@@ -496,6 +496,24 @@ pub(crate) fn plain_markdown(text: &str) -> String {
     out
 }
 
+/// How many rows, and ticks beside them, were built for each chat, and requests answered in it.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) mod built {
+    use loft_protocol::ThreadId;
+    use std::{cell::RefCell, collections::HashMap};
+
+    thread_local!(static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default());
+
+    pub(crate) fn one(thread: &ThreadId, what: &'static str) {
+        BUILT.with_borrow_mut(|built| *built.entry((thread.clone(), what)).or_default() += 1);
+    }
+
+    /// Since it was asked last.
+    pub(crate) fn take(thread: &ThreadId, what: &'static str) -> usize {
+        BUILT.with_borrow_mut(|built| built.remove(&(thread.clone(), what)).unwrap_or(0))
+    }
+}
+
 pub fn render_row(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
@@ -504,6 +522,8 @@ pub fn render_row(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    #[cfg(all(test, feature = "test-support"))]
+    built::one(&thread.read(cx).id, "row");
     // A view's page is made the first time its row is drawn.
     crate::view::ensure(thread, store, ix, window, cx);
     // Lazily parse Markdown only when an assistant reply enters the viewport.
@@ -3496,6 +3516,8 @@ pub(crate) fn approval_card(
             DecisionKind::Deny => button.secondary(),
             DecisionKind::DenyAndStop => button.ghost(),
         };
+        #[cfg(all(test, feature = "test-support"))]
+        let button = button.debug_selector(|| format!("{decision:?}"));
         buttons = buttons.child(button.on_click(move |_, _, cx| {
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
             store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
@@ -3505,6 +3527,7 @@ pub(crate) fn approval_card(
     h_flex()
         .relative()
         .child(mark_seen(store, &req.id, cx))
+        .child(crate::just_came::guard(store, &req.id, cx))
         .mt_2()
         .p(px(18.))
         .gap(px(14.))

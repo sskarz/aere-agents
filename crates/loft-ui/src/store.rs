@@ -937,6 +937,8 @@ pub struct AppStore {
     pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The requests whose card was in view with its top at some time.
     pub request_tops_seen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
+    /// The requests' cards that take no press yet.
+    pub requests_just_came: std::rc::Rc<std::cell::RefCell<crate::just_came::JustCame>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -1034,6 +1036,35 @@ impl AppStore {
         remote: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::unconnected(runtime, paths, remote, cx);
+        this.connect(cx);
+        this.watch_settings(cx);
+        // Agents' new releases: the daemon asks npm or Homebrew at most
+        // every six hours, so a long-open window asks it that often too.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(6 * 60 * 60))
+                    .await;
+                if this
+                    .update(cx, |store, cx| store.probe_harnesses(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        this
+    }
+
+    /// Without a daemon, and without looking for one.
+    fn unconnected(
+        runtime: crate::host::Runtime,
+        paths: Paths,
+        remote: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let unfolded_projects = load_list::<ProjectId>(&paths, "unfolded_projects");
         let set_aside = load_list::<ThreadId>(&paths, "set_aside");
         let folded_threads = load_folded_threads(&paths);
@@ -1072,6 +1103,7 @@ impl AppStore {
             automations_open: false,
             requests_on_screen: Default::default(),
             request_tops_seen: Default::default(),
+            requests_just_came: Default::default(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -1109,24 +1141,6 @@ impl AppStore {
             daemon_pid: None,
         };
         this.reload_agent_prefs(cx);
-        this.connect(cx);
-        this.watch_settings(cx);
-        // Agents' new releases: the daemon asks npm or Homebrew at most
-        // every six hours, so a long-open window asks it that often too.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(6 * 60 * 60))
-                    .await;
-                if this
-                    .update(cx, |store, cx| store.probe_harnesses(cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
         this
     }
 
@@ -3677,6 +3691,9 @@ impl AppStore {
         reply: Option<loft_protocol::RequestReply>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(test, feature = "test-support"))]
+        crate::items::built::one(&thread_id, "answer");
+        self.requests_just_came.borrow_mut().start_over();
         let allowed = matches!(
             decision,
             DecisionKind::AllowOnce | DecisionKind::AllowSession
@@ -5653,3 +5670,7 @@ pub(crate) fn push_runs(rows: &mut Vec<Row>, items: &[loft_protocol::Item], ixs:
         }
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "window_tests.rs"]
+mod window_tests;
