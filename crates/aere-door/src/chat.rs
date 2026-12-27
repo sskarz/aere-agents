@@ -91,6 +91,11 @@ impl LiveChat {
                 self.turn = Some(turn.clone());
             }
             Event::ItemUpserted { item } => {
+                // Older than what is kept.
+                let first = self.items.keys().next().filter(|_| self.is_cut);
+                if first.is_some_and(|first| item.ordinal < *first) {
+                    return false;
+                }
                 self.items.insert(item.ordinal, item.clone());
                 self.has_changed(item.ordinal);
                 self.trim();
@@ -474,5 +479,9 @@ mod tests {
         assert!(chat.is_cut && chat.entries.len() <= MAX_ENTRIES);
         let last = chat.entries.last().map(|one| one.id);
         assert_eq!(last, Some(2 * MAX_ITEMS as i64));
+        // One that was let go of doesn't come back alone.
+        let item = said(1, ItemStatus::Completed, "Other words");
+        assert!(!live.hear(3 * MAX_ITEMS as u64, &Event::ItemUpserted { item }));
+        assert!(!live.items.contains_key(&1));
     }
 }

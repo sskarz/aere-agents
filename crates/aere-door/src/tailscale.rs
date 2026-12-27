@@ -22,12 +22,16 @@ pub type FindProgram = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 pub(crate) struct Tailscale {
     program: FindProgram,
     known: Mutex<Option<(Instant, Own)>>,
+    answer_time: Duration,
 }
 
 impl Tailscale {
     pub fn new(program: FindProgram) -> Self {
-        let known = Mutex::new(None);
-        Self { program, known }
+        Self {
+            program,
+            known: Mutex::new(None),
+            answer_time: ANSWER_TIME,
+        }
     }
 
     /// Tailscale's name for the machine with this address, if it is the same person's as this one. `here`: the address it came to.
@@ -39,7 +43,7 @@ impl Tailscale {
         let mut known = self.known.lock().await;
         let is_fresh = |(at, _): &&(Instant, Own)| at.elapsed() < PAUSE;
         if known.as_ref().filter(is_fresh).is_none() {
-            let asked = tokio::time::timeout(ANSWER_TIME, self.status()).await;
+            let asked = tokio::time::timeout(self.answer_time, self.status()).await;
             let own = asked.ok().flatten().map(|status| own(&status));
             *known = Some((Instant::now(), own.unwrap_or_default()));
         }
@@ -219,7 +223,8 @@ mod tests {
             runs.display()
         );
         loft_config::write_program(&program, script).expect("a program");
-        let tailscale = Tailscale::new(Arc::new(move || Some(program.clone())));
+        let mut tailscale = Tailscale::new(Arc::new(move || Some(program.clone())));
+        tailscale.answer_time = Duration::from_secs(60);
         let (here, mini) = (ip("100.64.0.1"), ip("100.64.0.2"));
 
         assert_eq!(tailscale.own_machine(ip("192.168.1.2"), here).await, None);

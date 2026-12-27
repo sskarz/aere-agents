@@ -361,3 +361,18 @@ fn unix(text: &str) -> Option<f64> {
     let at = time::OffsetDateTime::parse(text, &Rfc3339).ok()?;
     Some(at.unix_timestamp() as f64)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_plan_is_named_without_whose_it_is() {
+        let claude = HarnessId(HarnessId::CLAUDE.into());
+        let plan = |name: &str| limits(&claude, &json!({ "subscription_type": name })).0;
+        assert_eq!(plan("max").as_deref(), Some("Max"));
+        assert_eq!(plan("somebody@example.com's Organization"), None);
+    }
+}

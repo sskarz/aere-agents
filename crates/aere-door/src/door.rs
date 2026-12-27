@@ -426,7 +426,11 @@ impl Running {
                     self.catch_up();
                     match done {
                         Ok(done) => self.host.done(done, now()),
-                        Err(error) => tracing::error!(%error, "a device's request broke"),
+                        // What it says itself may be somebody's words.
+                        Err(error) => {
+                            let is_panic = error.is_panic();
+                            tracing::error!(is_panic, "a device's request broke");
+                        }
                     }
                 }
                 Some(change) = async {
@@ -676,7 +680,7 @@ impl Running {
         let about = Nearby {
             name: self.settings.name.clone(),
             kind: self.settings.machine.kind.clone(),
-            sign: sign.clone(),
+            sign,
             addresses: Some(nearby::numbers(&addresses)),
             port: Some(port),
         };
@@ -686,13 +690,7 @@ impl Running {
         self.host.moved(route, now());
         self.about.send_replace(Some(about.clone()));
         if self.settings.is_announced {
-            let about = is_looking.then_some(about);
-            let notice = Notice {
-                sign,
-                port,
-                about,
-                places,
-            };
+            let notice = Notice::new(about, port, places, is_looking);
             if let Some(notices) = &self.notices {
                 return notices.change(notice);
             }
@@ -798,5 +796,28 @@ impl Kept {
         file.write_all(&serde_json::to_vec(self)?)?;
         file.sync_all()?;
         std::fs::rename(new, folder.join(Self::FILE))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_that_takes_too_little_gets_no_more() {
+        let (to, mut told) = mpsc::unbounded_channel();
+        let waiting = Arc::new(AtomicUsize::new(MAX_WAITING - 1));
+        let to = Outbox {
+            to,
+            waiting: waiting.clone(),
+        };
+        assert!(to.send(ToLine::Line(vec![b'x'])));
+        assert!(!to.send(ToLine::Line(vec![b'x'])));
+        assert!(to.send(ToLine::End), "it still hears that it is over");
+        assert!(matches!(told.try_recv(), Ok(ToLine::Line(_))));
+        assert!(matches!(told.try_recv(), Ok(ToLine::End)));
+        // One line of any length goes when nothing else waits.
+        waiting.store(0, Ordering::Relaxed);
+        assert!(to.send(ToLine::Line(vec![b'x'; 10])));
     }
 }

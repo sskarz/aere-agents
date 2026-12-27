@@ -167,6 +167,10 @@ async fn several_questions_are_asked_one_after_the_other_and_answered_together()
     let two = press("p1", "r.0", ("option", json!("choice.1")));
     assert_eq!(room.press(conn, &two).await, None);
     assert!(room.engine.told().is_empty());
+    // All is looked up again, and what was answered stays.
+    let missed = crate::Change::Missed;
+    room.engine.state().changes.push_back(missed);
+    room.settle().await;
     // A second press on what was shown before doesn't answer the next one.
     let again = press("p2", "r.0", ("option", json!("choice.0")));
     assert!(room.press(conn, &again).await.is_some());

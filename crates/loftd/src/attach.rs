@@ -20,8 +20,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-/// How long the other side may take for one line.
+/// How long the other side may take for each part of a line. A slow network
+/// takes a long one all the same.
 const SEND_TIME: Duration = Duration::from_secs(60);
+const SEND_SIZE: usize = 64 * 1024;
 /// How long what was said last may take to arrive, once it is over.
 const LEAVE_TIME: Duration = Duration::from_secs(5);
 /// Instead of a line, from the daemon: it is over, and nothing follows. An
@@ -55,14 +57,28 @@ pub(crate) async fn serve(
                 let Some(line) = line else {
                     break;
                 };
-                let sent = tokio::time::timeout(SEND_TIME, framed.send(Bytes::from(line))).await;
-                if !matches!(sent, Ok(Ok(()))) {
+                if send(framed.get_mut(), &line, SEND_TIME).await.is_err() {
                     return;
                 }
             }
         }
     }
     leave(framed).await;
+}
+
+/// As the codec does it, which waits for all of it at once. Nothing of the
+/// codec's own waits to be sent then: it sends each line to its end.
+async fn send(
+    to: &mut (impl tokio::io::AsyncWrite + Unpin),
+    line: &[u8],
+    time: Duration,
+) -> std::io::Result<()> {
+    let length = u32::try_from(line.len()).map_err(std::io::Error::other)?;
+    let length = length.to_be_bytes();
+    for part in [&length[..]].into_iter().chain(line.chunks(SEND_SIZE)) {
+        tokio::time::timeout(time, to.write_all(part)).await??;
+    }
+    tokio::time::timeout(time, to.flush()).await?
 }
 
 /// Until the command has heard it all and hangs up.
@@ -198,6 +214,26 @@ mod tests {
                 "{connection}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_line_goes_part_by_part_and_not_to_one_that_takes_nothing() {
+        let line = vec![b'x'; 3 * SEND_SIZE + 5];
+        let (mut here, there) = tokio::io::duplex(1_000);
+        let mut there = Framed::new(there, LengthDelimitedCodec::new());
+        let sent = async {
+            for line in [&line[..], b"next"] {
+                send(&mut here, line, Duration::from_secs(60))
+                    .await
+                    .unwrap();
+            }
+        };
+        let taken = async { [there.next().await, there.next().await] };
+        let ((), taken) = futures::join!(sent, taken);
+        let taken = taken.map(|line| line.unwrap().unwrap());
+        assert!(taken[0] == line && &taken[1][..] == b"next");
+        let stuck = send(&mut here, &line, Duration::from_millis(10)).await;
+        assert_eq!(stuck.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

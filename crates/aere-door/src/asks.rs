@@ -11,9 +11,10 @@ use loft_protocol::{
 };
 use serde_json::Value;
 
-use crate::text::{one_line, visible};
+use crate::text::{counted, one_line, visible};
 
 pub(crate) const NOT_WAITING: &str = "That question was already answered, or the agent moved on.";
+const MAX_TITLE: usize = 1_000;
 const TOO_LONG: &str = "That answer is too long.";
 
 /// The questions that are open now, the oldest first in each chat.
@@ -79,8 +80,8 @@ impl Asks {
         self.0.remove(thread);
     }
 
-    pub fn clear(&mut self) {
-        self.0.clear();
+    pub fn keep(&mut self, is_open: impl Fn(&ThreadId) -> bool) {
+        self.0.retain(|thread, _| is_open(thread));
     }
 
     /// What the engine has to be told. `Ok(None)`: the next question is shown first.
@@ -203,7 +204,7 @@ impl Waiting {
             id: id.clone(),
             tool: Tool {
                 id,
-                title: one_line(&self.request.title, 1_000),
+                title: one_line(&self.request.title, MAX_TITLE),
                 kind: "other".into(),
                 status: "pending".into(),
                 ..Tool::default()
@@ -232,7 +233,15 @@ impl Waiting {
             label: visible(&option.label),
             detail: said(&option.description),
         });
-        let mut question = Question::new(visible(&one.question), choices.collect());
+        let mut text = visible(&one.question);
+        let more = one.options.len().saturating_sub(aere_wire::MAX_CHOICES);
+        if more > 0 {
+            text = format!(
+                "{text}\n({} on the computer it runs on.)",
+                counted(more, "more choice")
+            );
+        }
+        let mut question = Question::new(text, choices.collect());
         question.header = said(&one.header);
         question.multi_select = one.multi_select;
         question.allows_other |= one.allow_other;
@@ -289,13 +298,11 @@ impl Waiting {
         }
         if self.request.kind == RequestKind::FileChangeApproval {
             tool.kind = "edit".into();
-        } else if let Some(command) = input.and_then(|input| input.get("command")) {
+        } else if let Some(command) = self.command() {
             tool.kind = "execute".into();
             // The command as it is, not a name somebody gave it.
-            if let Some(command) = command.as_str() {
-                let lines = visible(command.trim_end());
-                tool.title = one_line(&lines.replace('\n', " \u{23CE} "), 1_000);
-            }
+            let lines = visible(command.trim_end());
+            tool.title = one_line(&lines.replace('\n', " \u{23CE} "), MAX_TITLE);
         }
         if let Some(plan) = self.request.plan() {
             tool.kind = "switch_mode".into();
@@ -313,6 +320,12 @@ impl Waiting {
             tool.changes = Some(seen(vec![crate::steps::patch(input, diff)]));
         }
         tool.input = input.map(|input| visible(&input.to_string()));
+        // Nobody says yes to what they can't see all of.
+        let is_title_cut = one_line(&self.request.title, usize::MAX) != tool.title;
+        let shows_nothing = tool.kind == "edit" && tool.changes.is_none();
+        if tool.input.is_none() && (is_title_cut || shows_nothing) {
+            tool.is_cut = Some(true);
+        }
         let mut why = Vec::new();
         if let Some(path) = detail.get("blocked_path").and_then(Value::as_str) {
             why.push(format!(
@@ -324,6 +337,17 @@ impl Waiting {
             why.push(visible(reason));
         }
         tool.detail = (!why.is_empty()).then(|| why.join("\n"));
+    }
+
+    /// What a shell is to run. Any other tool may have an input of that name: it keeps its own.
+    fn command(&self) -> Option<&str> {
+        let detail = &self.request.detail;
+        // The engine's own, for a new worktree, names no tool.
+        let tool = detail.get("tool").and_then(Value::as_str);
+        if !tool.is_none_or(|tool| matches!(tool, "Bash" | "Shell" | "PowerShell")) {
+            return None;
+        }
+        detail.get("input")?.get("command")?.as_str()
     }
 
     fn answer(&mut self, answer: Answer<'_>, is_phone: bool) -> Result<Option<Request>, String> {
@@ -344,8 +368,7 @@ impl Waiting {
                     }
                     return Ok(Some(self.respond(self.request.options[at], None)));
                 }
-                // Without one it is Skip.
-                let picked = self.questions.get(self.at);
+                let picked = self.questions.get(self.at).filter(|_| id != SKIP);
                 let picked = picked.and_then(|question| question.options.get(at));
                 picked.map(|one| one.label.clone()).into_iter().collect()
             }
@@ -442,5 +465,117 @@ fn is_empty(value: &Value) -> bool {
         Value::Null => true,
         Value::Object(all) => all.is_empty(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::tests::fake::request;
+
+    fn shown(kind: RequestKind, title: &str, detail: Value) -> Tool {
+        let mut request = request("r", kind, detail);
+        request.title = title.into();
+        Waiting::new(request).ask(None).tool
+    }
+
+    #[test]
+    fn only_a_shell_is_asked_about_by_its_command() {
+        let run = json!({ "command": "rm a\nrm b" });
+        for tool in [json!("Bash"), json!("Shell"), Value::Null] {
+            let detail = json!({ "tool": tool, "input": run });
+            let tool = shown(RequestKind::ToolApproval, "Bash: tidy up", detail);
+            assert_eq!(
+                (tool.kind.as_str(), tool.title.as_str()),
+                ("execute", "rm a \u{23CE} rm b")
+            );
+        }
+        let detail = json!({ "tool": "mcp__mail__send", "input": run });
+        let tool = shown(RequestKind::ToolApproval, "MCP: mail \u{b7} send", detail);
+        assert_eq!(
+            (tool.kind.as_str(), tool.title.as_str()),
+            ("other", "MCP: mail \u{b7} send")
+        );
+        assert!(tool.input.expect("all of it").contains("rm b"));
+    }
+
+    #[test]
+    fn what_isnt_shown_whole_says_so() {
+        let long = "word ".repeat(300);
+        let is_cut = |kind, title: &str, detail| shown(kind, title, detail).is_cut == Some(true);
+        let tool = RequestKind::ToolApproval;
+        assert!(!is_cut(tool, "Delete a project", json!({})));
+        assert!(is_cut(tool, &long, json!({})));
+        let input = json!({ "tool": "Bash", "input": { "command": long } });
+        assert!(!is_cut(tool, &long, input));
+        // Codex may ask to change files without saying how.
+        let edit = RequestKind::FileChangeApproval;
+        assert!(is_cut(edit, "Edit", json!({ "tool": "Edit", "input": {} })));
+        let diff = json!({ "tool": "Edit", "input": {}, "diff": "-a\n+b" });
+        assert!(!is_cut(edit, "Edit", diff));
+    }
+
+    #[test]
+    fn answers_stay_while_all_is_looked_up_and_a_secret_one_isnt_shown_again() {
+        let questions = ["a", "b", "c"]
+            .map(|id| json!({ "id": id, "question": "What?", "options": [], "secret": id == "a" }));
+        let request = request(
+            "r",
+            RequestKind::Question,
+            json!({ "questions": questions }),
+        );
+        let thread = request.thread_id.clone();
+        let mut asks = Asks::default();
+        assert!(asks.put(&request));
+        let long = ["x".repeat(4 * aere_wire::MAX_MESSAGE_CHARACTERS + 1)];
+        let answer = |asks: &mut Asks, ask: &str, words: &[String]| {
+            asks.answer(&thread, ask, Answer::Words(words), true)
+        };
+        assert_eq!(answer(&mut asks, "r.0", &long), Err(TOO_LONG.into()));
+        assert_eq!(answer(&mut asks, "r.0", &["hunter2".into()]), Ok(None));
+        assert_eq!(answer(&mut asks, "r.1", &["blue".into()]), Ok(None));
+
+        asks.keep(|_| true);
+        asks.set(&thread, std::slice::from_ref(&request));
+        let earlier = |asks: &Asks| {
+            let question = asks.of(&thread)[0].ask(None).question.expect("a question");
+            (question.answered_before, question.earlier_answer)
+        };
+        assert_eq!(earlier(&asks), (None, None));
+        for (ask, shown) in [("r.2", Some(vec!["blue".to_owned()])), ("r.1", None)] {
+            assert_eq!(asks.go(&thread, ask, true), Ok(None));
+            assert_eq!(earlier(&asks), (Some(true), shown));
+        }
+        asks.keep(|_| false);
+        assert!(asks.of(&thread).is_empty());
+    }
+
+    #[test]
+    fn of_many_choices_the_first_are_shown_and_skip_picks_none() {
+        let options: Vec<_> = (0..11)
+            .map(|n| json!({ "label": format!("{n}") }))
+            .collect();
+        let detail =
+            json!({ "questions": [{ "id": "q", "question": "Which?", "options": options }] });
+        let mut waiting = Waiting::new(request("r", RequestKind::Question, detail));
+        let question = waiting.ask(None).question.expect("a question");
+        assert_eq!(question.options.len(), 8);
+        assert_eq!(
+            question.text,
+            "Which?\n(3 more choices on the computer it runs on.)"
+        );
+        for beyond in ["choice.8", "choice.10"] {
+            assert!(waiting.answer(Answer::Option(beyond), true).is_err());
+        }
+        let skipped = waiting.answer(Answer::Option(SKIP), true);
+        let Ok(Some(Request::RespondRequest {
+            decision, reply, ..
+        })) = skipped
+        else {
+            panic!("it was the only one");
+        };
+        assert_eq!((decision, reply), (DecisionKind::Deny, None));
     }
 }

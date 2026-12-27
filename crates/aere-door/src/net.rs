@@ -25,6 +25,8 @@ const IDLE_TIME: Duration = Duration::from_secs(20);
 const SEND_TIME: Duration = Duration::from_secs(20);
 const SEND_SIZE: usize = 64 * 1024;
 /// For what they are still told, once nobody may be here any more.
+#[cfg(target_os = "linux")]
+const DEAD_TIME: Duration = Duration::from_secs(30);
 const LEAVE_TIME: Duration = Duration::from_secs(2);
 /// Who came in and hasn't said who they are.
 const MAX_STRANGERS: usize = 64;
@@ -50,6 +52,9 @@ pub(crate) fn listen(ports: &[u16]) -> io::Result<TcpListener> {
     let mut problem = io::Error::from(io::ErrorKind::AddrInUse);
     for port in ports {
         let both = SocketAddr::from((Ipv6Addr::UNSPECIFIED, *port));
+        if is_taken(*port) {
+            continue;
+        }
         // Where there is no IPv6.
         let old = SocketAddr::from((Ipv4Addr::UNSPECIFIED, *port));
         match bind(both).or_else(|_| bind(old)) {
@@ -58,6 +63,15 @@ pub(crate) fn listen(ports: &[u16]) -> io::Result<TcpListener> {
         }
     }
     Err(problem)
+}
+
+/// A Mac gives out a port for IPv6 that another program has for IPv4, and that one would get the calls.
+fn is_taken(port: u16) -> bool {
+    let there = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let wait = Duration::from_millis(200);
+    cfg!(target_os = "macos")
+        && port != 0
+        && std::net::TcpStream::connect_timeout(&there, wait).is_ok()
 }
 
 fn bind(address: SocketAddr) -> io::Result<TcpListener> {
@@ -363,7 +377,11 @@ fn prepare(socket: &TcpStream) -> io::Result<()> {
         .with_interval(Duration::from_secs(5));
     #[cfg(not(windows))]
     let alive = alive.with_retries(3);
-    SockRef::from(socket).set_tcp_keepalive(&alive)
+    let socket = SockRef::from(socket);
+    // Nor for what was sent and never arrived: that can take a quarter of an hour elsewhere.
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(DEAD_TIME))?;
+    socket.set_tcp_keepalive(&alive)
 }
 
 #[cfg(test)]

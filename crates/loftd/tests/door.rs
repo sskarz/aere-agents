@@ -213,6 +213,8 @@ async fn a_machine_is_allowed_and_an_agent_here_answers_it() {
 
     let mut laptop = device();
     let mut line = Line::over_ssh(&env.paths);
+    // An empty line says nothing.
+    line.to.write_all(b"\n").await.unwrap();
     line.say(&laptop.hello()).await;
     let step = line.step(&mut laptop).await;
     let DeviceStep::ShowCode(code) = step else {
@@ -286,6 +288,7 @@ async fn an_agents_program_is_told_that_this_isnt_for_it() {
     let connection = ("SSH_CONNECTION", "192.0.2.7 50000 192.0.2.1 22");
     for given in [
         &[][..],
+        &[("SSH_CONNECTION", "127.0.0.1 50000 127.0.0.1 22")],
         &[connection, (loft_core::SESSION_PASS_ENV, "one")],
         &[connection, (loft_core::THREAD_ENV, "one")],
     ] {

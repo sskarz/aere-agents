@@ -764,9 +764,7 @@ impl Host {
                 self.take_status(kind, status);
                 self.ask_limits(now);
                 self.list_at.get_or_insert(now.steady);
-                if self.looking_for == 0 {
-                    self.next_presses(now);
-                }
+                self.next_presses(now);
             }
             Done::Offers(kind, models, commands) => {
                 if let Some(agent) = self.agents.get_mut(kind.as_str()) {
@@ -1494,8 +1492,10 @@ impl Host {
                     ..
                 }) = one.queue.front()
             {
-                let (agent, project) = (agent.clone(), *project);
-                if self.agent_for(agent, project).is_none() {
+                // Another one is only taken when the first is known not to be there.
+                let (wish, project) = (agent.clone().map(HarnessId), *project);
+                let first = wish.or_else(|| self.usual_agents(project).next());
+                if !first.is_some_and(|kind| self.is_ready(kind.as_str())) {
                     return;
                 }
             }
@@ -1823,21 +1823,28 @@ impl Host {
 
     /// The one that was asked for, if it is there; without a wish the project's own, then the one used last.
     fn agent_for(&self, wish: Option<String>, project: Option<Id>) -> Option<HarnessId> {
-        let is_ready = |kind: &str| {
-            let agent = self.agents.get(kind);
-            agent.is_some_and(|agent| agent.is_installed)
-        };
         if let Some(wish) = wish {
-            return is_ready(&wish).then_some(HarnessId(wish));
+            return self.is_ready(&wish).then_some(HarnessId(wish));
         }
+        let mut usual = self.usual_agents(project);
+        usual.find(|kind| self.is_ready(kind.as_str())).or_else(|| {
+            let mut kinds = self.agents.keys();
+            let kind = kinds.find(|kind| self.is_ready(kind));
+            kind.cloned().map(HarnessId)
+        })
+    }
+
+    fn is_ready(&self, kind: &str) -> bool {
+        let agent = self.agents.get(kind);
+        agent.is_some_and(|agent| agent.is_installed)
+    }
+
+    /// The project's own, then the one used last.
+    fn usual_agents(&self, project: Option<Id>) -> impl Iterator<Item = HarnessId> + use<> {
         let project = project.and_then(|project| self.work.project(&engine_id(project)));
         let own = project.and_then(|project| project.defaults.agent.clone());
         let last = self.work.threads.values().max_by_key(|it| it.created_at_ms);
-        let mut wishes = own.into_iter().chain(last.map(|it| it.harness.clone()));
-        wishes.find(|kind| is_ready(kind.as_str())).or_else(|| {
-            let mut kinds = self.agents.keys();
-            kinds.find(|kind| is_ready(kind)).cloned().map(HarnessId)
-        })
+        own.into_iter().chain(last.map(|it| it.harness.clone()))
     }
 
     fn change_project(&mut self, change: ProjectChange, is_phone: bool, now: Now) -> Begun {

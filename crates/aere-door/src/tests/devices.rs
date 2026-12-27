@@ -295,6 +295,196 @@ async fn a_press_is_done_once_however_often_it_comes() {
 }
 
 #[tokio::test]
+async fn one_that_comes_again_while_it_is_being_done_isnt_done_twice() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.engine.told();
+    room.is_slow = true;
+    for _ in 0..2 {
+        room.line(conn, &aere_wire::line(&send("a", "Hi"))).await;
+    }
+    room.go_on().await;
+    assert_eq!(room.events(conn), [done("a", None)]);
+    assert_eq!(room.engine.told().len(), 1);
+}
+
+/// Its first message may still wait behind others there.
+#[tokio::test]
+async fn a_new_chat_asked_for_again_finds_its_message_in_line() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    assert_eq!(room.press(conn, &new_chat("a", json!({}))).await, None);
+    {
+        let mut state = room.engine.state();
+        let id = state.threads.last().expect("the chat").id.clone();
+        state.items.clear();
+        let waits = loft_protocol::QueuedMessage {
+            id: 1,
+            text: "Hi".into(),
+            attachments: Vec::new(),
+            queued_at_ms: 1,
+        };
+        state.queues.push((id, vec![waits]));
+    }
+    room.engine.told();
+    assert_eq!(room.press(conn, &new_chat("b", json!({}))).await, None);
+    assert_eq!(room.engine.told(), []);
+}
+
+#[tokio::test]
+async fn a_message_goes_to_a_chat_of_its_project() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.engine.told();
+    for project in [
+        "00000000-0000-0000-0000-000000000000",
+        "ab12cd34-0000-4000-8000-0000000000ff",
+    ] {
+        let send = json!({ "id": project, "project": project, "chat": CHAT, "text": "Hi" });
+        let why = room.press(conn, &asked(json!({ "send": send }))).await;
+        assert!(why.is_some(), "{project}");
+    }
+    assert_eq!(room.engine.told(), []);
+}
+
+/// They are kept for as long as it takes, and for nobody else.
+#[tokio::test]
+async fn files_go_with_a_message_or_with_the_device() {
+    let mut room = Room::new();
+    let phone = Phone::new(DeviceKind::Phone);
+    let conn = room.come_in(&phone).await;
+    room.wait(SECOND).await;
+    room.lines(conn);
+    room.engine.told();
+    let received = room.home.parent().expect("a folder").join("received");
+    let kept = || {
+        let mut folders = vec![received.clone()];
+        let mut files = 0;
+        while let Some(folder) = folders.pop() {
+            for one in std::fs::read_dir(folder).into_iter().flatten() {
+                let path = one.expect("a file").path();
+                match path.is_dir() {
+                    true => folders.push(path),
+                    false => files += 1,
+                }
+            }
+        }
+        files
+    };
+    let file = |id: Id| {
+        let part = json!({ "file": id, "name": "a.txt", "total": 2, "from": 0, "data": "SGk=" });
+        asked(json!({ "file": { "id": "f", "_1": part } }))
+    };
+    let send = |id: &str, files: &[Id]| {
+        let send =
+            json!({ "id": id, "project": PROJECT, "chat": CHAT, "text": "Hi", "files": files });
+        asked(json!({ "send": send }))
+    };
+    let (first, second) = (Id::new(), Id::new());
+    for one in [first, second] {
+        room.ask(conn, &file(one)).await;
+    }
+    assert_eq!(kept(), 2);
+    let missing = send("a", &[first, Id::new()]);
+    assert!(room.press(conn, &missing).await.is_some());
+    assert_eq!(room.engine.told(), []);
+
+    assert_eq!(room.press(conn, &send("b", &[first])).await, None);
+    let told = room.engine.told();
+    let [Request::Enqueue { attachments, .. }] = &told[..] else {
+        panic!("{told:?}");
+    };
+    assert_eq!((attachments.len(), kept()), (1, 1));
+    room.host.remove(phone.identity.id(), room.now);
+    room.settle().await;
+    assert_eq!(kept(), 0);
+}
+
+/// One after the other there may be any number of them.
+#[tokio::test]
+async fn a_look_that_was_answered_makes_room_for_the_next() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    for n in 0..20 {
+        let look = asked(json!({ "folders": { "id": format!("f{n}") } }));
+        let events = room.ask(conn, &look).await;
+        let [Event::Folders { folders, .. }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(folders.problem, None, "{n}");
+    }
+}
+
+#[tokio::test]
+async fn whoever_is_in_hears_that_the_engine_ends() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.host.quit(room.now);
+    room.settle().await;
+    let why = Ending::Quitting;
+    assert_eq!(room.events(conn), [Event::Ended { why }]);
+    assert_eq!(room.ended, [conn]);
+}
+
+/// The list and a chat are on their way while something happens.
+#[tokio::test]
+async fn what_changes_while_all_is_looked_up_isnt_lost() {
+    let mut room = Room::new();
+    let mut changed = thread(CHAT, PROJECT);
+    changed.title = "Another name".into();
+    let event = loft_protocol::EventEnvelope {
+        seq: 99,
+        at_ms: 1,
+        event: EngineEvent::ThreadUpdated { thread: changed },
+    };
+    let change = crate::Change::Event(std::sync::Arc::new(event));
+    room.is_slow = true;
+    let conn = room.come_in(&Phone::new(DeviceKind::Phone)).await;
+    room.host.changed(change.clone(), room.now);
+    room.go_on().await;
+    room.wait(SECOND).await;
+    let title = |events: &[Event]| {
+        let mut titles = events.iter().filter_map(|event| match event {
+            Event::Projects { projects } => Some(projects.projects[0].threads[0].title.clone()),
+            _ => None,
+        });
+        titles.next_back()
+    };
+    let events = room.events(conn);
+    assert_eq!(title(&events).as_deref(), Some("Another name"));
+
+    // The same of a chat that is opened: a new answer comes behind it.
+    room.is_slow = true;
+    room.line(conn, &aere_wire::line(&watch())).await;
+    let body = loft_protocol::ItemBody::AssistantMessage {
+        text: "Meanwhile".into(),
+    };
+    let item = super::fake::item("i1", 1, loft_protocol::ItemStatus::Completed, body);
+    let event = loft_protocol::EventEnvelope {
+        seq: 100,
+        at_ms: 1,
+        event: EngineEvent::ItemUpserted { item },
+    };
+    let change = crate::Change::Event(std::sync::Arc::new(event));
+    room.host.changed(change, room.now);
+    room.go_on().await;
+    room.wait(SECOND).await;
+    let mut chat = None;
+    for event in room.events(conn) {
+        match event {
+            Event::Chat { chat: whole } => chat = Some(whole),
+            Event::Changed { change } => {
+                assert!(chat.as_mut().is_some_and(|chat| chat.apply(&change)));
+            }
+            _ => {}
+        }
+    }
+    let chat = chat.expect("the chat");
+    let said: Vec<_> = chat.entries.iter().map(|one| one.text.as_str()).collect();
+    assert_eq!(said, ["Meanwhile"]);
+}
+
+#[tokio::test]
 async fn presses_are_done_in_their_order_and_stop_waits_for_none() {
     let mut room = Room::new();
     let conn = room.phone().await;
@@ -546,6 +736,7 @@ async fn a_phone_adds_only_folders_it_was_offered() {
         ("b", "~/.ssh"),
         ("c", "~/code/../.ssh"),
         ("d", "/"),
+        ("f", "/nowhere"),
     ] {
         assert!(
             room.press(conn, &add(id, folder)).await.is_some(),
@@ -557,7 +748,19 @@ async fn a_phone_adds_only_folders_it_was_offered() {
     assert_eq!(room.engine.state().projects.len(), 2);
     assert_eq!(room.press(conn, &add("e", "~/code/other")).await, None);
     let made = room.engine.state().projects[2].root_path.clone();
-    let other = std::fs::canonicalize(room.home.join("code/other")).expect("it is there");
+    // Nor does it look into others.
+    let mac = room.come_in(&Phone::new(DeviceKind::Mac)).await;
+    room.wait(SECOND).await;
+    let look = asked(json!({ "folders": { "id": "look", "path": "~/.ssh" } }));
+    for (conn, is_refused) in [(conn, true), (mac, false)] {
+        room.lines(conn);
+        let events = room.ask(conn, &look).await;
+        let [Event::Folders { folders, .. }] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!(folders.problem.is_some(), is_refused, "{folders:?}");
+    }
+    let other = loft_config::canonicalize(room.home.join("code/other")).expect("it is there");
     assert_eq!(std::path::Path::new(&made), other);
 }
 
@@ -631,6 +834,9 @@ async fn a_new_chat_that_cant_be_as_picked_isnt_left_behind() {
     let count = room.engine.state().threads.len();
     let why = room.press(conn, &new_chat("a", full)).await;
     assert_eq!(why.as_deref(), Some(aere_wire::ONLY_ON_THE_HOST));
+    let gone = json!({ "setup": { "picks": { "mode": "gone" } } });
+    let why = room.press(conn, &new_chat("d", gone)).await;
+    assert!(why.is_some());
     assert_eq!(room.engine.state().threads.len(), count);
 
     let no = ErrorBody::new(ErrorCode::Harness, "Not signed in");
@@ -777,6 +983,26 @@ async fn events_are_numbered_from_one_without_a_gap() {
         .filter_map(|line| aere_wire::read::<aere_wire::Numbered>(line));
     let numbers: Vec<_> = numbers.map(|one| one.n).collect();
     assert_eq!(numbers, (1..=numbers.len() as i64).collect::<Vec<_>>());
+}
+
+/// Which one it would be isn't clear before the first choice has answered.
+#[tokio::test]
+async fn a_chat_without_a_wish_waits_for_the_usual_agent() {
+    for (usual, is_there) in [("codex", true), ("opencode", false)] {
+        let mut room = Room::new();
+        let kind = loft_protocol::HarnessId(usual.into());
+        room.engine.state().projects[0].defaults.agent = Some(kind.clone());
+        room.host.share(true, room.now);
+        room.is_slow = true;
+        let conn = room.come_in(&Phone::new(DeviceKind::Phone)).await;
+        let new = json!({ "agent": null, "project": PROJECT });
+        let new = aere_wire::line(&new_chat("a", new));
+        room.host.heard(conn, &new, None, room.now);
+        room.go_on().await;
+        let made = room.engine.state().threads.last().cloned();
+        let made = made.expect("a chat").harness;
+        assert_eq!(made == kind, is_there, "{made:?}");
+    }
 }
 
 /// It knows the agents from last time, and what the person wrote meanwhile waits for the connection.

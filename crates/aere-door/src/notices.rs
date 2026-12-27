@@ -26,6 +26,7 @@ const LEAVE_TIME: Duration = Duration::from_secs(1);
 /// A question fits in it. What is longer isn't read to its end, and so isn't one.
 const MAX_QUESTION: usize = 1_500;
 const MAX_QUESTIONS: u16 = 32;
+const WSAEMSGSIZE: i32 = 10_040;
 
 /// What stands on the network: always the mark of this machine's key, by which those who know it find it, and only while the person has
 /// the page open its name.
@@ -52,6 +53,15 @@ impl Place {
 }
 
 impl Notice {
+    pub fn new(about: Nearby, port: u16, places: Vec<Place>, is_looking: bool) -> Self {
+        Self {
+            sign: about.sign.clone(),
+            port,
+            about: is_looking.then_some(about),
+            places,
+        }
+    }
+
     fn instance(&self) -> String {
         format!("{}.{SERVICE}", self.sign)
     }
@@ -174,7 +184,12 @@ pub(crate) struct Notices {
 
 impl Notices {
     pub fn say(notice: Notice) -> io::Result<Self> {
-        let socket = open(PORT)?;
+        // On Linux what comes for this machine alone goes to one of those who have the port: to the system's own, then.
+        let own = match cfg!(target_os = "linux") {
+            true => GROUP,
+            false => Ipv4Addr::UNSPECIFIED,
+        };
+        let socket = open((own, PORT).into())?;
         Ok(Self::say_on(socket, (GROUP, PORT).into(), notice))
     }
 
@@ -199,7 +214,7 @@ impl Notices {
     }
 }
 
-fn open(port: u16) -> io::Result<UdpSocket> {
+fn open(own: SocketAddr) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     // The system's own Bonjour has the same port, and lets others have it too.
     socket.set_reuse_address(true)?;
@@ -208,7 +223,7 @@ fn open(port: u16) -> io::Result<UdpSocket> {
     // Others take what comes from farther away for somebody else's.
     socket.set_multicast_ttl_v4(255)?;
     socket.set_nonblocking(true)?;
-    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
+    socket.bind(&own.into())?;
     UdpSocket::from_std(socket.into())
 }
 
@@ -237,12 +252,38 @@ impl Line {
     }
 }
 
+/// Where it was said a moment ago.
+#[derive(Default)]
+struct Answered(HashMap<Ipv4Addr, Instant>);
+
+impl Answered {
+    /// On which network `packet` is answered, if it is.
+    fn takes<'a>(
+        &mut self,
+        notice: &'a Notice,
+        packet: &[u8],
+        from: IpAddr,
+        now: Instant,
+    ) -> Option<&'a Place> {
+        let IpAddr::V4(from) = from else {
+            return None;
+        };
+        let place = notice.places.iter().find(|place| place.has(from))?;
+        self.0.retain(|_, at| now < *at + PAUSE);
+        if self.0.contains_key(&place.address) || !notice.is_asked_for(packet) {
+            return None;
+        }
+        self.0.insert(place.address, now);
+        Some(place)
+    }
+}
+
 async fn run(line: Line, mut changes: watch::Receiver<Notice>) {
     let mut notice = changes.borrow_and_update().clone();
     line.say(&notice, &notice.places, LIFETIME).await;
     // Once more, since nobody says that it arrived.
     let mut again = Some(Instant::now() + PAUSE);
-    let mut answered: HashMap<Ipv4Addr, Instant> = HashMap::new();
+    let mut answered = Answered::default();
     let mut packet = [0; MAX_QUESTION];
     loop {
         tokio::select! {
@@ -267,22 +308,13 @@ async fn run(line: Line, mut changes: watch::Receiver<Notice>) {
                 let (count, from) = match read {
                     Ok((count, from)) => (count, from.ip()),
                     // On Windows a packet that is too long is one, too.
+                    Err(error) if error.raw_os_error() == Some(WSAEMSGSIZE) => continue,
                     Err(_) => {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
                 };
-                let IpAddr::V4(from) = from else {
-                    continue;
-                };
-                let Some(place) = notice.places.iter().find(|place| place.has(from)) else {
-                    continue;
-                };
-                let last = answered.get(&place.address);
-                let is_said = last.is_some_and(|at| at.elapsed() < PAUSE);
-                if !is_said && notice.is_asked_for(&packet[..count]) {
-                    answered.retain(|_, at| at.elapsed() < PAUSE);
-                    answered.insert(place.address, Instant::now());
+                if let Some(place) = answered.takes(&notice, &packet[..count], from, Instant::now()) {
                     line.say(&notice, std::slice::from_ref(place), LIFETIME).await;
                 }
             }
@@ -423,11 +455,52 @@ mod tests {
         assert!(!notice.is_asked_for(&[b'a'; MAX_QUESTION]));
     }
 
+    #[test]
+    fn it_answers_its_own_networks_and_each_once_in_a_moment() {
+        let mut notice = notice();
+        let other = Ipv4Addr::new(192, 0, 2, 1);
+        notice.places.push(Place {
+            address: other,
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            others: Vec::new(),
+        });
+        let asked = question(SERVICE, TYPE::PTR);
+        let begin = Instant::now();
+        let mut answered = Answered::default();
+        let mut takes = |packet: &[u8], from: &str, after: u64| {
+            let (from, now) = (from.parse(), begin + Duration::from_millis(after));
+            let place = answered.takes(&notice, packet, from.expect("an address"), now);
+            place.map(|place| place.address)
+        };
+        assert_eq!(takes(b"nothing", "192.0.2.7", 0), None);
+        assert_eq!(takes(&asked, "198.51.100.7", 0), None);
+        assert_eq!(takes(&asked, "2001:db8::7", 0), None);
+        assert_eq!(takes(&asked, "192.0.2.7", 0), Some(other));
+        assert_eq!(takes(&asked, "192.0.2.8", 999), None);
+        assert_eq!(takes(&asked, "127.0.0.1", 999), Some(HERE));
+        assert_eq!(takes(&asked, "192.0.2.8", 1_000), Some(other));
+    }
+
+    #[test]
+    fn its_name_is_in_it_only_while_the_page_is_open() {
+        let about = Nearby {
+            name: "Workshop".into(),
+            kind: "linux".into(),
+            sign: "0123456789abcdef".into(),
+            addresses: None,
+            port: Some(1),
+        };
+        let new = |is_looking| Notice::new(about.clone(), 1, Vec::new(), is_looking);
+        assert_eq!(new(false).about, None);
+        assert_eq!(new(true).about.as_ref(), Some(&about));
+        assert_eq!(new(false).sign, about.sign);
+    }
+
     /// Without the network: what would go to all goes to this test.
     #[tokio::test]
     async fn it_is_said_answered_and_taken_back() {
         let hear = UdpSocket::bind((HERE, 0)).await.expect("a socket");
-        let socket = open(0).expect("a socket");
+        let socket = open((HERE, 0).into()).expect("a socket");
         let to = SocketAddr::from((HERE, socket.local_addr().expect("its port").port()));
         let notices = Notices::say_on(socket, hear.local_addr().expect("a port"), notice());
         let mut packet = [0; 2_000];

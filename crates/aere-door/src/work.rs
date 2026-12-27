@@ -34,7 +34,7 @@ pub(crate) struct Work {
 }
 
 impl Work {
-    /// Everything anew. What was seen and said stays.
+    /// Everything anew. What was seen and said stays, and so do answers to some of several questions.
     pub fn load(&mut self, snapshot: Snapshot, engine: &dyn Engine) {
         let Snapshot::Workspace {
             seq,
@@ -57,7 +57,9 @@ impl Work {
             .collect();
         self.words.retain(|id, _| self.threads.contains_key(id));
         self.unseen.retain(|id| self.threads.contains_key(id));
-        self.asks.clear();
+        let threads = &self.threads;
+        let waits = |thread: &Thread| thread.status == ThreadStatus::WaitingApproval;
+        self.asks.keep(|id| threads.get(id).is_some_and(waits));
     }
 
     /// Those with a question that hasn't been heard yet.

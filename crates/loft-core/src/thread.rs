@@ -92,6 +92,8 @@ pub(crate) enum ThreadCmd {
         decision: DecisionKind,
         /// Answers to a question, or feedback on a plan.
         answer: Option<loft_protocol::RequestReply>,
+        /// The person answered on another machine: a yes counts this once.
+        is_elsewhere: bool,
         reply: Reply,
     },
     SetPermissionMode {
@@ -606,9 +608,10 @@ impl ThreadActor {
                 request_id,
                 decision,
                 answer,
+                is_elsewhere,
                 reply,
             } => {
-                let _ = reply.send(self.respond(request_id, decision, answer));
+                let _ = reply.send(self.respond(request_id, decision, answer, is_elsewhere));
             }
             ThreadCmd::SetPermissionMode { mode, reply } => {
                 let matches = self.session_matches_harness();
@@ -1540,7 +1543,7 @@ impl ThreadActor {
         let allowed = if self.started_by_an_agent() {
             "An agent started this thread, so you are asked each time."
         } else {
-            "Allowed, it runs without asking until the command changes."
+            "Allowed on this computer, it runs without asking until the command changes."
         };
         let request = RuntimeRequest {
             id: RequestId::new(),
@@ -1582,14 +1585,19 @@ impl ThreadActor {
     }
 
     /// The person answered whether the setup command may run.
-    fn answer_setup(&mut self, cmd: String, decision: DecisionKind) -> CoreResult<Response> {
+    fn answer_setup(
+        &mut self,
+        cmd: String,
+        decision: DecisionKind,
+        is_elsewhere: bool,
+    ) -> CoreResult<Response> {
         self.resolve_request_with(Self::SETUP_REQUEST, Some(decision), None)?;
         let Some(turn) = self.turn.clone() else {
             return Ok(Response::Ok);
         };
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
-                if !self.started_by_an_agent() {
+                if !self.started_by_an_agent() && !is_elsewhere {
                     self.core.approve_setup(&self.thread.project_id, &cmd);
                 }
                 self.run_setup(&turn, cmd)?;
@@ -1950,6 +1958,7 @@ impl ThreadActor {
         request_id: RequestId,
         decision: DecisionKind,
         answer: Option<loft_protocol::RequestReply>,
+        is_elsewhere: bool,
     ) -> CoreResult<Response> {
         if self
             .setup_asked
@@ -1957,7 +1966,7 @@ impl ThreadActor {
             .is_some_and(|(id, _)| *id == request_id)
             && let Some((_, cmd)) = self.setup_asked.take()
         {
-            return self.answer_setup(cmd, decision);
+            return self.answer_setup(cmd, decision, is_elsewhere);
         }
         let native = self
             .requests

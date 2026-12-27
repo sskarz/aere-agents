@@ -9,6 +9,7 @@
 //! door gets wrong, a device reaches no file, no terminal, no setting and no
 //! browser. A new request is refused until somebody adds it.
 
+use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     Attachment, ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request,
@@ -50,6 +51,21 @@ impl Core {
                     text,
                     attachments: attachments.await.map_err(internal)??,
                 }
+            }
+            Request::RespondRequest {
+                thread_id,
+                request_id,
+                decision,
+                reply: answer,
+            } => {
+                let respond = |reply| ThreadCmd::Respond {
+                    request_id,
+                    decision,
+                    answer,
+                    is_elsewhere: true,
+                    reply,
+                };
+                return self.thread_call(&thread_id, respond).await;
             }
             other => other,
         };

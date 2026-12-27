@@ -328,7 +328,14 @@ async fn a_machine_says_who_it_is_only_while_its_page_is_open() {
         &host,
         line.line.binding().expect("a line")
     ));
-    if let Some(invite) = door.status().borrow().invite.clone() {
+    // Without a network there is nowhere to invite to.
+    let networks = if_addrs::get_if_addrs().unwrap_or_default();
+    let invite = door.status().borrow().invite.clone();
+    assert_eq!(
+        invite.is_some(),
+        !crate::nearby::addresses(&networks).is_empty()
+    );
+    if let Some(invite) = invite {
         let invite = Invite::read(&invite)
             .expect("an invite")
             .expect("a good one");
@@ -380,6 +387,23 @@ async fn a_program_on_this_machine_isnt_heard() {
         assert_eq!(line.hear().await, hears);
         door.close().await;
     }
+}
+
+/// Those who are in don't count among the strangers of their network.
+#[tokio::test]
+async fn one_that_is_in_leaves_room_for_strangers() {
+    let place = Place::new();
+    let door = place.door();
+    let phone = Phone::new(DeviceKind::Phone);
+    let _in = paired(&door, &phone).await;
+    let port = door.status().borrow().port.expect("a port");
+    let mut others = Vec::new();
+    for _ in 0..8 {
+        others.push(Line::dial(port).await);
+    }
+    let over = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+    let mut over = Line::on(over.expect("a line"));
+    assert_eq!(over.hear().await, None, "eight are enough");
 }
 
 /// The digits are on both screens, and the person here closes the page before they press.

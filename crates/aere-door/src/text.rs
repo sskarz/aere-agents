@@ -2,13 +2,19 @@
 
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-/// It draws nothing, or turns around what stands beside it.
+/// It draws nothing, breaks the line unseen, or turns around what stands beside it.
 fn is_hidden(character: char) -> bool {
     use GeneralCategory as Is;
-    matches!(
-        character.general_category(),
-        Is::Control | Is::Format | Is::PrivateUse | Is::Unassigned
-    ) && character != '\u{200D}'
+    aere_secure::is_blank(character)
+        || matches!(
+            character.general_category(),
+            Is::Control
+                | Is::Format
+                | Is::LineSeparator
+                | Is::ParagraphSeparator
+                | Is::PrivateUse
+                | Is::Unassigned
+        ) && character != '\u{200D}'
 }
 
 /// All of it, with a mark wherever something hidden stands: for what a person says yes to.
@@ -76,6 +82,7 @@ mod tests {
     #[test]
     fn a_line_is_one_line_and_hides_nothing() {
         assert_eq!(one_line("  a\n\tb\u{202E}c \u{0} d ", 100), "a bc d");
+        assert_eq!(one_line("a\u{2028}b\u{3164}c\u{2800}", 100), "a bc");
         assert_eq!(one_line("one two three", 7), "one two\u{2026}");
         assert_eq!(one_line("one two", 7), "one two");
         assert_eq!(one_line("one two  \n", 7), "one two");
@@ -88,6 +95,10 @@ mod tests {
         assert_eq!(
             visible("a\rb\u{202E}c\u{200B}\u{1b}[8m"),
             "a\u{FFFD}b\u{FFFD}c\u{FFFD}\u{FFFD}[8m"
+        );
+        assert_eq!(
+            visible("a\u{2028}b\u{3164}c\u{2800}"),
+            "a\u{FFFD}b\u{FFFD}c\u{FFFD}"
         );
         let family = "\u{1F468}\u{200D}\u{1F469} \u{2764}\u{FE0F} \u{e9}";
         assert_eq!(visible(family), family);
