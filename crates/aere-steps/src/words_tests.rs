@@ -362,7 +362,7 @@ fn a_command_is_said_in_plain_words() {
         ("echo $(rm a)", "Printing a message and deleting a"),
         ("cat rm; grep rm a", "Reading rm"),
         ("find . -name rm", "Finding files"),
-        ("find . -exec rm {} +", "Deleting files"),
+        ("find . -exec rm {} +", "Finding files and deleting files"),
         ("git commit -m clean", "Saving a commit"),
         ("sed -i s/a/b/ a.rs", "Editing a.rs"),
         ("npm install x", "Installing packages"),
