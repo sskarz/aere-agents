@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings → Appearance: mode, a gallery of colour themes (built-in and
 //! your own), a theme editor, "design one with Claude", and the finer
 //! controls (accent, contrast, sizes, fonts).
@@ -246,7 +247,7 @@ impl SettingsView {
             self.studio.editing = None;
         }
         if self.config.ui.palette == id {
-            self.select_theme("loft", cx);
+            self.select_theme("paper", cx);
         }
         self.reload_themes(cx);
     }
@@ -629,15 +630,6 @@ impl SettingsView {
                 this.set_str(&["ui", "density"], value, false, cx)
             }),
         );
-        let sidebar = segmented(
-            "sidebar-layout",
-            &[("threads", "Threads"), ("projects", "Projects")],
-            &ui.sidebar,
-            p,
-            cx.listener(|this, value: &&str, _, cx| {
-                this.set_str(&["ui", "sidebar"], value, false, cx)
-            }),
-        );
         let _ = window;
 
         v_flex()
@@ -673,12 +665,6 @@ impl SettingsView {
                 "Contrast",
                 "How strongly borders and secondary text stand out.",
                 contrast_ctl,
-                p,
-            ))
-            .child(self.setting_row(
-                "Sidebar",
-                "Threads: one list, most recent first, each with its project. Projects: threads grouped under their project.",
-                sidebar,
                 p,
             ))
             .child(self.setting_row("Density", "Spacing in the conversation.", density, p))

@@ -23,6 +23,7 @@ mod remote;
 mod scripts;
 mod secrets;
 mod settings;
+mod sites;
 mod suggestions;
 mod terminals;
 mod thread;
@@ -206,8 +207,10 @@ pub struct CoreOptions {
     /// Where new projects (made from a name) go.
     pub projects_dir: PathBuf,
     pub worktrees_dir: PathBuf,
-    /// `config.toml`, re-read on `Request::ReloadConfig`.
-    pub config_file: Option<PathBuf>,
+    /// The home folder: its `config.toml` is re-read on
+    /// `Request::ReloadConfig`, and agents are told to keep out of what is
+    /// private in it. `None`: nothing is read or kept there (tests).
+    pub paths: Option<loft_config::Paths>,
     /// Where uploaded attachments are stored (`~/.agentloft/attachments`).
     pub attachments_dir: PathBuf,
     /// Where ephemeral out-of-band secrets are written (`~/.agentloft/run/secrets`).
@@ -246,7 +249,7 @@ impl Default for CoreOptions {
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
-            config_file: None,
+            paths: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
@@ -270,6 +273,8 @@ pub struct Core {
     terminals: terminals::Terminals,
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
+    /// The sites the person let agents use there (ADR-0017 §11).
+    sites: sites::Sites,
     /// Simulators and emulators (ADR-0020).
     devices: Arc<devices::Devices>,
     /// Serializes worktree creation (two first messages racing).
@@ -301,7 +306,7 @@ pub struct Core {
     /// Worktree setup commands to run before a thread's first prompt.
     pending_setup: Mutex<HashMap<ThreadId, String>>,
     /// The worktree setup command the user allowed per project (by id),
-    /// kept in `<home>/setup-approved.json`: a project's own config names
+    /// kept in `<private>/setup-approved.json`: a project's own config names
     /// it, so a cloned repository (or an agent editing that file) must not
     /// get a command run outside any sandbox unasked.
     setup_approved: Mutex<HashMap<String, String>>,
@@ -518,6 +523,7 @@ impl Core {
             live: Mutex::new(HashMap::new()),
             terminals: terminals::Terminals::default(),
             pages: pages::Pages::default(),
+            sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
@@ -604,8 +610,8 @@ impl Core {
     }
 
     fn setup_approvals_file(&self) -> Option<PathBuf> {
-        let home = self.opts().config_file.as_ref()?.parent()?;
-        Some(home.join("setup-approved.json"))
+        let private = self.opts().paths.as_ref()?.private_dir();
+        Some(private.join("setup-approved.json"))
     }
 
     /// Whether the user allowed exactly `cmd` as `project`'s worktree setup.
@@ -1237,10 +1243,10 @@ impl Core {
     }
 
     fn reload_config(&self) -> CoreResult<Response> {
-        let Some(file) = &self.opts.config_file else {
+        let Some(paths) = &self.opts.paths else {
             return Ok(Response::Ok);
         };
-        let config = loft_config::Config::load_file(file)
+        let config = loft_config::Config::load(paths)
             .map_err(|e| ErrorBody::new(ErrorCode::BadRequest, format!("{e:#}")))?;
         self.voice.unload_after_changed(config.voice.unload_after());
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
@@ -1541,18 +1547,31 @@ impl Core {
         });
     }
 
-    /// Where the daemon's browser keeps its profile, and which browser.
-    fn browser_setup(&self) -> CoreResult<(PathBuf, Option<String>)> {
-        let profile = self
-            .opts()
-            .config_file
-            .as_ref()
-            .and_then(|f| f.parent())
-            .map(|home| home.join("browser").join("profile"))
-            .ok_or_else(|| {
-                ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
-            })?;
+    /// Where the daemon's browser keeps the profile of `thread`'s project
+    /// (what one project's pages are signed in to, no other's are), and
+    /// which browser. A thread that isn't one of ours (a file looked at
+    /// outside any) shares a profile with nothing in it.
+    fn browser_setup(&self, thread: &ThreadId) -> CoreResult<(PathBuf, Option<String>)> {
+        let project = self.with_store(|s| s.thread(thread))?.map(|t| t.project_id);
+        let profile = match &project {
+            Some(project) => self.browser_profile(project),
+            None => self.browser_home().map(|home| home.join("files")),
+        }
+        .ok_or_else(|| {
+            ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
+        })?;
         Ok((profile, self.config().browser.executable))
+    }
+
+    fn browser_home(&self) -> Option<PathBuf> {
+        let paths = self.opts().paths.as_ref()?;
+        Some(paths.private_dir().join("browser"))
+    }
+
+    /// The folder of a project's browser profile.
+    fn browser_profile(&self, project: &ProjectId) -> Option<PathBuf> {
+        let name = pages::folder_name(project.as_str());
+        Some(self.browser_home()?.join("projects").join(name))
     }
 
     /// No page in the daemon's browser reaches this port or these names
@@ -1567,7 +1586,7 @@ impl Core {
     }
 
     /// How an agent's browser commands run for `thread`.
-    fn drive_options(&self, thread: Option<&Thread>) -> pages::DriveOptions {
+    fn drive_options(self: &Arc<Self>, thread: Option<&Thread>) -> pages::DriveOptions {
         let config = self.config();
         // Its workspace: where it works (a worktree, say), and its
         // project's folder. The folder all chats are in isn't one.
@@ -1593,6 +1612,8 @@ impl Core {
             // temporary folder); local pages from the workspace.
             file_roots,
             any_local_file,
+            gate: thread.map(|t| self.site_gate(&t.id)),
+            private_dir: self.opts.paths.as_ref().map(|p| p.private_dir()),
         }
     }
 
@@ -1678,7 +1699,7 @@ impl Core {
                 }
             })
         };
-        let (profile, executable) = self.browser_setup()?;
+        let (profile, executable) = self.browser_setup(thread)?;
         self.pages
             .open_view(
                 pages::ViewRequest {
@@ -1805,10 +1826,7 @@ impl Core {
                 let icon = icon.map(|i| i.trim().to_owned()).filter(|i| !i.is_empty());
                 // An image from elsewhere (an agent's pick) is copied in,
                 // so it stays put.
-                let icon = match (
-                    icon,
-                    self.opts().config_file.as_ref().and_then(|f| f.parent()),
-                ) {
+                let icon = match (icon, self.opts().paths.as_ref().map(|p| p.home.as_path())) {
                     (Some(src), Some(home))
                         if !already_an_icon(std::path::Path::new(&src), home) =>
                     {
@@ -2134,7 +2152,7 @@ impl Core {
                 // The thread has to be one of ours.
                 self.with_store(|s| s.thread(&thread_id))?
                     .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such thread"))?;
-                let (profile, executable) = self.browser_setup()?;
+                let (profile, executable) = self.browser_setup(&thread_id)?;
                 let page = self
                     .pages
                     .open(
@@ -2295,6 +2313,9 @@ impl Core {
             }
             Request::PageClearData { id, cookies, cache } => {
                 self.pages.clear_data(&id, cookies, cache).await?;
+                if cookies {
+                    self.forget_sites();
+                }
                 Ok(Response::Ok)
             }
             Request::PageCapture { id } => Ok(Response::Picture {
@@ -2728,6 +2749,10 @@ impl Core {
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
+        // And what its browser was signed in to.
+        if let Some(profile) = self.browser_profile(id) {
+            self.pages.remove_profile(&profile).await;
+        }
         Ok(Response::Ok)
     }
 

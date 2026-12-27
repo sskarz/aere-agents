@@ -137,6 +137,7 @@ fn main() -> Result<()> {
             .build()?;
         return runtime.block_on(web_status(paths, new_link, sign_out_all));
     }
+    leave_agents_session();
     paths.ensure_dirs()?;
     init_tracing(&paths, cli.foreground)?;
 
@@ -150,6 +151,18 @@ fn main() -> Result<()> {
     runtime.shutdown_timeout(std::time::Duration::from_secs(10));
     loft_harness::process::end_groups();
     ended
+}
+
+/// The daemon is nobody's session, though a program of an agent's may have
+/// started it: what names one goes no further than here, not to the programs
+/// the daemon starts.
+#[allow(unsafe_code)]
+fn leave_agents_session() {
+    for name in [loft_config::SESSION_PASS_ENV, loft_config::THREAD_ENV] {
+        // SAFETY: `main` calls this before it starts a thread or a runtime,
+        // so nothing else reads or writes the environment meanwhile.
+        unsafe { std::env::remove_var(name) };
+    }
 }
 
 #[cfg(target_os = "macos")]

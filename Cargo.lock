@@ -145,6 +145,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-ink"
+version = "0.0.0"
+dependencies = [
+ "usvg 0.46.0",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aere-notes"
 version = "0.0.0"
 dependencies = [
@@ -5563,6 +5571,7 @@ dependencies = [
 name = "loft-ui"
 version = "0.0.13"
 dependencies = [
+ "aere-ink",
  "anyhow",
  "block2 0.6.2",
  "chrono",
@@ -12220,6 +12229,7 @@ dependencies = [
  "tracing-core",
  "typenum",
  "ureq",
+ "usvg 0.46.0",
  "uuid",
  "winnow 0.7.15",
  "writeable",

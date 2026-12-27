@@ -35,7 +35,7 @@ impl Env {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
-        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::create_dir_all(paths.private_dir()).unwrap();
         // No browser is started.
         let missing = dir.path().join("no-such-browser");
         let config = format!("[browser]\nexecutable = {:?}\n", missing.to_string_lossy());
@@ -508,7 +508,7 @@ async fn an_agents_shell_without_its_key_is_not_the_persons() {
 async fn pages_are_kept_from_the_engines_own() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path().join("home"));
-    std::fs::create_dir_all(&paths.home).unwrap();
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
     // Says how it was started, and is no browser.
     let (browser, told) = (dir.path().join("browser"), dir.path().join("told"));
     let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", told.display());

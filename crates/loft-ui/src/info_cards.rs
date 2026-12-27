@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Agent reports as cards in the timeline: `/context` and `/usage` from
 //! Claude (`get_context_usage`, `get_usage`), `/status` from Codex
 //! (account, limits, usage history and the thread's tokens).
@@ -1637,49 +1638,9 @@ pub(crate) fn plan_limits(info: &Value, p: &Palette) -> (Option<String>, Vec<Any
     (plan, rows)
 }
 
-/// The lowest remaining quota among an agent's plan limits, in percent
-/// (the same reports as [`plan_limits`]).
-pub(crate) fn min_remaining_percent(info: &Value) -> Option<f32> {
-    let claude = arr(info, "/rate_limits/limits")
-        .into_iter()
-        .map(|l| f64::from(remaining_from_used(num(l, "percent"))));
-    let codex = ["primary", "secondary"].into_iter().filter_map(|k| {
-        info.pointer(&format!("/rateLimits/rateLimits/{k}/usedPercent"))
-            .and_then(Value::as_f64)
-            .map(|used| f64::from(remaining_from_used(used)))
-    });
-    let antigravity = antigravity_buckets(info)
-        .into_iter()
-        .map(|b| f64::from(b.remaining_pct));
-    claude
-        .chain(codex)
-        .chain(antigravity)
-        .reduce(f64::min)
-        .map(|v| v as f32)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn min_remaining_percent_is_the_tightest_limit() {
-        let claude: Value = serde_json::json!({"rate_limits": {"limits": [
-            {"percent": 12.0}, {"percent": 61.5}]}});
-        assert_eq!(min_remaining_percent(&claude), Some(38.5));
-        let codex: Value = serde_json::json!({"rateLimits": {"rateLimits": {
-            "primary": {"usedPercent": 40.0}, "secondary": null}}});
-        assert_eq!(min_remaining_percent(&codex), Some(60.0));
-        let agy: Value = serde_json::json!({"command": {"data": {"groups": [
-            {"name": "Gemini Models", "buckets": [
-                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.92},
-                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.74}
-            ]}
-        ]}}});
-        let agy_left = min_remaining_percent(&agy).unwrap();
-        assert!((agy_left - 74.0).abs() < 0.01, "{agy_left}");
-        assert_eq!(min_remaining_percent(&serde_json::json!({})), None);
-    }
 
     #[test]
     fn antigravity_buckets_order_labels_and_untouched_resets() {

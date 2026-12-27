@@ -118,7 +118,7 @@ impl Fixture {
             vec![Arc::new(FakeHarness), Arc::new(Another)],
             CoreOptions {
                 config,
-                config_file: Some(path("home").join("config.toml")),
+                paths: Some(loft_config::Paths::new(path("home"))),
                 projects_dir: path("projects"),
                 chats_dir: path("chats"),
                 attachments_dir: path("attachments"),
@@ -1207,7 +1207,7 @@ async fn a_phone_is_asked_about_once() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(dir.path().join("config.toml")),
+            paths: Some(loft_config::Paths::new(dir.path())),
             flush_interval: Duration::from_millis(20),
             device_backends: vec![phone.clone(), simulator.clone()],
             ..Default::default()

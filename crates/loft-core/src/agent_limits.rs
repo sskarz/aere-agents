@@ -21,7 +21,8 @@
 
 use crate::{Core, CoreResult};
 use loft_protocol::{
-    Automation, ErrorBody, ErrorCode, HarnessId, ItemBody, PermissionMode, Thread, ThreadId,
+    Automation, DecisionKind, ErrorBody, ErrorCode, HarnessId, ItemBody, PermissionMode, Thread,
+    ThreadId,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -62,7 +63,7 @@ pub(crate) fn label(mode: PermissionMode) -> &'static str {
     }
 }
 
-fn refused(message: String) -> ErrorBody {
+pub(crate) fn refused(message: String) -> ErrorBody {
     ErrorBody::new(ErrorCode::Forbidden, message)
 }
 
@@ -78,7 +79,7 @@ impl Core {
     }
 
     /// The mode thread `id`'s agent runs with.
-    fn caller_mode(&self, id: &ThreadId) -> CoreResult<(Thread, PermissionMode)> {
+    pub(crate) fn caller_mode(&self, id: &ThreadId) -> CoreResult<(Thread, PermissionMode)> {
         let thread = self
             .with_store(|s| s.thread(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
@@ -189,21 +190,38 @@ impl Core {
         if have == PermissionMode::FullAccess {
             return Ok(());
         }
-        let handle = self.thread_handle(from)?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        handle
-            .send(crate::thread::ThreadCmd::AskAgent {
-                title: title.clone(),
-                reason,
-                decided: tx,
-            })
-            .map_err(|_| crate::internal("thread actor stopped"))?;
-        match rx.await {
-            Ok(true) => Ok(()),
+        let options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
+        match self
+            .ask_agent_for(from, title.clone(), reason, options)
+            .await?
+        {
+            Some(DecisionKind::AllowOnce | DecisionKind::AllowSession) => Ok(()),
             _ => Err(refused(format!(
                 "The user declined: {title}. Don't try another way to do it; ask them what they want instead."
             ))),
         }
+    }
+
+    /// Put the card of [`Core::ask_agent`] up, whatever the thread's mode,
+    /// with these `options`. What the person chose; `None` if the turn
+    /// ended before they did.
+    pub(crate) async fn ask_agent_for(
+        self: &Arc<Self>,
+        from: &ThreadId,
+        title: String,
+        reason: String,
+        options: Vec<DecisionKind>,
+    ) -> CoreResult<Option<DecisionKind>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.thread_handle(from)?
+            .send(crate::thread::ThreadCmd::AskAgent {
+                title,
+                reason,
+                options,
+                decided: tx,
+            })
+            .map_err(|_| crate::internal("thread actor stopped"))?;
+        Ok(rx.await.ok())
     }
 }
 

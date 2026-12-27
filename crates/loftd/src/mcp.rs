@@ -125,8 +125,9 @@ interactive elements carry `[ref=N]`. Act with the narrowest tool that fits: `br
 person pastes it), `browser_press` (keys and shortcuts), `browser_select`, \
 `browser_hover`, `browser_drag`, `browser_scroll`, `browser_upload`, `browser_wait_for`. Element \
 tools take a `ref` or a `selector`; pointer tools also take x/y. Use `browser_eval` only when \
-nothing else fits. Verify with a fresh snapshot or a screenshot: a click that returned proves \
-nothing, and refs go stale when the page changes. A result with `dialog` means the page shows an \
+nothing else fits. The user is asked before you use a site for the first time, and the call waits \
+for the answer; after a no, don't try another way there. Verify with a fresh snapshot or a \
+screenshot: a click that returned proves nothing, and refs go stale when the page changes. A result with `dialog` means the page shows an \
 alert, confirm or prompt and is paused until you answer it with `browser_dialog`. A result with \
 `challenge` means a bot check or a block page: never solve a captcha and never retry in a loop; \
 hand the tab to the user with `browser_handoff`, or stop. `browser_webmcp` lists and calls the \

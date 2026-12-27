@@ -1,0 +1,368 @@
+//! What Aere's look is drawn with: the pieces its pen lines are put together from, and the font of its titles. No window code: `loft-ui` puts
+//! the pieces on the screen (`ink.rs`).
+//!
+//! A line is never drawn as a path. A path costs GPUI two more pictures as large as the window, one of them with four samples to a pixel, for as
+//! long as the window lives. The pieces here are small drawings that are made once and then only placed: turned over for the other corners, and
+//! stretched along their length, where stretching doesn't show. However large a box is, it takes the same few pieces.
+
+/// The family of [`TITLE_FONT_FILE`], for titles only (bold italic is all there is of it).
+pub const TITLE_FONT: &str = "Newsreader";
+/// Newsreader Bold Italic at 24 points, made from the variable font (`fonts/Newsreader-OFL.txt`, OFL 1.1).
+pub static TITLE_FONT_FILE: &[u8] = include_bytes!("../fonts/Newsreader-BoldItalic.ttf");
+
+/// A small drawing of one colour. Only its cover counts: the colour is given where it is placed.
+#[derive(Debug)]
+pub struct Piece {
+    /// The same name is always the same drawing: what a cache can keep it by.
+    pub name: &'static str,
+    pub svg: &'static str,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// A piece in its place, in the coordinates of the box it is for.
+#[derive(Debug, Clone, Copy)]
+pub struct Placed {
+    pub piece: &'static Piece,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Turned over, left to right and top to bottom.
+    pub flip_x: bool,
+    pub flip_y: bool,
+}
+
+macro_rules! pieces {
+    ($($(#[$doc:meta])* pub $name:ident: $width:literal x $height:literal, $svg:literal;)*) => {
+        $($(#[$doc])* pub static $name: Piece = Piece { name: concat!("ink/", stringify!($name)), svg: $svg, width: $width, height: $height };)*
+        #[cfg(test)]
+        static ALL: &[&Piece] = &[$(&$name),*];
+    };
+}
+
+/// The middle of the line lies this far inside the box's own edge.
+const INSET: f32 = 1.;
+/// The middle of the line in an edge piece, which is twice as thick.
+const MIDDLE: f32 = 3.;
+/// An edge piece is as long as this, and stretched to at most half as much again.
+const EDGE: f32 = 320.;
+/// A side shorter than this would squeeze the edge's waves into a zigzag.
+const SHORT: f32 = 160.;
+
+/// How round a box is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Corners {
+    /// A card or the message box.
+    Card,
+    /// A row in a list.
+    Row,
+}
+
+impl Corners {
+    /// What fills the box is rounded like this to stay under the line.
+    pub fn radius(self) -> f32 {
+        match self {
+            Corners::Card => 15.,
+            Corners::Row => 9.,
+        }
+    }
+
+    fn pieces(self) -> (&'static Piece, &'static Piece) {
+        match self {
+            Corners::Card => (&ROUND, &TIGHT),
+            Corners::Row => (&ROW_ROUND, &ROW_TIGHT),
+        }
+    }
+}
+
+/// The outline of a box, drawn with one pen. Nothing if the box is too small to have four corners.
+pub fn outline(width: f32, height: f32, corners: Corners) -> Vec<Placed> {
+    let (round, tight) = corners.pieces();
+    let (size, out) = (round.width, MIDDLE - INSET);
+    let (right, bottom) = (width + out - size, height + out - size);
+    let (across, down) = (right - size + out, bottom - size + out);
+    if !(across >= 0. && down >= 0. && across.is_finite() && down.is_finite()) {
+        return Vec::new();
+    }
+    let corner = |piece, x, y, flip_x, flip_y| Placed {
+        piece,
+        x,
+        y,
+        width: size,
+        height: size,
+        flip_x,
+        flip_y,
+    };
+    let mut placed = vec![
+        corner(round, -out, -out, false, false),
+        corner(tight, right, -out, true, false),
+        corner(round, right, bottom, true, true),
+        corner(tight, -out, bottom, false, true),
+    ];
+    for (start, length) in lengths(size - out, across, EDGE) {
+        let edge = |piece: &'static Piece, y| Placed {
+            piece,
+            x: start,
+            y,
+            width: length,
+            height: piece.height,
+            flip_x: false,
+            flip_y: false,
+        };
+        placed.push(edge(&TOP, -out));
+        placed.push(edge(&BOTTOM, height + out - BOTTOM.height));
+    }
+    let (left, right) = if down < SHORT {
+        (&STEM, &STEM)
+    } else {
+        (&LEFT, &RIGHT)
+    };
+    for (start, length) in lengths(size - out, down, left.height) {
+        let edge = |piece: &'static Piece, x| Placed {
+            piece,
+            x,
+            y: start,
+            width: piece.width,
+            height: length,
+            flip_x: false,
+            flip_y: false,
+        };
+        placed.push(edge(left, -out));
+        placed.push(edge(right, width + out - right.width));
+    }
+    placed
+}
+
+/// A pen line down a window, its middle at 0.
+pub fn rule(height: f32) -> Vec<Placed> {
+    lengths(0., height, EDGE)
+        .map(|(y, height)| Placed {
+            piece: &RULE,
+            x: -MIDDLE,
+            y,
+            width: RULE.width,
+            height,
+            flip_x: false,
+            flip_y: false,
+        })
+        .collect()
+}
+
+/// `total` cut into pieces of a drawing `own` long. They are squeezed, never stretched: where a stretched one reaches beyond its own length,
+/// GPUI thinks it out of sight once the rest is.
+fn lengths(start: f32, total: f32, own: f32) -> impl Iterator<Item = (f32, f32)> {
+    // A window is never this large; a number that isn't one draws nothing.
+    let count = if total > 0. && total < 100_000. {
+        (total / own).ceil()
+    } else {
+        0.
+    };
+    let length = total / count.max(1.);
+    (0..count as u32).map(move |at| (start + at as f32 * length, length))
+}
+
+pieces! {
+    /// A box's upper edge.
+    pub TOP: 320.0 x 6.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="6"><path d="M-8 3Q0 3 5 2.81Q10 2.63 15 2.46Q20 2.3 25 2.26Q30 2.23 35 2.24Q40 2.26 45 2.29Q50 2.31 55 2.39Q60 2.47 65 2.57Q70 2.66 75 2.72Q80 2.78 85 2.8Q90 2.83 95 2.9Q100 2.98 105 3.07Q110 3.17 115 3.24Q120 3.32 125 3.32Q130 3.32 135 3.2Q140 3.08 145 2.9Q150 2.72 155 2.57Q160 2.41 165 2.36Q170 2.31 175 2.31Q180 2.3 185 2.3Q190 2.29 195 2.28Q200 2.27 205 2.27Q210 2.26 215 2.28Q220 2.3 225 2.33Q230 2.37 235 2.41Q240 2.45 245 2.47Q250 2.49 255 2.54Q260 2.59 265 2.73Q270 2.88 275 3.06Q280 3.23 285 3.35Q290 3.46 295 3.41Q300 3.35 305 3.2Q310 3.05 315 3.02Q320 3 328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Its lower edge.
+    pub BOTTOM: 320.0 x 6.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="6"><path d="M-8 3Q0 3 5 2.93Q10 2.87 15 2.99Q20 3.11 25 3.35Q30 3.6 35 3.74Q40 3.87 45 3.8Q50 3.73 55 3.49Q60 3.25 65 2.98Q70 2.7 75 2.52Q80 2.33 85 2.34Q90 2.35 95 2.5Q100 2.65 105 2.84Q110 3.03 115 3.18Q120 3.33 125 3.34Q130 3.36 135 3.22Q140 3.08 145 2.88Q150 2.68 155 2.5Q160 2.32 165 2.27Q170 2.21 175 2.24Q180 2.27 185 2.32Q190 2.38 195 2.43Q200 2.48 205 2.5Q210 2.52 215 2.62Q220 2.72 225 2.95Q230 3.18 235 3.42Q240 3.67 245 3.8Q250 3.94 255 3.87Q260 3.81 265 3.58Q270 3.36 275 3.1Q280 2.84 285 2.66Q290 2.49 295 2.53Q300 2.58 305 2.73Q310 2.88 315 2.94Q320 3 328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Its left edge.
+    pub LEFT: 6.0 x 320.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="6" height="320"><path d="M-8 3Q0 3 5 2.93Q10 2.87 15 2.99Q20 3.11 25 3.35Q30 3.6 35 3.74Q40 3.87 45 3.8Q50 3.73 55 3.49Q60 3.25 65 2.98Q70 2.7 75 2.52Q80 2.33 85 2.34Q90 2.35 95 2.5Q100 2.65 105 2.84Q110 3.03 115 3.18Q120 3.33 125 3.34Q130 3.36 135 3.22Q140 3.08 145 2.88Q150 2.68 155 2.5Q160 2.32 165 2.27Q170 2.21 175 2.24Q180 2.27 185 2.32Q190 2.38 195 2.43Q200 2.48 205 2.5Q210 2.52 215 2.62Q220 2.72 225 2.95Q230 3.18 235 3.42Q240 3.67 245 3.8Q250 3.94 255 3.87Q260 3.81 265 3.58Q270 3.36 275 3.1Q280 2.84 285 2.66Q290 2.49 295 2.53Q300 2.58 305 2.73Q310 2.88 315 2.94Q320 3 328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" transform="matrix(0 1 1 0 0 0)"/></svg>"##;
+    /// The side of a box as low as a row.
+    pub STEM: 6.0 x 40.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="6" height="40"><path d="M3 -8Q3 0 2.86 7Q2.7 14 2.8 21Q2.95 32 3 40L3 48" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Its right edge.
+    pub RIGHT: 6.0 x 320.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="6" height="320"><path d="M-8 3Q0 3 5 2.81Q10 2.63 15 2.46Q20 2.3 25 2.26Q30 2.23 35 2.24Q40 2.26 45 2.29Q50 2.31 55 2.39Q60 2.47 65 2.57Q70 2.66 75 2.72Q80 2.78 85 2.8Q90 2.83 95 2.9Q100 2.98 105 3.07Q110 3.17 115 3.24Q120 3.32 125 3.32Q130 3.32 135 3.2Q140 3.08 145 2.9Q150 2.72 155 2.57Q160 2.41 165 2.36Q170 2.31 175 2.31Q180 2.3 185 2.3Q190 2.29 195 2.28Q200 2.27 205 2.27Q210 2.26 215 2.28Q220 2.3 225 2.33Q230 2.37 235 2.41Q240 2.45 245 2.47Q250 2.49 255 2.54Q260 2.59 265 2.73Q270 2.88 275 3.06Q280 3.23 285 3.35Q290 3.46 295 3.41Q300 3.35 305 3.2Q310 3.05 315 3.02Q320 3 328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" transform="matrix(0 1 1 0 0 0)"/></svg>"##;
+    /// A line down the window.
+    pub RULE: 6.0 x 320.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="6" height="320"><path d="M-8 3Q0 3 5.93 2.97Q11.85 2.94 17.78 2.86Q23.7 2.79 29.63 2.75Q35.56 2.71 41.48 2.7Q47.41 2.68 53.33 2.62Q59.26 2.57 65.19 2.46Q71.11 2.35 77.04 2.25Q82.96 2.16 88.89 2.14Q94.81 2.12 100.74 2.32Q106.67 2.53 112.59 2.87Q118.52 3.21 124.44 3.5Q130.37 3.78 136.3 3.82Q142.22 3.87 148.15 3.59Q154.07 3.31 160 2.91Q165.93 2.5 171.85 2.19Q177.78 1.87 183.7 1.85Q189.63 1.82 195.56 1.99Q201.48 2.17 207.41 2.4Q213.33 2.64 219.26 2.8Q225.19 2.97 231.11 3.02Q237.04 3.07 242.96 3.22Q248.89 3.37 254.81 3.56Q260.74 3.74 266.67 3.86Q272.59 3.98 278.52 3.9Q284.44 3.81 290.37 3.48Q296.3 3.15 302.22 2.93Q308.15 2.7 314.07 2.85Q320 3 328 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" transform="matrix(0 1 1 0 0 0)"/></svg>"##;
+    /// A box's corner, upper left. The others are this one turned over.
+    pub ROUND: 22.0 x 22.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><path d="M3 28Q3 22 3 20.5Q3 19 3.21 16.91Q3.41 14.82 4.18 12.86Q4.95 10.89 6.26 9.23Q7.56 7.56 9.31 6.41Q11.07 5.26 12.97 4.44Q14.88 3.63 16.94 3.31Q19 3 20.5 3Q22 3 28 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The same, drawn a little tighter.
+    pub TIGHT: 22.0 x 22.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><path d="M3 28Q3 22 3 20Q3 18 3 17.5Q3 17 3.09 15.15Q3.17 13.3 3.98 11.62Q4.79 9.95 6.06 8.64Q7.32 7.32 8.73 6.22Q10.15 5.13 11.77 4.32Q13.38 3.5 15.19 3.25Q17 3 17.5 3Q18 3 20 3Q22 3 28 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A row's corner.
+    pub ROW_ROUND: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 20Q3 14 3 13.25Q3 12.5 3.17 11.27Q3.34 10.05 3.81 8.9Q4.28 7.76 5.06 6.8Q5.84 5.84 6.78 5.03Q7.72 4.22 8.87 3.74Q10.02 3.25 11.26 3.12Q12.5 3 13.25 3Q14 3 20 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The same, drawn a little tighter.
+    pub ROW_TIGHT: 14.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><path d="M3 20Q3 14 3 12.5Q3 11 3.26 10Q3.52 9 3.89 8.05Q4.25 7.1 4.82 6.25Q5.4 5.4 6.25 4.83Q7.11 4.27 8.06 3.9Q9 3.54 10 3.27Q11 3 12.5 3Q14 3 20 3" fill="none" stroke="#000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// The red stroke under a title.
+    pub PEN: 160.0 x 8.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="8"><path d="M2 4.6C40 2.8 84 5.2 158 2.9" fill="none" stroke="#000" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Wet ink: two waves of 24, to be moved along under a mask 24 narrower.
+    pub WAVE: 84.0 x 16.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="84" height="16"><path d="M-6 12.2Q-3 10.97 -1.5 9.48Q0 8 1.5 6.52Q3 5.03 4.5 4.42Q6 3.8 7.5 4.42Q9 5.03 10.5 6.52Q12 8 13.5 9.48Q15 10.97 16.5 11.58Q18 12.2 19.5 11.58Q21 10.97 22.5 9.48Q24 8 25.5 6.52Q27 5.03 28.5 4.42Q30 3.8 31.5 4.42Q33 5.03 34.5 6.52Q36 8 37.5 9.48Q39 10.97 40.5 11.58Q42 12.2 43.5 11.58Q45 10.97 46.5 9.48Q48 8 49.5 6.52Q51 5.03 52.5 4.42Q54 3.8 55.5 4.42Q57 5.03 58.5 6.52Q60 8 61.5 9.48Q63 10.97 64.5 11.58Q66 12.2 67.5 11.58Q69 10.97 70.5 9.48Q72 8 73.5 6.52Q75 5.03 76.5 4.42Q78 3.8 79.5 4.42Q81 5.03 82.5 6.52Q84 8 85.5 9.48Q87 10.97 90 12.2" fill="none" stroke="#000" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// A stroke of wet ink with its drop: at work.
+    pub WORKING: 20.0 x 10.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><path d="M1.2 6.5C3 1.5 5 1.5 7 5s4 3.5 6 0 2.5-3 3.5-1.5" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="17.5" cy="4.5" r="1.9"/></svg>"##;
+    /// The mark in the red stamp.
+    pub BANG: 17.0 x 17.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17"><path d="M8.5 4.6V9M8.5 12.2v.1" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+    /// Cue, looking over the edge of a box: his shadow.
+    pub CUE_SHADE: 82.0 x 52.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><defs><pattern id="c" width="4.6" height="4.6" patternUnits="userSpaceOnUse"><path d="M0 0h2.3v2.3H0zM2.3 2.3h2.3v2.3H2.3z"/></pattern></defs><path d="M-28 0H28C34.4 0 39.5 5.2 39.5 11.6V84.4C39.5 90.8 34.4 96 28 96H-28C-34.4 96-39.5 90.8-39.5 84.4V11.6C-39.5 5.2-34.4 0-28 0Z" transform="translate(4.5 4.5)" fill="url(#c)" stroke="url(#c)" stroke-width="5.8"/></g></svg>"##;
+    /// His paper.
+    pub CUE_PAPER: 82.0 x 52.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><path d="M-28 0H28C34.4 0 39.5 5.2 39.5 11.6V84.4C39.5 90.8 34.4 96 28 96H-28C-34.4 96-39.5 90.8-39.5 84.4V11.6C-39.5 5.2-34.4 0-28 0Z"/></g></svg>"##;
+    /// His red band.
+    pub CUE_BAND: 82.0 x 52.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><path d="M-37.5 18H37.5" stroke="#000" stroke-width="6.6"/></g></svg>"##;
+    /// His outline and eyes.
+    pub CUE_INK: 82.0 x 52.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><path d="M-28 0H28C34.4 0 39.5 5.2 39.5 11.6V84.4C39.5 90.8 34.4 96 28 96H-28C-34.4 96-39.5 90.8-39.5 84.4V11.6C-39.5 5.2-34.4 0-28 0Z" fill="none" stroke="#000" stroke-width="5.8"/><ellipse cx="-18.1" cy="46.0" rx="9.8" ry="12.6"/><ellipse cx="13.1" cy="46.0" rx="9.8" ry="12.6"/></g></svg>"##;
+    /// The light in his eyes.
+    pub CUE_GLINT: 82.0 x 52.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><circle cx="-16.8" cy="47.2" r="4.8"/><circle cx="14.4" cy="47.2" r="4.8"/></g></svg>"##;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every piece is a drawing of the size it says, and says something of its own.
+    #[test]
+    fn pieces_are_drawings() {
+        for (at, piece) in ALL.iter().enumerate() {
+            let tree = usvg::Tree::from_str(piece.svg, &usvg::Options::default())
+                .unwrap_or_else(|e| panic!("{}: {e}", piece.name));
+            assert_eq!(
+                (tree.size().width(), tree.size().height()),
+                (piece.width, piece.height),
+                "{}",
+                piece.name
+            );
+            assert!(
+                !tree.root().children().is_empty(),
+                "{} draws nothing",
+                piece.name
+            );
+            assert!(
+                ALL[..at]
+                    .iter()
+                    .all(|other| other.name != piece.name && other.svg != piece.svg),
+                "{} is there twice",
+                piece.name
+            );
+        }
+    }
+
+    /// The line goes all the way round: each piece begins where another ends, whatever the size of the box.
+    #[test]
+    fn an_outline_has_no_gaps() {
+        for corners in [Corners::Card, Corners::Row] {
+            for (width, height) in [
+                (226., 34.),
+                (40., 40.),
+                (760., 104.),
+                (479., 81.),
+                (481., 900.),
+                (3000.5, 33.3),
+            ] {
+                // A row may be lower than a card can be.
+                if corners == Corners::Card && height < 40. {
+                    continue;
+                }
+                let placed = outline(width, height, corners);
+                assert!(placed.len() >= 4, "{width} x {height}");
+                let along = |upright: bool, near: f32| {
+                    let mut spans: Vec<_> = placed
+                        .iter()
+                        .map(|p| {
+                            if upright {
+                                (p.x, p.x + p.width, p.y, p.y + p.height)
+                            } else {
+                                (p.y, p.y + p.height, p.x, p.x + p.width)
+                            }
+                        })
+                        .filter(|(from, to, ..)| *from <= near && near <= *to)
+                        .map(|(_, _, from, to)| (from, to))
+                        .collect();
+                    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    spans
+                };
+                for (upright, near, length) in [
+                    (true, INSET, height),
+                    (true, width - INSET, height),
+                    (false, INSET, width),
+                    (false, height - INSET, width),
+                ] {
+                    let spans = along(upright, near);
+                    assert!(
+                        spans[0].0 <= 0. && spans.last().unwrap().1 >= length,
+                        "{width} x {height}: {spans:?}"
+                    );
+                    for pair in spans.windows(2) {
+                        assert!(
+                            (pair[0].1 - pair[1].0).abs() < 0.01,
+                            "{width} x {height}: {spans:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The four corners are the same drawing turned the right way: each keeps its open side towards the box's middle.
+    #[test]
+    fn corners_are_turned_outwards() {
+        for piece in &outline(300., 100., Corners::Card)[..4] {
+            assert_eq!(piece.flip_x, piece.x > 150.);
+            assert_eq!(piece.flip_y, piece.y > 50.);
+        }
+    }
+
+    /// The waves of a long side, squeezed into a row's height, are a zigzag.
+    #[test]
+    fn a_row_has_plain_sides() {
+        let sides = |height| {
+            let mut placed = outline(226., height, Corners::Row);
+            placed.retain(|p| p.piece.width == LEFT.width);
+            placed
+        };
+        assert!(sides(34.).iter().all(|p| p.piece.name == STEM.name));
+        assert!(sides(300.).iter().all(|p| p.piece.name != STEM.name));
+        assert_eq!((sides(34.).len(), sides(300.).len()), (2, 2));
+    }
+
+    #[test]
+    fn pieces_are_never_stretched() {
+        for total in 1..4000 {
+            let all: Vec<_> = lengths(0., total as f32, EDGE).collect();
+            assert!(all.iter().all(|(_, length)| *length <= EDGE), "{total}");
+            assert!(
+                (all.iter().map(|(_, length)| length).sum::<f32>() - total as f32).abs() < 0.1,
+                "{total}"
+            );
+        }
+    }
+
+    /// A box that isn't laid out yet, or is squeezed to nothing, draws nothing and doesn't panic.
+    #[test]
+    fn odd_sizes_draw_nothing() {
+        for size in [0., 5., -40., f32::NAN, f32::INFINITY] {
+            assert!(outline(size, 100., Corners::Card).is_empty(), "{size}");
+            assert!(outline(100., size, Corners::Row).is_empty(), "{size}");
+        }
+        for height in [0., -1., f32::NAN, f32::INFINITY] {
+            assert!(rule(height).is_empty(), "{height}");
+        }
+    }
+
+    #[test]
+    fn the_title_font_is_a_font() {
+        assert_eq!(&TITLE_FONT_FILE[..4], [0, 1, 0, 0]);
+        // Its name, as the file spells it (UTF-16).
+        let name: Vec<u8> = TITLE_FONT
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert!(TITLE_FONT_FILE.windows(name.len()).any(|part| part == name));
+    }
+}

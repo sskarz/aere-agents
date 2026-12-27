@@ -1,6 +1,8 @@
+# Changed for Aere Agents.
 /target
 /.dev-home
 *.swp
 .DS_Store
 # Icon exploration (≈7 MB of rejected concepts; kept locally, never shipped)
 /assets/icon/exploration/
+/tools/real-agents/node_modules

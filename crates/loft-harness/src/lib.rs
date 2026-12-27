@@ -66,6 +66,11 @@ pub struct SessionConfig {
     /// session. `None` unless the user asked for it: an agent works as it
     /// does on its own.
     pub standing_note: Option<String>,
+    /// Aere's own private folder (`loft_config::Paths::private_dir`), which
+    /// the agent has to keep out of: the one thing it is told that the person
+    /// didn't pick, in the agent's own way (`docs/who-may.md`). Nothing else
+    /// it may read or do changes with it.
+    pub private_dir: Option<PathBuf>,
 }
 
 impl SessionConfig {

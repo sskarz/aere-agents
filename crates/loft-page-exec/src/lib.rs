@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `browser_execute`: agents' browser scripts (ADR-0017 §10).
 //!
 //! An agent's JavaScript runs here, in an embedded QuickJS of its own, and
@@ -58,6 +59,10 @@ pub trait Tabs: Send + Sync {
     /// The tab's last known address and title, without asking the page;
     /// `None` once it is closed (or isn't the thread's).
     fn info(&self, tab: &str) -> Option<TabInfo>;
+
+    /// How long the person has been asked things for these tabs' agent, in
+    /// all: a script's clock stands still meanwhile.
+    fn waited(&self) -> Duration;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

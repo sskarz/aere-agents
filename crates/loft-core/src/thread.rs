@@ -24,11 +24,12 @@ pub(crate) type Reply = oneshot::Sender<CoreResult<Response>>;
 pub(crate) enum ThreadCmd {
     /// The agent asks to do something that deletes or lasts beyond its
     /// turn (`Core::ask_agent`): ask the person; `decided` gets their
-    /// answer (dropped unanswered if the turn ends first).
+    /// answer, one of `options` (dropped unanswered if the turn ends first).
     AskAgent {
         title: String,
         reason: String,
-        decided: oneshot::Sender<bool>,
+        options: Vec<DecisionKind>,
+        decided: oneshot::Sender<DecisionKind>,
     },
     SendMessage {
         text: String,
@@ -310,7 +311,7 @@ struct ThreadActor {
     /// What the agent asked to do through Agentloft's own tools, by the
     /// key its request is filed under in `requests`: who waits for the
     /// answer.
-    agent_asked: HashMap<String, oneshot::Sender<bool>>,
+    agent_asked: HashMap<String, oneshot::Sender<DecisionKind>>,
     /// Pending out-of-band secret requests (`request_secret` MCP tool), by
     /// their key in `requests`.
     secret_asked: HashMap<
@@ -460,9 +461,16 @@ impl ThreadActor {
             && self.thread.waiting_on.is_empty()
             && !self.holds
             && !self.cannot_resume
-            && (self.subagents.is_empty() || {
+            && (self.subagents.is_empty() && self.items.is_empty() || {
                 let live = self.core.live();
+                // A step no turn is for: one the person said yes to since.
+                let alone = |i: &Item| {
+                    i.turn_id.is_none()
+                        && i.parent_id.is_none()
+                        && matches!(i.body, ItemBody::ToolCall { .. })
+                };
                 !self.subagents.values().any(|id| live.contains_key(id))
+                    && !(self.items.values()).any(|id| live.get(id).is_some_and(alone))
             })
     }
 
@@ -482,9 +490,10 @@ impl ThreadActor {
             ThreadCmd::AskAgent {
                 title,
                 reason,
+                options,
                 decided,
             } => {
-                if let Err(err) = self.ask_agent(title, reason, decided) {
+                if let Err(err) = self.ask_agent(title, reason, options, decided) {
                     tracing::warn!(?err, "ask about an agent's action");
                 }
             }
@@ -713,10 +722,13 @@ impl ThreadActor {
                 let res = self.save_thread().map(|_| Response::Ok);
                 if res.is_err() {
                     self.set_picked(previous);
-                } else if restart {
-                    self.restart_session = true;
-                } else if matches && let Some(s) = &self.session {
-                    let _ = s.commands.send(SessionCommand::SetPermissionMode(picked));
+                } else {
+                    self.core.sites_narrowed(&self.thread.id);
+                    if restart {
+                        self.restart_session = true;
+                    } else if matches && let Some(s) = &self.session {
+                        let _ = s.commands.send(SessionCommand::SetPermissionMode(picked));
+                    }
                 }
                 let _ = reply.send(res);
             }
@@ -1059,6 +1071,7 @@ impl ThreadActor {
             thread: self.thread.clone(),
         });
         self.core.commit(events)?;
+        self.core.sites_narrowed(&self.thread.id);
         Ok(Response::Thread {
             thread: self.thread.clone(),
         })
@@ -1405,6 +1418,7 @@ impl ThreadActor {
         }
         self.thread.suggestion = None;
         self.suggest_after = None;
+        self.core.sites_turn_ended(&self.thread.id);
         let mut events = vec![Event::TurnStarted { turn: turn.clone() }];
         events.extend(handoff_item.map(|item| Event::ItemUpserted { item }));
         events.push(Event::ItemUpserted { item: user_item });
@@ -1538,7 +1552,8 @@ impl ThreadActor {
         &mut self,
         title: String,
         reason: String,
-        decided: oneshot::Sender<bool>,
+        options: Vec<DecisionKind>,
+        decided: oneshot::Sender<DecisionKind>,
     ) -> CoreResult<()> {
         let key = format!("agentloft-ask-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
@@ -1549,7 +1564,7 @@ impl ThreadActor {
             kind: RequestKind::ToolApproval,
             title: format!("Agentloft: {title}"),
             detail: serde_json::json!({ "decision_reason": reason }),
-            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            options,
             status: RequestStatus::Open,
             decision: None,
             opened_at_ms: now_ms(),
@@ -2097,11 +2112,7 @@ impl ThreadActor {
         }
         if let Some(decided) = self.agent_asked.remove(&native) {
             self.resolve_request(&native, Some(decision))?;
-            let allowed = matches!(
-                decision,
-                DecisionKind::AllowOnce | DecisionKind::AllowSession
-            );
-            let _ = decided.send(allowed);
+            let _ = decided.send(decision);
             return Ok(Response::Ok);
         }
         if self.secret_asked.contains_key(&native) {
@@ -2313,6 +2324,11 @@ impl ThreadActor {
                 vec![]
             },
             standing_note,
+            private_dir: opts.paths.as_ref().map(|paths| {
+                // As the computer names it, behind any link on the way.
+                let dir = paths.private_dir();
+                loft_config::canonicalize(&dir).unwrap_or(dir)
+            }),
         };
         let session = harness
             .open_session(cfg)
@@ -2554,6 +2570,7 @@ impl ThreadActor {
                 };
                 self.thread.status = ThreadStatus::Running;
                 self.thread.updated_at_ms = now;
+                self.core.sites_turn_ended(&self.thread.id);
                 self.core.commit(vec![
                     Event::TurnStarted { turn: turn.clone() },
                     Event::ThreadUpdated {
@@ -2796,6 +2813,8 @@ impl ThreadActor {
                 if self.session_matches_harness() && self.picked().same_as(&asked) {
                     self.set_picked(now);
                     self.save_thread()?;
+                    // It may allow less than the picked one.
+                    self.core.sites_narrowed(&self.thread.id);
                 }
             }
             HarnessEvent::OwnMode(id) if !self.session_matches_harness() => drop(id),
@@ -3049,6 +3068,8 @@ impl ThreadActor {
         }
         self.dirty.retain(|id| keep.values().any(|k| k == id));
         self.items = keep;
+        // First, so that a store that fails can't leave the turn's yeses standing.
+        self.core.sites_turn_ended(&self.thread.id);
         events.extend(self.expire_requests()?);
         if let Some(error) = error.clone().filter(|_| status == TurnStatus::Failed) {
             let item = self.new_item(
@@ -3476,9 +3497,9 @@ conversation as a thread in its sidebar. When the user asks you to spawn, start 
 threads (or Agentloft agents), use the `agentloft` MCP tools: `spawn_thread` for each, then \
 `wait_for_threads` for their replies. Do not use your built-in subagents for that; use them \
 only when the user asks for subagents. Spawned threads use this thread's agent, model, \
-reasoning effort and permissions unless the user names others. To start a thread in another \
-project, pass its name as `project` to `spawn_thread` (never edit Agentloft itself to do it); \
-for a chat with no project, pass `chat`.";
+reasoning effort and permissions unless the user names others. They run in this thread's own \
+project: another one is the user's to start something in. For a chat with no project, pass \
+`chat`.";
 
 /// How long this agent may have nothing to do before it is ended.
 pub(crate) fn idle_time(
