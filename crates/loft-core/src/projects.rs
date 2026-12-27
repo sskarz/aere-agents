@@ -341,6 +341,8 @@ pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
         Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
         Some(MessageFrom::Updates) => Sender::Update,
         Some(MessageFrom::Answer) => Sender::Picked,
+        // Their yes, in words.
+        Some(MessageFrom::Allowed) => Sender::Person,
         Some(MessageFrom::Coordinator) => Sender::Coordinator,
         Some(MessageFrom::Thread { number }) => Sender::Thread(aere_tools::ThreadId(*number)),
         Some(MessageFrom::OtherProject { name }) => Sender::OtherProject(name.clone()),
@@ -430,8 +432,10 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     // What a yes that lasts would cover: this one doesn't last. And an agent
     // may say why it wants to run a command.
     let is_beside = |key: &str| {
-        matches!(key, "tool" | "input" | "covers" | "always")
-            || key == "decision_reason" && command.is_some()
+        matches!(
+            key,
+            "tool" | "input" | "covers" | "always" | loft_protocol::HELD
+        ) || key == "decision_reason" && command.is_some()
     };
     let has_more = detail.as_object().is_none_or(|all| {
         all.iter()
@@ -615,7 +619,7 @@ impl Home {
             chat,
             request: id,
             wants,
-            holds_turn: !is_ask_person(request),
+            holds_turn: !request.holds_no_turn(),
         };
         self.inbox.hear(now, asked);
     }
@@ -2151,7 +2155,7 @@ impl Core {
         // the thread's folder may have been put away since.
         let requests = self.with_store(|s| s.requests(thread))?;
         let mut open = requests.iter().filter(|r| r.status == RequestStatus::Open);
-        if open.any(|r| r.id == request_id && is_ask_person(r))
+        if open.any(|r| r.id == request_id && r.holds_no_turn())
             && let Err(err) = self.ensure_workspace(thread, "").await
         {
             // Then the answer waits in its queue.
@@ -2191,7 +2195,7 @@ impl Core {
                 chat,
                 request: id,
                 wants: Wants::Question(question),
-                holds_turn: !is_ask_person(&form.request),
+                holds_turn: !form.request.holds_no_turn(),
             };
             home.forms.insert(id, form);
             home.inbox.hear(now, asked);

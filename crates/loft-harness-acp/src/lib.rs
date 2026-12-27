@@ -1052,6 +1052,8 @@ async fn run(
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
                     Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
                     Some(SessionCommand::SetPermissionMode(picked)) => t.set_picked(picked),
+                    // No reviewer of its own ever held anything back.
+                    Some(SessionCommand::AllowHeld(_)) => vec![],
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }

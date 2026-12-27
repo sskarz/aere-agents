@@ -3,9 +3,12 @@
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
 
+mod held;
 mod low_usage;
 mod starts_again;
 pub(crate) use low_usage::{starts, took_over};
+#[cfg(test)]
+mod held_tests;
 #[cfg(test)]
 mod low_usage_tests;
 
@@ -1476,7 +1479,12 @@ impl ThreadActor {
             return Ok(Response::Ok);
         }
         let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
-        let is_persons = |m: &QueuedMessage| matches!(m.from, None | Some(MessageFrom::Answer));
+        let is_persons = |m: &QueuedMessage| {
+            matches!(
+                m.from,
+                None | Some(MessageFrom::Answer | MessageFrom::Allowed)
+            )
+        };
         let may_go = |m: &QueuedMessage| {
             !self.is_too_much(m.most.as_ref()) && (!is_stopped || is_persons(m))
         };
@@ -1753,18 +1761,28 @@ impl ThreadActor {
         answer: Option<loft_protocol::RequestReply>,
         step: Option<StepDone>,
     ) -> CoreResult<Response> {
-        self.person_goes_on();
         let text = projects::ask_person_answered(&request, decision, answer.as_ref());
         request.status = RequestStatus::Resolved;
         request.decision = Some(decision);
         request.reply = answer;
-        let answered = Event::RequestUpdated { request };
         let message = Outgoing {
             text,
             attachments: Vec::new(),
             from: Some(MessageFrom::Answer),
             most: None,
         };
+        self.answer_goes_out(request, message, step)
+    }
+
+    /// The answered `request`, and the message that tells the agent.
+    fn answer_goes_out(
+        &mut self,
+        request: RuntimeRequest,
+        message: Outgoing,
+        step: Option<StepDone>,
+    ) -> CoreResult<Response> {
+        self.person_goes_on();
+        let answered = Event::RequestUpdated { request };
         // What other agents wrote waits behind it.
         if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
             let with = With {
@@ -1980,7 +1998,7 @@ impl ThreadActor {
         let started = !turns.is_empty();
         let before = self.thread.clone();
         let old_harness = self.thread.harness.clone();
-        let mut events = Vec::new();
+        let mut events = self.drop_held()?;
 
         if started {
             // Stamp legacy turns that predate `Turn::harness` so handoff
@@ -2327,6 +2345,12 @@ impl ThreadActor {
                 "Wait for background work to finish, or press Stop to end it: the agent has to be started again for its mode.",
             ));
         }
+        // They go on without what the agent's reviewer held back.
+        let dropped = if is_persons {
+            self.drop_held()?
+        } else {
+            Vec::new()
+        };
         self.turn_started = false;
         self.turn_deferred_handoff =
             is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
@@ -2506,6 +2530,7 @@ impl ThreadActor {
             events.push(self.queue_now());
         }
         events.extend(with.also);
+        events.extend(dropped);
         if let Err(err) = self.core.commit_step(events, with.step) {
             // None of it happened.
             self.thread = before;
@@ -3317,6 +3342,10 @@ impl ThreadActor {
             }
         };
         let (text, images) = crate::agent_input(text, attachments);
+        if let Err(err) = self.say_allowed() {
+            let _ = self.finish_turn(TurnStatus::Failed, None, Some(err.message));
+            return;
+        }
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
                 .send(SessionCommand::StartTurn(TurnInput {
@@ -3448,6 +3477,11 @@ impl ThreadActor {
             && let Some(asked) = self.asked_person(&request_id)?
         {
             return self.answer_person_asked(asked, decision, answer, step);
+        }
+        if !self.requests.contains_key(&request_id)
+            && let Some(held) = self.open_request(&request_id)?.filter(|r| r.is_held())
+        {
+            return self.answer_held(held, decision, step);
         }
         if let Some((id, cmd)) = &self.setup_asked
             && *id == request_id
@@ -4250,6 +4284,12 @@ impl ThreadActor {
                     return Err(err);
                 }
             }
+            HarnessEvent::HeldBack {
+                kind,
+                title,
+                detail,
+                approval,
+            } => self.hold_back(kind, title, detail, approval)?,
             HarnessEvent::RequestResolved { native_id } => {
                 self.resolve_request(&native_id, None)?;
             }

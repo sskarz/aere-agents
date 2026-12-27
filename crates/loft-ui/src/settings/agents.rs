@@ -656,65 +656,25 @@ impl SettingsView {
             seg.into_any_element()
         };
 
-        // Permissions: the same icon strip as the composer picker.
-        let current_mode: Option<PermissionMode> =
+        // Permissions: the modes as in the menu under a message.
+        let usual_mode: Option<PermissionMode> =
             serde_json::from_value(serde_json::json!(h.default_permission_mode)).ok();
-        let mut strip = h_flex().gap(px(2.)).p(px(2.)).rounded(px(8.)).bg(p.muted);
-        for mode in crate::model_picker::MODES {
-            let active = mode == current_mode;
-            strip = strip.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "default-mode-{}",
-                        crate::model_picker::mode_short(mode)
-                    )))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(30.))
-                    .h(px(24.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(p.background).text_color(p.accent).shadow_sm()
-                    })
-                    .when(!active, |d| {
-                        d.text_color(p.muted_foreground)
-                            .hover(|d| d.text_color(p.foreground))
-                    })
-                    .child(Icon::new(crate::model_picker::mode_icon(mode)).small())
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(crate::workspace::mode_label(
-                            mode,
-                        ))
-                        .build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        let permissions = {
+            let view = cx.weak_entity();
+            crate::mode_menu::usual(
+                &self.store,
+                &HarnessId(id.into()),
+                usual_mode,
+                p,
+                move |mode, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
                         let key = this.agent_key("default_permission_mode");
-                        let v = match mode {
-                            None => SettingValue::Str("harness-default".into()),
-                            Some(m) => SettingValue::Str(
-                                serde_json::to_value(m)
-                                    .ok()
-                                    .and_then(|v| v.as_str().map(str::to_owned))
-                                    .unwrap_or_default(),
-                            ),
-                        };
-                        this.write(&key, v, true, cx);
-                    })),
-            );
-        }
-        let permissions = h_flex()
-            .gap_2()
-            .items_center()
-            .flex_wrap()
-            .child(strip)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(crate::workspace::mode_label(current_mode)),
-            );
+                        this.write(&key, crate::store::usual_mode_setting(mode), true, cx);
+                    });
+                },
+                cx,
+            )
+        };
 
         // Environment rows.
         let mut env = v_flex().gap_1p5();
@@ -1017,9 +977,9 @@ impl SettingsView {
                 p,
             ))
             .child(stacked(
-                "Permissions",
+                "New chats start in",
                 "How much it may do without asking.",
-                permissions.into_any_element(),
+                permissions,
                 p,
             ))
             // Where the agent's binary lives, its arguments and environment

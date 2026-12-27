@@ -3,6 +3,7 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
+use crate::held::{Step, held, is_refusal};
 use loft_harness::{Asked, HandoffContext, HandoffRole, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
@@ -76,6 +77,8 @@ enum Pending {
     Defaults(Option<Held>),
     /// Letting go of that thread.
     LetGo,
+    /// What the person allowed after its reviewer refused it.
+    AllowHeld,
     /// The commands Codex left running; an older Codex can't say.
     Terminals,
     /// `/goal`: show the goal that comes back.
@@ -201,6 +204,11 @@ pub struct Translator {
     /// The file changes under way, by thread and item: a request about one
     /// names only the item.
     changes: HashMap<(String, String), Vec<Value>>,
+    /// What the MCP tools under way were sent, in the same way.
+    arguments: HashMap<(String, String), Value>,
+    /// Refusals of Codex's reviewer that the person allowed: said ahead of
+    /// the next message, in this conversation only.
+    allowed: Vec<Value>,
     usage: Option<Usage>,
     interrupted: bool,
     /// Stop was pressed before our turn had an id: it goes out once it has.
@@ -750,7 +758,7 @@ impl Translator {
             match self.mode_id.as_ref().filter(|_| !self.without_profile) {
                 Some(id) => {
                     params["approvalPolicy"] = json!(profile_approval(mode));
-                    params["permissions"] = json!(id);
+                    params["permissions"] = json!(profile(id));
                 }
                 None => params["sandbox"] = json!(sandbox),
             }
@@ -800,11 +808,11 @@ impl Translator {
                 .map(own_reviewer),
         };
         // Either a profile or a sandbox, never both.
-        let profile = self.mode.zip(self.mode_id.as_ref());
-        if let Some((mode, _)) = profile {
+        let picked = self.mode.zip(self.mode_id.as_ref());
+        if let Some((mode, _)) = picked {
             approval = Some(json!(profile_approval(mode)));
         }
-        let sandbox = sandbox.filter(|_| profile.is_none());
+        let sandbox = sandbox.filter(|_| picked.is_none());
         let model = self.model.as_ref().map(|m| json!(m));
         let effort = self.effort.as_ref().map(|e| json!(e));
         let mut any = false;
@@ -817,7 +825,7 @@ impl Translator {
             ("approvalPolicy", approval),
             ("approvalsReviewer", reviewer),
             ("sandboxPolicy", sandbox),
-            ("permissions", profile.map(|(_, id)| json!(id))),
+            ("permissions", picked.map(|(_, id)| json!(profile(id)))),
         ] {
             if let Some(value) = value {
                 params[key] = value;
@@ -1310,6 +1318,7 @@ impl Translator {
         let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
         match self.thread_id.clone() {
             Some(thread) => {
+                out.extend(self.say_allowed(&thread));
                 out.extend(self.turn_start_with_handoff(text, images, handoff, &thread))
             }
             None => {
@@ -1638,6 +1647,14 @@ impl Translator {
                 return out;
             }
             Pending::LetGo => return vec![],
+            Pending::AllowHeld => {
+                let failed = v.get("error").is_some();
+                let notice = failed.then(|| HarnessEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Codex didn't take what you allowed. It may hold it back again.".into(),
+                });
+                return notice.map(Out::Event).into_iter().collect();
+            }
             Pending::Terminals => {
                 if self.pending.values().any(|p| *p == Pending::Terminals) {
                     return vec![]; // a later answer is on its way
@@ -1802,6 +1819,7 @@ impl Translator {
                 | Pending::Settings(_)
                 | Pending::Defaults(_)
                 | Pending::LetGo
+                | Pending::AllowHeld
                 | Pending::Terminals
                 | Pending::GoalShow
                 | Pending::GoalSay(_) => vec![],
@@ -1848,6 +1866,9 @@ impl Translator {
                     "skills/list",
                     json!({ "cwds": [cwd] }),
                 )));
+                if !self.queued.is_empty() {
+                    out.extend(self.say_allowed(&thread));
+                }
                 while let Some((text, images, handoff)) = self.queued.pop_front() {
                     out.extend(self.turn_start_with_handoff(&text, &images, handoff, &thread));
                 }
@@ -1888,6 +1909,7 @@ impl Translator {
             | Pending::Settings(_)
             | Pending::Defaults(_)
             | Pending::LetGo
+            | Pending::AllowHeld
             | Pending::Terminals
             | Pending::GoalShow
             | Pending::GoalSay(_) => vec![],
@@ -1927,9 +1949,29 @@ impl Translator {
                 _ => {}
             }
         }
+        if p.pointer("/item/type").and_then(Value::as_str) == Some("mcpToolCall") {
+            let item = (str_at(p, "/threadId"), str_at(p, "/item/id"));
+            match (method, p.pointer("/item/arguments")) {
+                ("item/started", Some(arguments)) => {
+                    if self.arguments.len() >= 1000 {
+                        self.arguments.clear();
+                    }
+                    self.arguments.insert(item, arguments.clone());
+                }
+                ("item/completed", _) => {
+                    self.arguments.remove(&item);
+                }
+                _ => {}
+            }
+        }
         if method == "turn/completed" {
             let ended = str_at(p, "/threadId");
             self.changes.retain(|(thread, _), _| *thread != ended);
+            self.arguments.retain(|(thread, _), _| *thread != ended);
+        }
+        // Its reviewer's word on a step, a subagent's too.
+        if method == "item/autoApprovalReview/completed" {
+            return self.reviewed(p);
         }
         // Codex no longer needs the answer to a request, a subagent's too.
         if method == "serverRequest/resolved" {
@@ -2166,6 +2208,44 @@ impl Translator {
         }
     }
 
+    /// What the reviewer refused is the person's to allow: Codex goes on
+    /// without it meanwhile.
+    fn reviewed(&self, p: &Value) -> Vec<Out> {
+        let Some(thread) = self.thread_id.as_deref().filter(|_| is_refusal(p)) else {
+            return vec![];
+        };
+        let item = (str_at(p, "/threadId"), str_at(p, "/targetItemId"));
+        let step = Step {
+            changes: self.changes.get(&item).map(Vec::as_slice),
+            arguments: self.arguments.get(&item),
+        };
+        let held = held(p, &step, thread).unwrap_or(HarnessEvent::Notice {
+            level: NoticeLevel::Warning,
+            text: "Codex held back something it didn't show, so it can't be allowed here".into(),
+        });
+        vec![Out::Event(held)]
+    }
+
+    /// The person allowed what the reviewer refused.
+    pub fn allow_held(&mut self, approval: Value) {
+        self.allowed.push(approval);
+    }
+
+    /// Say what the person allowed. It is about this conversation: another
+    /// one that took its place knows nothing of it.
+    fn say_allowed(&mut self, thread: &str) -> Vec<Out> {
+        let allowed = std::mem::take(&mut self.allowed);
+        let here = |one: &Value| one.get("threadId").and_then(Value::as_str) == Some(thread);
+        allowed
+            .into_iter()
+            .filter(here)
+            .map(|one| {
+                let method = "thread/approveGuardianDeniedAction";
+                Out::Send(self.request(Pending::AllowHeld, method, one))
+            })
+            .collect()
+    }
+
     /// Codex asks before a step, or has a question. The person answers every
     /// one of them.
     fn on_server_request(&mut self, method: &str, id: Value, p: &Value) -> Vec<Out> {
@@ -2376,13 +2456,13 @@ fn id_string(id: &Value) -> String {
     }
 }
 
-fn str_at(v: &Value, pointer: &str) -> String {
+pub(crate) fn str_at(v: &Value, pointer: &str) -> String {
     let text = v.pointer(pointer).and_then(Value::as_str);
     text.unwrap_or_default().to_owned()
 }
 
 /// What a file change does, file by file; long ones cut, which is said.
-fn changes_text(changes: &[Value]) -> String {
+pub(crate) fn changes_text(changes: &[Value]) -> String {
     const MAX: usize = 20_000;
     let mut out = String::new();
     for c in changes {
@@ -2422,7 +2502,7 @@ fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
 /// given (`/bin/zsh -lc "echo 'a b'"` is `echo 'a b'`). Only when that is all
 /// there is, else the line as it came. `commandActions` is Codex's short form
 /// for display and leaves parts out.
-fn whole_command(v: &Value) -> String {
+pub(crate) fn whole_command(v: &Value) -> String {
     let raw = v.get("command").and_then(Value::as_str).unwrap_or_default();
     // No more of a long line than it takes to know.
     let words: Vec<String> = shlex::Shlex::new(raw).take(4).collect();
@@ -2919,24 +2999,67 @@ fn reviewer(mode: PermissionMode) -> &'static str {
 /// how much those allow isn't known.
 pub fn modes(result: &Value) -> Vec<loft_protocol::ModeInfo> {
     let listed = result["data"].as_array().into_iter().flatten();
+    let known = |id: &str, name: &str, what: &str, level| loft_protocol::ModeInfo {
+        id: Some(id.to_owned()),
+        name: name.to_owned(),
+        description: Some(what.to_owned()),
+        level: Some(level),
+        ..Default::default()
+    };
     loft_harness::modes::tidy(
         listed
             .filter(|p| p["allowed"].as_bool() != Some(false))
-            .filter_map(|p| {
-                let id = p["id"].as_str()?;
-                Some(loft_protocol::ModeInfo {
-                    level: match id {
-                        ":read-only" => Some(PermissionMode::ReadOnly),
-                        ":workspace" => Some(PermissionMode::Auto),
-                        ":danger-full-access" => Some(PermissionMode::FullAccess),
-                        _ => None,
-                    },
+            .filter_map(|p| Some((p["id"].as_str()?, p)))
+            .flat_map(|(id, p)| match id {
+                ":read-only" => vec![known(
+                    id,
+                    "Read only",
+                    "Asks before any change",
+                    PermissionMode::ReadOnly,
+                )],
+                WORKSPACE => vec![
+                    known(
+                        ASK_FOR_APPROVAL,
+                        "Ask for approval",
+                        "Works in its folder, asks you for the rest",
+                        PermissionMode::AcceptEdits,
+                    ),
+                    known(
+                        id,
+                        "Auto",
+                        "Works in its folder, Codex checks the rest",
+                        PermissionMode::Auto,
+                    ),
+                ],
+                ":danger-full-access" => vec![known(
+                    id,
+                    "Full access",
+                    "Everything on this computer, never asks",
+                    PermissionMode::FullAccess,
+                )],
+                own => vec![loft_protocol::ModeInfo {
+                    id: Some(own.to_owned()),
                     description: p["description"].as_str().map(str::to_owned),
-                    id: Some(id.to_owned()),
                     ..Default::default()
-                })
+                }],
             }),
     )
+}
+
+/// Codex's profile for work in the thread's folder. Two of the modes in its
+/// own `/permissions` are this one: "Approve for me", here Auto, where its
+/// reviewer looks at what goes beyond the folder, and "Ask for approval",
+/// where the person does. So the second needs an id of our own.
+const WORKSPACE: &str = ":workspace";
+const ASK_FOR_APPROVAL: &str = ":workspace/ask";
+
+/// The profile of the mode `id`, as Codex knows it.
+fn profile(id: &str) -> &str {
+    if id == ASK_FOR_APPROVAL {
+        WORKSPACE
+    } else {
+        id
+    }
 }
 
 /// The modes of a Codex too old to list its profiles: what it is told with a
@@ -4300,6 +4423,135 @@ echo two"###,
         }
     }
 
+    fn review(thread: &str, item: &str, status: &str, action: Value) -> Value {
+        json!({ "method": "item/autoApprovalReview/completed", "params": {
+            "threadId": thread, "turnId": "U1", "reviewId": "R1", "targetItemId": item,
+            "review": { "status": status, "rationale": "Too risky." }, "action": action,
+        }})
+    }
+
+    fn push() -> Value {
+        json!({ "type": "command", "command": "/bin/bash -lc 'git push'", "cwd": "/w" })
+    }
+
+    /// The person may allow it, whoever of Codex's agents tried it, and the
+    /// conversation is told ahead of their message.
+    #[test]
+    fn what_the_reviewer_refused_is_allowed_with_the_next_message() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        for thread in ["T1", "helper"] {
+            let out = t.on_line(&review(thread, "I1", "denied", push()).to_string());
+            let [
+                Out::Event(HarnessEvent::HeldBack {
+                    title, approval, ..
+                }),
+            ] = &out[..]
+            else {
+                panic!("{out:?}")
+            };
+            assert_eq!(title, "Shell: git push");
+            assert_eq!(approval["threadId"], "T1");
+            t.allow_held(approval.clone());
+        }
+        t.allow_held(json!({ "threadId": "another", "event": {} }));
+        let sent = |out: Vec<Out>| -> Vec<Value> {
+            let sent = |o| match o {
+                Out::Send(v) => Some(v),
+                _ => None,
+            };
+            out.into_iter().filter_map(sent).collect()
+        };
+        let first = sent(t.start_turn("go ahead"));
+        let methods: Vec<_> = first
+            .iter()
+            .map(|v| v["method"].as_str().unwrap())
+            .collect();
+        let allow = "thread/approveGuardianDeniedAction";
+        assert_eq!(methods, [allow, allow, "turn/start"]);
+        assert_eq!(first[0]["params"]["event"]["turn_id"], "U1");
+        // Once is once.
+        let next = sent(t.start_turn("and now?"));
+        assert!(next.iter().all(|v| v["method"] != allow));
+
+        let refused = json!({ "id": first[0]["id"], "error": { "message": "no" } });
+        let out = t.on_line(&refused.to_string());
+        assert!(
+            matches!(&out[..], [Out::Event(HarnessEvent::Notice { .. })]),
+            "{out:?}"
+        );
+        let taken = json!({ "id": first[1]["id"], "result": {} });
+        assert!(t.on_line(&taken.to_string()).is_empty());
+    }
+
+    #[test]
+    fn a_conversation_opened_again_hears_what_was_allowed_first() {
+        let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        t.allow_held(json!({ "threadId": "T1", "event": { "id": "R1" } }));
+        let _ = t.start_turn("go ahead");
+        let open = t.open_thread();
+        let [Out::Send(open)] = &open[..] else {
+            panic!("{open:?}")
+        };
+        let opened = json!({ "id": open["id"], "result": { "thread": { "id": "T1" } } });
+        let out = t.on_line(&opened.to_string());
+        let methods: Vec<_> = out
+            .iter()
+            .filter_map(|o| match o {
+                Out::Send(v) => v["method"].as_str(),
+                _ => None,
+            })
+            .collect();
+        let allow = methods
+            .iter()
+            .position(|m| *m == "thread/approveGuardianDeniedAction");
+        let turn = methods.iter().position(|m| *m == "turn/start");
+        assert!(allow.is_some() && allow < turn, "{methods:?}");
+    }
+
+    #[test]
+    fn a_refused_change_and_tool_say_what_they_would_do() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        let item = |item: Value| json!({ "method": "item/started", "params": { "threadId": "T1", "item": item } });
+        t.on_line(
+            &item(json!({ "type": "fileChange", "id": "I1", "changes": [
+            { "path": "/etc/hosts", "kind": { "type": "update" }, "diff": "+127.0.0.1 here" }] }))
+            .to_string(),
+        );
+        t.on_line(
+            &item(json!({ "type": "mcpToolCall", "id": "I2", "server": "mail",
+            "tool": "send", "arguments": { "to": "Ann" } }))
+            .to_string(),
+        );
+        let patch = json!({ "type": "applyPatch", "cwd": "/w", "files": ["/etc/hosts"] });
+        let tool = json!({ "type": "mcpToolCall", "server": "mail", "toolName": "send" });
+        let out = t.on_line(&review("T1", "I1", "denied", patch.clone()).to_string());
+        let [Out::Event(HarnessEvent::HeldBack { kind, detail, .. })] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(*kind, RequestKind::FileChangeApproval);
+        assert!(detail["diff"].as_str().unwrap().contains("+127.0.0.1 here"));
+        let out = t.on_line(&review("T1", "I2", "denied", tool).to_string());
+        let [Out::Event(HarnessEvent::HeldBack { detail, .. })] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert_eq!(detail["input"], json!({ "to": "Ann" }));
+        // What nobody knows the changes of is said, not offered.
+        let out = t.on_line(&review("T1", "I9", "denied", patch).to_string());
+        assert!(
+            matches!(&out[..], [Out::Event(HarnessEvent::Notice { .. })]),
+            "{out:?}"
+        );
+        // What it let through, or was stopped over, is nobody's to allow.
+        for status in ["approved", "aborted", "timedOut", "inProgress"] {
+            assert!(
+                t.on_line(&review("T1", "I1", status, push()).to_string())
+                    .is_empty()
+            );
+        }
+    }
+
     #[test]
     fn modes_are_codexs_profiles() {
         let list = modes(&json!({"data": [
@@ -4317,7 +4569,12 @@ echo two"###,
             list,
             [
                 (":read-only", "Read only", Some(PermissionMode::ReadOnly)),
-                (":workspace", "Workspace", Some(PermissionMode::Auto)),
+                (
+                    ASK_FOR_APPROVAL,
+                    "Ask for approval",
+                    Some(PermissionMode::AcceptEdits)
+                ),
+                (":workspace", "Auto", Some(PermissionMode::Auto)),
                 // The person's own, whatever it is called.
                 ("auto", "Auto", None),
             ]
@@ -4351,6 +4608,13 @@ echo two"###,
                 "never",
                 "user",
             ),
+            // The same profile, with the person in the reviewer's place.
+            (
+                PermissionMode::AcceptEdits,
+                ASK_FOR_APPROVAL,
+                "on-request",
+                "user",
+            ),
             // One nobody knows: the person is asked.
             (PermissionMode::ReadOnly, "mine", "on-request", "user"),
         ] {
@@ -4365,7 +4629,8 @@ echo two"###,
                 (&open["params"], "sandbox"),
                 (&turn["params"], "sandboxPolicy"),
             ] {
-                assert_eq!(params["permissions"], id);
+                assert_eq!(params["permissions"], profile(id));
+                assert_ne!(params["permissions"], ASK_FOR_APPROVAL);
                 assert_eq!(params["approvalPolicy"], approval);
                 assert_eq!(params["approvalsReviewer"], who);
                 assert!(params.get(sandbox).is_none(), "{params}");

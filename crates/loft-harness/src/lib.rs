@@ -190,6 +190,10 @@ pub enum SessionCommand {
         /// Answers to a question, or feedback on a plan.
         reply: Option<loft_protocol::RequestReply>,
     },
+    /// The person allowed a [`HarnessEvent::HeldBack`]: its `approval`, for
+    /// the agent to hear ahead of the message that follows. Agents that hold
+    /// nothing back ignore it.
+    AllowHeld(serde_json::Value),
     SetModel(Option<String>),
     SetEffort(Option<String>),
     SetPermissionMode(modes::Picked),
@@ -332,6 +336,16 @@ pub enum HarnessEvent {
     },
     RequestResolved {
         native_id: String,
+    },
+    /// A step the agent's own reviewer refused, and the agent goes on
+    /// without: nothing waits for an answer, but the person may allow it
+    /// once. `detail` says what as a request's does; `approval` is what the
+    /// agent then takes ([`SessionCommand::AllowHeld`]).
+    HeldBack {
+        kind: RequestKind,
+        title: String,
+        detail: serde_json::Value,
+        approval: serde_json::Value,
     },
     /// How full the agent's context is after its latest step.
     ContextUsed(loft_protocol::ContextUse),

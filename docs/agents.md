@@ -21,7 +21,9 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 
 ## Modes
 
-Which modes there are is read from the agent, never written into the code: `claude --help`, Codex's `permissionProfile/list`, an ACP agent's `configOptions` or `modes`. The picker shows those, by the agent's own names, and a picked one goes back to the agent by its own id (`Thread::mode_id`).
+Which modes there are is read from the agent, never written into the code: `claude --help`, Codex's `permissionProfile/list`, an ACP agent's `configOptions` or `modes`. The menu under the message (`loft-ui/src/mode_menu.rs`) shows those, by the agent's own names, and a picked one goes back to the agent by its own id (`Thread::mode_id`). The same menu makes the mode that is on the one new chats with that agent start in (`default_permission_mode`), if it is known how much it allows.
+
+Codex's profiles have no names for people, so the three it brings along are called as in its own `/permissions`: Read only, Auto (Codex: "Approve for me") and Full access. Its fourth, "Ask for approval", is the profile of Auto with the person in the place of Codex's reviewer, so it has an id of ours (`:workspace/ask`) that never reaches Codex.
 
 What Aere does know is how much the modes with a usual name allow (`ModeInfo::level`, `loft-harness/src/modes.rs`). The limits on what an agent may give to others go by that, and so does what is set for all agents: a new thread's default, an automation's mode, a mode an agent names for a thread it starts. For an agent that asks, a mode nobody knows counts as the least there is; for a thread it wants to have something done in, as the most (`Thread::mode_unsure`, kept with the thread). Of an agent the person added (`[[harness.acp]]`) a name says only the least its mode allows. None of Kiro's modes is known, and of OpenCode's only that `build` asks at least before some things: their modes are agents, also the person's own, and what those may do is in their settings.
 
@@ -40,6 +42,17 @@ If Codex can't open a conversation with the picked profile, it is opened without
 An agent that keeps the last mode it was given is put back into its own when the person takes a pick back: ACP agents say at the start of a conversation which one that is (`HarnessSessionState::own_mode`).
 
 Codex also keeps who answers its questions (`approvalsReviewer`), so that goes with every mode: Codex itself in Auto, the person in all others.
+
+## What Codex's reviewer refuses
+
+In Auto, what Codex wants to do outside its sandbox goes to its own reviewer (`approvalsReviewer: auto_review`). There is no such reviewer without the sandbox: Codex asks only for what the sandbox would stop. What the reviewer refuses (`item/autoApprovalReview/completed`, `denied`) Codex goes on without, a subagent's too. Aere shows it over the message box: "Codex held this back", what it was, the reviewer's reason, and Allow once (`HarnessEvent::HeldBack`, `loft-core/src/thread/held.rs`).
+
+- The card holds no turn. It outlives the turn and a restart. The person's next message ends it, and so does another agent for the chat. Five at most; the same step refused again stays one card.
+- A yes is what `/approve` in Codex's terminal is: the review goes back to Codex (`thread/approveGuardianDeniedAction`) ahead of a message that says to go on, since the first starts no turn. It is said once, and only in the conversation it is about. Codex's reviewer still looks at the step when it is tried again, and knows of the yes.
+- A no is only kept: Codex already goes on without.
+- What can't be shown whole (a change or a tool's input nobody saw, a review too long to keep) is said in the chat, and can't be allowed there.
+
+Tried with Codex 0.180.0.
 
 Claude Code isn't started with `--allow-dangerously-skip-permissions`. It takes full access only from its start, so picking that mode starts it again with the same conversation. An agent that leaves full access may have to be started again for it (nobody was asked about the project's files it started with). It gets no message until then (`Thread::starts_again`), and is ended once the turn is over, the commands and subagents that ran in the background by then are done, and it has said in a turn of its own what came of them, for which it has 30 seconds to begin. What it starts meanwhile isn't waited for, nor a job it scheduled or a command it left running for good. A turn of its own takes no message either: what the person writes there waits in line. Stop ends such a turn, or, where none runs, the agent at once. What ended with it, or what it may not have told the end of, the thread says, and so does the next message to the agent (`loft-core/src/thread/starts_again.rs`).
 

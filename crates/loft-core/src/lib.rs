@@ -1472,7 +1472,7 @@ impl Core {
         }
         for mut request in requests {
             // It waits for the person, not for a program that is gone.
-            if projects::is_ask_person(&request) {
+            if request.holds_no_turn() {
                 continue;
             }
             request.status = RequestStatus::Expired;

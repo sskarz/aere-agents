@@ -3,6 +3,7 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod held;
 mod project_files;
 pub mod translate;
 
@@ -259,6 +260,10 @@ async fn run(
                             .map(|i| i.path.to_string_lossy().into_owned())
                             .collect();
                         t.steer_with(&input.text, &images)
+                    }
+                    Some(SessionCommand::AllowHeld(approval)) => {
+                        t.allow_held(approval);
+                        vec![]
                     }
                     Some(SessionCommand::Interrupt) => t.interrupt(),
                     Some(SessionCommand::StopSubagent(_)) => vec![],

@@ -1289,7 +1289,7 @@ fn written_by(from: &MessageFrom) -> SharedString {
         }
         MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
         MessageFrom::Updates => "News from the threads".into(),
-        MessageFrom::Answer => "Your answer".into(),
+        MessageFrom::Answer | MessageFrom::Allowed => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
         MessageFrom::Thread { number } => format!("Thread t{number}").into(),
         MessageFrom::OtherProject { name } => format!("The coordinator of {name}").into(),
@@ -3478,6 +3478,8 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
         RequestKind::Question => format!("{agent} has a question"),
         RequestKind::Plan => format!("{agent} has a plan"),
         RequestKind::Secret => format!("{agent} requests a secret"),
+        // It went on without: the person may allow it after all.
+        _ if req.is_held() => format!("{agent} held this back"),
         _ if runs => "Run this command?".to_owned(),
         _ if project_files(req).is_some() => "Use this project's settings?".to_owned(),
         RequestKind::FileChangeApproval => "Edit this file?".to_owned(),
@@ -4491,6 +4493,10 @@ mod tests {
         req.title = "Shell: rm x".into();
         let lines = asked_lines(&req, "/w", "Codex");
         assert_eq!(lines.title, None);
+        // What its reviewer refused: it asks nothing by itself.
+        req.detail["held"] = json!({});
+        let lines = asked_lines(&req, "/w", "Codex");
+        assert_eq!(lines.headline, "Codex held this back");
         assert_eq!(
             decision_words(&req, DecisionKind::AllowSession),
             DecisionKind::AllowSession.label()

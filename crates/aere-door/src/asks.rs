@@ -234,7 +234,8 @@ impl Waiting {
             options: self.options(),
             question: None,
             form: None,
-            holds_turn: self.request.is_ask_person().then_some(false),
+            holds_turn: self.request.holds_no_turn().then_some(false),
+            is_held: self.request.is_held().then_some(true),
         };
         match self.request.kind {
             RequestKind::Question => self.put_question(&mut ask),
