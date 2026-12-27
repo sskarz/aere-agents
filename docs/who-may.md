@@ -55,7 +55,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `send_queued` | |
 | `dequeue` | |
 | `interrupt` | |
-| `respond_request` | A phone: allows once, never for good. A yes to a project's setup command counts once from any device |
+| `respond_request` | A phone: allows once, never for good. A yes to a project's setup command counts once from any device. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, a plugged-in phone stays open to the agent until its session ends |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | |
 | `set_effort` | |
@@ -76,7 +76,7 @@ Besides, it can start a chat, and add a project. To pick a folder it sees the na
 
 - One that nobody allowed gets the greeting and nothing more.
 - A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own. That last one needs the port, so a page that is open, or a device that was allowed and comes without SSH.
-- Taken out of the list, its connection ends at once, and what it asked for and isn't begun is dropped.
+- Taken out of the list, a device is told nothing new, nothing it says is heard, and what it asked for and isn't begun is dropped. Its connection ends as soon as what was already on its way has gone.
 - The door hears nobody from this computer itself, and the browser that agents drive doesn't reach its ports. An agent's program that runs `agentloftd attach` is refused. One that hides what it is gets as far as the question, which the person answers.
 - Whoever holds a device that was allowed is the person until it is taken out here. That goes for the chats that are there already, in full access too: a phone can't put a chat into it, and what it writes in one that has it is done without a question.
 - Whether a chat of a phone's asks first goes by Aere's own settings. An agent whose own settings never ask doesn't ask there either, as in its terminal.

@@ -192,6 +192,8 @@ fn refusal(why: Refusal) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
 
     #[test]
     fn only_another_machine_comes_from_elsewhere() {
@@ -216,6 +218,28 @@ mod tests {
         }
     }
 
+    /// How much it was given at a time.
+    struct Parts(Vec<usize>);
+
+    impl tokio::io::AsyncWrite for Parts {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            part: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.push(part.len());
+            Poll::Ready(Ok(part.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     #[tokio::test]
     async fn a_long_line_goes_part_by_part_and_not_to_one_that_takes_nothing() {
         let line = vec![b'x'; 3 * SEND_SIZE + 5];
@@ -232,6 +256,11 @@ mod tests {
         let ((), taken) = futures::join!(sent, taken);
         let taken = taken.map(|line| line.unwrap().unwrap());
         assert!(taken[0] == line && &taken[1][..] == b"next");
+        let mut parts = Parts(Vec::new());
+        send(&mut parts, &line, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(parts.0, [4, SEND_SIZE, SEND_SIZE, SEND_SIZE, 5]);
         let stuck = send(&mut here, &line, Duration::from_millis(10)).await;
         assert_eq!(stuck.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }

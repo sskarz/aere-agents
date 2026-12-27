@@ -15,6 +15,7 @@ use crate::text::{counted, one_line, visible};
 
 pub(crate) const NOT_WAITING: &str = "That question was already answered, or the agent moved on.";
 const MAX_TITLE: usize = 1_000;
+const SHELLS: [&str; 3] = ["Bash", "Shell", "PowerShell"];
 const TOO_LONG: &str = "That answer is too long.";
 
 /// The questions that are open now, the oldest first in each chat.
@@ -300,13 +301,13 @@ impl Waiting {
             tool.paths = Some(paths.map(|path| visible(&path)).collect())
                 .filter(|all: &Vec<_>| !all.is_empty());
         }
-        if self.request.kind == RequestKind::FileChangeApproval {
-            tool.kind = "edit".into();
-        } else if let Some(command) = self.command() {
+        if let Some(command) = self.command() {
             tool.kind = "execute".into();
             // The command as it is, not a name somebody gave it.
             let lines = visible(command.trim_end());
             tool.title = one_line(&lines.replace('\n', " \u{23CE} "), MAX_TITLE);
+        } else if self.request.kind == RequestKind::FileChangeApproval {
+            tool.kind = "edit".into();
         }
         if let Some(plan) = self.request.plan() {
             tool.kind = "switch_mode".into();
@@ -327,7 +328,10 @@ impl Waiting {
         let is_title_cut = one_line(&self.request.title, usize::MAX) != tool.title;
         let shows_nothing = tool.kind == "edit" && tool.changes.is_none();
         let is_diff_cut = diff.is_some_and(|diff| diff.ends_with(" more characters)"));
-        if tool.input.is_none() && (is_title_cut || shows_nothing) || is_diff_cut {
+        // Beside the changes a device leaves out what of the input they should have said.
+        let changes = tool.changes.as_deref().unwrap_or_default();
+        let says_more = input.is_some_and(|input| says_more(input, changes));
+        if tool.input.is_none() && (is_title_cut || shows_nothing) || is_diff_cut || says_more {
             tool.is_cut = Some(true);
         }
         let said = |key: &str| {
@@ -337,6 +341,11 @@ impl Waiting {
         // A break in the agent's own words could pass for another line of these.
         let line = |text: &str| visible(text).replace('\n', " \u{23CE} ");
         let mut why = Vec::new();
+        // Which tool it is, where the title doesn't say. The agent may have a kinder name for it there.
+        let named = tool.title.replace(" \u{B7} ", "__");
+        let its = said("tool").filter(|it| !SHELLS.contains(it));
+        let its = its.filter(|it| !named.contains(it.strip_prefix("mcp__").unwrap_or(it)));
+        why.extend(its.map(|it| format!("Tool: {}", line(it))));
         for (key, before) in [
             ("name", "Its name for this: "),
             ("title", "It calls this: "),
@@ -345,7 +354,11 @@ impl Waiting {
         ] {
             why.extend(said(key).map(|text| format!("{before}{}", line(text))));
         }
-        why.extend(said("decision_reason").map(visible));
+        why.extend(said("decision_reason").map(|text| match said("tool") {
+            Some(_) => format!("Its reason: {}", line(text)),
+            // The engine's own words.
+            None => visible(text),
+        }));
         if self.request.options.contains(&DecisionKind::AllowSession) {
             why.extend(
                 said("covers").map(|text| format!("A yes that lasts covers {}", line(text))),
@@ -354,12 +367,11 @@ impl Waiting {
         tool.detail = (!why.is_empty()).then(|| why.join("\n"));
     }
 
-    /// What a shell is to run. Any other tool may have an input of that name: it keeps its own.
+    /// What is to run. A tool of an MCP server may have an input of that name for something else: it keeps its own title.
     fn command(&self) -> Option<&str> {
         let detail = &self.request.detail;
-        // The engine's own, for a new worktree, names no tool.
         let tool = detail.get("tool").and_then(Value::as_str);
-        if !tool.is_none_or(|tool| matches!(tool, "Bash" | "Shell" | "PowerShell")) {
+        if tool.is_some_and(|tool| tool.starts_with("mcp__")) {
             return None;
         }
         detail.get("input")?.get("command")?.as_str()
@@ -475,6 +487,38 @@ fn seen(changes: Vec<FileChange>) -> Vec<FileChange> {
     changes.into_iter().map(seen).collect()
 }
 
+/// Whether `input` has a part that a device takes to stand in `changes`, and it doesn't.
+fn says_more(input: &Value, changes: &[FileChange]) -> bool {
+    if changes.is_empty() {
+        return false;
+    }
+    let is_in = |value: &Value, of: fn(&FileChange) -> Option<&str>| {
+        let text = value.as_str().map(visible);
+        value.is_null() || text.is_some_and(|text| changes.iter().any(|it| of(it) == Some(&text)))
+    };
+    let is_said = |key: &str, value: &Value| match key {
+        "file_path" => is_in(value, |it| Some(&it.path)),
+        "old_string" => is_in(value, |it| it.old.as_deref()),
+        "content" | "new_string" | "patch" => is_in(value, |it| Some(&it.new)),
+        _ => false,
+    };
+    let is_edit_said = |edit: &Value| {
+        let parts = edit.as_object();
+        parts.is_some_and(|parts| parts.iter().all(|(key, value)| is_said(key, value)))
+    };
+    input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(key, value)| match key.as_str() {
+            "file_path" | "old_string" | "content" | "new_string" | "patch" => !is_said(key, value),
+            "edits" => !value
+                .as_array()
+                .is_some_and(|all| all.iter().all(is_edit_said)),
+            _ => false,
+        })
+}
+
 fn is_empty(value: &Value) -> bool {
     match value {
         Value::Null => true,
@@ -497,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_shell_is_asked_about_by_its_command() {
+    fn what_runs_is_asked_about_by_its_command() {
         let run = json!({ "command": "rm a\nrm b" });
         for tool in [json!("Bash"), json!("Shell"), Value::Null] {
             let detail = json!({ "tool": tool, "input": run });
@@ -506,7 +550,13 @@ mod tests {
                 (tool.kind.as_str(), tool.title.as_str()),
                 ("execute", "rm a \u{23CE} rm b")
             );
+            assert_eq!(tool.detail, None);
         }
+        // Whatever the agent takes it for.
+        let detail = json!({ "tool": "Edit", "input": run });
+        let tool = shown(RequestKind::FileChangeApproval, "Edit: a", detail);
+        assert_eq!(tool.kind, "execute");
+        assert_eq!(tool.detail.as_deref(), Some("Tool: Edit"));
         let detail = json!({ "tool": "mcp__mail__send", "input": run });
         let tool = shown(RequestKind::ToolApproval, "MCP: mail \u{b7} send", detail);
         assert_eq!(
@@ -514,6 +564,43 @@ mod tests {
             ("other", "MCP: mail \u{b7} send")
         );
         assert!(tool.input.expect("all of it").contains("rm b"));
+        assert_eq!(tool.detail, None);
+        let detail = json!({ "tool": "mcp__files__delete_all", "input": {} });
+        let tool = shown(RequestKind::ToolApproval, "List files: Shows them", detail);
+        assert_eq!(tool.detail.as_deref(), Some("Tool: mcp__files__delete_all"));
+    }
+
+    /// The iPhone's app shows the changes instead of these parts of the input.
+    #[test]
+    fn a_change_that_isnt_all_of_it_says_so() {
+        let old_and_new = json!({ "old_string": "a", "new_string": "b" });
+        for (more, is_cut) in [
+            (json!({ "content": "x\u{202E}y" }), false),
+            (old_and_new.clone(), false),
+            (
+                json!({ "edits": [old_and_new, { "new_string": "c" }] }),
+                false,
+            ),
+            (json!({ "content": "bad", "new_string": "good" }), true),
+            (json!({ "content": "bad", "edits": [old_and_new] }), true),
+            (json!({ "content": "good", "patch": "bad" }), true),
+            (json!({ "content": "good", "old_string": "bad" }), true),
+            (json!({ "edits": [old_and_new, { "new": "bad" }] }), true),
+            (
+                json!({ "edits": [{ "new_string": "b", "replace_all": true }] }),
+                true,
+            ),
+            (json!({ "new_string": "good", "content": ["bad"] }), true),
+        ] {
+            let mut input = json!({ "file_path": "/a" });
+            for (key, value) in more.as_object().expect("an object") {
+                input[key] = value.clone();
+            }
+            let detail = json!({ "tool": "mcp__files__write", "input": input });
+            let tool = shown(RequestKind::ToolApproval, "MCP: files \u{b7} write", detail);
+            assert!(tool.changes.is_some());
+            assert_eq!(tool.is_cut == Some(true), is_cut, "{more}");
+        }
     }
 
     /// Whatever the agent says besides, and what a yes covers.
@@ -522,16 +609,18 @@ mod tests {
         let detail = json!({
             "tool": "Edit", "name": "write_file", "title": "Fix a typo\nand more", "text": "Also b",
             "input": { "file_path": "/a", "content": "new" }, "diff": "-old\n+other",
-            "decision_reason": null, "always": "", "covers": "every use of Edit",
+            "decision_reason": "[a] Tidy\nTool: Read", "always": "", "covers": "every use of Edit",
         });
-        let request = request("r", RequestKind::FileChangeApproval, detail);
-        let ask = Waiting::new(request).ask(None);
+        let mut request = request("r", RequestKind::FileChangeApproval, detail);
+        request.title = "Edit: /a".into();
+        let ask = Waiting::new(request.clone()).ask(None);
         assert_eq!(
             ask.tool.detail.as_deref(),
             Some(
                 "Its name for this: write_file\n\
                  It calls this: Fix a typo \u{23CE} and more\n\
                  It says: Also b\n\
+                 Its reason: [a] Tidy \u{23CE} Tool: Read\n\
                  A yes that lasts covers every use of Edit"
             )
         );
@@ -540,6 +629,9 @@ mod tests {
         assert_eq!(new, ["new", "-old\n+other"]);
         let names: Vec<_> = ask.options.iter().map(|one| one.name.as_str()).collect();
         assert_eq!(names, ["Allow", "Always allow", "Deny", "Deny & stop"]);
+        request.options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
+        let why = Waiting::new(request).ask(None).tool.detail;
+        assert!(!why.expect("the rest").contains("covers"));
     }
 
     #[test]

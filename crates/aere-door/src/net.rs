@@ -24,9 +24,10 @@ const IDLE_TIME: Duration = Duration::from_secs(20);
 /// Somebody who takes nothing of what they are sent for this long is gone.
 const SEND_TIME: Duration = Duration::from_secs(20);
 const SEND_SIZE: usize = 64 * 1024;
-/// For what they are still told, once nobody may be here any more.
+/// Or who doesn't even say that it arrived.
 #[cfg(target_os = "linux")]
 const DEAD_TIME: Duration = Duration::from_secs(30);
+/// For what they are still told, once nobody may be here any more.
 const LEAVE_TIME: Duration = Duration::from_secs(2);
 /// Who came in and hasn't said who they are.
 const MAX_STRANGERS: usize = 64;
