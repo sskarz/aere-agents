@@ -25,7 +25,7 @@ pub struct BrowserState {
     pub app: Option<BrowserApp>,
     /// Counts the answers that there is a browser to use.
     pub ready: u64,
-    /// The connection went while one was being set up.
+    /// The last question wasn't answered: the connection may have gone.
     lost: bool,
     /// Asks again in a moment.
     asking: Option<Task<()>>,
@@ -80,8 +80,8 @@ impl AppStore {
             Ok(Response::BrowserApp { app }) => app,
             Ok(_) => return,
             Err(err) => {
-                let known = self.browser_setup.app.take();
-                self.browser_setup.lost = known.is_some_and(|app| app.setup.is_busy());
+                self.browser_setup.app = None;
+                self.browser_setup.lost = true;
                 self.end_browser_toast(cx);
                 if action != BrowserAppAction::Status {
                     self.fail(err.message, cx);

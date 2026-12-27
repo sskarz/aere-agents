@@ -87,15 +87,25 @@ fn count(file: &mut File, limits: &Limits) -> Result<(), Error> {
     /// What the list says of a file, at most: more than any name has.
     const EACH: u32 = 1024;
     let mut end = [0; RECORD];
-    file.seek(SeekFrom::End(-(RECORD as i64)))
-        .and_then(|_| file.read_exact(&mut end))
+    let mut list = [0; 4];
+    let at = file
+        .seek(SeekFrom::End(-(RECORD as i64)))
         .map_err(damaged)?;
-    file.rewind()?;
+    file.read_exact(&mut end)?;
     let short = |at: usize| u16::from_le_bytes([end[at], end[at + 1]]);
     let long = |at: usize| u32::from_le_bytes([end[at], end[at + 1], end[at + 2], end[at + 3]]);
-    // Google's has no comment after it, and none of the marks for files that
-    // are too large to be told of here.
-    let whole = end.starts_with(b"PK\x05\x06") && short(20) == 0 && long(16) != u32::MAX;
+    // Where the list of the files begins.
+    file.seek(SeekFrom::Start(long(16).into()))?;
+    file.read_exact(&mut list).map_err(damaged)?;
+    file.rewind()?;
+    // Google's has no comment after it, is in one part, and its list ends
+    // where this begins. Then the library goes by this record too, and not
+    // by another one before it.
+    let whole = end.starts_with(b"PK\x05\x06")
+        && list == *b"PK\x01\x02"
+        && [4, 6, 20].map(short) == [0; 3]
+        && short(8) == short(10)
+        && u64::from(long(16)) + u64::from(long(12)) == at;
     if !whole {
         return Err(Error::Damaged("it isn't whole".into()));
     }
@@ -276,29 +286,106 @@ mod tests {
         }
     }
 
+    /// Not only between two files: Chrome's largest takes a while.
+    #[test]
+    fn it_stops_in_the_middle_of_a_file() {
+        struct Endless<'a>(&'a AtomicBool);
+        impl Read for Endless<'_> {
+            fn read(&mut self, some: &mut [u8]) -> io::Result<usize> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(some.len())
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let mut to = tempfile::tempfile().unwrap();
+        let done = copy(&mut Endless(&stop), &mut to, &mut (1 << 22), &stop);
+        assert!(matches!(done, Err(Error::Stopped)), "{done:?}");
+    }
+
     /// The library is never asked about a file that says it has millions.
     #[test]
     fn what_a_file_says_it_has_is_looked_at_first() {
-        let says = |files: u16, list: u32, from: u32, comment: u16| {
-            let mut end = b"PK\x05\x06\0\0\0\0".to_vec();
-            end.extend(files.to_le_bytes());
-            end.extend(files.to_le_bytes());
-            end.extend(list.to_le_bytes());
-            end.extend(from.to_le_bytes());
-            end.extend(comment.to_le_bytes());
+        /// The numbers of the record, and the length of the list before it.
+        struct Says {
+            parts: [u16; 2],
+            files: [u16; 2],
+            list: u32,
+            from: u32,
+            comment: u16,
+            really: usize,
+        }
+        let fine = || Says {
+            parts: [0; 2],
+            files: [700; 2],
+            list: 50,
+            from: 7,
+            comment: 0,
+            really: 50,
+        };
+        let counted = |says: Says| {
+            let mut all = b"before.PK\x01\x02".to_vec();
+            all.resize(7 + says.really, 0);
+            all.extend(b"PK\x05\x06");
+            for number in says.parts.into_iter().chain(says.files) {
+                all.extend(number.to_le_bytes());
+            }
+            all.extend(says.list.to_le_bytes());
+            all.extend(says.from.to_le_bytes());
+            all.extend(says.comment.to_le_bytes());
             let mut file = tempfile::tempfile().unwrap();
-            file.write_all(&end).unwrap();
+            file.write_all(&all).unwrap();
             count(&mut file, &CHROME)
         };
-        says(700, 150_000, 1, 0).unwrap();
-        for (files, list, from, comment) in [
-            (20_001, 1, 1, 0),
-            (u16::MAX, u32::MAX, u32::MAX, 0),
-            (1, 30_000_000, 1, 0),
-            (1, 1, u32::MAX, 0),
-            (1, 1, 1, 1),
+        counted(fine()).unwrap();
+        let long = 30_000_000;
+        for (what, says) in [
+            (
+                "many",
+                Says {
+                    files: [20_001; 2],
+                    ..fine()
+                },
+            ),
+            (
+                "two counts",
+                Says {
+                    files: [1, 700],
+                    ..fine()
+                },
+            ),
+            (
+                "parts",
+                Says {
+                    parts: [0, 1],
+                    ..fine()
+                },
+            ),
+            (
+                "a long list",
+                Says {
+                    list: long,
+                    really: long as usize,
+                    ..fine()
+                },
+            ),
+            ("another list", Says { from: 8, ..fine() }),
+            ("a gap", Says { list: 49, ..fine() }),
+            (
+                "far away",
+                Says {
+                    from: u32::MAX,
+                    ..fine()
+                },
+            ),
+            (
+                "a comment",
+                Says {
+                    comment: 1,
+                    ..fine()
+                },
+            ),
         ] {
-            assert!(says(files, list, from, comment).is_err(), "{files} {list}");
+            assert!(counted(says).is_err(), "{what}");
         }
         let mut short = tempfile::tempfile().unwrap();
         short.write_all(b"PK").unwrap();

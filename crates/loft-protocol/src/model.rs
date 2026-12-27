@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Domain model shared over the wire (PLAN §1.4).
 
 use crate::ids::*;

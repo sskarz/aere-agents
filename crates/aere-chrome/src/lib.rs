@@ -26,6 +26,7 @@ use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, TryLockError};
+use std::time::Duration;
 
 /// Where Google says which version is the newest stable one.
 pub const NEWEST: &str =
@@ -48,7 +49,7 @@ const LOOK_EVERY: u64 = 24 * 60 * 60;
 
 const READY: &str = "ready";
 const LOOKED: &str = "looked";
-/// Names the newer version that didn't start here.
+/// Names newer versions that didn't start here, each as often as it was tried.
 const UNFIT: &str = "unfit";
 /// What the browser may write to while it is tried.
 const TRIAL: &str = "trial";
@@ -270,18 +271,21 @@ impl Copies {
     }
 
     /// [`Self::set_up`] for a version that is newer than the one here, and
-    /// that didn't fail to start here before. Where there is none (it may
+    /// that didn't fail to start here twice. Where there is none (it may
     /// just have been taken away) nothing is fetched.
     pub fn update(&self, version: Version, job: &Job) -> Result<Option<Copy>, Error> {
         let _alone = self.changing();
         let here = self.current().ok_or(Error::Stopped)?;
-        let unfit = fs::read_to_string(self.dir.join(UNFIT)).ok();
-        if here.version >= version || unfit.is_some_and(|v| Version::parse(&v) == Some(version)) {
+        // Once may have been the computer's bad day.
+        let mut unfit = fs::read_to_string(self.dir.join(UNFIT)).unwrap_or_default();
+        let name = version.to_string();
+        if here.version >= version || unfit.lines().filter(|v| *v == name).count() > 1 {
             return Ok(None);
         }
         let done = self.place(version, job);
         if matches!(done, Err(Error::DoesNotStart(_))) {
-            let _ = fs::write(self.dir.join(UNFIT), version.to_string());
+            unfit.push_str(&format!("{name}\n"));
+            let _ = fs::write(self.dir.join(UNFIT), unfit);
         }
         done.map(Some)
     }
@@ -382,6 +386,10 @@ impl Copies {
         started.map_err(Error::DoesNotStart)?;
         // On the disk only after all the rest is (`unpack`).
         File::create(folder.join(READY))?.sync_all()?;
+        // That took a moment.
+        if job.stop.load(Ordering::Relaxed) {
+            return Err(Error::Stopped);
+        }
         Ok(Copy { version, program })
     }
 
@@ -514,7 +522,16 @@ fn length(file: &Path) -> u64 {
 /// Delete a version's folder, what makes it count first.
 fn delete(folder: &Path) -> io::Result<()> {
     gone(fs::remove_file(folder.join(READY)))?;
-    gone(fs::remove_dir_all(folder))
+    // Windows deletes no program that runs, and the last helpers of one that
+    // was tried end a moment after it.
+    let mut tries_left = if cfg!(windows) { 30 } else { 0 };
+    loop {
+        match gone(fs::remove_dir_all(folder)) {
+            Err(_) if tries_left > 0 => tries_left -= 1,
+            done => return done,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// That it wasn't there is as good.

@@ -3,7 +3,7 @@
 //! is fetched before they say so.
 
 use super::*;
-use crate::browser_app::{BrowserParts, Unfit};
+use crate::browser_app::{BrowserParts, Stop, Unfit};
 use crate::remote::RemotePolicy;
 use crate::tests::{answer_agent, new_thread, thread_snapshot, wait_for};
 use aere_chrome::{Body, Platform, Refusal, Source};
@@ -29,11 +29,19 @@ struct Google {
     newest: Mutex<&'static str>,
     /// Every address that was asked for.
     asked: Mutex<Vec<String>>,
-    /// Nobody gets there.
+    /// Nobody gets there, or no file arrives.
     gone: AtomicBool,
-    /// While true, no byte of a file arrives.
-    holds: Mutex<bool>,
+    breaks: AtomicBool,
+    /// While true, no byte of a file arrives, or nothing at all.
+    holds: Mutex<Holds>,
     let_go: Condvar,
+}
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Holds {
+    Nothing,
+    Files,
+    All,
 }
 
 impl Google {
@@ -42,14 +50,27 @@ impl Google {
             newest: Mutex::new(OLD),
             asked: Mutex::default(),
             gone: AtomicBool::new(false),
-            holds: Mutex::new(false),
+            breaks: AtomicBool::new(false),
+            holds: Mutex::new(Holds::Nothing),
             let_go: Condvar::new(),
         })
     }
 
     fn hold(&self, on: bool) {
-        *lock(&self.holds) = on;
+        self.holds(if on { Holds::Files } else { Holds::Nothing });
+    }
+
+    fn holds(&self, what: Holds) {
+        *lock(&self.holds) = what;
         self.let_go.notify_all();
+    }
+
+    /// Until `what` is no longer held.
+    fn wait(&self, what: Holds) {
+        let mut holds = lock(&self.holds);
+        while *holds >= what {
+            holds = self.let_go.wait(holds).unwrap();
+        }
     }
 
     fn asked(&self) -> usize {
@@ -65,11 +86,7 @@ struct Held(Arc<Google>, Cursor<Vec<u8>>);
 
 impl Read for Held {
     fn read(&mut self, some: &mut [u8]) -> std::io::Result<usize> {
-        let mut holds = lock(&self.0.holds);
-        while *holds {
-            holds = self.0.let_go.wait(holds).unwrap();
-        }
-        drop(holds);
+        self.0.wait(Holds::Files);
         self.1.read(some)
     }
 }
@@ -77,6 +94,7 @@ impl Read for Held {
 impl Source for Way {
     fn text(&self, address: &str) -> Result<String, String> {
         lock(&self.0.asked).push(address.into());
+        self.0.wait(Holds::All);
         if self.0.gone.load(Ordering::SeqCst) {
             return Err("Google can't be reached".into());
         }
@@ -85,6 +103,9 @@ impl Source for Way {
 
     fn file(&self, address: &str, _from: u64) -> Result<Body, String> {
         lock(&self.0.asked).push(address.into());
+        if self.0.breaks.load(Ordering::SeqCst) {
+            return Err("Google can't be reached".into());
+        }
         let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let runs = zip::write::SimpleFileOptions::default().unix_permissions(0o755);
         zip.start_file("chrome-linux64/chrome", runs).unwrap();
@@ -108,6 +129,13 @@ struct Lab {
     dir: tempfile::TempDir,
 }
 
+impl Drop for Lab {
+    /// A test that fails leaves no thread waiting, which others may wait for.
+    fn drop(&mut self) {
+        self.google.hold(false);
+    }
+}
+
 /// A computer without a browser.
 async fn lab() -> Lab {
     lab_with(|_| {}).await
@@ -127,7 +155,7 @@ async fn lab_with(change: impl FnOnce(&mut CoreOptions)) -> Lab {
             source: Some(Arc::new(Way(google.clone()))),
             platform: Platform::of("linux", "x86_64"),
             refused: None,
-            trial: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            trial: Arc::new(|_, _, _| Box::pin(async { Ok(()) })),
             clock: Arc::new(move || time.load(Ordering::SeqCst)),
         },
         ..Default::default()
@@ -199,9 +227,13 @@ impl Lab {
     /// What an agent hears when it wants a page. Our Chrome is a text file,
     /// so it is an error of one kind or another.
     async fn agent_opens_a_page(&self) -> ErrorBody {
+        self.agent_of_opens_a_page(&self.thread).await
+    }
+
+    async fn agent_of_opens_a_page(&self, thread: &ThreadId) -> ErrorBody {
         let url = "http://127.0.0.1:9/".into();
         let navigate = BrowserCommand::Navigate { url };
-        let call = self.core.browser_call(&self.thread, None, navigate);
+        let call = self.core.browser_call(thread, None, navigate);
         tokio::time::timeout(EVER, call).await.unwrap().unwrap_err()
     }
 
@@ -296,7 +328,7 @@ async fn one_that_does_not_run_is_said_to_and_not_kept() {
 
 fn unfit(reason: &'static str, here: bool) -> crate::browser_app::Trial {
     let reason = reason.to_owned();
-    Arc::new(move |_, _| {
+    Arc::new(move |_, _, _| {
         let reason = reason.clone();
         Box::pin(async move { Err(Unfit { reason, here }) })
     })
@@ -323,7 +355,16 @@ async fn a_computer_that_lacks_a_part_is_known_from_then_on() {
 #[tokio::test]
 async fn a_trial_that_hangs_ends_with_a_press() {
     let lab = lab_with(|opts| {
-        opts.browser.trial = Arc::new(|_, _| Box::pin(std::future::pending()));
+        opts.browser.trial = Arc::new(|_, _, stop: Arc<Stop>| {
+            Box::pin(async move {
+                stop.told().await;
+                let reason = "It was ended.".into();
+                Err(Unfit {
+                    reason,
+                    here: false,
+                })
+            })
+        });
     })
     .await;
     for action in [BrowserAppAction::Cancel, BrowserAppAction::Remove] {
@@ -343,7 +384,7 @@ async fn what_a_downloaded_browser_lacks_is_read_from_what_it_writes() {
     let program = dir.path().join("chrome");
     let try_it = async |script: &str| {
         loft_config::write_program(&program, script.as_bytes()).unwrap();
-        pages::try_browser(&program, &dir.path().join("profile"))
+        pages::try_browser(&program, &dir.path().join("profile"), &Stop::default())
             .await
             .unwrap_err()
     };
@@ -397,6 +438,41 @@ async fn a_yes_has_begun_when_it_is_answered_and_a_cancel_after_it_holds() {
     assert!(stopped.message.contains("stopped"), "{stopped:?}");
     assert!(lab.is_quiet());
     lab.google.hold(false);
+    // That was no no: the next page asks again.
+    let yes = lab.answer(DecisionKind::AllowOnce);
+    let (opened, ()) = tokio::join!(lab.agent_opens_a_page(), yes);
+    assert!(was_run(&opened), "{opened:?}");
+    assert_eq!(lab.all_cards(), 2);
+}
+
+/// Told to stop, the trial has ended its browser before it is over.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trial_that_is_stopped_ends_what_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let (program, began) = (dir.path().join("chrome"), dir.path().join("began"));
+    let script = format!(
+        "#!/bin/sh\necho $$ >'{0}.new'\nmv '{0}.new' '{0}'\nexec sleep 600\n",
+        began.display()
+    );
+    loft_config::write_program(&program, script.as_bytes()).unwrap();
+    let stop = Stop::default();
+    let profile = dir.path().join("profile");
+    let press = async {
+        while !began.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.stop();
+    };
+    let (tried, ()) = tokio::join!(pages::try_browser(&program, &profile, &stop), press);
+    assert!(!tried.unwrap_err().here);
+    let pid = std::fs::read_to_string(&began).unwrap();
+    let there = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap();
+    assert!(!there.status.success(), "it still runs");
+    assert!(!profile.exists());
 }
 
 #[tokio::test]
@@ -442,6 +518,55 @@ async fn a_press_in_the_app_answers_the_card() {
     assert!(lab.cards().is_empty());
     assert!(lab.is_quiet());
     assert_eq!(lab.google.asked(), 2);
+}
+
+/// A yes counts for every chat whose agent asks this, and for no other
+/// question that is open.
+#[tokio::test]
+async fn one_yes_answers_all_who_ask_for_a_browser_and_nothing_else() {
+    for in_the_app in [true, false] {
+        let lab = lab().await;
+        let project = lab.dir.path().join("project");
+        let other = new_thread(&lab.core, &project).await.id;
+        let third = new_thread(&lab.core, &project).await.id;
+        lab.core
+            .handle(Request::SendMessage {
+                thread_id: other.clone(),
+                text: "approve".into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+        let waits = |thread: &ThreadId| {
+            let (core, thread) = (lab.core.clone(), thread.clone());
+            async move {
+                wait_for(&core, &thread, |t, _| {
+                    t.status == ThreadStatus::WaitingApproval
+                })
+                .await;
+            }
+        };
+        waits(&other).await;
+        let person = async {
+            waits(&lab.thread).await;
+            waits(&third).await;
+            if in_the_app {
+                lab.app(BrowserAppAction::SetUp).await;
+            } else {
+                lab.answer(DecisionKind::AllowOnce).await;
+            }
+        };
+        let (one, two, ()) = tokio::join!(
+            lab.agent_opens_a_page(),
+            lab.agent_of_opens_a_page(&third),
+            person
+        );
+        assert!(was_run(&one) && was_run(&two), "{one:?} {two:?}");
+        assert_eq!(lab.google.asked(), 2);
+        let (_, _, _, requests) = thread_snapshot(&lab.core, &other);
+        let open = |r: &RuntimeRequest| r.status == RequestStatus::Open;
+        assert!(requests.len() == 1 && requests.iter().all(open));
+    }
 }
 
 /// The press answers the card; stopping it then stops it for the agent too.
@@ -602,7 +727,7 @@ async fn an_update_that_fails_waits() {
     let tried = Arc::new(AtomicUsize::new(0));
     let lab = lab_with(|opts| {
         let (works, tried) = (works.clone(), tried.clone());
-        opts.browser.trial = Arc::new(move |_, _| {
+        opts.browser.trial = Arc::new(move |_, _, _| {
             tried.fetch_add(1, Ordering::SeqCst);
             let (reason, here) = ("no".to_owned(), false);
             let works = works.load(Ordering::SeqCst);
@@ -632,18 +757,31 @@ async fn an_update_that_fails_waits() {
     lab.later(1);
     lab.google.gone.store(false, Ordering::SeqCst);
 
-    // It doesn't run here: tomorrow again, and not this one.
-    works.store(false, Ordering::SeqCst);
+    // Nor does the file arrive: the same.
+    lab.google.breaks.store(true, Ordering::SeqCst);
     lab.update().await;
-    assert_eq!(lab.google.asked(), asked + 3);
-    assert_eq!(tried.load(Ordering::SeqCst), 2);
-    stays().await;
-    lab.later(24 * HOUR - 1);
+    let asked = lab.google.asked();
+    lab.later(HOUR - 1);
     lab.core.update_browser();
     assert!(lab.is_quiet());
+    stays().await;
     lab.later(1);
+    lab.google.breaks.store(false, Ordering::SeqCst);
+
+    // It doesn't run here: tomorrow again, and after that not this one.
+    works.store(false, Ordering::SeqCst);
+    for day in 1..=2 {
+        lab.update().await;
+        assert_eq!(lab.google.asked(), asked + 2 * day);
+        assert_eq!(tried.load(Ordering::SeqCst), 1 + day);
+        stays().await;
+        lab.later(24 * HOUR - 1);
+        lab.core.update_browser();
+        assert!(lab.is_quiet());
+        lab.later(1);
+    }
     lab.update().await;
-    assert_eq!(lab.google.asked(), asked + 4, "only which is newest");
+    assert_eq!(lab.google.asked(), asked + 5, "only which is newest");
     stays().await;
 }
 
@@ -679,6 +817,37 @@ async fn an_update_ends_with_the_browser_it_is_for() {
     // And after that one can be set up again.
     lab.app(BrowserAppAction::SetUp).await;
     assert!(lab.settled().await.copy.is_some());
+}
+
+/// A server that says nothing keeps nobody from ending it, and what was
+/// under way brings nothing back.
+#[tokio::test]
+async fn taken_away_before_google_has_answered_nothing_comes_after() {
+    let lab = lab().await;
+    lab.google.holds(Holds::All);
+    lab.app(BrowserAppAction::SetUp).await;
+    lab.until(|_| lab.google.asked() == 1).await;
+    let app = lab.app(BrowserAppAction::Cancel).await;
+    assert_eq!(app, BrowserApp::default());
+    // Twice, as with two presses: the first isn't the end of the second.
+    let remove = || {
+        let core = lab.core.clone();
+        let action = BrowserAppAction::Remove;
+        tokio::spawn(async move { core.handle(Request::BrowserApp { action }).await })
+    };
+    let (one, two) = (remove(), remove());
+    // Theirs is the time now, up to where they wait.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!one.is_finished() && !two.is_finished());
+    lab.google.hold(false);
+    for removing in [one, two] {
+        let done = tokio::time::timeout(EVER, removing).await.unwrap();
+        done.unwrap().unwrap();
+    }
+    assert!(!lab.folder().exists());
+    assert_eq!(lab.google.asked(), 1, "no file");
 }
 
 /// The engine that starts next finds it, and one that ends stops fetching.

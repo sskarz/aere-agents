@@ -15,6 +15,7 @@ const SILENCE: Duration = Duration::from_secs(30);
 pub(crate) struct Google {
     proxy: Option<ureq::Proxy>,
     https_only: bool,
+    silence: Duration,
 }
 
 impl Google {
@@ -22,18 +23,27 @@ impl Google {
         Self {
             proxy: ureq::Proxy::try_from_env(),
             https_only: true,
+            silence: SILENCE,
         }
     }
 
-    fn get(&self, address: &str, from: u64) -> Result<Response<ureq::Body>, String> {
+    /// `within`: how long all of it may take.
+    fn get(
+        &self,
+        address: &str,
+        from: u64,
+        within: Option<Duration>,
+    ) -> Result<Response<ureq::Body>, String> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .tls_config(crate::http::tls())
             .proxy(self.proxy.clone())
             .https_only(self.https_only)
             .max_redirects(0)
-            .timeout_connect(Some(SILENCE))
-            .timeout_recv_response(Some(SILENCE))
-            .timeout_per_read(Some(SILENCE))
+            .http_status_as_error(false)
+            .timeout_global(within)
+            .timeout_connect(Some(self.silence))
+            .timeout_recv_response(Some(self.silence))
+            .timeout_per_read(Some(self.silence))
             .user_agent("agentloft")
             .build()
             .into();
@@ -47,10 +57,12 @@ impl Google {
         let answer = request.call().map_err(|err| plainly(&err))?;
         match answer.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(answer),
-            other => Err(format!("the server answered {}", other.as_u16())),
+            other => Err(format!("Google answered {}", other.as_u16())),
         }
     }
 }
+
+const NOT_SAFE: &str = "the connection to Google isn't a safe one";
 
 /// In our words: whoever answers in Google's place would else write part of
 /// what the person and the agent read (the names in a certificate).
@@ -64,16 +76,20 @@ fn plainly(err: &ureq::Error) -> String {
             "Google can't be reached"
         }
         ureq::Error::RequireHttpsOnly(_) => "the address isn't an encrypted one",
-        ureq::Error::Http(_) | ureq::Error::Protocol(_) => "Google's answer made no sense",
-        // Each system's library for encryption has a kind of its own.
-        _ => "the connection to Google isn't a safe one",
+        ureq::Error::Io(_) | ureq::Error::Tls(_) => NOT_SAFE,
+        #[cfg(not(any(target_os = "macos", windows)))]
+        ureq::Error::Rustls(_) => NOT_SAFE,
+        #[cfg(any(target_os = "macos", windows))]
+        ureq::Error::NativeTls(_) => NOT_SAFE,
+        _ => "Google's answer made no sense",
     }
     .to_owned()
 }
 
 impl Source for Google {
     fn text(&self, address: &str) -> Result<String, String> {
-        let body = self.get(address, 0)?.into_body().into_reader();
+        let answer = self.get(address, 0, Some(self.silence))?;
+        let body = answer.into_body().into_reader();
         crate::http::limited(body, SHORT).map_err(|err| {
             tracing::debug!(%err, "Google's answer broke off");
             "the connection broke off".to_owned()
@@ -81,7 +97,7 @@ impl Source for Google {
     }
 
     fn file(&self, address: &str, from: u64) -> Result<Body, String> {
-        let answer = self.get(address, from)?;
+        let answer = self.get(address, from, None)?;
         let says = |name| {
             answer
                 .headers()
@@ -137,6 +153,7 @@ mod tests {
         Google {
             proxy: None,
             https_only: false,
+            ..Google::new()
         }
     }
 
@@ -230,13 +247,46 @@ mod tests {
         let (address, _asked) = server("get-chrome.example\r\n\r\n".into());
         let said = here().text(&address).unwrap_err();
         assert!(!said.contains("example"), "{said}");
-        // A server that ended: nobody listens there any more.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/", listener.local_addr().unwrap());
-        drop(listener);
+        for (answer, says) in [("404 Not Found", "404"), ("503 Busy", "503")] {
+            let (address, _asked) =
+                server(format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\n\r\n"));
+            let said = here().file(&address, 0).err().unwrap();
+            assert_eq!(said, format!("Google answered {says}"));
+        }
+        // A port that is taken, where nobody listens.
+        let taken = tokio::net::TcpSocket::new_v4().unwrap();
+        taken.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = format!("http://{}/", taken.local_addr().unwrap());
         assert_eq!(
             here().text(&address).unwrap_err(),
             "Google can't be reached"
         );
+    }
+
+    /// Whoever takes the browser away waits for what is under way.
+    #[test]
+    fn a_server_that_falls_silent_is_left() {
+        let (say_done, done) = mpsc::channel::<()>();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n1.");
+                open.push(stream);
+            }
+            // Until the test is over, or has failed.
+            let _ = done.recv();
+        });
+        let google = Google {
+            silence: Duration::from_millis(300),
+            ..here()
+        };
+        assert!(google.text(&address).is_err());
+        let mut body = google.file(&address, 0).unwrap();
+        assert!(body.bytes.read_to_end(&mut Vec::new()).is_err());
+        drop(say_done);
+        server.join().unwrap();
     }
 }

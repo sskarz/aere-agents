@@ -434,7 +434,11 @@ fn what_arrives_wrong_is_never_a_browser() {
         ("not a zip file", b"<html>Sorry</html>".to_vec(), vec![]),
         ("nothing", Vec::new(), vec![]),
         ("longer than said", whole.clone(), too_much),
-        ("far too long", whole.clone(), vec![Answer::Long(u64::MAX)]),
+        (
+            "more than a gigabyte",
+            whole.clone(),
+            vec![Answer::Long((1 << 30) + 1)],
+        ),
         (
             "no browser in it",
             zip(&[("chrome-linux64/a", b"")]),
@@ -696,7 +700,9 @@ fn an_update_takes_over_and_the_old_one_goes_when_nobody_uses_it() {
     let old = computer.set_up(OLD, &google).unwrap();
     let new = computer.set_up(NEW, &google).unwrap();
     assert_eq!(computer.copies.current(), Some(new.clone()));
-    // A browser of it still runs.
+    // A browser of it still runs, and the newer one is there to stay.
+    computer.copies.tidy(std::slice::from_ref(&old.program));
+    assert_eq!(computer.names(), [OLD, NEW]);
     computer
         .copies
         .tidy(&[old.program.clone(), new.program.clone()]);
@@ -727,22 +733,38 @@ fn where_there_is_none_nothing_is_updated() {
     assert!(computer.is_there(NEW));
 }
 
-/// It isn't fetched every day anew.
+/// The next look goes on with it, and it isn't held against that version.
 #[test]
-fn a_newer_one_that_does_not_start_here_is_tried_once() {
+fn an_update_that_breaks_off_is_gone_on_with() {
+    let computer = Computer::new();
+    computer.set_up(OLD, &Google::with(chrome(), &[])).unwrap();
+    let google = Google::with(chrome(), &[Answer::Breaks(1000), Answer::Breaks(0)]);
+    let failed = computer.update(NEW, &google);
+    assert!(matches!(failed, Err(Error::Unreachable(_))), "{failed:?}");
+    assert!(computer.is_there(OLD));
+    computer.update(NEW, &google).unwrap().unwrap();
+    assert!(computer.is_there(NEW));
+    assert_eq!(google.from(), [0, 1000, 1000]);
+}
+
+/// It isn't fetched every day anew. Once may have been the computer.
+#[test]
+fn a_newer_one_that_does_not_start_here_is_tried_twice() {
     let computer = Computer::new();
     let google = Google::with(chrome(), &[]);
     computer.set_up(OLD, &google).unwrap();
     *computer.runs.borrow_mut() = Err("no".into());
-    let failed = computer.update(NEW, &google);
-    assert!(matches!(failed, Err(Error::DoesNotStart(_))), "{failed:?}");
-    assert!(computer.is_there(OLD));
+    for _ in 0..2 {
+        let failed = computer.update(NEW, &google);
+        assert!(matches!(failed, Err(Error::DoesNotStart(_))), "{failed:?}");
+        assert!(computer.is_there(OLD));
+    }
     assert_eq!(computer.update(NEW, &google).unwrap(), None);
-    assert_eq!(google.from(), [0, 0]);
+    assert_eq!(google.from(), [0, 0, 0]);
     // The one after it may.
     *computer.runs.borrow_mut() = Ok(());
     computer.update("161.0.0.0", &google).unwrap().unwrap();
-    assert_eq!(google.from(), [0, 0, 0]);
+    assert_eq!(google.from(), [0; 4]);
 }
 
 #[test]
@@ -759,6 +781,59 @@ fn taken_away_nothing_is_left() {
     computer.copies.looked(5);
     computer.copies.remove().unwrap();
     assert_eq!(computer.copies.current(), None);
+    assert!(!computer.path("").exists());
+}
+
+/// Who clears away or takes away while one is being set up waits for it.
+#[test]
+fn nobody_deletes_what_is_being_set_up() {
+    type Delete = fn(&Copies);
+    let clear: Delete = Copies::clear;
+    let remove: Delete = |copies| copies.remove().unwrap();
+    for (delete, stays) in [(clear, true), (remove, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let copies = Copies::new(dir.path().join("chrome"), linux());
+        std::thread::scope(|scope| {
+            let job = Job {
+                source: &Google::with(chrome(), &[]),
+                stop: &AtomicBool::new(false),
+                heard: &|_| {},
+                start: &|program, _| {
+                    let (say, done) = std::sync::mpsc::channel();
+                    let copies = &copies;
+                    scope.spawn(move || {
+                        delete(copies);
+                        let _ = say.send(());
+                    });
+                    // Time for one that doesn't wait to do its harm.
+                    let early = done.recv_timeout(std::time::Duration::from_millis(200));
+                    assert!(early.is_err() && program.exists());
+                    Ok(())
+                },
+            };
+            let copy = copies.set_up(version(OLD), &job).unwrap();
+            assert_eq!(copy.version, version(OLD));
+        });
+        assert_eq!(copies.current().is_some(), stays);
+    }
+}
+
+/// Windows deletes no file that is open: what is left then counts as none.
+#[cfg(windows)]
+#[test]
+fn one_that_can_not_all_be_deleted_is_no_browser() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let computer = Computer::new();
+    computer.set_up(OLD, &Google::with(chrome(), &[])).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(computer.path(OLD).join(LINUX).join("resources.pak"))
+        .unwrap();
+    computer.copies.remove().unwrap_err();
+    assert_eq!(computer.copies.current(), None);
+    drop(held);
+    computer.copies.remove().unwrap();
     assert!(!computer.path("").exists());
 }
 

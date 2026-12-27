@@ -236,7 +236,7 @@ pub struct CoreOptions {
 }
 
 pub use agent_updates::Fetcher;
-pub use browser_app::{BrowserParts, Trial, Unfit};
+pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 pub use pages::Installed;
 pub use usage::PriceFetcher;
 
@@ -1936,12 +1936,16 @@ impl Core {
                 reply: answer,
             } => {
                 // First, so that who asks next how far it is hears it.
-                if decision == loft_protocol::DecisionKind::AllowOnce
-                    && self.asks_for_a_browser(&thread_id, &request_id)?
-                {
+                let sets_up = decision == loft_protocol::DecisionKind::AllowOnce
+                    && self.asks_for_a_browser(&thread_id, &request_id)?;
+                if sets_up {
                     self.begin_browser();
                 }
-                self.respond(&thread_id, request_id, decision, answer).await
+                let done = self.respond(&thread_id, request_id, decision, answer).await;
+                if sets_up {
+                    self.answer_browser_cards().await;
+                }
+                done
             }
             Request::SetPermissionMode { thread_id, mode } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SetPermissionMode {

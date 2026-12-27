@@ -47,7 +47,7 @@ pub fn installed_browsers() -> Vec<PathBuf> {
 }
 
 use crate::BusMsg;
-use crate::browser_app::Unfit;
+use crate::browser_app::{Stop, Unfit};
 use base64::Engine as _;
 use cdp::{Cdp, Event};
 use loft_protocol::{
@@ -104,6 +104,8 @@ const PROFILE_TRIES: u32 = 50;
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// A browser that didn't start gets a second try after this.
 const START_AGAIN: Duration = Duration::from_millis(500);
+/// If it said so within this.
+const AT_ONCE: Duration = Duration::from_secs(5);
 const PROFILE_AGAIN: Duration = Duration::from_millis(100);
 /// How long a browser may take until it first answers. A new one on a slow
 /// disk, looked through by a virus scanner, takes its time.
@@ -480,8 +482,9 @@ async fn delete_profile(profile: &Path) {
 }
 
 /// Whether `program`, a Chrome that was downloaded, runs here and has working
-/// pages. What it writes goes to `profile`, which is thrown away.
-pub async fn try_browser(program: &Path, profile: &Path) -> Result<(), Unfit> {
+/// pages. What it writes goes to `profile`, which is thrown away. Told to
+/// stop, it ends the browser before it returns.
+pub async fn try_browser(program: &Path, profile: &Path, stop: &Stop) -> Result<(), Unfit> {
     let unfit = |err: String| {
         tracing::warn!(%err, "a downloaded browser doesn't start");
         Unfit {
@@ -498,7 +501,7 @@ pub async fn try_browser(program: &Path, profile: &Path) -> Result<(), Unfit> {
     #[cfg(not(target_os = "linux"))]
     let complains_to = std::process::Stdio::null();
     let (cdp, _events) = Cdp::launch_to(program, &args, complains_to).map_err(unfit)?;
-    let tried = async {
+    let trying = async {
         answers(&cdp).await?;
         let created = cdp
             .send("Target.createTarget", json!({ "url": "about:blank" }), None)
@@ -512,8 +515,11 @@ pub async fn try_browser(program: &Path, profile: &Path) -> Result<(), Unfit> {
             Some(data) if !data.is_empty() => Ok(()),
             _ => Err("its pages aren't drawn".to_owned()),
         }
-    }
-    .await;
+    };
+    let (tried, stopped) = tokio::select! {
+        tried = trying => (tried, false),
+        () = stop.told() => (Err("stopped".to_owned()), true),
+    };
     // Asked first: one that is killed leaves files in the temporary folder.
     let close = cdp.send_within("Browser.close", json!({}), None, CLOSE_TIMEOUT);
     let _ = close.await;
@@ -522,6 +528,9 @@ pub async fn try_browser(program: &Path, profile: &Path) -> Result<(), Unfit> {
     let Err(reason) = tried else {
         return Ok(());
     };
+    if stopped {
+        return Err(unfit(reason));
+    }
     // Said better by what it wrote, if that tells.
     #[cfg(target_os = "linux")]
     if let Some(reason) = complaints.why().await {
@@ -679,15 +688,21 @@ impl Pages {
         let mut failed: Vec<(&PathBuf, String)> = Vec::new();
         for program in &choice.programs {
             let start = || Browser::start(program, profile, kept_from, bus.clone());
+            let began = Instant::now();
             let mut started = start().await;
-            if matches!(started, Err(NotStarted::Program(_))) && !self.programs.is_broken(program) {
-                // It may only be in the middle of an update of its own.
+            if matches!(started, Err(NotStarted::Program(_)))
+                && began.elapsed() < AT_ONCE
+                && !self.programs.is_broken(program)
+            {
+                // It may only be in the middle of an update of its own. One
+                // that hangs isn't, and everybody's pages wait for this.
                 tokio::time::sleep(START_AGAIN).await;
                 started = start().await;
             }
             match started {
                 Ok(browser) => {
-                    for (program, _) in failed {
+                    // A copy goes on counting: it is set up again if need be.
+                    for (program, _) in failed.iter().filter(|(p, _)| !is_copy(p)) {
                         self.programs.broke(program);
                     }
                     self.programs.works(program);

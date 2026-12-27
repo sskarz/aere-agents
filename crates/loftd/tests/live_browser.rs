@@ -14,7 +14,7 @@ use loft_protocol::*;
 use std::io::{Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A stable version from before today's.
 const OLDER: &str = "158.0.8127.107";
@@ -398,13 +398,21 @@ async fn live_a_page_gets_no_microphone() {
     let mut page = lab.page.clone();
     page.push_str("microphone");
     let page = lab.open_at(page).await.unwrap();
-    // Long enough for a yes that nobody gave.
-    let mut title = String::new();
-    for _ in 0..50 {
+    // Refused, or never answered: five seconds are long enough for a yes
+    // that nobody gave.
+    let mut asked_since = None;
+    let title = loop {
+        let title = lab.title(&page).await;
+        if title == "it asks" {
+            let since = asked_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(5) {
+                break title;
+            }
+        } else if title != "not run" {
+            break title;
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
-        title = lab.title(&page).await;
-        assert_ne!(title, "it listens");
-    }
+    };
     println!("the page: {title}");
     assert!(title == "it asks" || title == "NotAllowedError", "{title}");
     lab.core.shutdown().await;
