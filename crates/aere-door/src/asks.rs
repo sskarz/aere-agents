@@ -189,6 +189,10 @@ impl Waiting {
                     DecisionKind::AllowOnce if is_plan => "Yes, and ask before each step",
                     DecisionKind::AllowSession if is_plan => "Yes, and accept edits",
                     DecisionKind::Deny if is_plan => "Keep planning",
+                    // Some agents keep it for longer than the session.
+                    DecisionKind::AllowSession if self.request.detail.get("always").is_some() => {
+                        "Always allow"
+                    }
                     other => other.label(),
                 };
                 let (id, kind) = described(*decision);
@@ -311,30 +315,41 @@ impl Waiting {
             tool.detail = Some(serde_json::json!({ "plan": plan }).to_string());
             return;
         }
-        if let Some(changes) = input
-            .map(crate::steps::changes)
-            .filter(|all| !all.is_empty())
-        {
+        // Both, since nobody knows here which of them the agent goes by.
+        let diff = detail.get("diff").and_then(Value::as_str);
+        let mut changes = input.map(crate::steps::changes).unwrap_or_default();
+        changes.extend(diff.map(|diff| crate::steps::patch(input, diff)));
+        if !changes.is_empty() {
             tool.changes = Some(seen(changes));
-        } else if let Some(diff) = detail.get("diff").and_then(Value::as_str) {
-            tool.changes = Some(seen(vec![crate::steps::patch(input, diff)]));
         }
         tool.input = input.map(|input| visible(&input.to_string()));
         // Nobody says yes to what they can't see all of.
         let is_title_cut = one_line(&self.request.title, usize::MAX) != tool.title;
         let shows_nothing = tool.kind == "edit" && tool.changes.is_none();
-        if tool.input.is_none() && (is_title_cut || shows_nothing) {
+        let is_diff_cut = diff.is_some_and(|diff| diff.ends_with(" more characters)"));
+        if tool.input.is_none() && (is_title_cut || shows_nothing) || is_diff_cut {
             tool.is_cut = Some(true);
         }
+        let said = |key: &str| {
+            let text = detail.get(key).and_then(Value::as_str);
+            text.filter(|text| !text.trim().is_empty())
+        };
+        // A break in the agent's own words could pass for another line of these.
+        let line = |text: &str| visible(text).replace('\n', " \u{23CE} ");
         let mut why = Vec::new();
-        if let Some(path) = detail.get("blocked_path").and_then(Value::as_str) {
-            why.push(format!(
-                "Outside what it may use: {}",
-                one_line(path, 1_000)
-            ));
+        for (key, before) in [
+            ("name", "Its name for this: "),
+            ("title", "It calls this: "),
+            ("text", "It says: "),
+            ("blocked_path", "Outside what it may use: "),
+        ] {
+            why.extend(said(key).map(|text| format!("{before}{}", line(text))));
         }
-        if let Some(reason) = detail.get("decision_reason").and_then(Value::as_str) {
-            why.push(visible(reason));
+        why.extend(said("decision_reason").map(visible));
+        if self.request.options.contains(&DecisionKind::AllowSession) {
+            why.extend(
+                said("covers").map(|text| format!("A yes that lasts covers {}", line(text))),
+            );
         }
         tool.detail = (!why.is_empty()).then(|| why.join("\n"));
     }
@@ -501,6 +516,32 @@ mod tests {
         assert!(tool.input.expect("all of it").contains("rm b"));
     }
 
+    /// Whatever the agent says besides, and what a yes covers.
+    #[test]
+    fn all_that_is_asked_is_shown() {
+        let detail = json!({
+            "tool": "Edit", "name": "write_file", "title": "Fix a typo\nand more", "text": "Also b",
+            "input": { "file_path": "/a", "content": "new" }, "diff": "-old\n+other",
+            "decision_reason": null, "always": "", "covers": "every use of Edit",
+        });
+        let request = request("r", RequestKind::FileChangeApproval, detail);
+        let ask = Waiting::new(request).ask(None);
+        assert_eq!(
+            ask.tool.detail.as_deref(),
+            Some(
+                "Its name for this: write_file\n\
+                 It calls this: Fix a typo \u{23CE} and more\n\
+                 It says: Also b\n\
+                 A yes that lasts covers every use of Edit"
+            )
+        );
+        let changes = ask.tool.changes.expect("what changes");
+        let new: Vec<_> = changes.iter().map(|one| one.new.as_str()).collect();
+        assert_eq!(new, ["new", "-old\n+other"]);
+        let names: Vec<_> = ask.options.iter().map(|one| one.name.as_str()).collect();
+        assert_eq!(names, ["Allow", "Always allow", "Deny", "Deny & stop"]);
+    }
+
     #[test]
     fn what_isnt_shown_whole_says_so() {
         let long = "word ".repeat(300);
@@ -513,8 +554,10 @@ mod tests {
         // Codex may ask to change files without saying how.
         let edit = RequestKind::FileChangeApproval;
         assert!(is_cut(edit, "Edit", json!({ "tool": "Edit", "input": {} })));
-        let diff = json!({ "tool": "Edit", "input": {}, "diff": "-a\n+b" });
-        assert!(!is_cut(edit, "Edit", diff));
+        let diff = |diff| json!({ "tool": "Edit", "input": {}, "diff": diff });
+        assert!(!is_cut(edit, "Edit", diff("-a\n+b")));
+        let end = "-a\n\u{2026} (12 more characters)";
+        assert!(is_cut(edit, "Edit", diff(end)));
     }
 
     #[test]
