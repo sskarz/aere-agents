@@ -825,7 +825,6 @@ impl Running {
                 self.boxes.insert(conn, to);
                 let (near, far) = (self.on_network.borrow().clone(), self.tailscale());
                 there.routes.extend(finder::ways(&there.sign, &near, &far));
-                there.routes.extend(self.lines.tried.found(&there.sign));
                 let (lines, is_over) = (self.lines.clone(), self.is_over.subscribe());
                 self.links.spawn(net::reach(there, seat, lines, is_over));
             }

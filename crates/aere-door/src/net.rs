@@ -1,7 +1,7 @@
 //! The lines of machines that come without SSH: the port they come to, and one task for each.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,6 +34,8 @@ const DIAL_TIME: Duration = Duration::from_secs(20);
 const CONNECT_TIME: Duration = Duration::from_secs(8);
 /// It has to say who it is by then too.
 const MEET_TIME: Duration = Duration::from_secs(12);
+/// Where it is likely to be is tried that much sooner than elsewhere.
+const HEAD_START: Duration = Duration::from_millis(700);
 /// A name may lead to many addresses.
 const MAX_OF_NAME: usize = 4;
 /// Or who doesn't even say that it arrived.
@@ -302,6 +304,9 @@ pub(crate) async fn reach(
 }
 
 /// The first where it answers.
+///
+/// While its key isn't known, anybody near may say first that they are it. So where it proved itself before goes first, and where it was
+/// looked for in vain comes last.
 async fn dial(
     goal: &There,
     tried: &Tried,
@@ -311,10 +316,13 @@ async fn dial(
         tried.doubt(&goal.sign, *there);
     }
     let mut tries = JoinSet::new();
-    for (address, port) in places(&goal.routes) {
+    for ((address, port), waits) in all_places(goal, tried) {
         let (goal, tried) = (goal.clone(), tried.clone());
         let is_this_machine = is_this_machine.clone();
         tries.spawn(async move {
+            if waits {
+                tokio::time::sleep(HEAD_START).await;
+            }
             let found = tokio::net::lookup_host((address, port)).await.ok()?;
             for there in found.take(MAX_OF_NAME) {
                 // Another machine said where it is: that is never here.
@@ -341,6 +349,29 @@ async fn dial(
         }
     }
     None
+}
+
+/// Also where it proved itself before. Whether each waits until the likely ones were asked.
+fn all_places(goal: &There, tried: &Tried) -> BTreeMap<(String, u16), bool> {
+    let found = tried.found(&goal.sign);
+    let found: BTreeSet<_> = found
+        .iter()
+        .map(|it| (it.ip().to_string(), it.port()))
+        .collect();
+    let mut all = places(&goal.routes);
+    all.extend(found.iter().cloned());
+    let waits = |place: &(String, u16)| {
+        let route = Route {
+            addresses: vec![place.0.clone()],
+            port: place.1,
+        };
+        goal.host.is_none()
+            && match found.is_empty() {
+                true => tried.is_doubted(&goal.sign, &route, Instant::now()),
+                false => !found.contains(place),
+            }
+    };
+    all.into_iter().map(|it| (it.clone(), waits(&it))).collect()
 }
 
 /// Only numbers, and names of Tailscale's: any other would be looked up who knows where.
@@ -693,6 +724,38 @@ mod tests {
         }
     }
 
+    /// The one where it was before is asked first, also where nobody names it any more, and one that was tried in vain last.
+    #[test]
+    fn the_likely_places_are_tried_first() {
+        let sign = sign_of(Identity::new().id());
+        let there = |n: u8| SocketAddr::from(([192, 0, 2, n], 47_370));
+        let goal = |host: Option<&str>| There {
+            routes: vec![Route {
+                addresses: [1, 2].map(|n| there(n).ip().to_string()).into(),
+                port: 47_370,
+            }],
+            sign: sign.clone(),
+            host: host.map(str::to_owned),
+            is_to_connect: true,
+            passed_over: Vec::new(),
+        };
+        let tried = Tried::default();
+        let waits = |host| {
+            let all = all_places(&goal(host), &tried).into_iter();
+            all.map(|((address, _), waits)| (address, waits))
+                .collect::<Vec<_>>()
+        };
+        let is = |n: u8, waits| (there(n).ip().to_string(), waits);
+        assert_eq!(waits(None), [is(1, false), is(2, false)]);
+        tried.doubt(&sign, there(1));
+        assert_eq!(waits(None), [is(1, true), is(2, false)]);
+        tried.is_it(&sign, there(3));
+        assert_eq!(waits(None), [is(1, true), is(2, true), is(3, false)]);
+        // Each has to prove at once that it is this one.
+        let all = [is(1, false), is(2, false), is(3, false)];
+        assert_eq!(waits(Some("its key")), all);
+    }
+
     /// Whoever answers there has to prove that it is the one that is known, before this machine says who it is. Where its key isn't known
     /// yet, what it answers proves nothing.
     #[tokio::test]
@@ -749,9 +812,12 @@ mod tests {
             let both = async { tokio::join!(dial, answer) };
             let both = tokio::time::timeout(Duration::from_secs(60), both).await;
             assert_eq!(both.expect("in time"), (is_met.then_some(there), None));
-            assert_eq!(tried.is_doubted(&goal.sign, &route), !is_met);
-            assert!(!tried.is_doubted(&goal.sign, &silent));
-            let found = (is_known && is_met).then_some(route);
+            assert_eq!(
+                tried.is_doubted(&goal.sign, &route, Instant::now()),
+                !is_met
+            );
+            assert!(!tried.is_doubted(&goal.sign, &silent, Instant::now()));
+            let found = (is_known && is_met).then_some(there);
             assert_eq!(tried.found(&goal.sign), Vec::from_iter(found));
         }
     }

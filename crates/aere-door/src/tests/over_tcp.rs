@@ -851,11 +851,8 @@ async fn one_that_the_network_knows_is_offered_connected_and_found_again() {
 
     // Others say now that they are it. It proved where it is.
     let liar = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
-    let port = liar
-        .expect("a port")
-        .local_addr()
-        .expect("an address")
-        .port();
+    let liar = liar.expect("a port");
+    let port = liar.local_addr().expect("an address").port();
     let mut lies = other.clone();
     lies.route.port = port;
     lies.about = Some(("Elsewhere".into(), "linux".into()));
