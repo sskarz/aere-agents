@@ -28,6 +28,7 @@ jobs:
   macos:
     name: macOS (full workspace)
     runs-on: macos-15
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
@@ -71,6 +72,7 @@ jobs:
   linux-headless:
     name: Linux (headless crates)
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
@@ -87,6 +89,7 @@ jobs:
   linux-app:
     name: Linux (app and daemon)
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: System libraries (GPUI)
@@ -122,6 +125,7 @@ jobs:
   windows:
     name: Windows (app and daemon)
     runs-on: windows-2022
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
@@ -159,6 +163,7 @@ jobs:
   web:
     name: Web client (wasm32)
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: ./.github/actions/rust-toolchain
@@ -200,6 +205,7 @@ jobs:
   workspace-hack:
     name: Dependency features (workspace-hack)
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install toolchain (rust-toolchain.toml)
