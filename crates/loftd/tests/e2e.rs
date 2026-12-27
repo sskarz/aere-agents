@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! End to end: real daemon on its real socket (a named pipe on Windows), driven through
 //! `loft-client`, with the scripted fake harness (PLAN M0 criterion 10).
 
@@ -27,9 +28,19 @@ async fn start(paths: &Paths) -> Daemon {
 }
 
 async fn connect(paths: &Paths) -> (Client, UnboundedReceiver<ClientEvent>) {
-    Client::connect(&paths.socket_file(), ClientKind::Test, "test")
+    Client::connect(paths, ClientKind::Test, "test")
         .await
         .unwrap()
+}
+
+/// A connection that has said, with the app's key, that it is the app.
+async fn known(paths: &Paths) -> loft_client::local::ClientStream {
+    let mut stream = loft_client::local::connect(&paths.socket_file())
+        .await
+        .unwrap();
+    let key = loft_client::key::read(paths).unwrap();
+    loft_client::key::send(&mut stream, &key).await.unwrap();
+    stream
 }
 
 async fn next(rx: &mut UnboundedReceiver<ClientEvent>) -> ClientEvent {
@@ -195,9 +206,7 @@ async fn incompatible_protocol_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path().join("home"));
     let daemon = start(&paths).await;
-    let stream = loft_client::local::connect(&paths.socket_file())
-        .await
-        .unwrap();
+    let stream = known(&paths).await;
     let mut framed =
         tokio_util::codec::Framed::new(stream, tokio_util::codec::LengthDelimitedCodec::new());
     let hello = ClientMsg::Hello(Hello {
@@ -228,9 +237,7 @@ async fn unknown_requests_are_answered_and_upgrade_waits_for_idle() {
     std::fs::create_dir_all(&project_dir).unwrap();
     let daemon = start(&paths).await;
 
-    let stream = loft_client::local::connect(&paths.socket_file())
-        .await
-        .unwrap();
+    let stream = known(&paths).await;
     let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
     let send = |v: serde_json::Value| bytes::Bytes::from(serde_json::to_vec(&v).unwrap());
     framed

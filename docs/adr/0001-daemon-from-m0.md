@@ -19,6 +19,7 @@ The product owner wants agents to keep running when the UI quits, crashes, or up
   - git operations.
 - The GPUI app **`agentloft`** is a client. It talks to the daemon over a Unix domain socket at `~/.agentloft/run/agentloftd.sock`:
   - The socket's directory is mode 0700, and the peer UID is checked.
+  - Aere Agents: the first message is a key that says who is calling, the app or a thread's agent (`docs/who-may.md`).
   - Messages are length-delimited JSON frames.
   - The protocol is versioned through a `Hello`/`Welcome` handshake.
   - It carries commands, queries, subscriptions with `after_seq` replay, and ephemeral deltas.

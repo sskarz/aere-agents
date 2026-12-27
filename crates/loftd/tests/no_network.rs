@@ -114,7 +114,7 @@ impl Engine {
         let mut child = command.spawn().unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         let (client, events) = loop {
-            match Client::connect(&paths.socket_file(), ClientKind::Test, "test").await {
+            match Client::connect(&paths, ClientKind::Test, "test").await {
                 Ok(connected) => break connected,
                 Err(err) => {
                     let ended = child.try_wait().unwrap();

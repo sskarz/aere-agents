@@ -7,7 +7,7 @@
 //! rules (a non-loopback address without TLS) leaves it off with the reason
 //! in [`Web::status`].
 
-mod auth;
+pub(crate) mod auth;
 mod bundle;
 mod http;
 mod ws;
@@ -158,6 +158,7 @@ impl Web {
         if let Some(old) = old {
             let _ = old.stop.send(true);
             let _ = old.task.await;
+            self.inner.core.keep_pages_from_nothing();
             tracing::info!(addr = %old.addr, "web access: stopped");
         }
         let try_again = matches!(wanted, Some(Ok(_)));
@@ -184,11 +185,6 @@ impl Web {
             Some((cert, key)) => Some(load_tls(cert, key)?),
             None => None,
         };
-        // The pairing token exists (0600) before anything can ask for it.
-        self.inner
-            .auth
-            .token()
-            .context("create the pairing token")?;
         let listener = TcpListener::bind(plan.addr).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
                 anyhow::anyhow!("port {} is already in use", plan.addr.port())
@@ -197,6 +193,12 @@ impl Web {
             }
         })?;
         let addr = listener.local_addr()?;
+        // Before anyone is served: it is for the person's browsers, not for
+        // the pages agents drive on this computer.
+        self.inner
+            .core
+            .keep_pages_from(addr.port(), &plan.allowed_hosts)
+            .await;
         let plan = Arc::new(plan);
         if plan.insecure_remote {
             tracing::warn!(%addr, "web access: plain HTTP on a non-loopback address (allow_insecure_remote)");

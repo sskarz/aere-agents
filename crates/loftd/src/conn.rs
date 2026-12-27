@@ -2,17 +2,20 @@
 //! One client connection: handshake, requests, subscriptions.
 //!
 //! The same loop serves both transports: the Unix socket (length-prefixed
-//! frames, a local client that may do everything) and the web listener's
-//! WebSocket (one frame per message, a remote session held to
-//! `loft_core::RemotePolicy`).
+//! frames) and the web listener's WebSocket (one frame per message, a remote
+//! session held to `loft_core::RemotePolicy`). On the socket the first
+//! message is a key that says who is calling (`docs/who-may.md`): the
+//! person's own program, which may do everything, or a thread's agent, held
+//! to `Core::handle_agent`. Without a good one nothing else is read.
 
 use bytes::Bytes;
 use futures::stream::SplitSink;
 use futures::{SinkExt as _, Stream, StreamExt as _};
-use loft_core::{BusMsg, Core, RemotePolicy};
+use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
 use loft_protocol::{
-    ClientMsg, ErrorBody, ErrorCode, MAX_FRAME_LEN, PROTOCOL_VERSION, PageButton, PageInput,
-    PageMouse, RemoteAccess, Request, Response, ServerMsg, Snapshot, Topic, Welcome,
+    ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PROTOCOL_VERSION,
+    PageButton, PageInput, PageMouse, RemoteAccess, Request, Response, SecretString, ServerMsg,
+    Snapshot, Topic, Welcome,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -32,14 +35,19 @@ pub(crate) struct Hub {
 /// Who is on the other end.
 #[derive(Debug, Clone)]
 pub(crate) enum Peer {
-    /// The Unix socket: the user who owns the data home.
-    Local,
+    /// The socket, with the app's key: the person who owns the data home.
+    App,
+    /// The socket, with an agent's key: that agent, while its session lasts.
+    Agent(AgentPass),
     /// A browser signed in to web access.
     Remote {
         session: String,
         policy: RemotePolicy,
     },
 }
+
+/// How long somebody has to say who they are.
+const KEY_TIME: Duration = Duration::from_secs(10);
 
 /// Requests one remote session may have running at once.
 const MAX_REMOTE_IN_FLIGHT: usize = 64;
@@ -132,13 +140,38 @@ fn msg_kind(msg: &ServerMsg) -> &'static str {
 }
 
 /// Serve a local client on the daemon's socket (`loft_client::local`).
-pub(crate) async fn serve_local(stream: loft_client::local::ServerStream, hub: Hub) {
-    let (mut sink, source): (SplitSink<_, Bytes>, _) = Framed::new(stream, codec()).split();
+/// `app_key` is what the person's own programs show.
+pub(crate) async fn serve_local(
+    stream: loft_client::local::ServerStream,
+    hub: Hub,
+    app_key: Arc<SecretString>,
+) {
+    let mut codec = codec();
+    codec.set_max_frame_length(loft_client::key::MAX_KEY_FRAME_LEN);
+    let mut framed = Framed::new(stream, codec);
+    let peer = first_message(&mut framed, KEY_TIME)
+        .await
+        .and_then(|frame| who(&frame, &app_key, &hub.core));
+    let Some(peer) = peer else {
+        tracing::warn!("refused a program that didn't say who it is, or not truly");
+        refuse(framed).await;
+        return;
+    };
+    let agent = match &peer {
+        Peer::Agent(agent) => Some(agent.clone()),
+        _ => None,
+    };
+    let longest = match agent {
+        Some(_) => MAX_AGENT_FRAME_LEN,
+        None => MAX_FRAME_LEN,
+    };
+    framed.codec_mut().set_max_frame_length(longest);
+    let (mut sink, source): (SplitSink<_, Bytes>, _) = framed.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
 
     let mut writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            let bytes = match encode(&msg) {
+            let bytes = match encode_within(&msg, longest) {
                 Encoded::Ready(bytes) => bytes,
                 Encoded::Skip => continue,
                 Encoded::TooBig => return,
@@ -154,9 +187,16 @@ pub(crate) async fn serve_local(stream: loft_client::local::ServerStream, hub: H
         .take_while(|frame| futures::future::ready(frame.is_ok()))
         .filter_map(|frame| futures::future::ready(frame.ok().map(|f| f.freeze())));
     tokio::select! {
-        () = run(frames, out_tx, hub, Peer::Local) => {
+        () = run(frames, out_tx, hub, peer) => {
             let _ = (&mut writer).await;
         }
+        // Its session is over, so nothing that is left of it is heard.
+        () = async {
+            match &agent {
+                Some(agent) => agent.over().await,
+                None => std::future::pending().await,
+            }
+        } => writer.abort(),
         // Nothing more reaches the client: end the connection rather than
         // keep it half alive (requests heard, never answered). Dropping the
         // handler drops its subscriptions and the socket, and the client
@@ -164,6 +204,48 @@ pub(crate) async fn serve_local(stream: loft_client::local::ServerStream, hub: H
         _ = &mut writer => {}
     }
     tracing::debug!("client disconnected");
+}
+
+/// What somebody says first, if they do `within` this long.
+async fn first_message<S>(
+    framed: &mut Framed<S, LengthDelimitedCodec>,
+    within: Duration,
+) -> Option<bytes::BytesMut>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let first = tokio::time::timeout(within, framed.next()).await;
+    first.ok()??.ok()
+}
+
+/// Whose key this first message shows. Nothing of it is logged.
+fn who(frame: &[u8], app_key: &SecretString, core: &Core) -> Option<Peer> {
+    let Ok(ClientMsg::Key { key }) = serde_json::from_slice(frame) else {
+        return None;
+    };
+    if crate::web::auth::secrets_match(key.expose(), app_key.expose()) {
+        return Some(Peer::App);
+    }
+    core.agent_with_key(key.expose()).map(Peer::Agent)
+}
+
+/// Say that the key wasn't good and hang up.
+async fn refuse(mut framed: Framed<loft_client::local::ServerStream, LengthDelimitedCodec>) {
+    let no = ServerMsg::Fatal(ErrorBody::new(
+        ErrorCode::Forbidden,
+        "this program didn't show a key that is good now",
+    ));
+    let Ok(no) = serde_json::to_vec(&no) else {
+        return;
+    };
+    let _ = tokio::time::timeout(KEY_TIME, async {
+        if framed.send(Bytes::from(no)).await.is_ok() {
+            // Until it hangs up: on Windows what it hasn't read yet goes
+            // with our end of the pipe.
+            while let Some(Ok(_)) = framed.next().await {}
+        }
+    })
+    .await;
 }
 
 /// The `op` of a request frame, without decoding the rest (audit log).
@@ -240,9 +322,10 @@ pub(crate) async fn run<S>(
     S: Stream<Item = Bytes> + Unpin,
 {
     let core = hub.core.clone();
-    let remote = match &peer {
-        Peer::Local => None,
-        Peer::Remote { session, policy } => Some((session.clone(), *policy)),
+    let (remote, agent) = match peer {
+        Peer::App => (None, None),
+        Peer::Agent(agent) => (None, Some(agent)),
+        Peer::Remote { session, policy } => (Some((session, policy)), None),
     };
 
     // Handshake.
@@ -258,8 +341,9 @@ pub(crate) async fn run<S>(
             if h.protocol_version == PROTOCOL_VERSION
                 || h.protocol_version + 1 == PROTOCOL_VERSION =>
         {
-            plays_sound =
-                remote.is_none() && h.capabilities.iter().any(|c| c == loft_protocol::SOUND);
+            plays_sound = remote.is_none()
+                && agent.is_none()
+                && h.capabilities.iter().any(|c| c == loft_protocol::SOUND);
             tracing::debug!(kind = ?h.client_kind, build = %h.client_build, remote = remote.is_some(), "client connected");
             let _ = out_tx.send(ServerMsg::Welcome(Welcome {
                 protocol_version: PROTOCOL_VERSION,
@@ -326,8 +410,26 @@ pub(crate) async fn run<S>(
             }
         };
         match msg {
-            ClientMsg::Hello(_) => {}
+            ClientMsg::Key { .. } | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
+                if let Some(agent) = &agent {
+                    let Some(permit) = agent.slot().or_else(|| too_many(id, &out_tx)) else {
+                        continue;
+                    };
+                    let (core, out, agent) = (core.clone(), out_tx.clone(), agent.clone());
+                    let op = peek_op(&frame);
+                    tokio::spawn(async move {
+                        let result = core.handle_agent(body, &agent).await;
+                        if let Err(err) = &result
+                            && err.code == ErrorCode::Forbidden
+                        {
+                            tracing::info!(thread = %agent.thread(), op, "refused an agent's request");
+                        }
+                        let _ = out.send(ServerMsg::Response { id, result });
+                        drop(permit);
+                    });
+                    continue;
+                }
                 // Whoever clicks in a page is who that page answers. A
                 // pointer only passing over it counts from the app here (the
                 // person is at this computer: let it be heard) but not from
@@ -358,14 +460,8 @@ pub(crate) async fn run<S>(
                         let _ = out_tx.send(ServerMsg::Response { id, result });
                         continue;
                     }
-                    let Ok(permit) = in_flight.clone().try_acquire_owned() else {
-                        let _ = out_tx.send(ServerMsg::Response {
-                            id,
-                            result: Err(ErrorBody::new(
-                                ErrorCode::Conflict,
-                                "too many requests at once",
-                            )),
-                        });
+                    let slot = in_flight.clone().try_acquire_owned().ok();
+                    let Some(permit) = slot.or_else(|| too_many(id, &out_tx)) else {
                         continue;
                     };
                     let (core, out, policy) = (core.clone(), out_tx.clone(), *policy);
@@ -383,9 +479,17 @@ pub(crate) async fn run<S>(
                 let hub = hub.clone();
                 let out = out_tx.clone();
                 tokio::spawn(async move {
-                    let result = handle_local(&hub, body).await;
+                    let result = handle_app(&hub, body).await;
                     let _ = out.send(ServerMsg::Response { id, result });
                 });
+            }
+            // An agent asks and is answered; it doesn't look on.
+            ClientMsg::Subscribe { .. } if agent.is_some() => {
+                let _ = out_tx.send(ServerMsg::Fatal(ErrorBody::new(
+                    ErrorCode::Forbidden,
+                    "an agent can't follow what happens in the app",
+                )));
+                return;
             }
             ClientMsg::Subscribe { sub_id, topic } => {
                 if let Some((_, policy)) = &remote {
@@ -465,9 +569,21 @@ pub(crate) async fn run<S>(
     }
 }
 
-/// A local client's request: the daemon's own (shutdown, web access), else
+/// Answer that there is no place for one more request.
+fn too_many<T>(id: u64, out: &mpsc::UnboundedSender<ServerMsg>) -> Option<T> {
+    let _ = out.send(ServerMsg::Response {
+        id,
+        result: Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "too many requests at once",
+        )),
+    });
+    None
+}
+
+/// The app's own request: the daemon's own (shutdown, web access), else
 /// the core's.
-async fn handle_local(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
+async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
     let web = || {
         hub.web
             .clone()
@@ -1095,6 +1211,19 @@ mod tests {
         assert!(window.in_flight.is_empty());
         assert_eq!(window.size, 2);
         assert!(window.ready());
+    }
+
+    /// Whoever says nothing is not waited for.
+    #[tokio::test]
+    async fn a_first_message_comes_soon_or_not_at_all() {
+        let (mut says, hears) = tokio::io::duplex(64);
+        let mut framed = Framed::new(hears, codec());
+        let short = Duration::from_millis(1);
+        assert_eq!(first_message(&mut framed, short).await, None);
+        use tokio::io::AsyncWriteExt as _;
+        says.write_all(&[0, 0, 0, 2, b'h', b'i']).await.unwrap();
+        let first = first_message(&mut framed, KEY_TIME).await;
+        assert_eq!(first.as_deref(), Some(&b"hi"[..]));
     }
 
     fn decoded(encoded: Encoded) -> ServerMsg {

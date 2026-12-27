@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-core"
 description = "Agentloft domain core: requests, thread actors, event bus, recovery"
@@ -30,6 +31,8 @@ toml_edit.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+# Agents' keys are compared in constant time (agent_role.rs).
+subtle = "2"
 base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Agents' capture tools (pages/capture): screenshots with labels and diffs,

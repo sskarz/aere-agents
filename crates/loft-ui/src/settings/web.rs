@@ -683,20 +683,29 @@ impl SettingsView {
 /// the browser. On Linux the URL would be the
 /// command line of `xdg-open` and of the browser, which every account on
 /// the computer can read (`/proc/<pid>/cmdline`): there the browser is
-/// sent to a page of the user's own that goes on to the link instead.
+/// sent to a page of the user's own that goes on to the link instead, and
+/// that is deleted again.
 fn open_secret_link(cx: &mut gpui_kit::App, url: &str) {
     #[cfg(target_os = "linux")]
     if let Some(page) = redirect_page(url) {
-        cx.open_url(&page);
+        cx.open_url(&format!("file://{}", page.display()));
+        // Long enough for a browser that has to start first.
+        let read = cx.background_executor().timer(Duration::from_secs(20));
+        cx.background_executor()
+            .spawn(async move {
+                read.await;
+                let _ = std::fs::remove_file(page);
+            })
+            .detach();
         return;
     }
     cx.open_url(url);
 }
 
 /// Write the page that sends a browser on to `url` (0600, in a folder of
-/// the user's own), and return its `file://` address.
+/// the user's own).
 #[cfg(target_os = "linux")]
-fn redirect_page(url: &str) -> Option<String> {
+fn redirect_page(url: &str) -> Option<std::path::PathBuf> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let dir = loft_config::private_temp_dir("agentloft-open").ok()?;
@@ -709,7 +718,7 @@ fn redirect_page(url: &str) -> Option<String> {
         .open(&path)
         .ok()?;
     file.write_all(redirect_html(url).as_bytes()).ok()?;
-    Some(format!("file://{}", path.display()))
+    Some(path)
 }
 
 /// A page that goes straight on to `url`.
@@ -743,9 +752,8 @@ mod tests {
         assert!(!page.contains("<script>"));
         #[cfg(target_os = "linux")]
         {
-            let opened = redirect_page("http://127.0.0.1:4780/#token=s3cret").unwrap();
-            assert!(opened.starts_with("file://") && !opened.contains("s3cret"));
-            let file = std::path::PathBuf::from(opened.trim_start_matches("file://"));
+            let file = redirect_page("http://127.0.0.1:4780/#token=s3cret").unwrap();
+            assert!(!file.to_string_lossy().contains("s3cret"));
             assert!(std::fs::read_to_string(&file).unwrap().contains("s3cret"));
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();

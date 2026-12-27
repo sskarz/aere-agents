@@ -5302,6 +5302,7 @@ dependencies = [
  "loft-protocol",
  "miniz_oxide 0.8.9",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
@@ -5356,6 +5357,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
@@ -5405,6 +5407,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "workspace-hack",
 ]
 
@@ -5436,6 +5439,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "workspace-hack",
 ]
 
