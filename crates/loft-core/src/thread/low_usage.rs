@@ -16,6 +16,8 @@
 //!   message, as at the reset.
 //! - Work the old agent left in the background is waited for. What it still has
 //!   open, such as a job for later, ends only by the person's word.
+//! - One that couldn't begin gives the chat back to the one a limit stopped,
+//!   with its mode and its wait for the reset, and the person is asked.
 //! - It ends: only an agent that isn't nearly out itself is picked, and only so
 //!   many times without a word from the person.
 
@@ -27,7 +29,7 @@ use crate::{Core, CoreResult};
 use loft_harness::modes::{Picked, fitting};
 use loft_protocol::{
     AttachmentRef, ErrorBody, ErrorCode, HarnessId, Item, ItemBody, ItemStatus, LimitStop,
-    LowUsage, NoticeLevel, OtherAgent, PermissionMode, Response, Thread, ThreadStatus, Told,
+    LowUsage, NoticeLevel, OtherAgent, PermissionMode, Response, Thread, ThreadStatus, Told, Turn,
     TurnStatus,
 };
 use loft_store::now_ms;
@@ -80,6 +82,9 @@ pub(super) struct Look {
     /// Look again once nothing of the old agent's is in the way.
     again: bool,
     in_a_row: u8,
+    /// Who the running turn goes on for: it is theirs again if the new agent
+    /// can't begin.
+    pub(super) goes_on_for: Option<Left>,
 }
 
 /// The agent that worked last, as the thread was with it. Nobody has worked
@@ -88,7 +93,7 @@ pub(super) struct Left {
     agent: HarnessId,
     mode: Picked,
     /// The person has picked a mode since: that one counts.
-    pub(super) mode_is_old: bool,
+    mode_is_old: bool,
     limit: Option<LimitStop>,
 }
 
@@ -124,17 +129,50 @@ impl Core {
     /// Whether another agent than `thread`'s was cut off in its last turn. A
     /// command (`/compact`) was for that agent alone.
     pub(crate) fn was_cut_off(&self, thread: &Thread) -> CoreResult<bool> {
+        if thread.limit.is_some() {
+            // It waits for its own reset.
+            return Ok(false);
+        }
         let turns = self.with_store(|s| s.turns(&thread.id))?;
         let Some(turn) = turns.into_iter().next_back() else {
             return Ok(false);
         };
-        let by_another = turn.harness.is_some_and(|h| h != thread.harness);
+        // One that tried and couldn't begin left it to the one before.
+        let by_another = turn.harness.as_ref().is_some_and(|h| *h != thread.harness)
+            || self.could_not_begin(&turn)?;
         let cut_off = matches!(turn.status, TurnStatus::Failed | TurnStatus::Interrupted);
         let command = || {
             let said = self.turn_prompt(&thread.id, &turn.id);
             said.is_ok_and(|(text, _)| super::is_slash_command(&text))
         };
         Ok(by_another && cut_off && !command())
+    }
+
+    /// Whether in `turn` an agent was to go on for one that a limit had
+    /// stopped, and failed before it did anything.
+    fn could_not_begin(&self, turn: &Turn) -> CoreResult<bool> {
+        if turn.status != TurnStatus::Failed {
+            return Ok(false);
+        }
+        let mut was_to_go_on = false;
+        for item in self.with_store(|s| s.items(&turn.thread_id))? {
+            if item.turn_id.as_ref() != Some(&turn.id) {
+                continue;
+            }
+            match item.body {
+                ItemBody::Handoff {
+                    carries_on: true,
+                    after_limit: true,
+                    ..
+                } => was_to_go_on = true,
+                ItemBody::Handoff { .. }
+                | ItemBody::UserMessage { .. }
+                | ItemBody::Notice { .. }
+                | ItemBody::Error { .. } => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(was_to_go_on)
     }
 }
 
@@ -169,6 +207,17 @@ impl ThreadActor {
             && !low.others.is_empty()
         {
             low.staying = true;
+            if let Err(err) = self.save_quietly() {
+                tracing::warn!(thread = %self.thread.id, err = %err.message, "save who stays");
+            }
+        }
+    }
+
+    /// They picked a mode: it counts for the agent before too.
+    pub(super) fn person_picked_mode(&mut self) {
+        let before = [&mut self.left, &mut self.look.goes_on_for];
+        for left in before.into_iter().flatten() {
+            left.mode_is_old = true;
         }
     }
 
@@ -295,13 +344,64 @@ impl ThreadActor {
 
     /// A turn ended as `status`: see whether the agent is nearly out.
     pub(super) fn turn_ended(&mut self, status: TurnStatus) {
+        let before = self.look.goes_on_for.take();
         let harness = &self.thread.harness;
         match self.thread.limit {
             Some(limit) => self.core.plan_use.stopped(harness, limit.resets_at_ms),
             None if status == TurnStatus::Completed => self.core.plan_use.works(harness),
             None => {}
         }
+        if let Some(before) = before
+            && status == TurnStatus::Failed
+            && self.thread.limit.is_none()
+            && self.last_could_not_begin()
+        {
+            self.left = Some(before);
+            if self.give_back() {
+                return;
+            }
+            self.left = None;
+        }
         self.look_at_usage();
+    }
+
+    fn last_could_not_begin(&self) -> bool {
+        let turns = self.core.with_store(|s| s.turns(&self.thread.id));
+        let last = turns.ok().and_then(|t| t.into_iter().next_back());
+        last.is_some_and(|turn| self.core.could_not_begin(&turn).unwrap_or(false))
+    }
+
+    /// The new agent couldn't begin: the one a limit stopped has the thread
+    /// again, as it was, and the person says who goes on.
+    fn give_back(&mut self) -> bool {
+        let Some(to) = (self.left.as_ref())
+            .filter(|left| left.at_limit())
+            .map(|left| left.agent.clone())
+        else {
+            return false;
+        };
+        let failed = self.thread.harness.clone();
+        let heard_nothing = (self.thread.harness_sessions.get(failed.as_str()))
+            .is_none_or(|s| s.last_seen_ordinal == 0);
+        if heard_nothing {
+            // Nobody knows how much of the conversation it took in.
+            self.thread.native_session_id = None;
+        }
+        if let Err(err) = self.pick_agent(to, None, None) {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "give the thread back");
+            return false;
+        }
+        if heard_nothing && let Some(s) = self.thread.harness_sessions.get_mut(failed.as_str()) {
+            s.native_session_id = None;
+            s.last_seen_ordinal = 0;
+            if let Err(err) = self.save_quietly() {
+                tracing::warn!(thread = %self.thread.id, err = %err.message, "forget a conversation");
+            }
+        }
+        // Nobody else takes over before the person has said something.
+        self.look.in_a_row = MAX_IN_A_ROW;
+        self.look_at_usage();
+        true
     }
 
     fn look_at_usage(&mut self) {
@@ -504,7 +604,8 @@ impl ThreadActor {
         // the new agent hears of the thread.
         self.thread.ran_low = by_itself;
         // What the person stopped goes on only by their word.
-        if before.limit.is_some() || (!by_itself && self.core.was_cut_off(&self.thread)?) {
+        let may_go_on = before.limit.is_some() || !by_itself;
+        if may_go_on && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
         }
         self.save_quietly()
@@ -538,6 +639,7 @@ impl ThreadActor {
             if let Err(err) = told {
                 tracing::error!(thread = %self.thread.id, err = %err.message, "save a notice");
             }
+            self.give_back();
         }
     }
 

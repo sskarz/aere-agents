@@ -20,9 +20,10 @@ use loft_protocol::{
     HarnessId, Item, ItemBody, ItemStatus, LowUsage, OtherAgent, ThreadStatus, Told,
 };
 
-/// The agent of the last turn, if the next one is another's.
+/// The agent of the last turn, if the next one is another's. Not while that
+/// one waits for its limit: it is said to.
 pub(crate) fn waits(model: &ThreadModel) -> Option<&HarnessId> {
-    if model.running_turn().is_some() {
+    if model.running_turn().is_some() || model.thread.limit.is_some() {
         return None;
     }
     let last = model.turns.last()?.harness.as_ref()?;
@@ -477,6 +478,9 @@ mod tests {
             waits(&chat(CODEX, &[CODEX, CLAUDE], none.clone())),
             Some(&claude)
         );
+        // One that couldn't begin gave the chat back.
+        let limit = json!({"limit": {"resets_at_ms": 1, "resume": true}});
+        assert_eq!(waits(&chat(CLAUDE, &[CLAUDE, CODEX], limit)), None);
         // Picking the first one again takes it away.
         assert_eq!(waits(&chat(CLAUDE, &[CODEX, CLAUDE], none.clone())), None);
         // From the next turn on, the chat has a line of its own.
