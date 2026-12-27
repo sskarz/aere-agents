@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
@@ -36,7 +37,8 @@ pub struct DaemonOptions {
     pub paths: Paths,
     pub harnesses: Vec<Arc<dyn Harness>>,
     pub capture_login_env: bool,
-    /// Ask npm and Homebrew for the agents' latest releases (off in tests).
+    /// Ask npm and Homebrew for the agents' latest releases, and models.dev
+    /// for prices, when an app shows them (off in tests).
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
     pub mcp_bridge: Option<loft_core::McpBridge>,
@@ -57,8 +59,6 @@ pub struct Daemon {
     web_task: tokio::task::JoinHandle<()>,
     /// Deletes archived threads past `threads.delete_archived_after_days`.
     cleanup_task: tokio::task::JoinHandle<()>,
-    /// Keeps the model prices for cost estimates a day fresh at most.
-    prices_task: tokio::task::JoinHandle<()>,
     /// Starts automations' runs when they are due.
     automations_task: tokio::task::JoinHandle<()>,
     limits_task: tokio::task::JoinHandle<()>,
@@ -119,10 +119,18 @@ impl Daemon {
                     std::sync::Arc::new(|url: &str| http::get_text(url, 1 << 20))
                         as loft_core::Fetcher
                 }),
+                fetch_prices: opts.check_agent_updates.then(|| {
+                    let paths = paths.clone();
+                    Arc::new(move |url: &str| prices::fetch_and_save(&paths, url))
+                        as loft_core::PriceFetcher
+                }),
                 env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },
         );
+        if let Some(catalog) = prices::saved(&paths) {
+            core.set_price_catalog(catalog);
+        }
         let recovered = core.recover().map_err(|e| anyhow::anyhow!(e))?;
         if recovered > 0 {
             tracing::warn!(recovered, "marked turns interrupted after unclean shutdown");
@@ -162,10 +170,9 @@ impl Daemon {
         }
         // Up (or refused, with the reason recorded) before we return, so a
         // status asked at once is true; then it follows the config.
-        web.apply(&core.config().web).await;
+        web.follow().await;
         let web_task = web.follow_config();
         let cleanup_task = core.spawn_archive_cleanup();
-        let prices_task = prices::spawn(core.clone(), paths.clone());
         let automations_task = core.spawn_automations();
         let limits_task = core.spawn_limit_resumes();
         let pull_requests_task = core.spawn_pull_requests();
@@ -176,7 +183,6 @@ impl Daemon {
             task,
             web_task,
             cleanup_task,
-            prices_task,
             automations_task,
             limits_task,
             pull_requests_task,
@@ -193,7 +199,6 @@ impl Daemon {
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         self.cleanup_task.abort();
-        self.prices_task.abort();
         self.automations_task.abort();
         self.limits_task.abort();
         self.pull_requests_task.abort();

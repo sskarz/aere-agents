@@ -79,6 +79,8 @@ Each agent's connection has a key of its own for its session (handed over withou
 
 Take out the author's website, the account, the tunnel and everything that contacts them; the look for agentloft's newest release (`loft-core/src/lib.rs`, `check_app_update`); the prices fetched at start from models.dev only when they are shown, and not at all when the person turned them off. Keep what serves a browser on this machine, off by default. **Done when** a test starts the engine, runs a chat with the stand-in agent and shows that nothing tried to reach the network.
 
+**Done.** What the engine can still reach, and what makes it do so: [`network.md`](network.md).
+
 ### 9. The browser tools ask first: `loft-core/src/browser.rs`, `thread.rs`, `crates/loft-browser`
 
 They come under the same approvals as other steps, with a profile for each project. **Done when** a page or an agent can't act on a site the person didn't allow, in tests.

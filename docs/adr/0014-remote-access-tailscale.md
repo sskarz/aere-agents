@@ -1,5 +1,7 @@
+<!-- Changed for Aere Agents. -->
 # ADR-0014: Remote access over the user's own Tailscale tailnet, or SSH
 
+- **In Aere Agents:** only `ssh` is left; the website and Cloudflare Tunnel are taken out ([`network.md`](../network.md)).
 - **Status:** Partly superseded. The `ssh` mode is implemented (2026-11-14) and stays. The Tailscale modes are dropped: `tailscale-serve` was built and then removed on 2026-11-15, and reaching a computer from elsewhere is now Cloudflare Tunnel plus the website's Google sign-in ([ADR-0019](0019-website-and-cloudflare-tunnel.md)). `tailnet-bind` and device keys won't be built.
 - **Date:** 2026-11-09
 

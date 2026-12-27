@@ -1,6 +1,7 @@
+<!-- Changed for Aere Agents. -->
 # Notes for coding agents
 
-This is Aere Agents. It is built on [agentloft](https://github.com/agentloft/agentloft) (`loft-*` crates). **Read [`docs/rules.md`](docs/rules.md) first, then your piece in [`docs/pieces.md`](docs/pieces.md)**; where the rest of this file, written for agentloft, says something else, those two count. What is said below about a Mac, an installed app or a website of agentloft's isn't ours.
+This is Aere Agents. It is built on [agentloft](https://github.com/agentloft/agentloft) (`loft-*` crates). **Read [`docs/rules.md`](docs/rules.md) first, then your piece in [`docs/pieces.md`](docs/pieces.md)**; where the rest of this file, written for agentloft, says something else, those two count. What is said below about a Mac or an installed app of agentloft's isn't ours.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first: commands, build speed, architecture rules. This file covers what an agent working in this repo needs on top of that. Whatever agent you are (Claude Code, Codex, OpenCode, …): when you learn something here that the next agent would need, add it to this file, not to your own private memory.
 
@@ -50,7 +51,7 @@ Run the full suite once, in the background if your tool allows it, saving the ou
 - Real paths that are stored, shown or handed to a program come from `loft_config::canonicalize`, never `std::fs::canonicalize`: on Windows std's starts with `\\?\`, which showed in the UI and which Explorer and others refuse.
 - Shortcut hints go through `keymap::display("secondary-…")` and key checks through `Modifiers::secondary(cx)`: `modifiers.platform` is the Windows key there.
 - `PATH` is split on `loft_config::PATH_SEPARATOR` and binaries found with `loft_config::which` (it tries `PATHEXT` on Windows: `claude.exe`, `codex.cmd`). On Windows there is no login shell: the env is the process's own; terminals run PowerShell, setup scripts `cmd /C`.
-- Stand-in CLIs in tests (`gh`, `cloudflared`, `ssh`) are shell scripts, so those tests are `#[cfg(unix)]`.
+- Stand-in CLIs in tests (`gh`, `ssh`) are shell scripts, so those tests are `#[cfg(unix)]`.
 - Windows open with `appears_transparent: true` (for the traffic lights), which on Windows removes the whole system title bar. Every window with one must draw its own: `.moves_window()` on each top strip and `title_bar::controls(window, p)` at its right end (`crates/loft-ui/src/title_bar.rs`). Both go through Windows' hit test (`WindowControlArea`), so a control inside a strip must claim its press (`.claims_press()`, gpui-kit `Button`), or pressing it starts a window move instead of a click. Linux asks the window manager for its title bar (server-side decorations; GNOME on Wayland doesn't offer them, untested there).
 - What is still macOS-only (degrades quietly elsewhere): the startup reaper (`ps`), `scutil` names, the embedded WKWebView (`loft-browser`), in-place video and audio, notifications/Dock badge.
 
@@ -61,15 +62,11 @@ Run the full suite once, in the background if your tool allows it, saving the ou
 - In views, ask `store.is_elsewhere()` (a browser session or an SSH host), not `host::IS_WEB`, before reading the daemon's files from this disk or offering Finder, editors or the video player.
 - Try it without a second Mac: the Docker host in `packaging/ssh-test/README.md`, with `AGENTLOFT_SSH` (a stand-in `ssh`) and `AGENTLOFT_DEV_REMOTE=<host>` (open only a window on that host; `AGENTLOFT_DEV_TAB` hooks then drive it).
 
-## The website and the public address (ADR-0019)
+## What leaves the computer
 
-- `cloud/` is the website at `agentloft.promptanddone.com`: a Cloudflare Worker with D1. It does Google sign-in, links computers and hands out tickets. Deploy with `cloud/README.md`; its tests are `cd cloud && npm test` (no dependencies). It never carries Agentloft's traffic.
-- A computer is public through Cloudflare Tunnel (`[web] tunnel = "<name>"`, `crates/loftd/src/web/cloudflare.rs`): the daemon creates the tunnel and DNS record once, then runs `cloudflared` as its child and restarts it when it stops. Tailscale (tailnet sharing and Funnel) was built first and removed: Funnel's relay carried about 0.8 MB/s, and nothing needed the tailnet (ADR-0019 §1, §4).
-- `[web] tunnel = "quick"` is a Cloudflare quick tunnel (no account; random `*.trycloudflare.com` name read from cloudflared's log, ADR-0019 §4a). Linking the computer turns it on (unless a tunnel is set), and the daemon fetches a pinned `cloudflared` if none is installed (`web/cloudflared_install.rs`; the live test is `cargo test -p loftd --lib installs_the_pinned_release -- --ignored`). Tests that link must set `cloudflared_cli` (a fake, or a path that doesn't exist) or they would start the real one or download it. It runs only while the computer is linked to the website, with a `HOME` of its own so no Cloudflare login is used: a real quick tunnel is safe to try live (it touches no account). Its fake is `fake_quick_cloudflared`.
-- Test it with a stand-in CLI: `[web] cloudflared_cli = "<script>"`; `fake_cloudflared` in `crates/loftd/tests/web.rs` is one to copy. Never point a test at the user's real `cloudflared`: it changes their Cloudflare account and DNS. Anything that does use a Cloudflare login uses the `cloudflare_cert` the config names, never cloudflared's default `~/.cloudflared/cert.pem`.
-- On the public (tunnel's) name only tickets from the website sign in: no pairing, and sessions made by pairing don't count (`is_public` in `http.rs`). To ask whether a `Host` is the tunnel's name, use `host_listed`, never `host_allowed`: `host_allowed` accepts any IP and `localhost`.
-- The website shows a public computer in a frame (`/m/<id>`, ADR-0019 §5), so its address stays the website's. On the public address only, the daemon lets the linked website's origin frame it (`frame-ancestors`, `Website::frame_ancestor`). A ticket redeemed with `framed: true` gets a `SameSite=None; Partitioned` cookie, because a `Strict` one is never sent in another site's frame. Keep both of those limited to the public address.
-- To try linking without the real site, set `[web] website = "http://127.0.0.1:<port>"` (plain HTTP is allowed only to this computer). `FakeSite` in the same test file answers the link, poll and report calls. Linking a scratch daemon to the real site shows that computer in the user's list: unlink it afterwards (`{"op":"web_unlink"}` over the socket).
+- agentloft's website, account, Cloudflare tunnel and its look for a newer release are taken out (piece 8). [`docs/network.md`](docs/network.md) lists what still leaves the computer and what starts it.
+- A new connection the daemon makes by itself goes on that page's first table, with its off switch. `crates/loftd/tests/no_network.rs` runs the real daemon through one chat in a plain folder: behind a trap for proxied requests, with stand-ins for the programs it starts, and on Linux under a seccomp filter that ends it when it opens an internet socket. A program the daemon newly learns to start goes into its `PROGRAMS`.
+- When merging from agentloft, leave `cloud/`, `crates/loftd/src/web/{cloudflare,cloudflared_install,website}.rs` and what calls them out.
 
 ## Gotchas
 

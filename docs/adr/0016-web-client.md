@@ -1,3 +1,4 @@
+<!-- Changed for Aere Agents. -->
 # ADR-0016: Agentloft in a browser: the same UI as wasm, over a secured listener in the daemon
 
 - **Status:** Accepted. Merged to main on 2026-11-10; the decisions marked "to review" are still the product owner's to revisit.
@@ -8,7 +9,7 @@
 Agentloft's core is a daemon ([ADR-0001](0001-daemon-from-m0.md)) and the GPUI app is one of its clients. We want Agentloft usable from a web browser:
 
 - on the same machine first;
-- later from another machine or a phone ([ADR-0019](0019-website-and-cloudflare-tunnel.md)).
+- later from another machine or a phone (agentloft's way, [ADR-0019](0019-website-and-cloudflare-tunnel.md), is taken out of Aere Agents).
 
 Two constraints shape everything:
 
@@ -144,7 +145,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 
 Nothing here needs redesign to be reached from another machine or a phone:
 
-- **Behind a tunnel or reverse proxy** (Cloudflare Tunnel does this itself, [ADR-0019](0019-website-and-cloudflare-tunnel.md)): keep `bind = 127.0.0.1` and add the public name to `allowed_hosts`. The proxy ends TLS; we see the browser's `https://` origin and set `Secure`, `__Host-` cookies.
+- **Behind a tunnel or reverse proxy** of the person's own: keep `bind = 127.0.0.1` and add the public name to `allowed_hosts`. The proxy ends TLS; we see the browser's `https://` origin and set `Secure`, `__Host-` cookies.
 - **Directly:** set `bind` and a certificate.
 - **A native remote client** (the desktop app connecting to another machine) pairs for a bearer session (`POST /api/pair {"bearer": true}`) and sends it in `Authorization`. No `Origin` is needed, because nothing sends a bearer token automatically.
 - ADR-0014's second factor (a per-device ed25519 key, approved on the host) can replace the bearer token without touching the transport, the policy or the UI.
@@ -192,7 +193,7 @@ Nothing here needs redesign to be reached from another machine or a phone:
 
 ## References
 
-- [ADR-0014](0014-remote-access-tailscale.md): remote access over SSH (its Tailscale part was dropped); [ADR-0019](0019-website-and-cloudflare-tunnel.md): the website and Cloudflare Tunnel
+- [ADR-0014](0014-remote-access-tailscale.md): remote access over SSH (its Tailscale part was dropped); [ADR-0019](0019-website-and-cloudflare-tunnel.md): the website and Cloudflare Tunnel (taken out of Aere Agents)
 - `crates/loftd/src/web/`, `crates/loft-core/src/remote.rs`, `crates/loft-ui/src/host.rs`, `crates/loft-web/`
 - `crates/loftd/tests/web.rs`
 - Zed's `gpui_web` (Apache-2.0), via `gpui-pre-web`

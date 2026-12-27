@@ -1,7 +1,7 @@
+// Changed for Aere Agents.
 //! Settings → Web access (ADR-0016): turn Agentloft-in-a-browser on, pair a
 //! browser with the link, see who is signed in and sign them out, and choose
-//! where the daemon listens; put it on the internet with Cloudflare Tunnel
-//! and link this computer to the website, to open it from there (ADR-0019).
+//! where the daemon listens.
 //! Everything here is written to `[web]` in config.toml; the daemon follows
 //! it and reports back what it is doing.
 //!
@@ -18,7 +18,7 @@ use gpui_kit::{
     Styled as _, Task, div, prelude::FluentBuilder as _, px,
 };
 use loft_config::SettingValue;
-use loft_protocol::{Request, Response, WebAddress, WebSession, WebStatus, WebsiteStatus};
+use loft_protocol::{Request, Response, WebAddress, WebSession, WebStatus};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -120,26 +120,8 @@ fn address_label(kind: &str) -> &'static str {
     match kind {
         "local" => "This computer",
         "lan" => "Local network",
-        "cloudflare" => "Public (Cloudflare)",
         _ => "Name",
     }
-}
-
-/// `https://agentloft.example.com` as `agentloft.example.com`.
-fn bare_host(url: &str) -> &str {
-    url.trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-}
-
-/// A line of small text in `color`, for a status under a row.
-fn note(text: String, color: gpui_kit::Hsla) -> AnyElement {
-    div()
-        .pt_2()
-        .text_xs()
-        .text_color(color)
-        .child(text)
-        .into_any_element()
 }
 
 /// The pairing link with its token hidden.
@@ -167,32 +149,6 @@ impl SettingsView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Response::WebStatus { status }) => this.web.status = Some(status),
-                    Ok(_) => {}
-                    Err(err) => this.error = Some(err.message),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Start linking this computer to the website, then open its page in
-    /// the browser (it asks to sign in, then to approve).
-    fn link_start(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.store.read(cx).client() else {
-            return;
-        };
-        let pending = client.request(Request::WebLinkStart);
-        cx.spawn(async move |this, cx| {
-            let result = pending.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(Response::WebStatus { status }) => {
-                        if let Some(link) = &status.website.pending {
-                            open_secret_link(cx, &link.verify_url);
-                        }
-                        this.web.status = Some(status);
-                    }
                     Ok(_) => {}
                     Err(err) => this.error = Some(err.message),
                 }
@@ -311,7 +267,6 @@ impl SettingsView {
                 .into_any_element(),
             p,
         ));
-        page = page.child(self.tunnel_row(&web, &status, p, cx));
         if web.enabled && status.running && status.addresses.len() > 1 {
             for address in &status.addresses {
                 page = page.child(self.address_row(address, p, cx));
@@ -335,9 +290,7 @@ impl SettingsView {
             let insecure = status.insecure_remote || plan.as_ref().is_ok_and(|p| p.insecure_remote);
             page = page.child(banner(
                 IconName::TriangleAlert,
-                if web.tunnel.is_some() && status.tunnel.as_ref().is_some_and(|t| t.state == "on") {
-                    "Agentloft is on the internet. Only a browser signed in through the website with your Google account gets in there; pairing links don't work on that address. Whoever controls your Google account, the website or Cloudflare could sign in.".into()
-                } else if status.network {
+                if status.network {
                     "Devices on your local network can reach Agentloft, over plain HTTP: anyone on that network could read it, pairing link included. Turn this off on networks you don't trust.".into()
                 } else if insecure {
                     "Other devices on the network can reach Agentloft, and the connection is not encrypted: anyone on that network can read it, pairing link included. Use this only on a network that is itself private, like a VPN.".into()
@@ -348,9 +301,6 @@ impl SettingsView {
                 p,
             ));
         }
-
-        // -- the website ----------------------------------------------------------
-        page = page.child(self.website_section(&web, &status, p, cx));
 
         // -- pairing ----------------------------------------------------------
         if let Some(link) = status.pairing_url.clone().filter(|_| status.running) {
@@ -605,7 +555,7 @@ impl SettingsView {
             ))
             .child(row(
                 "Other names",
-                "Names a proxy or tunnel reaches this computer by, separated by commas. Requests for any other name are refused.",
+                "Names a proxy reaches this computer by, separated by commas. Requests for any other name are refused.",
                 text_input(&self.input(Field::WebHosts)),
                 p,
             ))
@@ -626,218 +576,6 @@ impl SettingsView {
                 p,
             ));
         page.into_any_element()
-    }
-
-    /// Public with Cloudflare Tunnel (`[web] tunnel`): this computer's own
-    /// name on the internet, and how the tunnel stands.
-    fn tunnel_row(
-        &self,
-        web: &loft_config::WebConfig,
-        status: &WebStatus,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let on = web.tunnel.is_some();
-        let tunnel = status.tunnel.clone().filter(|_| on);
-        let detail = match &tunnel {
-            Some(t) if t.state == "on" && t.url.is_some() => format!(
-                "On the internet at {}/ through Cloudflare. Only a browser signed in on the website gets in.",
-                t.url.clone().unwrap_or_default()
-            ),
-            Some(t) if t.state == "on" || t.state == "starting" => {
-                "Connecting to Cloudflare…".to_owned()
-            }
-            _ if on && !web.enabled => "Turn on Use Agentloft in a browser first.".to_owned(),
-            _ => "Open Agentloft from your phone anywhere, through the website below. Nothing to install or sign up for: Agentloft fetches Cloudflare's cloudflared if this computer doesn't have it. Only a browser signed in on the website with your Google account gets in; pairing links don't work there.".to_owned(),
-        };
-        let mut block = v_flex().child(row(
-            "Public through Cloudflare",
-            &detail,
-            Switch::new("web-tunnel")
-                .checked(on)
-                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    if *on && !this.config.web.enabled {
-                        this.set_web("enabled", SettingValue::Bool(true), cx);
-                    }
-                    let value = if *on {
-                        SettingValue::Str(loft_config::WebConfig::QUICK_TUNNEL.into())
-                    } else {
-                        SettingValue::Unset
-                    };
-                    this.set_web("tunnel", value, cx);
-                }))
-                .into_any_element(),
-            p,
-        ));
-        if on {
-            block = block.child(row(
-                "Your own domain (optional)",
-                "Empty: a free address from Cloudflare, new each time it starts (the website keeps up). Or a name on a domain in your Cloudflare account, with cloudflared logged in to it (cloudflared tunnel login).",
-                text_input(&self.input(Field::WebTunnel)),
-                p,
-            ));
-        }
-        let waiting = tunnel.as_ref().is_some_and(|t| t.state == "waiting");
-        if let Some(why) = tunnel
-            .as_ref()
-            .and_then(|t| t.error.clone())
-            .filter(|_| waiting)
-        {
-            // A next step (link the computer), not a failure.
-            block = block.child(note(why, p.muted_foreground));
-        } else if let Some(error) = tunnel.and_then(|t| t.error) {
-            block = block.child(
-                v_flex().child(note(error, p.danger)).child(
-                    h_flex().pt_2().gap_2().child(
-                        Button::new("web-tunnel-retry")
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(IconName::RefreshCw))
-                            .label("Try again")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.web_request(Request::WebSync, cx);
-                            })),
-                    ),
-                ),
-            );
-        }
-        block.into_any_element()
-    }
-
-    /// Link this computer to the website, to open it from there.
-    fn website_section(
-        &self,
-        web: &loft_config::WebConfig,
-        status: &WebStatus,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let site: WebsiteStatus = status.website.clone();
-        let host = bare_host(&site.url).to_owned();
-        let mut section = v_flex().child(heading(
-            "Open from anywhere",
-            &format!(
-                "Sign in with Google at {host} to see this computer and open it from your phone or any other browser. Agentloft's traffic doesn't go through the website; it only signs you in."
-            ),
-            p,
-        ));
-        if let Some(account) = site.account.clone() {
-            let open_site = site.url.clone();
-            let detail = match &site.reported_url {
-                Some(url) => format!("{host} opens it at {url}/."),
-                None if web.tunnel.is_some() => {
-                    format!("{host} learns its address once the tunnel is connected.")
-                }
-                None => format!(
-                    "{host} has no address to open it at: turn on Public through Cloudflare above."
-                ),
-            };
-            section = section.child(row(
-                &format!("Linked to {account}"),
-                &detail,
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("web-site-open")
-                            .small()
-                            .outline()
-                            .icon(Icon::new(IconName::ExternalLink))
-                            .label("Open website")
-                            .on_click(move |_, _, cx| cx.open_url(&open_site)),
-                    )
-                    .child(
-                        Button::new("web-site-unlink")
-                            .small()
-                            .ghost()
-                            .label("Unlink")
-                            .tooltip("Removes this computer from the website")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.web_request(Request::WebUnlink, cx);
-                            })),
-                    )
-                    .into_any_element(),
-                p,
-            ));
-        } else if let Some(pending) = site.pending.clone() {
-            let again = pending.verify_url.clone();
-            // The code is what the person compares with the website's page,
-            // so it is shown large, not inside a sentence.
-            let buttons = h_flex()
-                .gap_2()
-                .child(
-                    Button::new("web-site-again")
-                        .small()
-                        .outline()
-                        .icon(Icon::new(IconName::ExternalLink))
-                        .label("Open the page again")
-                        .on_click(move |_, _, cx| open_secret_link(cx, &again)),
-                )
-                .child(
-                    Button::new("web-site-cancel")
-                        .small()
-                        .ghost()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.web_request(Request::WebLinkCancel, cx);
-                        })),
-                );
-            section = section.child(
-                h_flex()
-                    .gap_6()
-                    .items_center()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(p.border.opacity(0.6))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Waiting for you in the browser"),
-                            )
-                            .child(div().text_xs().text_color(p.muted_foreground).child(
-                                "Sign in there, and approve only if the page shows this code:",
-                            ))
-                            .child(
-                                h_flex().pt_2().child(
-                                    div()
-                                        .px_4()
-                                        .py_1p5()
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(p.border)
-                                        .bg(p.muted)
-                                        .font_family(p.mono.clone())
-                                        .text_size(px(26.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.foreground)
-                                        .child(pending.user_code.clone()),
-                                ),
-                            ),
-                    )
-                    .child(div().flex_shrink_0().child(buttons)),
-            );
-        } else {
-            section = section.child(row(
-                "Not linked",
-                &format!("Opens {host} in your browser, to sign in with Google and approve. Linking also puts this computer online through Cloudflare (Public through Cloudflare, above), reachable only through the website."),
-                Button::new("web-site-link")
-                    .small()
-                    .primary()
-                    .label("Link this computer")
-                    .on_click(cx.listener(|this, _, _, cx| this.link_start(cx)))
-                    .into_any_element(),
-                p,
-            ));
-        }
-        if let Some(error) = site.error.clone() {
-            section = section.child(note(error, p.danger));
-        }
-        section.into_any_element()
     }
 
     /// One place web access can be reached: what it is, its address, and
@@ -867,10 +605,7 @@ impl SettingsView {
                     .text_color(p.muted_foreground)
                     .child(format!("{}/", address.url)),
             )
-            .child(if address.kind == "cloudflare" {
-                // The public address takes no pairing link.
-                div().into_any_element()
-            } else if address.default {
+            .child(if address.default {
                 div()
                     .px_2()
                     .py_0p5()
@@ -944,8 +679,8 @@ impl SettingsView {
     }
 }
 
-/// Open a link whose fragment is a secret (the pairing token, the
-/// website's link key) in the browser. On Linux the URL would be the
+/// Open a link whose fragment is a secret (the pairing token) in
+/// the browser. On Linux the URL would be the
 /// command line of `xdg-open` and of the browser, which every account on
 /// the computer can read (`/proc/<pid>/cmdline`): there the browser is
 /// sent to a page of the user's own that goes on to the link instead.

@@ -1156,6 +1156,64 @@ async fn automatic_cleanup_never_deletes_a_remote_branch() {
     );
 }
 
+/// The hourly look at the worktrees asks their remotes for nothing when
+/// cleaning up is turned off.
+#[tokio::test]
+async fn the_sweep_fetches_only_to_clean_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, remote) = (dir.path().join("repo"), dir.path().join("remote.git"));
+    std::fs::create_dir_all(&repo).unwrap();
+    git(dir.path(), &["init", "-q", "--bare", "remote.git"]);
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@t"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let origin = remote.to_string_lossy();
+    git(&repo, &["remote", "add", "origin", &origin]);
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let config_file = dir.path().join("config.toml");
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            worktrees_dir: dir.path().join("worktrees"),
+            config_file: Some(config_file.clone()),
+            ..Default::default()
+        },
+    );
+    let thread = new_thread(&core, &repo).await;
+    core.handle(Request::SetThreadWorkspace {
+        thread_id: thread.id.clone(),
+        worktree: true,
+        base: None,
+    })
+    .await
+    .unwrap();
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "hello".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, turn_done).await;
+
+    // Something new at the remote, which this copy forgets it knew.
+    let old = git(&repo, &["rev-parse", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let new = git(&repo, &["rev-parse", "main"]);
+    let known = "refs/remotes/origin/main";
+    git(&repo, &["update-ref", known, old.trim()]);
+    for (cleanup, knows) in [("off", &old), ("offer", &new)] {
+        let config = format!("[worktrees]\ncleanup = \"{cleanup}\"\n");
+        std::fs::write(&config_file, config).unwrap();
+        core.handle(Request::ReloadConfig).await.unwrap();
+        core.check_all_landed().await;
+        assert_eq!(&git(&repo, &["rev-parse", known]), knows, "{cleanup}");
+    }
+}
+
 #[tokio::test]
 async fn fork_gets_own_worktree_and_saved_context() {
     let dir = tempfile::tempdir().unwrap();
@@ -5283,7 +5341,7 @@ async fn git_file_action_stages_unstages_and_discards() {
 }
 
 #[tokio::test]
-async fn verify_checks_and_hunk_patch_and_app_update() {
+async fn verify_checks_and_hunk_patch() {
     let f = fixture();
     let work = tempfile::tempdir().unwrap();
     let p = work.path();
@@ -5367,28 +5425,141 @@ async fn verify_checks_and_hunk_patch_and_app_update() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest);
+}
 
-    // App update check with fake fetcher.
-    let dir = tempfile::tempdir().unwrap();
-    let core_with_fetch = Core::new(
-        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+/// The stand-in agent's model at a dollar a token, as fetched at `at_ms`.
+fn fake_prices(at_ms: i64) -> loft_config::pricing::Catalog {
+    use loft_config::pricing::{Catalog, CatalogPrice, Price};
+    let price = Price {
+        input: 1e6,
+        output: 1e6,
+        cache_read: 1e6,
+        cache_write: 1e6,
+    };
+    let above = vec![];
+    Catalog {
+        fetched_at_ms: at_ms,
+        models: [("fake-model".to_owned(), CatalogPrice { price, above })].into(),
+    }
+}
+
+/// A core whose settings are in `dir`, and which fetches prices with `fetch`.
+fn core_with_prices(dir: &std::path::Path, fetch: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
+    Core::new(
+        Store::open(&dir.join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            fetch: Some(Arc::new(|_| {
-                Ok(r#"{"tag_name":"v99.0.0","html_url":"https://github.com/agentloft/agentloft/releases/tag/v99.0.0"}"#.into())
+            config_file: Some(dir.join("config.toml")),
+            fetch_prices: Some(Arc::new(move |url| {
+                assert_eq!(url, loft_config::UsageConfig::default().price_catalog);
+                fetch();
+                Ok(fake_prices(loft_store::now_ms()))
             })),
             ..Default::default()
         },
-    );
-    let Response::AppUpdate { update } = core_with_fetch
-        .handle(Request::CheckAppUpdate)
-        .await
-        .unwrap()
-    else {
-        panic!("expected AppUpdate");
+    )
+}
+
+/// One turn with something to price.
+async fn priced_turn(core: &Arc<Core>, dir: &std::path::Path) {
+    let thread_id = new_thread(core, dir).await.id;
+    core.handle(Request::SendMessage {
+        thread_id: thread_id.clone(),
+        text: "hello".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(core, &thread_id, turn_done).await;
+}
+
+/// The cost in a usage report; `None`: nothing in it has a price.
+async fn reported_cost(core: &Arc<Core>) -> Option<f64> {
+    let report = Request::UsageReport {
+        utc_offset_min: 0,
+        from_day: None,
+        to_day: None,
     };
-    assert!(update.update_available);
-    assert_eq!(update.latest.as_deref(), Some("99.0.0"));
+    match core.handle(report).await.unwrap() {
+        Response::Json { value } => value["total"]["cost"].as_f64(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Model prices come from the internet: only when a report is asked for that
+/// has something to price, once however many ask, never once turned off.
+#[tokio::test]
+async fn prices_are_fetched_only_to_be_shown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    // The fetch goes on once `go_on` is dropped.
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let core = core_with_prices(dir.path(), {
+        let asked = asked.clone();
+        move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            let _ = wait.lock().unwrap().recv();
+        }
+    });
+    let configure = async |text: &str| {
+        std::fs::write(dir.path().join("config.toml"), text).unwrap();
+        core.handle(Request::ReloadConfig).await.unwrap();
+    };
+
+    reported_cost(&core).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing to price");
+
+    priced_turn(&core, dir.path()).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "nobody looked at them");
+
+    configure("[usage]\nprice_catalog = \" \"\n").await;
+    assert_eq!(reported_cost(&core).await, None);
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "turned off");
+
+    // Two at once: one asks, both wait for it, and both use its prices.
+    configure("").await;
+    let release = async {
+        while asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(go_on);
+    };
+    let (one, two, ()) = tokio::join!(reported_cost(&core), reported_cost(&core), release);
+    assert!(one.is_some_and(|cost| cost > 10.), "{one:?}");
+    assert_eq!(two, one);
+    assert_eq!(reported_cost(&core).await, one);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    // Turned off again: those fetched before aren't used either.
+    configure("[usage]\nprice_catalog = \"\"\n").await;
+    assert_eq!(reported_cost(&core).await, None);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// Prices kept from before are used as they are for a day.
+#[tokio::test]
+async fn prices_are_fetched_again_after_a_day() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const HOUR: i64 = 60 * 60 * 1000;
+    // Too old, or from a clock that was ahead.
+    for old in [25, -25] {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let core = core_with_prices(dir.path(), {
+            let asked = asked.clone();
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        priced_turn(&core, dir.path()).await;
+        for (hours, fetches) in [(23, 0), (old, 1)] {
+            core.set_price_catalog(fake_prices(loft_store::now_ms() - hours * HOUR));
+            assert!(reported_cost(&core).await.is_some());
+            assert_eq!(asked.load(Ordering::SeqCst), fetches, "{hours} hours old");
+        }
+    }
 }
 
 #[tokio::test]

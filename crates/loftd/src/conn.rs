@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! One client connection: handshake, requests, subscriptions.
 //!
 //! The same loop serves both transports: the Unix socket (length-prefixed
@@ -510,41 +511,12 @@ async fn handle_local(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
                 status: web.status(),
             })
         }
-        Request::WebLinkStart => {
-            let web = web()?;
-            // A failure is part of the status (`website.error`).
-            web.link_start().await;
-            Ok(Response::WebStatus {
-                status: web.status(),
-            })
-        }
-        Request::WebLinkCancel => {
-            let web = web()?;
-            web.link_cancel();
-            Ok(Response::WebStatus {
-                status: web.status(),
-            })
-        }
-        Request::WebUnlink => {
-            let web = web()?;
-            web.unlink().await;
-            Ok(Response::WebStatus {
-                status: web.status(),
-            })
-        }
-        Request::WebSync => {
-            let web = web()?;
-            web.sync_now();
-            Ok(Response::WebStatus {
-                status: web.status(),
-            })
-        }
         // The listener follows the config; answer once it has caught up, so
         // a status asked right after is true.
         Request::ReloadConfig => {
             let result = hub.core.handle(Request::ReloadConfig).await;
             if let Some(web) = &hub.web {
-                web.apply(&hub.core.config().web).await;
+                web.follow().await;
             }
             result
         }
@@ -714,7 +686,7 @@ impl Drop for Watching {
 }
 
 /// How many pictures one viewer may have on the way at once. One at a
-/// time, a link with a long round trip (a phone, through the tunnel) gets
+/// time, a link with a long round trip (a phone, far away) gets
 /// one picture per round trip: about two a second at 500 ms. So more may be
 /// on the way, as many as keep about one waiting in the link's queue
 /// (judged by how much slower acknowledgements come back than the quickest

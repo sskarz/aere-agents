@@ -1,8 +1,9 @@
+// Changed for Aere Agents.
 //! API list prices, to estimate what a turn would cost at API rates when
 //! its agent doesn't say (Codex, most ACP agents). USD per million tokens.
 //!
 //! Where a price comes from, first to last: `[pricing."<model>"]` in
-//! config.toml; the catalog the daemon fetches from models.dev each day
+//! config.toml; the catalog the daemon fetches from models.dev
 //! ([`Catalog`], `[usage] price_catalog`); the table below (Anthropic's and
 //! OpenAI's list prices as of November 2026), for when there's no catalog.
 
