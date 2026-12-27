@@ -4,6 +4,7 @@
 //! fans them out on a broadcast bus together with ephemeral streaming deltas.
 
 mod agent_limits;
+mod agent_role;
 mod agent_updates;
 mod automations;
 mod browser;
@@ -33,6 +34,7 @@ mod worktrees;
 
 pub use automations::{describe as describe_schedule, local_text, parse_local};
 
+pub use agent_role::AgentPass;
 use anyhow::Result;
 use loft_harness::Harness;
 use loft_protocol::{
@@ -41,7 +43,7 @@ use loft_protocol::{
     Topic, TurnStatus,
 };
 use loft_store::{Store, now_ms};
-pub use remote::{RemotePolicy, redact_settings};
+pub use remote::RemotePolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -132,9 +134,7 @@ pub struct McpBridge {
     pub home: PathBuf,
 }
 
-/// Names the thread an agent process works for, in its environment (the
-/// `agent-device` command line passes it on to the daemon).
-pub const THREAD_ENV: &str = "AGENTLOFT_THREAD_ID";
+pub use loft_config::{SESSION_PASS_ENV, THREAD_ENV};
 
 impl McpBridge {
     /// Where the commands agents run in their shells live (`agent-device`);
@@ -318,6 +318,8 @@ pub struct Core {
     updating: Mutex<std::collections::HashSet<String>>,
     /// Voice input's models and the processes that run them.
     voice: loft_voice::Voice,
+    /// The keys of the agents' sessions that run now (`agent_role.rs`).
+    pub(crate) agent_keys: agent_role::AgentKeys,
     opts: CoreOptions,
     // Scripts (D)
     /// Agents' browser scripts: each tab's `state`, and how many run.
@@ -490,6 +492,7 @@ impl Core {
                 .is_some_and(|v| v == "1"),
         });
         Arc::new(Self {
+            agent_keys: Default::default(),
             devices,
             voice,
             store: Mutex::new(store),
@@ -1732,24 +1735,7 @@ impl Core {
                 from_day,
                 to_day,
             } => self.usage_report(utc_offset_min, from_day, to_day),
-            Request::ChangeSetting { key, value, from } => {
-                if let Some(from) = &from {
-                    self.check_agent_setting(from, &key, &value)?;
-                    let shown = match &value {
-                        serde_json::Value::Null => "its default".to_owned(),
-                        v => agent_limits::shorten(&v.to_string(), 200),
-                    };
-                    self.ask_agent(
-                        from,
-                        format!("change the setting `{key}` to {shown}"),
-                        "The agent asked to change one of Agentloft's settings. It stays \
-                         changed after this turn."
-                            .into(),
-                    )
-                    .await?;
-                }
-                self.change_setting(&key, &value)
-            }
+            Request::ChangeSetting { key, value } => self.change_setting(&key, &value),
             Request::SaveTheme { toml, select, id } => {
                 self.save_theme(&toml, select, id.as_deref())
             }
@@ -2439,7 +2425,7 @@ impl Core {
                 from,
             } => {
                 let readable = match &from {
-                    Some(from) => self.agent_reads(from)?,
+                    Some(from) => Some(self.agent_reads(from)?),
                     None => None,
                 };
                 Ok(Response::Json {
@@ -2461,14 +2447,6 @@ impl Core {
                 Ok(Response::Text {
                     text: self.read_thread_text(&thread_id, detail)?,
                 })
-            }
-            Request::AgentApproval {
-                thread_id,
-                title,
-                reason,
-            } => {
-                self.ask_agent(&thread_id, title, reason).await?;
-                Ok(Response::Ok)
             }
             Request::RequestSecret {
                 thread_id,
@@ -2521,24 +2499,9 @@ impl Core {
                 Ok(Response::Ok)
             }
             Request::ListAutomations => Ok(Response::Json {
-                value: self.automations_json()?,
+                value: self.automations_json(None)?,
             }),
-            Request::SaveAutomation { id, spec, from } => {
-                if let Some(from) = &from {
-                    self.check_agent_automation(from, &spec)?;
-                    let what = if id.is_some() { "change" } else { "create" };
-                    self.ask_agent(
-                        from,
-                        format!("{what} the automation “{}”", spec.name),
-                        format!(
-                            "It starts a new thread on its schedule, with this prompt: {}",
-                            agent_limits::shorten(&spec.prompt, 400)
-                        ),
-                    )
-                    .await?;
-                }
-                self.save_automation(id, spec, from)
-            }
+            Request::SaveAutomation { id, spec, from } => self.save_automation(id, spec, from),
             Request::SetAutomationEnabled { id, enabled } => {
                 self.set_automation_enabled(&id, enabled)
             }
@@ -3538,15 +3501,19 @@ pub(crate) fn agent_env(
 }
 
 /// What an agent's session runs with: [`agent_env`], plus the thread it
-/// works for ([`THREAD_ENV`]) and, with the MCP bridge, the commands of
+/// works for ([`THREAD_ENV`]), the session's key and, with the MCP bridge, the commands of
 /// [`McpBridge::bin_dir`] first on its `PATH`.
 pub(crate) fn session_env(
     base: &std::collections::HashMap<String, String>,
     hcfg: &loft_config::HarnessConfig,
     bridge: Option<&McpBridge>,
     thread: &ThreadId,
+    key: Option<&agent_role::SessionKey>,
 ) -> std::collections::HashMap<String, String> {
     let mut env = agent_env(base, hcfg);
+    if let Some(key) = key {
+        env.insert(SESSION_PASS_ENV.into(), key.expose().to_owned());
+    }
     env.insert(THREAD_ENV.into(), thread.to_string());
     if let Some(bridge) = bridge {
         // Windows' names aren't case-sensitive: one `PATH`, however spelt.
@@ -3609,3 +3576,5 @@ fn expand_tilde(path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod who_may_tests;

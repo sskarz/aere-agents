@@ -1,0 +1,510 @@
+// Added for Aere Agents.
+//! Who may ask the daemon for what (`docs/who-may.md`), over its real
+//! socket: the person's own program, an agent, and whoever shows no good key.
+
+mod agents;
+
+use agents::Agents;
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt as _};
+use loft_client::{Client, ClientEvent, key};
+use loft_config::Paths;
+use loft_core::SESSION_PASS_ENV;
+use loft_protocol::*;
+use loftd::{Daemon, DaemonOptions};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+/// Long enough for a busy machine; only a hung test waits for it.
+const HUNG: Duration = Duration::from_secs(30);
+
+struct Env {
+    dir: tempfile::TempDir,
+    paths: Paths,
+    agents: Agents,
+    daemon: Daemon,
+}
+
+impl Env {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("home"));
+        std::fs::create_dir_all(&paths.home).unwrap();
+        // No browser is started, and no website asked.
+        let missing = dir.path().join("no-such-browser");
+        std::fs::write(
+            paths.config_file(),
+            format!(
+                "[browser]\nexecutable = {:?}\n\n[web]\nwebsite = \"http://127.0.0.1:9\"\n",
+                missing.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let agents = Agents::default();
+        let daemon = daemon(&paths, &agents).await;
+        Self {
+            dir,
+            paths,
+            agents,
+            daemon,
+        }
+    }
+
+    async fn app(&self) -> (Client, UnboundedReceiver<ClientEvent>) {
+        Client::connect(&self.paths, ClientKind::Test, "app")
+            .await
+            .unwrap()
+    }
+
+    async fn agent(&self, key: &SecretString) -> (Client, UnboundedReceiver<ClientEvent>) {
+        Client::connect_as_agent(&self.paths, key, ClientKind::Test, "agent")
+            .await
+            .unwrap()
+    }
+
+    /// A thread in the project in folder `name`.
+    async fn thread(&self, app: &Client, name: &str) -> Thread {
+        let folder = self.dir.path().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let add = Request::AddProject {
+            path: folder.to_string_lossy().into_owned(),
+            name: None,
+        };
+        let Response::Project { project } = app.request(add).await.unwrap() else {
+            panic!()
+        };
+        let create = Request::CreateThread {
+            project_id: project.id,
+            harness: HarnessId(HarnessId::FAKE.into()),
+            title: None,
+        };
+        let Response::Thread { thread } = app.request(create).await.unwrap() else {
+            panic!()
+        };
+        thread
+    }
+}
+
+async fn daemon(paths: &Paths, agents: &Agents) -> Daemon {
+    Daemon::start(DaemonOptions {
+        paths: paths.clone(),
+        harnesses: vec![Arc::new(agents.clone())],
+        capture_login_env: false,
+        check_agent_updates: false,
+        mcp_bridge: Agents::bridge(paths),
+        web_bundle: None,
+        device_backends: Some(Vec::new()),
+    })
+    .await
+    .unwrap()
+}
+
+fn forbidden<T>(r: &Result<T, ErrorBody>) -> bool {
+    matches!(r, Err(e) if e.code == ErrorCode::Forbidden)
+}
+
+/// One of every request, about `thread` and folders under `dir`.
+fn requests(thread: &Thread, dir: &Path) -> Vec<Request> {
+    let all: Value =
+        serde_json::from_str(include_str!("../../loft-protocol/testdata/requests.json")).unwrap();
+    let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let with = [
+        ("$THREAD", thread.id.to_string()),
+        ("$PROJECTS", path("projects")),
+        ("$PROJECT", thread.project_id.to_string()),
+        ("$AUTOMATION", "none".into()),
+        ("$SECRET", path("none")),
+        ("$FOLDER", path("none")),
+        ("$OUTSIDE", path("none")),
+    ];
+    let mut requests = Vec::new();
+    for sample in all["requests"].as_array().unwrap() {
+        let mut text = sample.to_string();
+        for (name, value) in &with {
+            let quoted = Value::String(value.clone()).to_string();
+            text = text.replace(name, quoted.trim_matches('"'));
+        }
+        requests.push(serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}")));
+    }
+    requests
+}
+
+fn op(req: &Request) -> String {
+    let req = serde_json::to_value(req).unwrap();
+    req["op"].as_str().unwrap().to_owned()
+}
+
+/// The person's own program may make every request there is
+/// (`every_request_is_on_the_page_once` in `loft-core` sees to it that these
+/// are all). They are about a thread nobody has, so little comes of them.
+#[tokio::test]
+async fn the_app_may_make_every_request() {
+    let env = Env::start().await;
+    let (app, _rx) = env.app().await;
+    let mut nobodys = env.thread(&app, "here").await;
+    nobodys.id = ThreadId::new();
+    nobodys.project_id = ProjectId::new();
+    let (last, others): (Vec<_>, Vec<_>) = requests(&nobodys, env.dir.path())
+        .into_iter()
+        .partition(|r| matches!(r, Request::Shutdown { .. }));
+    assert_eq!(last.len(), 1);
+    for req in others.into_iter().chain(last) {
+        let what = format!("{req:?}");
+        let answer = tokio::time::timeout(HUNG, app.request(req))
+            .await
+            .unwrap_or_else(|_| panic!("no answer: {what}"));
+        assert!(!forbidden(&answer), "{what}: {answer:?}");
+    }
+    tokio::time::timeout(HUNG, env.daemon.wait_for_shutdown_request())
+        .await
+        .expect("told to stop, last");
+    env.daemon.shutdown().await;
+}
+
+/// What the page says an agent may not do is refused on the socket too, and
+/// it is told of nothing.
+#[tokio::test]
+async fn an_agent_is_held_to_the_page() {
+    let env = Env::start().await;
+    let (app, _rx) = env.app().await;
+    let thread = env.thread(&app, "here").await;
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    let page = include_str!("../../../docs/who-may.md");
+    let refused: BTreeSet<&str> = page
+        .lines()
+        .filter_map(|l| l.strip_prefix("| `")?.split_once("` | no |"))
+        .map(|(op, _)| op)
+        .collect();
+    assert!(refused.contains("respond_request") && refused.len() > 50);
+    let (agent, _rx) = env.agent(&key).await;
+    for req in requests(&thread, env.dir.path()) {
+        if refused.contains(op(&req).as_str()) {
+            let what = format!("{req:?}");
+            assert!(forbidden(&agent.request(req).await), "{what}");
+        }
+    }
+    // Still there, and still itself.
+    assert_eq!(agent.request(Request::Ping).await.unwrap(), Response::Pong);
+
+    // What happens in the app is not told to it: not even its own thread's.
+    for topic in [
+        Topic::Workspace,
+        Topic::Thread(thread.id.clone()),
+        Topic::Devices,
+    ] {
+        let (agent, mut rx) = env.agent(&key).await;
+        agent.subscribe(topic.clone());
+        assert_hung_up(&mut rx).await;
+    }
+    env.daemon.shutdown().await;
+}
+
+/// The connection ends, with nothing told on it but why.
+async fn assert_hung_up(rx: &mut UnboundedReceiver<ClientEvent>) {
+    let end = async {
+        while let Some(event) = rx.recv().await {
+            assert!(
+                matches!(event, ClientEvent::Fatal(_) | ClientEvent::Disconnected),
+                "{event:?}"
+            );
+        }
+    };
+    tokio::time::timeout(HUNG, end).await.expect("hung up");
+}
+
+/// An agent waiting for the person's answer can't give it itself, nor make
+/// its own rules, nor look into another project.
+#[tokio::test]
+async fn an_agent_cannot_answer_for_the_person() {
+    let env = Env::start().await;
+    let (app, mut rx) = env.app().await;
+    let thread = env.thread(&app, "here").await;
+    let other = env.thread(&app, "there").await;
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    app.subscribe(Topic::Thread(thread.id.clone()));
+    let send = Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "approve".into(),
+        attachments: vec![],
+    };
+    app.request(send).await.unwrap();
+    let asked = tokio::time::timeout(HUNG, async {
+        loop {
+            match rx.recv().await.expect("connection closed") {
+                ClientEvent::Event { event, .. } => {
+                    if let Event::RequestOpened { request } = event.event {
+                        return request;
+                    }
+                }
+                ClientEvent::Snapshot {
+                    snapshot: Snapshot::Thread { requests, .. },
+                    ..
+                } => {
+                    if let Some(open) = requests
+                        .into_iter()
+                        .find(|r| r.status == RequestStatus::Open)
+                    {
+                        return open;
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the agent asks");
+
+    let (agent, _rx) = env.agent(&key).await;
+    let settings = std::fs::read_to_string(env.paths.config_file()).unwrap();
+    for decision in [DecisionKind::AllowOnce, DecisionKind::AllowSession] {
+        let answer = Request::RespondRequest {
+            thread_id: thread.id.clone(),
+            request_id: asked.id.clone(),
+            decision,
+            reply: None,
+        };
+        assert!(forbidden(&agent.request(answer).await));
+    }
+    let more = Request::SetPermissionMode {
+        thread_id: thread.id.clone(),
+        mode: Some(PermissionMode::FullAccess),
+    };
+    assert!(forbidden(&agent.request(more).await));
+    let setting = Request::ChangeSetting {
+        key: "harness.fake.default_permission_mode".into(),
+        value: json!("full-access"),
+    };
+    assert!(forbidden(&agent.request(setting).await));
+    let read = Request::ReadThread {
+        thread_id: other.id.clone(),
+        detail: ReadDetail::Full,
+        from: None,
+    };
+    let read = agent.request(read).await.unwrap_err();
+    assert_eq!(read.code, ErrorCode::NotFound, "{read:?}");
+
+    // The question is still the person's, and nothing else changed.
+    let (looks, mut rx) = env.app().await;
+    looks.subscribe(Topic::Thread(thread.id.clone()));
+    let Some(ClientEvent::Snapshot {
+        snapshot:
+            Snapshot::Thread {
+                thread: now,
+                requests,
+                ..
+            },
+        ..
+    }) = tokio::time::timeout(HUNG, rx.recv()).await.unwrap()
+    else {
+        panic!()
+    };
+    let still = requests.iter().find(|r| r.id == asked.id).unwrap();
+    assert_eq!(still.status, RequestStatus::Open);
+    assert_ne!(now.permission_mode, Some(PermissionMode::FullAccess));
+    let after = std::fs::read_to_string(env.paths.config_file()).unwrap();
+    assert_eq!(after, settings);
+    env.daemon.shutdown().await;
+}
+
+/// The end of a session ends its key and what is connected with it.
+#[tokio::test]
+async fn a_key_ends_with_its_session() {
+    let env = Env::start().await;
+    let (app, _rx) = env.app().await;
+    let thread = env.thread(&app, "here").await;
+    let sibling = env.thread(&app, "here").await;
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    let others = env.agents.key(&env.paths, &sibling.id).await;
+    assert_ne!(key, others);
+    let (agent, mut agents_rx) = env.agent(&key).await;
+    assert_eq!(agent.request(Request::Ping).await.unwrap(), Response::Pong);
+    let (sibling_agent, _sibling_rx) = env.agent(&others).await;
+
+    let archive = Request::ArchiveThread {
+        thread_id: thread.id.clone(),
+        force: true,
+    };
+    app.request(archive).await.unwrap();
+    assert_hung_up(&mut agents_rx).await;
+    assert!(agent.request(Request::Ping).await.is_err());
+    let again = Client::connect_as_agent(&env.paths, &key, ClientKind::Test, "agent").await;
+    assert!(again.is_err(), "its key is good for nothing");
+    // Another thread's agent goes on.
+    let pong = sibling_agent.request(Request::Ping).await.unwrap();
+    assert_eq!(pong, Response::Pong);
+
+    // Nor does any key outlive the daemon: each start makes new ones.
+    let before = key::read(&env.paths).unwrap();
+    let Env {
+        dir: _dir,
+        paths,
+        agents,
+        daemon: old,
+    } = env;
+    old.shutdown().await;
+    drop((app, agent, sibling_agent));
+    let new = daemon(&paths, &agents).await;
+    assert_ne!(key::read(&paths).unwrap(), before);
+    for old in [&before, &others] {
+        let r = Client::connect_as_agent(&paths, old, ClientKind::Test, "old").await;
+        assert!(r.is_err());
+    }
+    new.shutdown().await;
+}
+
+/// Whoever doesn't show a good key first is told so and nothing else.
+#[tokio::test]
+async fn nothing_is_answered_without_a_good_key() {
+    let env = Env::start().await;
+    let app_key = key::read(&env.paths).unwrap();
+    let hello = json!({
+        "type": "hello", "protocol_version": PROTOCOL_VERSION,
+        "client_kind": "test", "client_build": "stranger"
+    });
+    let ping = json!({ "type": "request", "id": 1, "body": { "op": "ping" } });
+    let of = |key: &str| json!({ "type": "key", "key": key });
+    let short = &app_key.expose()[1..];
+    let firsts = [
+        // As every client did before there were keys.
+        hello.to_string(),
+        ping.to_string(),
+        of("").to_string(),
+        of(short).to_string(),
+        of(&app_key.expose().to_uppercase()).to_string(),
+        of(&format!("{} ", app_key.expose())).to_string(),
+        json!({ "type": "key" }).to_string(),
+        "not json".into(),
+        String::new(),
+        // Good, but longer than a key ever is.
+        json!({ "type": "key", "key": app_key.expose(), "more": "x".repeat(2000) }).to_string(),
+    ];
+    // All at once: on Windows only the daemon can end it, after a while.
+    let strangers = firsts.map(|first| {
+        let (socket, hello, ping) = (env.paths.socket_file(), hello.to_string(), ping.to_string());
+        async move {
+            let stream = loft_client::local::connect(&socket).await.unwrap();
+            let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+            // It may hang up before it has heard it all.
+            for message in [&first, &hello, &ping] {
+                if framed.send(Bytes::from(message.clone())).await.is_err() {
+                    break;
+                }
+            }
+            let _ = SinkExt::<Bytes>::close(&mut framed).await;
+            let mut answers = Vec::new();
+            let told = async {
+                while let Some(Ok(frame)) = framed.next().await {
+                    answers.push(serde_json::from_slice::<Value>(&frame).unwrap());
+                }
+            };
+            tokio::time::timeout(HUNG, told).await.expect("hung up");
+            (first, answers)
+        }
+    });
+    for (first, answers) in futures::future::join_all(strangers).await {
+        assert!(answers.len() <= 1, "{first}: {answers:?}");
+        for answer in answers {
+            assert_eq!(answer["type"], "fatal", "{first}: {answer}");
+            assert_eq!(answer["code"], "forbidden", "{first}: {answer}");
+        }
+    }
+    // The right one still works, and nobody else was hurt.
+    let (app, _rx) = env.app().await;
+    assert_eq!(app.request(Request::Ping).await.unwrap(), Response::Pong);
+    env.daemon.shutdown().await;
+}
+
+/// Everything the daemon logs in this test program, whatever its level.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every file under `dir`.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(files(&path));
+        } else {
+            found.push(path);
+        }
+    }
+    found
+}
+
+/// The keys stand in no arguments, no log and no file but the app's own.
+#[tokio::test]
+async fn the_keys_show_nowhere() {
+    let log = Log::default();
+    let writer = log.clone();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .init();
+    let env = Env::start().await;
+    let (app, _rx) = env.app().await;
+    let thread = env.thread(&app, "here").await;
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    let app_key = key::read(&env.paths).unwrap();
+    let (agent, _rx) = env.agent(&key).await;
+    assert!(forbidden(&agent.request(Request::GetSettings).await));
+    // Refused ones aren't written down either.
+    let wrong = SecretString::new(format!("{}x", key.expose()));
+    let r = Client::connect_as_agent(&env.paths, &wrong, ClientKind::Test, "wrong").await;
+    assert!(r.is_err());
+
+    // How the agent's program is started: the key is in its environment,
+    // and the server it starts is told which variable to take.
+    let session = env.agents.session(&thread.id).unwrap();
+    assert_eq!(session.env[SESSION_PASS_ENV], key.expose());
+    let server = &session.mcp_servers[0];
+    assert_eq!(server.env, [SESSION_PASS_ENV]);
+    assert!(!format!("{:?}{:?}", server, session.extra_args).contains(key.expose()));
+    let elsewhere = session.env.iter().filter(|(k, _)| *k != SESSION_PASS_ENV);
+    for (name, value) in elsewhere {
+        assert!(
+            !value.contains(key.expose()) && !value.contains(app_key.expose()),
+            "{name}"
+        );
+    }
+
+    let has = |bytes: &[u8], key: &SecretString| {
+        let key = key.expose().as_bytes();
+        bytes.windows(key.len()).any(|w| w == key)
+    };
+    let all = files(&env.paths.home);
+    assert!(all.contains(&env.paths.app_key_file()), "{all:?}");
+    for file in all {
+        // A socket, or gone since.
+        let Ok(bytes) = std::fs::read(&file) else {
+            continue;
+        };
+        assert!(!has(&bytes, &key), "{}", file.display());
+        assert!(
+            !has(&bytes, &app_key) || file == env.paths.app_key_file(),
+            "{}",
+            file.display()
+        );
+    }
+    env.daemon.shutdown().await;
+    let log = log.0.lock().unwrap().clone();
+    let text = String::from_utf8_lossy(&log);
+    assert!(text.contains("refused a program"), "it was listening");
+    assert!(!has(&log, &key) && !has(&log, &app_key));
+}

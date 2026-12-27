@@ -31,7 +31,7 @@ fn fixture() -> Fixture {
     }
 }
 
-async fn new_thread(core: &Arc<Core>, dir: &std::path::Path) -> Thread {
+pub(crate) async fn new_thread(core: &Arc<Core>, dir: &std::path::Path) -> Thread {
     let Response::Project { project } = core
         .handle(Request::AddProject {
             path: dir.to_string_lossy().into_owned(),
@@ -56,7 +56,7 @@ async fn new_thread(core: &Arc<Core>, dir: &std::path::Path) -> Thread {
     thread
 }
 
-fn thread_snapshot(
+pub(crate) fn thread_snapshot(
     core: &Core,
     id: &ThreadId,
 ) -> (
@@ -77,7 +77,7 @@ fn thread_snapshot(
     }
 }
 
-async fn wait_for(
+pub(crate) async fn wait_for(
     core: &Core,
     id: &ThreadId,
     pred: impl Fn(&Thread, &[loft_protocol::Turn]) -> bool,
@@ -1790,12 +1790,12 @@ fn agents_get_the_device_command_on_their_path() {
     let sep = loft_config::PATH_SEPARATOR;
     let base = std::collections::HashMap::from([("PATH".to_owned(), "/bin".to_owned())]);
     let hcfg = loft_config::HarnessConfig::default();
-    let env = crate::session_env(&base, &hcfg, Some(&bridge), &thread);
+    let env = crate::session_env(&base, &hcfg, Some(&bridge), &thread, None);
     let bin = bridge.bin_dir().to_string_lossy().into_owned();
     assert_eq!(env["PATH"], format!("{bin}{sep}/bin"));
     assert_eq!(env[THREAD_ENV], "t-1");
     // Without the bridge there is no command, but the thread is still named.
-    let env = crate::session_env(&base, &hcfg, None, &thread);
+    let env = crate::session_env(&base, &hcfg, None, &thread, None);
     assert_eq!(env["PATH"], "/bin");
     assert_eq!(env[THREAD_ENV], "t-1");
 
@@ -2195,7 +2195,7 @@ async fn project_defaults_shape_new_threads() {
 }
 
 #[tokio::test]
-async fn agents_change_settings_and_add_themes() {
+async fn settings_are_changed_and_themes_added() {
     let dir = tempfile::tempdir().unwrap();
     let config_file = dir.path().join("config.toml");
     let core = Core::new(
@@ -2213,14 +2213,12 @@ async fn agents_change_settings_and_add_themes() {
     call(Request::ChangeSetting {
         key: "ui.theme".into(),
         value: serde_json::json!("dark"),
-        from: None,
     })
     .await
     .unwrap();
     call(Request::ChangeSetting {
         key: "harness.codex.default_model".into(),
         value: serde_json::json!("gpt-6"),
-        from: None,
     })
     .await
     .unwrap();
@@ -2237,7 +2235,6 @@ async fn agents_change_settings_and_add_themes() {
             call(Request::ChangeSetting {
                 key: key.into(),
                 value,
-                from: None,
             })
             .await
             .is_err()
@@ -3420,6 +3417,17 @@ async fn tab_tools_without_a_browser() {
     assert_eq!(t.status, ThreadStatus::Idle);
 }
 
+/// The key of a session of `thread`'s agent, and who holds it. Dropping the
+/// key ends the session.
+pub(crate) fn agent_of(
+    core: &Core,
+    thread: &ThreadId,
+) -> (crate::agent_role::SessionKey, crate::AgentPass) {
+    let key = core.agent_keys.issue(thread);
+    let agent = core.agent_with_key(key.expose()).unwrap();
+    (key, agent)
+}
+
 /// Agentloft's tools are allowed without asking in every mode, so through
 /// them an agent never gets more than its own thread's permission mode.
 #[tokio::test]
@@ -3438,6 +3446,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
         },
     );
     let thread = new_thread(&core, &work).await;
+    let (_key, agent) = agent_of(&core, &thread.id);
     let set_mode = |mode: PermissionMode| {
         core.handle(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
@@ -3447,47 +3456,45 @@ async fn agents_never_grant_more_than_their_own_mode() {
     set_mode(PermissionMode::ReadOnly).await.unwrap();
     let forbidden = |r: CoreResult<Response>| matches!(r, Err(e) if e.code == ErrorCode::Forbidden);
     let spawn = |mode: Option<PermissionMode>| {
-        core.handle(Request::SpawnThread {
-            from: thread.id.clone(),
-            prompt: "look around".into(),
-            title: None,
-            harness: None,
-            model: None,
-            effort: None,
-            permission_mode: mode,
-            worktree: false,
-            top_level: false,
-            project: None,
-            chat: false,
-        })
-    };
-    let setting = |key: &str, value: serde_json::Value, from: Option<ThreadId>| {
-        core.handle(Request::ChangeSetting {
-            key: key.into(),
-            value,
-            from,
-        })
-    };
-    let automation = |mode: Option<PermissionMode>| {
-        core.handle(Request::SaveAutomation {
-            id: None,
-            spec: AutomationSpec {
-                name: "Nightly".into(),
-                prompt: "check the build".into(),
-                project_id: thread.project_id.clone(),
-                schedule: Schedule::Interval { minutes: 60 },
-                enabled: false,
-                harness: Some(HarnessId(HarnessId::FAKE.into())),
+        core.handle_agent(
+            Request::SpawnThread {
+                from: thread.id.clone(),
+                prompt: "look around".into(),
+                title: None,
+                harness: None,
                 model: None,
                 effort: None,
                 permission_mode: mode,
                 worktree: false,
-                reuse_thread: false,
+                top_level: false,
+                project: None,
+                chat: false,
             },
-            from: Some(thread.id.clone()),
-        })
+            &agent,
+        )
     };
-    let me = Some(thread.id.clone());
+    let automation = |mode: Option<PermissionMode>| {
+        core.handle_agent(
+            Request::SaveAutomation {
+                id: None,
+                spec: AutomationSpec {
+                    name: "Nightly".into(),
+                    prompt: "check the build".into(),
+                    project_id: thread.project_id.clone(),
+                    schedule: Schedule::Interval { minutes: 60 },
+                    enabled: false,
+                    harness: Some(HarnessId(HarnessId::FAKE.into())),
+                    model: None,
+                    effort: None,
+                    permission_mode: mode,
+                    worktree: false,
+                    reuse_thread: false,
+                },
+                from: Some(thread.id.clone()),
+            },
+            &agent,
+        )
+    };
 
     // A read-only thread starts nothing that may do more.
     assert!(forbidden(spawn(Some(PermissionMode::FullAccess)).await));
@@ -3507,72 +3514,49 @@ async fn agents_never_grant_more_than_their_own_mode() {
     );
     made.unwrap();
 
-    // Nor changes what runs, or the default mode of new threads upward.
-    for (key, value) in [
-        ("harness.claude.path", serde_json::json!("/tmp/not-claude")),
-        (
-            "harness.claude.extra_args",
-            serde_json::json!(["--settings", "{}"]),
-        ),
-        (
-            "harness.claude.env",
-            serde_json::json!({"NODE_OPTIONS": "--import=x"}),
-        ),
-        ("browser.executable", serde_json::json!("/tmp/not-chrome")),
-        (
-            "harness.codex.default_permission_mode",
-            serde_json::json!("full-access"),
-        ),
-    ] {
-        assert!(forbidden(setting(key, value, me.clone()).await), "{key}");
-    }
-    let (set, _) = tokio::join!(
-        setting("ui.theme", serde_json::json!("dark"), me.clone()),
-        answer_agent(&core, &thread.id, DecisionKind::AllowOnce)
-    );
-    set.unwrap();
-    let (set, _) = tokio::join!(
-        setting(
-            "harness.codex.default_permission_mode",
-            serde_json::json!("read-only"),
-            me.clone(),
-        ),
-        answer_agent(&core, &thread.id, DecisionKind::AllowOnce)
-    );
-    set.unwrap();
-    // Declined, it isn't changed.
-    let (set, _) = tokio::join!(
-        setting("ui.theme", serde_json::json!("light"), me.clone()),
+    // A thread it started that the person has since given more isn't one it
+    // can work through.
+    let steer = || {
+        core.handle_agent(
+            Request::Steer {
+                thread_id: child.id.clone(),
+                text: "go on".into(),
+                attachments: vec![],
+            },
+            &agent,
+        )
+    };
+    steer().await.unwrap();
+    core.handle(Request::SetPermissionMode {
+        thread_id: child.id.clone(),
+        mode: Some(PermissionMode::Auto),
+    })
+    .await
+    .unwrap();
+    assert!(forbidden(steer().await));
+
+    // Declined, it isn't made.
+    let (made, _) = tokio::join!(
+        automation(Some(PermissionMode::ReadOnly)),
         answer_agent(&core, &thread.id, DecisionKind::Deny)
     );
-    assert!(forbidden(set));
-    assert_eq!(core.config().ui.theme, "dark");
+    assert!(forbidden(made));
+    let Response::Json { value } = core.handle(Request::ListAutomations).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(value.as_array().unwrap().len(), 1);
 
-    // A full-access agent could run anything anyway: no limits, and
-    // nothing asked.
+    // A full-access agent could run anything anyway: nothing is asked.
     set_mode(PermissionMode::FullAccess).await.unwrap();
     let quick = |f| tokio::time::timeout(Duration::from_secs(5), f);
-    quick(setting(
-        "harness.claude.path",
-        serde_json::json!("/tmp/x"),
-        me.clone(),
-    ))
-    .await
-    .expect("asked a full-access agent")
-    .unwrap();
     quick(automation(Some(PermissionMode::FullAccess)))
         .await
         .expect("asked a full-access agent")
         .unwrap();
-    // The person in the app is not an agent.
-    set_mode(PermissionMode::ReadOnly).await.unwrap();
-    setting("browser.executable", serde_json::json!("/tmp/y"), None)
-        .await
-        .unwrap();
 }
 
 /// Answer the next thing an agent's own tools asked about in `thread`.
-async fn answer_agent(core: &Arc<Core>, thread: &ThreadId, decision: DecisionKind) {
+pub(crate) async fn answer_agent(core: &Arc<Core>, thread: &ThreadId, decision: DecisionKind) {
     wait_for(core, thread, |t, _| {
         t.status == ThreadStatus::WaitingApproval
     })
@@ -3593,7 +3577,7 @@ async fn answer_agent(core: &Arc<Core>, thread: &ThreadId, decision: DecisionKin
     .unwrap();
 }
 
-/// Below full access an agent reads its own project's threads, the ones it
+/// In every mode an agent reads its own project's threads, the ones it
 /// started or was started from, and the ones the person named to it with
 /// `@`; never others because an agent's own text names them.
 #[tokio::test]
@@ -3720,15 +3704,15 @@ async fn agents_read_only_threads_in_their_scope() {
     // The child sees its parent too.
     read(&me.id, Some(child.id.clone())).await.unwrap();
 
-    // Full access: everything.
+    // Full access is about its own work, not about other projects.
     core.handle(Request::SetPermissionMode {
         thread_id: me.id.clone(),
         mode: Some(PermissionMode::FullAccess),
     })
     .await
     .unwrap();
-    read(&unnamed.id, from.clone()).await.unwrap();
-    assert!(listed(from.clone()).await.contains(unnamed.id.as_str()));
+    assert!(read(&unnamed.id, from.clone()).await.is_err());
+    assert!(!listed(from.clone()).await.contains(unnamed.id.as_str()));
 }
 
 /// What an agent asks to do through Agentloft's tools waits for the
@@ -3738,11 +3722,11 @@ async fn an_agents_ask_waits_for_the_person() {
     let f = fixture();
     let thread = new_thread(&f.core, f._dir.path()).await;
     let ask = || {
-        f.core.handle(Request::AgentApproval {
-            thread_id: thread.id.clone(),
-            title: "remove the project “x”".into(),
-            reason: "because".into(),
-        })
+        f.core.ask_agent(
+            &thread.id,
+            "delete the automation “x”".into(),
+            "because".into(),
+        )
     };
     let (allowed, _) = tokio::join!(
         ask(),

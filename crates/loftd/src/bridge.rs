@@ -1,20 +1,25 @@
+// Changed for Aere Agents.
 //! `agentloftd bridge`: the daemon's connection over stdin and stdout.
 //!
 //! Another computer's Agentloft reaches this one by running
 //! `ssh <host> agentloftd bridge`: SSH carries the bytes, encrypts them and
 //! has already checked who is asking (the same person who could open a
 //! shell here). The bridge only joins its stdin and stdout to the daemon's
-//! local socket, starting the daemon first if it isn't running. It reads
-//! nothing of what passes, so the connection is the same one the desktop
-//! app has on this machine.
+//! local socket, starting the daemon first if it isn't running. It shows the
+//! daemon this machine's app key, as the desktop app here does, and reads
+//! nothing of what passes after that: the connection is the same one.
 
 use anyhow::{Context as _, Result};
+use loft_client::key;
 use loft_client::local::{ClientStream, connect};
 use loft_config::Paths;
 use std::time::Duration;
 
 pub async fn run(paths: Paths) -> Result<()> {
-    let socket = connect_or_start(&paths).await?;
+    let mut socket = connect_or_start(&paths).await?;
+    let key = key::read(&paths).context("read the key of the running agentloftd")?;
+    key::send(&mut socket, &key).await?;
+    drop(key);
     let (mut from_daemon, mut to_daemon) = tokio::io::split(socket);
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();

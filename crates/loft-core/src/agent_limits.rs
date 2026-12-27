@@ -1,30 +1,28 @@
-//! What an agent may grant through Agentloft's own tools (its MCP server).
+// Changed for Aere Agents.
+//! What an agent may do with what it may ask for (`agent_role`), given its
+//! thread's permission mode.
 //!
-//! Those tools are allowed without asking in every permission mode (the
-//! agent's CLI is told so), so they must never give an agent more than its
-//! thread's permission mode already does. Otherwise an agent in a read-only
-//! or asking thread (say, one a web page talked into it) could start a
-//! full-access thread, or point its own CLI at a program of its choosing,
-//! and run anything without the user seeing a prompt.
+//! The daemon's own tools (its MCP server) are allowed without asking in
+//! every permission mode (the agent's CLI is told so), so they must never
+//! give an agent more than its thread's permission mode already does.
+//! Otherwise an agent in a read-only or asking thread (say, one a web page
+//! talked into it) could start a full-access thread and run anything without
+//! the person seeing a prompt.
 //!
-//! - A thread or automation an agent starts runs with no more than the
-//!   caller's mode.
-//! - Settings that change what runs (agents' programs, arguments and
-//!   environment; the browser's program; where prices are fetched from)
-//!   need a full-access caller, which can run anything anyway.
-//! - The default mode for new threads can't be raised above the caller's.
+//! - A thread or automation an agent starts, or a thread it writes to, runs
+//!   with no more than the caller's mode.
 //! - Other threads are read only within the caller's project, plus threads
 //!   it spawned or was started from, plus threads the person named in a
 //!   message of theirs in it (the composer's `@`, `loft_protocol::thread_ref`).
-//! - Whatever deletes, or lasts beyond the turn (settings, projects,
-//!   automations, stopping a thread it didn't start), is asked about in the
-//!   thread first ([`Core::ask_agent`]).
-//!
-//! A full-access agent can run anything as the user, so none of this
-//! applies to it.
+//!   This holds in every mode: full access is about the caller's own work.
+//! - Whatever deletes, or lasts beyond the turn (automations, stopping a
+//!   thread it didn't start), is asked about in the thread first
+//!   ([`Core::ask_agent`]). Full access isn't asked.
 
 use crate::{Core, CoreResult};
-use loft_protocol::{ErrorBody, ErrorCode, HarnessId, ItemBody, PermissionMode, Thread, ThreadId};
+use loft_protocol::{
+    Automation, ErrorBody, ErrorCode, HarnessId, ItemBody, PermissionMode, Thread, ThreadId,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -51,22 +49,6 @@ fn label(mode: PermissionMode) -> &'static str {
 
 fn refused(message: String) -> ErrorBody {
     ErrorBody::new(ErrorCode::Forbidden, message)
-}
-
-/// Settings an agent below full access may change: how Agentloft looks and
-/// behaves, and agents' defaults; not which programs run or with what.
-fn harmless(key: &str) -> bool {
-    let parts: Vec<&str> = key.split('.').collect();
-    match parts.as_slice() {
-        ["ui", ..] | ["worktrees", _] | ["titles", _] | ["threads", _] => true,
-        ["browser", "search" | "home" | "human_input"] => true,
-        ["projects", "new_dir" | "base_dir"] => true,
-        ["harness", _, field] => matches!(
-            *field,
-            "enabled" | "default_model" | "default_effort" | "hidden_models"
-        ),
-        _ => false,
-    }
 }
 
 impl Core {
@@ -111,15 +93,12 @@ impl Core {
         Ok(())
     }
 
-    /// Which other threads thread `from`'s agent may read: `None` for any
-    /// (full access).
-    pub(crate) fn agent_reads(&self, from: &ThreadId) -> CoreResult<Option<Readable>> {
-        let (caller, have) = self.caller_mode(from)?;
-        if have == PermissionMode::FullAccess {
-            return Ok(None);
-        }
+    /// Which other threads thread `from`'s agent may read.
+    pub(crate) fn agent_reads(&self, from: &ThreadId) -> CoreResult<Readable> {
+        let (caller, _) = self.caller_mode(from)?;
         // Only the person's own messages grant: an agent's text naming a
-        // thread grants nothing.
+        // thread grants nothing, nor does what one agent sends another
+        // (`thread_ref::without_ids`).
         let items = self.with_store(|s| s.items(from))?;
         let named = items
             .iter()
@@ -129,14 +108,19 @@ impl Core {
             })
             .flat_map(|t| loft_protocol::thread_ref::ids(t))
             .collect();
-        Ok(Some(Readable { caller, named }))
+        let project = self.with_store(|s| s.project(&caller.project_id))?;
+        let chats = loft_config::canonicalize(&self.opts().chats_dir)
+            .unwrap_or_else(|_| self.opts().chats_dir.clone());
+        Ok(Readable {
+            in_project: project.is_some_and(|p| std::path::Path::new(&p.root_path) != chats),
+            caller,
+            named,
+        })
     }
 
     /// Refuse thread `target` to thread `from`'s agent if it may not read it.
     pub(crate) fn check_agent_reads(&self, from: &ThreadId, target: &ThreadId) -> CoreResult<()> {
-        let Some(readable) = self.agent_reads(from)? else {
-            return Ok(());
-        };
+        let readable = self.agent_reads(from)?;
         let thread = self.with_store(|s| s.thread(target))?;
         match thread {
             Some(t) if readable.allows(&t) => Ok(()),
@@ -180,38 +164,6 @@ impl Core {
             ))),
         }
     }
-
-    /// Refuse a setting thread `from`'s agent may not change to `value`.
-    pub(crate) fn check_agent_setting(
-        &self,
-        from: &ThreadId,
-        key: &str,
-        value: &serde_json::Value,
-    ) -> CoreResult<()> {
-        let (_, have) = self.caller_mode(from)?;
-        if have == PermissionMode::FullAccess {
-            return Ok(());
-        }
-        let parts: Vec<&str> = key.split('.').collect();
-        if let ["harness", agent, "default_permission_mode"] = parts.as_slice() {
-            // Reset: the agent's own default, which asks.
-            let wanted = match value {
-                serde_json::Value::Null => PermissionMode::AskAll,
-                v => serde_json::from_value(v.clone()).map_err(|_| {
-                    ErrorBody::new(ErrorCode::BadRequest, format!("`{v}` isn't a mode"))
-                })?,
-            };
-            return self.check_agent_grants(from, wanted, &format!("new {agent} threads' default"));
-        }
-        if harmless(key) {
-            return Ok(());
-        }
-        Err(refused(format!(
-            "`{key}` changes what Agentloft runs, so only an agent with full access may \
-             change it (this thread is {}). Ask the user to change it in Settings.",
-            label(have)
-        )))
-    }
 }
 
 /// `text` cut to at most `max` characters, marked if it was.
@@ -222,14 +174,27 @@ pub(crate) fn shorten(text: &str, max: usize) -> String {
     }
 }
 
-/// What a thread's agent below full access may read besides its own thread.
+/// What a thread's agent may read besides its own thread.
 pub(crate) struct Readable {
     caller: Thread,
+    /// Whether the caller works in a project. Chats without one are kept in
+    /// the built-in "Chats", but have nothing to do with each other.
+    in_project: bool,
     /// Threads the person named in its messages.
     named: HashSet<ThreadId>,
 }
 
 impl Readable {
+    pub(crate) fn caller(&self) -> &Thread {
+        &self.caller
+    }
+
+    /// Its project's automations, and the ones it made itself.
+    pub(crate) fn allows_automation(&self, a: &Automation) -> bool {
+        (self.in_project && a.spec.project_id == self.caller.project_id)
+            || a.created_by.as_ref() == Some(&self.caller.id)
+    }
+
     pub(crate) fn allows(&self, t: &Thread) -> bool {
         let parent_of = |child: &Thread, parent: &Thread| {
             child
@@ -238,7 +203,7 @@ impl Readable {
                 .is_some_and(|p| p.thread_id == parent.id)
         };
         t.id == self.caller.id
-            || t.project_id == self.caller.project_id
+            || (self.in_project && t.project_id == self.caller.project_id)
             || parent_of(t, &self.caller)
             || parent_of(&self.caller, t)
             || self.named.contains(&t.id)
@@ -248,32 +213,6 @@ impl Readable {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn what_runs_is_not_harmless() {
-        for key in [
-            "harness.claude.path",
-            "harness.codex.extra_args",
-            "harness.claude.env",
-            "harness.claude.default_permission_mode",
-            "browser.executable",
-            "usage.price_catalog",
-            "web.enabled",
-            "anything.else",
-        ] {
-            assert!(!harmless(key), "{key}");
-        }
-        for key in [
-            "ui.theme",
-            "ui.keys.new_thread",
-            "harness.codex.default_model",
-            "browser.home",
-            "projects.new_dir",
-            "titles.model",
-        ] {
-            assert!(harmless(key), "{key}");
-        }
-    }
 
     #[test]
     fn modes_are_ordered_by_what_they_allow() {

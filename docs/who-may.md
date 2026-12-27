@@ -1,0 +1,227 @@
+# Who may ask the engine for what
+
+The engine (`agentloftd`) does what it is asked over a socket on this computer. Whoever asks first says who they are, with a key. Without a good one nothing else they say is read.
+
+## The keys
+
+| Who | Its key | Where it is |
+|---|---|---|
+| **The app**, and the person's own commands | New each time the engine starts | `<home>/run/app.key`, a file only the person's account can read |
+| **An agent** | New for each session of a thread, good until that session ends | Given to the agent's program in its environment, `AGENTLOFT_SESSION_PASS`. Never in arguments, a log or a file of ours |
+| **A browser elsewhere** | Pairing or a ticket (ADR-0016, ADR-0019) | The web listener, not the socket |
+
+- The key is the first message, alone, with 10 seconds to arrive and 1 KB at most. A wrong one gets the same answer as none.
+- What the caller says about itself after that (`from`, a thread's id, the kind of client) gives it nothing: who it is comes from the key.
+- When a session ends, its key opens nothing any more, and the connections made with it are closed.
+- Another computer over SSH signs in to this one as the person. `agentloftd bridge` reads the app's key there; it never travels.
+
+## What each may do
+
+**The app** may ask for everything.
+
+**An agent** reaches its own thread and what its project allows. It never answers for the person, changes settings, or reads another project, whatever its permission mode. It can't subscribe to anything either. The words in the table:
+
+- **no**: refused.
+- **yes**: allowed; it touches no thread, or only what the note says.
+- **own**: for its own thread only.
+- **started**: for threads it started only.
+- **project**: for threads of its project, those it started or was started from, and those the person named to it with @ in a message of their own. Chats without a project share nothing.
+- **asks**: the person is asked in the agent's thread first. In full access they aren't, except for a secret.
+- **asks unless started**: the same for a thread of its project; one it started is stopped at once.
+
+What it may then do depends on its thread's permission mode: `crates/loft-core/src/agent_limits.rs`.
+
+**A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
+
+- **limits**: within what the note says.
+- **terminal**, **browser**: only when the person turned that on for the web (`[web] allow_terminal`, `allow_browser`).
+
+## What this can't stop
+
+- **A program that runs as the person, outside any sandbox, can read the person's files.** That includes `run/app.key`, and with it the program can do whatever the app can. An agent in full access is such a program, and so is any command the person allows outside a sandbox. Several agents' own tools also read files outside the project without asking; what keeps such an agent from using what it read is that it can't start a program that connects without its mode allowing that, or the person.
+- An agent's program holds its key and can hand it on, or print it. It is worth no more than the agent itself, and nothing once the session is over.
+- The person's account on this computer, and its administrator, can look into the engine's memory.
+- Simulators and phones belong to the computer. An agent that uses one sees what another left on its screen.
+
+## A new request
+
+Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::check_remote` say who may make it: neither has a catch-all. Then add one of it to `crates/loft-protocol/testdata/requests.json` and a row here. The tests read this page: `every_request_is_answered_as_the_page_says` (`loft-core`) and `the_app_may_make_every_request` (`loftd`) fail while a request is missing, or is answered in another way than its row says.
+
+## Every request
+
+### People, projects and settings
+
+| Request | An agent | A browser elsewhere | |
+|---|---|---|---|
+| `ping` | yes | yes | Is anybody there |
+| `add_project` | no | limits | Only under the folder new projects go in |
+| `create_project` | no | limits | The same |
+| `clone_project` | no | limits | The same |
+| `rename_project` | no | yes | |
+| `remove_project` | no | yes | |
+| `set_project_icon` | no | limits | A picture from the project's own folder |
+| `set_project_defaults` | no | yes | |
+| `list_projects` | no | no | |
+| `project_icon` | no | yes | |
+| `project_actions` | no | yes | |
+| `get_settings` | no | yes | Elsewhere: agents' variables and arguments are left out |
+| `change_setting` | no | limits | How it looks and behaves, not what runs |
+| `reload_config` | no | yes | |
+| `save_theme` | no | yes | |
+| `delete_theme` | no | yes | |
+| `ui_files` | no | yes | Elsewhere: without secrets |
+| `put_ui_state` | no | yes | |
+| `list_prompts` | no | yes | |
+| `save_prompt` | no | yes | |
+| `delete_prompt` | no | yes | |
+| `usage_report` | no | yes | |
+| `git_hub_login` | no | yes | |
+| `check_app_update` | no | yes | |
+| `shutdown` | no | no | |
+
+### Threads
+
+| Request | An agent | A browser elsewhere | |
+|---|---|---|---|
+| `create_chat` | no | yes | |
+| `create_thread` | no | yes | |
+| `spawn_thread` | own | no | In its own project or as a chat, with no more than its own mode |
+| `send_message` | no | limits | Speaks as the person. Elsewhere: no file by its path |
+| `steer` | started | limits | The same. An agent: only a thread with no more than its own mode, and no files |
+| `enqueue` | no | limits | The same |
+| `dequeue` | no | yes | |
+| `move_queued` | no | yes | |
+| `send_queued` | no | yes | |
+| `resume_at_reset` | no | yes | |
+| `interrupt` | asks unless started | yes | Stops the running turn |
+| `stop_subagent` | no | yes | |
+| `respond_request` | no | yes | The person's answer to an approval or a question |
+| `list_threads` | own | no | Lists only what it may read |
+| `read_thread` | project | no | |
+| `thread_outcome` | project | no | |
+| `get_diff` | project | yes | |
+| `thread_items` | no | yes | |
+| `search_threads` | no | yes | |
+| `rename_thread` | no | yes | |
+| `set_draft` | no | yes | |
+| `set_permission_mode` | no | yes | |
+| `set_model` | no | yes | |
+| `set_effort` | no | yes | |
+| `set_thread_harness` | no | yes | |
+| `set_thread_workspace` | no | yes | |
+| `fork_thread` | no | yes | |
+| `revert_turn` | no | yes | |
+| `retry_turn` | no | yes | |
+| `archive_thread` | no | yes | |
+| `unarchive_thread` | no | yes | |
+| `delete_thread` | no | yes | |
+
+### Agents and automations
+
+| Request | An agent | A browser elsewhere | |
+|---|---|---|---|
+| `agent_info` | no | yes | |
+| `plan_limits` | no | yes | |
+| `ask_once` | no | yes | |
+| `probe_harness` | yes | yes | An agent: without the person's account and where the program is |
+| `update_harness` | no | no | |
+| `list_models` | yes | yes | |
+| `list_commands` | no | limits | In a project's or a thread's folder |
+| `list_automations` | yes | yes | An agent: its project's, and those it made |
+| `save_automation` | project, asks | yes | An agent: with no more than its own mode |
+| `set_automation_enabled` | no | yes | |
+| `delete_automation` | project, asks | yes | |
+| `run_automation` | project, asks | yes | |
+| `request_secret` | own, asks | no | The person types it; the agent gets a file |
+| `submit_secret` | no | yes | The person's answer to that |
+| `delete_secret` | yes | no | Only a file `request_secret` made |
+
+### Files and work in the project
+
+| Request | An agent | A browser elsewhere | |
+|---|---|---|---|
+| `list_dir` | no | yes | An agent has its own tools for files, held to its own limits |
+| `read_file` | no | yes | |
+| `write_file` | no | yes | |
+| `read_path` | no | yes | Elsewhere: work folders, and files an agent named |
+| `files_exist` | no | yes | The same |
+| `find_files` | no | yes | |
+| `inspect_workspace_context` | no | yes | |
+| `list_branches` | no | yes | |
+| `merge_thread` | no | yes | |
+| `clean_up_worktree` | no | yes | |
+| `restore_branch` | no | yes | |
+| `worktree_leftovers` | no | yes | |
+| `remove_worktree_leftovers` | no | yes | |
+| `git_file_action` | no | yes | |
+| `git_apply_patch` | no | yes | |
+| `create_pull_request` | no | yes | |
+| `refresh_pull_request` | no | yes | |
+| `pull_request_details` | no | yes | |
+| `list_issues` | no | yes | |
+| `list_ports` | no | yes | |
+| `list_verify_checks` | no | yes | |
+| `run_verify` | no | terminal | |
+| `terminal_open` | no | terminal | |
+| `terminal_input` | no | terminal | |
+| `terminal_resize` | no | terminal | |
+| `terminal_close` | no | terminal | |
+| `list_terminals` | no | terminal | |
+
+### Browser and devices
+
+| Request | An agent | A browser elsewhere | |
+|---|---|---|---|
+| `browser_call` | own | no | All of an agent's browser tools |
+| `page_open` | no | browser | |
+| `page_open_file` | no | browser | |
+| `page_list` | no | browser | |
+| `page_navigate` | no | browser | |
+| `page_input` | no | browser | Elsewhere: a view's always |
+| `page_resize` | no | browser | The same |
+| `page_selection` | no | browser | The same |
+| `page_close` | no | browser | |
+| `page_zoom` | no | browser | |
+| `page_emulate` | no | browser | |
+| `page_clear_data` | no | browser | |
+| `page_capture` | no | browser | |
+| `page_annotate` | no | browser | |
+| `page_unpin` | no | browser | |
+| `page_handoff_done` | no | browser | The person is done with a tab an agent handed them |
+| `show_view` | own | no | |
+| `view_open` | no | yes | |
+| `view_theme` | no | yes | |
+| `view_state` | no | no | |
+| `view_keep` | no | no | |
+| `device_list` | yes | browser | Devices are the computer's, not a thread's |
+| `device_boot` | own | browser | |
+| `device_shutdown` | yes | browser | |
+| `device_input` | own | browser | |
+| `device_capture` | own | browser | |
+| `device_app` | own | browser | Elsewhere: installs nothing |
+| `device_set` | yes | browser | |
+| `device_settings` | yes | browser | |
+
+### Web access and dictation
+
+| Request | An agent | A browser elsewhere | |
+|---|---|---|---|
+| `web_status` | no | no | |
+| `web_rotate_token` | no | no | |
+| `web_revoke_session` | no | no | |
+| `web_revoke_all_sessions` | no | no | |
+| `web_link_start` | no | no | |
+| `web_link_cancel` | no | no | |
+| `web_unlink` | no | no | |
+| `web_sync` | no | no | |
+| `voice_status` | no | yes | |
+| `voice_download` | no | yes | |
+| `voice_cancel_download` | no | yes | |
+| `voice_remove_model` | no | yes | |
+| `voice_transcribe` | no | yes | |
+| `voice_cleanup` | no | yes | |
+| `voice_unload` | no | yes | |
+| `voice_live_start` | no | yes | |
+| `voice_live_feed` | no | yes | |
+| `voice_live_finish` | no | yes | |
+| `voice_live_cancel` | no | yes | |

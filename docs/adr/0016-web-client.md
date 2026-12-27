@@ -64,7 +64,7 @@ Two constraints shape everything:
 ### 2. Transport: an HTTP + WebSocket listener in `agentloftd`
 
 - `agentloftd` gets a listener (hyper 1, tokio-tungstenite, rustls) that serves the bundle and carries the **same `ClientMsg` / `ServerMsg` JSON** as the Unix socket: one message per WebSocket text message.
-- The connection loop (`loftd/src/conn.rs`) is shared by both transports. It knows who is on the other end: `Peer::Local` (the Unix socket) or `Peer::Remote` (a browser session).
+- The connection loop (`loftd/src/conn.rs`) is shared by both transports. It knows who is on the other end: `Peer::App` or `Peer::Agent` (the Unix socket, by the key shown first: `docs/who-may.md`) or `Peer::Remote` (a browser session).
 - **Off by default.** `[web]` in `config.toml`:
 
 ```toml
@@ -136,7 +136,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 **Out of scope, stated plainly**
 
 - **A browser session is as powerful as a shell.** It can ask an agent to run commands and approve them, and on a local-only listener it gets a terminal outright. `RemotePolicy` is hygiene: it stops a stolen session from making itself permanent (new binary paths, web settings) or wider (arbitrary files; a terminal, once the listener is reachable from elsewhere). It is not a sandbox.
-- A process already running as the user. It can read the token file and the Unix socket.
+- A process already running as the user. It can read the token file and the app's key to the Unix socket (`docs/who-may.md`).
 - A pairing link the user gives away. Treat it like a password; "New link" replaces it.
 - Cookies are not port-scoped: another server on `localhost` receives ours. It cannot use it from a browser (the `Origin` check), and a remote attacker cannot reach a loopback listener at all. Over HTTPS the `__Host-` cookie is tied to the host.
 

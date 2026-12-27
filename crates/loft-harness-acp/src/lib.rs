@@ -630,6 +630,7 @@ impl Harness for AcpHarness {
         translator.is_kiro = self.id == HarnessId::KIRO;
         translator.auth_hint = self.auth_hint.map(str::to_owned);
         translator.effort = cfg.effort.clone();
+        translator.env = cfg.env.clone();
         // `mcp__agentloft` in allowed_tools → auto-approve that server's tools.
         translator.auto_allow_mcp = cfg
             .allowed_tools
@@ -864,7 +865,7 @@ async fn run(
     let events = ends.events.clone();
     let mut lines = BufReader::new(stdout).lines();
     let init = t.initialize();
-    if write_json(&mut stdin, &init).await.is_err() {
+    if write_json(&mut stdin, &init, &t).await.is_err() {
         return RunEnd::Eof;
     }
     let mut settle_deadline: Option<tokio::time::Instant> = None;
@@ -882,7 +883,7 @@ async fn run(
                 if line.trim().is_empty() {
                     continue;
                 }
-                tracing::trace!(target: "harness.acp", "<< {line}");
+                tracing::trace!(target: "harness.acp", "<< {}", t.for_log(&line));
                 t.on_line(&line)
             }
             cmd = ends.commands.recv() => {
@@ -956,7 +957,7 @@ async fn run(
             && outs
                 .iter()
                 .any(|out| matches!(out, Out::Event(HarnessEvent::TurnCompleted { .. })));
-        if dispatch(&events, &mut stdin, &mut context_waiters, outs)
+        if dispatch(&events, &mut stdin, &mut context_waiters, outs, &t)
             .await
             .is_err()
         {
@@ -984,13 +985,14 @@ async fn dispatch(
     stdin: &mut ChildStdin,
     context_waiters: &mut Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>,
     outs: Vec<Out>,
+    t: &Translator,
 ) -> std::io::Result<()> {
     for out in outs {
         match out {
             Out::Event(e) => {
                 let _ = events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v).await?,
+            Out::Send(v) => write_json(stdin, &v, t).await?,
             Out::QueryReply(res) => {
                 for tx in context_waiters.drain(..) {
                     let _ = tx.send(res.clone());
@@ -1001,9 +1003,13 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(stdin: &mut ChildStdin, v: &serde_json::Value) -> std::io::Result<()> {
+async fn write_json(
+    stdin: &mut ChildStdin,
+    v: &serde_json::Value,
+    t: &Translator,
+) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
-    tracing::trace!(target: "harness.acp", ">> {}", String::from_utf8_lossy(&line));
+    tracing::trace!(target: "harness.acp", ">> {}", t.for_log(&String::from_utf8_lossy(&line)));
     line.push(b'\n');
     stdin.write_all(&line).await?;
     stdin.flush().await

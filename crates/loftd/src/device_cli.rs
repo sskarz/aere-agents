@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `agent-device`: the device tools (`mcp_devices.rs`, ADR-0020) as a
 //! command line for agents' shells. The daemon writes an `agent-device`
 //! script that runs `agentloftd --home <home> device …` and puts it first on
@@ -245,9 +246,21 @@ async fn go(paths: &Paths, cmd: Cmd, json: bool) -> Result<String, String> {
         .ok()
         .filter(|t| !t.trim().is_empty())
         .map(ThreadId);
-    let (client, _events) = Client::connect(&paths.socket_file(), ClientKind::Cli, crate::BUILD)
-        .await
-        .map_err(|e| format!("Agentloft isn't reachable (is it running?): {e:#}"))?;
+    // In an agent's shell it is that agent; in the person's own, the person.
+    let connected = match (loft_client::key::from_env(), &thread) {
+        (Some(key), _) => {
+            Client::connect_as_agent(paths, &key, ClientKind::Cli, crate::BUILD).await
+        }
+        (None, None) => Client::connect(paths, ClientKind::Cli, crate::BUILD).await,
+        (None, Some(_)) => {
+            return Err(format!(
+                "this shell belongs to an agent but doesn't have its key ({}): the agent keeps it from its commands. Use the device_* tools instead.",
+                loft_config::SESSION_PASS_ENV
+            ));
+        }
+    };
+    let (client, _events) =
+        connected.map_err(|e| format!("Agentloft isn't reachable (is it running?): {e:#}"))?;
     let pictures = Pictures::new(paths, thread.as_ref());
     let ctx = Ctx {
         client: &client,

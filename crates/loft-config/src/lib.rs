@@ -14,6 +14,15 @@ use std::time::Duration;
 /// Environment variable that relocates the whole data home (tests, dev).
 pub const HOME_ENV: &str = "AGENTLOFT_HOME";
 
+/// Names the thread an agent process works for, in its environment.
+pub const THREAD_ENV: &str = "AGENTLOFT_THREAD_ID";
+
+/// The key an agent's own programs reach the daemon with, in its
+/// environment: good for that agent's session only (`docs/who-may.md`). Not
+/// called a key or a token here, because Codex leaves variables called that
+/// out of what its commands get.
+pub const SESSION_PASS_ENV: &str = "AGENTLOFT_SESSION_PASS";
+
 /// The file `cargo xtask bundle` puts in a dev bundle's `Resources`.
 pub const DEV_MARKER: &str = "dev-build";
 
@@ -105,6 +114,11 @@ impl Paths {
     }
     pub fn lock_file(&self) -> PathBuf {
         self.run_dir().join("agentloftd.lock")
+    }
+    /// The key the person's own programs show the daemon. New each time the
+    /// daemon starts, readable by the person alone (`loft_client::key`).
+    pub fn app_key_file(&self) -> PathBuf {
+        self.run_dir().join("app.key")
     }
     pub fn logs_dir(&self) -> PathBuf {
         self.home.join("logs")
@@ -1338,7 +1352,7 @@ pub fn capture_login_env(timeout: Duration) -> HashMap<String, String> {
     }
     match run_login_shell_env(timeout) {
         Ok(mut captured) if captured.contains_key("PATH") => {
-            forget_working_dir(&mut captured);
+            forget_session(&mut captured);
             env.extend(captured);
         }
         Ok(_) => tracing::warn!("login shell env had no PATH; using fallback"),
@@ -1350,11 +1364,20 @@ pub fn capture_login_env(timeout: Duration) -> HashMap<String, String> {
 }
 
 /// This process's environment, for the processes it starts in folders of
-/// their own: without `PWD` and `OLDPWD`.
+/// their own: without `PWD` and `OLDPWD`, nor the thread and the key of an
+/// agent this process may have been started by.
 pub fn process_env() -> HashMap<String, String> {
     let mut env = std::env::vars().collect();
-    forget_working_dir(&mut env);
+    forget_session(&mut env);
     env
+}
+
+/// What belongs to the shell or the agent an environment was taken from, not
+/// to the programs it is passed on to.
+fn forget_session(env: &mut HashMap<String, String>) {
+    forget_working_dir(env);
+    env.remove(THREAD_ENV);
+    env.remove(SESSION_PASS_ENV);
 }
 
 /// `PWD` and `OLDPWD` name the folder of the shell they were captured from.
@@ -2106,8 +2129,8 @@ name = "No command"
 
     #[test]
     fn agents_env_has_no_working_dir() {
-        let mut env = parse_env_nul(b"PATH=/a\0PWD=/somewhere\0OLDPWD=/before\0");
-        forget_working_dir(&mut env);
+        let mut env = parse_env_nul(b"PATH=/a\0PWD=/somewhere\0OLDPWD=/before\0AGENTLOFT_THREAD_ID=t\0AGENTLOFT_SESSION_PASS=x\0");
+        forget_session(&mut env);
         assert_eq!(env.keys().collect::<Vec<_>>(), vec!["PATH"]);
         let env = process_env();
         assert!(!env.contains_key("PWD") && !env.contains_key("OLDPWD"));

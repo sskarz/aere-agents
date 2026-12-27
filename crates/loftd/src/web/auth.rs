@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Who may use web access (ADR-0016): the pairing token, the sessions it
 //! was exchanged for, and a brake on wrong guesses.
 //!
@@ -61,7 +62,7 @@ fn unhex(s: &str) -> Option<Hash> {
 }
 
 /// A fresh secret: 256 bits from the OS, as 43 URL-safe characters.
-fn new_secret() -> std::io::Result<String> {
+pub(crate) fn new_secret() -> std::io::Result<String> {
     let mut bytes = [0u8; SECRET_BYTES];
     getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))

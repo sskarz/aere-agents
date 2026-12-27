@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Wire types shared by `agentloftd` and its clients (PLAN §1.6).
 //!
 //! Everything here is plain serde data: no I/O, no async, no GPUI. Frames are
@@ -68,6 +69,13 @@ pub const DEFLATE_FROM: usize = 8 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// Who is calling, before anything else on the daemon's local socket:
+    /// the person's own programs show the key only they can read, an agent's
+    /// the key of its session (`docs/who-may.md`). A browser signs in with
+    /// its cookie instead and never sends this.
+    Key {
+        key: SecretString,
+    },
     Hello(Hello),
     Request {
         id: u64,
@@ -146,10 +154,6 @@ pub enum Request {
     ChangeSetting {
         key: String,
         value: serde_json::Value,
-        /// The thread whose agent asks (Agentloft's MCP server): it may
-        /// change only what its own permission mode covers.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from: Option<ThreadId>,
     },
     /// Save a colour theme (its TOML) and optionally switch to it. Saved
     /// under `id` (`custom:<name>`) when given, else under a name made from
@@ -498,8 +502,8 @@ pub enum Request {
     GetDiff {
         thread_id: ThreadId,
         scope: DiffScope,
-        /// The thread whose agent asks (Agentloft's MCP server): below full
-        /// access it sees only threads it may read (`agent_limits`).
+        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
     },
@@ -772,8 +776,8 @@ pub enum Request {
     /// its latest reply and who spawned it (`Response::Json`).
     ThreadOutcome {
         thread_id: ThreadId,
-        /// The thread whose agent asks (Agentloft's MCP server): below full
-        /// access it sees only threads it may read (`agent_limits`).
+        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
     },
@@ -865,8 +869,8 @@ pub enum Request {
         query: Option<String>,
         #[serde(default)]
         project_id: Option<ProjectId>,
-        /// The thread whose agent asks (Agentloft's MCP server): below full
-        /// access it sees only threads it may read (`agent_limits`).
+        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
     },
@@ -874,22 +878,10 @@ pub enum Request {
         thread_id: ThreadId,
         #[serde(default)]
         detail: ReadDetail,
-        /// The thread whose agent asks (Agentloft's MCP server): below full
-        /// access it sees only threads it may read (`agent_limits`).
+        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
-    },
-    /// An agent (Agentloft's MCP server, for thread `thread_id`) asks to do
-    /// something that deletes or lasts beyond its turn: the person is asked
-    /// in the thread, unless it has full access. Answers `Response::Ok` when
-    /// allowed, `Forbidden` when declined.
-    AgentApproval {
-        thread_id: ThreadId,
-        /// What it would do, e.g. "Remove the project “site”".
-        title: String,
-        /// Why it is asked, shown under it.
-        #[serde(default)]
-        reason: String,
     },
     /// An agent (Agentloft's MCP server, for thread `thread_id`) requests a
     /// secret from the user out-of-band. Always prompts the user in the UI

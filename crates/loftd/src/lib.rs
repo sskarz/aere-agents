@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
@@ -128,6 +129,12 @@ impl Daemon {
             tracing::warn!(recovered, "marked turns interrupted after unclean shutdown");
         }
 
+        // New each time, and in place before anyone can connect.
+        let app_key = web::auth::new_secret().context("make the app's key")?;
+        let app_key = Arc::new(loft_protocol::SecretString::new(app_key));
+        loft_client::key::write(&paths, &app_key)
+            .with_context(|| format!("write {}", paths.app_key_file().display()))?;
+
         let socket = paths.socket_file();
         let listener = Listener::bind(&socket)
             .await
@@ -143,7 +150,13 @@ impl Daemon {
         };
         // Accept local UI clients immediately so the window connects without
         // waiting on web access setup or the interactive login shell.
-        let task = tokio::spawn(accept_loop(listener, hub, shutdown_rx, paths.clone()));
+        let task = tokio::spawn(accept_loop(
+            listener,
+            hub,
+            app_key,
+            shutdown_rx,
+            paths.clone(),
+        ));
         if opts.capture_login_env {
             let core_env = core.clone();
             tokio::spawn(async move {
@@ -207,6 +220,7 @@ impl Daemon {
 async fn accept_loop(
     mut listener: Listener,
     hub: conn::Hub,
+    app_key: Arc<loft_protocol::SecretString>,
     mut shutdown_rx: watch::Receiver<bool>,
     paths: Paths,
 ) {
@@ -218,7 +232,7 @@ async fn accept_loop(
                         tracing::warn!("rejected connection from another user");
                         continue;
                     }
-                    tokio::spawn(conn::serve_local(stream, hub.clone()));
+                    tokio::spawn(conn::serve_local(stream, hub.clone(), app_key.clone()));
                 }
                 Err(err) => {
                     tracing::error!(%err, "accept failed");

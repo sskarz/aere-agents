@@ -269,14 +269,13 @@ fn terminated() -> std::io::Result<impl std::future::Future<Output = &'static st
     })
 }
 
-/// `agentloftd web`: ask the running daemon (over its Unix socket, so only
-/// this user can) and print what it says.
+/// `agentloftd web`: ask the running daemon (over its Unix socket, with the
+/// app's key, so only this user can) and print what it says.
 async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<()> {
     use loft_protocol::{ClientKind, Request, Response};
-    let (client, _events) =
-        loft_client::Client::connect(&paths.socket_file(), ClientKind::Cli, loftd::BUILD)
-            .await
-            .map_err(|err| anyhow::anyhow!("agentloftd isn't running for this home ({err:#})"))?;
+    let (client, _events) = loft_client::Client::connect(&paths, ClientKind::Cli, loftd::BUILD)
+        .await
+        .map_err(|err| anyhow::anyhow!("agentloftd isn't running for this home ({err:#})"))?;
     let request = if new_link {
         Request::WebRotateToken
     } else if sign_out_all {

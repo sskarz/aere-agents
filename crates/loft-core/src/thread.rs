@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! One actor per active thread. It owns the harness session, maps native ids
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
@@ -212,6 +213,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         core,
         thread,
         session: None,
+        session_key: None,
         session_harness: None,
         session_pid: None,
         restart_session: false,
@@ -261,6 +263,8 @@ struct ThreadActor {
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
+    /// What `session`'s own programs show the daemon; goes when it does.
+    session_key: Option<crate::agent_role::SessionKey>,
     /// Which harness owns `self.session` (may differ from `self.thread.harness`
     /// while the thread is idle after switching harnesses before sending).
     session_harness: Option<HarnessId>,
@@ -2061,6 +2065,8 @@ impl ThreadActor {
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
         let (fork_from, fork_at) = self.native_fork_source();
+        // Only agents that are given our tools need one.
+        let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
         let cfg = SessionConfig {
             thread_label: self.thread.id.to_string(),
             cwd: self.thread.cwd.clone().into(),
@@ -2076,6 +2082,7 @@ impl ThreadActor {
                 &hcfg,
                 opts.mcp_bridge.as_ref(),
                 &self.thread.id,
+                key.as_ref(),
             )),
             binary: (hcfg.path != "auto").then(|| hcfg.path.clone().into()),
             extra_args: hcfg.extra_args.clone(),
@@ -2093,6 +2100,7 @@ impl ThreadActor {
                             "--home".into(),
                             b.home.to_string_lossy().into_owned(),
                         ],
+                        env: vec![crate::SESSION_PASS_ENV.into()],
                     }]
                 })
                 .unwrap_or_default(),
@@ -2112,6 +2120,7 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        self.session_key = key;
         self.session_harness = Some(self.thread.harness.clone());
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
@@ -2124,6 +2133,7 @@ impl ThreadActor {
     async fn stop_session(&mut self) {
         self.flush_dirty();
         self.session_harness = None;
+        self.session_key = None;
         if let Some(session) = self.session.take() {
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
@@ -2574,6 +2584,7 @@ impl ThreadActor {
 
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.session = None;
+        self.session_key = None;
         self.session_harness = None;
         self.background_work_gone();
         if let Some(pid) = self.session_pid.take() {

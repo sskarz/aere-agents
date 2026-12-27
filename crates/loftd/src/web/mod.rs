@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Web access (ADR-0016): an HTTP + WebSocket listener that serves the web
 //! client and carries the daemon's protocol to browsers that have paired.
 //!
@@ -6,7 +7,7 @@
 //! rules (a non-loopback address without TLS) leaves it off with the reason
 //! in [`Web::status`].
 
-mod auth;
+pub(crate) mod auth;
 mod bundle;
 mod cloudflare;
 mod cloudflared_install;

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Automations: a prompt that starts a thread on a schedule.
 //!
 //! The daemon keeps them (the `automations` table, `Event::Automation*`)
@@ -135,11 +136,16 @@ impl Core {
     }
 
     /// The automations as agents see them: each with its schedule in
-    /// words and its times in local time.
-    pub(crate) fn automations_json(&self) -> CoreResult<serde_json::Value> {
+    /// words and its times in local time. With `readable`, only those that
+    /// agent may know of.
+    pub(crate) fn automations_json(
+        &self,
+        readable: Option<&crate::agent_limits::Readable>,
+    ) -> CoreResult<serde_json::Value> {
         let (list, projects) = self.with_store(|s| Ok((s.automations()?, s.projects()?)))?;
         Ok(serde_json::Value::Array(
             list.iter()
+                .filter(|a| readable.is_none_or(|r| r.allows_automation(a)))
                 .map(|a| {
                     let mut v = serde_json::to_value(a).unwrap_or_default();
                     v["schedule_text"] = describe(&a.spec.schedule).into();

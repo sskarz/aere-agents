@@ -187,7 +187,7 @@ impl Fixture {
 
     /// The desktop app's side: a local client on the Unix socket.
     async fn local(&self) -> Client {
-        Client::connect(&self.paths.socket_file(), ClientKind::Test, "test")
+        Client::connect(&self.paths, ClientKind::Test, "test")
             .await
             .unwrap()
             .0
@@ -1117,7 +1117,6 @@ async fn a_browser_session_is_held_to_its_limits() {
                 Request::ChangeSetting {
                     key: "harness.claude.path".into(),
                     value: serde_json::json!("/tmp/evil"),
-                    from: None,
                 },
             )
             .await,
@@ -1512,7 +1511,7 @@ async fn videos_stream_in_ranges_from_work_folders_only() {
     std::fs::create_dir_all(&project).unwrap();
     let video: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
     std::fs::write(project.join("my reel.mp4"), &video).unwrap();
-    let (local, _events) = Client::connect(&f.paths.socket_file(), ClientKind::Cli, "test")
+    let (local, _events) = Client::connect(&f.paths, ClientKind::Cli, "test")
         .await
         .unwrap();
     local
