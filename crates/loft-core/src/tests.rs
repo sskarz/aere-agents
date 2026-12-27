@@ -6453,10 +6453,25 @@ impl Harness for PlayedHarness {
 impl PlayedSession {
     /// The next command, which must come soon.
     async fn command(&mut self) -> loft_harness::SessionCommand {
-        tokio::time::timeout(Duration::from_secs(10), self.ends.commands.recv())
-            .await
-            .expect("the agent was told nothing")
-            .expect("the thread let go of the agent")
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(10), self.ends.commands.recv())
+                .await
+                .expect("the agent was told nothing")
+                .expect("the thread let go of the agent");
+            if !Self::is_look(&next) {
+                return next;
+            }
+        }
+    }
+
+    /// Asked how much of its plan is used, which these don't say.
+    fn is_look(command: &loft_harness::SessionCommand) -> bool {
+        matches!(command, loft_harness::SessionCommand::Limits { .. })
+    }
+
+    /// Whether the agent was told nothing more.
+    fn told_nothing(&mut self) -> bool {
+        std::iter::from_fn(|| self.ends.commands.try_recv().ok()).all(|c| Self::is_look(&c))
     }
 
     fn ready(&self, id: &str) {
@@ -6776,7 +6791,7 @@ async fn an_agent_with_something_to_do_is_not_ended() {
         }
         p.until(|t, turns| turn_done(t, turns) && has(t)).await;
         tokio::time::sleep(NOTHING_HAPPENS).await;
-        assert!(s.ends.commands.is_empty(), "ended with {what}");
+        assert!(s.told_nothing(), "ended with {what}");
         s.ends.emit(ends);
         s.is_ended().await;
     }
@@ -6804,10 +6819,7 @@ async fn what_comes_as_an_agent_would_be_ended_keeps_it() {
     let last = format!("Title {}", MANY - 1);
     p.until(|t, _| t.title == last).await;
     tokio::time::sleep(NOTHING_HAPPENS).await;
-    assert!(
-        s.ends.commands.is_empty(),
-        "ended though it holds something"
-    );
+    assert!(s.told_nothing(), "ended though it holds something");
 
     // From the person: at last a message.
     let mut p = Played::new(NEVER, |o| o.idle_timeout = Some(Duration::ZERO)).await;
@@ -6829,6 +6841,7 @@ async fn what_comes_as_an_agent_would_be_ended_keeps_it() {
     let message = crate::thread::ThreadCmd::SendMessage {
         text: "more".into(),
         attachments: vec![],
+        by_person: true,
         reply,
     };
     assert!(thread.send(message).is_ok());
@@ -6986,7 +6999,7 @@ async fn an_agent_is_not_ended_while_its_turn_runs() {
     ));
     s.ends.emit(loft_harness::HarnessEvent::TurnStarted);
     tokio::time::sleep(NOTHING_HAPPENS).await;
-    assert!(s.ends.commands.is_empty(), "ended while its turn ran");
+    assert!(s.told_nothing(), "ended while its turn ran");
     s.ends.emit(completed());
     s.is_ended().await;
 }
@@ -7024,7 +7037,7 @@ async fn an_agent_others_still_work_for_is_not_ended() {
     .await;
     p.until(turn_done).await;
     tokio::time::sleep(NOTHING_HAPPENS).await;
-    assert!(s.ends.commands.is_empty(), "ended with a subagent at work");
+    assert!(s.told_nothing(), "ended with a subagent at work");
 
     let handle = p.core.thread_handle(&p.thread.id).unwrap();
     let handover = |reason: Option<&str>| {
@@ -7040,7 +7053,7 @@ async fn an_agent_others_still_work_for_is_not_ended() {
         status: ItemStatus::Completed,
     });
     tokio::time::sleep(NOTHING_HAPPENS).await;
-    assert!(s.ends.commands.is_empty(), "ended with a tab handed over");
+    assert!(s.told_nothing(), "ended with a tab handed over");
     handover(None);
     s.is_ended().await;
 }
@@ -7151,15 +7164,19 @@ async fn an_agent_hears_that_its_mode_was_taken_back() {
         mode = next;
     }
 
-    // Taken back while another agent runs.
+    // Taken back while another agent runs, then for the one gone back to: that
+    // gets the mode the other was left with by its name, until the person says
+    // otherwise.
     p.run_with(HarnessId::CLAUDE).await;
     let taken_back = Request::SetPermissionMode {
         thread_id: p.thread.id.clone(),
         mode: None,
         id: None,
     };
-    p.core.handle(taken_back).await.unwrap();
+    p.core.handle(taken_back.clone()).await.unwrap();
     p.run_with(HarnessId::CODEX).await;
+    assert_eq!(p.now().permission_mode, Some(PermissionMode::AskAll));
+    p.core.handle(taken_back).await.unwrap();
     p.send("go").await;
     let mut s = p.session().await;
     assert_eq!((s.cfg.permission_mode, s.cfg.left_mode), (None, true));
@@ -7398,7 +7415,8 @@ async fn a_thread_shows_the_mode_its_agent_works_in() {
     let level = picked(Some(PermissionMode::ReadOnly), None, false);
     assert_eq!(now(&p), level);
 
-    // One nobody picked is the next agent's own automatic one again.
+    // One nobody picked, of an agent that doesn't say which it is: the next
+    // agent goes on asking, rather than in whatever it has by itself.
     let mut p = Played::new(NEVER, |_| {}).await;
     p.send("go").await;
     p.session()
@@ -7411,7 +7429,8 @@ async fn a_thread_shows_the_mode_its_agent_works_in() {
     p.until(turn_done).await;
     assert_eq!(now(&p), picked(None, None, true));
     p.run_with(HarnessId::CLAUDE).await;
-    assert_eq!(now(&p), picked(auto, None, true));
+    let asks = picked(Some(PermissionMode::AskAll), None, false);
+    assert_eq!(now(&p), asks);
 }
 
 /// An approved plan ends planning: only in a mode that is for it, or asks

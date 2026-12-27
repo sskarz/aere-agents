@@ -275,6 +275,16 @@ pub enum Request {
         thread_id: ThreadId,
         on: bool,
     },
+    /// For a thread whose agent is nearly out of its plan or stopped by its
+    /// limit (`Thread::low`): the agent that goes on, one of those offered.
+    /// `None`: stay with this one. The agent the thread already has, just
+    /// picked by hand: it goes on with the turn the one before was cut off
+    /// in, if it was.
+    HandOff {
+        thread_id: ThreadId,
+        #[serde(default)]
+        to: Option<HarnessId>,
+    },
     /// Stops the running turn, and the turns of threads this one's agent
     /// started (and theirs).
     Interrupt {

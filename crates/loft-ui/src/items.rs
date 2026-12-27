@@ -597,6 +597,7 @@ pub fn render_row(
         Row::Waiting => render_waiting(&model.thread.waiting_on, p),
         Row::Card(ix) => crate::info_cards::render(thread, store, state, *ix, p),
         Row::Limit => render_limit(&state.id, store, model, p),
+        Row::PicksUp => crate::picks_up::waiting_line(model, p),
         Row::Worktree => {
             let cfg = store.read(cx).worktrees_config.clone();
             render_worktree(&state.id, store, model, &cfg, p)
@@ -712,154 +713,10 @@ fn render_item_spaced(
                 })
                 .into_any_element()
         }
-        ItemBody::Handoff {
-            from_harness,
-            from_model,
-            to_harness,
-            to_model,
-            strategy,
-            selected_items,
-            omitted_items,
-            delivery,
-            text,
-        } => {
+        ItemBody::Handoff { .. } => {
             let open = state.is_expanded(&item.id, false);
-            let key = item.id.clone();
-            let thread = thread.clone();
-            let failed = item.status == ItemStatus::Failed;
-            let tone = if failed { p.danger } else { p.muted_foreground };
-            let endpoint_label = |h: &loft_protocol::HarnessId, m: &Option<String>| match m {
-                Some(m) if !m.trim().is_empty() => crate::workspace::pretty_model(m),
-                _ => crate::workspace::harness_name(h).to_owned(),
-            };
-            let from_label = endpoint_label(from_harness, from_model);
-            let to_label = endpoint_label(to_harness, to_model);
-            let mut meta_parts = Vec::new();
-            if *strategy == loft_protocol::HandoffStrategy::Delta {
-                meta_parts.push("delta".to_owned());
-            }
-            if *selected_items > 0 || *omitted_items > 0 {
-                let item_word = if *selected_items == 1 {
-                    "item"
-                } else {
-                    "items"
-                };
-                let mut count = format!("{selected_items} {item_word}");
-                if *omitted_items > 0 {
-                    count.push_str(&format!(", {omitted_items} omitted"));
-                }
-                meta_parts.push(count);
-            }
-            if let Some(d) = delivery {
-                meta_parts.push(match d {
-                    loft_protocol::HandoffDelivery::Injected => "native".to_owned(),
-                    loft_protocol::HandoffDelivery::Inline => "inline".to_owned(),
-                });
-            }
-            let meta = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
-            v_flex()
-                .w_full()
-                .gap_2()
-                .py_1()
-                .child(
-                    h_flex()
-                        .id(SharedString::from(format!("handoff-{}", item.id)))
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(tone)
-                        .hover(|d| d.text_color(if failed { p.danger } else { p.foreground }))
-                        .on_click(move |_, _, cx| {
-                            thread.update(cx, |t, cx| t.toggle(key.clone(), false, cx));
-                        })
-                        .child(div().flex_1().h(px(1.)).bg(p.border))
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_1p5()
-                                .items_center()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(999.))
-                                .border_1()
-                                .border_color(if failed {
-                                    p.danger.opacity(0.4)
-                                } else {
-                                    p.border
-                                })
-                                .bg(p.elevated)
-                                .child(Icon::new(IconName::GitCompare).xsmall())
-                                .child(if failed {
-                                    "Context handoff failed"
-                                } else {
-                                    "Context handoff"
-                                })
-                                .child(div().text_color(p.faint_foreground).child("·"))
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(crate::brand::agent_logo(
-                                            from_harness.as_str(),
-                                            px(12.),
-                                            p,
-                                        ))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.foreground)
-                                                .child(from_label),
-                                        ),
-                                )
-                                .child(
-                                    Icon::new(IconName::ArrowRight)
-                                        .xsmall()
-                                        .text_color(p.faint_foreground),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(crate::brand::agent_logo(
-                                            to_harness.as_str(),
-                                            px(12.),
-                                            p,
-                                        ))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.foreground)
-                                                .child(to_label),
-                                        ),
-                                )
-                                .child(chevron(open)),
-                        )
-                        .child(div().flex_1().h(px(1.)).bg(p.border)),
-                )
-                .when(open, |d| {
-                    d.child(
-                        v_flex()
-                            .gap_1p5()
-                            .pl_3()
-                            .border_l_1()
-                            .border_color(p.border)
-                            .when_some(meta, |d, meta| {
-                                d.child(div().text_xs().text_color(p.faint_foreground).child(meta))
-                            })
-                            .child(
-                                div().text_sm().text_color(p.muted_foreground).child(
-                                    crate::text::markdown(
-                                        SharedString::from(format!("handoff-md-{}", item.id)),
-                                        text.clone(),
-                                    )
-                                    .selectable(true),
-                                ),
-                            ),
-                    )
-                })
-                .into_any_element()
+            let folder = state.model.as_ref().map_or("", |m| &m.thread.cwd);
+            crate::picks_up::line(thread, item, open, folder, p)
         }
         ItemBody::UserMessage { text, attachments } => {
             use gpui_kit::StyledImage as _;
@@ -3704,6 +3561,7 @@ fn render_turn_footer(
     let ended = match turn.status {
         TurnStatus::Completed => None,
         TurnStatus::Interrupted => Some((IconName::CircleStop, "Stopped", p.muted_foreground)),
+        TurnStatus::Failed if crate::picks_up::went_on(model, turn_ix) => None,
         TurnStatus::Failed => Some((IconName::CircleX, "Failed", p.danger)),
         TurnStatus::Running => return div().into_any_element(),
     };
@@ -3972,7 +3830,7 @@ fn status_icon(running: bool, failed: bool, declined: bool, p: &Palette) -> AnyE
     }
 }
 
-fn chevron(open: bool) -> AnyElement {
+pub(crate) fn chevron(open: bool) -> AnyElement {
     Icon::new(if open {
         IconName::ChevronDown
     } else {

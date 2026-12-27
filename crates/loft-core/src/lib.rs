@@ -18,6 +18,7 @@ mod handoff;
 mod item_pages;
 mod limits;
 mod pages;
+mod plan_use;
 mod ports;
 mod project_files;
 mod prompts;
@@ -306,6 +307,8 @@ pub struct Core {
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
     plan_limits: Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
+    /// What the agents have used of their plans (`plan_use.rs`).
+    plan_use: plan_use::PlanUse,
     /// Worktree setup commands to run before a thread's first prompt.
     pending_setup: Mutex<HashMap<ThreadId, String>>,
     /// The worktree setup command the user allowed per project (by id),
@@ -541,6 +544,7 @@ impl Core {
             models_listed: Mutex::new(Default::default()),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
+            plan_use: Default::default(),
             pending_setup: Mutex::new(HashMap::new()),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
@@ -723,6 +727,29 @@ impl Core {
             ));
         }
         Ok((texts.join("\n\n"), images))
+    }
+
+    /// Start a turn. `by_person`: it isn't an automation's.
+    async fn send_message(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        text: String,
+        attachments: Vec<loft_protocol::Attachment>,
+        by_person: bool,
+    ) -> CoreResult<Response> {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
+        }
+        let _ = self.env_async().await;
+        let attachments = self.store_attachments(thread_id, attachments).await?;
+        self.ensure_workspace(thread_id, &text).await?;
+        self.thread_call(thread_id, |reply| ThreadCmd::SendMessage {
+            text,
+            attachments,
+            by_person,
+            reply,
+        })
+        .await
     }
 
     /// Validate and store uploaded images and files; the agent gets paths.
@@ -1153,6 +1180,7 @@ impl Core {
                 "this agent doesn't report plan limits",
             ));
         };
+        self.plan_use.heard(harness, &info);
         lock(&self.plan_limits).insert(
             harness.as_str().to_owned(),
             (std::time::Instant::now(), info.clone()),
@@ -1927,20 +1955,7 @@ impl Core {
                 thread_id,
                 text,
                 attachments,
-            } => {
-                if text.trim().is_empty() && attachments.is_empty() {
-                    return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
-                }
-                let _ = self.env_async().await;
-                let attachments = self.store_attachments(&thread_id, attachments).await?;
-                self.ensure_workspace(&thread_id, &text).await?;
-                self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
-                    text,
-                    attachments,
-                    reply,
-                })
-                .await
-            }
+            } => self.send_message(&thread_id, text, attachments, true).await,
             Request::Steer {
                 thread_id,
                 text,
@@ -1987,6 +2002,26 @@ impl Core {
             }
             Request::SendQueued { thread_id, id } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendQueued { id, reply })
+                    .await
+            }
+            Request::HandOff { thread_id, to } => {
+                if let Some(to) = &to {
+                    let thread = self.load_thread(&thread_id)?;
+                    if thread.status == ThreadStatus::Archived {
+                        return Err(ErrorBody::new(
+                            ErrorCode::Conflict,
+                            "the thread is archived",
+                        ));
+                    }
+                    // Picked by hand, and waits for the next message: nothing
+                    // is made for it before that.
+                    if *to == thread.harness && !self.was_cut_off(&thread)? {
+                        return Ok(Response::Ok);
+                    }
+                    let _ = self.env_async().await;
+                    self.ensure_workspace(&thread_id, "").await?;
+                }
+                self.thread_call(&thread_id, |reply| ThreadCmd::HandOff { to, reply })
                     .await
             }
             Request::ResumeAtReset { thread_id, on } => {
@@ -2443,6 +2478,7 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
                     text,
                     attachments,
+                    by_person: true,
                     reply,
                 })
                 .await
@@ -3002,6 +3038,8 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -3037,7 +3075,8 @@ impl Core {
                 if matches!(
                     child.status,
                     ThreadStatus::Running | ThreadStatus::WaitingApproval
-                ) {
+                ) || self.plan_use.is_changing(&child.id)
+                {
                     stopped |= self
                         .thread_call(&child.id, |reply| ThreadCmd::Interrupt { reply })
                         .await
@@ -3109,7 +3148,8 @@ impl Core {
     pub fn is_busy(&self) -> bool {
         self.with_store(|s| {
             Ok(!s.running_turns()?.is_empty()
-                || s.threads()?.iter().any(|t| !t.waiting_on.is_empty()))
+                || s.threads()?.iter().any(|t| !t.waiting_on.is_empty())
+                || self.plan_use.any_changing())
         })
         .unwrap_or(true)
     }

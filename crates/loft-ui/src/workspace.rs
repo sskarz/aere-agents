@@ -5010,6 +5010,9 @@ impl WorkspaceView {
             .collect();
         let asked = model.open_requests().count();
         let waiting = pinned.is_empty() && asked > 0;
+        let pinned: Vec<AnyElement> = (pinned.into_iter())
+            .chain(crate::picks_up::low_card(model, &self.store, p))
+            .collect();
         // Nothing said yet, and nothing waiting to be.
         let empty = model.items.is_empty()
             && !state
@@ -5925,17 +5928,23 @@ impl WorkspaceView {
         let store = self.store.clone();
         let id = thread_id.clone();
         let picker = cx.new(|cx| crate::model_picker::ModelPicker::new(store, id, window, cx));
-        let sub = cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
-            crate::model_picker::PickerEvent::Close => {
-                this.picker_open = false;
-                if let Some(id) = this.store.read(cx).selected.clone()
-                    && let Some(composer) = this.composers.get(&id)
-                {
-                    composer.update(cx, |c, cx| c.focus(window, cx));
+        let sub = cx.subscribe_in(
+            &picker,
+            window,
+            |this, picker, event, window, cx| match event {
+                crate::model_picker::PickerEvent::Close => {
+                    this.picker_open = false;
+                    let id = picker.read(cx).thread_id().clone();
+                    this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
+                    if let Some(id) = this.store.read(cx).selected.clone()
+                        && let Some(composer) = this.composers.get(&id)
+                    {
+                        composer.update(cx, |c, cx| c.focus(window, cx));
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        });
+            },
+        );
         // Only threads still shown keep theirs.
         let layout = &self.store.read(cx).layout;
         self.model_pickers
@@ -6030,6 +6039,9 @@ impl WorkspaceView {
                     this.picker_open = *open;
                     if *open {
                         picker.update(cx, |p, cx| p.reset(window, cx));
+                    } else {
+                        let id = picker.read(cx).thread_id().clone();
+                        this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
                     }
                     cx.notify();
                 }

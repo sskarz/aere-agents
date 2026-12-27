@@ -3,6 +3,10 @@
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
 
+mod low_usage;
+#[cfg(test)]
+mod low_usage_tests;
+
 use crate::{Core, CoreResult, internal};
 use loft_harness::modes::Picked;
 use loft_harness::{
@@ -20,6 +24,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
+
+/// What an agent is sent to go on with a turn that was cut off.
+const CARRY_ON: &str = "Continue where you left off.";
 
 pub(crate) type Reply = oneshot::Sender<CoreResult<Response>>;
 
@@ -42,6 +49,8 @@ pub(crate) enum ThreadCmd {
     SendMessage {
         text: String,
         attachments: Vec<AttachmentRef>,
+        /// Not an automation's.
+        by_person: bool,
         reply: Reply,
     },
     Steer {
@@ -79,6 +88,20 @@ pub(crate) enum ThreadCmd {
     },
     /// Internal: the usage limit that stopped this thread has reset.
     LimitReset,
+    /// The person's answer to `Thread::low`: who goes on (`None`: nobody else).
+    HandOff {
+        to: Option<HarnessId>,
+        reply: Reply,
+    },
+    /// Internal: how much of its plan the agent has used, and who else has
+    /// some left (`low_usage`).
+    UsageFound {
+        look: u64,
+        low: bool,
+        found: low_usage::Found,
+    },
+    /// Internal: go on with the turn a limit ended, on another agent.
+    CarryOn,
     /// The agent's `show_ui` call, as its bridge saw it: answer with the
     /// item that holds it (`{ item_id }`). `make`: if the harness reported
     /// no call of its own (it ran inside some other tool), add an item for
@@ -215,6 +238,9 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         handoff_pending,
         limit_hit: None,
         resumed: false,
+        look: low_usage::Look::default(),
+        carries_on: false,
+        left: None,
         send_next: false,
         suggest_after: None,
         self_tx: tx.downgrade(),
@@ -268,6 +294,13 @@ struct ThreadActor {
     limit_hit: Option<loft_harness::LimitHit>,
     /// The running turn is one started by a limit's reset.
     resumed: bool,
+    /// The look at how much of its plan the agent has used.
+    look: low_usage::Look,
+    /// Another agent took over a turn that a limit ended (`CarryOn`).
+    carries_on: bool,
+    /// The agent of the last turn and its mode, for when the person goes back
+    /// to it before anyone else has worked.
+    left: Option<low_usage::Left>,
     /// A turn completed with messages queued: send the first.
     send_next: bool,
     /// The turn an agent was asked to suggest a next message after; any
@@ -387,6 +420,7 @@ impl ThreadActor {
                     Some(ThreadCmd::Shutdown { done }) => {
                         self.agent_asked.clear();
                         self.secret_asked.clear();
+                        self.core.plan_use.set_changing(&self.thread.id, false);
                         // The thread may be going too: nothing to say in it.
                         self.holds = false;
                         self.stop_session().await;
@@ -415,6 +449,7 @@ impl ThreadActor {
                                     | ThreadCmd::AgentInfo { .. }
                                     | ThreadCmd::SendQueued { .. }
                                     | ThreadCmd::LimitReset
+                                    | ThreadCmd::CarryOn
                             )
                         {
                             if !self.thread.waiting_on.is_empty() {
@@ -444,6 +479,7 @@ impl ThreadActor {
                                     | ThreadCmd::AgentInfo { .. }
                                     | ThreadCmd::SendQueued { .. }
                                     | ThreadCmd::LimitReset
+                                    | ThreadCmd::CarryOn
                             )
                         {
                             let _ = self.core.env_async().await;
@@ -477,9 +513,11 @@ impl ThreadActor {
                 self.restart_session = false;
                 self.stop_session().await;
             }
+            self.look_again();
             if std::mem::take(&mut self.send_next) {
                 self.send_next_queued();
             }
+            self.say_if_changing();
             if !self.can_rest() {
                 self.rest_at = None;
             } else if self.rest_at.is_none() {
@@ -552,8 +590,12 @@ impl ThreadActor {
             ThreadCmd::SendMessage {
                 text,
                 attachments,
+                by_person,
                 reply,
             } => {
+                if by_person {
+                    self.person_goes_on();
+                }
                 let _ = reply.send(self.send_message(text, attachments));
             }
             ThreadCmd::Steer {
@@ -583,12 +625,18 @@ impl ThreadActor {
                 let _ = reply.send(res.map(|_| Response::Ok));
             }
             ThreadCmd::SendQueued { id, reply } => {
+                self.person_goes_on();
                 let _ = reply.send(self.send_queued(id));
             }
             ThreadCmd::ResumeAtReset { on, reply } => {
                 let _ = reply.send(self.resume_at_reset(on));
             }
             ThreadCmd::LimitReset => self.on_limit_reset(),
+            ThreadCmd::HandOff { to, reply } => {
+                let _ = reply.send(self.answer_low(to));
+            }
+            ThreadCmd::UsageFound { look, low, found } => self.on_usage_found(look, low, found),
+            ThreadCmd::CarryOn => self.on_carry_on(),
             ThreadCmd::Interrupt { reply } if self.pending_start.is_some() => {
                 // The prompt never reached the agent; just end the turn.
                 self.pending_start = None;
@@ -669,12 +717,13 @@ impl ThreadActor {
                 let _ = reply.send(self.show_view(title, html, make));
             }
             ThreadCmd::Interrupt { reply } => {
-                let res = match (&self.session, &self.turn) {
-                    (Some(s), Some(_)) => {
-                        let _ = s.commands.send(SessionCommand::Interrupt);
-                        Ok(Response::Ok)
-                    }
-                    _ => Err(ErrorBody::new(ErrorCode::Conflict, "no running turn")),
+                let res = if let (Some(s), Some(_)) = (&self.session, &self.turn) {
+                    let _ = s.commands.send(SessionCommand::Interrupt);
+                    Ok(Response::Ok)
+                } else if self.stop_changing() {
+                    Ok(Response::Ok)
+                } else {
+                    Err(ErrorBody::new(ErrorCode::Conflict, "no running turn"))
                 };
                 let _ = reply.send(res);
             }
@@ -775,6 +824,9 @@ impl ThreadActor {
                 }
                 let previous = self.picked();
                 self.set_picked(picked.clone());
+                if let Some(left) = &mut self.left {
+                    left.mode_is_old = true;
+                }
                 if (previous.level.is_some() || previous.open) && mode.is_none() {
                     self.thread
                         .harness_sessions
@@ -803,6 +855,11 @@ impl ThreadActor {
             ThreadCmd::SetModel { model, reply } => {
                 // What the session said it ran no longer holds.
                 self.session_model = None;
+                if self.thread.model != model {
+                    // The limit may have been the other model's.
+                    self.thread.low = None;
+                    self.look_is_moot();
+                }
                 self.thread.model = model.clone();
                 if self.session_matches_harness()
                     && let Some(s) = &self.session
@@ -837,7 +894,7 @@ impl ThreadActor {
                 effort,
                 reply,
             } => {
-                let _ = reply.send(self.set_harness(harness, model, effort));
+                let _ = reply.send(self.pick_agent(harness, model, effort));
             }
             ThreadCmd::Reverted {
                 ordinal,
@@ -1001,7 +1058,7 @@ impl ThreadActor {
             return;
         }
         self.resumed = true;
-        if let Err(err) = self.send_message("Continue where you left off.".to_owned(), Vec::new()) {
+        if let Err(err) = self.send_message(CARRY_ON.to_owned(), Vec::new()) {
             self.resumed = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "resume after limit reset");
         }
@@ -1013,12 +1070,13 @@ impl ThreadActor {
 
     /// Switch the thread's active harness. Allowed before the first message
     /// and between turns on a started thread; context is handed off once the
-    /// next message runs on the new harness.
+    /// next message runs on the new harness, in `mode`.
     fn set_harness(
         &mut self,
         harness: HarnessId,
         model: Option<String>,
         effort: Option<String>,
+        mode: Picked,
     ) -> CoreResult<Response> {
         if self.core.harness(&harness).is_none() {
             return Err(ErrorBody::new(
@@ -1095,8 +1153,7 @@ impl ThreadActor {
             entry.left_mode |= self.thread.permission_mode.is_some();
         }
 
-        let (default_model, default_mode, default_effort) =
-            crate::thread_defaults(&self.core.config(), &harness);
+        let (default_model, _, default_effort) = self.core.defaults_for(&self.thread, &harness);
         let saved = self.thread.harness_sessions.get(harness.as_str()).cloned();
 
         self.thread.harness = harness;
@@ -1107,27 +1164,14 @@ impl ThreadActor {
         self.thread.effort = effort
             .or_else(|| saved.as_ref().and_then(|s| s.effort.clone()))
             .or(default_effort);
-        // The other agent's name for the mode means nothing to this one. What
-        // nobody picked is this one's own default.
-        let old_default = crate::thread_defaults(&self.core.config(), &old_harness).1;
-        let as_it_was = !started
-            && self.picked().same_as(&Picked {
-                level: old_default,
-                open: crate::mode_open(old_default),
-                ..Default::default()
-            });
-        let (level, open) = if as_it_was || self.thread.mode_open {
-            (default_mode, crate::mode_open(default_mode))
-        } else {
-            (self.thread.permission_mode, false)
-        };
-        self.set_picked(Picked {
-            level,
-            open,
-            ..Default::default()
-        });
+        self.set_picked(mode);
         self.thread.slash_commands.clear();
         self.thread.command_info.clear();
+        // Offered, and allowed, for the agent before.
+        self.thread.low = None;
+        self.thread.ran_low = false;
+        let was_stopped = self.thread.limit.take().is_some();
+        self.look_is_moot();
         // The one the thread leaves is done here: nothing it still does or
         // says may count as the new one's.
         self.restart_session |= self.session.is_some() && !self.session_matches_harness();
@@ -1139,7 +1183,10 @@ impl ThreadActor {
             thread: self.thread.clone(),
         });
         self.core.commit(events)?;
-        self.core.sites_narrowed(&self.thread.id);
+        self.core.sites_new_agent(&self.thread.id);
+        if was_stopped {
+            self.core.limit_changed(&self.thread.id, None);
+        }
         Ok(Response::Thread {
             thread: self.thread.clone(),
         })
@@ -1322,6 +1369,11 @@ impl ThreadActor {
             from_model,
             strategy,
             prepared,
+            told: low_usage::told(items.iter().filter(|i| {
+                !turns
+                    .iter()
+                    .any(|t| t.ordinal <= clear_boundary && i.turn_id.as_ref() == Some(&t.id))
+            })),
             can_resume_target,
             reset_native_session,
         }))
@@ -1418,6 +1470,11 @@ impl ThreadActor {
                     omitted_items: plan.prepared.omitted_items,
                     delivery: None,
                     text: plan.prepared.context.inline.clone(),
+                    told: Some(Box::new(plan.told)),
+                    ran_low: self.thread.ran_low,
+                    carries_on: self.carries_on && text == CARRY_ON,
+                    after_limit: self.carries_on
+                        && (self.left.as_ref()).is_some_and(low_usage::Left::at_limit),
                 },
                 updated_at_ms: now,
                 parent_id: None,
@@ -1483,7 +1540,12 @@ impl ThreadActor {
         // The agent may change the worktree; looked at again when it ends.
         self.thread.landed = false;
         self.limit_hit = None;
+        self.look_is_moot();
+        self.carries_on = false;
+        self.left = None;
+        self.thread.ran_low = false;
         if self.thread.limit.take().is_some() {
+            self.thread.low = None;
             self.core.limit_changed(&self.thread.id, None);
         }
         self.thread.suggestion = None;
@@ -2771,6 +2833,9 @@ impl ThreadActor {
             // A turn the agent started itself (Codex working toward a goal):
             // track it like one we started, without a message from the user.
             HarnessEvent::TurnStarted if self.turn.is_none() && self.pending_start.is_none() => {
+                self.look_is_moot();
+                self.carries_on = false;
+                self.left = None;
                 let now = now_ms();
                 let ordinal = self
                     .core
@@ -3382,6 +3447,7 @@ impl ThreadActor {
             self.thread.limit = limit;
             self.core.limit_changed(&self.thread.id, limit);
         }
+        self.may_change(status);
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
         });
@@ -3395,6 +3461,7 @@ impl ThreadActor {
         // The run loop sends it, after a session restart that was waiting
         // for the thread to be idle.
         self.send_next = status == TurnStatus::Completed && !self.queue.is_empty();
+        self.turn_ended(status);
         if status == TurnStatus::Completed
             && self.queue.is_empty()
             && let Some(turn_id) = finished_id
@@ -3791,6 +3858,7 @@ struct PlannedHandoff {
     from_model: Option<String>,
     strategy: HandoffStrategy,
     prepared: crate::handoff::PreparedHandoff,
+    told: loft_protocol::Told,
     can_resume_target: bool,
     reset_native_session: bool,
 }

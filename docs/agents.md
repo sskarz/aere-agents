@@ -8,7 +8,7 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 - Aere's tools, as one MCP server named `agentloft`. The notes that say when to use them come with the server, not with the prompt.
 - The model and the effort the person picked. Nothing is sent for one they didn't pick.
 - The mode, see below.
-- What the person wrote. Aere adds words of its own only when something changed under the agent that it can't know: files were put back, the worktree is a new one or its setup failed or was refused, the conversation comes from another agent. After a usage limit it goes on with "Continue where you left off." if the person asked for that (`threads.resume_at_reset`).
+- What the person wrote. Aere adds words of its own only when something changed under the agent that it can't know: files were put back, the worktree is a new one or its setup failed or was refused, the conversation comes from another agent. "Continue where you left off." it says in two cases: after a usage limit, if the person asked for that (`threads.resume_at_reset`), and to an agent that takes over from one that was cut off.
 
 ## What only happens when the person turns it on
 
@@ -28,6 +28,10 @@ What Aere does know is how much the modes with a usual name allow (`ModeInfo::le
 New threads start in the agent's own Auto. One that has none starts in the mode for accepted edits, and one without that stays as it is by itself (OpenCode does). Nobody picked that one, so it holds nothing back (`Thread::mode_open`), even if the agent won't switch to it, but the thread shows the mode the agent says it is in, not the one that was hoped for (`HarnessEvent::InMode`). `default_permission_mode = "harness-default"` leaves every agent as it is by itself.
 
 A picked mode is the least that holds. An agent gets no message while it isn't in it: it refused, no longer has it, or none of its modes is known to allow no more than the picked level. The thread says so, and the person picks another. It goes on by itself only in one that allows less, or in the agent's own when full access was picked, and shows that one. Claude Code says what it is in with its first answer, so the first message waits for that, and later when it changes (`permissionMode`): in one that allows more it gets nothing. An ACP agent that leaves the picked mode by itself is put back into it once with each message; if it leaves it again, nothing goes out until the person picks. One that keeps changing its list of modes is followed five times with a message.
+
+An agent that goes on for another one (picked by hand in a chat that has begun, or because the one before runs low) gets a mode by how much it allows, never by the other's name for it, and never more than the other had. It is a picked mode then, also where nobody had picked one: an agent that has none for it (OpenCode) gets no message until the person has picked, and is never taken without a question. Going back before the new one has worked brings back what was there (`loft-core/src/thread/low_usage.rs`).
+
+An iPhone lists the same modes. It gets a chat only into those known to ask, and into the agent's own where new chats begin so ([who-may.md](who-may.md)).
 
 A running turn takes no message while its agent is being put into another mode. Codex takes a mode with the next turn only: a message written into a turn that may do more than the mode picked since waits for the next one. Which mode a turn is in follows from what Codex was sent and has answered, also for the turns it begins by itself.
 
@@ -51,7 +55,7 @@ An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (1
 - something runs in the background: commands, subagents;
 - it holds something that would end with it: a job it scheduled, a goal it works toward, a command it left running (`HarnessEvent::Holds`).
 
-Changing the agent, or a setting it takes only from its start, ends it at once all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again. Only what was allowed for its browser (a site) and for a phone or simulator stays allowed: that is kept with the thread, until the engine stops (ADR-0017 §11, ADR-0020).
+Changing the agent, or a setting it takes only from its start, ends it at once all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again. Only what was allowed for its browser (a site) and for a phone or simulator stays allowed: that is kept with the thread, until the engine stops (ADR-0017 §11, ADR-0020) or another agent takes the thread over.
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
 

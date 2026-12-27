@@ -98,6 +98,7 @@ Besides, it can start a chat, and add a project. To pick a folder it sees the na
 - A program an agent starts reads what the person can read: a script that opens the file isn't held back by any of this.
 - The folder is marked to be left out by searches (`.ignore`) and by git (`.gitignore`), for a project that holds it: no diff or checkpoint has it.
 - The agents' browser uploads nothing from it, and opens nothing in it below full access.
+- A chat that goes on with another agent (`threads.when_low`, or by hand) keeps out of the folder only as far as that agent can be told: what holds for Claude Code no longer does once Codex has the chat.
 - A question asked on the side (a title, a suggestion) runs without this.
 - A home that has these files where agentloft keeps them (beside `private`, not in it) is left as it is: it may be agentloft's own. The engine starts new in `private` and reads nothing of the old ones.
 - What the real programs make of it is tried by `crates/loftd/tests/real_agents.rs`, on each system, with the versions in `tools/real-agents`.
@@ -160,6 +161,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `move_queued` | no | yes | |
 | `send_queued` | no | yes | |
 | `resume_at_reset` | no | yes | |
+| `hand_off` | no | yes | It only answers the card: the agent, the mode and the setting stay the engine's. |
 | `interrupt` | asks unless started | yes | Stops the running turn |
 | `stop_subagent` | no | yes | |
 | `respond_request` | no | yes | The person's answer to an approval or a question |

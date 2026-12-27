@@ -72,7 +72,12 @@ pub fn is_steer(items: &[loft_protocol::Item], ix: usize) -> bool {
         .iter()
         .rev()
         .take_while(|earlier| earlier.turn_id.as_ref() == Some(turn))
-        .any(|earlier| earlier.parent_id.is_none() && !is_said(earlier))
+        .any(|earlier| {
+            earlier.parent_id.is_none()
+                && !is_said(earlier)
+                // It opens the turn: the agent that takes over is told first.
+                && !matches!(earlier.body, ItemBody::Handoff { .. })
+        })
 }
 
 #[cfg(test)]
@@ -143,6 +148,23 @@ mod steer_tests {
             note(&turn, "ok"),
         ];
         assert!(!is_steer(&items, 0) && !is_steer(&items, 1));
+    }
+
+    #[test]
+    fn the_first_message_to_another_agent_is_no_steer() {
+        let turn = TurnId::new();
+        let handoff = serde_json::json!({
+            "kind": "handoff", "from_harness": "claude", "from_model": null, "to_harness": "codex",
+            "strategy": "full", "selected_items": 2, "omitted_items": 0, "delivery": "injected",
+            "text": "",
+        });
+        let items = vec![
+            item(&turn, serde_json::from_value(handoff).unwrap()),
+            said(&turn, "go on"),
+            note(&turn, "ok"),
+            said(&turn, "wait"),
+        ];
+        assert!(!is_steer(&items, 1) && is_steer(&items, 3));
     }
 
     fn thought(turn: &TurnId, text: &str, status: ItemStatus) -> Item {
@@ -976,6 +998,8 @@ fn freedom((level, name): &ModePick) -> u8 {
 pub struct AppStore {
     /// What was picked under the box of a chat with no message yet.
     pub picked: HashMap<ThreadId, Picked>,
+    /// Running chats that another agent was picked for, until it goes on.
+    choosing: HashMap<ThreadId, crate::picks_up::Choosing>,
     /// A chat was given another folder: what is typed in the first goes to
     /// the second, which took its place.
     pub moved: Option<(ThreadId, ThreadId)>,
@@ -1171,6 +1195,7 @@ impl AppStore {
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
             picked: HashMap::new(),
+            choosing: HashMap::new(),
             moved: None,
             set_aside: set_aside.into_iter().collect(),
             automations_open: false,
@@ -2332,6 +2357,11 @@ impl AppStore {
             self.set_aside.insert(to);
             self.save_sidebar();
         }
+        // A list of agents that was left open is done with too.
+        let others = self.choosing.keys().filter(|k| **k != id).cloned();
+        for other in others.collect::<Vec<_>>() {
+            self.agent_chosen(other, cx);
+        }
         self.automations_open = false;
         self.inbox_open = false;
         self.board_open = false;
@@ -3153,22 +3183,60 @@ impl AppStore {
             .is_some_and(|m| !m.turns.is_empty());
         if !started {
             self.default_harness = harness.clone();
+        } else {
+            self.choosing
+                .entry(thread_id.clone())
+                .or_default()
+                .pick(harness.clone());
         }
         let picked = self.picked.get(&thread_id).and_then(|p| p.harness.as_ref());
         let now = picked.or_else(|| self.workspace.thread(&thread_id).map(|t| &t.harness));
         if now != Some(&harness) {
             self.pick(&thread_id, |p| p.switch_agent(harness.clone()));
         }
-        self.request(
-            Request::SetThreadHarness {
-                thread_id,
-                harness,
-                model: None,
-                effort: None,
-            },
-            cx,
-            |_, _, _| {},
-        );
+        let set = Request::SetThreadHarness {
+            thread_id: thread_id.clone(),
+            harness,
+            model: None,
+            effort: None,
+        };
+        self.choose(thread_id, set, cx);
+    }
+
+    /// Set something of the agent that is being picked for a thread.
+    fn choose(&mut self, thread_id: ThreadId, set: Request, cx: &mut Context<Self>) {
+        let Some(choosing) = self.choosing.get_mut(&thread_id) else {
+            return self.request(set, cx, |_, _, _| {});
+        };
+        choosing.asked();
+        self.request_result(set, cx, move |store, set, cx| {
+            if let Err(err) = set {
+                store.choosing.remove(&thread_id);
+                return store.fail(err.message, cx);
+            }
+            if let Some(choosing) = store.choosing.get_mut(&thread_id) {
+                choosing.answered();
+            }
+            store.goes_on(thread_id, cx);
+        });
+    }
+
+    /// The list of agents was closed: whoever was picked in it goes on, if the
+    /// one before was cut off.
+    pub fn agent_chosen(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(choosing) = self.choosing.get_mut(&thread_id) {
+            choosing.closed();
+            self.goes_on(thread_id, cx);
+        }
+    }
+
+    /// With the model and the mode picked for it, not before.
+    fn goes_on(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let to = (self.choosing.get(&thread_id)).and_then(crate::picks_up::Choosing::goes_on);
+        if to.is_some() {
+            self.choosing.remove(&thread_id);
+            self.hand_off(thread_id, to, cx);
+        }
     }
 
     /// Like [`Self::request`], but the callback also gets errors.
@@ -3656,6 +3724,12 @@ impl AppStore {
         self.request(Request::ResumeAtReset { thread_id, on }, cx, |_, _, _| {});
     }
 
+    /// The answer when a thread's agent is nearly out of its plan: `to` goes
+    /// on, or (`None`) nobody else does.
+    pub fn hand_off(&mut self, thread_id: ThreadId, to: Option<HarnessId>, cx: &mut Context<Self>) {
+        self.request(Request::HandOff { thread_id, to }, cx, |_, _, _| {});
+    }
+
     /// Say something in a thread as the user, from outside the composer
     /// (a button in a view the agent drew): sent now, or queued behind the
     /// turn that is running, as a typed message would be.
@@ -3713,15 +3787,12 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.mode = Some((mode, id.clone())));
-        self.request(
-            Request::SetPermissionMode {
-                thread_id,
-                mode,
-                id,
-            },
-            cx,
-            |_, _, _| {},
-        );
+        let set = Request::SetPermissionMode {
+            thread_id: thread_id.clone(),
+            mode,
+            id,
+        };
+        self.choose(thread_id, set, cx);
     }
 
     /// Compact idle threads before a message (`threads.compact_when_idle`,
@@ -3751,7 +3822,11 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.model = Some(model.clone()));
-        self.request(Request::SetModel { thread_id, model }, cx, |_, _, _| {});
+        let set = Request::SetModel {
+            thread_id: thread_id.clone(),
+            model,
+        };
+        self.choose(thread_id, set, cx);
     }
 
     pub fn set_effort(
@@ -3761,7 +3836,11 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.effort = Some(effort.clone()));
-        self.request(Request::SetEffort { thread_id, effort }, cx, |_, _, _| {});
+        let set = Request::SetEffort {
+            thread_id: thread_id.clone(),
+            effort,
+        };
+        self.choose(thread_id, set, cx);
     }
 
     /// Save a thread's unsent composer text (empty clears it).
@@ -4004,6 +4083,9 @@ pub enum Row {
     /// The agent's usage limit stopped the thread: when it resets, and
     /// whether the thread carries on then.
     Limit,
+    /// Another agent was picked and waits for the next message, which it
+    /// gets with what was said so far.
+    PicksUp,
     /// The worktree's work is all in its base (offer to clean it up), or
     /// it was cleaned up (the next message makes a new one).
     Worktree,
@@ -4058,6 +4140,7 @@ impl Row {
             }
             (Row::Waiting, Row::Waiting)
             | (Row::Limit, Row::Limit)
+            | (Row::PicksUp, Row::PicksUp)
             | (Row::Worktree, Row::Worktree) => true,
             (Row::Card(a), Row::Card(b)) => a == b,
             (Row::TurnFooter { turn_ix: a }, Row::TurnFooter { turn_ix: b }) => a == b,
@@ -4515,6 +4598,7 @@ impl ThreadState {
             | Row::TurnFooter { .. }
             | Row::Card(_)
             | Row::Limit
+            | Row::PicksUp
             | Row::Worktree
             | Row::Queued(_) => false,
         })
@@ -4559,7 +4643,11 @@ impl ThreadState {
                     )
                 })
                 .count();
-            push_runs(&mut rows, items, &run[..lead]);
+            push_runs(
+                &mut rows,
+                items,
+                &crate::picks_up::said(items, &run[..lead]),
+            );
             let rest = &run[lead..];
             // A turn that ends on a notice and no reply (a compaction: what
             // it saved) has that for its answer.
@@ -4629,12 +4717,17 @@ impl ThreadState {
             if !done {
                 continue;
             }
-            let visible: Vec<usize> = rest[..answer_at]
+            let mut visible: Vec<usize> = rest[..answer_at]
                 .iter()
                 .copied()
                 .filter(|&i| is_error(i))
                 .chain(rest[answer_at..].iter().copied())
                 .collect();
+            if visible.last().is_some_and(|&i| is_error(i))
+                && crate::picks_up::went_on(model, turn_ix)
+            {
+                visible.pop();
+            }
             push_runs(&mut rows, items, &visible);
             rows.push(Row::TurnFooter { turn_ix });
         }
@@ -4667,6 +4760,9 @@ impl ThreadState {
         }
         if model.thread.limit.is_some() && model.running_turn().is_none() {
             rows.push(Row::Limit);
+        }
+        if crate::picks_up::waits(model).is_some() {
+            rows.push(Row::PicksUp);
         }
         let released = matches!(
             model.thread.workspace,

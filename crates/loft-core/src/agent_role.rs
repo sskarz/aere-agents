@@ -410,6 +410,7 @@ impl Core {
             | Request::MoveQueued { .. }
             | Request::SendQueued { .. }
             | Request::ResumeAtReset { .. }
+            | Request::HandOff { .. }
             | Request::RevertTurn { .. }
             | Request::RetryTurn { .. }
             | Request::ForkThread { .. }

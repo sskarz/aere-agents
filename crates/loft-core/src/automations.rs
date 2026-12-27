@@ -17,8 +17,7 @@ use chrono::{
 };
 use loft_protocol::{
     Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId,
-    PermissionMode, Project, Request, Response, Schedule, Thread, ThreadId, ThreadStatus,
-    ThreadWorkspace,
+    PermissionMode, Project, Response, Schedule, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
 };
 use loft_store::now_ms;
 use std::path::Path;
@@ -234,7 +233,8 @@ impl Core {
                         && (matches!(
                             t.status,
                             ThreadStatus::Running | ThreadStatus::WaitingApproval
-                        ) || t.is_waiting())
+                        ) || t.is_waiting()
+                            || self.plan_use.is_changing(id))
                 })
             });
             if busy {
@@ -284,12 +284,7 @@ impl Core {
     /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
         if let Some(prev) = self.goes_on_in(a)? {
-            Box::pin(self.handle(Request::SendMessage {
-                thread_id: prev.id.clone(),
-                text: a.spec.prompt.clone(),
-                attachments: Vec::new(),
-            }))
-            .await?;
+            Box::pin(self.send_message(&prev.id, a.spec.prompt.clone(), Vec::new(), false)).await?;
             return Ok(self.with_store(|s| s.thread(&prev.id))?.unwrap_or(prev));
         }
         let project = self
@@ -347,6 +342,8 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
             automation_id: Some(a.id.clone()),
             pull_request: None,
             landed: false,
@@ -361,12 +358,7 @@ impl Core {
         // prompt; then the message starts the turn.
         let sent = async {
             self.ensure_workspace(&id, &a.spec.name).await?;
-            Box::pin(self.handle(Request::SendMessage {
-                thread_id: id.clone(),
-                text: a.spec.prompt.clone(),
-                attachments: Vec::new(),
-            }))
-            .await
+            Box::pin(self.send_message(&id, a.spec.prompt.clone(), Vec::new(), false)).await
         }
         .await;
         if let Err(err) = sent {

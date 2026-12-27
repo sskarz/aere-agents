@@ -84,6 +84,7 @@ impl Core {
             thread.status,
             ThreadStatus::Archived | ThreadStatus::Running | ThreadStatus::WaitingApproval
         ) || !thread.waiting_on.is_empty()
+            || self.plan_use.is_changing(&thread.id)
             || self.shares_folder(thread)?
         {
             return Ok(false);
@@ -223,7 +224,8 @@ impl Core {
         if matches!(
             thread.status,
             ThreadStatus::Running | ThreadStatus::WaitingApproval
-        ) {
+        ) || self.plan_use.is_changing(id)
+        {
             return Err(conflict("wait for the turn to finish before cleaning up"));
         }
         if !thread.waiting_on.is_empty() {

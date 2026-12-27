@@ -175,6 +175,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-limits"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aere-notes"
 version = "0.0.0"
 dependencies = [
@@ -5411,6 +5420,7 @@ dependencies = [
 name = "loft-core"
 version = "0.0.13"
 dependencies = [
+ "aere-limits",
  "anyhow",
  "base64 0.22.1",
  "bytes",
@@ -5499,8 +5509,10 @@ dependencies = [
 name = "loft-harness-acp"
 version = "0.0.13"
 dependencies = [
+ "aere-limits",
  "anyhow",
  "base64 0.22.1",
+ "chrono",
  "loft-config",
  "loft-harness",
  "loft-protocol",

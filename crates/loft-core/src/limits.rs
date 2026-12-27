@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Threads their agent's usage limit stopped (`Thread::limit`) carry on
 //! when the limit resets, if they were told to: each on its own
 //! (`Request::ResumeAtReset`) or all of them (`threads.resume_at_reset`).

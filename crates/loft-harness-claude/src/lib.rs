@@ -264,6 +264,11 @@ async fn run(
                         waiting.insert(id, reply);
                         vec![translate::Out::Send(v)]
                     }
+                    Some(SessionCommand::Limits { reply }) => {
+                        let (id, v) = t.limits();
+                        waiting.insert(id, reply);
+                        vec![translate::Out::Send(v)]
+                    }
                     Some(SessionCommand::Respond { native_request_id, decision, reply }) => {
                         t.respond(&native_request_id, decision, reply)
                     }
@@ -962,6 +967,28 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--permission-mode", "acceptEdits"])
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_agent_says_what_is_left_of_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let script = r#"#!/bin/sh
+while read -r line; do case "$line" in *get_usage*)
+  id=${line#*'"request_id":"'}; id=${id%%'"'*}
+  printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"rate_limits":{"limits":[]}}}}\n' "$id";;
+esac; done
+"#;
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.path().to_owned();
+        c.binary = Some(binary);
+        let session = ClaudeHarness.open_session(c).unwrap();
+        let (reply, said) = tokio::sync::oneshot::channel();
+        let _ = session.commands.send(SessionCommand::Limits { reply });
+        assert!(said.await.unwrap().unwrap()["rate_limits"].is_object());
+        let _ = session.commands.send(SessionCommand::Shutdown);
     }
 
     /// Claude Code as the engine starts it, with our own tools allowed.

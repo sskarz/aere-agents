@@ -251,6 +251,11 @@ async fn run(
                         waiting.insert(query, reply);
                         outs
                     }
+                    Some(SessionCommand::Limits { reply }) => {
+                        let (query, outs) = t.limits();
+                        waiting.insert(query, reply);
+                        outs
+                    }
                     Some(SessionCommand::Respond { native_request_id, decision, reply }) => {
                         t.respond(&native_request_id, decision, reply)
                     }
@@ -455,9 +460,10 @@ fn probe_plan_limits(
                 _ => {}
             }
         }
+        let rate_limits = rate_limits.filter(|limits| !limits.is_null());
         Ok(serde_json::json!({
             "account": account.unwrap_or(serde_json::Value::Null),
-            "rateLimits": rate_limits.unwrap_or(serde_json::Value::Null),
+            "rateLimits": rate_limits.context("codex didn't say what is left of the plan")?,
         }))
     })();
     drop(stdin);
@@ -800,6 +806,49 @@ mod tests {
         assert_eq!(offered.models[0].id, "m");
         assert_eq!(offered.modes, translate::usual_modes());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What it says, or that it couldn't: that is no plan with nothing used.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_agent_says_what_is_left_of_its_plan() {
+        use serde_json::json;
+        for (answer, expected) in [
+            (
+                r#""result":{"rateLimits":{}}"#,
+                Ok(json!({"rateLimits": {}})),
+            ),
+            (
+                r#""error":{"code":1,"message":"no network"}"#,
+                Err("no network"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let say = |id: u8, what: &str| [format!("{{\"id\":{id},{what}}}")];
+            let script = loft_harness::fake::stand_in(
+                &[
+                    (r#""initialize""#, &say(1, r#""result":{}"#)),
+                    (
+                        r#""thread/start""#,
+                        &say(2, r#""result":{"thread":{"id":"T"}}"#),
+                    ),
+                    ("account/rateLimits/read", &say(3, answer)),
+                ],
+                ("nothing like this", 1),
+                &dir.path().join("log"),
+                "",
+            );
+            let mut c = cfg();
+            c.cwd = dir.path().to_owned();
+            c.binary = Some(dir.path().join("codex"));
+            loft_config::write_program(c.binary.as_ref().unwrap(), script).unwrap();
+            let session = CodexHarness.open_session(c).unwrap();
+            let (reply, said) = tokio::sync::oneshot::channel();
+            let _ = session.commands.send(SessionCommand::Limits { reply });
+            let said = said.await.unwrap().map(|v| v["rateLimits"].clone());
+            assert_eq!(said, expected.map_err(str::to_owned));
+            let _ = session.commands.send(SessionCommand::Shutdown);
+        }
     }
 
     #[cfg(unix)]
