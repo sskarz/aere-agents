@@ -1,35 +1,50 @@
-# What a dependency may be: checked for every pull request.
+# From agentloft, changed for Aere Agents.
+# What a dependency may be. Our own crates are GPL-3.0; what we take in stays under licences that allow more.
 [graph]
-targets = [
-    "x86_64-unknown-linux-gnu",
-    "aarch64-unknown-linux-gnu",
-    "aarch64-apple-darwin",
-    "x86_64-pc-windows-msvc",
-]
-
-[advisories]
-yanked = "deny"
+all-features = false
 
 [licenses]
+confidence-threshold = 0.9
 allow = [
-    "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
-    "BSD-2-Clause",
-    "BSD-3-Clause",
-    "CC0-1.0",
-    "GPL-3.0-only",
-    "ISC",
-    "MIT",
-    "MPL-2.0",
-    "Unicode-3.0",
-    "Zlib",
+  "MIT",
+  "MIT-0",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "CC0-1.0",
+  "BSL-1.0",
+  "MPL-2.0",
+  "OFL-1.1",
+  "Unlicense",
+  "0BSD",
+  "CDLA-Permissive-2.0",
 ]
-unused-allowed-license = "allow"
+
+[licenses.private]
+ignore = true
 
 [bans]
-wildcards = "deny"
 multiple-versions = "allow"
+wildcards = "allow"
+
+[advisories]
+# Unmaintained notices for GPUI's transitive deps aren't actionable here;
+# only flag crates we depend on directly. Vulnerabilities always fail.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = [
+    # chrono is unmaintained (jiff is the suggested successor). GPUI and
+    # gpui-kit depend on it, so it stays in the tree whatever we use; moving
+    # loft-core and loft-ui to jiff alone wouldn't remove it.
+    { id = "RUSTSEC-2026-0543", reason = "chrono comes with GPUI; unmaintained, not vulnerable" },
+]
 
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

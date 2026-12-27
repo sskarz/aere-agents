@@ -56,7 +56,11 @@ impl FromStr for Id {
     type Err = uuid::Error;
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let uuid = Uuid::parse_str(text)?;
-        if text.len() == 36 { Ok(Self(uuid)) } else { Err(Uuid::parse_str("").unwrap_err()) }
+        if text.len() == 36 {
+            Ok(Self(uuid))
+        } else {
+            Err(Uuid::parse_str("").unwrap_err())
+        }
     }
 }
 
@@ -68,7 +72,9 @@ impl Serialize for Id {
 
 impl<'de> Deserialize<'de> for Id {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?.parse().map_err(D::Error::custom)
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
     }
 }
 
@@ -96,6 +102,9 @@ impl Serialize for Bytes {
 
 impl<'de> Deserialize<'de> for Bytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        STANDARD.decode(String::deserialize(deserializer)?).map(Self).map_err(D::Error::custom)
+        STANDARD
+            .decode(String::deserialize(deserializer)?)
+            .map(Self)
+            .map_err(D::Error::custom)
     }
 }

@@ -1,28 +1,46 @@
 //! Names and words that other programs look for, and what is never printed.
 
 use aere_wire::{
-    AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Greeting, Id, MAX_ADDRESSES, OLDEST_VERSION,
-    PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question, Request, SENT_SCHEME, SKIP, START_ALL, Step, Thread, VERSION,
-    files_only, read, start,
+    AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Greeting, Id,
+    MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question,
+    Request, SENT_SCHEME, SKIP, START_ALL, Step, Thread, VERSION, files_only, read, start,
 };
 use serde_json::json;
 
 fn card(kind: CardKind) -> Card {
-    Card { id: Id::NO_PROJECT, kind }
+    Card {
+        id: Id::NO_PROJECT,
+        kind,
+    }
 }
 
 #[test]
 fn what_is_said_on_the_line() {
-    assert_eq!((VERSION, OLDEST_VERSION, PORTS, MAX_ADDRESSES), (2, 1, 47_370..=47_373, 8));
+    assert_eq!(
+        (VERSION, OLDEST_VERSION, PORTS, MAX_ADDRESSES),
+        (2, 1, 47_370..=47_373, 8)
+    );
     assert_eq!(
         (START_ALL, start(0).as_str(), PLAN_KIND, SKIP, SENT_SCHEME),
         ("startAll", "start.0", "plan", "skip", "aere-file:")
     );
     assert_eq!((Step::NOW, Step::DONE), ("now", "done"));
     assert_eq!(Entry::THREAD_UPDATES, "Aere \u{B7} thread updates");
-    assert_eq!(Entry::CARD_ANSWERS, "Aere \u{B7} answers on the question card");
-    assert_eq!((files_only(1), files_only(2)), ("Take a look at this file.", "Take a look at these files."));
-    assert_eq!("AB12CD34-0000-4000-8000-00000000000A".parse::<Id>().unwrap().to_string(), "AB12CD34-0000-4000-8000-00000000000A");
+    assert_eq!(
+        Entry::CARD_ANSWERS,
+        "Aere \u{B7} answers on the question card"
+    );
+    assert_eq!(
+        (files_only(1), files_only(2)),
+        ("Take a look at this file.", "Take a look at these files.")
+    );
+    assert_eq!(
+        "AB12CD34-0000-4000-8000-00000000000A"
+            .parse::<Id>()
+            .unwrap()
+            .to_string(),
+        "AB12CD34-0000-4000-8000-00000000000A"
+    );
 }
 
 /// The Mac's own type wants every one of these keys (`AgentPaneCard` in aere-browser).
@@ -34,12 +52,17 @@ fn the_mac_reads_a_plan_and_an_artifact() {
         task: "do it".into(),
         started: started.map(Into::into),
     };
-    let plan = card(CardKind::Plan { items: vec![step("A", Some("t3")), step("B", None)] });
+    let plan = card(CardKind::Plan {
+        items: vec![step("A", Some("t3")), step("B", None)],
+    });
     let items = json!([
         {"agent": "claude", "title": "A", "task": "do it", "started": "t3"},
         {"agent": "claude", "title": "B", "task": "do it"},
     ]);
-    assert_eq!(serde_json::to_value(&plan).unwrap(), json!({"id": Id::NO_PROJECT, "kind": {"plan": {"items": items}}}));
+    assert_eq!(
+        serde_json::to_value(&plan).unwrap(),
+        json!({"id": Id::NO_PROJECT, "kind": {"plan": {"items": items}}})
+    );
     assert_eq!(plan.words(), "Plan: A, B");
 
     let made = |state: &str| {
@@ -61,10 +84,19 @@ fn the_mac_reads_a_plan_and_an_artifact() {
     let artifact = json!({"state": "saved", "handle": "a4", "title": "Page", "version": 1, "by": "t3", "note": "Too big.",
         "isFromThread": true, "isStorageFull": false});
     let saved = made("saved");
-    assert_eq!(serde_json::to_value(&saved).unwrap()["kind"], json!({"artifact": {"_0": artifact}}));
+    assert_eq!(
+        serde_json::to_value(&saved).unwrap()["kind"],
+        json!({"artifact": {"_0": artifact}})
+    );
     assert_eq!(
         ["making", "saved", "updated", "refused", "new"].map(|state| made(state).words()),
-        ["Making Page", "Made Page", "Updated Page", "Couldn\u{2019}t save Page. Too big.", "Page"]
+        [
+            "Making Page",
+            "Made Page",
+            "Updated Page",
+            "Couldn\u{2019}t save Page. Too big.",
+            "Page"
+        ]
     );
     for card in [plan, saved] {
         assert_eq!(Card::read(&card.entry(2)), Some(card));
@@ -74,8 +106,14 @@ fn the_mac_reads_a_plan_and_an_artifact() {
 #[test]
 fn cards_of_older_apps_are_read() {
     for (kind, words) in [
-        (json!({"threadStarted": {"thread": Id::NO_PROJECT, "label": "", "title": "x"}}), "Started a thread \u{B7} x"),
-        (json!({"plan": {"items": [{"title": "A", "task": "do"}]}}), "Plan: A"),
+        (
+            json!({"threadStarted": {"thread": Id::NO_PROJECT, "label": "", "title": "x"}}),
+            "Started a thread \u{B7} x",
+        ),
+        (
+            json!({"plan": {"items": [{"title": "A", "task": "do"}]}}),
+            "Plan: A",
+        ),
         (
             json!({"answered": {"agent": "Codex", "answers": [{"topic": "Key", "words": [], "isSkipped": false}]}}),
             "Key: Answered (not shown)",
@@ -89,9 +127,18 @@ fn cards_of_older_apps_are_read() {
 
 #[test]
 fn a_question_starts_as_one_of_one() {
-    let choice = Choice { label: "a".into(), detail: None };
-    let (open, mut many) = (Question::new("?", vec![]), Question::new("?", vec![choice; 9]));
-    assert_eq!((open.allows_other, many.allows_other, many.options.len()), (true, false, 8));
+    let choice = Choice {
+        label: "a".into(),
+        detail: None,
+    };
+    let (open, mut many) = (
+        Question::new("?", vec![]),
+        Question::new("?", vec![choice; 9]),
+    );
+    assert_eq!(
+        (open.allows_other, many.allows_other, many.options.len()),
+        (true, false, 8)
+    );
     assert_eq!((many.position_index, many.position_count), (0, 1));
     assert!(!many.hides_answer());
     many.source = Some("a server".into());
@@ -124,8 +171,16 @@ fn what_acts_is_a_press() {
     for text in include_str!("../../../recorded/requests.jsonl").lines() {
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
         let (name, inside) = value.as_object().unwrap().iter().next().unwrap();
-        let press = if quiet.contains(&name.as_str()) { None } else { inside["id"].as_str() };
-        assert_eq!(read::<Request>(text.as_bytes()).unwrap().press(), press, "{text}");
+        let press = if quiet.contains(&name.as_str()) {
+            None
+        } else {
+            inside["id"].as_str()
+        };
+        assert_eq!(
+            read::<Request>(text.as_bytes()).unwrap().press(),
+            press,
+            "{text}"
+        );
     }
 }
 
@@ -133,7 +188,10 @@ fn what_acts_is_a_press() {
 fn presses_are_kept_for_five_hundred() {
     let mut presses = Presses::default();
     (0..501).for_each(|n| presses.note(&n.to_string(), None));
-    assert_eq!((presses.answer("0"), presses.answer("1")), (None, Some(None)));
+    assert_eq!(
+        (presses.answer("0"), presses.answer("1")),
+        (None, Some(None))
+    );
     let mut one = Presses::keeping(0);
     one.note("a", None);
     assert_eq!(one.answer("a"), Some(None));
@@ -148,12 +206,21 @@ fn a_phone_gets_all_chats_when_the_list_is_another() {
     };
     let (a, b, c) = (row("A"), row("B"), row("C"));
     let known = [a.clone(), b.clone()];
-    for (now, whole) in
-        [(vec![a.clone(), c.clone()], true), (vec![a.clone()], true), (vec![a.clone(), b.clone(), c], true), (vec![a, b], false)]
-    {
-        let mut said = Projects { chats: Some(now.clone()), ..Projects::default() };
+    for (now, whole) in [
+        (vec![a.clone(), c.clone()], true),
+        (vec![a.clone()], true),
+        (vec![a.clone(), b.clone(), c], true),
+        (vec![a, b], false),
+    ] {
+        let mut said = Projects {
+            chats: Some(now.clone()),
+            ..Projects::default()
+        };
         said.leave_out_chats(Some(&known));
-        assert_eq!((said.chats.is_some(), said.changed_chats.is_some()), (whole, false));
+        assert_eq!(
+            (said.chats.is_some(), said.changed_chats.is_some()),
+            (whole, false)
+        );
         assert_eq!(said.chats_after(Some(&known)), Some(now));
     }
 }
@@ -169,7 +236,10 @@ fn what_people_say_is_never_printed() {
         words: Some(vec![secret.into()]),
     };
     assert_eq!(format!("{request:?}"), "answer p1");
-    let proof = Greeting::Prove { signature: secret.into(), nonce: secret.into() };
+    let proof = Greeting::Prove {
+        signature: secret.into(),
+        nonce: secret.into(),
+    };
     assert_eq!(format!("{proof:?}"), "prove");
 
     let mut question = Question::new("Your key?", vec![]);
@@ -190,7 +260,11 @@ fn what_people_say_is_never_printed() {
         project: Id::NO_PROJECT,
         stream: String::new(),
         revision: 1,
-        state: ChatState { title: secret.into(), waiting: vec![secret.into()], ..ChatState::default() },
+        state: ChatState {
+            title: secret.into(),
+            waiting: vec![secret.into()],
+            ..ChatState::default()
+        },
         entries: vec![entry],
         is_cut: false,
         hidden: None,
@@ -198,10 +272,21 @@ fn what_people_say_is_never_printed() {
     };
     let answered = CardKind::Answered {
         agent: "Codex".into(),
-        answers: vec![AnsweredTopic { topic: "Key".into(), words: vec![secret.into()], is_skipped: false }],
+        answers: vec![AnsweredTopic {
+            topic: "Key".into(),
+            words: vec![secret.into()],
+            is_skipped: false,
+        }],
     };
-    let step = Step { text: secret.into(), state: None };
-    for shown in [format!("{card:?} {:?}", card.kind), format!("{chat:?}"), format!("{answered:?} {step:?}")] {
+    let step = Step {
+        text: secret.into(),
+        state: None,
+    };
+    for shown in [
+        format!("{card:?} {:?}", card.kind),
+        format!("{chat:?}"),
+        format!("{answered:?} {step:?}"),
+    ] {
         assert!(!shown.contains(secret), "{shown}");
     }
 }

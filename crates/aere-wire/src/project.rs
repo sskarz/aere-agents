@@ -61,11 +61,18 @@ pub struct Projects {
 impl Projects {
     /// Leaves out the chats that a phone which knows `known` has already.
     pub fn leave_out_chats(&mut self, known: Option<&[Thread]>) {
-        let (Some(known), Some(now)) = (known, &self.chats) else { return };
+        let (Some(known), Some(now)) = (known, &self.chats) else {
+            return;
+        };
         if known.len() != now.len() || known.iter().zip(now).any(|(a, b)| a.id != b.id) {
             return;
         }
-        let changed: Vec<_> = known.iter().zip(now).filter(|(a, b)| a != b).map(|(_, b)| b.clone()).collect();
+        let changed: Vec<_> = known
+            .iter()
+            .zip(now)
+            .filter(|(a, b)| a != b)
+            .map(|(_, b)| b.clone())
+            .collect();
         self.chats = None;
         self.changed_chats = (!changed.is_empty()).then_some(changed);
     }
@@ -76,8 +83,18 @@ impl Projects {
             return Some(chats.clone());
         }
         let known = known?;
-        let new: BTreeMap<Id, &Thread> = self.changed_chats.iter().flatten().map(|thread| (thread.id, thread)).collect();
-        Some(known.iter().map(|thread| new.get(&thread.id).copied().unwrap_or(thread).clone()).collect())
+        let new: BTreeMap<Id, &Thread> = self
+            .changed_chats
+            .iter()
+            .flatten()
+            .map(|thread| (thread.id, thread))
+            .collect();
+        Some(
+            known
+                .iter()
+                .map(|thread| new.get(&thread.id).copied().unwrap_or(thread).clone())
+                .collect(),
+        )
     }
 }
 

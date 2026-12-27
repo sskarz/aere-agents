@@ -3,8 +3,9 @@
 //! asks for the whole chat again.
 
 use crate::{
-    Ask, Chat, ChatChange, ChatState, ENDING_ENTRIES, Entry, FileChange, Held, MAX_ASK_BYTES, MAX_CHAT_BYTES, MAX_ENDING_BYTES,
-    MAX_ENTRIES, MAX_MEDIA, MAX_TEXT_CHARACTERS, MAX_TOOL_CHARACTERS, MAX_TOOLS, MediaName, Question, Tool, clipped, prefix,
+    Ask, Chat, ChatChange, ChatState, ENDING_ENTRIES, Entry, FileChange, Held, MAX_ASK_BYTES,
+    MAX_CHAT_BYTES, MAX_ENDING_BYTES, MAX_ENTRIES, MAX_MEDIA, MAX_TEXT_CHARACTERS,
+    MAX_TOOL_CHARACTERS, MAX_TOOLS, MediaName, Question, Tool, clipped, prefix,
 };
 
 /// What a client keeps of one chat at most: more than any host of ours sends, so only a broken or hostile one comes to it.
@@ -46,7 +47,11 @@ impl Chat {
             hidden: self.hidden,
             // Without them a phone shows its pictures a moment later.
             sizes: self.sizes.clone().filter(|sizes| {
-                sizes.iter().map(|(name, size)| 10 + written(name) + 25 * size.len()).sum::<usize>() <= MAX_SIZES_BYTES
+                sizes
+                    .iter()
+                    .map(|(name, size)| 10 + written(name) + 25 * size.len())
+                    .sum::<usize>()
+                    <= MAX_SIZES_BYTES
             }),
         }
     }
@@ -107,12 +112,18 @@ impl Chat {
             changed = true;
         }
         let old = &self.entries[dropped..];
-        let same = old.iter().zip(&next.entries).take_while(|(a, b)| a == b).count();
+        let same = old
+            .iter()
+            .zip(&next.entries)
+            .take_while(|(a, b)| a == b)
+            .count();
         if same == old.len() && same == next.entries.len() {
             return changed.then_some(change);
         }
         let grew = match (old.last(), next.entries.last()) {
-            (Some(last), Some(new)) if old.len() == next.entries.len() && same == old.len() - 1 => last.growth(new),
+            (Some(last), Some(new)) if old.len() == next.entries.len() && same == old.len() - 1 => {
+                last.growth(new)
+            }
             _ => None,
         };
         if let Some(grew) = grew {
@@ -136,29 +147,50 @@ impl Chat {
         let mut start = 0;
         let mut end = self.entries.len();
         let within = |number: i64, hidden: usize, count: usize| {
-            usize::try_from(number).ok().filter(|number| *number <= hidden.saturating_add(count))
+            usize::try_from(number)
+                .ok()
+                .filter(|number| *number <= hidden.saturating_add(count))
         };
         if let Some(dropped) = change.dropped {
-            let Some(dropped) = within(dropped, hidden, end) else { return false };
+            let Some(dropped) = within(dropped, hidden, end) else {
+                return false;
+            };
             start = dropped.saturating_sub(hidden);
             hidden = hidden.saturating_sub(dropped);
         }
         if let Some(from) = change.from {
-            let Some(from) = within(from, hidden, end - start) else { return false };
+            let Some(from) = within(from, hidden, end - start) else {
+                return false;
+            };
             end = start + from.saturating_sub(hidden);
             hidden = hidden.min(from);
         }
-        let more = if change.from.is_some() { change.entries.as_deref().unwrap_or_default() } else { &[] };
+        let more = if change.from.is_some() {
+            change.entries.as_deref().unwrap_or_default()
+        } else {
+            &[]
+        };
         if change.grew.is_some() && end == start && more.is_empty() {
             return false;
         }
         // A host that lets a chat grow without end is broken, or wants this machine's memory.
         let kept = &self.entries[start..end];
-        let last = more.last().or(kept.last()).map_or(0, |last| last.text.len());
-        if change.grew.as_ref().is_some_and(|grew| last + grew.len() > MAX_ENTRY_BYTES)
+        let last = more
+            .last()
+            .or(kept.last())
+            .map_or(0, |last| last.text.len());
+        if change
+            .grew
+            .as_ref()
+            .is_some_and(|grew| last + grew.len() > MAX_ENTRY_BYTES)
             || !more.is_empty()
                 && (kept.len() + more.len() > MAX_KEPT_ENTRIES
-                    || kept.iter().chain(more).map(Entry::rough_bytes).sum::<usize>() > MAX_KEPT_BYTES)
+                    || kept
+                        .iter()
+                        .chain(more)
+                        .map(Entry::rough_bytes)
+                        .sum::<usize>()
+                        > MAX_KEPT_BYTES)
         {
             return false;
         }
@@ -187,11 +219,25 @@ impl ChatChange {
     /// About how much of a line it takes.
     pub(crate) fn rough_bytes(&self) -> usize {
         let mut bytes = 120 + self.grew.as_ref().map_or(0, String::len);
-        bytes += self.entries.iter().flatten().map(Entry::rough_bytes).sum::<usize>();
+        bytes += self
+            .entries
+            .iter()
+            .flatten()
+            .map(Entry::rough_bytes)
+            .sum::<usize>();
         if let Some(state) = &self.state {
             bytes += 200 + state.ask.as_ref().map_or(0, Ask::rough_bytes);
-            bytes += state.waiting.iter().map(|text| written(text)).sum::<usize>();
-            bytes += state.steps.iter().flatten().map(|step| 30 + written(&step.text)).sum::<usize>();
+            bytes += state
+                .waiting
+                .iter()
+                .map(|text| written(text))
+                .sum::<usize>();
+            bytes += state
+                .steps
+                .iter()
+                .flatten()
+                .map(|step| 30 + written(&step.text))
+                .sum::<usize>();
         }
         bytes
     }
@@ -200,9 +246,25 @@ impl ChatChange {
 impl Entry {
     /// The text `next` has more than this entry, when that is all that differs.
     fn growth<'a>(&self, next: &'a Entry) -> Option<&'a str> {
-        let more = next.text.strip_prefix(self.text.as_str()).filter(|more| !more.is_empty())?;
+        let more = next
+            .text
+            .strip_prefix(self.text.as_str())
+            .filter(|more| !more.is_empty())?;
         // Named one by one, so that a new field can't be forgotten here.
-        let Entry { kind, id, text: _, from, context, files, media, is_streaming, is_problem, is_on_card, activity, card } = self;
+        let Entry {
+            kind,
+            id,
+            text: _,
+            from,
+            context,
+            files,
+            media,
+            is_streaming,
+            is_problem,
+            is_on_card,
+            activity,
+            card,
+        } = self;
         let same = *kind == next.kind
             && *id == next.id
             && *from == next.from
@@ -224,7 +286,9 @@ impl Entry {
         cut_some(&mut entry.context, MAX_TOOL_CHARACTERS);
         if let Some(files) = &mut entry.files {
             files.truncate(MAX_MEDIA);
-            files.iter_mut().for_each(|file| cut(file, MAX_NAME_CHARACTERS));
+            files
+                .iter_mut()
+                .for_each(|file| cut(file, MAX_NAME_CHARACTERS));
         }
         if let Some(activity) = &mut entry.activity {
             cut(&mut activity.thought, MAX_TOOL_CHARACTERS);
@@ -245,7 +309,11 @@ impl Entry {
         }
         fit_media(&mut entry.media);
         // A card is JSON: half of one is none. The words in `text` stay.
-        if entry.card.as_ref().is_some_and(|card| card.len() > MAX_TEXT_CHARACTERS) {
+        if entry
+            .card
+            .as_ref()
+            .is_some_and(|card| card.len() > MAX_TEXT_CHARACTERS)
+        {
             entry.card = None;
         }
         entry
@@ -253,11 +321,21 @@ impl Entry {
 
     /// About how much of a line it takes.
     pub(crate) fn rough_bytes(&self) -> usize {
-        let mut bytes = 80 + written(&self.text) + length(&self.card) + length(&self.context) + length(&self.from);
-        bytes += self.files.iter().flatten().map(|file| written(file) + 4).sum::<usize>();
+        let mut bytes = 80
+            + written(&self.text)
+            + length(&self.card)
+            + length(&self.context)
+            + length(&self.from);
+        bytes += self
+            .files
+            .iter()
+            .flatten()
+            .map(|file| written(file) + 4)
+            .sum::<usize>();
         bytes += media_bytes(&self.media);
         if let Some(activity) = &self.activity {
-            bytes += written(&activity.thought) + activity.tools.iter().map(Tool::rough_bytes).sum::<usize>();
+            bytes += written(&activity.thought)
+                + activity.tools.iter().map(Tool::rough_bytes).sum::<usize>();
         }
         bytes
     }
@@ -265,7 +343,12 @@ impl Entry {
 
 impl Tool {
     fn fit(&mut self) {
-        for name in [&mut self.id, &mut self.kind, &mut self.status, &mut self.title] {
+        for name in [
+            &mut self.id,
+            &mut self.kind,
+            &mut self.status,
+            &mut self.title,
+        ] {
             cut(name, MAX_NAME_CHARACTERS);
         }
         cut_some(&mut self.words, 300);
@@ -276,7 +359,9 @@ impl Tool {
         cut_some(&mut self.plan, MAX_TEXT_CHARACTERS);
         if let Some(paths) = &mut self.paths {
             paths.truncate(20);
-            paths.iter_mut().for_each(|path| cut(path, MAX_NAME_CHARACTERS));
+            paths
+                .iter_mut()
+                .for_each(|path| cut(path, MAX_NAME_CHARACTERS));
         }
         fit_media(&mut self.media);
         if let Some(changes) = &mut self.changes {
@@ -290,10 +375,28 @@ impl Tool {
     }
 
     pub(crate) fn rough_bytes(&self) -> usize {
-        let mut bytes = 120 + [&self.id, &self.kind, &self.status, &self.title].map(|name| written(name)).iter().sum::<usize>();
-        bytes +=
-            [&self.words, &self.detail, &self.output, &self.summary, &self.input, &self.plan].map(length).iter().sum::<usize>();
-        bytes += self.paths.iter().flatten().map(|path| written(path) + 4).sum::<usize>();
+        let mut bytes = 120
+            + [&self.id, &self.kind, &self.status, &self.title]
+                .map(|name| written(name))
+                .iter()
+                .sum::<usize>();
+        bytes += [
+            &self.words,
+            &self.detail,
+            &self.output,
+            &self.summary,
+            &self.input,
+            &self.plan,
+        ]
+        .map(length)
+        .iter()
+        .sum::<usize>();
+        bytes += self
+            .paths
+            .iter()
+            .flatten()
+            .map(|path| written(path) + 4)
+            .sum::<usize>();
         bytes += media_bytes(&self.media);
         for change in self.changes.iter().flatten() {
             bytes += 60 + written(&change.path) + length(&change.old) + written(&change.new);
@@ -305,7 +408,13 @@ impl Tool {
 impl ChatState {
     pub(crate) fn fitted(&self) -> ChatState {
         let mut state = self.clone();
-        for name in [&mut state.title, &mut state.agent, &mut state.agent_name, &mut state.status, &mut state.line] {
+        for name in [
+            &mut state.title,
+            &mut state.agent,
+            &mut state.agent_name,
+            &mut state.status,
+            &mut state.line,
+        ] {
             cut(name, MAX_NAME_CHARACTERS);
         }
         cut_some(&mut state.closed, MAX_NAME_CHARACTERS);
@@ -314,13 +423,22 @@ impl ChatState {
             steps.truncate(MAX_STEPS);
             steps.iter_mut().for_each(|step| cut(&mut step.text, 200));
         }
-        state.waiting = self.waiting.iter().take(20).map(|text| in_line(text)).collect();
+        state.waiting = self
+            .waiting
+            .iter()
+            .take(20)
+            .map(|text| in_line(text))
+            .collect();
         state.held = self.held.as_ref().map(|held| {
             let one = |(text, one): (&String, &Option<Held>)| {
                 one.as_ref().map(|one| Held {
                     id: one.id,
-                    has_more: (one.has_more == Some(true) || in_line(text) != *text).then_some(true),
-                    files: one.files.as_ref().map(|files| files.iter().take(MAX_MEDIA).copied().collect()),
+                    has_more: (one.has_more == Some(true) || in_line(text) != *text)
+                        .then_some(true),
+                    files: one
+                        .files
+                        .as_ref()
+                        .map(|files| files.iter().take(MAX_MEDIA).copied().collect()),
                 })
             };
             self.waiting.iter().zip(held).take(20).map(one).collect()
@@ -338,7 +456,8 @@ impl ChatState {
                 ask.tool.media = None;
                 ask.question = None;
                 ask.tool.is_cut = Some(true);
-                ask.tool.detail = Some("This is too long to show here. Read and answer it on that Mac.".into());
+                ask.tool.detail =
+                    Some("This is too long to show here. Read and answer it on that Mac.".into());
                 ask.options.clear();
             }
         }
@@ -350,16 +469,32 @@ impl Ask {
     fn rough_bytes(&self) -> usize {
         // `id` and `form` are the host's own, but a host may pass an agent's on.
         let names = written(&self.id) + length(&self.form);
-        let options = self.options.iter().map(|one| 40 + written(&one.id) + written(&one.name) + written(&one.kind));
-        names + self.tool.rough_bytes() + options.sum::<usize>() + self.question.as_ref().map_or(0, Question::rough_bytes)
+        let options = self
+            .options
+            .iter()
+            .map(|one| 40 + written(&one.id) + written(&one.name) + written(&one.kind));
+        names
+            + self.tool.rough_bytes()
+            + options.sum::<usize>()
+            + self.question.as_ref().map_or(0, Question::rough_bytes)
     }
 }
 
 impl Question {
     fn rough_bytes(&self) -> usize {
         let mut bytes = 200 + written(&self.text) + length(&self.header) + length(&self.source);
-        bytes += self.options.iter().map(|one| 30 + written(&one.label) + length(&one.detail)).sum::<usize>();
-        bytes + self.earlier_answer.iter().flatten().map(|word| 4 + written(word)).sum::<usize>()
+        bytes += self
+            .options
+            .iter()
+            .map(|one| 30 + written(&one.label) + length(&one.detail))
+            .sum::<usize>();
+        bytes
+            + self
+                .earlier_answer
+                .iter()
+                .flatten()
+                .map(|word| 4 + written(word))
+                .sum::<usize>()
     }
 }
 
@@ -408,5 +543,9 @@ fn fit_media(media: &mut Option<Vec<MediaName>>) {
 }
 
 fn media_bytes(media: &Option<Vec<MediaName>>) -> usize {
-    media.iter().flatten().map(|one| 30 + written(&one.target) + written(&one.words)).sum()
+    media
+        .iter()
+        .flatten()
+        .map(|one| 30 + written(&one.target) + written(&one.words))
+        .sum()
 }

@@ -37,25 +37,32 @@ mod request;
 mod stream;
 mod transcript;
 
-pub use card::{AnsweredTopic, ArtifactCard, Card, CardKind, PLAN_KIND, PlanStep, START_ALL, start};
-pub use chat::{Activity, Ask, AskOption, Chat, ChatChange, ChatState, Entry, FileChange, Held, Mark, Step, Tool};
+pub use card::{
+    AnsweredTopic, ArtifactCard, Card, CardKind, PLAN_KIND, PlanStep, START_ALL, start,
+};
+pub use chat::{
+    Activity, Ask, AskOption, Chat, ChatChange, ChatState, Entry, FileChange, Held, Mark, Step,
+    Tool,
+};
 pub use direct::{About, DirectWord, MAX_ADDRESSES, Nearby, PORTS, Route};
 pub use greeting::{DeviceKind, Greeting, Refusal};
 pub use host::{Ending, Event, Numbered};
 pub use id::{Bytes, Id};
 pub use media::{
-    Artifact, ArtifactAsk, ArtifactAskPart, ArtifactPart, ArtifactState, FilePart, FileState, Media, MediaAsk, MediaAskPart,
-    MediaName, MediaPart, MediaPress, MediaSize, MediaState, SENT_SCHEME,
+    Artifact, ArtifactAsk, ArtifactAskPart, ArtifactPart, ArtifactState, FilePart, FileState,
+    Media, MediaAsk, MediaAskPart, MediaName, MediaPart, MediaPress, MediaSize, MediaState,
+    SENT_SCHEME,
 };
 pub use phone::{ONLY_ON_THE_HOST, phone_may_answer, phone_may_pick, phone_may_press};
 pub use project::{
-    Agent, AgentCommand, AgentCommands, Alert, AlertKey, AlertOffer, CHANGED_MEANWHILE, Folder, Folders, Limits, Merge, Meter,
-    Note, NoteChange, NoteGroup, Notes, OptionChoice, Options, PickOption, Project, ProjectSettings, Projects, Thread, Usage,
+    Agent, AgentCommand, AgentCommands, Alert, AlertKey, AlertOffer, CHANGED_MEANWHILE, Folder,
+    Folders, Limits, Merge, Meter, Note, NoteChange, NoteGroup, Notes, OptionChoice, Options,
+    PickOption, Project, ProjectSettings, Projects, Thread, Usage,
 };
 pub use question::{Choice, MAX_CHOICES, Question, SKIP};
 pub use request::{
-    ChatEdit, ChatSetup, LINE_WINDOW, MAX_PIECE_BYTES, MAX_STREAMS, PortMessage, PortProblem, ProjectChange, QueueEdit, Request,
-    STREAM_WINDOW, may_open,
+    ChatEdit, ChatSetup, LINE_WINDOW, MAX_PIECE_BYTES, MAX_STREAMS, PortMessage, PortProblem,
+    ProjectChange, QueueEdit, Request, STREAM_WINDOW, may_open,
 };
 pub use stream::{Presses, Stream};
 
@@ -118,13 +125,19 @@ pub fn read_from_stranger<T: DeserializeOwned>(line: &[u8]) -> Option<T> {
 }
 
 fn read_within<T: DeserializeOwned>(line: &[u8], limit: usize) -> Option<T> {
-    if line.len() > limit { None } else { serde_json::from_slice(line).ok() }
+    if line.len() > limit {
+        None
+    } else {
+        serde_json::from_slice(line).ok()
+    }
 }
 
 /// What may be written to a log of something people or agents said: which case it is, and its id.
 pub(crate) fn only_its_name(value: &impl Serialize, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let value = serde_json::to_value(value).unwrap_or_default();
-    let Some((name, inside)) = value.as_object().and_then(|value| value.iter().next()) else { return f.write_str("?") };
+    let Some((name, inside)) = value.as_object().and_then(|value| value.iter().next()) else {
+        return f.write_str("?");
+    };
     match inside.get("id").and_then(|id| id.as_str()) {
         Some(id) => write!(f, "{name} {}", prefix(id, MAX_ID_CHARACTERS).escape_debug()),
         None => f.write_str(name),
@@ -138,7 +151,9 @@ pub fn clipped(text: &str, limit: usize) -> String {
         return text.to_owned();
     }
     match prefix(text, limit) {
-        kept if kept.len() < text.len() => format!("{kept}\n\u{2026} (cut here, the rest is on that Mac)"),
+        kept if kept.len() < text.len() => {
+            format!("{kept}\n\u{2026} (cut here, the rest is on that Mac)")
+        }
         _ => text.to_owned(),
     }
 }
@@ -156,5 +171,9 @@ pub(crate) fn prefix(text: &str, limit: usize) -> &str {
 
 /// What a message says that has only files. The person didn't write it.
 pub fn files_only(count: usize) -> &'static str {
-    if count == 1 { "Take a look at this file." } else { "Take a look at these files." }
+    if count == 1 {
+        "Take a look at this file."
+    } else {
+        "Take a look at these files."
+    }
 }

@@ -106,7 +106,17 @@ pub struct Media {
 
 impl Media {
     pub fn new(state: MediaState) -> Self {
-        Self { state, kind: None, width: None, height: None, bytes: None, mark: None, moves: None, address: None, part: None }
+        Self {
+            state,
+            kind: None,
+            width: None,
+            height: None,
+            bytes: None,
+            mark: None,
+            moves: None,
+            address: None,
+            part: None,
+        }
     }
 }
 
@@ -181,7 +191,17 @@ pub struct Artifact {
 
 impl Artifact {
     pub fn new(state: ArtifactState) -> Self {
-        Self { state, title: None, kind: None, version: None, view: None, file: None, is_alone: None, picture: None, part: None }
+        Self {
+            state,
+            title: None,
+            kind: None,
+            version: None,
+            view: None,
+            file: None,
+            is_alone: None,
+            picture: None,
+            part: None,
+        }
     }
 }
 
