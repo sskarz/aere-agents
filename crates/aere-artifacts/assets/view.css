@@ -1,0 +1,24 @@
+body { margin: 0; line-height: 1.6; font-size: 15px; }
+main.doc { max-width: 760px; margin: 0 auto; padding: 40px 32px 80px; overflow-wrap: break-word; }
+main.doc h1 { font-size: 28px; line-height: 1.25; margin: 0 0 18px; }
+main.doc h2 { font-size: 21px; margin: 34px 0 10px; padding-bottom: 5px; border-bottom: 1px solid var(--aere-ink-faint); }
+main.doc h3 { font-size: 17px; margin: 26px 0 8px; } main.doc h4, main.doc h5, main.doc h6 { font-size: 15px; margin: 20px 0 6px; }
+main.doc p, main.doc ul, main.doc ol { margin: 0 0 14px; } main.doc li { margin: 4px 0; } main.doc li > p { margin: 0 0 6px; }
+main.doc li ul, main.doc li ol { margin-bottom: 0; } li.task { list-style: none; margin-left: -20px !important; } li.task > p { display: inline; }
+main.doc img { max-width: 100%; border-radius: 6px; }
+code { font: 0.88em var(--aere-mono); background: var(--aere-card); border: 1px solid var(--aere-ink-faint); border-radius: 4px; padding: 1px 4px; }
+pre { font: 12.5px/1.55 var(--aere-mono); background: var(--aere-card); border: 1px solid var(--aere-ink-faint); border-radius: 8px; padding: 12px 14px; overflow-x: auto; }
+pre code { border: 0; padding: 0; background: none; font-size: inherit; }
+blockquote { margin: 0 0 14px; padding: 2px 0 2px 14px; border-left: 3px solid var(--aere-accent); color: var(--aere-ink-2); }
+blockquote > :last-child { margin-bottom: 0 !important; }
+.table { overflow-x: auto; margin-bottom: 16px; } table { border-collapse: collapse; }
+th, td { border: 1px solid var(--aere-ink-faint); padding: 6px 10px; vertical-align: top; text-align: left; } th { background: var(--aere-card); }
+.center { text-align: center; } .right { text-align: right; }
+.aere-mermaid { margin: 18px 0; text-align: center; } .aere-mermaid .drawing svg { max-width: 100%; height: auto; }
+.problem { color: var(--aere-accent); text-align: left; white-space: pre-wrap; font: 12.5px/1.5 var(--aere-mono); }
+.source { text-align: left; }
+body.diagram { box-sizing: border-box; min-height: 100vh; padding: 28px; display: grid; align-items: center; } body.diagram .aere-mermaid { margin: 0; }
+@media (max-width: 500px) { main.doc { padding: 18px 20px 60px; } body.diagram { padding: 16px; } }
+body.picture { display: grid; place-items: center; min-height: 100vh; }
+img.picture { display: block; max-width: 100%; max-height: 100vh; cursor: zoom-in; }
+img.picture.actual { max-width: none; max-height: none; cursor: zoom-out; }

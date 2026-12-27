@@ -1,0 +1,118 @@
+use aere_wire::DeviceKind;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use sha2::{Digest as _, Sha256};
+use zeroize::Zeroizing;
+
+/// A machine's lasting key. [`Identity::id`] is its public half, which is what others know it by.
+pub struct Identity {
+    key: SigningKey,
+    id: String,
+}
+
+impl Identity {
+    #[allow(
+        clippy::new_without_default,
+        reason = "each one is another; nothing should make one by the way"
+    )]
+    pub fn new() -> Self {
+        Self::from_secret(&crate::random())
+    }
+
+    pub(crate) fn from_secret(secret: &[u8; 32]) -> Self {
+        let key = SigningKey::from_bytes(secret);
+        let id = STANDARD.encode(key.verifying_key().as_bytes());
+        Self { key, id }
+    }
+
+    /// For the [`crate::KeyStore`] only.
+    pub(crate) fn secret(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.key.to_bytes())
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// This machine's word that the person allowed `device` here. A list of devices alone is a file that other programs can write;
+    /// this needs the key. The kind is part of it: a phone in that list can't be made a Mac by changing a word.
+    pub fn voucher(&self, device: &str, kind: DeviceKind) -> String {
+        self.sign(&allowed(device, kind))
+    }
+
+    pub fn has_vouched(&self, device: &str, kind: DeviceKind, voucher: &str) -> bool {
+        // Only a key: "phone …" as a Mac's id would be signed the same as a phone's.
+        is_id(device) && is_signed(&allowed(device, kind), &self.id, voucher)
+    }
+
+    /// "I am here", on the line with this [`crate::SecureLine::binding`] and no other ([`aere_wire::DirectWord::ItsMe`]).
+    pub fn presence(&self, binding: &str) -> String {
+        self.sign(&here(binding))
+    }
+
+    pub(crate) fn sign(&self, bytes: &[u8]) -> String {
+        STANDARD.encode(self.key.sign(bytes).to_bytes())
+    }
+}
+
+/// Whether the machine with the key `id` said that it is here, on the line with this `binding`.
+pub fn is_presence(proof: &str, id: &str, binding: &str) -> bool {
+    is_signed(&here(binding), id, proof)
+}
+
+/// A short mark of a machine's key. One that is known is found by it without its name being said to the whole network.
+pub fn sign_of(id: &str) -> String {
+    short_hash(&format!("aere-direct sign {id}"))
+}
+
+pub fn is_sign(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Eight bytes of the hash, in hexadecimal.
+pub(crate) fn short_hash(text: &str) -> String {
+    let hash = Sha256::digest(text);
+    hash[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 32 bytes in Base64, written the one way there is.
+pub(crate) fn read_32(text: &str) -> Option<Zeroizing<[u8; 32]>> {
+    // 44 characters are 33 bytes at the most: nothing longer is even decoded.
+    if text.len() != 44 {
+        return None;
+    }
+    let mut bytes = Zeroizing::new([0; 33]);
+    let count = STANDARD.decode_slice(text, &mut *bytes).ok()?;
+    let secret = bytes.first_chunk().filter(|_| count == 32)?;
+    Some(Zeroizing::new(*secret))
+}
+
+pub(crate) fn is_id(text: &str) -> bool {
+    read_32(text).is_some()
+}
+
+pub(crate) fn is_signed(bytes: &[u8], id: &str, signature: &str) -> bool {
+    let check = || {
+        let key = VerifyingKey::from_bytes(&*read_32(id)?).ok()?;
+        if signature.len() != 88 {
+            return None;
+        }
+        let signature = Signature::from_slice(&STANDARD.decode(signature).ok()?).ok()?;
+        // Strict: there are keys whose signature fits every message.
+        key.verify_strict(bytes, &signature).ok()
+    };
+    check().is_some()
+}
+
+fn allowed(device: &str, kind: DeviceKind) -> Vec<u8> {
+    match kind {
+        DeviceKind::Mac => format!("aere-allowed {device}"),
+        DeviceKind::Phone => format!("aere-allowed phone {device}"),
+    }
+    .into_bytes()
+}
+
+fn here(binding: &str) -> Vec<u8> {
+    format!("aere-direct here {binding}").into_bytes()
+}
