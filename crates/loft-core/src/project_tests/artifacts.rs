@@ -841,19 +841,28 @@ async fn it_is_saved_where_the_person_says() {
     // Not as something else, nor nowhere.
     assert!(
         !lead
-            .saved(of("Site"), ArtifactFormat::Html, &to("no"))
+            .saved(of("Site"), ArtifactFormat::Html, &to("no.html"))
             .await
     );
     assert!(
         !lead
-            .saved(of("Prices"), ArtifactFormat::Image, &to("no"))
+            .saved(of("Prices"), ArtifactFormat::Image, &to("no.png"))
             .await
     );
     assert!(
         !lead
-            .saved(of("Prices"), ArtifactFormat::Markdown, Path::new("no"))
+            .saved(of("Prices"), ArtifactFormat::Markdown, Path::new("no.md"))
             .await
     );
+    // Its name says what it is.
+    for name in ["no", "no.sh", ".md", "no.md.command"] {
+        assert!(
+            !lead
+                .saved(of("Prices"), ArtifactFormat::Markdown, &to(name))
+                .await,
+            "{name}"
+        );
+    }
     let nowhere = to("no").join("where.md");
     assert!(
         !lead

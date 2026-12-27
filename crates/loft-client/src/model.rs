@@ -370,6 +370,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         };
         let item = Item {
             id: ItemId::new(),

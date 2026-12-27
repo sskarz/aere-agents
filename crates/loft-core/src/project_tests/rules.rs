@@ -413,7 +413,7 @@ async fn questions_are_answered_one_after_the_other() {
     assert_eq!(answers, both.map(|(id, a)| (id.to_owned(), a.to_owned())));
 }
 
-async fn other_project(lead: &Lead, name: &str) -> ProjectId {
+pub(super) async fn other_project(lead: &Lead, name: &str) -> ProjectId {
     let path = lead.machine.path(name);
     std::fs::create_dir_all(&path).unwrap();
     let path = path.to_string_lossy().into_owned();

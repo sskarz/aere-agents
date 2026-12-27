@@ -375,6 +375,7 @@ impl Core {
                     StartedBy::Person
                 },
             )?,
+            doing: None,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),

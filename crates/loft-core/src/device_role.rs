@@ -195,6 +195,7 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::DeleteThread { .. }
         | Request::OpenCoordinator { .. }
         | Request::PressCard { .. }
+        | Request::StartPlanned { .. }
         | Request::SetThreadResolved { .. }
         | Request::RenameProject { .. }
         | Request::RemoveProject { .. }
@@ -327,7 +328,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 23, "{named:?}");
+        assert_eq!(named.len(), 24, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {

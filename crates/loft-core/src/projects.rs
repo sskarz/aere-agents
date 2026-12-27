@@ -22,7 +22,7 @@ use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
 use aere_inbox::{About, Chat, Do, Inbox, Origin, Press, Reply, Settled, Shown, TurnEnd, Typed};
 use aere_inbox::{NotForwarded, Report, Reported, Talk, Wants};
 use aere_tools::answer::Sender;
-use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND};
+use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND, PlanStep};
 use loft_protocol::{
     AttachmentRef, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId,
     ItemBody, ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage,
@@ -587,6 +587,7 @@ fn about(thread: &Thread) -> Option<About> {
         agent_name: harness_display(&thread.harness),
         origin: match started_by {
             StartedBy::Person => Origin::Person,
+            StartedBy::Plan => Origin::Plan,
             StartedBy::Coordinator => Origin::Coordinator,
             StartedBy::Automation => Origin::Automation,
         },
@@ -1220,6 +1221,14 @@ fn words_of(card: &Shown) -> String {
                 what
             }
         }
+        CardKind::Plan { items } => {
+            let step = |step: &PlanStep| match &step.started {
+                Some(thread) => format!("{} (started as {thread})", step.title),
+                None => step.title.clone(),
+            };
+            let steps: Vec<_> = items.iter().map(step).collect();
+            format!("Proposed threads: {}", steps.join("; "))
+        }
         _ => String::new(),
     }
 }
@@ -1237,20 +1246,37 @@ fn card_body(card: &Shown) -> CoreResult<ItemBody> {
 
 /// The card, in the chat of its agent, about an artifact that it made.
 pub(crate) fn artifact_body(id: &ItemId, artifact: ArtifactCard) -> CoreResult<ItemBody> {
+    body_with(id, CardKind::Artifact { artifact })
+}
+
+fn body_with(id: &ItemId, kind: CardKind) -> CoreResult<ItemBody> {
     let id = wire(id.as_str()).ok_or_else(|| internal("a card without an id"))?;
-    let kind = CardKind::Artifact { artifact };
     card_body(&Shown::Card(aere_wire::Card { id, kind }))
 }
 
-pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
+fn kind_on(body: &ItemBody) -> Option<CardKind> {
     let ItemBody::Card { card, .. } = body else {
         return None;
     };
-    match serde_json::from_value::<aere_wire::Card>(card.clone())
-        .ok()?
-        .kind
-    {
+    let card = serde_json::from_value::<aere_wire::Card>(card.clone());
+    Some(card.ok()?.kind)
+}
+
+pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
+    match kind_on(body)? {
         CardKind::Artifact { artifact } => Some(artifact),
+        _ => None,
+    }
+}
+
+/// The card for what a coordinator proposes to start.
+pub(crate) fn plan_body(id: &ItemId, items: Vec<PlanStep>) -> CoreResult<ItemBody> {
+    body_with(id, CardKind::Plan { items })
+}
+
+pub(crate) fn plan_on(body: &ItemBody) -> Option<Vec<PlanStep>> {
+    match kind_on(body)? {
+        CardKind::Plan { items } => Some(items),
         _ => None,
     }
 }

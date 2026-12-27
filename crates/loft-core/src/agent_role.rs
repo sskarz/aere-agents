@@ -394,6 +394,7 @@ impl Core {
             | Request::CreateChat { .. }
             | Request::CreateThread { .. }
             | Request::OpenCoordinator { .. }
+            | Request::StartPlanned { .. }
             | Request::SetThreadResolved { .. }
             | Request::SendMessage { .. }
             | Request::Enqueue { .. }

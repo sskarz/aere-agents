@@ -1148,6 +1148,17 @@ pub enum Request {
         request_id: RequestId,
         press: CardPress,
     },
+    /// The person starts what the coordinator proposed on a plan's card, item
+    /// `card` of its chat: one `step`, or all that aren't started (`None`).
+    /// The card says which threads they are, in the same stroke. If one can't
+    /// be started, the others are all the same. `Conflict`: they were started
+    /// already.
+    StartPlanned {
+        project_id: ProjectId,
+        card: ItemId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step: Option<usize>,
+    },
     /// A thread of a project is done, or isn't after all
     /// (`Response::Thread`).
     SetThreadResolved {
@@ -1242,7 +1253,8 @@ pub enum Request {
         artifact_id: ArtifactId,
     },
     /// Save a version to `to`, a path on the daemon's computer that the person
-    /// chose. A folder is never written over what is there.
+    /// chose, with the format's ending. A folder is never written over what is
+    /// there.
     SaveArtifact {
         artifact_id: ArtifactId,
         version: u32,

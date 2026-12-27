@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use aere_inbox::{AwayLine, AwayPart, Standing};
 use aere_wire::{
-    Card, CardKind, Chat, Choice, DeviceKind, Entry, Event, Id, ONLY_ON_THE_HOST,
+    Card, CardKind, Chat, Choice, DeviceKind, Entry, Event, Id, ONLY_ON_THE_HOST, PlanStep,
     Project as WireProject, Question,
 };
 use loft_protocol::{
@@ -20,6 +20,7 @@ use super::fake::{
 };
 use super::room::{Phone, Room};
 use crate::asks::NOT_WAITING;
+use crate::jobs::CANT_DO;
 
 const SECOND: Duration = Duration::from_secs(1);
 const CARD: &str = "AB12CD34-0000-4000-8000-00000000000A";
@@ -712,6 +713,83 @@ async fn a_card_that_cant_be_pressed_does_nothing() {
     let look = press(4, COORDINATOR, button("deny"));
     assert_eq!(room.press(conn, &look).await, None);
     assert_eq!(room.engine.told(), []);
+}
+
+#[tokio::test]
+async fn a_plan_is_started_from_its_card() {
+    let mut room = with_coordinator();
+    let id = CARD.parse().expect("an id");
+    let step = |title: &str| PlanStep {
+        agent: "codex".into(),
+        title: title.into(),
+        task: "Look at it.".into(),
+        started: None,
+    };
+    let items = vec![step("One"), step("Two")];
+    let card = shown(&Card {
+        id,
+        kind: CardKind::Plan { items },
+    });
+    put(&room, COORDINATOR, 1, card.clone());
+    let conn = room.phone().await;
+    room.engine.told();
+    for (n, action, step) in [(1, "startAll", None), (2, "start.1", Some(1))] {
+        let start = press(n, COORDINATOR, button(action));
+        assert_eq!(room.press(conn, &start).await, None);
+        let expected = Request::StartPlanned {
+            project_id: loft_protocol::ProjectId(PROJECT.into()),
+            card: loft_protocol::ItemId(CARD.to_lowercase()),
+            step,
+        };
+        assert_eq!(room.engine.told(), [expected]);
+    }
+    for (n, how) in [
+        button("allowOnce"),
+        button("deny"),
+        button("choice.0"),
+        typed(&["start.0"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let problem = room.press(conn, &press(10 + n, COORDINATOR, how)).await;
+        assert_eq!(problem.as_deref(), Some(CANT_DO));
+    }
+    // Of a thread's own chat there is no plan.
+    put(&room, CHAT, 2, card);
+    let there = press(20, CHAT, button("startAll"));
+    assert_eq!(room.press(conn, &there).await.as_deref(), Some(CANT_DO));
+    assert_eq!(room.engine.told(), []);
+
+    for (n, code, words) in [
+        (30, ErrorCode::Conflict, "That is started already."),
+        (31, ErrorCode::Internal, CANT_DO),
+    ] {
+        let no = ErrorBody::new(code, "That is started already.");
+        room.engine.state().refuses = Some(("StartPlanned", no));
+        let start = press(n, COORDINATOR, button("start.0"));
+        assert_eq!(room.press(conn, &start).await.as_deref(), Some(words));
+    }
+}
+
+#[tokio::test]
+async fn a_thread_at_work_says_what_it_is_at() {
+    let mut room = with_coordinator();
+    let mut line = async |status, text: &str| {
+        let mut thread = numbered(thread(CHAT, PROJECT), false);
+        thread.status = status;
+        thread.doing = Some(loft_protocol::Doing {
+            text: text.into(),
+            since_ms: 1,
+        });
+        room.engine.happen(EngineEvent::ThreadUpdated { thread });
+        listed(&mut room).await.threads.remove(0).line
+    };
+    let words = line(ThreadStatus::Running, "Reading\nthe tests").await;
+    assert_eq!(words, "Reading the tests");
+    assert_eq!(line(ThreadStatus::Running, "").await, "Working\u{2026}");
+    // Once it rests that isn't so any more.
+    assert_ne!(line(ThreadStatus::Idle, "Reading").await, "Reading");
 }
 
 fn edit(id: &str, chat: &str, edit: &str) -> aere_wire::Request {

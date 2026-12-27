@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod artifacts;
 mod notes;
+mod plans;
 mod rules;
 
 /// Longer than anything takes that works. Only a broken test waits so long.
@@ -376,6 +377,8 @@ struct Machine {
     undo: Duration,
     /// Aere's own folder, for tests that have one.
     paths: Option<loft_config::Paths>,
+    /// Where the agents read skills, for tests that have some.
+    skills_home: Option<PathBuf>,
 }
 
 impl Machine {
@@ -391,6 +394,7 @@ impl Machine {
             scripts: [(LEAD, lead), (HAND, hand)],
             undo: HUNG,
             paths: None,
+            skills_home: None,
         }
     }
 
@@ -447,6 +451,7 @@ impl Machine {
             artifacts_file: Some(self.path("private/artifacts.db")),
             artifact_undo: self.undo,
             paths: self.paths.clone(),
+            skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
             inbox_speed: SPEED,

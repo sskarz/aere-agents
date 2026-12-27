@@ -154,6 +154,17 @@ pub(crate) enum ThreadCmd {
         card: aere_wire::ArtifactCard,
         reply: Reply,
     },
+    /// The agent proposes threads: a card with them.
+    PlanCard {
+        steps: Vec<aere_wire::PlanStep>,
+        reply: Reply,
+    },
+    /// The agent says what it is at (`Response::Json`: `null`, or in how many
+    /// seconds it may say so again).
+    SayDoing {
+        text: String,
+        reply: Reply,
+    },
     /// The agent is about to do something with a project's tool.
     Acts {
         reply: Reply,
@@ -918,6 +929,12 @@ impl ThreadActor {
             }
             ThreadCmd::ArtifactCard { card, reply } => {
                 let _ = reply.send(self.artifact_card(card));
+            }
+            ThreadCmd::PlanCard { steps, reply } => {
+                let _ = reply.send(self.plan_card(steps));
+            }
+            ThreadCmd::SayDoing { text, reply } => {
+                let _ = reply.send(self.say_doing(text));
             }
             ThreadCmd::Acts { reply } => {
                 let _ = reply.send(self.write_down_that_it_acts());
@@ -1774,6 +1791,40 @@ impl ThreadActor {
         };
         self.core.commit(vec![Event::ItemUpserted { item }])?;
         Ok(Response::Ok)
+    }
+
+    fn plan_card(&mut self, steps: Vec<aere_wire::PlanStep>) -> CoreResult<Response> {
+        let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+        let nothing = ItemBody::Card {
+            card: serde_json::Value::Null,
+            words: String::new(),
+        };
+        let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
+        item.body = projects::plan_body(&item.id, steps)?;
+        self.core.commit(vec![Event::ItemUpserted { item }])?;
+        Ok(Response::Ok)
+    }
+
+    fn say_doing(&mut self, text: String) -> CoreResult<Response> {
+        let now = now_ms();
+        let last = self.thread.doing.as_ref().map(|last| last.since_ms);
+        let wait = last.and_then(|last| wait_to_say(last, now));
+        if wait.is_none() {
+            let mut thread = self.thread.clone();
+            thread.doing = Some(loft_protocol::Doing {
+                text,
+                since_ms: now,
+            });
+            // Not activity: keep `updated_at_ms` (sidebar order).
+            let changed = Event::ThreadUpdated {
+                thread: thread.clone(),
+            };
+            self.core.commit(vec![changed])?;
+            self.thread = thread;
+        }
+        Ok(Response::Json {
+            value: serde_json::json!(wait),
+        })
     }
 
     /// What a tool does may be there before the step that says so.
@@ -2814,7 +2865,7 @@ impl ThreadActor {
         let by_agent = matches!(
             self.thread.role,
             Some(ThreadRole::Thread {
-                started_by: StartedBy::Coordinator | StartedBy::Automation,
+                started_by: StartedBy::Coordinator | StartedBy::Plan | StartedBy::Automation,
                 ..
             })
         );
@@ -3797,6 +3848,9 @@ impl ThreadActor {
             .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
+        if key.is_some() {
+            self.core.give_skills(&self.thread);
+        }
         let cfg = SessionConfig {
             thread_label: self.thread.id.to_string(),
             cwd: self.thread.cwd.clone().into(),
@@ -5195,6 +5249,16 @@ impl ThreadActor {
         }])?;
         Ok(())
     }
+}
+
+/// In how many seconds an agent may say again what it is at, which it did at
+/// `last`.
+fn wait_to_say(last: i64, now: i64) -> Option<u64> {
+    let every = aere_tools::limits::STATUS_EVERY * 1_000;
+    // (A clock that was put back holds nobody up.)
+    let since = u64::try_from(now - last).unwrap_or(every);
+    let left = every.checked_sub(since).filter(|left| *left > 0)?;
+    Some(left.div_ceil(1_000))
 }
 
 /// How long this agent may have nothing to do before it is ended.

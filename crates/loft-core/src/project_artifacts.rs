@@ -1253,10 +1253,16 @@ impl Core {
         let (id, kind) = (artifact.id, artifact.kind);
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let can = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
-        if !can.into_iter().any(|can| format_of(can) == format) {
+        let as_what = can.into_iter().find(|can| format_of(*can) == format);
+        let as_what = as_what
+            .ok_or_else(|| ErrorBody::new(ErrorCode::BadRequest, "It can't be saved as that."))?;
+        // The name may be an agent's, and by its end a program opens it.
+        let ending = as_what.extension(payload.entry());
+        let ends = to.extension().and_then(|end| end.to_str());
+        if !ending.is_empty() && !ends.is_some_and(|end| end.eq_ignore_ascii_case(&ending)) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
-                "It can't be saved as that.",
+                format!("Its name has to end in “.{ending}”."),
             ));
         }
         let drawing = match format {
