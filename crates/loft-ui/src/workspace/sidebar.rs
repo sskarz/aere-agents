@@ -230,8 +230,12 @@ impl WorkspaceView {
         for project in &projects {
             let of_it = |t: &&loft_protocol::Thread| t.project_id == project.id;
             // Its threads stand on its page, and here only for a search.
-            let found: Vec<_> = (rest.iter().copied())
-                .filter(|t| searching && of_it(t))
+            // Its own chat is the row itself, unless a message in there matched.
+            let has_hit = |t: &loft_protocol::Thread| {
+                !t.is_coordinator() || self.search_hits.contains_key(&t.id)
+            };
+            let found: Vec<_> = (rest.iter().chain(&archived).copied())
+                .filter(|t| searching && of_it(t) && has_hit(t))
                 .collect();
             let is_found = project.name.to_lowercase().contains(&self.query);
             if searching && found.is_empty() && !is_found {
@@ -571,7 +575,11 @@ fn project_row(
     } else if any(|t| t.status == ThreadStatus::Error && !t.is_resolved()) {
         Some(failed(p))
     } else {
-        (threads.iter().any(|t| unread.contains(&t.id))).then(|| fresh(p))
+        // (What is done tells nobody anything any more.)
+        let is_over =
+            |t: &loft_protocol::Thread| t.is_resolved() || t.status == ThreadStatus::Archived;
+        let mut open = threads.iter().filter(|t| !is_over(t));
+        open.any(|t| unread.contains(&t.id)).then(|| fresh(p))
     };
     let show = {
         let id = id.clone();

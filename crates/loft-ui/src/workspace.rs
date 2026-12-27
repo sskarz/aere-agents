@@ -2362,8 +2362,9 @@ impl WorkspaceView {
         show: bool,
         p: &Palette,
         window: &mut Window,
+        cx: &App,
     ) -> AnyElement {
-        let amount = self.dock_slide.update(show, window);
+        let amount = self.dock_slide.update(show, window, cx);
         if amount <= 0. {
             return body;
         }
@@ -3912,7 +3913,7 @@ impl WorkspaceView {
         // depends on how many there are (see `pane_cols`).
         let room = self.details_room.get();
         let cols = if room > 0. {
-            let docked = self.details_open && self.can_dock();
+            let docked = self.details_open && self.can_dock() && !self.sides.on_project;
             pane_cols(room, if docked { DOCK_WIDTH } else { 0. })
         } else {
             pane_cols(w, 0.)
@@ -4696,30 +4697,7 @@ impl WorkspaceView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let folder = |path: &str| {
-            let name = std::path::Path::new(path).file_name()?;
-            Some(name.to_string_lossy().into_owned())
-        };
-        let in_project = |cx: &App| {
-            let store = self.store.read(cx);
-            let mut projects = store.workspace.projects.iter();
-            projects.any(|p| p.id == thread.project_id && !store.is_chats(p))
-        };
-        let (icon, label) = match &thread.workspace {
-            ThreadWorkspace::Worktree { branch, .. } => (IconName::GitBranch, Some(branch.clone())),
-            ThreadWorkspace::NewWorktree { .. } => {
-                (IconName::GitBranch, Some("New worktree".to_owned()))
-            }
-            // Cleaned up; the next message makes a new one.
-            ThreadWorkspace::Released { base, .. } => {
-                (IconName::GitMerge, Some(format!("In {base}")))
-            }
-            // A chat's own folder has a name only the daemon reads.
-            ThreadWorkspace::Local => {
-                let label = in_project(cx).then(|| folder(&thread.cwd)).flatten();
-                (IconName::Folder, label)
-            }
-        };
+        let (icon, label) = place_of(thread, self.store.read(cx));
         let anchor = self.details_anchor.clone();
         let measure = anchor.clone();
         let on = self.details_open && self.can_dock() || crate::details::is_over(cx);
@@ -4846,14 +4824,11 @@ impl WorkspaceView {
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = self
-            .store
-            .read(cx)
+        let store = self.store.read(cx);
+        let title = store
             .workspace
-            .threads
-            .iter()
-            .find(|t| t.id == parent.thread_id)
-            .map(|t| t.title.clone());
+            .thread(&parent.thread_id)
+            .map(|t| store.title_of(t));
         // The thread it came from may have been deleted since: say so, and
         // don't offer to open it.
         let exists = title.is_some();
@@ -6500,6 +6475,32 @@ impl WorkspaceView {
     }
 }
 
+/// Where a chat works.
+pub(crate) fn place_of(
+    thread: &loft_protocol::Thread,
+    store: &AppStore,
+) -> (IconName, Option<String>) {
+    match &thread.workspace {
+        ThreadWorkspace::Worktree { branch, .. } => (IconName::GitBranch, Some(branch.clone())),
+        ThreadWorkspace::NewWorktree { .. } => {
+            (IconName::GitBranch, Some("New worktree".to_owned()))
+        }
+        // Cleaned up; the next message makes a new one.
+        ThreadWorkspace::Released { base, .. } => (IconName::GitMerge, Some(format!("In {base}"))),
+        // A chat's own folder has a name only the daemon reads.
+        ThreadWorkspace::Local => {
+            let mut projects = store.workspace.projects.iter();
+            let in_project = projects.any(|p| p.id == thread.project_id && !store.is_chats(p));
+            let name = std::path::Path::new(&thread.cwd).file_name();
+            let name = name.filter(|_| in_project);
+            (
+                IconName::Folder,
+                name.map(|name| name.to_string_lossy().into_owned()),
+            )
+        }
+    }
+}
+
 /// A chat goes by its agent; a project's own by the project.
 pub(crate) fn mark_of(
     thread: &loft_protocol::Thread,
@@ -6629,7 +6630,7 @@ impl Render for WorkspaceView {
         self.details_amount = if self.details_room.get() > 0. {
             // What it tells of a thread, a project's page says itself.
             let open = self.details_open && self.can_dock() && !self.sides.on_project;
-            self.details_slide.update(open, window)
+            self.details_slide.update(open, window, cx)
         } else {
             0.
         };
@@ -6695,7 +6696,7 @@ impl Render for WorkspaceView {
         } else if let Some(before) = self.tucked.take() {
             self.sidebar_open |= before;
         }
-        let side = self.sidebar_slide.update(self.sidebar_open, window);
+        let side = self.sidebar_slide.update(self.sidebar_open, window, cx);
         self.sidebar_amount = side;
         // What the conversation and the side panel have to share.
         let room = if phone {
@@ -6707,7 +6708,10 @@ impl Render for WorkspaceView {
         // conversation's place, as when it is asked to fill the window,
         // rather than squeeze the conversation to a sliver.
         let cramped = room < CONVERSATION_MIN + PANEL_FLOOR;
-        self.sides.cramped = cramped;
+        // (Beside several chats it would take the place of one.)
+        let panes = self.store.read(cx).layout.len().max(1) as f32;
+        let all_panes = room < panes * PANE_MIN_W + PROJECT_PANEL;
+        self.sides.cramped = cramped || (panes > 1. && all_panes);
         let show_panel = self.sides.is_out() && header_title.is_some();
         let show_dock = self.dock_open && header_title.is_some();
         if show_dock && self.panel.read(cx).dock_len(cx) == 0 {
@@ -6716,7 +6720,11 @@ impl Render for WorkspaceView {
                 .update(cx, |p, cx| p.ensure_docked(false, window, cx));
         }
         let maximized = show_panel && (cramped || self.panel.read(cx).maximized);
-        let panel_amount = self.panel_slide.update(show_panel && !maximized, window);
+        // Another kind of page comes with its panel as it is.
+        if std::mem::take(&mut self.sides.turned) {
+            self.panel_slide = Slide::default();
+        }
+        let panel_amount = (self.panel_slide).update(show_panel && !maximized, window, cx);
         let panel_sliding = panel_amount > 0. && panel_amount < 1.;
         // Beside the conversation the panel goes up to the window's edge,
         // and the terminals stand under it.
@@ -6730,10 +6738,13 @@ impl Render for WorkspaceView {
         let (body, panel) = {
             let panel = self.panel.clone().into_any_element();
             if show_panel {
-                let panel = self.with_terminal_dock(panel, show_dock, &p, window);
+                let panel = self.with_terminal_dock(panel, show_dock, &p, window, cx);
                 (body, panel)
             } else {
-                (self.with_terminal_dock(body, show_dock, &p, window), panel)
+                (
+                    self.with_terminal_dock(body, show_dock, &p, window, cx),
+                    panel,
+                )
             }
         };
         // The conversation keeps its width: the panel is as wide as what
@@ -7483,18 +7494,19 @@ struct Slide {
 impl Slide {
     /// Follow `open`, returning how far open to draw it (asks for frames
     /// while moving). The first call just takes the state, unanimated.
-    fn update(&mut self, open: bool, window: &mut Window) -> f32 {
+    fn update(&mut self, open: bool, window: &mut Window, cx: &App) -> f32 {
+        let time = cx.background_executor().now();
         if !self.seen {
             self.seen = true;
             self.open = open;
         } else if open != self.open {
             // Reversing mid-way starts from where it is.
-            let now = self.linear();
+            let now = self.linear(time);
             let from = if open { now } else { 1. - now };
             self.open = open;
-            self.started = Some(web_time::Instant::now() - SLIDE.mul_f32(from));
+            self.started = Some(time - SLIDE.mul_f32(from));
         }
-        let t = self.linear_progress();
+        let t = self.linear_progress(time);
         if t < 1. {
             window.request_animation_frame();
         } else {
@@ -7505,15 +7517,15 @@ impl Slide {
     }
 
     /// Progress of the current move, 0..1 (1 when still).
-    fn linear_progress(&self) -> f32 {
+    fn linear_progress(&self, now: web_time::Instant) -> f32 {
         self.started
-            .map(|t| (t.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.))
+            .map(|t| (now.saturating_duration_since(t).as_secs_f32() / SLIDE.as_secs_f32()).min(1.))
             .unwrap_or(1.)
     }
 
     /// How open it is, before easing.
-    fn linear(&self) -> f32 {
-        let t = self.linear_progress();
+    fn linear(&self, now: web_time::Instant) -> f32 {
+        let t = self.linear_progress(now);
         if self.open { t } else { 1. - t }
     }
 }

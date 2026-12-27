@@ -355,6 +355,10 @@ impl AskForm {
             let press = self.pressed(decision, cx);
             let form = cx.weak_entity();
             self.store.update(cx, |s, cx| {
+                // The form goes, and what was typed next is for the coordinator again.
+                if let Some(thread_id) = s.coordinator(&project).map(|t| t.id.clone()) {
+                    cx.emit(crate::store::StoreEvent::FocusComposer { thread_id });
+                }
                 s.press_card(project, thread_id, request_id, press, cx, move |cx| {
                     // It wasn't taken: it can be answered again.
                     _ = form.update(cx, |form, cx| {
@@ -501,28 +505,48 @@ impl AskForm {
         let q = self.questions[ix].clone();
 
         // Top line: who asks (or the questions, as tabs) and where we are.
-        let mut top = h_flex().gap_1().items_center().flex_wrap().min_w_0().child(
-            div()
-                .mr_1()
-                .text_color(p.accent)
-                .child(Icon::new(IconName::MessageCircleQuestionMark).xsmall()),
-        );
+        let asks = (self.on_card_of.as_ref()).and_then(|_| {
+            self.store
+                .read(cx)
+                .workspace
+                .thread(&self.request.thread_id)
+        });
+        let mut top = h_flex()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .min_w_0()
+            .child(match asks {
+                Some(thread) => div().flex_none().mr_1().child(crate::brand::agent_logo(
+                    thread.harness.as_str(),
+                    px(17.),
+                    p,
+                )),
+                None => div()
+                    .mr_1()
+                    .text_color(p.accent)
+                    .child(Icon::new(IconName::MessageCircleQuestionMark).xsmall()),
+            });
         if count == 1 {
             let who = div()
                 .id(SharedString::from(format!("ask-who-{id}")))
                 .min_w_0()
-                .text_xs()
-                .text_color(p.muted_foreground)
-                .child(format!("{} has a question", self.agent));
-            // On a card: from there to the thread that asks.
-            top = top.child(who.when(self.on_card_of.is_some(), |who| {
-                who.cursor_pointer()
+                .truncate()
+                .text_color(p.muted_foreground);
+            top = top.child(if self.on_card_of.is_some() {
+                // From there to the thread that asks. The name stands alone: in a sentence it could pass for the app's words.
+                who.text_sm()
+                    .child(self.agent.clone())
+                    .cursor_pointer()
                     .hover(|d| d.text_color(p.foreground).underline())
                     .on_click(cx.listener(|this, _, _, cx| {
                         let thread = this.request.thread_id.clone();
                         (this.store).update(cx, |s, cx| s.select_thread(thread, cx));
                     }))
-            }));
+            } else {
+                who.text_xs()
+                    .child(format!("{} has a question", self.agent))
+            });
         } else {
             for (k, question) in self.questions.iter().enumerate() {
                 let active = k == ix;
@@ -683,7 +707,9 @@ impl AskForm {
                     )
                     // Picking gives the form the keys (1–9, ↩) again.
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        window.focus(&this.focus, cx);
+                        if this.on_card_of.is_none() {
+                            window.focus(&this.focus, cx);
+                        }
                         this.pick(ix, o, window, cx)
                     })),
             );
@@ -691,8 +717,11 @@ impl AskForm {
         if q.allow_other {
             let typed = self.typed(ix, cx).is_some();
             let n = q.options.len() + 1;
+            let other = h_flex();
+            #[cfg(all(test, feature = "test-support"))]
+            let other = other.debug_selector(|| "own words".into());
             options = options.child(
-                h_flex()
+                other
                     .gap_2p5()
                     .items_center()
                     .pl_2()
@@ -709,6 +738,9 @@ impl AskForm {
             );
         }
 
+        let skip = Button::new(SharedString::from(format!("{id}-skip")));
+        #[cfg(all(test, feature = "test-support"))]
+        let skip = skip.debug_selector(|| "skip".into());
         // Skip on the left; back and next/submit on the right.
         let ready = self.all_answered(cx);
         let last = !(0..count).any(|k| k != ix && !self.answered(k, cx));
@@ -757,8 +789,7 @@ impl AskForm {
                     .items_center()
                     .when(self.request.options.contains(&DecisionKind::Deny), |d| {
                         d.child(
-                            Button::new(SharedString::from(format!("{id}-skip")))
-                                .label("Skip")
+                            skip.label("Skip")
                                 .ghost()
                                 .small()
                                 .cursor_pointer()
@@ -1147,9 +1178,12 @@ impl Render for AskForm {
         };
         div()
             .relative()
-            .child(crate::items::mark_seen(&self.store, &self.request.id, cx))
+            // (The shortcuts are for the chat's own.)
+            .when(self.on_card_of.is_none(), |d| {
+                d.child(crate::items::mark_seen(&self.store, &self.request.id, cx))
+                    .track_focus(&self.focus)
+            })
             .child(crate::just_came::guard(&self.store, &self.request.id, cx))
-            .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 // Only when the form itself is focused, not a field in it.
                 let m = &e.keystroke.modifiers;

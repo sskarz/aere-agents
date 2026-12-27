@@ -3146,8 +3146,26 @@ impl AppStore {
             return;
         }
         if !resolved && thread.is_some_and(|t| t.status == ThreadStatus::Archived) {
-            // Put away before projects had an end for their threads.
-            self.unarchive_thread(thread_id, cx);
+            if thread.is_some_and(|t| t.number().is_none()) {
+                self.unarchive_thread(thread_id, cx);
+                return;
+            }
+            // The project's page stays. It may have been done besides.
+            let is_resolved = thread.is_some_and(Thread::is_resolved);
+            let request = Request::UnarchiveThread {
+                thread_id: thread_id.clone(),
+            };
+            self.request_result(request, cx, move |store, result, cx| match result {
+                Ok(_) if is_resolved => {
+                    let request = Request::SetThreadResolved {
+                        thread_id,
+                        resolved: false,
+                    };
+                    store.request(request, cx, |_, _, _| {});
+                }
+                Ok(_) => {}
+                Err(err) => store.notify_result(Err(err), cx),
+            });
             return;
         }
         if resolved && thread.is_some_and(|t| t.number().is_none()) {
@@ -4598,6 +4616,14 @@ impl ThreadState {
         if self.model.is_none() {
             return;
         }
+        let top = self.scroller.read(cx).logical_scroll_top().item_ix;
+        let bookmark = self.scroll_bookmark(top);
+        // Cards belong to no turn, so a page may begin in the middle of one, whose rows then change too.
+        let first = (self.model.iter().flat_map(|m| &m.items)).find(|i| i.parent_id.is_none());
+        let is_cut = first.is_some_and(|first| {
+            let turn = &first.turn_id;
+            is_card(first) || items.iter().any(|i| is_card(i) || i.turn_id == *turn)
+        });
         self.merge_keeping_cards(items.clone());
         if let Some(model) = self.model.as_mut() {
             model.older = older;
@@ -4606,11 +4632,17 @@ impl ThreadState {
             self.sync_markdown(&item.id, &item.body, cx);
             self.sync_view(item, cx);
         }
-        self.card_changes += usize::from(items.iter().any(is_card));
+        if items.iter().any(is_card) {
+            self.cards_changed();
+        }
         self.drawn_messages.borrow_mut().clear();
         self.visible_messages.borrow_mut().clear();
         let before = self.rows.len();
-        self.rebuild_rows();
+        if is_cut {
+            self.sync_rows_from(None, bookmark, cx);
+        } else {
+            self.rebuild_rows();
+        }
         let added = self.rows.len().saturating_sub(before);
         tracing::debug!(
             items = items.len(),
@@ -4618,9 +4650,11 @@ impl ThreadState {
             older,
             "earlier turns came"
         );
-        self.scroller.update(cx, |s, cx| {
-            s.prepend(added, cx);
-        });
+        if !is_cut {
+            self.scroller.update(cx, |s, cx| {
+                s.prepend(added, cx);
+            });
+        }
         // A message asked to be shown may be in what came.
         if let Some(id) = self.reveal.take() {
             match self.row_of_item(&id) {
@@ -4655,6 +4689,18 @@ impl ThreadState {
                 None => model.items.len(),
             };
         }
+    }
+
+    /// The forms of questions that no card asks any more go.
+    fn cards_changed(&mut self) {
+        self.card_changes += 1;
+        let (Some(model), false) = (self.model.as_ref(), self.card_forms.is_empty()) else {
+            return;
+        };
+        let open: std::collections::HashSet<RequestId> = (model.items.iter())
+            .filter_map(crate::project::cards::open_request)
+            .collect();
+        self.card_forms.retain(|request, _| open.contains(request));
     }
 
     /// A subagent's whole run came (for its tab).
@@ -5301,7 +5347,6 @@ impl ThreadState {
             (top, self.scroll_bookmark(top))
         });
         self.markdown.clear();
-        self.card_changes += 1;
         // What was fetched besides went with the old model.
         self.steps_asked.clear();
         self.loading_older = false;
@@ -5312,6 +5357,7 @@ impl ThreadState {
         self.views
             .retain(|id, _| model.items.iter().any(|i| &i.id == id));
         self.model = Some(model);
+        self.cards_changed();
         let old = self.rebuild_rows();
         self.ensure_ticker(cx);
         self.fetch_turn_diffs(cx);
@@ -5388,7 +5434,7 @@ impl ThreadState {
                 }
                 self.sync_view(item, cx);
                 if is_card(item) {
-                    self.card_changes += 1;
+                    self.cards_changed();
                 }
                 Some(item.id.clone())
             }

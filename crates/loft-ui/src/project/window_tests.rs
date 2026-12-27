@@ -44,14 +44,32 @@ fn permission(tool: &str, kind: &str, answer: Option<&str>) -> Item {
 }
 
 fn question() -> Item {
+    asked(false, None)
+}
+
+fn asked(is_secret: bool, answer: Option<&str>) -> Item {
     let option = |label: &str| json!({"label": label});
-    card(json!({"question": {
+    let mut card = card(json!({"question": {
         "thread": HELPER.to_uppercase(), "threadTitle": "Fix it", "requestID": REQUEST.to_uppercase(),
         "question": {
             "text": "Which one?", "options": [option("First"), option("Second")], "multiSelect": false,
-            "allowsOther": true, "isSecret": false, "positionIndex": 0, "positionCount": 1,
+            "allowsOther": true, "isSecret": is_secret, "positionIndex": 0, "positionCount": 1,
         },
-    }}))
+    }}));
+    if let (Some(answer), ItemBody::Card { card, .. }) = (answer, &mut card.body) {
+        card["kind"]["question"]["answer"] = json!(answer);
+    }
+    card
+}
+
+/// A thread's last words, as a card of its own.
+fn report(words: &str) -> Item {
+    let mut item = card(json!({"report": {
+        "thread": HELPER.to_uppercase(), "from": "Fix it", "text": words,
+    }}));
+    item.id = ItemId("report".into());
+    item.ordinal += 1;
+    item
 }
 
 impl Shown<'_> {
@@ -93,7 +111,7 @@ impl Shown<'_> {
                 cx,
             );
         });
-        self.draws();
+        self.cx.run_until_parked();
     }
 
     /// Something of a thread changed.
@@ -103,7 +121,8 @@ impl Shown<'_> {
             change(threads.find(|t| t.id == id(name)).unwrap());
             cx.notify();
         });
-        self.draws();
+        // (Nothing else is drawn again than what heard of it.)
+        self.cx.run_until_parked();
     }
 
     fn sees(&mut self, what: &'static str) -> bool {
@@ -121,6 +140,8 @@ impl Shown<'_> {
 
     fn clicks(&mut self, what: &'static str) {
         let at = self.hovers(what);
+        let bounds = self.cx.debug_bounds(what).map(|bounds| bounds.center());
+        assert_eq!(bounds, Some(at), "{what} moved under the pointer");
         self.cx.simulate_click(at, gpui::Modifiers::default());
         self.draws();
     }
@@ -147,6 +168,7 @@ impl Shown<'_> {
                     assert_eq!(request_id, RequestId(REQUEST.into()));
                     Some(press)
                 }
+                Request::RespondRequest { .. } => panic!("answered in its thread"),
                 _ => None,
             });
         presses.collect()
@@ -163,6 +185,7 @@ fn a_projects_row_opens_its_page_with_its_threads_beside_it(cx: &mut TestAppCont
     app.has_project(3, vec![helper(json!({"status": "running"}))]);
     app.gets("plain", 3);
     app.opens("plain");
+    app.plays(1_000);
     assert!(app.sees("project Garden"));
     // Neither its threads nor its own chat stand among the chats.
     assert!(!app.sees("chat Fix it") && !app.sees("chat Garden") && !app.sees("chat Coordinator"));
@@ -173,10 +196,9 @@ fn a_projects_row_opens_its_page_with_its_threads_beside_it(cx: &mut TestAppCont
 
     app.clicks("project Garden");
     assert_eq!(app.selected(), Some(id(COORDINATOR)));
-    // (The panel slides out.)
-    app.plays(1_000);
     let shown = app.cx.debug_bounds("project thread Fix it").unwrap();
     assert!(shown.size.width > px(300.), "{shown:?}");
+    assert!(shown.right() <= px(1200.), "{shown:?}");
 
     app.clicks("project thread Fix it");
     assert_eq!(app.selected(), Some(id(HELPER)));
@@ -246,14 +268,14 @@ fn only_the_threads_on_the_screen_are_built_however_many_there_are(cx: &mut Test
         app.opens("plain");
         let built = |count| {
             let lines = (0..count).map(|n| built::take(&id(&format!("t{n}")), "line"));
-            lines.filter(|built| *built > 0).count()
+            lines.sum::<usize>()
         };
         built(count);
         app.opens(COORDINATOR);
         built(count)
     };
     let (some, more) = (built_of(60), built_of(1_200));
-    assert!(some > 5 && some < 40, "{some}");
+    assert!(some > 5 && some < 80, "{some}");
     assert_eq!(some, more);
 }
 
@@ -319,9 +341,17 @@ fn a_question_is_answered_on_its_card(cx: &mut TestAppContext) {
     app.opens(COORDINATOR);
     app.gets_card(question());
     app.presses();
-    // It takes no keys: they are for the message to the coordinator.
+    // Not with a press that was meant for what was there before.
+    app.clicks("choice 0");
     app.waits(1_000);
-    app.cx.simulate_keystrokes("1 enter");
+    app.clicks("send answers");
+    assert_eq!(app.presses(), []);
+    // It takes no keys: they are for the message to the coordinator.
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_input("1 or 2");
+    app.waits(100);
+    assert_eq!(app.message(COORDINATOR), "1 or 2");
     assert_eq!(app.presses(), []);
     app.clicks("choice 1");
     app.clicks("send answers");
@@ -413,11 +443,214 @@ fn what_the_engine_told_the_coordinator_is_one_line(cx: &mut TestAppContext) {
     };
     app.gets_card(item);
     let height = |app: &mut Shown| {
-        app.cx
-            .debug_bounds("caught up")
-            .expect("it shows")
-            .size
-            .height
+        let shown = app.cx.debug_bounds("caught up").expect("it shows");
+        shown.size.height
     };
-    assert!(height(&mut app) < px(30.));
+    let folded = height(&mut app);
+    assert!(folded < px(30.));
+    app.clicks("caught up words");
+    assert!(height(&mut app) > folded * 2.);
+    app.clicks("caught up words");
+    assert_eq!(height(&mut app), folded);
+}
+
+#[gpui::test]
+fn a_press_that_wasnt_taken_can_be_made_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
+    app.opens(COORDINATOR);
+    app.gets_card(question());
+    app.presses();
+    app.waits(1_000);
+    app.clicks("choice 1");
+    // (No engine is there to take it.)
+    for _ in 0..2 {
+        app.waits(5_000);
+        app.clicks("send answers");
+        assert_eq!(app.presses(), [CardPress::Choices { picked: vec![1] }]);
+    }
+    app.waits(5_000);
+    app.clicks("skip");
+    assert_eq!(app.presses(), [CardPress::Skip]);
+}
+
+#[gpui::test]
+fn after_own_words_the_keys_are_for_the_message_again(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
+    app.opens(COORDINATOR);
+    app.gets_card(question());
+    app.presses();
+    app.waits(1_000);
+    app.clicks("own words");
+    app.cx.simulate_input("Neither");
+    app.waits(1_000);
+    app.clicks("send answers");
+    let text = "Neither".to_owned();
+    assert_eq!(app.presses(), [CardPress::Words { text }]);
+    app.cx.simulate_input("Go on");
+    app.waits(100);
+    assert_eq!(app.message(COORDINATOR), "Go on");
+}
+
+#[gpui::test]
+fn a_secret_is_given_in_its_thread_alone(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
+    app.opens(COORDINATOR);
+    for item in [permission("A key", "secret", None), asked(true, None)] {
+        app.gets_card(item);
+        app.draws();
+        assert!(!app.sees("card Allow Once") && !app.sees("own words"));
+        assert!(app.sees("card Open"));
+    }
+}
+
+#[gpui::test]
+fn the_list_says_what_a_threads_cards_say(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    let asks = "status Has a question";
+    assert!(!app.sees(asks));
+    app.gets_card(question());
+    assert!(app.sees(asks));
+    app.gets_card(asked(false, Some("First")));
+    assert!(!app.sees(asks));
+    app.gets_card(report("It works.\nAll of it."));
+    assert!(app.sees("status It works."));
+}
+
+#[gpui::test]
+fn the_form_of_a_question_goes_with_its_card(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.gets("plain", 3);
+    app.opens(COORDINATOR);
+    app.gets_card(question());
+    app.draws();
+    let forms = |app: &Shown| {
+        app.state(COORDINATOR)
+            .read_with(app.cx, |state, _| state.card_forms.len())
+    };
+    assert_eq!(forms(&app), 1);
+    // Nobody sees it answered.
+    app.opens("plain");
+    app.gets_card(asked(false, Some("First")));
+    assert_eq!(forms(&app), 0);
+}
+
+/// What the agent of the coordinator does, one item at a time.
+fn step(name: &str, ordinal: u64, turn: &str, body: Value) -> Item {
+    serde_json::from_value(json!({
+        "id": name, "thread_id": COORDINATOR, "turn_id": turn, "ordinal": ordinal, "status": "completed", "body": body,
+        "updated_at_ms": 0,
+    }))
+    .unwrap()
+}
+
+#[gpui::test]
+fn cards_that_come_during_a_turn_dont_cut_it_and_stay_when_it_is_folded(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    let turn = format!("{COORDINATOR}-turn1");
+    let thinks = |name, ordinal| {
+        step(
+            name,
+            ordinal,
+            &turn,
+            json!({"kind": "reasoning", "text": "Hm."}),
+        )
+    };
+    let place = |mut item: Item, ordinal: u64| {
+        item.id = ItemId(format!("card-{ordinal}"));
+        item.ordinal = ordinal;
+        item
+    };
+    app.gets_card(thinks("one", 10));
+    app.gets_card(place(report("First."), 11));
+    app.gets_card(thinks("two", 12));
+    app.gets_card(place(report("Second."), 13));
+    let rows = |app: &Shown| {
+        app.state(COORDINATOR).read_with(app.cx, |state, _| {
+            let items = &state.model.as_ref().unwrap().items;
+            let work = state.rows.iter().filter_map(|row| match row {
+                Row::Work { stats, .. } => Some(stats.steps),
+                _ => None,
+            });
+            let cards = state.rows.iter().filter(
+                |row| matches!(row, Row::Item(ix) if matches!(items[*ix].body, ItemBody::Card { .. })),
+            );
+            (work.collect::<Vec<_>>(), cards.count())
+        })
+    };
+    let (work, cards) = rows(&app);
+    assert_eq!((work.len(), cards), (1, 2), "{work:?}");
+
+    app.gets_card(step(
+        "last",
+        14,
+        &turn,
+        json!({"kind": "assistant_message", "text": "Done."}),
+    ));
+    app.ends(COORDINATOR);
+    let state = app.state(COORDINATOR);
+    state.update(app.cx, |state, cx| state.sync_rows(None, cx));
+    let (folded, cards) = rows(&app);
+    // (The turn before had no work.)
+    assert_eq!((folded.len(), cards), (1, 2), "{folded:?}");
+}
+
+#[gpui::test]
+fn a_long_page_with_cards_is_built_as_a_short_one(cx: &mut TestAppContext) {
+    let counts = [SHORT, LONG].map(|rows| {
+        let mut app = Shown::new(cx);
+        app.has_project(rows, vec![helper(json!({"status": "running"}))]);
+        app.gets("plain", 3);
+        app.opens(COORDINATOR);
+        for n in 0..12 {
+            let mut item = report("It works.");
+            item.id = ItemId(format!("report {n}"));
+            item.ordinal = 100_000 + n;
+            app.gets_card(item);
+        }
+        app.draws();
+        let top = app.top(COORDINATOR);
+        app.built(COORDINATOR);
+        app.opens("plain");
+        assert_eq!(app.built(COORDINATOR), [0, 0]);
+        // Its threads go on.
+        app.hears_of(HELPER, |t| t.updated_at_ms = 5);
+        let mut item = report("Still.");
+        item.ordinal = 200_000;
+        app.gets_card(item);
+        app.draws();
+        assert_eq!(app.built(COORDINATOR), [0, 0]);
+        app.opens(COORDINATOR);
+        assert!(app.top(COORDINATOR) >= top);
+        app.built(COORDINATOR)
+    });
+    assert!(counts[0][0] > 0 && counts[0][0] < 100, "{counts:?}");
+    assert_eq!(counts[0], counts[1]);
+}
+
+#[gpui::test]
+fn a_press_into_the_chat_beside_moves_no_panel(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.gets("plain", 3);
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    let is_out = |app: &Shown| (app.cx).read(|cx| app.view.read(cx).sides.is_out());
+    assert!(is_out(&app));
+    app.store
+        .update(app.cx, |store, cx| store.open_pane(id("plain"), cx));
+    app.draws();
+    let before = is_out(&app);
+    for name in [COORDINATOR, "plain"] {
+        app.opens(name);
+        assert_eq!(is_out(&app), before, "{name}");
+    }
 }

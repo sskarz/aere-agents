@@ -9,7 +9,7 @@ use crate::theme::Palette;
 use aere_inbox::{AwayLine, NOT_ALL, Piece};
 use aere_wire::{CardKind, Id};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Entity, FontWeight, HighlightStyle, InteractiveElement as _,
     InteractiveText, IntoElement, ParentElement as _, SharedString,
@@ -28,6 +28,8 @@ const AWAY_PARTS: usize = 3;
 /// A title on a card, and a permission's words, at the longest. The engine keeps them shorter.
 const TITLE_CHARACTERS: usize = 200;
 const TOOL_CHARACTERS: usize = 400;
+/// More lines than these are run together.
+const MOST_LINES: usize = 12;
 
 /// An id as the engine's own requests have it. Cards write it the way the iPhone does, in capitals.
 fn plain_id(id: Id) -> String {
@@ -46,6 +48,15 @@ pub(crate) struct Asks {
     pub request: RequestId,
     pub wants: Wants,
     pub answer: Option<String>,
+}
+
+/// The request that waits on this card.
+pub(crate) fn open_request(item: &Item) -> Option<RequestId> {
+    let ItemBody::Card { card, .. } = &item.body else {
+        return None;
+    };
+    let asks = Asks::read(card)?;
+    asks.answer.is_none().then_some(asks.request)
 }
 
 pub(crate) enum Wants {
@@ -120,13 +131,13 @@ impl Asks {
             return None;
         }
         let options = question.options.iter().map(|option| QuestionOption {
-            label: plain(&option.label),
-            description: option.detail.as_deref().map(plain).unwrap_or_default(),
+            label: one_line(&option.label, TITLE_CHARACTERS),
+            description: option.detail.as_deref().map(in_sight).unwrap_or_default(),
         });
         let asked = Question {
             id: String::new(),
             header: String::new(),
-            question: plain(&question.text),
+            question: in_sight(&question.text),
             options: options.collect(),
             multi_select: question.multi_select,
             allow_other: question.allows_other,
@@ -148,15 +159,23 @@ impl Asks {
         })
     }
 
-    /// Who asks: the thread, and the tool server that asks through it.
+    /// Who asks: the thread, and the tool server that asks through it. The number comes first, since a thread may be called what another is.
     fn who(&self, store: &AppStore) -> String {
         let title = title_now(store, &self.thread, &self.title);
+        let number = store
+            .workspace
+            .thread(&self.thread)
+            .and_then(|t| t.number());
+        let who = match number {
+            Some(number) => format!("t{number} · {title}"),
+            None => title,
+        };
         match &self.wants {
             Wants::Question(question) if question.source.is_some() => {
                 let source = question.source.as_deref().unwrap_or_default();
-                format!("{} ({title})", one_line(source, TITLE_CHARACTERS))
+                format!("{who} · {}", one_line(source, TITLE_CHARACTERS))
             }
-            _ => title,
+            _ => who,
         }
     }
 }
@@ -173,9 +192,20 @@ fn title_now(store: &AppStore, thread: &ThreadId, then: &str) -> String {
 }
 
 fn who(store: &AppStore, thread: &ThreadId, then: &str, after: &str) -> Who {
+    let there = store.workspace.thread(thread);
     Who {
         name: format!("{}{after}", title_now(store, thread, then)).into(),
-        opens: (store.workspace.thread(thread)).map(|t| t.id.clone()),
+        opens: there.map(|t| t.id.clone()),
+        cwd: there.map(|t| t.cwd.clone()),
+    }
+}
+
+/// An agent's words as they were written, but not so many lines that the start is pushed out of sight.
+fn in_sight(text: &str) -> String {
+    let text = crate::command_text::shown(text);
+    match text.lines().count() > MOST_LINES {
+        true => text.lines().collect::<Vec<_>>().join(" "),
+        false => text,
     }
 }
 
@@ -331,7 +361,8 @@ fn waits(
 ) -> AnyElement {
     let (tool, may_allow, may_deny) = match &asks.wants {
         Wants::Permission { tool, kind } => {
-            let whole = !tool.ends_with(NOT_ALL) && kind != "plan";
+            let is_shown = kind != "plan" && kind != "secret";
+            let whole = is_shown && !tool.ends_with(NOT_ALL);
             let shown = match tool.strip_suffix(NOT_ALL) {
                 // The engine marks the same with a word at its end.
                 Some(start) => format!("{}…", start.trim_end_matches(" (more)")),
@@ -339,7 +370,7 @@ fn waits(
             };
             (shown, whole, true)
         }
-        Wants::Question(question) => (question.text.clone(), false, false),
+        Wants::Question(question) => (in_sight(&question.text), false, false),
     };
     let is_command = tool.starts_with(RUN);
     let body = crate::command_text::shown(tool.strip_prefix(RUN).unwrap_or(&tool));
@@ -354,7 +385,10 @@ fn waits(
     let press = |press: CardPress| {
         let (store, project) = (store.clone(), model.thread.project_id.clone());
         let (thread, request) = (asks.thread.clone(), asks.request.clone());
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+        move |e: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            if crate::just_came::ignores(&store, &request, e, cx) {
+                return;
+            }
             let (project, press) = (project.clone(), press.clone());
             let (thread, request) = (thread.clone(), request.clone());
             store.update(cx, |s, cx| {
@@ -386,7 +420,15 @@ fn waits(
                 store.update(cx, |s, cx| s.select_thread(id, cx));
             })
         });
-    let agent = (there.workspace.thread(&asks.thread)).map(|t| t.harness.as_str().to_owned());
+    let thread = there.workspace.thread(&asks.thread);
+    let agent = thread.map(|t| t.harness.as_str().to_owned());
+    // Where it would run: the thread's own folder isn't on this page otherwise.
+    let place = (thread.filter(|_| is_command)).and_then(|thread| {
+        let (icon, name) = crate::workspace::place_of(thread, there);
+        let icon = gpui_kit::component::Icon::new(icon).with_size(px(14.));
+        let name = one_line(&name?, TITLE_CHARACTERS);
+        Some((icon, name))
+    });
     let mut who = who(there, &asks.thread, &asks.title, "");
     who.name = asks.who(there).into();
     h_flex()
@@ -410,7 +452,15 @@ fn waits(
                         .text_sm()
                         .text_color(p.muted_foreground)
                         .children(agent.map(|agent| crate::brand::agent_logo(&agent, px(17.), p)))
-                        .child(news_name(who, item, store, p).min_w_0()),
+                        .child(news_name(who, item, store, p).min_w_0())
+                        .children(place.map(|(icon, name)| {
+                            h_flex()
+                                .min_w_0()
+                                .gap(px(5.))
+                                .items_center()
+                                .child(icon)
+                                .child(div().min_w_0().truncate().child(name))
+                        })),
                 )
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(headline))
                 .child(
@@ -546,10 +596,13 @@ pub(crate) fn caught_up(
         .on_click(toggle)
         .child("Caught up")
         .child(crate::items::chevron(is_open));
+    let all = v_flex();
     #[cfg(all(test, feature = "test-support"))]
-    let line = line.debug_selector(|| "caught up".into());
-    v_flex()
-        .items_start()
+    let (all, line) = (
+        all.debug_selector(|| "caught up".into()),
+        line.debug_selector(|| "caught up words".into()),
+    );
+    all.items_start()
         .gap_1()
         .text_sm()
         .text_color(p.muted_foreground)
@@ -608,6 +661,13 @@ mod tests {
         };
         assert!(question(false).form().is_some());
         assert!(question(true).form().is_none());
+    }
+
+    #[test]
+    fn a_question_keeps_its_start_in_sight_and_shows_what_cant_be_seen() {
+        assert_eq!(in_sight("One\ntwo\u{202e}"), "One\ntwo\\u{202e}");
+        let long = "a line\n".repeat(MOST_LINES + 1);
+        assert!(!in_sight(&long).contains('\n'));
     }
 
     #[test]

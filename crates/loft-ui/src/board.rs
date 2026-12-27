@@ -283,6 +283,7 @@ impl Render for BoardPage {
                 for (thread, proj_name, unread) in items.iter().take(40) {
                     let tid = thread.id.clone();
                     let tid_open = tid.clone();
+                    let title = self.store.read(cx).title_of(thread);
                     let tid_arch = tid.clone();
                     let running = thread.status == ThreadStatus::Running || thread.is_waiting();
                     let status_note = if thread.status == ThreadStatus::WaitingApproval {
@@ -347,9 +348,10 @@ impl Render for BoardPage {
                                             .min_w_0()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(thread.title.clone()),
+                                            .child(title),
                                     )
-                                    .child(
+                                    // (A project keeps its own chat.)
+                                    .children((!thread.is_coordinator()).then(|| {
                                         div()
                                             .id(SharedString::from(format!(
                                                 "board-arch-{}",
@@ -370,10 +372,10 @@ impl Render for BoardPage {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.store.update(cx, |s, cx| {
-                                                    s.archive_thread(tid_arch.clone(), false, cx)
+                                                    s.set_done(tid_arch.clone(), true, cx)
                                                 });
-                                            })),
-                                    ),
+                                            }))
+                                    })),
                             )
                             .child(
                                 h_flex()

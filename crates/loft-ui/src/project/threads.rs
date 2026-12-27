@@ -47,11 +47,13 @@ enum Group {
 impl Group {
     const SHOWN: [Self; 4] = [Self::NeedsYou, Self::Ready, Self::Working, Self::Idle];
 
-    fn of(thread: &Thread, unread: bool) -> Self {
+    fn of(thread: &Thread, unread: bool, word: Option<&Word>) -> Self {
         let has_open_pull_request = (thread.pull_request.as_ref()).is_some_and(|pr| pr.is_open());
         match thread.status {
             ThreadStatus::Archived => Self::Done,
             ThreadStatus::WaitingApproval => Self::NeedsYou,
+            // A tool of its agent asks, which goes on meanwhile.
+            _ if word.is_some_and(|word| word.wants.is_some()) => Self::NeedsYou,
             ThreadStatus::Running => Self::Working,
             _ if thread.is_waiting() => Self::Working,
             // It goes on by itself.
@@ -91,6 +93,8 @@ struct Line {
     harness: String,
     group: Group,
     status: String,
+    /// Nobody sent it yet: there is nothing to be done with.
+    is_draft: bool,
     failed: bool,
     unread: bool,
     pull_request: Option<PullRequest>,
@@ -150,21 +154,29 @@ fn status(thread: &Thread, group: Group, word: Option<&Word>) -> String {
     }
 }
 
-/// The project's threads as the list has them.
+/// The project's threads as the list has them, those in `held` in that order.
 fn rows<'a>(
     threads: impl Iterator<Item = &'a Thread>,
     unread: &HashSet<ThreadId>,
     words: &HashMap<ThreadId, Word>,
     shows_done: bool,
+    held: Option<&HashMap<ThreadId, usize>>,
 ) -> Vec<Row> {
     let mut lines: Vec<(Group, &Thread)> = threads
         .filter(|t| !t.is_coordinator())
         // One that nobody ever wrote to or in is no thread yet.
         .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
-        .map(|t| (Group::of(t, unread.contains(&t.id)), t))
+        .map(|t| {
+            let group = Group::of(t, unread.contains(&t.id), words.get(&t.id));
+            (group, t)
+        })
         .collect();
     // The newest first, and among the idle ones what was only begun.
-    lines.sort_by_key(|(group, t)| (*group, t.is_started(), std::cmp::Reverse(t.updated_at_ms)));
+    lines.sort_by_key(|(group, t)| {
+        let place = held.map(|held| held.get(&t.id).copied().unwrap_or(usize::MAX));
+        let newest = std::cmp::Reverse(t.updated_at_ms);
+        (*group, t.is_started(), place, newest)
+    });
     let is_done = |group: Group| group == Group::Done;
     let done = lines.iter().filter(|(group, _)| is_done(*group)).count();
     // Alone, they aren't kept behind a line.
@@ -196,6 +208,7 @@ fn rows<'a>(
             harness: thread.harness.as_str().to_owned(),
             group,
             status: status(thread, group, words.get(&thread.id)),
+            is_draft: group == Group::Idle && !thread.is_started(),
             failed: thread.status == ThreadStatus::Error,
             unread: unread.contains(&thread.id),
             pull_request: thread.pull_request.clone(),
@@ -250,6 +263,8 @@ pub(crate) struct ThreadsView {
     /// The coordinator's chat, how often its cards had changed when `words` were read, and the watch on it.
     chat: Option<(EntityId, usize, Subscription)>,
     shows_done: bool,
+    /// The pointer is over the list: no thread passes another meanwhile, or a press would get the wrong one.
+    is_held: bool,
     /// The thread that gets another name, and its field.
     renaming: Option<(ThreadId, Entity<InputState>, Subscription)>,
     /// The one whose ··· menu is open.
@@ -268,6 +283,7 @@ impl ThreadsView {
             words: HashMap::new(),
             chat: None,
             shows_done: false,
+            is_held: false,
             renaming: None,
             menu: None,
             _store: watch,
@@ -311,9 +327,22 @@ impl ThreadsView {
     }
 
     fn list(&mut self, cx: &mut Context<Self>) {
+        let held = self.is_held.then(|| {
+            let ids = self.rows.iter().filter_map(|row| match row {
+                Row::Thread(line) => Some(line.id.clone()),
+                _ => None,
+            });
+            ids.enumerate().map(|(ix, id)| (id, ix)).collect()
+        });
         let store = self.store.read(cx);
         let threads = (store.workspace.threads.iter()).filter(|t| t.project_id == self.project);
-        let rows = rows(threads, &store.unread, &self.words, self.shows_done);
+        let rows = rows(
+            threads,
+            &store.unread,
+            &self.words,
+            self.shows_done,
+            held.as_ref(),
+        );
         if rows != self.rows {
             self.sizes = Rc::new(rows.iter().map(|r| size(px(0.), px(r.height()))).collect());
             self.rows = rows;
@@ -436,7 +465,13 @@ impl ThreadsView {
         };
         let asks = line.group == Group::NeedsYou;
         let status = (!line.status.is_empty()).then(|| {
-            div()
+            let status = div();
+            #[cfg(all(test, feature = "test-support"))]
+            let status = {
+                let words = line.status.clone();
+                status.debug_selector(move || format!("status {words}"))
+            };
+            status
                 .truncate()
                 .text_sm()
                 .text_color(if asks { p.red } else { p.muted_foreground })
@@ -559,7 +594,7 @@ impl ThreadsView {
             resolve.debug_selector(move || format!("resolve {title}"))
         };
         // A draft is written, or thrown away; there is nothing to be done with.
-        let can_resolve = is_done || line.status != "Draft";
+        let can_resolve = is_done || !line.is_draft;
         div()
             .relative()
             .flex_none()
@@ -602,7 +637,15 @@ impl ThreadsView {
 impl Render for ThreadsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
-        let list = div().size_full().px(px(11.)).bg(p.background);
+        let list = div()
+            .id("project-threads-list")
+            .size_full()
+            .px(px(11.))
+            .bg(p.background)
+            .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
+                this.is_held = *is_over;
+                this.list(cx);
+            }));
         if self.rows.is_empty() {
             return list;
         }
@@ -677,7 +720,7 @@ mod tests {
                 said: None,
             },
         )]);
-        let list = |shows_done| said(&rows(threads.iter(), &unread, &words, shows_done));
+        let list = |shows_done| said(&rows(threads.iter(), &unread, &words, shows_done, None));
         let folded = [
             "# Needs you",
             "broke: Stopped with an error",
@@ -699,13 +742,19 @@ mod tests {
     #[test]
     fn done_threads_show_when_there_are_no_others() {
         let threads = [thread("a", done())];
-        let list = rows(threads.iter(), &HashSet::new(), &HashMap::new(), false);
+        let list = rows(
+            threads.iter(),
+            &HashSet::new(),
+            &HashMap::new(),
+            false,
+            None,
+        );
         assert_eq!(said(&list), ["1 done", "a: "]);
     }
 
     #[test]
     fn a_thread_that_goes_on_by_itself_needs_nobody() {
-        let of = |more| Group::of(&thread("a", more), false);
+        let of = |more| Group::of(&thread("a", more), false, None);
         let stopped = json!({"status": "error", "limit": {}});
         assert_eq!(of(stopped), Group::NeedsYou);
         let goes_on = json!({"status": "error", "limit": {"resume": true}});
@@ -717,14 +766,59 @@ mod tests {
     fn a_resolved_thread_that_asks_still_needs_the_person() {
         let mut asks = done();
         asks["status"] = json!("waiting_approval");
-        assert_eq!(Group::of(&thread("a", asks), true), Group::NeedsYou);
+        assert_eq!(Group::of(&thread("a", asks), true, None), Group::NeedsYou);
+    }
+
+    #[test]
+    fn a_thread_with_an_open_card_needs_the_person_while_it_works_and_when_it_is_done() {
+        let asks = Word {
+            wants: Some("Has a question"),
+            said: None,
+        };
+        for more in [json!({"status": "running"}), done(), json!({})] {
+            assert_eq!(
+                Group::of(&thread("a", more), false, Some(&asks)),
+                Group::NeedsYou
+            );
+        }
+        let said = Word::default();
+        let works = thread("a", json!({"status": "running"}));
+        assert_eq!(Group::of(&works, false, Some(&said)), Group::Working);
+    }
+
+    #[test]
+    fn no_thread_passes_another_under_the_pointer() {
+        let threads = [
+            thread("a", json!({"updated_at_ms": 1})),
+            thread("b", json!({"updated_at_ms": 2})),
+            thread("new", json!({"updated_at_ms": 3})),
+        ];
+        let held = ["a", "b"].map(|id| ThreadId::from(id.to_owned()));
+        let held: HashMap<_, _> = held.into_iter().zip(0..).collect();
+        let list = |held| {
+            said(&rows(
+                threads.iter(),
+                &HashSet::new(),
+                &HashMap::new(),
+                false,
+                held,
+            ))
+        };
+        assert_eq!(list(None), ["# Idle", "new: ", "b: ", "a: "]);
+        assert_eq!(list(Some(&held)), ["# Idle", "a: ", "b: ", "new: "]);
     }
 
     #[test]
     fn an_agents_words_stay_on_their_line() {
         let more = json!({"title": "A\u{202e}\nb", "waiting_on": ["one\ntwo"]});
         let threads = [thread("a", more)];
-        let list = rows(threads.iter(), &HashSet::new(), &HashMap::new(), false);
+        let list = rows(
+            threads.iter(),
+            &HashSet::new(),
+            &HashMap::new(),
+            false,
+            None,
+        );
         let Row::Thread(line) = &list[1] else {
             panic!("a thread");
         };

@@ -91,6 +91,7 @@ fn id(chat: &str) -> ThreadId {
 
 impl<'a> Shown<'a> {
     fn new(cx: &'a mut TestAppContext) -> Self {
+        built::clear();
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::new(home.path());
         let runtime = tokio::runtime::Runtime::new().unwrap();

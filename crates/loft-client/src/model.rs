@@ -211,11 +211,16 @@ impl ThreadModel {
     }
 
     fn upsert_item(&mut self, item: Item) {
+        let first = self.first_ordinal();
         match self.items.iter_mut().find(|i| i.id == item.id) {
             Some(existing) => {
                 // Keep locally streamed text if the event snapshot is older.
                 *existing = item;
             }
+            // It comes with its page. Here it would say that all after it is here too.
+            None if self.older
+                && item.parent_id.is_none()
+                && first.is_some_and(|at| item.ordinal < at) => {}
             None => {
                 let pos = self.items.partition_point(|i| i.ordinal <= item.ordinal);
                 self.items.insert(pos, item);
@@ -412,6 +417,28 @@ mod tests {
         assert_eq!(m.items[1].id, id);
         assert!(matches!(&m.items[1].body, ItemBody::AssistantMessage { text } if text == "now"));
         assert_eq!(m.first_ordinal(), Some(3));
+    }
+
+    #[test]
+    fn an_item_of_a_page_that_isnt_here_waits_for_its_page() {
+        let (mut m, id) = model_with_item("hello");
+        let mut item = m.items[0].clone();
+        assert_eq!(item.id, id);
+        m.items[0].ordinal = 10;
+        m.older = true;
+        let mut hears = |m: &mut ThreadModel, name: &str, ordinal: u64| {
+            item.id = loft_protocol::ItemId(name.into());
+            item.ordinal = ordinal;
+            m.upsert_item(item.clone());
+        };
+        hears(&mut m, "above", 5);
+        hears(&mut m, "below", 11);
+        let ids = |m: &ThreadModel| m.items.iter().map(|i| i.ordinal).collect::<Vec<_>>();
+        assert_eq!(ids(&m), [10, 11]);
+        // Nothing is missing any more.
+        m.older = false;
+        hears(&mut m, "above", 5);
+        assert_eq!(ids(&m), [5, 10, 11]);
     }
 
     #[test]

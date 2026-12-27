@@ -24,6 +24,8 @@ pub(crate) struct Sides {
     unasked: bool,
     /// The window has no room for both.
     pub cramped: bool,
+    /// The page that shows is of another kind than the one before.
+    pub turned: bool,
 }
 
 impl Default for Sides {
@@ -40,6 +42,7 @@ impl Default for Sides {
             other: side(true),
             unasked: false,
             cramped: false,
+            turned: false,
         }
     }
 }
@@ -55,18 +58,28 @@ impl Sides {
             std::mem::swap(&mut self.open, &mut self.other.open);
             std::mem::swap(&mut self.width, &mut self.other.width);
             self.unasked = project;
+            self.turned = true;
         }
     }
 }
 
 impl WorkspaceView {
     /// The panel is that of the page that shows.
-    pub(crate) fn sync_sides(&mut self, cx: &Context<Self>) {
+    pub(crate) fn sync_sides(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
-        // (With nothing open, as it was.)
-        if store.selected.is_some() {
-            let on_project = store.project_shown().is_some();
+        // With nothing open it stays as it was, and with several chats side by side too: a press into another of them moves nothing.
+        if store.selected.is_none() || store.panes().len() > 1 {
+            return;
+        }
+        let on_project = store.project_shown().is_some();
+        if on_project != self.sides.on_project {
             self.sides.turn_to(on_project);
+            // It never comes over the whole page by itself.
+            self.panel.update(cx, |panel, cx| {
+                if panel.maximized {
+                    panel.set_maximized(false, cx);
+                }
+            });
         }
     }
 

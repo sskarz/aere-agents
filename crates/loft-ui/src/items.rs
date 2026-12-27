@@ -581,6 +581,12 @@ pub(crate) mod built {
         static SENT: RefCell<Vec<loft_protocol::Request>> = Default::default();
     }
 
+    /// What earlier tests on this thread left.
+    pub(crate) fn clear() {
+        BUILT.take();
+        SENT.take();
+    }
+
     /// The engine was asked for this, or would have been.
     pub(crate) fn send(request: &loft_protocol::Request) {
         SENT.with_borrow_mut(|sent| sent.push(request.clone()));
@@ -1199,6 +1205,7 @@ fn render_news(
     let who = Who {
         name: format!("{title}:").into(),
         opens: sender.map(|t| t.id.clone()),
+        cwd: sender.map(|t| t.cwd.clone()),
     };
     news_line(thread, store, state, model, item, who, text, p)
 }
@@ -1209,6 +1216,8 @@ pub(crate) struct Who {
     pub name: SharedString,
     /// The thread a press on the name shows.
     pub opens: Option<loft_protocol::ThreadId>,
+    /// Where it works: the files it names are there.
+    pub cwd: Option<String>,
 }
 
 /// The name that news begin with.
@@ -1247,6 +1256,10 @@ pub(crate) fn news_line(
     text: &str,
     p: &Palette,
 ) -> AnyElement {
+    let (cwd, id) = match (&who.cwd, &who.opens) {
+        (Some(cwd), Some(id)) => (cwd.clone(), id.clone()),
+        _ => (model.thread.cwd.clone(), model.thread.id.clone()),
+    };
     let name = news_name(who, item, store, p)
         .flex_none()
         .max_w(relative(0.4));
@@ -1286,7 +1299,6 @@ pub(crate) fn news_line(
             )
             .selectable(true),
         };
-        let (cwd, id) = (model.thread.cwd.clone(), model.thread.id.clone());
         words
             .child(reply_text_view(view, cwd, Some(id)))
             .when(is_long, |d| {
@@ -3668,7 +3680,10 @@ pub(crate) fn approval_card(
         };
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| format!("{decision:?}"));
-        buttons = buttons.child(button.on_click(move |_, _, cx| {
+        buttons = buttons.child(button.on_click(move |e, _, cx| {
+            if crate::just_came::ignores(&store, &request_id, e, cx) {
+                return;
+            }
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
             store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
         }));
