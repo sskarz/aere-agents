@@ -715,7 +715,11 @@ fn a_skipped_question_keeps_only_its_own_chat_busy() {
         for number in 0..63 {
             desk.ask_person(chat, &format!("q{number}"));
         }
+        for number in 0..62 {
+            desk.settled(chat, &format!("q{number}"), Settled::Skipped);
+        }
         desk.report(1, "one");
+        desk.end(1, TurnEnd::Finished);
         desk.after(20);
         assert_eq!(!desk.told.is_empty(), is_told);
         desk.hear(Event::CoordinatorFree);
