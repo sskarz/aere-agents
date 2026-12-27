@@ -17,6 +17,7 @@ publish = false
 # internal: crates named loft-* came from agentloft (Apache-2.0, README.md), those named aere-* are ours (GPL-3.0)
 aere-secure = { path = "crates/aere-secure" }
 aere-artifacts = { path = "crates/aere-artifacts" }
+aere-tools = { path = "crates/aere-tools" }
 aere-wire = { path = "crates/aere-wire" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
@@ -60,6 +61,8 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+unicode-normalization = "0.1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 unicode-segmentation = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.9"
@@ -128,6 +131,7 @@ opt-level = 3
 [profile.dev.package.aere-wire]
 opt-level = 1
 [profile.dev.package.aere-artifacts]
+[profile.dev.package.aere-tools]
 opt-level = 1
 
 # Build scripts, proc macros and the crates they are made of get the same

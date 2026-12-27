@@ -58,7 +58,7 @@ The names, inputs and words of the tools Aere gives an agent.
 - **Spec:** `Agents/Projects/ProjectMCPTools` (+ `OtherProjects`), `ProjectSkill`, `Agents/Artifacts/ArtifactMCPTools`, `ArtifactSkill`, `Agents/Projects/Memory/ProjectMemoryTool`, `Agents/Pane/Earlier/EarlierChatTool`; `docs/features/context-budget.md`; the recorded lists in `tools/context-budget/fixtures`; `ArtifactToolsUnitTests`, `ContextBudgetUnitTests`.
 - **Does:** the list for a coordinator, a thread and a chat outside projects; a call read into a typed Rust value with every limit checked, or a refusal in words an agent can act on; the words of each answer; the skill's text. Not the browser tools (agentloft has its own).
 - **Not:** doing what was asked. That is the engine's.
-- **Look at** `crates/loftd/src/mcp.rs` for agentloft's own tools (`spawn_thread`, `wait_for_threads` and more). Where one does the same as ours, write into this page which of the two should stay and why.
+- **Look at** `crates/loftd/src/mcp.rs` for agentloft's own tools (`spawn_thread`, `wait_for_threads` and more). Which of the two stays where one does the same as ours, and why: [`agent-tools.md`](agent-tools.md).
 - **Done when** the lists are the same bytes as the recorded ones, the same bytes on every run, within the token limits, and a random or hostile input never gets further than a refusal.
 
 ## Start when the base is on main ([pull request 1](https://github.com/sskarz/aere-agents/pull/1))

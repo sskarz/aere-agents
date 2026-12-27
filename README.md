@@ -14,7 +14,8 @@ It is being written now, in Rust, on top of [agentloft](https://github.com/agent
 | `crates/loft-*` | agentloft's background program (`loftd`, `loft-core`), its agents (`loft-harness-*`) and its app (`loft-ui`, `loft-app`) |
 | `crates/aere-wire` | What the background program and the apps say to each other |
 | `crates/aere-artifacts` | Pages, documents, diagrams and pictures that agents make: kept whole, and shown so that they reach nothing |
-| `recorded/` | Lines of that language written by today's Swift code, which the tests read and write |
+| `crates/aere-tools` | What agents can call: the names, inputs and words of the tools Aere gives them ([more](docs/agent-tools.md)) |
+| `recorded/` | Lines and lists written by today's Swift code, which the tests read and write |
 | `tools/record-lines` | How those lines were recorded |
 | `docs/rules.md` | How a change gets in |
 | `docs/pieces.md` | What is being built, piece by piece |
@@ -22,7 +23,7 @@ It is being written now, in Rust, on top of [agentloft](https://github.com/agent
 ## Build and test
 
 ```sh
-cargo test -p aere-wire        # ours
+cargo test -p 'aere-*'         # ours
 cargo test -p loftd            # the background program
 cargo build -p loft-app        # the app: needs Zig 0.17, and on Linux the libraries in .github/workflows/ci.yml
 ```
