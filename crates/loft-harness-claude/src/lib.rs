@@ -707,6 +707,51 @@ mod tests {
         );
     }
 
+    /// Claude Code as the engine starts it, with our own tools allowed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_question_of_a_running_agent_reaches_the_person() {
+        use serde_json::json;
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-claude-asks-{}", std::process::id()))
+                .unwrap();
+        let log = dir.join("answers.jsonl");
+        let _ = std::fs::remove_file(&log);
+        let tools = ["mcp__agentloft__list_threads", "Read", "Bash"];
+        let mut lines = vec![
+            json!({"type": "user", "isReplay": true, "message": {"role": "user", "content": "go"}})
+                .to_string(),
+        ];
+        lines.extend(tools.iter().map(|tool| {
+            json!({"type": "control_request", "request_id": tool, "request": {
+                "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": tool, "input": {}}})
+            .to_string()
+        }));
+        let script = loft_harness::fake::stand_in(
+            &[(r#""type":"user""#, &lines)],
+            (r#""control_response""#, tools.len()),
+            &log,
+            r#"{"type":"result","subtype":"success","is_error":false}"#,
+        );
+        let binary = dir.join("claude");
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.allowed_tools = vec!["mcp__agentloft".into()];
+        let mut session = ClaudeHarness.open_session(c).unwrap();
+        let asked = loft_harness::fake::deny_all(&mut session).await;
+        assert_eq!(asked.len(), tools.len(), "{asked:?}");
+        let answers = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(answers.lines().count(), tools.len(), "{answers}");
+        for answer in answers.lines() {
+            let answer: serde_json::Value = serde_json::from_str(answer).unwrap();
+            assert_eq!(answer["response"]["response"]["behavior"], "deny");
+        }
+        let _ = session.commands.send(SessionCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn plan_limits_probe_skips_behaviors_and_reads_rate_limits() {

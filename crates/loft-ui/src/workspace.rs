@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The main window: an integrated sidebar (search, projects → threads,
 //! status), a breadcrumb header, the conversation timeline and a floating
 //! composer.
@@ -2526,8 +2527,11 @@ impl WorkspaceView {
             && self.page_notes.get(thread_id).is_none_or(|n| n.is_empty())
             && self.doc_notes.get(thread_id).is_none_or(|n| n.is_empty())
             && self.diff_notes.get(thread_id).is_none_or(|n| n.is_empty());
-        if empty && self.open_request(cx).is_some() {
-            self.answer(loft_protocol::DecisionKind::AllowOnce, cx);
+        let asked = self
+            .selected_model(cx)
+            .is_some_and(|m| m.open_requests().next().is_some());
+        if empty && asked {
+            self.answer(loft_protocol::DecisionKind::AllowOnce, window, cx);
             return;
         }
         self.submit(thread_id, composer, window, cx, true);
@@ -3163,17 +3167,13 @@ impl WorkspaceView {
             .unwrap_or(false)
     }
 
-    /// The oldest open approval in the selected thread.
-    fn open_request(&self, cx: &gpui_kit::App) -> Option<loft_protocol::RuntimeRequest> {
+    fn selected_model<'a>(
+        &self,
+        cx: &'a gpui_kit::App,
+    ) -> Option<&'a loft_client::model::ThreadModel> {
         let store = self.store.read(cx);
-        let id = store.selected.as_ref()?;
-        let thread = store.threads.get(id)?.read(cx);
-        thread
-            .model
-            .as_ref()?
-            .open_requests()
-            .min_by_key(|r| r.opened_at_ms)
-            .cloned()
+        let thread = store.threads.get(store.selected.as_ref()?)?;
+        thread.read(cx).model.as_ref()
     }
 
     /// The forms for `thread`'s open questions and plans, made as they
@@ -3223,13 +3223,27 @@ impl WorkspaceView {
         forms
     }
 
-    fn answer(&mut self, decision: loft_protocol::DecisionKind, cx: &mut Context<Self>) {
-        let Some(req) = self.open_request(cx) else {
-            return;
-        };
-        if !req.options.contains(&decision) {
+    /// A shortcut answers the one request that is open and on the screen.
+    /// With several, it can't say which it is for: the buttons do.
+    fn answer(
+        &mut self,
+        decision: loft_protocol::DecisionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        // The card is drawn, but behind something.
+        if crate::settings::covers_the_window(cx) || window.has_active_dialog(cx) {
             return;
         }
+        let on_screen = self.store.read(cx).requests_on_screen.clone();
+        let Some(req) = self
+            .selected_model(cx)
+            .and_then(|m| m.request_for_key(&on_screen.borrow(), decision))
+            .cloned()
+        else {
+            return;
+        };
         // Questions and plans answer through their form (the answers, the
         // feedback typed).
         if let Some(form) = self.ask_forms.get(&req.id).cloned() {
@@ -5628,11 +5642,11 @@ impl WorkspaceView {
             !running && suggestion(&model.thread).is_some() && composer.read(cx).value().is_empty();
         // Open approvals whose card isn't on screen (a background subagent's
         // step, or a step inside folded work) are pinned above the composer.
+        // Only these two kinds of rows draw one.
         let shown_items: std::collections::HashSet<usize> = state
             .rows
             .iter()
             .flat_map(|r| match r {
-                crate::store::Row::Item(i) => vec![*i],
                 crate::store::Row::ToolGroup { members } => members.clone(),
                 crate::store::Row::WorkStep {
                     reasoning, tools, ..
@@ -5683,10 +5697,12 @@ impl WorkspaceView {
                     }))
                     .child(crate::items::approval_card(
                         req,
+                        model.only_open_request().is_some(),
                         &self.store,
                         p,
                         &model.thread.cwd,
                         &model.thread.harness,
+                        cx,
                     ))
                     .into_any_element()
             })
@@ -7109,6 +7125,8 @@ fn on_screen(window: &Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
+        // The cards this frame draws say so again.
+        self.store.read(cx).requests_on_screen.borrow_mut().clear();
         let p = Palette::of(cx);
         if std::mem::take(&mut self.pending_add_project) {
             cx.defer_in(window, |this, window, cx| {
@@ -7349,14 +7367,14 @@ impl Render for WorkspaceView {
                 this.sidebar_open = true;
                 this.search.update(cx, |s, cx| s.focus(window, cx));
             }))
-            .on_action(cx.listener(|this, _: &ApproveOnce, _, cx| {
-                this.answer(loft_protocol::DecisionKind::AllowOnce, cx)
+            .on_action(cx.listener(|this, _: &ApproveOnce, window, cx| {
+                this.answer(loft_protocol::DecisionKind::AllowOnce, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ApproveSession, _, cx| {
-                this.answer(loft_protocol::DecisionKind::AllowSession, cx)
+            .on_action(cx.listener(|this, _: &ApproveSession, window, cx| {
+                this.answer(loft_protocol::DecisionKind::AllowSession, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &DenyRequest, _, cx| {
-                this.answer(loft_protocol::DecisionKind::Deny, cx)
+            .on_action(cx.listener(|this, _: &DenyRequest, window, cx| {
+                this.answer(loft_protocol::DecisionKind::Deny, window, cx)
             }))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
                 this.panel_open = !this.panel_open;
