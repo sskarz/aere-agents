@@ -572,12 +572,19 @@ impl Notes {
         becomes_rule: bool,
         save: &mut Save<'_>,
     ) -> Result<bool, Refusal> {
-        let Ok((index_file, index)) = self.index(listing) else {
-            return Ok(false);
+        // What the index says of the note now would stand beside a rule, and only the person could take it out.
+        let must = becomes_rule && !save.by.is_person();
+        let (index_file, index) = match self.index(listing) {
+            Err(refusal) if must => return Err(refusal),
+            Err(_) => return Ok(false),
+            Ok(found) => found,
         };
         let was = plain(index.as_deref().unwrap_or_default());
-        match following(index.as_deref(), file, old, new, becomes_rule) {
-            Some(updated) if check_index(&updated, Some(&was)).is_ok() => {
+        let Some(updated) = following(index.as_deref(), file, old, new, becomes_rule) else {
+            return Ok(false);
+        };
+        match check_index(&updated, Some(&was)) {
+            Ok(()) => {
                 if !save.by.is_person() {
                     // As it was before this save: the note itself may become a rule with it.
                     let meta = self.folder.meta()?;
@@ -586,7 +593,8 @@ impl Notes {
                 save.put(index_file, index.as_deref(), &updated, false);
                 Ok(true)
             }
-            _ => Ok(false),
+            Err(refusal) if must => Err(refusal),
+            Err(_) => Ok(false),
         }
     }
 

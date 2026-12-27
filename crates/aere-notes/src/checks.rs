@@ -308,7 +308,7 @@ pub fn claims_rule(text: &str) -> bool {
 
 pub(crate) fn rule_refusal() -> Refusal {
     Refusal::new(format!(
-        "Only the person makes rules. A note with type: rule needs source: with the person's exact words from their chats here (one or more whole sentences, with the lines above them that they belong to, as they wrote them, at least {MIN_QUOTE_CHARACTERS} characters, and no question), and the note's text must be those words (at most a label like \"Rule: \" before them); otherwise save it as an ordinary note, without type: rule."
+        "Only the person makes rules. A note with type: rule needs source: with the person's exact words from their chats here (one or more whole sentences as they wrote them, at least {MIN_QUOTE_CHARACTERS} characters, no question; after a heading, a list, a colon or a line without a full stop, quote from the start of their message or ask them to say it in a message of its own), and the note's text must be those words (at most a label like \"Rule: \" before them); otherwise save it as an ordinary note, without type: rule."
     ))
 }
 
@@ -326,100 +326,121 @@ pub(crate) fn plain_quote(text: &str) -> String {
 /// A sentence of the person's, or a line without an end.
 struct Sentence<'a> {
     text: &'a str,
-    /// It may say something else by itself: an entry of a list, what comes after a colon, or a line that goes on with the one above.
+    /// Something before it in the message may turn what it says.
     leans_on_others: bool,
-    /// What comes before it isn't whole without it.
+    /// What comes right before it isn't whole without it.
     goes_on: bool,
     is_question: bool,
 }
 
-/// Where in doubt, a sentence is longer or leans on others: then a rule is refused, not bent.
+/// By itself, a sentence says what the person meant only when everything before it in the message is whole sentences too. After
+/// a heading, a colon, a list, code, an open quote or a line without an end it may say the opposite ("Never do these"), and nobody
+/// can tell where that ends. So from there on nothing counts by itself. Only the entries of a list that the message begins with
+/// do. In doubt a rule is refused, not bent: the person can always say it in a message of its own.
 fn sentences(said: &str) -> Vec<Sentence<'_>> {
     static END: LazyLock<Regex> =
         LazyLock::new(|| pattern(r#"[.!?…]+["'”’)*_`]*\s+|[。！？]+["'”’」)*_`]*\s*"#));
-    static ENTRY: LazyLock<Regex> =
-        LazyLock::new(|| pattern(r"^\s*(?:[-*+•–]|(?:[0-9]{1,3}|[A-Za-z]|[ivxIVX]{1,4})[.)])\s+"));
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"^\s*(?:[-*+•–—◦▪‣·]|\(?(?:[0-9]{1,3}|[A-Za-z]|[ivxIVX]{1,4})[.)])\s+")
+    });
     static SHORT: LazyLock<Regex> = LazyLock::new(|| {
         pattern(
-            r"(?i)(?:\b\w|\b(?:etc|vs|dr|mr|mrs|ms|st|no|nr|approx|incl|excl|esp|cf|ca|min|max))\.\s+$",
+            r"(?i)(?:\b\w|\b(?:etc|vs|dr|mr|mrs|ms|st|no|nr|approx|incl|excl|esp|cf|ca|min|max))\.$",
         )
     });
-    static COLON: LazyLock<Regex> = LazyLock::new(|| pattern(r#":["'”’)*_`]*(?:\s|$)|："#));
-    const AROUND: [char; 9] = ['"', '\'', '”', '’', '」', ')', '*', '_', '`'];
+    // Not `10:30` and not `:)`.
+    static COLON: LazyLock<Regex> = LazyLock::new(|| pattern(r#":["'”’*_`]*(?:\s|$)|："#));
+    const AROUND: [char; 10] = ['"', '\'', '”', '’', '」', ')', '*', '_', '`', '»'];
     // Not `;`, which Greek has for it too: most write it for something else.
     const OTHER_QUESTIONS: [char; 9] = ['؟', '\u{37E}', '՞', '⸮', '❓', '❔', '⁇', '⁈', '⁉'];
-    let mut sentences = Vec::new();
-    // Whether a line that isn't an entry came before, wherever.
-    let mut is_under_a_line = false;
-    // The same for the entry that this line may be a part of.
-    let mut is_entry_under = false;
-    let mut is_after_entry = false;
-    // Whether the line above has no end.
+    let is_open = |text: &str| {
+        let text = text.trim_end().trim_end_matches(AROUND);
+        text.ends_with("..") || text.ends_with('…')
+    };
+    let mut sentences: Vec<Sentence<'_>> = Vec::new();
+    let mut leans = false;
+    // How far in the entries are, while there is nothing else.
+    let mut only_list = None;
+    let mut last_entry = None;
     let mut goes_on = false;
-    // After a colon, up to an empty line. `Some(false)`: nothing came after it yet.
-    let mut colon = None;
+    let mut ends_in_colon = false;
+    let (mut quotes, mut brackets) = (0_usize, 0_usize);
     for line in said.lines() {
         if line.trim().is_empty() {
-            colon = colon.filter(|is_used| !is_used);
-            goes_on = colon.is_some();
-            is_entry_under = false;
+            goes_on = ends_in_colon;
             continue;
         }
+        let start_of_line = line.trim_start();
+        let depth = line.len() - start_of_line.len();
         let entry = ENTRY.find(line);
-        let is_more = goes_on && !(entry.is_some() && is_after_entry);
-        if entry.is_some() {
-            is_entry_under = is_under_a_line;
+        let is_more = match (entry, last_entry) {
+            // One below another isn't about it, unless it stands further in.
+            (Some(_), Some(last)) => depth > last,
+            (Some(_), None) => !sentences.is_empty(),
+            (None, _) => goes_on,
+        };
+        let is_first_line = sentences.is_empty();
+        if entry.is_some() && (is_first_line || only_list == Some(depth)) {
+            only_list = Some(depth);
+            leans = false;
+        } else if entry.is_some() {
+            leans = true;
         } else {
-            is_under_a_line = true;
+            // What goes on below an entry, or comes after the list, isn't one.
+            leans |= only_list.take().is_some();
         }
-        is_after_entry = entry.is_some();
-        colon = colon.map(|_| true);
+        // The words of others, and what isn't words.
+        leans |= ["```", "~~~", ">", "|"]
+            .iter()
+            .any(|mark| start_of_line.starts_with(mark));
+        leans |= start_of_line.starts_with('#') && !is_first_line;
         // The mark of an entry that stands for itself isn't part of what it says.
-        let line = match entry {
-            Some(mark) if !is_entry_under && colon.is_none() => &line[mark.end()..],
+        let text = match entry {
+            Some(mark) if !leans => &line[mark.end()..],
             _ => line,
         };
-        let is_open = |text: &str| {
-            let text = text.trim_end().trim_end_matches(AROUND);
-            text.ends_with("..") || text.ends_with('…')
-        };
-        let ends = END
-            .find_iter(line)
-            .map(|end| end.end())
-            .filter(|end| !SHORT.is_match(&line[..*end]))
-            // "Push it... but only on Mondays"
-            .filter(|end| !is_open(&line[..*end]) || line[*end..].starts_with(char::is_uppercase));
+        let ends = END.find_iter(text).map(|end| end.end()).filter(|end| {
+            let before = text[..*end].trim_end();
+            // The longest of them is shorter than this.
+            !SHORT.is_match(&before[before.floor_char_boundary(before.len().saturating_sub(16))..])
+        });
         let mut start = 0;
-        for end in ends.chain(iter::once(line.len())) {
-            let (before, text) = (&line[..start], line[start..end].trim());
-            let is_first = start == 0;
+        let mut is_more = is_more;
+        for end in ends.chain(iter::once(text.len())) {
+            let sentence = text[start..end].trim();
             start = end;
-            if plain_quote(text).is_empty() {
-                continue;
+            let is_inside = quotes % 2 == 1 || brackets > 0;
+            for c in sentence.chars() {
+                match c {
+                    '"' => quotes += 1,
+                    '“' | '„' | '«' | '「' | '『' | '(' => brackets += 1,
+                    '”' | '»' | '」' | '』' | ')' => brackets = brackets.saturating_sub(1),
+                    _ => {}
+                }
             }
-            let count = |mark: char| before.matches(mark).count();
-            let is_inside =
-                count('"') % 2 == 1 || count('“') > count('”') || count('(') > count(')');
-            let after = text.trim_end_matches(|c: char| !c.is_alphanumeric());
-            sentences.push(Sentence {
-                text,
-                leans_on_others: is_entry_under
-                    || colon.is_some()
-                    || is_first && is_more
-                    || is_inside,
-                goes_on: is_first && is_more,
-                is_question: text[after.len()..].contains(['?', '？'])
-                    || text.contains(OTHER_QUESTIONS),
-            });
-            if COLON.is_match(text) {
-                colon = Some(true);
+            if !plain_quote(sentence).is_empty() {
+                let after = sentence.trim_end_matches(|c: char| !c.is_alphanumeric());
+                sentences.push(Sentence {
+                    text: sentence,
+                    leans_on_others: leans || is_inside,
+                    goes_on: is_more,
+                    is_question: sentence[after.len()..].contains(['?', '？'])
+                        || sentence.contains(OTHER_QUESTIONS),
+                });
             }
+            // "Push it... but only on Mondays"
+            is_more = is_open(sentence);
+            leans |= is_more || COLON.is_match(sentence);
         }
         let end = line.trim_end().trim_end_matches(AROUND);
-        if end.ends_with([':', '：']) {
-            colon = Some(false);
-        }
+        ends_in_colon = end.ends_with([':', '：']);
         goes_on = is_open(end) || !end.ends_with(['.', '!', '?', '。', '！', '？']);
+        // The entries of one list have no ends.
+        leans |= goes_on && entry.is_none() || start_of_line.starts_with('#');
+        if leans {
+            only_list = None;
+        }
+        last_entry = entry.map(|_| depth);
     }
     sentences
 }

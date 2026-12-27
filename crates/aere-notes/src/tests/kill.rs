@@ -403,11 +403,13 @@ fn undo_that_ends_at_any_step(then: Then) {
     run_tidy(&first).unwrap();
     let tidied = State::of(&first);
     let (mut before, mut done) = (0, 0);
+    let mut is_half_gone = false;
     for steps in 0.. {
         let lab = first.copy();
         let now = lab.now();
         let (_, has_failed) = after(steps, then, || tidy(&lab).undo(now).is_ok());
         let state = State::of(&lab);
+        is_half_gone |= tidy_folder(&lab).join("snapshots/gone").exists();
         if state == tidied {
             before += 1;
             if then == Then::Fine {
@@ -428,6 +430,8 @@ fn undo_that_ends_at_any_step(then: Then) {
         }
     }
     assert!(before > 3 && done > 1, "{before} before, {done} done");
+    // It goes under another name: half of a set would pass for a whole one.
+    assert!(is_half_gone || then == Then::Full);
 }
 
 #[test]

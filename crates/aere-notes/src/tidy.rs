@@ -253,7 +253,7 @@ impl Tidy {
         // Under another name first: half of a set would pass for a whole one.
         let folder = self.own.join("snapshots");
         let gone = folder.join("gone");
-        file::remove_folder(&gone)?;
+        file::clear(&gone)?;
         file::rename(&folder.join(name), &gone)?;
         file::remember(&folder);
         // What stays of it goes with the next one.
@@ -291,7 +291,9 @@ impl Tidy {
                 }
             })?;
         }
-        Ok(self.drop_snapshot(name)?)
+        // It is done, whether or not the set can go.
+        let _ = self.drop_snapshot(name);
+        Ok(())
     }
 
     /// Takes the last tidy back. The next one waits for new chats, and its agent should be told what was undone.

@@ -568,4 +568,8 @@ fn a_set_is_whole_or_not_there() {
         assert!(left.iter().any(|set| &set.name == real), "{real}");
     }
     assert!(!sets.join("gone").exists());
+    // Whatever is there by that name.
+    std::fs::write(sets.join("gone"), "").unwrap();
+    tidy(&lab).put_back(&last, lab.now()).unwrap();
+    assert!(!sets.join(&last).exists() && !sets.join("gone").exists());
 }

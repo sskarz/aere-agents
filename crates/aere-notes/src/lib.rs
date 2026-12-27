@@ -24,8 +24,8 @@
 //!   both at the same folder.
 //! - **No way out of the folder.** A name is one file right in it. A link, a device or a pipe is never opened, and a folder
 //!   that is a link isn't used.
-//! - **Agents never change a rule** of the person's, and make one only out of whole sentences the person wrote. Everything in it
-//!   but the file's name is those words.
+//! - **Agents never change a rule** of the person's, and make one only out of whole sentences the person wrote, with nothing before
+//!   them in the message that could turn what they say. Everything in it but the file's name is those words.
 //!
 //! # What the caller has to do
 //!

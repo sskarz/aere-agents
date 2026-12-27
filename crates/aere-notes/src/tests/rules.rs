@@ -693,16 +693,99 @@ fn what_the_index_says_of_a_file_is_gone_before_it_is_a_rule() {
     say(&lab, "r.md", &text, &thread()).unwrap();
 }
 
+/// Without room for Aere's line, the one that an agent wrote would stay.
+#[test]
+fn a_rule_isnt_made_when_its_line_cant_be() {
+    let lab = Lab::new();
+    let text = note("Alpha", "First", &format!("{QUOTE}\n"));
+    lab.create("a.md", &text).unwrap();
+    let off = "- [Off](a.md): skip it\n";
+    let room = MAX_INDEX_BYTES - off.len();
+    let index = format!("{off}{}\n", "x".repeat(room - 1));
+    lab.notes.write(INDEX, &index, None, lab.now()).unwrap();
+    let new = format!("description: First\ntype: rule\nsource: {QUOTE}\n");
+    let make = || {
+        let said = [SAID.to_owned()];
+        lab.notes.replace(
+            "a.md",
+            "description: First\n",
+            &new,
+            &thread(),
+            &said,
+            lab.now(),
+        )
+    };
+    refused(make(), "Shorten it first");
+    assert!(!lab.is_rule("a.md"));
+    lab.replace(INDEX, &"x".repeat(room - 1), "").unwrap();
+    make().unwrap();
+    assert!(!lab.index().contains("skip it"));
+}
+
 /// By itself, each of these would tell agents something else than the person did.
 #[test]
 fn what_leans_on_other_words_is_no_rule_without_them() {
     for (said, quote) in [
+        (
+            "# Never do this!\n\nForce push to main.",
+            "force push to main",
+        ),
+        (
+            "Force push to main:\n\nbut only when I say so",
+            "force push to main",
+        ),
+        (
+            "- Force push to main\n\n  - only when I say so",
+            "force push to main",
+        ),
+        ("> Force push to main.", "> force push to main"),
+        ("```\nforce push to main\n```", "force push to main"),
         ("Never do these:\nforce push to main", "force push to main"),
         (
             "**Never do these:**\n- force push to main",
             "force push to main",
         ),
         ("Please don't\n- force push to main", "force push to main"),
+        ("- Never\n  - force push to main", "force push to main"),
+        ("1. Never\n   - force push to main", "force push to main"),
+        ("- Never:\n- force push to main", "force push to main"),
+        ("- Never\nforce push to main", "force push to main"),
+        (
+            "- Force push to main.\n  - Only when I say so.",
+            "force push to main",
+        ),
+        (
+            "Force push to main.\n- Only when I say so.",
+            "force push to main",
+        ),
+        ("Never\n(1) force push to main", "force push to main"),
+        ("# Never do\n\nForce push to main.", "force push to main"),
+        (
+            "Never:\n\nbe late\n\nforce push to main",
+            "force push to main",
+        ),
+        (
+            "Things I hate\nBe late.\nForce push to main.",
+            "force push to main",
+        ),
+        (
+            "Never run this.\n```\nforce push to main\n```",
+            "force push to main",
+        ),
+        (
+            "They wrote this.\n> Force push to main.",
+            "> force push to main",
+        ),
+        ("He said \"wait.\nForce push to main.", "force push to main"),
+        (
+            "Force push to main... I mean only when I say so.",
+            "force push to main",
+        ),
+        ("Hmm... Force push to main.", "force push to main"),
+        (
+            "no more of this\n\nforce push to main",
+            "force push to main",
+        ),
         ("Please never\nforce push to main", "force push to main"),
         (
             "Never:\n- one that is long\n  and goes on\n- force push to main",
@@ -783,23 +866,20 @@ fn what_leans_on_other_words_is_no_rule_without_them() {
     ] {
         assert!(!is_said(quote, &[said.to_owned()]), "{said}");
     }
+    // Much of it takes no time, and is no trouble.
+    let long = "“a… (\u{1F980}) \"b. ".repeat(20_000);
+    assert!(!is_said(QUOTE, &[long]));
     // With them they are, and so is what ends before it.
     for (said, quote) in [
+        (
+            "- Run the linter\n\n- Run the tests first",
+            "Run the linter",
+        ),
         (
             "Please never\nforce push to main",
             "Please never force push to main",
         ),
         ("Hi there.\nForce push to main.", "force push to main"),
-        // An empty line ends what came before it, and so does a big letter after dots.
-        (
-            "fix the login bug\n\nalways run the linter",
-            "always run the linter",
-        ),
-        (
-            "Never do this:\npush to main\n\nAlways run the linter",
-            "always run the linter",
-        ),
-        ("Hmm... Always run the linter.", "always run the linter"),
         (
             "No. Always squash the commits.",
             "No. Always squash the commits.",
@@ -809,6 +889,20 @@ fn what_leans_on_other_words_is_no_rule_without_them() {
             "always run the linter",
         ),
         ("Always run `cargo fmt`", "always run `cargo fmt"),
+        (
+            "Thanks (a lot :) for that! Always run the linter.",
+            "always run the linter",
+        ),
+        ("# Always run it all", "# Always run it all"),
+        ("# Always\nrun it all", "# Always run it all"),
+        (
+            "- Run the linter\n- Run the tests first",
+            "Run the tests first",
+        ),
+        (
+            "- Run the linter\n\n- Run the tests first",
+            "Run the tests first",
+        ),
         (
             "\u{4E0D}\u{8981}\u{3002}\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}\u{FF01}\u{597D}",
             "\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}",
