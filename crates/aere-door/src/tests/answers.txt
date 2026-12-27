@@ -28,8 +28,8 @@ alerts: p14: That machine can’t send alerts yet. // Ours: no alerts yet (as on
 alerts: p14 done // Mac: RemoteHostAlerts.swift, set
 tryAlert: p15: That machine can’t send alerts yet. // Ours: no alerts yet (as on a Mac without iCloud, in other words)
 usage: // Mac: RemoteHostConnection.swift, take .usage: what is new comes by itself
-notes: notes false // Ours: no notes until piece 12, said as the Mac says that they are off
-note: p16 note false // Mac: RemoteHostConnection.swift, take .note, of a note that isn't there
+notes: notes true // Mac: RemoteHostConnection.swift, take .notes
+note: p16 note false // Mac: RemoteHostNotes.swift, text, of what isn't open there
 offersBrowser: // Mac: RemoteHostConnection.swift, take .offersBrowser, from a phone
 browseWaits: // Mac: RemoteHostConnection.swift, take .browseWaits, from a phone
 browsed: // Mac: RemoteHostConnection.swift, take .browsed, from a phone
@@ -65,8 +65,8 @@ port: // Mac: RemoteHostConnection.swift, take .port, from a phone
 port: // Mac: RemoteHostConnection.swift, take .port, from a phone
 port: // Mac: RemoteHostConnection.swift, take .port, from a phone
 port: // Mac: RemoteHostConnection.swift, take .port, from a phone
-changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
-changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
-changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
-changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
-changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
+changeNote: p23: What it belongs to isn’t open on that machine any more. // Mac: RemoteHostNotes.swift, save, of what isn't open there
+changeNote: p23: What it belongs to isn’t open on that machine any more. // Mac: RemoteHostNotes.swift, save, of what isn't open there
+changeNote: p23 done // Mac: RemoteHostNotes.swift, change .delete, of a note that isn't there
+changeNote: p23: That note isn’t there any more. // Mac: RemoteHostNotes.swift, change .putBack, of what isn't open there
+changeNote: p23 done // Mac: RemoteHostNotes.swift, change .remember

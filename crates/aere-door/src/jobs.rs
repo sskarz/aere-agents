@@ -2,9 +2,9 @@
 //! What a device asked for, told to the engine step by step. Each answers `None` when it is done, or why it wasn't, in words for the
 //! person who is somewhere else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use aere_secure::Now;
@@ -337,6 +337,26 @@ pub(crate) struct Start {
     pub own_copy: Option<bool>,
     pub is_phone: bool,
     pub message: Message,
+    pub begins: Begins,
+}
+
+/// The chats that are being begun. A device that waited too long for one asks again, and while the first try still goes on nothing says
+/// yet that its message is on its way.
+#[derive(Clone, Default)]
+pub(crate) struct Begins(Arc<Mutex<HashMap<ThreadId, Weak<tokio::sync::Mutex<()>>>>>);
+
+impl Begins {
+    /// Whoever holds it begins that chat, one after the other.
+    fn of(&self, chat: &ThreadId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, one| one.strong_count() > 0);
+        if let Some(one) = all.get(chat).and_then(Weak::upgrade) {
+            return one;
+        }
+        let new = Arc::default();
+        all.insert(chat.clone(), Arc::downgrade(&new));
+        new
+    }
 }
 
 pub(crate) enum Place {
@@ -383,6 +403,8 @@ impl Typed {
 }
 
 pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
+    let begins = start.begins.of(&start.id);
+    let _alone = begins.lock().await;
     if !start.message.has_all() {
         return Some(NOT_THERE.into());
     }
@@ -474,18 +496,17 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
 
 /// The device asks for a chat that is there: it didn't hear the answer, or the person wrote more meanwhile.
 async fn begun(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Problem {
-    if let Ok(Snapshot::Thread { items, queue, .. }) =
-        engine.look(Topic::Thread(thread.id.clone())).await
-    {
-        let mut said = items.iter().filter_map(|item| match &item.body {
-            ItemBody::UserMessage { text, .. } => Some(text),
-            _ => None,
-        });
-        if said.any(|text| *text == message.text)
-            || queue.iter().any(|one| one.text == message.text)
-        {
-            return None;
-        }
+    let looked = engine.look(Topic::Thread(thread.id.clone())).await;
+    let Ok(Snapshot::Thread { items, queue, .. }) = looked else {
+        // It may have been said.
+        return Some(CANT_TAKE.into());
+    };
+    let mut said = items.iter().filter_map(|item| match &item.body {
+        ItemBody::UserMessage { text, .. } => Some(text),
+        _ => None,
+    });
+    if said.any(|text| *text == message.text) || queue.iter().any(|one| one.text == message.text) {
+        return None;
     }
     send(engine, thread, message).await
 }

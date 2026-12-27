@@ -50,6 +50,9 @@ pub struct Projects {
     pub shows_media: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shows_artifacts: Option<bool>,
+    /// And is told what there is ([`crate::Event::Artifacts`]), with its versions, and changes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lists_artifacts: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub says_usage: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -373,9 +376,12 @@ pub struct Notes {
     pub is_on: bool,
     /// The profile whose chats a phone starts comes first.
     pub groups: Vec<NoteGroup>,
+    /// Each open project's own. Its chats always have them. `None`: a machine that doesn't say them to a phone yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<NoteGroup>>,
 }
 
-/// One profile's.
+/// One profile's, or one project's.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NoteGroup {
     pub id: Id,
@@ -387,6 +393,7 @@ pub struct NoteGroup {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Note {
     /// Its name in the profile's memory, "writing-style.md".
     pub file: String,
@@ -398,6 +405,9 @@ pub struct Note {
     /// In seconds since 1970.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed: Option<f64>,
+    /// The person's own rule: agents don't change it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_rule: Option<bool>,
 }
 
 /// Why a note with `was` isn't saved. The phone knows it by these words: never change them.

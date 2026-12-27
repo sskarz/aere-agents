@@ -91,8 +91,18 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `list_models` | |
 | `list_commands` | |
 | `plan_limits` | |
+| `list_notes` | A phone only, and so with all below. The index is not shown |
+| `read_note` | |
+| `save_note` | Signed as the person's. A rule stays one, and none is made there |
+| `delete_note` | It can be put back |
+| `restore_note` | |
+| `rename_artifact` | |
+| `make_artifact_latest` | As a new version |
+| `delete_artifact` | |
 
-Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting.
+Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting but one: a phone turns off and on whether chats outside projects remember.
+
+A phone also sees what agents made: those of every project, with their versions, and those that a chat it looks at has a card of. It gets their files as a view on this computer does (`crates/aere-artifacts`), never one by its path on the disk.
 
 - One that nobody allowed gets the greeting and nothing more.
 - A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own. That last one needs the port, so a page that is open, or a device that was allowed and comes without SSH.

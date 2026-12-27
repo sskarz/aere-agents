@@ -136,9 +136,13 @@ fn an_artifact_comes_back_as_it_was() {
         (updated.latest, updated.created_ms, updated.updated_ms),
         (2, NOW, NOW + 5)
     );
+    let place = Place::Project(PROJECT);
+    assert!(s.store.pictured(place).unwrap().is_empty());
     assert!(s.store.set_picture(made.id, 2, b"png").unwrap());
 
     let s = s.reopened();
+    assert_eq!(s.store.pictured(place).unwrap(), [made.id]);
+    assert!(s.store.pictured(Place::Chats).unwrap().is_empty());
     assert_eq!(s.store.look(made.id).unwrap(), Look::Here(updated.clone()));
     assert_eq!(
         s.store.list(Some(Place::Project(PROJECT))).unwrap(),

@@ -7,7 +7,8 @@
 //! machine. It turns what they say into requests, and
 //! [`Core::handle_device`] lets through only those named here: whatever the
 //! door gets wrong, a device reaches no file, no terminal, no setting and no
-//! browser. A new request is refused until somebody adds it.
+//! browser. A new request is refused until somebody adds it. What isn't a
+//! request is in `device_shelf.rs`.
 
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
@@ -201,7 +202,15 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::ProbeHarness { .. }
         | Request::ListModels { .. }
         | Request::ListCommands { .. }
-        | Request::PlanLimits { .. } => Ok(()),
+        | Request::PlanLimits { .. }
+        | Request::ListNotes { .. }
+        | Request::ReadNote { .. }
+        | Request::SaveNote { .. }
+        | Request::DeleteNote { .. }
+        | Request::RestoreNote { .. }
+        | Request::RenameArtifact { .. }
+        | Request::MakeArtifactLatest { .. }
+        | Request::DeleteArtifact { .. } => Ok(()),
         _ => Err(no("That can't be done from another machine")),
     }
 }
@@ -327,7 +336,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 23, "{named:?}");
+        assert_eq!(named.len(), 31, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {

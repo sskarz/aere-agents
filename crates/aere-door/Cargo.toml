@@ -8,6 +8,7 @@ repository = "https://github.com/sskarz/aere-agents"
 publish.workspace = true
 
 [dependencies]
+aere-notes = { workspace = true }
 aere-secure = { workspace = true }
 aere-wire = { workspace = true }
 futures = { workspace = true }

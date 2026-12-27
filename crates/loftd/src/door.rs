@@ -5,20 +5,23 @@
 
 use crate::conn::Hub;
 use crate::outbox::Outbox;
-use aere_door::{Change, Door, Engine, FindProgram, Made, NewChat};
+use aere_door::{
+    Change, Door, Engine, FindProgram, Made, MadeThing, MadeVersion, NewChat, ServedFile,
+};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_core::{BusMsg, Core};
 use loft_protocol::{
-    DoorStatus, ErrorBody, ErrorCode, HarnessId, PermissionMode, Project, ProjectId, Request,
-    Response, RuntimeRequest, ServerMsg, Snapshot, Topic,
+    ArtifactInfo, DoorStatus, ErrorBody, ErrorCode, HarnessId, PermissionMode, Project, ProjectId,
+    Request, Response, RuntimeRequest, ServerMsg, Snapshot, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 /// The door, or why there is none, for the person.
 pub(crate) type Doorway = Result<Arc<Door>, Arc<str>>;
@@ -198,6 +201,64 @@ impl Engine for OnCore {
 
     fn is_chats(&self, project: &Project) -> bool {
         self.core.holds_chats(project)
+    }
+
+    fn chats(&self) -> BoxFuture<'_, Result<ProjectId, ErrorBody>> {
+        std::future::ready(self.core.chats_place()).boxed()
+    }
+
+    fn remembers(&self) -> bool {
+        self.core.chats_remember()
+    }
+
+    fn set_remembers(&self, on: bool) -> BoxFuture<'_, Result<(), ErrorBody>> {
+        std::future::ready(self.core.set_chats_remember(on).map(|_| ())).boxed()
+    }
+
+    fn artifacts(
+        &self,
+        project: ProjectId,
+    ) -> BoxFuture<'_, Result<Vec<(ArtifactInfo, bool)>, ErrorBody>> {
+        async move { self.core.device_artifacts(&project).await }.boxed()
+    }
+
+    fn artifact(&self, id: Uuid) -> BoxFuture<'_, Result<Option<MadeThing>, ErrorBody>> {
+        async move {
+            let found = self.core.device_artifact(id).await?;
+            Ok(found.map(|one| MadeThing {
+                project: one.project,
+                title: one.title,
+                kind: one.kind,
+                versions: one
+                    .versions
+                    .into_iter()
+                    .map(|one| MadeVersion {
+                        version: one.version,
+                        by: one.by,
+                        note: one.note,
+                        at_ms: one.at_ms,
+                        file: one.entry,
+                        view: one.view,
+                    })
+                    .collect(),
+                is_alone: one.is_alone,
+                picture: one.picture,
+            }))
+        }
+        .boxed()
+    }
+
+    fn artifact_file(
+        &self,
+        id: Uuid,
+        version: u32,
+        file: String,
+    ) -> BoxFuture<'_, Result<Option<ServedFile>, ErrorBody>> {
+        async move {
+            let found = self.core.device_artifact_file(id, version, file).await?;
+            Ok(found.map(|(mime, data)| ServedFile { mime, data }))
+        }
+        .boxed()
     }
 }
 

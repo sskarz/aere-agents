@@ -185,8 +185,11 @@ impl Line {
 }
 
 fn device() -> DeviceHandshake {
-    let identity = Arc::new(Identity::new());
-    DeviceHandshake::new(identity, "Laptop", DeviceKind::Mac, None, None)
+    device_of(DeviceKind::Mac)
+}
+
+fn device_of(kind: DeviceKind) -> DeviceHandshake {
+    DeviceHandshake::new(Arc::new(Identity::new()), "Laptop", kind, None, None)
 }
 
 /// What the chat's agent has said, over all that was told until now.
@@ -298,9 +301,12 @@ async fn a_machine_is_allowed_and_an_agent_here_answers_it() {
 
 /// Another machine that was allowed.
 async fn let_in(env: &mut Env) -> Line {
+    let_in_as(env, device()).await
+}
+
+async fn let_in_as(env: &mut Env, mut laptop: DeviceHandshake) -> Line {
     let share = Request::DoorShare { on: true };
     env.app.request(share).await.unwrap();
-    let mut laptop = device();
     let mut line = Line::over_ssh(&env.paths);
     line.say(&laptop.hello()).await;
     let step = line.step(&mut laptop).await;
@@ -417,6 +423,64 @@ async fn a_project_goes_on_from_another_machine() {
         done.iter().all(|(_, problem)| problem.is_none()),
         "{done:?}"
     );
+    env.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_phone_keeps_notes_here() {
+    let mut env = Env::start().await;
+    let folder = env._dir.path().join("app");
+    std::fs::create_dir(&folder).unwrap();
+    let add = Request::AddProject {
+        path: folder.to_string_lossy().into_owned(),
+        name: None,
+    };
+    let Response::Project { project } = env.app.request(add).await.unwrap() else {
+        panic!()
+    };
+    let own: Id = project.id.as_str().parse().unwrap();
+    let mut line = let_in_as(&mut env, device_of(DeviceKind::Phone)).await;
+    // What agents made in it: nothing yet, and that is said.
+    line.told(|event| match event {
+        Told::Artifacts { project, items } if project == own => Some(assert!(items.is_empty())),
+        _ => None,
+    })
+    .await;
+    line.say(&json!({ "notes": { "_0": true } })).await;
+    for (id, owner) in [("a", own), ("b", Id::NO_PROJECT)] {
+        let save = json!({ "owner": owner, "name": "Units", "text": "Kelvin, never Celsius" });
+        line.say(&json!({ "changeNote": { "id": id, "_1": { "save": save } } }))
+            .await;
+    }
+    let forget = json!({ "remember": { "_0": false } });
+    line.say(&json!({ "changeNote": { "id": "c", "_1": forget } }))
+        .await;
+    let notes = line
+        .told(|event| match event {
+            Told::Notes { notes } if !notes.is_on => Some(notes),
+            Told::Done { id, problem } => {
+                assert_eq!(problem, None, "{id}");
+                None
+            }
+            _ => None,
+        })
+        .await;
+    let groups = notes.groups.iter().chain(notes.projects.iter().flatten());
+    let all = groups.flat_map(|group| group.notes.iter().map(|note| (group.id, note)));
+    let all: Vec<_> = all.map(|(of, note)| (of, &*note.name, &*note.by)).collect();
+    let by = "Saved by you";
+    assert_eq!(all, [(Id::NO_PROJECT, "Units", by), (own, "Units", by)]);
+
+    let file = &notes.groups[0].notes[0].file;
+    line.say(&json!({ "note": { "id": "d", "owner": own, "file": file } }))
+        .await;
+    let text = line.told(|event| match event {
+        Told::Note { text, .. } => Some(text),
+        _ => None,
+    });
+    assert_eq!(text.await.as_deref(), Some("Kelvin, never Celsius"));
+    let config = std::fs::read_to_string(env.paths.config_file()).unwrap();
+    assert!(config.contains("remember_chats = false"), "{config}");
     env.daemon.shutdown().await;
 }
 

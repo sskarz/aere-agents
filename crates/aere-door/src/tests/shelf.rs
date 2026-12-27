@@ -1,0 +1,699 @@
+// Added for Aere Agents.
+//! What agents remember and what they made, on a phone.
+
+use std::time::Duration;
+
+use aere_wire::{
+    ArtifactAsk, ArtifactCard, ArtifactItem, ArtifactState, CHANGED_MEANWHILE, Card, CardKind,
+    DeviceKind, Event, Id, MAX_PART_BYTES, NoteGroup, Notes,
+};
+use loft_protocol::{
+    ArtifactId, ArtifactKind, ErrorBody, ErrorCode, Event as EngineEvent, ItemBody, ItemStatus,
+    ProjectId, Request,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::devices::asked;
+use super::fake::{CHAT, CHATS, PLAIN, PROJECT, item, note};
+use super::room::{Phone, Room};
+use crate::engine::{MadeThing, MadeVersion};
+use crate::notes::{GONE, NOT_OPEN};
+
+const SECOND: Duration = Duration::from_secs(1);
+const MADE: &str = "ab12cd34-0000-4000-8000-0000000000f1";
+const OTHER: &str = "ab12cd34-0000-4000-8000-0000000000f2";
+const NOBODYS: &str = "ab12cd34-0000-4000-8000-0000000000ff";
+
+fn change_note(id: &str, change: Value) -> aere_wire::Request {
+    asked(json!({ "changeNote": { "id": id, "_1": change } }))
+}
+
+fn notes_in(events: Vec<Event>) -> Vec<Notes> {
+    let notes = events.into_iter().filter_map(|event| match event {
+        Event::Notes { notes } => Some(notes),
+        _ => None,
+    });
+    notes.collect()
+}
+
+async fn follow_notes(room: &mut Room, conn: u64) -> Notes {
+    let ask = asked(json!({ "notes": { "_0": true } }));
+    let mut said = notes_in(room.ask(conn, &ask).await);
+    assert_eq!(said.len(), 1);
+    said.remove(0)
+}
+
+async fn text_of(room: &mut Room, conn: u64, owner: &str, file: &str) -> Option<String> {
+    let ask = asked(json!({ "note": { "id": "r", "owner": owner, "file": file } }));
+    let mut events = room.ask(conn, &ask).await.into_iter();
+    let text = events.find_map(|event| match event {
+        Event::Note { id, text } if id == "r" => Some(text),
+        _ => None,
+    });
+    text.expect("an answer")
+}
+
+fn lines(group: &NoteGroup) -> Vec<(&str, &str)> {
+    let notes = group.notes.iter();
+    notes
+        .map(|note| (note.name.as_str(), note.by.as_str()))
+        .collect()
+}
+
+fn saves(room: &Room) -> usize {
+    let state = room.engine.state();
+    let saves = |request: &&Request| matches!(request, Request::SaveNote { .. });
+    state.asked.iter().filter(saves).count()
+}
+
+#[tokio::test]
+async fn a_phone_that_follows_notes_hears_of_each_change_once() {
+    let mut room = Room::new();
+    {
+        let mut state = room.engine.state();
+        let mut rule = note(PROJECT, "units.md", "Kelvin");
+        (rule.info.is_rule, rule.info.by) = (true, Some("the person".into()));
+        let mut plain = note(CHATS, "tea.md", "Green");
+        plain.info.by = Some("chat (Codex)".into());
+        let mut outside = note(PROJECT, "hand.md", "By hand");
+        outside.info.by = None;
+        state.notes = vec![
+            rule,
+            note(PROJECT, "grid.md", "Twelve wide"),
+            outside,
+            plain,
+        ];
+    }
+    let conn = room.phone().await;
+    // Nobody asked yet.
+    let is_list = |request: &Request| matches!(request, Request::ListNotes { .. });
+    assert!(!room.engine.state().asked.iter().any(is_list));
+
+    let notes = follow_notes(&mut room, conn).await;
+    assert!(notes.is_on);
+    assert_eq!(notes.groups.len(), 1);
+    assert_eq!(notes.groups[0].id, Id::NO_PROJECT);
+    assert_eq!(lines(&notes.groups[0]), [("tea", "Saved by Codex")]);
+    let projects = notes.projects.expect("the projects'");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].id, PROJECT.parse().unwrap());
+    let expected = [
+        ("units", "Your rule"),
+        ("grid", "Saved by t3 (Codex)"),
+        ("hand", "Changed outside Aere"),
+    ];
+    assert_eq!(lines(&projects[0]), expected);
+    let grid = &projects[0].notes[1];
+    assert_eq!(
+        (grid.line.as_str(), grid.changed),
+        ("Twelve wide", Some(2.5))
+    );
+    assert_eq!(
+        (projects[0].notes[0].is_rule, grid.is_rule),
+        (Some(true), None)
+    );
+
+    let project_id = ProjectId(PROJECT.into());
+    let changed = EngineEvent::NotesChanged { project_id };
+    room.engine.happen(changed.clone());
+    room.settle().await;
+    room.wait(SECOND).await;
+    // It is as it was.
+    assert_eq!(notes_in(room.events(conn)), []);
+    room.engine.state().notes[1].info.description = "Ten wide".into();
+    room.engine.happen(changed.clone());
+    room.engine.happen(changed.clone());
+    room.settle().await;
+    room.wait(SECOND).await;
+    let said = notes_in(room.events(conn));
+    assert_eq!(said.len(), 1);
+    let line = &said[0].projects.as_ref().unwrap()[0].notes[1].line;
+    assert_eq!(line, "Ten wide");
+
+    room.ask(conn, &asked(json!({ "notes": { "_0": false } })))
+        .await;
+    room.engine.state().asked.clear();
+    room.engine.happen(changed);
+    room.settle().await;
+    room.wait(SECOND).await;
+    assert_eq!(notes_in(room.events(conn)), []);
+    assert!(!room.engine.state().asked.iter().any(is_list));
+}
+
+/// Some projects could be said, one couldn't.
+#[tokio::test]
+async fn notes_that_couldnt_be_read_are_asked_for_again() {
+    let mut room = Room::new();
+    room.engine.state().notes = vec![note(PROJECT, "grid.md", "Twelve wide")];
+    let conn = room.phone().await;
+    let busy = ErrorBody::new(ErrorCode::Internal, "the disk is busy");
+    room.engine.state().refuses = Some((PROJECT, busy));
+    let notes = follow_notes(&mut room, conn).await;
+    assert_eq!(notes.projects.map(|all| all.len()), Some(0));
+    room.wait(Duration::from_secs(6)).await;
+    let said = notes_in(room.events(conn));
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].projects.as_ref().unwrap()[0].notes.len(), 1);
+}
+
+#[tokio::test]
+async fn a_phone_reads_and_writes_a_note() {
+    let mut room = Room::new();
+    let long = note(PROJECT, "grid.md", "Twelve wide");
+    room.engine.state().notes = vec![long];
+    let conn = room.phone().await;
+    follow_notes(&mut room, conn).await;
+    let text = text_of(&mut room, conn, PROJECT, "grid.md").await;
+    assert_eq!(text.as_deref(), Some("Twelve wide"));
+    for (owner, file) in [
+        (PROJECT, "none.md"),
+        (NOBODYS, "grid.md"),
+        (PROJECT, "Index.md"),
+    ] {
+        assert_eq!(text_of(&mut room, conn, owner, file).await, None);
+    }
+
+    let save = json!({ "save": {
+        "owner": PROJECT, "file": "grid.md", "name": " Grid ", "text": "Ten wide\n", "was": "Twelve wide",
+    } });
+    let events = room.ask(conn, &change_note("a", save)).await;
+    // The list is there before the answer: until then the phone shows what it wants it to be.
+    let (list, done) = (
+        events
+            .iter()
+            .position(|it| matches!(it, Event::Notes { .. })),
+        events
+            .iter()
+            .position(|it| matches!(it, Event::Done { .. })),
+    );
+    assert!(list.is_some() && list < done, "{events:?}");
+    let problem = None;
+    let id = "a".to_owned();
+    assert_eq!(events[done.unwrap()], Event::Done { id, problem });
+    let said = notes_in(events);
+    let grid = &said[0].projects.as_ref().unwrap()[0].notes[0];
+    let shown = (grid.name.as_str(), grid.line.as_str(), grid.by.as_str());
+    assert_eq!(shown, ("Grid", "Ten wide", "Saved by you"));
+
+    // An agent wrote meanwhile: the person is asked, and says that theirs counts.
+    room.engine.state().notes[0].body = "Nine wide".into();
+    let save = |was: Option<&str>, text: &str| {
+        let mut save = json!({ "owner": PROJECT, "file": "grid.md", "name": "Grid", "text": text });
+        if let Some(was) = was {
+            save["was"] = was.into();
+        }
+        json!({ "save": save })
+    };
+    let problem = room
+        .press(conn, &change_note("b", save(Some("Ten wide"), "Eight")))
+        .await;
+    assert_eq!(problem.as_deref(), Some(CHANGED_MEANWHILE));
+    assert_eq!(room.engine.state().notes[0].body, "Nine wide");
+    // In the very moment between the look and the saving.
+    room.engine.state().overtaken_by = Some("Seven wide");
+    let problem = room
+        .press(conn, &change_note("c", save(Some("Nine wide"), "Eight")))
+        .await;
+    assert_eq!(problem.as_deref(), Some(CHANGED_MEANWHILE));
+    assert_eq!(room.engine.state().notes[0].body, "Seven wide");
+    room.engine.state().overtaken_by = Some("Six wide");
+    let problem = room
+        .press(conn, &change_note("d", save(None, "Eight")))
+        .await;
+    assert_eq!(problem, None);
+    assert_eq!(room.engine.state().notes[0].body, "Eight");
+}
+
+/// The phone has no field for either.
+#[tokio::test]
+async fn what_a_phone_doesnt_show_of_a_note_stays_as_it_was() {
+    let mut room = Room::new();
+    let mut rule = note(PROJECT, "units.md", "Kelvin");
+    rule.info.is_rule = true;
+    rule.info.description = "For temperatures".into();
+    room.engine.state().notes = vec![rule];
+    let conn = room.phone().await;
+    let save = json!({ "save": {
+        "owner": PROJECT, "file": "units.md", "name": "Units", "text": "Celsius", "was": "Kelvin",
+    } });
+    assert_eq!(room.press(conn, &change_note("a", save)).await, None);
+    let state = room.engine.state();
+    let info = &state.notes[0].info;
+    assert!(info.is_rule);
+    assert_eq!(info.description, "For temperatures");
+}
+
+#[tokio::test]
+async fn a_new_note_is_saved_once_and_needs_words() {
+    let mut room = Room::new();
+    // No chat was begun outside projects yet.
+    room.engine
+        .state()
+        .projects
+        .retain(|one| one.id.as_str() != CHATS);
+    room.engine
+        .state()
+        .threads
+        .retain(|one| one.id.as_str() != PLAIN);
+    let conn = room.phone().await;
+    let notes = follow_notes(&mut room, conn).await;
+    assert_eq!(notes.groups[0].id, Id::NO_PROJECT);
+    assert_eq!(notes.groups[0].notes, []);
+
+    let new = |name: &str, text: &str| json!({ "save": { "owner": Id::NO_PROJECT, "name": name, "text": text } });
+    let events = room
+        .ask(conn, &change_note("a", new("", "Green tea\nNever black")))
+        .await;
+    let said = notes_in(events);
+    let last = said.last().expect("the notes");
+    assert_eq!(lines(&last.groups[0]), [("Green tea", "Saved by you")]);
+    assert_eq!(room.engine.state().notes[0].project, CHATS);
+    // Asked again, as the answer was lost with the connection and the machine started anew.
+    let again = change_note("b", new("Green tea", "Green tea\nNever black"));
+    assert_eq!(room.press(conn, &again).await, None);
+    assert_eq!(saves(&room), 1);
+    // Only a name says something too.
+    assert_eq!(
+        room.press(conn, &change_note("c", new("Kelvin", " ")))
+            .await,
+        None
+    );
+    assert_eq!(room.engine.state().notes[0].body, "Kelvin");
+
+    let long = "x".repeat(aere_notes::MAX_NOTE_BYTES + 1);
+    for (id, name, text) in [("d", " ", "\n"), ("e", "Long", long.as_str())] {
+        let problem = room.press(conn, &change_note(id, new(name, text))).await;
+        assert!(problem.is_some(), "{id}");
+    }
+    assert_eq!(saves(&room), 2);
+}
+
+#[tokio::test]
+async fn a_phone_deletes_a_note_and_takes_it_back() {
+    let mut room = Room::new();
+    room.engine.state().notes = vec![note(PROJECT, "grid.md", "Twelve wide")];
+    let conn = room.phone().await;
+    let of = |what: &str| json!({ (what): { "owner": PROJECT, "file": "grid.md" } });
+    for id in ["a", "b"] {
+        // The second time there is nothing left to do.
+        let problem = room.press(conn, &change_note(id, of("delete"))).await;
+        assert_eq!(problem, None);
+        assert!(room.engine.state().notes[0].is_gone);
+    }
+    for id in ["c", "d"] {
+        let problem = room.press(conn, &change_note(id, of("putBack"))).await;
+        assert_eq!(problem, None);
+        assert!(!room.engine.state().notes[0].is_gone);
+    }
+    let none = json!({ "putBack": { "owner": PROJECT, "file": "never.md" } });
+    let problem = room.press(conn, &change_note("e", none)).await;
+    assert_eq!(problem.as_deref(), Some(GONE));
+}
+
+/// It holds what its owner may see, not what agents wrote.
+#[tokio::test]
+async fn the_index_isnt_a_note() {
+    let mut room = Room::new();
+    let index = note(PROJECT, aere_notes::INDEX, "All of them");
+    room.engine.state().notes = vec![index];
+    let conn = room.phone().await;
+    let file = aere_notes::INDEX.to_uppercase();
+    let save = json!({ "save": { "owner": PROJECT, "file": file, "name": "x", "text": "y" } });
+    let put = json!({ "putBack": { "owner": PROJECT, "file": file } });
+    let delete = json!({ "delete": { "owner": PROJECT, "file": file } });
+    for (id, change, problem) in [
+        ("a", save, Some(GONE)),
+        ("b", put, Some(GONE)),
+        ("c", delete, None),
+    ] {
+        let said = room.press(conn, &change_note(id, change)).await;
+        assert_eq!(said.as_deref(), problem);
+    }
+    let state = room.engine.state();
+    assert_eq!(
+        (state.notes[0].body.as_str(), state.notes[0].is_gone),
+        ("All of them", false)
+    );
+}
+
+#[tokio::test]
+async fn a_phone_turns_remembering_off_and_on() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    assert!(follow_notes(&mut room, conn).await.is_on);
+    for (id, on) in [("a", false), ("b", true)] {
+        let remember = json!({ "remember": { "_0": on } });
+        let events = room.ask(conn, &change_note(id, remember)).await;
+        assert!(events.contains(&Event::Done {
+            id: id.into(),
+            problem: None
+        }));
+        assert_eq!(room.engine.state().forgets, !on);
+        let said = notes_in(events);
+        assert_eq!(said.iter().map(|it| it.is_on).collect::<Vec<_>>(), [on]);
+    }
+}
+
+fn made(project: &str, title: &str, versions: u32) -> MadeThing {
+    let versions = (1..=versions).rev().map(|version| MadeVersion {
+        version,
+        by: "t3".into(),
+        note: "Dearer".into(),
+        at_ms: 1_500 * i64::from(version),
+        file: "index.html".into(),
+        view: "index.html".into(),
+    });
+    MadeThing {
+        project: ProjectId(project.into()),
+        title: title.into(),
+        kind: ArtifactKind::Page,
+        versions: versions.collect(),
+        is_alone: false,
+        picture: None,
+    }
+}
+
+fn uuid(id: &str) -> Uuid {
+    id.parse().expect("an id")
+}
+
+fn with_artifacts() -> Room {
+    let room = Room::new();
+    let big = vec![7; MAX_PART_BYTES + 10];
+    let files = vec![("index.html", b"<p>Ten</p>".to_vec()), ("big.js", big)];
+    let mut prices = made(PROJECT, "Prices", 2);
+    prices.picture = Some(vec![1, 2, 3]);
+    room.engine.state().made = vec![
+        (uuid(MADE), prices, files),
+        (uuid(OTHER), made(CHATS, "Tea", 1), Vec::new()),
+    ];
+    room
+}
+
+fn lists_in(events: &[Event]) -> Vec<(Id, &[ArtifactItem])> {
+    let lists = events.iter().filter_map(|event| match event {
+        Event::Artifacts { project, items } => Some((*project, items.as_slice())),
+        _ => None,
+    });
+    lists.collect()
+}
+
+fn part(file: &str, from: i64) -> Value {
+    json!({ "version": 2, "file": file, "from": from })
+}
+
+/// `of`: the chat or the project that names it.
+async fn look(
+    room: &mut Room,
+    conn: u64,
+    of: &str,
+    artifact: &str,
+    part: Option<Value>,
+) -> aere_wire::Artifact {
+    let mut ask = json!({ "artifact": artifact });
+    if let Some(part) = part {
+        ask["part"] = part;
+    }
+    serde_json::from_value::<ArtifactAsk>(ask.clone()).expect("an ask");
+    let ask = asked(json!({ "artifact": { "id": "l", "chat": of, "_2": ask } }));
+    let mut events = room.ask(conn, &ask).await.into_iter();
+    let artifact = events.find_map(|event| match event {
+        Event::Artifact { artifact, .. } => Some(artifact),
+        _ => None,
+    });
+    artifact.expect("an answer")
+}
+
+fn edit(id: &str, project: &str, artifact: &str, edit: Value) -> aere_wire::Request {
+    let edit = json!({ "id": id, "project": project, "artifact": artifact, "_3": edit });
+    asked(json!({ "artifactEdit": edit }))
+}
+
+#[tokio::test]
+async fn a_phone_is_told_what_was_made_and_again_what_changed() {
+    let mut room = with_artifacts();
+    let conn = room.come_in(&Phone::new(DeviceKind::Phone)).await;
+    room.wait(SECOND).await;
+    let events = room.events(conn);
+    let mut lists = lists_in(&events);
+    lists.sort_by_key(|(project, _)| *project != Id::NO_PROJECT);
+    let [(none, tea), (project, prices)] = lists[..] else {
+        panic!("{lists:?}");
+    };
+    assert_eq!((none, project), (Id::NO_PROJECT, PROJECT.parse().unwrap()));
+    assert_eq!((tea.len(), prices.len()), (1, 1));
+    let first = &prices[0];
+    assert_eq!(first.id, MADE.parse().unwrap());
+    let shown = (first.number, first.title.as_str(), first.kind.as_str());
+    assert_eq!(shown, (4, "Prices", "page"));
+    // Its picture is another one with the next version.
+    assert_eq!((first.version, first.picture, first.changed), (2, 2, 3.0));
+    assert_eq!(
+        (first.by.as_str(), first.chat),
+        ("t3", CHAT.parse().unwrap())
+    );
+    assert_eq!(tea[0].picture, 0);
+
+    room.engine.state().made[0].1.title = "New prices".into();
+    let changed = EngineEvent::ArtifactsChanged {
+        project_id: ProjectId(PROJECT.into()),
+        artifact_id: ArtifactId(MADE.into()),
+        open_in: None,
+    };
+    room.engine.happen(changed);
+    room.settle().await;
+    room.wait(SECOND).await;
+    let events = room.events(conn);
+    let lists = lists_in(&events);
+    assert_eq!(lists.len(), 1);
+    assert_eq!(
+        (lists[0].0, lists[0].1[0].title.as_str()),
+        (project, "New prices")
+    );
+}
+
+#[tokio::test]
+async fn a_phone_opens_one_from_its_project() {
+    let mut room = with_artifacts();
+    let conn = room.phone().await;
+    let shown = look(&mut room, conn, PROJECT, MADE, None).await;
+    assert_eq!(shown.state, ArtifactState::Here);
+    assert_eq!(
+        (shown.title.as_deref(), shown.version),
+        (Some("Prices"), Some(2))
+    );
+    assert_eq!(shown.view.as_deref(), Some("index.html"));
+    assert_eq!(shown.picture.map(|picture| picture.0), Some(vec![1, 2, 3]));
+    let versions = shown.versions.expect("the versions");
+    let of = |it: &aere_wire::ArtifactVersion| (it.version, it.made);
+    assert_eq!(
+        versions.iter().map(of).collect::<Vec<_>>(),
+        [(2, 3.0), (1, 1.5)]
+    );
+
+    let page = look(&mut room, conn, PROJECT, MADE, Some(part("index.html", 0))).await;
+    let page = page.part.expect("the file");
+    assert_eq!(
+        (page.data.0.as_slice(), page.total),
+        (&b"<p>Ten</p>"[..], 10)
+    );
+    assert_eq!(page.kind, "text/html");
+
+    // A large one comes in parts, and is read once for all of them.
+    let mut all = Vec::new();
+    for from in [0, MAX_PART_BYTES as i64] {
+        let part = look(&mut room, conn, PROJECT, MADE, Some(part("big.js", from))).await;
+        let part = part.part.expect("a part");
+        assert_eq!((part.from, part.total), (from, MAX_PART_BYTES as i64 + 10));
+        all.extend(part.data.0);
+    }
+    assert_eq!(all, vec![7; MAX_PART_BYTES + 10]);
+    assert_eq!(
+        room.engine.state().served,
+        ["index.html of v2", "big.js of v2"]
+    );
+
+    let past = [
+        part("none.html", 0),
+        part("index.html", 11),
+        part("index.html", -1),
+        json!({ "version": -1, "file": "index.html", "from": 0 }),
+        json!({ "version": i64::MAX, "file": "index.html", "from": 0 }),
+        part(&"x".repeat(1_025), 0),
+    ];
+    for past in past {
+        let shown = look(&mut room, conn, PROJECT, MADE, Some(past)).await;
+        assert_eq!((shown.state, shown.part), (ArtifactState::Missing, None));
+    }
+    room.engine.state().made.clear();
+    for part in [None, Some(part("style.css", 0))] {
+        let shown = look(&mut room, conn, PROJECT, MADE, part).await;
+        assert_eq!(shown.state, ArtifactState::Gone);
+    }
+}
+
+/// Nor through a chat that says nothing of it, nor as another machine.
+#[tokio::test]
+async fn one_that_isnt_named_there_isnt_shown() {
+    let mut room = with_artifacts();
+    let conn = room.phone().await;
+    for ask in [None, Some(part("index.html", 0))] {
+        for of in [NOBODYS, &Id::NO_PROJECT.to_string()] {
+            let shown = look(&mut room, conn, of, MADE, ask.clone()).await;
+            assert_eq!(shown.state, ArtifactState::Missing, "{of}");
+        }
+        // The chat isn't opened.
+        let shown = look(&mut room, conn, CHAT, MADE, ask).await;
+        assert_eq!(shown.state, ArtifactState::Later);
+    }
+
+    let card = |artifact: &str, id: &str| {
+        let artifact = ArtifactCard {
+            state: "saved".into(),
+            artifact: Some(artifact.parse().unwrap()),
+            handle: "a4".into(),
+            title: "Prices".into(),
+            kind: Some("page".into()),
+            version: 1,
+            by: "t3".into(),
+            note: String::new(),
+            is_from_thread: false,
+            is_storage_full: false,
+        };
+        let kind = CardKind::Artifact { artifact };
+        let card = serde_json::to_value(Card {
+            id: Id::new(),
+            kind,
+        })
+        .unwrap();
+        let words = "Prices".into();
+        item(id, 1, ItemStatus::Completed, ItemBody::Card { card, words })
+    };
+    room.engine.state().items.push(card(OTHER, "one"));
+    room.ask(conn, &asked(json!({ "watch": { "chat": CHAT } })))
+        .await;
+    for ask in [None, Some(part("index.html", 0))] {
+        let shown = look(&mut room, conn, CHAT, MADE, ask).await;
+        assert_eq!(shown.state, ArtifactState::Missing);
+    }
+    // One of another project, that this chat names.
+    let shown = look(&mut room, conn, CHAT, OTHER, None).await;
+    assert_eq!(shown.title.as_deref(), Some("Tea"));
+
+    // It is told of a change to that one, and to no other.
+    for (project, artifact) in [(CHATS, OTHER), (PROJECT, MADE)] {
+        room.engine.happen(EngineEvent::ArtifactsChanged {
+            project_id: ProjectId(project.into()),
+            artifact_id: ArtifactId(artifact.into()),
+            open_in: None,
+        });
+    }
+    room.settle().await;
+    let events = room.events(conn).into_iter();
+    let changed = events.filter_map(|event| match event {
+        Event::ArtifactChanged { artifact } => Some(artifact),
+        _ => None,
+    });
+    assert_eq!(changed.collect::<Vec<_>>(), [OTHER.parse::<Id>().unwrap()]);
+}
+
+#[tokio::test]
+async fn a_phone_changes_what_was_made() {
+    let mut room = with_artifacts();
+    let conn = room.phone().await;
+    let rename = |title: &str| json!({ "rename": { "_0": title } });
+    let events = room
+        .ask(conn, &edit("a", PROJECT, MADE, rename(" New\nprices ")))
+        .await;
+    let done = events.iter().position(|event| {
+        let problem = None;
+        *event
+            == Event::Done {
+                id: "a".into(),
+                problem,
+            }
+    });
+    let list = events
+        .iter()
+        .position(|it| matches!(it, Event::Artifacts { .. }));
+    assert!(list.is_some() && list < done, "{events:?}");
+    assert_eq!(lists_in(&events)[0].1[0].title, "New prices");
+
+    let latest = |version: i64| json!({ "makeLatest": { "version": version } });
+    for (id, version, versions) in [("b", 1, 3), ("c", 3, 3)] {
+        let problem = room
+            .press(conn, &edit(id, PROJECT, MADE, latest(version)))
+            .await;
+        assert_eq!(problem, None);
+        assert_eq!(room.engine.state().made[0].1.versions.len(), versions);
+    }
+    for (id, project, artifact, change) in [
+        ("d", PROJECT, MADE, latest(9)),
+        ("e", PROJECT, MADE, rename("  ")),
+        ("f", PROJECT, OTHER, rename("Not of this project")),
+        ("g", PROJECT, OTHER, json!({ "delete": {} })),
+        ("h", NOBODYS, MADE, json!({ "delete": {} })),
+        (
+            "i",
+            PROJECT,
+            MADE,
+            json!({ "duplicate": { "as": NOBODYS } }),
+        ),
+    ] {
+        let problem = room.press(conn, &edit(id, project, artifact, change)).await;
+        assert!(problem.is_some(), "{id}");
+    }
+    assert_eq!(room.engine.state().made.len(), 2);
+    for id in ["j", "k"] {
+        // The second time there is nothing left to do.
+        let delete = edit(id, PROJECT, MADE, json!({ "delete": {} }));
+        assert_eq!(room.press(conn, &delete).await, None);
+    }
+    assert_eq!(room.engine.state().made.len(), 1);
+}
+
+/// Its person has them there.
+#[tokio::test]
+async fn another_machine_gets_neither() {
+    let mut room = with_artifacts();
+    room.engine.state().notes = vec![note(PROJECT, "grid.md", "Twelve wide")];
+    let conn = room.come_in(&Phone::new(DeviceKind::Mac)).await;
+    room.wait(SECOND).await;
+    room.engine.state().asked.clear();
+    let asks = [
+        json!({ "notes": { "_0": true } }),
+        json!({ "note": { "id": "a", "owner": PROJECT, "file": "grid.md" } }),
+        json!({ "artifact": { "id": "b", "chat": PROJECT, "_2": { "artifact": MADE } } }),
+    ];
+    for ask in asks {
+        room.line(conn, &aere_wire::line(&asked(ask))).await;
+    }
+    let delete = json!({ "delete": { "owner": PROJECT, "file": "grid.md" } });
+    assert!(room.press(conn, &change_note("c", delete)).await.is_some());
+    let delete = edit("d", PROJECT, MADE, json!({ "delete": {} }));
+    assert!(room.press(conn, &delete).await.is_some());
+    room.wait(SECOND).await;
+    for event in room.events(conn) {
+        let told = matches!(
+            event,
+            Event::Notes { .. }
+                | Event::Note { .. }
+                | Event::Artifact { .. }
+                | Event::Artifacts { .. }
+        );
+        assert!(!told, "{event:?}");
+    }
+    let state = room.engine.state();
+    assert!(!state.notes[0].is_gone && state.made.len() == 2);
+}
+
+#[tokio::test]
+async fn what_belongs_to_a_project_that_was_removed_says_so() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let save = json!({ "save": { "owner": NOBODYS, "name": "x", "text": "y" } });
+    let problem = room.press(conn, &change_note("a", save)).await;
+    assert_eq!(problem.as_deref(), Some(NOT_OPEN));
+    assert_eq!(saves(&room), 0);
+}

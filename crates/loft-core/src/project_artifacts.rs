@@ -107,7 +107,7 @@ fn without_links(path: &Path, of: &Path) -> Option<PathBuf> {
 }
 
 /// The person's words for what went wrong.
-fn for_person(why: Problem) -> ErrorBody {
+pub(crate) fn for_person(why: Problem) -> ErrorBody {
     match why {
         Problem::Refused(words) | Problem::Slip(words) => {
             ErrorBody::new(ErrorCode::Conflict, words)
@@ -136,7 +136,7 @@ fn uuids(ids: &[ArtifactCommentId]) -> CoreResult<Vec<Uuid>> {
     ids.iter().map(|id| uuid(id.as_str())).collect()
 }
 
-fn kind_of(kind: Kind) -> ArtifactKind {
+pub(crate) fn kind_of(kind: Kind) -> ArtifactKind {
     match kind {
         Kind::Page => ArtifactKind::Page,
         Kind::Doc => ArtifactKind::Doc,
@@ -189,7 +189,7 @@ fn label(thread: &Thread) -> String {
     }
 }
 
-fn info(artifact: Artifact, project: ProjectId) -> ArtifactInfo {
+pub(crate) fn info(artifact: Artifact, project: ProjectId) -> ArtifactInfo {
     ArtifactInfo {
         id: ArtifactId(artifact.id.to_string()),
         project_id: project,
@@ -510,7 +510,7 @@ impl Core {
         done.unwrap_or_else(|_| Err(failed("Aere couldn't finish that.")))
     }
 
-    fn place_of(&self, project: &Project) -> CoreResult<Place> {
+    pub(crate) fn place_of(&self, project: &Project) -> CoreResult<Place> {
         if self.is_chats(project) {
             return Ok(Place::Chats);
         }
@@ -519,7 +519,7 @@ impl Core {
             .map_err(internal)
     }
 
-    fn project_of_place(&self, place: Place) -> CoreResult<Project> {
+    pub(crate) fn project_of_place(&self, place: Place) -> CoreResult<Project> {
         match place {
             Place::Project(id) => self.project(&ProjectId(id.to_string())),
             Place::Chats => self.chats_project(),
