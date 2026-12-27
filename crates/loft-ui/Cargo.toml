@@ -28,6 +28,7 @@ base64.workspace = true
 qrcode = { version = "0.14", default-features = false }
 # Pen lines and the font of the titles.
 aere-cue.workspace = true
+aere-steps.workspace = true
 aere-ink.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true

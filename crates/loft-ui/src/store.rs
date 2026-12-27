@@ -18,6 +18,7 @@ use loft_protocol::{
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedReceiver;
+use web_time::Instant;
 
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
@@ -207,162 +208,123 @@ mod steer_tests {
         it
     }
 
+    /// The rows of a running turn, and what is behind its line.
+    fn live(
+        items: &[Item],
+        open: Option<bool>,
+        expanded: &HashMap<ItemId, bool>,
+        asks: &[usize],
+    ) -> (Vec<Row>, Vec<usize>) {
+        let work: Vec<usize> = (0..items.len()).collect();
+        let units = build_work_units(items, &work);
+        let turn = items[0].turn_id.clone().unwrap();
+        let mut rows = Vec::new();
+        let behind = push_live_rows(&mut rows, items, &turn, units, open, expanded, |i| {
+            asks.contains(&i)
+        });
+        (rows, behind)
+    }
+
     #[test]
-    fn rolling_window_pairs_steps_and_folds_older_work() {
+    fn a_running_turns_steps_are_behind_its_line() {
         use loft_protocol::ToolKind;
         let turn = TurnId::new();
-        // 6 paired steps: 5 completed (thought + tool) + 1 active thought.
         let mut items = Vec::new();
         for i in 0..5 {
             items.push(thought(&turn, &format!("Step {i}"), ItemStatus::Completed));
             items.push(tool(&turn, ToolKind::FileRead, ItemStatus::Completed));
         }
         items.push(thought(&turn, "Step 5", ItemStatus::InProgress));
-        let work: Vec<usize> = (0..items.len()).collect();
+        let none = HashMap::new();
+        let all: Vec<usize> = (0..items.len()).collect();
+        assert_eq!(live(&items, Some(false), &none, &[]), (vec![], all.clone()));
 
-        let units = build_work_units(&items, &work);
-        assert_eq!(units.len(), 6);
-        let stats = work_stats(&items, &work, &units);
-        assert_eq!(stats.steps, 6);
-        assert_eq!(stats.reads, 5);
-        assert_eq!(stats.label().as_deref(), Some("Read 5 files"));
+        // Opened: all of them over the line, on one rail.
+        let (rows, behind) = live(&items, Some(true), &none, &[]);
+        assert!(behind.is_empty());
+        assert_eq!(rows.len(), 6);
+        for (i, row) in rows.iter().enumerate() {
+            assert!(
+                matches!(row, Row::WorkStep { reasoning: Some(r), active, first, last, .. }
+                    if (*r, *active, *first, *last) == (i * 2, i == 5, i == 0, i == 5)),
+                "{row:?}"
+            );
+        }
 
-        let mut rows = Vec::new();
-        let mut expanded = HashMap::new();
-        push_work_rows(&mut rows, &items, &turn, units, true, &expanded, |_| false);
-        // 3 earlier steps folded into 1 WorkRollup + 3 recent WorkSteps.
-        assert_eq!(rows.len(), 4);
-        let rollup_key = match &rows[0] {
-            Row::WorkRollup {
-                key,
-                steps,
-                tools,
-                expanded: exp,
-            } => {
-                assert_eq!(*steps, 3);
-                assert_eq!(tools.len(), 3);
-                assert!(!exp);
-                key.clone()
-            }
-            other => panic!("expected WorkRollup, got {other:?}"),
-        };
-        assert!(matches!(
-            rows[1],
-            Row::WorkStep {
-                reasoning: Some(6),
-                active: false,
-                first: true,
-                last: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            rows[2],
-            Row::WorkStep {
-                reasoning: Some(8),
-                active: false,
-                first: false,
-                last: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            rows[3],
-            Row::WorkStep {
-                reasoning: Some(10),
-                active: true,
-                first: false,
-                last: true,
-                ..
-            }
-        ));
-
-        // Expanding the rollup puts all 6 steps on one continuous rail.
-        expanded.insert(rollup_key, true);
-        let mut open_rows = Vec::new();
-        let units = build_work_units(&items, &work);
-        push_work_rows(
-            &mut open_rows,
-            &items,
-            &turn,
-            units,
-            true,
-            &expanded,
-            |_| false,
+        // While it waits for an answer there is no line to be behind.
+        let (rows, behind) = live(&items, None, &none, &[]);
+        assert!(behind.is_empty());
+        assert!(
+            matches!(&rows[..], [Row::WorkRollup { steps, expanded: false, .. }] if *steps == all)
         );
-        assert_eq!(open_rows.len(), 7);
-        assert!(matches!(
-            open_rows[0],
-            Row::WorkRollup { expanded: true, .. }
-        ));
-        assert!(matches!(
-            open_rows[1],
-            Row::WorkStep {
-                first: true,
-                last: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            open_rows[4],
-            Row::WorkStep {
-                first: false,
-                last: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            open_rows[6],
-            Row::WorkStep {
-                active: true,
-                first: false,
-                last: true,
-                ..
-            }
-        ));
     }
 
     #[test]
-    fn rolling_window_never_hides_steers_or_open_approvals() {
+    fn what_is_said_between_steps_folds_those_above_it() {
         use loft_protocol::ToolKind;
         let turn = TurnId::new();
-        // [S0, S1, Steer, S2(approval), S3, S4, S5(live)]
+        let items = vec![
+            tool(&turn, ToolKind::FileRead, ItemStatus::Completed),
+            tool(&turn, ToolKind::Command, ItemStatus::InProgress),
+            note(&turn, "Now the other one."),
+            tool(&turn, ToolKind::FileRead, ItemStatus::Completed),
+            said(&turn, "check this too"),
+            thought(&turn, "s", ItemStatus::Completed),
+            tool(&turn, ToolKind::Command, ItemStatus::Completed),
+        ];
+        let (rows, behind) = live(&items, Some(false), &HashMap::new(), &[]);
+        assert_eq!(behind, [5, 6]);
+        let [
+            Row::WorkRollup { key, steps, .. },
+            Row::Item(2),
+            Row::WorkRollup { steps: one, .. },
+            Row::Item(4),
+        ] = &rows[..]
+        else {
+            panic!("{rows:?}")
+        };
+        assert_eq!((&steps[..], &one[..]), (&[0, 1][..], &[3][..]));
+
+        // Opened, they stand under their line, and those behind the last stay there.
+        let opened = HashMap::from([(key.clone(), true)]);
+        let (rows, behind) = live(&items, Some(false), &opened, &[]);
+        assert_eq!(behind, [5, 6]);
+        assert!(matches!(rows[0], Row::WorkRollup { expanded: true, .. }));
+        assert!(matches!(
+            rows[1],
+            Row::WorkStep {
+                active: true,
+                first: true,
+                last: true,
+                ..
+            }
+        ));
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn a_step_that_asks_is_never_folded() {
+        use loft_protocol::ToolKind;
+        let turn = TurnId::new();
         let items = vec![
             thought(&turn, "s0", ItemStatus::Completed),
             tool(&turn, ToolKind::Command, ItemStatus::Completed),
             thought(&turn, "s1", ItemStatus::Completed),
-            said(&turn, "check this too"),
-            thought(&turn, "s2", ItemStatus::Completed),
-            tool(&turn, ToolKind::Command, ItemStatus::Completed), // index 5: open approval
-            thought(&turn, "s3", ItemStatus::Completed),
-            thought(&turn, "s4", ItemStatus::Completed),
-            thought(&turn, "s5", ItemStatus::InProgress),
+            tool(&turn, ToolKind::Command, ItemStatus::InProgress),
+            thought(&turn, "s2", ItemStatus::InProgress),
         ];
-        let work: Vec<usize> = (0..items.len()).collect();
-        let units = build_work_units(&items, &work);
-        let mut rows = Vec::new();
-        push_work_rows(
-            &mut rows,
-            &items,
-            &turn,
-            units,
-            true,
-            &HashMap::new(),
-            |i| i == 5,
-        );
-        // S0+S1 roll up, Steer stays in place, S2 stays visible (open approval), then S3..S5.
-        assert!(matches!(rows[0], Row::WorkRollup { steps: 2, .. }));
-        assert!(matches!(rows[1], Row::Item(3)));
-        assert!(matches!(
-            rows[2],
-            Row::WorkStep {
-                reasoning: Some(4),
-                first: true,
-                last: false,
-                ..
-            }
-        ));
-        assert_eq!(rows.len(), 6);
+        for open in [Some(false), None] {
+            let (rows, behind) = live(&items, open, &HashMap::new(), &[3]);
+            assert!(
+                matches!(&rows[0], Row::WorkRollup { steps, .. } if steps[..] == [0, 1]),
+                "{rows:?}"
+            );
+            assert!(
+                matches!(&rows[1], Row::WorkStep { tools, .. } if tools[..] == [3]),
+                "{rows:?}"
+            );
+            assert_eq!(behind.len() + rows.len(), 3);
+        }
     }
 
     /// The names and new values of what a move sets.
@@ -592,31 +554,6 @@ mod steer_tests {
     }
 
     #[test]
-    fn finished_turn_does_not_add_rollup_when_opened() {
-        let turn = TurnId::new();
-        let items: Vec<Item> = (0..6)
-            .map(|i| thought(&turn, &format!("s{i}"), ItemStatus::Completed))
-            .collect();
-        let work: Vec<usize> = (0..items.len()).collect();
-        let units = build_work_units(&items, &work);
-        let mut rows = Vec::new();
-        push_work_rows(
-            &mut rows,
-            &items,
-            &turn,
-            units,
-            false,
-            &HashMap::new(),
-            |_| false,
-        );
-        assert_eq!(rows.len(), 6);
-        assert!(
-            rows.iter()
-                .all(|r| matches!(r, Row::WorkStep { active: false, .. }))
-        );
-    }
-
-    #[test]
     fn live_work_updates_append_instead_of_splicing_earlier_rows() {
         let old = vec![
             Row::Item(0),
@@ -628,6 +565,7 @@ mod steer_tests {
                     reads: 1,
                     ..Default::default()
                 },
+                behind: vec![],
             },
             Row::WorkStep {
                 reasoning: Some(1),
@@ -648,6 +586,7 @@ mod steer_tests {
                     commands: 1,
                     ..Default::default()
                 },
+                behind: vec![],
             },
             Row::WorkStep {
                 reasoning: Some(1),
@@ -671,7 +610,7 @@ mod steer_tests {
     }
 
     #[test]
-    fn rolling_window_shift_preserves_scrolled_up_step() {
+    fn a_fold_that_grows_preserves_the_scrolled_up_step() {
         let key = ItemId("rollup:t1:1".into());
         let old = vec![
             Row::Item(0),
@@ -682,11 +621,11 @@ mod steer_tests {
                     steps: 5,
                     ..Default::default()
                 },
+                behind: vec![],
             },
             Row::WorkRollup {
                 key: key.clone(),
-                steps: 2,
-                tools: vec![],
+                steps: vec![1, 2],
                 expanded: false,
             },
             Row::WorkStep {
@@ -721,11 +660,11 @@ mod steer_tests {
                     steps: 6,
                     ..Default::default()
                 },
+                behind: vec![],
             },
             Row::WorkRollup {
                 key,
-                steps: 3,
-                tools: vec![],
+                steps: vec![1, 2, 3],
                 expanded: false,
             },
             Row::WorkStep {
@@ -4123,18 +4062,21 @@ pub enum Row {
     ToolGroup {
         members: Vec<usize>,
     },
-    /// A turn's work (thinking, tools, interim notes) under one header:
-    /// "Working for 12s" while it runs, "Worked for 1m 58s ›" after.
+    /// A turn's work (thinking, tools, interim notes) in one line: what the
+    /// agent does now while it runs, "Read 6 files · 1m 58s ›" after.
     Work {
         turn_ix: usize,
         open: bool,
         stats: WorkStats,
+        /// While it runs: the steps since the agent last said something
+        /// (item indices), folded behind this line.
+        behind: Vec<usize>,
     },
-    /// Older completed steps folded into one expandable bar during a running turn.
+    /// Steps of a running turn (item indices) that something else came
+    /// after, folded into one line.
     WorkRollup {
         key: ItemId,
-        steps: usize,
-        tools: Vec<usize>,
+        steps: Vec<usize>,
         expanded: bool,
     },
     /// One step of a turn's work on the timeline rail: an optional thought
@@ -4355,7 +4297,8 @@ pub struct ThreadState {
     pub expanded: HashMap<ItemId, bool>,
     /// Reports asked for in this window (`/context`, `/usage`); not saved.
     pub cards: Vec<InfoCard>,
-    /// Repaints while a turn runs (its elapsed time).
+    /// What a running turn's line says, and when to look at it again.
+    pub(crate) now_line: NowLine,
     ticker: Option<gpui_kit::Task<()>>,
     /// A message to scroll to once the thread has loaded (a search hit).
     reveal: Option<ItemId>,
@@ -4411,6 +4354,7 @@ impl ThreadState {
             markdown: HashMap::new(),
             views: HashMap::new(),
             expanded: HashMap::new(),
+            now_line: NowLine::default(),
             ticker: None,
             cards: Vec::new(),
             reveal: None,
@@ -4665,9 +4609,9 @@ impl ThreadState {
             Row::WorkStep {
                 reasoning, tools, ..
             } => *reasoning == Some(ix) || tools.contains(&ix),
-            Row::WorkRollup { tools, .. } => tools.contains(&ix),
-            Row::Work { .. }
-            | Row::Waiting
+            Row::WorkRollup { steps, .. } => steps.contains(&ix),
+            Row::Work { behind, .. } => behind.contains(&ix),
+            Row::Waiting
             | Row::TurnFooter { .. }
             | Row::Card(_)
             | Row::Limit
@@ -4752,32 +4696,35 @@ impl ThreadState {
                 } else {
                     ItemId(format!("work-live:{}", turn.id.0))
                 };
-                let open = self.expanded.get(&key).copied().unwrap_or(!done);
+                let open = self.expanded.get(&key).copied().unwrap_or(false);
                 let units = build_work_units(items, &work);
                 let stats = work_stats(items, &work, &units);
-                let line = Row::Work {
+                let line = |behind| Row::Work {
                     turn_ix,
                     open,
                     stats,
+                    behind,
                 };
                 // Over what was done; under what is being done, where the
                 // eye is, and not while it waits for an answer.
-                let mut live = None;
-                if done {
-                    rows.push(line);
-                } else if !waits_itself(model) {
-                    live = Some(line);
-                }
-                if open {
-                    push_work_rows(
+                if !done {
+                    let has_line = !waits_itself(model);
+                    let behind = push_live_rows(
                         &mut rows,
                         items,
                         &turn.id,
                         units,
-                        !done,
+                        has_line.then_some(open),
                         &self.expanded,
                         |i| has_open_approval(model, &items[i]),
                     );
+                    rows.extend(has_line.then(|| line(behind)));
+                    continue;
+                }
+                rows.push(line(Vec::new()));
+                if open {
+                    let steps = units.into_iter().map(|unit| unit.row(items, false));
+                    rows.extend(on_a_rail(steps.collect()));
                 } else {
                     let shown = shown_when_folded(items, &work, |i| {
                         (is_agent(&items[i]) && agent_running(&items[i], &self.live_spawned))
@@ -4785,7 +4732,6 @@ impl ThreadState {
                     });
                     push_runs(&mut rows, items, &shown);
                 }
-                rows.extend(live);
             }
             if !done {
                 continue;
@@ -4823,8 +4769,8 @@ impl ThreadState {
                         .copied()
                         .min()
                         .is_some_and(|i| i >= card.after),
-                    Row::WorkRollup { tools, .. } => {
-                        tools.first().is_some_and(|i| *i >= card.after)
+                    Row::WorkRollup { steps, .. } => {
+                        steps.first().is_some_and(|i| *i >= card.after)
                     }
                     _ => false,
                 })
@@ -4964,13 +4910,13 @@ impl ThreadState {
         } else {
             ItemId(format!("work-live:{}", turn.0))
         };
-        let open = self.expanded.get(&key).copied().unwrap_or(!done);
+        let open = self.expanded.get(&key).copied().unwrap_or(false);
         self.expanded.insert(key, !open);
         self.sync_rows(None, cx);
         cx.notify();
     }
 
-    /// Expand or collapse a rolling-window rollup of earlier steps.
+    /// Expand or collapse a running turn's earlier steps.
     pub fn toggle_rollup(&mut self, key: ItemId, cx: &mut Context<Self>) {
         let open = self.expanded.get(&key).copied().unwrap_or(false);
         self.expanded.insert(key, !open);
@@ -4978,32 +4924,34 @@ impl ThreadState {
         cx.notify();
     }
 
-    /// While a turn runs, repaint every second so "Working for 12s" ticks
-    /// (and "Thinking…" shows once a pause has lasted).
-    fn ensure_ticker(&mut self, cx: &mut Context<Self>) {
-        let running = self
-            .model
-            .as_ref()
-            .is_some_and(|m| m.running_turn().is_some());
-        if !running || self.ticker.is_some() {
+    /// While a turn runs: what its line says now, and a look at it again
+    /// when something on it may change, a second later at most.
+    fn look_at_line(&mut self, cx: &mut Context<Self>) {
+        let running = self.model.as_ref().and_then(|model| {
+            let turn = model.running_turn()?;
+            Some((model, turn, !waits_itself(model)))
+        });
+        let Some((model, turn, has_line)) = running else {
+            self.now_line = NowLine::default();
+            self.ticker = None;
             return;
+        };
+        // After a wait for the person it starts anew.
+        if !has_line || self.now_line.turn.as_ref() != Some(&turn.id) {
+            self.now_line = NowLine::default();
+        }
+        let mut wait = Duration::from_secs(1);
+        if has_line {
+            self.now_line.turn = Some(turn.id.clone());
+            let steps = running_steps(model, &turn.id);
+            wait = self.now_line.look(crate::items::now_ms(), &steps, turn);
         }
         self.ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |t, cx| {
-                    let running = t.model.as_ref().is_some_and(|m| m.running_turn().is_some());
-                    t.sync_rows(None, cx);
-                    cx.notify();
-                    if !running {
-                        t.ticker = None;
-                    }
-                    running
-                });
-                if !matches!(alive, Ok(true)) {
-                    break;
-                }
-            }
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |t, cx| {
+                t.sync_rows(None, cx);
+                cx.notify();
+            });
         }));
     }
 
@@ -5095,7 +5043,7 @@ impl ThreadState {
                 .or_else(|| tools.first().copied())
                 .and_then(item_id)
                 .unwrap_or(ScrollBookmark::Row(row_ix)),
-            Some(Row::WorkRollup { tools, .. }) => tools
+            Some(Row::WorkRollup { steps, .. }) => steps
                 .first()
                 .and_then(|i| item_id(*i))
                 .unwrap_or(ScrollBookmark::Row(row_ix)),
@@ -5152,7 +5100,7 @@ impl ThreadState {
         let was_following = self.scroller.read(cx).is_following_tail();
         let top_ix = self.scroller.read(cx).logical_scroll_top().item_ix;
         let old = self.rebuild_rows();
-        self.ensure_ticker(cx);
+        self.look_at_line(cx);
         self.fetch_turn_diffs(cx);
         let changed_row = changed_item.and_then(|id| self.row_of_item(id));
         let plan = plan_row_sync(&old, &self.rows, was_following, top_ix, changed_row, || {
@@ -5198,7 +5146,7 @@ impl ThreadState {
             .retain(|id, _| model.items.iter().any(|i| &i.id == id));
         self.model = Some(model);
         let old = self.rebuild_rows();
-        self.ensure_ticker(cx);
+        self.look_at_line(cx);
         self.fetch_turn_diffs(cx);
         let count = self.rows.len();
         let wanted = self.reveal.take();
@@ -5682,17 +5630,129 @@ pub(crate) fn is_noise(item: &loft_protocol::Item) -> bool {
     }
 }
 
-/// Recent steps kept visible in the rolling window while a turn runs.
-const ROLLING_WINDOW: usize = 3;
-/// Minimum older completed steps before folding them into a rollup bar.
-const MIN_ROLLUP_STEPS: usize = 2;
-
 enum WorkUnit {
     Step {
         reasoning: Option<usize>,
         tools: Vec<usize>,
     },
     Other(Row),
+}
+
+impl WorkUnit {
+    fn row(self, items: &[loft_protocol::Item], running: bool) -> Row {
+        let (reasoning, tools) = match self {
+            Self::Step { reasoning, tools } => (reasoning, tools),
+            Self::Other(row) => return row,
+        };
+        let active = running
+            && (reasoning.iter().chain(&tools)).any(|&i| items[i].status == ItemStatus::InProgress);
+        Row::WorkStep {
+            reasoning,
+            tools,
+            active,
+            first: false,
+            last: false,
+        }
+    }
+}
+
+/// What a running turn's line says (`aere-steps`), and since when its words
+/// stand there: new ones fade in.
+#[derive(Default)]
+pub(crate) struct NowLine {
+    turn: Option<loft_protocol::TurnId>,
+    line: aere_steps::Line,
+    verb_since: Option<Instant>,
+    rest_since: Option<Instant>,
+}
+
+impl NowLine {
+    /// Answers how long until the next look.
+    fn look(
+        &mut self,
+        now_ms: i64,
+        steps: &[aere_steps::Running],
+        turn: &loft_protocol::Turn,
+    ) -> Duration {
+        let before = self.line.shown().cloned();
+        let again = self.line.look(now_ms, steps, turn.started_at_ms);
+        let (before, shown) = (before.as_ref(), self.line.shown());
+        if before.map(|s| &s.verb) != shown.map(|s| &s.verb) {
+            self.verb_since = Some(Instant::now());
+        }
+        if before.map(|s| (s.link, &s.rest)) != shown.map(|s| (s.link, &s.rest)) {
+            self.rest_since = Some(Instant::now());
+        }
+        Duration::from_millis(again.saturating_sub(now_ms).clamp(1, 1000) as u64)
+    }
+
+    pub(crate) fn shown(&self) -> Option<&aere_steps::Shown> {
+        self.line.shown()
+    }
+
+    /// How far its verb and what follows it have faded in, 0 to 1.
+    pub(crate) fn fades(&self) -> (f32, f32) {
+        const FADE: f32 = 0.18;
+        let fade = |since: Option<Instant>| {
+            since.map_or(1., |at| (at.elapsed().as_secs_f32() / FADE).min(1.))
+        };
+        (fade(self.verb_since), fade(self.rest_since))
+    }
+}
+
+/// What the agent does in its running turn, for its line. Its helpers have
+/// cards of their own in the chat: they are named only while it does nothing
+/// else itself.
+fn running_steps(model: &ThreadModel, turn: &loft_protocol::TurnId) -> Vec<aere_steps::Running> {
+    let runs = |item: &&loft_protocol::Item| {
+        item.status == ItemStatus::InProgress
+            && item.turn_id.as_ref() == Some(turn)
+            && item.parent_id.is_none()
+            && (is_step_tool(item) || is_agent(item))
+            && !is_noise(item)
+            && !has_open_approval(model, item)
+    };
+    let (helpers, own): (Vec<_>, Vec<_>) =
+        model.items.iter().filter(runs).partition(|i| is_agent(i));
+    let named = if own.is_empty() { helpers } else { own };
+    named.into_iter().filter_map(running_step).collect()
+}
+
+fn running_step(item: &loft_protocol::Item) -> Option<aere_steps::Running> {
+    use aere_steps::Kind;
+    use loft_protocol::ToolKind;
+    let ItemBody::ToolCall {
+        tool,
+        tool_kind,
+        title,
+        input,
+        ..
+    } = &item.body
+    else {
+        return None;
+    };
+    let kind = match tool_kind {
+        ToolKind::Command => Kind::Command,
+        ToolKind::FileChange => Kind::Change,
+        ToolKind::FileRead => Kind::Read,
+        ToolKind::Search => Kind::Search,
+        ToolKind::WebFetch => Kind::Page,
+        ToolKind::Mcp => Kind::Mcp,
+        ToolKind::Subagent => Kind::Helper,
+        ToolKind::Todo => Kind::Todo,
+        ToolKind::Other => Kind::Other,
+    };
+    let words = aere_steps::words(aere_steps::Step {
+        kind,
+        tool,
+        title,
+        input,
+    });
+    Some(aere_steps::Running {
+        id: item.id.0.clone(),
+        words,
+        began: item.started_at_ms.unwrap_or(item.updated_at_ms),
+    })
 }
 
 fn is_step_tool(item: &loft_protocol::Item) -> bool {
@@ -5795,129 +5855,84 @@ fn work_stats(items: &[loft_protocol::Item], work: &[usize], units: &[WorkUnit])
     stats
 }
 
-/// Emit rows for a turn's `work`: paired `WorkStep`s on a timeline rail, with
-/// older completed steps folded into a `WorkRollup` while the turn is running.
+/// Emit rows for a running turn's work: what the agent said and its cards as
+/// they are, and the steps between them folded into one line each. Those
+/// since the last of them are answered instead: they are behind the line at
+/// the end, or on a rail over it when it is `open` (`None`: there is no such
+/// line now). A step that asks for permission is always there.
 #[allow(clippy::too_many_arguments)]
-fn push_work_rows(
+fn push_live_rows(
     rows: &mut Vec<Row>,
     items: &[loft_protocol::Item],
     turn_id: &loft_protocol::TurnId,
     units: Vec<WorkUnit>,
-    running: bool,
+    open: Option<bool>,
     expanded: &HashMap<ItemId, bool>,
     open_approval: impl Fn(usize) -> bool,
-) {
-    let step_in_progress = |reasoning: Option<usize>, tools: &[usize]| -> bool {
-        reasoning.is_some_and(|i| items[i].status == ItemStatus::InProgress)
-            || tools
-                .iter()
-                .any(|&i| items[i].status == ItemStatus::InProgress)
-    };
-    let step_has_approval = |tools: &[usize]| -> bool { tools.iter().any(|&i| open_approval(i)) };
-
-    let total_steps = units
-        .iter()
-        .filter(|u| matches!(u, WorkUnit::Step { .. }))
-        .count();
-    let keep_from = if running && total_steps >= ROLLING_WINDOW + MIN_ROLLUP_STEPS {
-        let mut seen = 0usize;
-        let target = total_steps - ROLLING_WINDOW;
-        units
-            .iter()
-            .position(|u| {
-                if matches!(u, WorkUnit::Step { .. }) {
-                    if seen == target {
-                        return true;
-                    }
-                    seen += 1;
+) -> Vec<usize> {
+    let members = |run: &[WorkUnit]| -> Vec<usize> {
+        run.iter()
+            .flat_map(|unit| match unit {
+                WorkUnit::Step { reasoning, tools } => {
+                    reasoning.iter().chain(tools).copied().collect()
                 }
-                false
+                WorkUnit::Other(_) => Vec::new(),
             })
-            .unwrap_or(0)
-    } else {
-        0
+            .collect()
     };
-
-    let make_step = |reasoning: Option<usize>, tools: Vec<usize>| -> Row {
-        let active = running && step_in_progress(reasoning, &tools);
-        Row::WorkStep {
-            reasoning,
-            tools,
-            active,
-            first: false,
-            last: false,
-        }
-    };
-
-    let mut work_rows: Vec<Row> = Vec::with_capacity(units.len());
-    let mut folded_run: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
-
-    let flush_run = |run: &mut Vec<(Option<usize>, Vec<usize>)>, out: &mut Vec<Row>| {
-        if run.is_empty() {
+    let steps = |run: Vec<WorkUnit>| run.into_iter().map(|unit| unit.row(items, true));
+    let fold = |run: &mut Vec<WorkUnit>, out: &mut Vec<Row>| {
+        let run = std::mem::take(run);
+        let folded = members(&run);
+        let Some(first) = folded.first() else {
             return;
-        }
-        if run.len() >= MIN_ROLLUP_STEPS {
-            let first_item = run[0]
-                .0
-                .or_else(|| run[0].1.first().copied())
-                .map(|i| items[i].id.0.as_str())
-                .unwrap_or("0");
-            let key = ItemId(format!("rollup:{}:{first_item}", turn_id.0));
-            let is_open = expanded.get(&key).copied().unwrap_or(false);
-            let rollup_tools: Vec<usize> = run
-                .iter()
-                .flat_map(|(_, tools)| tools.iter().copied())
-                .collect();
-            out.push(Row::WorkRollup {
-                key,
-                steps: run.len(),
-                tools: rollup_tools,
-                expanded: is_open,
-            });
-            if is_open {
-                for (reasoning, tools) in run.drain(..) {
-                    out.push(make_step(reasoning, tools));
-                }
-            } else {
-                run.clear();
-            }
-        } else {
-            for (reasoning, tools) in run.drain(..) {
-                out.push(make_step(reasoning, tools));
-            }
+        };
+        let key = ItemId(format!("rollup:{}:{}", turn_id.0, items[*first].id.0));
+        let is_open = expanded.get(&key).copied().unwrap_or(false);
+        out.push(Row::WorkRollup {
+            key,
+            steps: folded,
+            expanded: is_open,
+        });
+        if is_open {
+            out.extend(steps(run));
         }
     };
 
-    for (unit_ix, unit) in units.into_iter().enumerate() {
-        match unit {
-            WorkUnit::Step { reasoning, tools }
-                if unit_ix < keep_from
-                    && !step_in_progress(reasoning, &tools)
-                    && !step_has_approval(&tools) =>
-            {
-                folded_run.push((reasoning, tools));
-            }
-            WorkUnit::Step { reasoning, tools } => {
-                flush_run(&mut folded_run, &mut work_rows);
-                work_rows.push(make_step(reasoning, tools));
-            }
-            WorkUnit::Other(row) => {
-                flush_run(&mut folded_run, &mut work_rows);
-                work_rows.push(row);
-            }
+    let mut out: Vec<Row> = Vec::with_capacity(units.len());
+    let mut run: Vec<WorkUnit> = Vec::new();
+    for unit in units {
+        let folds = matches!(&unit, WorkUnit::Step { tools, .. }
+            if !tools.iter().any(|&i| open_approval(i)));
+        if folds {
+            run.push(unit);
+        } else {
+            fold(&mut run, &mut out);
+            out.push(unit.row(items, true));
         }
     }
-    flush_run(&mut folded_run, &mut work_rows);
+    let mut behind = Vec::new();
+    match open {
+        Some(true) => out.extend(steps(run)),
+        Some(false) => behind = members(&run),
+        None => fold(&mut run, &mut out),
+    }
+    rows.extend(on_a_rail(out));
+    behind
+}
 
-    for i in 0..work_rows.len() {
-        let prev_step = i > 0 && matches!(work_rows[i - 1], Row::WorkStep { .. });
-        let next_step = i + 1 < work_rows.len() && matches!(work_rows[i + 1], Row::WorkStep { .. });
-        if let Row::WorkStep { first, last, .. } = &mut work_rows[i] {
-            *first = !prev_step;
-            *last = !next_step;
+/// Steps next to each other share one rail.
+fn on_a_rail(mut rows: Vec<Row>) -> Vec<Row> {
+    let is_step: Vec<bool> = (rows.iter())
+        .map(|row| matches!(row, Row::WorkStep { .. }))
+        .collect();
+    for (i, row) in rows.iter_mut().enumerate() {
+        if let Row::WorkStep { first, last, .. } = row {
+            *first = i == 0 || !is_step[i - 1];
+            *last = !is_step.get(i + 1).copied().unwrap_or(false);
         }
     }
-    rows.extend(work_rows);
+    rows
 }
 
 /// Rows for a list of top-level items: consecutive tool calls fold into

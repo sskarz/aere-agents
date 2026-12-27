@@ -674,14 +674,23 @@ pub fn render_row(
         Row::Work {
             turn_ix,
             open,
+            behind,
+            ..
+        } if (model.turns.get(*turn_ix)).is_some_and(|turn| !turn.status.is_terminal()) => {
+            let turn = &model.turns[*turn_ix];
+            render_now_line(thread, state, model, turn, *open, behind, p, window, cx)
+        }
+        Row::Work {
+            turn_ix,
+            open,
             stats,
+            ..
         } => render_work_header(thread, model, *turn_ix, *open, stats, p),
         Row::WorkRollup {
             key,
             steps,
-            tools,
             expanded,
-        } => render_work_rollup(thread, model, key, *steps, tools, *expanded, p),
+        } => render_work_rollup(thread, model, key, steps, *expanded, p),
         Row::WorkStep {
             reasoning,
             tools,
@@ -1309,15 +1318,96 @@ pub(crate) fn human_duration(ms: i64) -> String {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     web_time::SystemTime::now()
         .duration_since(web_time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
 }
 
-/// The header over a turn's work: live while it runs, a fold once done.
-/// Collapsible in both states once the turn has at least one step.
+/// What a running turn's agent does now, in one line that changes: the
+/// steps are behind it, a press opens them above it.
+#[allow(clippy::too_many_arguments)]
+fn render_now_line(
+    thread: &Entity<ThreadState>,
+    state: &ThreadState,
+    model: &ThreadModel,
+    turn: &loft_protocol::Turn,
+    open: bool,
+    behind: &[usize],
+    p: &Palette,
+    window: &mut Window,
+    cx: &App,
+) -> AnyElement {
+    let Some(shown) = state.now_line.shown() else {
+        return div().into_any_element();
+    };
+    let (mut verb, mut rest) = state.now_line.fades();
+    if cx.reduce_motion() {
+        (verb, rest) = (1., 1.);
+    } else if verb.min(rest) < 1. {
+        window.request_animation_frame();
+    }
+    let link = Some(shown.link).filter(|link| {
+        let has_room = !crate::theme::is_narrow(window);
+        has_room && !link.is_empty()
+    });
+    let turn_id = turn.id.clone();
+    let clicked = thread.clone();
+    let line = h_flex()
+        .id(SharedString::from(format!("work-{}", turn.id.0)))
+        .debug_selector(|| "now-line".into())
+        .min_w_0()
+        .max_w_full()
+        .gap(px(10.))
+        .items_center()
+        .text_color(p.muted_foreground)
+        .child(ink::wave(p))
+        .child(
+            h_flex()
+                .min_w_0()
+                .gap(px(5.))
+                .when(!shown.verb.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.foreground)
+                            .opacity(verb)
+                            .child(shown.verb.clone()),
+                    )
+                })
+                .children(link.map(|link| div().flex_none().opacity(rest).child(link)))
+                .when(!shown.rest.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .opacity(rest)
+                            .child(shown.rest.clone()),
+                    )
+                }),
+        )
+        .children((shown.clock(now_ms())).map(|took| div().flex_none().child(human_duration(took))))
+        .when(open || !behind.is_empty(), |d| {
+            d.child(chevron(open))
+                .cursor_pointer()
+                .hover(|d| d.text_color(p.foreground))
+                .on_click(move |_, _, cx| {
+                    clicked.update(cx, |t, cx| t.toggle_work(&turn_id, cx));
+                })
+        });
+    // Folded steps still show what their tools saw.
+    let behind: Vec<&Item> = behind.iter().filter_map(|&i| model.items.get(i)).collect();
+    v_flex()
+        .w_full()
+        .gap_1()
+        .children(tool_pictures(&behind, &model.thread.cwd, p))
+        .child(h_flex().w_full().min_w_0().child(line))
+        .into_any_element()
+}
+
+/// The header over a finished turn's work, which folds under it.
 fn render_work_header(
     thread: &Entity<ThreadState>,
     model: &ThreadModel,
@@ -1329,13 +1419,12 @@ fn render_work_header(
     let Some(turn) = model.turns.get(turn_ix) else {
         return div().into_any_element();
     };
-    let running = !turn.status.is_terminal();
     let elapsed = turn.ended_at_ms.unwrap_or_else(now_ms) - turn.started_at_ms;
     let turn_id = turn.id.clone();
     let thread = thread.clone();
     let clickable = stats.steps > 0;
     // A folded turn still shows the pictures its tools saw.
-    let pictures = (!open && !running)
+    let pictures = (!open)
         .then(|| {
             let work: Vec<&Item> = model
                 .items
@@ -1356,27 +1445,14 @@ fn render_work_header(
         h_flex()
             .id(SharedString::from(format!("work-{}", turn.id.0)))
             .min_w_0()
-            .gap(px(if running { 10. } else { 6. }))
+            .gap(px(6.))
             .items_center()
+            .text_sm()
             .text_color(p.muted_foreground)
-            .map(|d| {
-                if running {
-                    d.child(ink::wave(p))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.foreground)
-                                .child("Working"),
-                        )
-                        .child(took)
-                } else {
-                    d.text_sm()
-                        .child(div().min_w_0().truncate().child(match stats.label() {
-                            Some(done) => format!("{done} · {took}"),
-                            None => format!("Thought for {took}"),
-                        }))
-                }
-            })
+            .child(div().min_w_0().truncate().child(match stats.label() {
+                Some(done) => format!("{done} · {took}"),
+                None => format!("Thought for {took}"),
+            }))
             .when(clickable, |d| {
                 d.child(chevron(open))
                     .cursor_pointer()
@@ -1397,76 +1473,53 @@ fn render_work_header(
     }
 }
 
-/// Compact bar folding older completed steps in a running turn's rolling window.
+/// Steps of a running turn that something else came after, folded: like the
+/// line over a finished turn's work.
 fn render_work_rollup(
     thread: &Entity<ThreadState>,
     model: &ThreadModel,
     key: &loft_protocol::ItemId,
-    steps: usize,
-    tools: &[usize],
+    steps: &[usize],
     expanded: bool,
     p: &Palette,
 ) -> AnyElement {
-    let tool_items: Vec<&Item> = tools.iter().filter_map(|&i| model.items.get(i)).collect();
-    let tool_summary = (!tool_items.is_empty()).then(|| summarize(&tool_items));
-    let label = format!(
-        "{} {} earlier {}",
-        if expanded { "Hide" } else { "Show" },
-        steps,
-        if steps == 1 { "step" } else { "steps" }
-    );
+    let steps = steps.iter().filter_map(|&i| model.items.get(i));
+    let tools: Vec<&Item> = steps
+        .filter(|item| matches!(item.body, ItemBody::ToolCall { .. }))
+        .collect();
+    let label = if tools.is_empty() {
+        "Thought".to_owned()
+    } else {
+        summarize(&tools)
+    };
     let toggle_key = key.clone();
     let thread = thread.clone();
-    let bar = h_flex()
+    let line = h_flex()
         .id(SharedString::from(format!("rollup-{}", key.0)))
-        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .gap(px(6.))
         .items_center()
-        .justify_between()
-        .gap_2()
-        .px_2p5()
-        .py(px(5.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.muted.opacity(0.45))
-        .text_xs()
+        .text_sm()
         .text_color(p.muted_foreground)
         .cursor_pointer()
-        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-        .child(
-            h_flex()
-                .flex_none()
-                .gap_1p5()
-                .items_center()
-                .child(chevron(expanded))
-                .child(label),
-        )
-        .when_some(tool_summary, |d, summary| {
-            d.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(p.faint_foreground)
-                    .child(summary),
-            )
-        })
+        .hover(|d| d.text_color(p.foreground))
+        .child(div().min_w_0().truncate().child(label))
+        .child(chevron(expanded))
         .on_click(move |_, _, cx| {
             let key = toggle_key.clone();
             thread.update(cx, |t, cx| t.toggle_rollup(key, cx));
         });
     // Folded steps still show what their tools saw.
-    let pictures = (!expanded && !tool_items.is_empty())
-        .then(|| tool_pictures(&tool_items, &model.thread.cwd, p))
+    let pictures = (!expanded)
+        .then(|| tool_pictures(&tools, &model.thread.cwd, p))
         .flatten();
-    match pictures {
-        Some(pictures) => v_flex()
-            .w_full()
-            .gap_1()
-            .child(bar)
-            .child(pictures)
-            .into_any_element(),
-        None => bar.into_any_element(),
-    }
+    v_flex()
+        .w_full()
+        .gap_1()
+        .child(h_flex().w_full().min_w_0().child(line))
+        .children(pictures)
+        .into_any_element()
 }
 
 /// One paired step on a turn's vertical timeline rail: an optional thought

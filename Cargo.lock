@@ -258,6 +258,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-steps"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "workspace-hack",
+]
+
+[[package]]
 name = "aere-tools"
 version = "0.0.0"
 dependencies = [
@@ -5692,6 +5700,7 @@ dependencies = [
  "aere-cue",
  "aere-ink",
  "aere-reader",
+ "aere-steps",
  "anyhow",
  "base64 0.22.1",
  "block2 0.6.2",

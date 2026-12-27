@@ -700,3 +700,108 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
         .read_with(app.cx, |store, _| store.selected.clone());
     assert_eq!(shown, Some(id("helper")));
 }
+
+/// The engine says how a step of the last turn stands.
+fn steps(app: &mut Shown, name: &str, item: &str, status: &str, body: Value) {
+    let state = app.state(name);
+    state.update(app.cx, |state, cx| {
+        let model = state.model.as_ref().unwrap();
+        let (turn, ordinal) = (model.turns.last().unwrap().id.clone(), model.items.len());
+        let item = json!({
+            "id": item, "thread_id": name, "turn_id": turn, "ordinal": ordinal, "status": status, "body": body,
+            "updated_at_ms": crate::items::now_ms(), "started_at_ms": crate::items::now_ms(),
+        });
+        let event = json!({
+            "seq": model.seq + 1, "thread_id": name, "at_ms": 0,
+            "event": { "type": "item_upserted", "item": item },
+        });
+        state.apply_event(&serde_json::from_value(event).unwrap(), cx);
+    });
+    app.draws();
+}
+
+#[gpui::test]
+fn the_steps_are_one_line_and_a_press_opens_them_above_it(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    let read = |file: &str| {
+        json!({
+            "kind": "tool_call", "tool": "Read", "tool_kind": "file_read", "title": file,
+            "input": { "file_path": file }, "output": null, "is_error": false,
+        })
+    };
+    let says = |app: &Shown| {
+        app.state("chat").read_with(app.cx, |state, _| {
+            let shown = state.now_line.shown().expect("a turn runs");
+            format!("{} {}", shown.verb, shown.rest).trim().to_owned()
+        })
+    };
+    // The rows from the agent's last words on.
+    let rows = |app: &Shown| {
+        app.state("chat").read_with(app.cx, |state, _| {
+            let rows = state.rows.iter().rev();
+            let is_said = |row: &&Row| !matches!(row, Row::Item(_));
+            let mut kinds: Vec<_> = (rows.take_while(is_said))
+                .map(|row| match row {
+                    Row::Work { behind, .. } => format!("line {}", behind.len()),
+                    Row::WorkRollup { steps, .. } => format!("fold {}", steps.len()),
+                    Row::WorkStep { .. } => "step".to_owned(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            kinds.reverse();
+            kinds.join(", ")
+        })
+    };
+    assert_eq!(
+        (says(&app).as_str(), rows(&app).as_str()),
+        ("Working", "line 0")
+    );
+    steps(&mut app, "chat", "a", "in_progress", read("src/a.rs"));
+    assert_eq!(
+        (says(&app).as_str(), rows(&app).as_str()),
+        ("Reading a.rs", "line 1")
+    );
+    steps(&mut app, "chat", "a", "completed", read("src/a.rs"));
+    steps(&mut app, "chat", "b", "completed", read("src/b.rs"));
+    assert_eq!(rows(&app), "line 2");
+
+    let press = |app: &mut Shown| {
+        let at = app.cx.debug_bounds("now-line").expect("the line is there");
+        app.cx
+            .simulate_click(at.center(), gpui::Modifiers::default());
+        app.draws();
+    };
+    press(&mut app);
+    assert_eq!(rows(&app), "step, line 0");
+    press(&mut app);
+    assert_eq!(rows(&app), "line 2");
+
+    // Words of the agent's fold what is above them, and it goes on under them.
+    let words = json!({ "kind": "assistant_message", "text": "Now the other." });
+    steps(&mut app, "chat", "w", "completed", words);
+    assert_eq!(rows(&app), "line 0");
+    steps(&mut app, "chat", "c", "in_progress", read("src/c.rs"));
+    assert_eq!(rows(&app), "line 1");
+    let folds = app.state("chat").read_with(app.cx, |state, _| {
+        (state.rows.iter())
+            .filter(|row| matches!(row, Row::WorkRollup { steps, .. } if steps.len() == 2))
+            .count()
+    });
+    assert_eq!(folds, 1);
+
+    // When the turn is over the line is, too, and nothing looks at it again.
+    app.ends("chat");
+    app.state("chat")
+        .update(app.cx, |state, cx| state.sync_rows(None, cx));
+    app.state("chat").read_with(app.cx, |state, _| {
+        assert!(state.ticker.is_none() && state.now_line.shown().is_none());
+        assert!(
+            !state
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::WorkRollup { .. }))
+        );
+    });
+}
