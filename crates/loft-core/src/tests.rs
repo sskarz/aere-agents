@@ -5643,7 +5643,10 @@ impl Harness for PlayedHarness {
     }
 
     fn capabilities(&self) -> loft_harness::Capabilities {
-        Default::default()
+        loft_harness::Capabilities {
+            native_fork: true,
+            ..Default::default()
+        }
     }
 
     fn open_session(
@@ -6227,6 +6230,41 @@ async fn an_agent_hears_that_its_mode_was_taken_back() {
         s.turn(vec![]).await;
         s.is_ended().await;
         mode = next;
+    }
+
+    // Taken back while another agent runs.
+    p.run_with(HarnessId::CLAUDE).await;
+    let taken_back = Request::SetPermissionMode {
+        thread_id: p.thread.id.clone(),
+        mode: None,
+    };
+    p.core.handle(taken_back).await.unwrap();
+    p.run_with(HarnessId::CODEX).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    assert_eq!((s.cfg.permission_mode, s.cfg.left_mode), (None, true));
+    s.turn(vec![]).await;
+    s.is_ended().await;
+
+    // A fork's first session may end before the agent is told.
+    let fork = Request::ForkThread {
+        thread_id: p.thread.id.clone(),
+        harness: None,
+        share_workspace: true,
+        at_turn: None,
+    };
+    let Response::Forked { thread, .. } = p.core.handle(fork).await.unwrap() else {
+        panic!()
+    };
+    p.thread = thread;
+    for from in [Some("S"), None] {
+        p.send("go").await;
+        let mut s = p.session().await;
+        assert_eq!(s.cfg.fork_from.as_deref(), from);
+        assert!(s.cfg.left_mode);
+        s.ready("F");
+        s.turn(vec![]).await;
+        s.is_ended().await;
     }
 }
 

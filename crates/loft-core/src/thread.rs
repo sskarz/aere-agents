@@ -1001,6 +1001,9 @@ impl ThreadActor {
             }
             entry.model = self.thread.model.clone();
             entry.effort = self.thread.effort.clone();
+            // The mode is the thread's: it may be taken back while another
+            // agent runs.
+            entry.left_mode |= self.thread.permission_mode.is_some();
         }
 
         let (default_model, default_mode, default_effort) =
@@ -2166,6 +2169,12 @@ impl ThreadActor {
         let (fork_from, fork_at, forks_mode) = self.native_fork_source();
         let left_mode =
             self.thread.permission_mode.is_none() && (forks_mode || self.left_mode(&self.thread));
+        if forks_mode {
+            // This session may end before the agent is told. Saved with the
+            // conversation's id.
+            let entry = self.thread.harness_sessions.entry(harness.id().0);
+            entry.or_default().left_mode = true;
+        }
         let begins = self.thread.native_session_id.is_none();
         // Codex keeps the notes our tools come with from its model; the
         // user can have them said to it here. Every other agent reads them.
