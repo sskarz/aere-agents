@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! One actor per active thread. It owns the harness session, maps native ids
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
@@ -2128,10 +2129,17 @@ impl ThreadActor {
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
             let mut events = session.events;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let stopped = tokio::time::timeout(self.core.opts().stop_wait, async {
                 while events.recv().await.is_some() {}
             })
             .await;
+            if stopped.is_err()
+                && let Some(pid) = self.session_pid
+            {
+                // Its adapter hangs too. Forgotten below, nothing else
+                // would end it.
+                loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
+            }
             self.background_work_gone();
         }
         if let Some(pid) = self.session_pid.take() {

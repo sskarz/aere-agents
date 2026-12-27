@@ -148,6 +148,7 @@ fn main() -> Result<()> {
     // Not `drop`: that waits for a download that may never answer. Long
     // enough for git to finish what it is doing to the person's files.
     runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    loft_harness::process::end_groups();
     ended
 }
 

@@ -196,6 +196,8 @@ pub struct CoreOptions {
     pub config: loft_config::Config,
     /// Snapshot cadence for streaming items (ADR-0006: ≈250 ms).
     pub flush_interval: Duration,
+    /// How long an agent gets to stop by itself before it is ended.
+    pub stop_wait: Duration,
     /// Attach the Agentloft MCP server to agent sessions.
     pub mcp_bridge: Option<McpBridge>,
     /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
@@ -233,6 +235,7 @@ impl Default for CoreOptions {
             env: Arc::new(loft_config::process_env()),
             config: loft_config::Config::default(),
             flush_interval: Duration::from_millis(250),
+            stop_wait: Duration::from_secs(8),
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
@@ -2989,9 +2992,15 @@ impl Core {
                 waits.push(rx);
             }
         }
-        for w in waits {
-            let _ = tokio::time::timeout(Duration::from_secs(10), w).await;
-        }
+        // One limit for all of them: they stop side by side. A little longer
+        // than each gets, to end the ones that don't.
+        let limit = self.opts.stop_wait.mul_f32(1.25);
+        let _ = tokio::time::timeout(limit, async {
+            for w in waits {
+                let _ = w.await;
+            }
+        })
+        .await;
     }
 
     /// Whether any agent is at work (upgrade gating): a thread has a
@@ -3089,8 +3098,7 @@ impl Core {
             let answer_file = dir.join(format!("agentloft-ask-{}.txt", uuid::Uuid::new_v4()));
             let mut cmd = tokio::process::Command::new(&binary);
             loft_harness::process::configure_group(&mut cmd);
-            // `EndGroup` ends it. Were it killed first, Windows could no
-            // longer find what it started.
+            // Its `Group` ends it.
             cmd.kill_on_drop(false);
             match kind.as_str() {
                 HarnessId::CLAUDE => {
@@ -3176,7 +3184,7 @@ impl Core {
                 .with_context(|| format!("run {}", binary.display()))?;
             // Given up on (too slow, or the engine ends), it goes with all it
             // started.
-            let mut group = EndGroup(child.id());
+            let group = child.id().map(loft_harness::process::Group::of);
             let stdin = child.stdin.take();
             // Written beside reading its output: a long prompt fills the
             // pipe before the CLI has read it all. A CLI that stops reading
@@ -3188,7 +3196,9 @@ impl Core {
             };
             let (out, ()) = tokio::join!(child.wait_with_output(), write);
             let out = out.with_context(|| format!("run {}", binary.display()))?;
-            group.0 = None;
+            if let Some(group) = group {
+                group.leave();
+            }
             anyhow::ensure!(
                 out.status.success(),
                 "{} failed: {}",
@@ -3209,17 +3219,6 @@ impl Core {
             .map_err(|_| ErrorBody::new(ErrorCode::Harness, "The agent took too long"))?
             .map_err(|e: anyhow::Error| ErrorBody::new(ErrorCode::Harness, format!("{e:#}")))?;
         Ok(Response::Text { text })
-    }
-}
-
-/// Ends the process group of this pid when dropped, unless it was taken out.
-struct EndGroup(Option<u32>);
-
-impl Drop for EndGroup {
-    fn drop(&mut self) {
-        if let Some(pid) = self.0 {
-            loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
-        }
     }
 }
 
