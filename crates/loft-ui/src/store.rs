@@ -1208,19 +1208,20 @@ struct There {
 }
 
 /// Whether a thread that changed from one status to another has come to an
-/// end the person hears of. With each is whether a limit had stopped it.
+/// end the person hears of: `before` says too whether it was put away then,
+/// `after` whether a limit stopped it.
 fn has_finished(
     before: Option<(loft_protocol::ThreadStatus, bool)>,
     after: (loft_protocol::ThreadStatus, bool),
 ) -> bool {
     use loft_protocol::ThreadStatus::*;
     // One that a limit stopped goes on by itself, or fails a little later.
-    // Another that was at rest and says now that it failed did so long ago,
-    // and was opened again.
+    // So does one whose turn failed while something ran in the background.
+    // But one that was put away failed long ago, and is only opened again.
     match (before, after) {
         (Some((Running | WaitingApproval, _)), (Idle, limited)) => !limited,
         (Some((Running | WaitingApproval, _)), (Error, _)) => true,
-        (Some((Idle, had_limit)), (Error, limited)) => had_limit || limited,
+        (Some((Idle, was_resolved)), (Error, _)) => !was_resolved,
         _ => false,
     }
 }
@@ -2133,7 +2134,7 @@ impl AppStore {
                             .threads
                             .iter()
                             .find(|t| t.id == thread.id)
-                            .map(|t| (t.status, t.limit.is_some())),
+                            .map(|t| (t.status, t.is_resolved())),
                         _ => None,
                     };
                     let had_session = match &event.event {

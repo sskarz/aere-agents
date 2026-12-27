@@ -363,6 +363,7 @@ fn app_server_calls(
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
+        .current_dir(loft_config::ask_dir()?)
         .env_clear()
         .envs(env)
         .stdin(Stdio::piped())
@@ -423,6 +424,7 @@ fn probe_plan_limits(
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
+        .current_dir(loft_config::ask_dir()?)
         .env_clear()
         .envs(env)
         .stdin(Stdio::piped())

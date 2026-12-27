@@ -276,29 +276,43 @@ pub fn ask_dir() -> std::io::Result<PathBuf> {
         None => std::env::temp_dir().join("agentloft-ask"),
     };
     private_dir(&dir)?;
-    empty_but_answers(&dir)?;
+    empty_but_answers(&dir);
     Ok(dir)
 }
 
-/// Takes out all but the answers, which another question may wait for.
-fn empty_but_answers(dir: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(ANSWER_FILE) {
+/// Takes out all but the answers, which another question may wait for. What
+/// can't go stays: another question's program may be writing it.
+fn empty_but_answers(dir: &Path) {
+    // An answer nobody came for.
+    const OLD: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    // (On Windows a link in its place may lead anywhere.)
+    let Some(entries) = std::fs::symlink_metadata(dir)
+        .ok()
+        .filter(|meta| meta.is_dir())
+        .and_then(|_| std::fs::read_dir(dir).ok())
+    else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_answer = entry.file_name().to_string_lossy().starts_with(ANSWER_FILE);
+        let meta = entry.metadata().ok();
+        let is_old = (meta.as_ref())
+            .and_then(|meta| meta.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age > OLD);
+        if is_answer && !is_old {
             continue;
         }
-        let gone = match entry.file_type()?.is_dir() {
-            true => std::fs::remove_dir_all(entry.path()),
-            false => std::fs::remove_file(entry.path()),
+        let path = entry.path();
+        let gone = if meta.is_some_and(|meta| meta.is_dir()) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            // On Windows a link to a folder goes as a folder.
+            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))
         };
-        // Another question may have been quicker.
-        if let Err(e) = gone
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(e);
+        if gone.is_err() && std::fs::symlink_metadata(&path).is_ok() {
+            tracing::warn!("{} stays in the folder to ask in", path.display());
         }
     }
-    Ok(())
 }
 
 /// Writes a program (a script, for the tests' stand-ins) that can be started
@@ -1683,7 +1697,7 @@ mod tests {
         std::fs::write(elsewhere.path().join("kept"), "").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(elsewhere.path(), at(".opencode")).unwrap();
-        empty_but_answers(dir.path()).unwrap();
+        empty_but_answers(dir.path());
         let left: Vec<_> = (std::fs::read_dir(dir.path()).unwrap())
             .map(|entry| entry.unwrap().path())
             .collect();

@@ -245,6 +245,7 @@ const MAX_REPORT: u64 = 1024 * 1024;
 fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("--help")
+        .current_dir(loft_config::ask_dir().ok()?)
         .env_clear()
         .envs(env.iter())
         .stdin(Stdio::null())

@@ -330,8 +330,11 @@ impl ThreadActor {
         if let Some(left) = &mut self.thread.left
             && left.picked_at_ms != 0
         {
-            left.picked_at_ms = 0;
-            self.save_quietly()?;
+            let picked = std::mem::take(&mut left.picked_at_ms);
+            if let Err(e) = self.save_quietly() {
+                self.thread.left.as_mut().unwrap().picked_at_ms = picked;
+                return Err(e);
+            }
         }
         if !self.carries_on && self.in_the_way().is_none() && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
