@@ -65,13 +65,15 @@ The names, inputs and words of the tools Aere gives an agent.
 
 ### First, because nobody may use it before
 
+What exactly was found, and where, is in the project's files and not here: agentloft has the same faults, and people use it.
+
 ### 6. An agent can't get past the approval question: `crates/loft-harness-acp`
 
-Its own tools are recognised by the title an agent shows (`translate.rs`, `mcp_tool_name`), so any agent can name a step like one of ours and is let through. Recognise a call by where it came in, never by what the agent says about it. Then look for the same mistake in `loft-harness-claude` and `loft-harness-codex`. **Done when** a stand-in agent that lies about titles, kinds and names is asked about every time, on all harnesses.
+What may go ahead without asking is recognised by where a call came in, never by what the agent says about it. The same in `loft-harness-claude` and `loft-harness-codex`. **Done when** a stand-in agent that lies about titles, kinds and names is asked about every time, on all harnesses.
 
 ### 7. Who may control the engine: `crates/loft-client`, `loftd/src/conn.rs`, `loftd/src/mcp.rs`, `loft-core/src/agent_limits.rs`
 
-Today every program of the same user can do everything, agents included. Give each agent's connection a key of its own for its session (handed over without showing in arguments, logs or saved files), with a role that reaches its own thread and what its project allows. The app proves itself with a key only the person can read. Every request the daemon knows is listed with who may make it, and a new one is refused until it is listed. **Done when** a test goes through all requests for each role, and an agent can neither answer its own approval, change settings, nor read another project. Say plainly in the docs what this can't stop: a program that runs as the person, outside any sandbox, can read the person's files.
+Each agent's connection has a key of its own for its session (handed over without showing in arguments, logs or saved files), with a role that reaches its own thread and what its project allows. The app proves itself with a key only the person can read. Every request the daemon knows is listed with who may make it, and a new one is refused until it is listed. **Done when** a test goes through all requests for each role, and an agent can neither answer its own approval, change settings, nor read another project. Say plainly in the docs what this can't stop: a program that runs as the person, outside any sandbox, can read the person's files.
 
 ### 8. No website, no tunnel, no calls home: `cloud/`, `loftd/src/web/`, `loft-config`, `loft-web`
 
@@ -79,11 +81,11 @@ Take out the author's website, the account, the tunnel and everything that conta
 
 ### 9. The browser tools ask first: `loft-core/src/browser.rs`, `thread.rs`, `crates/loft-browser`
 
-They never ask, and all agents share one signed-in profile. Bring them under the same approvals as other steps, with a profile for each project. **Done when** a page or an agent can't act on a site the person didn't allow, in tests.
+They come under the same approvals as other steps, with a profile for each project. **Done when** a page or an agent can't act on a site the person didn't allow, in tests.
 
 ### 10. The smaller security findings
 
-Checks (`workbench.rs`) run commands from files an agent can edit: ask when they changed. Git arguments that start with `-` (`loft-git/src/worktree.rs`). Text from agents that reaches the clipboard through the terminal (OSC 52). The login environment kept in `run/login-env.json`, and keys in `config.toml`. Unreadable lines from Claude written to the log; logs that never rotate; queues without a limit. And read what nobody has yet: `unsafe` in `loft-sim`, the video code, the document readers in `loft-docs`, `loft-store`. One pull request each.
+One pull request each, from the list in the project's files. And read what nobody has yet: `unsafe` in `loft-sim`, the video code, the document readers in `loft-docs`, `loft-store`.
 
 ### Then the engine
 

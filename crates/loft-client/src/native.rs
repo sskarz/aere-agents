@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The native transport: length-prefixed JSON frames on the daemon's local
 //! socket ([`crate::local`]), and starting the daemon when nothing is listening.
 
@@ -221,7 +222,9 @@ pub async fn connect_or_spawn(
         drop(conn);
         // Wait for the old process itself to exit: it holds the home's lock
         // until it has stopped its agents, and the new daemon needs it.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        // It takes at most 10 s for its agents and 10 s for what else runs
+        // (`shutdown_timeout` in loftd's main).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut wait_ms = 10u64;
         while process_alive(pid) {
             if tokio::time::Instant::now() >= deadline {
