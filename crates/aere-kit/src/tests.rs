@@ -1,8 +1,18 @@
 use super::*;
-use crate::copies::{KEPT_FOR, stays};
+use crate::copies::{self, KEPT_FOR};
 use crate::skills::read_front;
+use crate::take::{As, stays};
 use std::fs;
 use std::time::SystemTime;
+
+/// (Its folder goes only once what is read-only in it can.)
+impl Drop for Try {
+    fn drop(&mut self) {
+        for folder in ["skills", "elsewhere", "private"] {
+            _ = copies::erase(&self.at(folder));
+        }
+    }
+}
 
 struct Try {
     home: tempfile::TempDir,
@@ -74,11 +84,13 @@ fn why<T: std::fmt::Debug>(result: Result<T, Refusal>) -> String {
 /// Writes over a file of a copy, as an agent with every right could.
 fn write_over(file: &Path, text: &str) {
     let folder = file.parent().unwrap();
-    for path in [folder, file] {
+    for (path, mode) in [(folder, 0o700), (file, 0o600)] {
         #[cfg(unix)]
         if path.exists() {
-            fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
         }
+        #[cfg(not(unix))]
+        let _ = mode;
         #[cfg(not(unix))]
         #[allow(clippy::permissions_set_readonly_false)]
         if path.is_file() {
@@ -193,7 +205,7 @@ fn a_skill_is_copied_and_can_be_off_removed_and_back() {
     let picked = t.skill("Write Posts");
     t.write("mine/Write Posts/.git/config", "secret");
     t.write("mine/Write Posts/scripts/run.sh", "echo");
-    assert_eq!(kit.add_skill(&picked).unwrap(), "write-posts");
+    assert_eq!(kit.add_skill(&picked, None).unwrap(), "write-posts");
     // What was picked can go.
     fs::remove_dir_all(&picked).unwrap();
     let skill = kit.skills().unwrap().remove(0);
@@ -207,7 +219,7 @@ fn a_skill_is_copied_and_can_be_off_removed_and_back() {
     kit.turn_skill("write-posts", false).unwrap();
     kit.turn_skill("write-posts", false).unwrap();
     assert!(!kit.skills().unwrap()[0].is_on);
-    assert!(why(kit.add_skill(&t.skill("Write posts"))).contains("already"));
+    assert!(why(kit.add_skill(&t.skill("Write posts"), None)).contains("already"));
 
     let removed = kit.remove_skill("write-posts").unwrap();
     assert!(kit.skills().unwrap().is_empty());
@@ -218,7 +230,7 @@ fn a_skill_is_copied_and_can_be_off_removed_and_back() {
 
     // A new one of the same name is on, and the old one doesn't come back over it.
     let removed = kit.remove_skill("write-posts").unwrap();
-    kit.add_skill(&t.skill("write posts")).unwrap();
+    kit.add_skill(&t.skill("write posts"), None).unwrap();
     assert!(kit.skills().unwrap()[0].is_on);
     assert!(why(kit.put_back(&removed)).contains("took its place"));
 }
@@ -227,7 +239,7 @@ fn a_skill_is_copied_and_can_be_off_removed_and_back() {
 fn no_name_leads_out_of_the_skills() {
     let t = Try::new();
     let kit = t.kit();
-    kit.add_skill(&t.skill("one")).unwrap();
+    kit.add_skill(&t.skill("one"), None).unwrap();
     for id in ["..", ".", "", "../skills/one", "one/", "/", ".adding"] {
         assert!(why(kit.remove_skill(id)).contains("isn’t there"), "{id}");
         assert!(
@@ -248,10 +260,10 @@ fn what_cannot_be_a_skill_says_why() {
     let kit = t.kit();
     let with = |name: &str, text: &str| {
         t.write(&format!("mine/{name}/SKILL.md"), text);
-        why(kit.add_skill(&t.at(&format!("mine/{name}"))))
+        why(kit.add_skill(&t.at(&format!("mine/{name}")), None))
     };
-    assert!(why(kit.add_skill(&t.folder("mine/empty"))).contains("empty has no SKILL.md"));
-    assert!(why(kit.add_skill(&t.at("mine/gone"))).contains("isn’t there"));
+    assert!(why(kit.add_skill(&t.folder("mine/empty"), None)).contains("empty has no SKILL.md"));
+    assert!(why(kit.add_skill(&t.at("mine/gone"), None)).contains("isn’t there"));
     assert!(with("a", "Just text").contains("a name and a description"));
     assert!(with("b", "---\nname: b\n---\n").contains("needs a description"));
     assert!(with("c", "---\ndescription: b\n---\n").contains("needs a name"));
@@ -260,17 +272,18 @@ fn what_cannot_be_a_skill_says_why() {
     for n in 0..MAX_SKILL_FILES {
         fs::write(many.join(n.to_string()), "").unwrap();
     }
-    assert!(why(kit.add_skill(&many)).contains("more than 500 files"));
+    assert!(why(kit.add_skill(&many, None)).contains("more than 500 files"));
     let big = t.skill("big");
     fs::File::create(big.join("film"))
         .unwrap()
         .set_len(MAX_SKILL_BYTES)
         .unwrap();
-    assert!(why(kit.add_skill(&big)).contains("bigger than 20 MB"));
+    assert!(why(kit.add_skill(&big, None)).contains("bigger than 20 MB"));
     for n in 0..MAX_SKILLS {
-        kit.add_skill(&t.skill(&format!("skill {n}"))).unwrap();
+        kit.add_skill(&t.skill(&format!("skill {n}")), None)
+            .unwrap();
     }
-    assert!(why(kit.add_skill(&t.skill("one more"))).contains("20 skills"));
+    assert!(why(kit.add_skill(&t.skill("one more"), None)).contains("20 skills"));
     // Nothing half made is left.
     let skills = t
         .at("private/kits")
@@ -289,26 +302,28 @@ fn the_top_of_a_skill_is_never_a_program() {
         ("within/SKILL.md", program.to_owned()),
         ("within/skill.md", format!("\u{feff}{program}")),
         ("within/SKILL.md", program.replace("---js", "--- js")),
+        // Ends of lines and blanks that not all agents take for such.
+        ("within/SKILL.md", program.replace("---js", "---\rjs")),
+        ("within/SKILL.md", program.replace("---js", "---\u{2028}js")),
+        ("within/SKILL.md", format!("\u{feff}\u{feff}{program}")),
+        ("within/SKILL.md", format!("\n \u{200b}{program}")),
     ] {
         t.write(&format!("mine/one/{file}"), &text);
-        assert!(why(t.kit().add_skill(&skill)).contains("is a program"));
+        assert!(why(t.kit().add_skill(&skill, None)).contains("is a program"));
         fs::remove_dir_all(skill.join("within")).unwrap();
     }
-    #[cfg(unix)]
-    {
-        t.write("mine/one/within/notes.txt", program);
-        std::os::unix::fs::symlink("notes.txt", skill.join("within/SKILL.md")).unwrap();
-        assert!(why(t.kit().add_skill(&skill)).contains("is a program"));
-        fs::remove_dir_all(skill.join("within")).unwrap();
-    }
-    for text in ["", "---", "---  \r\nname: x\r\n---\r\n", "Words --- only"] {
+    for text in [
+        "",
+        "---",
+        "---  \r\nname: x\r\n---\r\n",
+        "Words --- only",
+        "-----\nA line",
+        "\u{feff}---\nname: x\n---\n",
+    ] {
         t.write("mine/one/within/SKILL.md", text);
-        assert!(
-            copies::check(&skill, copies::Limits::SKILL).is_ok(),
-            "{text:?}"
-        );
+        assert!(copies::read(&skill, As::Skill).is_ok(), "{text:?}");
     }
-    t.kit().add_skill(&skill).unwrap();
+    t.kit().add_skill(&skill, None).unwrap();
     // One that became so later isn't given to anyone.
     fs::write(t.given()[0].1.join("within/SKILL.md"), program).unwrap();
     assert!(t.kit().skills().unwrap()[0].problem.is_some());
@@ -321,7 +336,7 @@ fn the_top_of_a_skill_is_never_a_program() {
 fn a_skill_that_lost_its_name_says_so() {
     let t = Try::new();
     let kit = t.kit();
-    let id = kit.add_skill(&t.skill("one")).unwrap();
+    let id = kit.add_skill(&t.skill("one"), None).unwrap();
     let folder = kit.skills().unwrap()[0].folder.clone();
     fs::write(folder.join("SKILL.md"), "Nothing").unwrap();
     let skill = kit.skills().unwrap().remove(0);
@@ -372,8 +387,8 @@ fn front_lines_are_read_as_agents_do() {
 #[test]
 fn an_agent_gets_a_copy_where_it_looks() {
     let t = Try::new();
-    t.kit().add_skill(&t.skill("one")).unwrap();
-    t.kit().add_skill(&t.skill("two")).unwrap();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
+    t.kit().add_skill(&t.skill("two"), None).unwrap();
     let copy = t.copy();
     assert_eq!(copy.skills, copy.root.join(".claude/skills"));
     assert!(copy.root.starts_with(t.at("skills")) && copy.skills.join("two/SKILL.md").is_file());
@@ -410,7 +425,7 @@ fn a_copy_is_read_only_and_keeps_what_runs() {
     )
     .unwrap();
     std::os::unix::fs::symlink("scripts/run.sh", picked.join("run")).unwrap();
-    t.kit().add_skill(&picked).unwrap();
+    t.kit().add_skill(&picked, None).unwrap();
     let one = t.copy().skills.join("one");
     let mode = |path: &str| {
         fs::symlink_metadata(one.join(path))
@@ -432,7 +447,7 @@ fn a_copy_is_read_only_and_keeps_what_runs() {
 #[test]
 fn a_copy_an_agent_changed_is_made_again() {
     let t = Try::new();
-    t.kit().add_skill(&t.skill("one")).unwrap();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
     let copy = t.copy();
     let file = copy.skills.join("one/SKILL.md");
     let text = fs::read_to_string(&file).unwrap();
@@ -454,9 +469,14 @@ fn a_copy_an_agent_changed_is_made_again() {
 #[test]
 fn a_copy_that_became_a_link_is_made_again() {
     let t = Try::new();
-    t.kit().add_skill(&t.skill("one")).unwrap();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
     let copy = t.copy();
-    // The same files, but where an agent may change them later.
+    // The same files, but where an agent may change them later. (Without the right to write in it, a folder can't be moved.)
+    fs::set_permissions(
+        &copy.root,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     fs::rename(&copy.root, t.at("elsewhere")).unwrap();
     std::os::unix::fs::symlink(t.at("elsewhere"), &copy.root).unwrap();
     assert_eq!(t.copy(), copy);
@@ -467,8 +487,8 @@ fn a_copy_that_became_a_link_is_made_again() {
 #[test]
 fn one_bad_skill_leaves_the_others() {
     let t = Try::new();
-    t.kit().add_skill(&t.skill("one")).unwrap();
-    t.kit().add_skill(&t.skill("two")).unwrap();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
+    t.kit().add_skill(&t.skill("two"), None).unwrap();
     let two = t.given()[1].1.clone();
     for n in 0..=MAX_SKILL_FILES {
         fs::write(two.join(n.to_string()), "").unwrap();
@@ -492,6 +512,12 @@ fn one_bad_skill_leaves_the_others() {
 #[cfg(unix)]
 #[test]
 fn a_link_out_of_a_skill_is_refused() {
+    // (Nor one in place of the words, whatever it leads to.)
+    let within = Try::new();
+    let picked = within.skill("one");
+    fs::rename(picked.join("SKILL.md"), picked.join("words.md")).unwrap();
+    std::os::unix::fs::symlink("words.md", picked.join("SKILL.md")).unwrap();
+    assert!(why(within.kit().add_skill(&picked, None)).contains("SKILL.md is a link"));
     let t = Try::new();
     t.write("secret", "s");
     for to in ["/etc/passwd", "../../secret", "a/../../../secret"] {
@@ -499,7 +525,7 @@ fn a_link_out_of_a_skill_is_refused() {
         _ = fs::remove_file(picked.join("link"));
         std::os::unix::fs::symlink(to, picked.join("link")).unwrap();
         assert!(
-            why(t.kit().add_skill(&picked)).contains("outside it (link)"),
+            why(t.kit().add_skill(&picked, None)).contains("outside it (link)"),
             "{to}"
         );
     }
@@ -510,31 +536,49 @@ fn a_link_out_of_a_skill_is_refused() {
 #[test]
 fn instructions_as_a_file() {
     let t = Try::new();
-    let file = t.copies.instructions(t.project, "Use tabs.").unwrap();
-    assert_eq!(fs::read_to_string(&file).unwrap(), "Use tabs.");
-    write_over(&file, "Use spaces.");
-    assert_eq!(t.copies.instructions(t.project, "Use tabs.").unwrap(), file);
-    assert_eq!(fs::read_to_string(&file).unwrap(), "Use tabs.");
-    assert_ne!(t.copies.instructions(t.project, "Other").unwrap(), file);
+    let file = |text: &str| t.copies.instructions(t.project, text).unwrap().0;
+    let tabs = file("Use tabs.");
+    assert_eq!(fs::read_to_string(&tabs).unwrap(), "Use tabs.");
+    write_over(&tabs, "Use spaces.");
+    assert_eq!(file("Use tabs."), tabs);
+    assert_eq!(fs::read_to_string(&tabs).unwrap(), "Use tabs.");
+    assert_ne!(file("Other"), tabs);
+    #[cfg(unix)]
+    {
+        // The same words, but in a folder where an agent may change them later.
+        let root = tabs.parent().unwrap();
+        fs::set_permissions(root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        fs::rename(root, t.at("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(t.at("elsewhere"), root).unwrap();
+        assert_eq!(file("Use tabs."), tabs);
+        assert!(fs::symlink_metadata(root).unwrap().is_dir());
+    }
 }
 
 #[test]
 fn copies_nobody_uses_go() {
     let t = Try::new();
-    t.kit().add_skill(&t.skill("one")).unwrap();
-    let (copy, file) = (
-        t.copy(),
-        t.copies.instructions(t.project, "Use tabs.").unwrap(),
-    );
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
+    let copy = t.copy();
+    let (file, held) = t.copies.instructions(t.project, "Use tabs.").unwrap();
     let home = t.at("skills").join(t.project.to_string());
     fs::create_dir(home.join(".making-x")).unwrap();
     let now = SystemTime::now();
+    let later = now + KEPT_FOR * 2;
     t.copies.tidy(now).unwrap();
     assert!(copy.root.is_dir() && file.is_file());
-    t.copies.tidy(now + KEPT_FOR * 2).unwrap();
+    // A chat may have one for longer than that. Its time begins when it lets go.
+    let root = copy.root.clone();
+    drop(copy);
+    t.copies.tidy(later).unwrap();
+    assert!(!root.exists() && file.is_file() && !home.join(".making-x").exists());
+    drop(held);
+    t.copies.tidy(now).unwrap();
+    assert!(file.is_file());
+    t.copies.tidy(later).unwrap();
     assert!(!home.exists());
     // Made again when one is needed.
-    assert_eq!(t.copy(), copy);
+    assert_eq!(t.copy().root, root);
     t.copies.forget(t.project).unwrap();
     t.copies.forget(t.project).unwrap();
     assert!(!home.exists());
@@ -543,11 +587,42 @@ fn copies_nobody_uses_go() {
     t.copies.tidy(now).unwrap();
 }
 
+/// What the person took out isn't left for agents to read, but one that has it keeps it.
+#[test]
+fn a_change_takes_away_what_no_chat_has() {
+    let t = Try::new();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
+    let copy = t.copy();
+    let another_chat = t.copy();
+    t.copies.drop_unused(t.project).unwrap();
+    drop(another_chat);
+    t.copies.drop_unused(t.project).unwrap();
+    assert!(copy.root.is_dir());
+    let root = copy.root.clone();
+    drop(copy);
+    t.copies.drop_unused(t.project).unwrap();
+    assert!(!root.exists());
+}
+
+#[test]
+fn a_changed_skill_is_what_the_next_chat_gets() {
+    let t = Try::new();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
+    let first = t.copy();
+    let mine = t.given()[0].1.join("SKILL.md");
+    let text = fs::read_to_string(&mine).unwrap().replace("Do it", "Do so");
+    fs::write(mine, text).unwrap();
+    let next = t.copy();
+    assert_ne!(next.root, first.root);
+    let words = |copy: &Copy| fs::read_to_string(copy.skills.join("one/SKILL.md")).unwrap();
+    assert!(words(&next).contains("Do so") && words(&first).contains("Do it"));
+}
+
 #[test]
 fn a_removed_project_leaves_nothing() {
     let t = Try::new();
     t.kit().save_instructions("Use tabs.", "").unwrap();
-    t.kit().add_skill(&t.skill("one")).unwrap();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
     t.kit().forget().unwrap();
     t.kit().forget().unwrap();
     assert!(!t.at("private/kits").join(t.project.to_string()).exists());
@@ -556,7 +631,7 @@ fn a_removed_project_leaves_nothing() {
 #[test]
 fn chats_that_start_together_share_a_copy() {
     let t = Try::new();
-    t.kit().add_skill(&t.skill("one")).unwrap();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
     let given = t.given();
     std::thread::scope(|scope| {
         let all: Vec<_> = (0..8)
@@ -576,4 +651,178 @@ fn chats_that_start_together_share_a_copy() {
                 .all(|copy| copy == &all[0] && copy.skills.join("one/SKILL.md").is_file())
         );
     });
+}
+
+#[test]
+fn a_removed_folder_comes_back_where_it_stood() {
+    let t = Try::new();
+    let kit = t.kit();
+    let all = ["a", "b", "c"].map(|name| t.folder(name));
+    for (at, path) in all.iter().enumerate() {
+        kit.add_folder(path, &t.at("work"), None, at as i64)
+            .unwrap();
+    }
+    let before = kit.folders().unwrap();
+    kit.remove_folder(&all[1]).unwrap();
+    // Its disk may be away by now.
+    fs::remove_dir(&all[1]).unwrap();
+    kit.put_folder_back(&all[1]).unwrap();
+    kit.put_folder_back(&all[1]).unwrap();
+    assert_eq!(kit.folders().unwrap(), before);
+    kit.remove_folder(&all[1]).unwrap();
+    kit.remove_folder(&all[2]).unwrap();
+    assert!(why(kit.put_folder_back(&all[1])).contains("removed since"));
+    // Only what was in the list.
+    assert!(why(kit.put_folder_back(&t.at("work"))).contains("removed since"));
+    kit.put_folder_back(&all[2]).unwrap();
+    assert_eq!(kit.folders().unwrap().len(), 2);
+}
+
+#[test]
+fn a_folder_is_given_only_while_it_is_the_one_that_was_picked() {
+    let t = Try::new();
+    let docs = t.folder("docs");
+    let folder = Folder {
+        path: docs.clone(),
+        added_at_ms: 0,
+    };
+    let closed = t.folder("aere");
+    assert_eq!(folder.is_there(Some(&closed)), Ok(true));
+    // Aere's own folder came to be in it.
+    assert!(why(folder.is_there(Some(&t.folder("docs/aere")))).contains("somewhere else"));
+    fs::remove_dir_all(&docs).unwrap();
+    assert_eq!(folder.is_there(Some(&closed)), Ok(false));
+    #[cfg(unix)]
+    for to in ["aere", "mine"] {
+        std::os::unix::fs::symlink(t.folder(to), &docs).unwrap();
+        assert!(why(folder.is_there(None)).contains("somewhere else"));
+        fs::remove_file(&docs).unwrap();
+    }
+}
+
+#[test]
+fn names_that_come_to_the_same_letters_are_two_skills() {
+    let t = Try::new();
+    let kit = t.kit();
+    let ids =
+        ["日本語", "Письма", "C++", "C#"].map(|name| kit.add_skill(&t.skill(name), None).unwrap());
+    assert_eq!(ids, ["skill", "skill-2", "c", "c-2"]);
+    assert_eq!(t.copy().skills.read_dir().unwrap().count(), 4);
+    assert!(why(kit.add_skill(&t.skill("c++"), None)).contains("already"));
+}
+
+#[test]
+fn a_name_that_isnt_what_it_looks_like_is_refused() {
+    let t = Try::new();
+    let kit = t.kit();
+    let named = |name: &str| {
+        t.write(
+            "mine/x/SKILL.md",
+            &format!("---\nname: {name}\ndescription: d\n---\n"),
+        );
+        kit.add_skill(&t.at("mine/x"), None)
+    };
+    assert!(why(named("abc\u{202e}def")).contains("hidden character"));
+    assert!(why(named(&"a".repeat(101))).contains("longer than 100"));
+    named(&"a".repeat(100)).unwrap();
+    // Somebody's file names stand in our sentences.
+    #[cfg(unix)]
+    {
+        let long = format!("a\u{202e}\n{}", "b".repeat(200));
+        let folder = t.folder("mine").join(&long);
+        fs::create_dir(&folder).unwrap();
+        let said = why(kit.add_skill(&folder, None));
+        assert!(
+            said.starts_with("a??b") && said.chars().count() < 200,
+            "{said}"
+        );
+    }
+    let about = "d\u{200b}".repeat(2_000);
+    t.write(
+        "mine/y/SKILL.md",
+        &format!("---\nname: y\ndescription: {about}\n---\n"),
+    );
+    kit.add_skill(&t.at("mine/y"), None).unwrap();
+    let about = kit.skills().unwrap().pop().unwrap().description;
+    assert_eq!(about, "d".repeat(1_000) + "…");
+}
+
+/// Where no agent may read, nothing is taken from for all of them.
+#[test]
+fn no_skill_comes_from_aeres_own_folder() {
+    let t = Try::new();
+    let mine = t.skill("one");
+    let add = |closed: &Path| t.kit().add_skill(&mine, Some(closed));
+    assert!(why(add(&t.at("mine"))).contains("Aere’s own"));
+    assert!(why(add(&t.folder("mine/one/within"))).contains("Aere’s own"));
+    add(&t.at("private")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_a_skill_is_refused_and_not_waited_for() {
+    let t = Try::new();
+    let mine = t.skill("one");
+    let made = std::process::Command::new("mkfifo")
+        .arg(mine.join("pipe"))
+        .status();
+    assert!(made.unwrap().success());
+    assert!(why(t.kit().add_skill(&mine, None)).contains("isn’t a file (pipe)"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_skill_that_cant_be_read_leaves_the_others() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let t = Try::new();
+    for name in ["one", "two"] {
+        t.kit().add_skill(&t.skill(name), None).unwrap();
+    }
+    let two = t.given()[1].1.clone();
+    fs::remove_file(two.join("SKILL.md")).unwrap();
+    // (Unlike rights, this stops the root user of a container too.)
+    fs::write(two.join("SKILL.md"), [0xff, 0xfe, 0]).unwrap();
+    fs::set_permissions(two.join("SKILL.md"), fs::Permissions::from_mode(0o000)).unwrap();
+    let skills = t.kit().skills().unwrap();
+    assert!(skills[0].problem.is_none() && skills[1].problem.is_some());
+    let made = t
+        .copies
+        .skills(t.project, &t.given(), Layout::Claude)
+        .unwrap();
+    assert_eq!((made.copy.is_some(), made.left_out.len()), (true, 1));
+}
+
+/// What stays in the person's folder doesn't count there, and in a copy everything does.
+#[test]
+fn a_file_the_person_would_not_miss_in_a_copy_is_a_change() {
+    let t = Try::new();
+    t.kit().add_skill(&t.skill("one"), None).unwrap();
+    let copy = t.copy();
+    for name in [".git", ".DS_Store"] {
+        let file = copy.skills.join("one").join(name);
+        write_over(&file, "x");
+        assert_eq!(t.copy(), copy);
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+fn what_was_removed_or_left_half_made_goes_after_a_day() {
+    let t = Try::new();
+    let kit = t.kit();
+    kit.add_skill(&t.skill("one"), None).unwrap();
+    let removed = kit.remove_skill("one").unwrap();
+    let own = t.at("private/kits").join(t.project.to_string());
+    let half = own.join("skills/.adding-x");
+    fs::create_dir(&half).unwrap();
+    kit.add_skill(&t.skill("two"), None).unwrap();
+    let now = SystemTime::now();
+    t.kits.tidy(now).unwrap();
+    assert!(half.is_dir());
+    kit.put_back(&removed).unwrap();
+    kit.remove_skill("one").unwrap();
+    t.kits.tidy(now + UNDO_FOR * 2).unwrap();
+    assert!(!half.exists() && !own.join("removed").exists());
+    assert!(why(kit.put_back(&removed)).contains("isn’t there"));
+    assert_eq!(kit.skills().unwrap().len(), 1);
 }

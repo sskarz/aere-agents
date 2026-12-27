@@ -215,11 +215,11 @@ impl AcpHarness {
 /// [`given::OPENCODE_CONFIG`].
 const OPENCODE_PERMISSION: &str = "OPENCODE_PERMISSION";
 
-/// The rule that keeps OpenCode out of `private` and lets it into `folders`,
-/// after what the person has in that variable themselves: the last rule that
-/// fits is the one that counts.
+/// The rules that let OpenCode into `folders` and keep it out of `private`.
+/// The last rule that fits is the one that counts, so what the person has in
+/// that variable themselves stands between the two.
 /// OpenCode asks about a folder outside the project as `external_directory`;
-/// the `*` keeps this a rule beside theirs of that name, not in its place.
+/// the `*`s keep these rules beside theirs of that name, not in its place.
 ///
 /// Where the project holds the private one (a person's home folder can be one),
 /// OpenCode asks about each file instead, by its path from the project's top
@@ -237,21 +237,15 @@ fn opencode_permission(
             .collect()
     };
     let all = |path: &Path| path.join("*").to_string_lossy().into_owned();
-    let mut outside = serde_json::Map::new();
-    for folder in folders {
-        for path in [folder.to_string_lossy().into_owned(), all(folder)] {
-            outside.insert(path, serde_json::json!("allow"));
-        }
-    }
+    let both = |path: &Path| vec![path.to_string_lossy().into_owned(), all(path)];
+    let folders = folders.iter().filter(|folder| given::is_plain(folder));
+    let opens: serde_json::Map<_, _> = folders
+        .flat_map(|folder| both(folder))
+        .map(|path| (path, serde_json::json!("allow")))
+        .collect();
+    let mut rule = serde_json::json!({});
     if let Some(private) = private {
-        for path in [private.to_string_lossy().into_owned(), all(private)] {
-            // Last, wherever the folders are.
-            outside.shift_remove(&path);
-            outside.insert(path, serde_json::json!("deny"));
-        }
-    }
-    let mut rule = serde_json::json!({ "external_directory*": outside });
-    if let Some(private) = private {
+        rule["external_directory*"] = deny(both(private));
         // Version 2 doesn't look for folders in a command.
         let named = deny(vec![format!("*{}*", private.to_string_lossy())]);
         rule["shell*"] = named;
@@ -266,19 +260,26 @@ fn opencode_permission(
         rule["read*"] = deny(inside.clone());
         rule["edit*"] = deny(inside);
     }
-    let rule = rule.to_string();
-    let rest = rule.trim_start_matches('{');
-    match serde_json::from_str(theirs) {
+    let inside = |rules: &str| {
+        let rules = rules.trim();
+        let rules = rules.strip_prefix('{').unwrap_or(rules);
+        rules.strip_suffix('}').unwrap_or(rules).trim().to_owned()
+    };
+    let opens = match opens.is_empty() {
+        true => String::new(),
+        false => inside(&serde_json::json!({ "external_director*": opens }).to_string()),
+    };
+    let theirs = match serde_json::from_str(theirs) {
         // Not read and written again: the order of its rules counts too.
-        Ok(serde_json::Value::Object(rules)) if !rules.is_empty() => {
-            let open = theirs.strip_suffix('}').unwrap_or(theirs);
-            format!("{open},{rest}")
-        }
+        Ok(serde_json::Value::Object(_)) => inside(theirs),
         Ok(serde_json::Value::String(all)) => {
-            format!("{{\"*\":{},{rest}", serde_json::Value::from(all))
+            format!("\"*\":{}", serde_json::Value::from(all))
         }
-        _ => rule,
-    }
+        _ => String::new(),
+    };
+    let parts = [opens, theirs, inside(&rule.to_string())];
+    let parts = parts.into_iter().filter(|part| !part.is_empty());
+    format!("{{{}}}", parts.collect::<Vec<_>>().join(","))
 }
 
 /// The most a CLI may print when it is asked for its help or its usage.
@@ -778,6 +779,15 @@ impl Harness for AcpHarness {
 
     fn project_files(&self, cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
         project_files::find(&self.id, cwd, env)
+    }
+
+    fn folder_files(&self, folder: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+        match self.id.as_str() {
+            // It may work there, and takes nothing from it.
+            HarnessId::OPENCODE => Vec::new(),
+            // Not tried with the others.
+            _ => self.project_files(folder, env),
+        }
     }
 
     fn leaves_out(&self, brought: &[Brought]) -> bool {
@@ -1331,7 +1341,7 @@ mod tests {
         assert_eq!(oc.keep_out(&c), None);
         c.private_dir = Some(folder.into());
         c.cwd = "/work".into();
-        let ours = r#""external_directory*":{"/home/me/.aere/private":"deny","/home/me/.aere/private/*":"deny"}}"#;
+        let ours = r#""external_directory*":{"/home/me/.aere/private":"deny","/home/me/.aere/private/*":"deny"},"shell*":{"*/home/me/.aere/private*":"deny"}}"#;
         // Theirs stay as they are, in their order, ahead of ours.
         for (theirs, start) in [
             (None, "{"),
@@ -1355,6 +1365,16 @@ mod tests {
             assert_eq!(value, format!("{start}{ours}"));
             serde_json::from_str::<serde_json::Value>(&value).unwrap();
         }
+        // A given folder is open, unless they say something else about it.
+        // One with letters that mean others in a rule is none.
+        c.given.folders = vec!["/docs".into(), "/any*".into(), "/an?y".into()];
+        let theirs = r#"{"external_directory":{"/docs/x":"deny"}}"#;
+        c.env = Arc::new(HashMap::from([(OPENCODE_PERMISSION.into(), theirs.into())]));
+        let (_, value) = oc.keep_out(&c).unwrap();
+        let open = r#"{"external_director*":{"/docs":"allow","/docs/*":"allow"},"#;
+        let between = r#""external_directory":{"/docs/x":"deny"},"#;
+        assert_eq!(value, format!("{open}{between}{ours}"));
+        c.given.folders.clear();
         // Beside it nothing is said about files, only in a project that holds
         // it.
         c.env = Arc::new(HashMap::new());

@@ -3,12 +3,14 @@
 
 use super::notes::new_chat;
 use super::*;
+use loft_harness::brought::Finder;
 use loft_harness::given::{SkillsIn, Words};
-use loft_harness::{SessionConfig, SessionHandle, Takes};
-use loft_protocol::{ContextChange, ErrorCode, Event, ProjectContext};
+use loft_harness::{Brought, ProjectFiles, SessionConfig, SessionHandle, Takes};
+use loft_protocol::{ContextChange, DecisionKind, ErrorCode, Event, ProjectContext, RequestStatus};
 use tokio::sync::mpsc;
 
-/// An agent that takes this much, and says how it was started.
+/// An agent that takes this much, and says how it was started. It runs what
+/// stands in a `.hook`, wherever that is.
 struct Taker(Takes, mpsc::UnboundedSender<(SessionConfig, SessionEnds)>);
 
 impl Harness for Taker {
@@ -22,6 +24,12 @@ impl Harness for Taker {
 
     fn takes(&self) -> Takes {
         self.0
+    }
+
+    fn project_files(&self, cwd: &Path, _: &HashMap<String, String>) -> Vec<Brought> {
+        let mut finder = Finder::new(cwd);
+        finder.each(cwd, &["hook"], Finder::whole);
+        finder.found()
     }
 
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
@@ -117,13 +125,43 @@ impl Place {
         self.gives(ContextChange::TurnSkill { id, is_on }).await;
     }
 
-    async fn starts(&mut self, thread: &ThreadId) -> (SessionConfig, SessionEnds) {
+    async fn send(&self, thread: &ThreadId) {
         let send = Request::SendMessage {
             thread_id: thread.clone(),
             text: "go".into(),
             attachments: vec![],
         };
         self.core.handle(send).await.unwrap();
+    }
+
+    /// Answers what is asked before the agent starts. The files it is about.
+    async fn answers(&mut self, thread: &ThreadId, decision: DecisionKind) -> Vec<String> {
+        let waits = |t: &Thread, _: &[_]| t.status == ThreadStatus::WaitingApproval;
+        wait_for(&self.core, thread, waits).await;
+        assert!(self.sessions.try_recv().is_err(), "it didn't wait");
+        let (_, _, _, requests) = thread_snapshot(&self.core, thread);
+        let open = |r: &loft_protocol::RuntimeRequest| r.status == RequestStatus::Open;
+        let request = requests.into_iter().find(open).unwrap();
+        let respond = Request::RespondRequest {
+            thread_id: thread.clone(),
+            request_id: request.id,
+            decision,
+            reply: None,
+        };
+        self.core.handle(respond).await.unwrap();
+        let files = request.detail["project_files"].as_array().unwrap();
+        let files = files
+            .iter()
+            .map(|file| file[0].as_str().unwrap().to_owned());
+        files.collect()
+    }
+
+    async fn starts(&mut self, thread: &ThreadId) -> (SessionConfig, SessionEnds) {
+        self.send(thread).await;
+        self.started().await
+    }
+
+    async fn started(&mut self) -> (SessionConfig, SessionEnds) {
         let started = tokio::time::timeout(HUNG, self.sessions.recv()).await;
         started.unwrap().unwrap()
     }
@@ -148,6 +186,191 @@ impl Place {
         });
         notices.collect()
     }
+}
+
+fn skills_in(cfg: &SessionConfig) -> Vec<String> {
+    let Some(skills) = &cfg.given.skills else {
+        return Vec::new();
+    };
+    let names = std::fs::read_dir(&skills.folder).unwrap();
+    let names = names.map(|skill| skill.unwrap().file_name().into_string().unwrap());
+    let mut names: Vec<_> = names.collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn what_a_folder_or_a_skill_would_run_is_asked_about_first() {
+    let mut place = Place::new(ALL).await;
+    let write = |place: &Place, file: &str, text: &str| {
+        std::fs::write(place.dir.path().join(file), text).unwrap();
+    };
+    write(&place, "more/a.hook", "one");
+    write(&place, "skills/letters/b.hook", "one");
+    std::fs::create_dir(place.dir.path().join("plain")).unwrap();
+    place.gives_all().await;
+    let path = place.path("plain");
+    place.gives(ContextChange::AddFolder { path }).await;
+    let (id, is_on) = ("maths".to_owned(), true);
+    place.gives(ContextChange::TurnSkill { id, is_on }).await;
+    let in_more = PathBuf::from(place.path("more")).join("a.hook");
+    let in_more = in_more.to_string_lossy().into_owned();
+    let both = [&*in_more, "skills/letters/b.hook"];
+    let folders = |place: &Place, all: &[&str]| -> Vec<PathBuf> {
+        all.iter().map(|name| place.path(name).into()).collect()
+    };
+
+    // No: all but those.
+    let first = place.thread().await;
+    place.send(&first).await;
+    assert_eq!(place.answers(&first, DecisionKind::Deny).await, both);
+    let (cfg, _first) = place.started().await;
+    assert_eq!(cfg.project_files, ProjectFiles::BringNothing);
+    assert_eq!(cfg.given.folders, folders(&place, &["plain"]));
+    assert_eq!(skills_in(&cfg), ["maths"]);
+    assert!(cfg.given.instructions.is_some());
+    let told = place.told(&first);
+    assert!(
+        told[0].contains("without the folders and skills"),
+        "{told:?}"
+    );
+
+    // Yes: all of it, and the next chat isn't asked.
+    let second = place.thread().await;
+    place.send(&second).await;
+    assert_eq!(place.answers(&second, DecisionKind::AllowOnce).await, both);
+    let everything = |place: &Place, cfg: &SessionConfig| {
+        assert_eq!(cfg.given.folders, folders(place, &["more", "plain"]));
+        assert_eq!(skills_in(cfg), ["letters", "maths"]);
+    };
+    let (cfg, _second) = place.started().await;
+    everything(&place, &cfg);
+    let third = place.thread().await;
+    let (cfg, _third) = place.starts(&third).await;
+    everything(&place, &cfg);
+    // Nor when another skill that runs nothing changes.
+    let kits = loft_config::Paths::new(place.dir.path().join("aere")).kits_dir();
+    let maths = kits
+        .join(place.project.as_str())
+        .join("skills/maths/more.md");
+    std::fs::write(maths, "x").unwrap();
+    let fourth = place.thread().await;
+    let (cfg, _fourth) = place.starts(&fourth).await;
+    everything(&place, &cfg);
+
+    // What changed is asked about again, with the project's own.
+    write(&place, "more/a.hook", "two");
+    write(&place, "work/c.hook", "one");
+    let fifth = place.thread().await;
+    place.send(&fifth).await;
+    let asked = place.answers(&fifth, DecisionKind::Deny).await;
+    assert_eq!(asked, ["c.hook", both[0], both[1]]);
+    let (cfg, _fifth) = place.started().await;
+    assert_eq!(cfg.project_files, ProjectFiles::LeftOut);
+    assert_eq!(cfg.given.folders, folders(&place, &["plain"]));
+    assert_eq!(skills_in(&cfg), ["maths"]);
+}
+
+/// What stands where the folder was isn't what the person picked.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_became_a_link_is_not_followed() {
+    let mut place = Place::new(ALL).await;
+    place.gives_all().await;
+    let more = place.dir.path().join("more");
+    std::fs::remove_dir(&more).unwrap();
+    for to in ["aere/private", "skills"] {
+        std::fs::create_dir_all(place.dir.path().join(to)).unwrap();
+        std::os::unix::fs::symlink(place.dir.path().join(to), &more).unwrap();
+        let thread = place.thread().await;
+        let (cfg, _ends) = place.starts(&thread).await;
+        assert!(cfg.given.folders.is_empty(), "{to}");
+        let told = place.told(&thread);
+        assert!(told[0].contains("leads somewhere else"), "{told:?}");
+        assert!(place.core.given_folders(&place.project).is_empty());
+        std::fs::remove_file(&more).unwrap();
+    }
+}
+
+/// Nor does what can't be read hide the rest from the person.
+#[tokio::test]
+async fn a_damaged_list_stops_no_chat() {
+    let mut place = Place::new(ALL).await;
+    place.gives_all().await;
+    let kits = loft_config::Paths::new(place.dir.path().join("aere")).kits_dir();
+    let list = kits.join(place.project.as_str()).join("kit.json");
+    std::fs::write(list, "{").unwrap();
+    let thread = place.thread().await;
+    let (cfg, _ends) = place.starts(&thread).await;
+    assert_eq!(cfg.given.instructions.unwrap().text, "Be brief");
+    let told = place.told(&thread);
+    assert!(told[0].contains("damaged"), "{told:?}");
+    let context = Request::ProjectContext {
+        project_id: place.project.clone(),
+    };
+    let there = place.core.handle(context).await.unwrap();
+    let Response::ProjectContext { context } = there else {
+        panic!("{there:?}")
+    };
+    assert_eq!(context.instructions, "Be brief");
+    let problem = context.problem.unwrap();
+    assert_eq!(problem.matches("damaged").count(), 1, "{problem}");
+}
+
+/// A chat goes on with what it has. Started again it gets what there is
+/// then, and what is left out isn't said again.
+#[tokio::test]
+async fn an_agent_that_starts_again_gets_what_there_is_now() {
+    let mut place = Place::new(Takes {
+        folders: false,
+        ..ALL
+    })
+    .await;
+    place.gives_all().await;
+    let thread = place.thread().await;
+    let (cfg, ends) = place.starts(&thread).await;
+    let copy = cfg.given.skills.unwrap().root;
+    let folder_unsaid = |place: &Place| {
+        place
+            .told(&thread)
+            .iter()
+            .filter(|t| t.contains("folders"))
+            .count()
+    };
+    assert_eq!(folder_unsaid(&place), 1);
+    ends.events.send(HarnessEvent::SessionReady {
+        native_session_id: "s".into(),
+        model: None,
+        slash_commands: vec![],
+        models: vec![],
+    });
+    let over = "Be brief".to_owned();
+    let text = "Be long".to_owned();
+    place
+        .gives(ContextChange::Instructions { text, over })
+        .await;
+    let id = "letters".to_owned();
+    place
+        .gives(ContextChange::RemoveSkill { id: id.clone() })
+        .await;
+    assert!(copy.exists(), "it runs with that");
+
+    ends.events.send(HarnessEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    });
+    let over = |t: &Thread, _: &[_]| matches!(t.status, ThreadStatus::Idle | ThreadStatus::Error);
+    wait_for(&place.core, &thread, over).await;
+    let (cfg, _ends) = place.starts(&thread).await;
+    assert_eq!(cfg.given.instructions.unwrap().text, "Be long");
+    assert!(cfg.given.skills.is_none());
+    assert_eq!(folder_unsaid(&place), 1);
+    // Nothing of it is left to be read once nobody has it.
+    place
+        .gives(ContextChange::RestoreSkill { id: id.clone() })
+        .await;
+    place.gives(ContextChange::RemoveSkill { id }).await;
+    assert!(!copy.exists());
 }
 
 #[tokio::test]

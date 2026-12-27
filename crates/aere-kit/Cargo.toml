@@ -8,6 +8,8 @@ repository = "https://github.com/sskarz/aere-agents"
 publish.workspace = true
 
 [dependencies]
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
 loft-config = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

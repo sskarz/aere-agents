@@ -5,7 +5,7 @@
 //! <kits>/<project>/instructions.md     the person's words for every chat of the project, as they wrote them
 //!                 /kit.json            its folders, and the skills that are off
 //!                 /skills/<skill>/     a copy of what the person picked, with its SKILL.md
-//!                 /removed/<id>/       a skill that was removed, while that can be undone
+//!                 /removed/<id>/       a skill that was removed, for a day
 //! <copies>/<project>/<what>-<layout>/  what an agent is given: read-only, and named after what is in it
 //! ```
 //!
@@ -16,10 +16,11 @@
 
 mod copies;
 mod skills;
+mod take;
 #[cfg(test)]
 mod tests;
 
-pub use copies::{Copies, Copy, Layout, Made};
+pub use copies::{Copies, Copy, Held, Layout, Made};
 pub use skills::{Removed, Skill};
 
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 use uuid::Uuid;
 
 /// Longer ones cost every chat too much of what it can hold.
@@ -35,6 +37,9 @@ pub const MAX_FOLDERS: usize = 20;
 pub const MAX_SKILLS: usize = 20;
 pub const MAX_SKILL_FILES: usize = 500;
 pub const MAX_SKILL_BYTES: u64 = 20 * 1024 * 1024;
+
+/// What was removed goes for good after this long.
+const UNDO_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Why it can't be, in a sentence for the person.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,11 +63,59 @@ pub(crate) fn no<T>(why: impl Into<String>) -> Result<T, Refusal> {
     Err(Refusal(why.into()))
 }
 
+/// What can't be seen, or turns the text around it.
+pub(crate) fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// A name out of somebody's files, in a sentence: a "?" for what can't be seen, and no longer than a line.
+pub(crate) fn shown(name: &str) -> String {
+    const MOST: usize = 120;
+    let seen = |c| if is_unseen(c) { '?' } else { c };
+    let mut out: String = name.chars().take(MOST).map(seen).collect();
+    if name.chars().nth(MOST).is_some() {
+        out.push('…');
+    }
+    out
+}
+
 /// A folder the project's agents may work in beside its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     pub path: PathBuf,
     pub added_at_ms: i64,
+}
+
+impl Folder {
+    /// Whether agents can be given it now. No: it isn't there, as on a disk that was taken out. Refused: something else stands at its place,
+    /// which the person didn't pick. `closed`: as in [`Kit::add_folder`].
+    pub fn is_there(&self, closed: Option<&Path>) -> Result<bool, Refusal> {
+        if !self.path.is_dir() {
+            return Ok(false);
+        }
+        let now = loft_config::canonicalize(&self.path)?;
+        if now != self.path || is_closed(&now, closed) {
+            return no(format!(
+                "{} leads somewhere else now. Remove it and add it again.",
+                shown(&self.path.to_string_lossy())
+            ));
+        }
+        Ok(true)
+    }
+}
+
+/// Its real path, or as it is when there is nothing.
+fn whole(path: &Path) -> PathBuf {
+    loft_config::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// Whether `path` is in Aere's own folder, or around it.
+fn is_closed(path: &Path, closed: Option<&Path>) -> bool {
+    let closed = closed.map(whole);
+    closed.is_some_and(|closed| path.starts_with(&closed) || closed.starts_with(path))
 }
 
 /// `kit.json`
@@ -72,6 +125,8 @@ pub(crate) struct Lists {
     folders: Vec<Folder>,
     /// By the names of their folders.
     skills_off: Vec<String>,
+    /// The folder that was removed last, and where it stood, to be put back.
+    removed: Option<(usize, Folder)>,
 }
 
 /// The kits of all projects.
@@ -95,6 +150,26 @@ impl Kits {
             folder: self.folder.join(project.to_string()),
             lock: self.lock.clone(),
         }
+    }
+
+    /// Takes away what was removed a while ago, and what an engine that stopped left half made.
+    pub fn tidy(&self, now: SystemTime) -> io::Result<()> {
+        let _alone = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_over = |path: &Path| {
+            let since = std::fs::symlink_metadata(path).and_then(|about| about.modified());
+            since.is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > UNDO_FOR))
+        };
+        let mut ended = Ok(());
+        for kit in copies::inside(&self.folder)? {
+            let mut over = vec![kit.join("removed")];
+            let skills = copies::inside(&kit.join("skills")).unwrap_or_default();
+            over.extend(skills.into_iter().filter(|path| skills::is_half_made(path)));
+            for path in over.into_iter().filter(|path| is_over(path)) {
+                // One that can't go doesn't keep the others.
+                ended = ended.and(copies::erase(&path));
+            }
+        }
+        ended
     }
 }
 
@@ -190,14 +265,10 @@ impl Kit {
         if path.to_str().is_none() {
             return no("Agents can’t read that folder’s name.");
         }
-        let whole =
-            |path: &Path| loft_config::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         if path == whole(own) {
             return no("That is the project’s own folder.");
         }
-        if let Some(closed) = closed.map(whole)
-            && (path.starts_with(&closed) || closed.starts_with(&path))
-        {
+        if is_closed(&path, closed) {
             return no("Aere’s own files are in there. Pick a folder inside it.");
         }
         let _alone = self.alone();
@@ -221,7 +292,27 @@ impl Kit {
     pub fn remove_folder(&self, path: &Path) -> Result<(), Refusal> {
         let _alone = self.alone();
         let mut lists = self.lists()?;
-        lists.folders.retain(|folder| folder.path != path);
+        let Some(at) = lists.folders.iter().position(|folder| folder.path == path) else {
+            return Ok(());
+        };
+        lists.removed = Some((at, lists.folders.remove(at)));
+        self.save_lists(&lists)
+    }
+
+    /// Puts back the folder that was removed last, where it stood. It may be away.
+    pub fn put_folder_back(&self, path: &Path) -> Result<(), Refusal> {
+        let _alone = self.alone();
+        let mut lists = self.lists()?;
+        if lists.folders.iter().any(|folder| folder.path == path) {
+            return Ok(());
+        }
+        let Some((at, folder)) = lists.removed.take().filter(|(_, last)| last.path == path) else {
+            return no("Another folder was removed since. Add this one again.");
+        };
+        if lists.folders.len() >= MAX_FOLDERS {
+            return no("Another folder took its place.");
+        }
+        lists.folders.insert(at.min(lists.folders.len()), folder);
         self.save_lists(&lists)
     }
 

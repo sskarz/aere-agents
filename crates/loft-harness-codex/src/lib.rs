@@ -109,6 +109,15 @@ impl Harness for CodexHarness {
         project_files::find(cwd, env)
     }
 
+    /// It reads `.codex` only in the folder it was started in.
+    fn folder_files(
+        &self,
+        _: &std::path::Path,
+        _: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        Vec::new()
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
         let binary = resolve_binary(&cfg)?;
         let mut cmd = Command::new(&binary);

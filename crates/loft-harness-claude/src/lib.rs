@@ -140,6 +140,14 @@ impl Harness for ClaudeHarness {
         project_files::find(cwd, env)
     }
 
+    fn folder_files(
+        &self,
+        folder: &std::path::Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::of_a_folder(folder, env)
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
         let binary = resolve_binary(&cfg)?;
         let mut cmd = Command::new(&binary);
@@ -429,7 +437,17 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     }
     args.extend(cfg.extra_args.iter().cloned());
     if cfg.project_files == ProjectFiles::LeftOut {
-        args.extend(project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args));
+        let without = project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args);
+        // The project's settings go with all added folders' skills, so those
+        // the person gave come another way (as `.claude:<name>`).
+        if without
+            .first()
+            .is_some_and(|arg| arg == "--setting-sources")
+            && let Some(dot) = (cfg.given.skills.as_ref()).and_then(|s| s.folder.parent())
+        {
+            args.extend(["--plugin-dir".into(), dot.to_string_lossy().into_owned()]);
+        }
+        args.extend(without);
     }
     args
 }
@@ -775,6 +793,32 @@ mod tests {
         for files in [ProjectFiles::BringNothing, ProjectFiles::Allowed] {
             assert_eq!(args(files).last().unwrap(), "user,project");
         }
+    }
+
+    #[test]
+    fn the_projects_own_skills_stay_when_its_settings_are_left_out() {
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join(".mcp.json");
+        std::fs::write(&file, r#"{"mcpServers": {"one": {"command": "x"}}}"#).unwrap();
+        let mut c = cfg();
+        c.cwd = project.path().into();
+        c.project_files = ProjectFiles::LeftOut;
+        c.given.skills = Some(loft_harness::given::Skills {
+            root: "/copy".into(),
+            folder: "/copy/.claude/skills".into(),
+        });
+        let has = |c: &SessionConfig, args: &[&str]| {
+            let all = build_args(c);
+            all.windows(args.len()).any(|some| some == args)
+        };
+        // Without a server alone it still reads what else is there.
+        assert!(has(&c, &["--add-dir", "/copy"]));
+        assert!(!has(&c, &["--plugin-dir"]));
+        std::fs::write(&file, "{not json").unwrap();
+        assert!(has(&c, &["--setting-sources", "user"]));
+        assert!(has(&c, &["--plugin-dir", "/copy/.claude"]));
+        c.given.skills = None;
+        assert!(!has(&c, &["--plugin-dir"]));
     }
 
     #[test]

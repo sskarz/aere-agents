@@ -463,6 +463,12 @@ pub trait Harness: Send + Sync + 'static {
     fn project_files(&self, _cwd: &Path, _env: &HashMap<String, String>) -> Vec<Brought> {
         Vec::new()
     }
+    /// The same of a folder the person gave the project beside its own
+    /// ([`Given`]), or of the copy of its skills. As project files when it
+    /// isn't known to take less from there.
+    fn folder_files(&self, folder: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+        self.project_files(folder, env)
+    }
     /// Whether the agent can be started without what they bring
     /// ([`ProjectFiles::LeftOut`]).
     fn leaves_out(&self, _brought: &[Brought]) -> bool {

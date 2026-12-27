@@ -5,16 +5,23 @@
 //! Checked with OpenCode 1.19.6 and 2.6.7.
 
 use loft_harness::Given;
+use loft_harness::brought::from_text;
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
 /// Settings as JSON, which OpenCode adds to those of its files.
 pub const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
 
+/// Whether OpenCode can be let into `folder`: in its rules these stand for
+/// any letters, so it would be let into others too.
+pub fn is_plain(folder: &Path) -> bool {
+    !folder.to_string_lossy().contains(['*', '?'])
+}
+
 /// The project's words and skills, and `rules` about folders (added to those
 /// they are given), beside what `theirs` (the variable as the person has it)
-/// says. `None`: it isn't plain JSON, or says something else there than
-/// expected, so it stays as it is.
+/// says. `None`: it isn't JSON, or says something else there than expected,
+/// so it stays as it is.
 ///
 /// Written as version 1 has it, which version 2 takes too. But where theirs
 /// is as version 2 has it, so is ours.
@@ -25,7 +32,10 @@ pub fn opencode_config(
 ) -> Option<String> {
     let theirs = theirs.map(str::trim).filter(|t| !t.is_empty());
     let mut config: Map<String, Value> = match theirs {
-        Some(theirs) => serde_json::from_str(theirs).ok()?,
+        Some(theirs) => match from_text(theirs)? {
+            Value::Object(theirs) => theirs,
+            _ => return None,
+        },
         None => Map::new(),
     };
     let add = |to: &mut Map<String, Value>, key: &str, path: &Path| {
@@ -47,11 +57,20 @@ pub fn opencode_config(
     if let Some(list) = config.get_mut("permissions") {
         let rules: Map<String, Value> = serde_json::from_str(&rules("")).ok()?;
         let list = list.as_array_mut()?;
+        // The last one that fits counts: theirs over what we allow, and what
+        // we close over all.
+        let mut opens = Vec::new();
         for (action, rules) in &rules {
             for (resource, effect) in rules.as_object().into_iter().flatten() {
-                list.push(json!({ "action": action, "resource": resource, "effect": effect }));
+                let to = if effect == "allow" {
+                    &mut opens
+                } else {
+                    &mut *list
+                };
+                to.push(json!({ "action": action, "resource": resource, "effect": effect }));
             }
         }
+        list.splice(0..0, opens);
     } else {
         let theirs = config.get("permission").map(Value::to_string);
         let rules = serde_json::from_str(&rules(&theirs.unwrap_or_default())).ok()?;
@@ -78,7 +97,7 @@ mod tests {
             }),
         };
         let rules = |theirs: &str| match theirs {
-            "" => r#"{"read*":{"/a":"deny"}}"#.to_owned(),
+            "" => r#"{"open*":{"/b":"allow"},"read*":{"/a":"deny"}}"#.to_owned(),
             theirs => format!(r#"{{"was":{theirs},"read*":{{"/a":"deny"}}}}"#),
         };
         let config = opencode_config(&given, rules, theirs)?;
@@ -89,7 +108,8 @@ mod tests {
     fn opencode_gets_it_beside_what_the_person_has() {
         let rule = json!({ "/a": "deny" });
         let ours = json!({ "instructions": ["/x/i.md"],
-            "skills": { "paths": ["/x/s/.agents/skills"] }, "permission": { "read*": rule } });
+            "skills": { "paths": ["/x/s/.agents/skills"] },
+            "permission": { "open*": { "/b": "allow" }, "read*": rule } });
         assert_eq!(added(None), Some(ours.clone()));
         assert_eq!(added(Some(" ")), Some(ours));
         let theirs = r#"{ "model": "m", "instructions": ["a.md"], "skills": { "urls": ["u"], "paths": ["p"] } }"#;
@@ -97,7 +117,7 @@ mod tests {
             added(Some(theirs)),
             Some(json!({ "model": "m", "instructions": ["a.md", "/x/i.md"],
                 "skills": { "urls": ["u"], "paths": ["p", "/x/s/.agents/skills"] },
-                "permission": { "read*": rule } }))
+                "permission": { "open*": { "/b": "allow" }, "read*": rule } }))
         );
         assert_eq!(
             added(Some(r#"{ "permission": "ask" }"#)).unwrap()["permission"],
@@ -105,15 +125,22 @@ mod tests {
         );
         assert_eq!(
             added(Some(r#"{ "permissions": [1] }"#)).unwrap()["permissions"],
-            json!([1, { "action": "read*", "resource": "/a", "effect": "deny" }])
+            json!([
+                { "action": "open*", "resource": "/b", "effect": "allow" },
+                1,
+                { "action": "read*", "resource": "/a", "effect": "deny" },
+            ])
         );
+        // As OpenCode reads it, comments too.
+        let theirs = "{ // mine\n \"model\": \"m\", }";
+        assert_eq!(added(Some(theirs)).unwrap()["model"], "m");
         assert_eq!(
             added(Some(r#"{ "skills": ["p"] }"#)).unwrap()["skills"],
             json!(["p", "/x/s/.agents/skills"])
         );
         // Theirs stays whole when it can't be added to.
         for theirs in [
-            "{ // mine\n}",
+            "{ \"model\" }",
             "[]",
             r#"{ "instructions": "a.md" }"#,
             r#"{ "skills": true }"#,

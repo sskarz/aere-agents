@@ -1035,6 +1035,9 @@ pub struct ProjectContext {
     pub folders: Vec<ProjectFolder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<ProjectSkill>,
+    /// Why some of it is missing here: it can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1071,8 +1074,11 @@ pub enum ContextChange {
     AddFolder {
         path: String,
     },
-    /// The folder itself stays.
+    /// The folder itself stays. The last one can be put back.
     RemoveFolder {
+        path: String,
+    },
+    RestoreFolder {
         path: String,
     },
     /// The folder with the skill's SKILL.md, which is copied.

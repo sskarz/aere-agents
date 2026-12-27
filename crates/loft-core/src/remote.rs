@@ -760,6 +760,7 @@ impl Core {
                 }
                 ContextChange::Instructions { .. }
                 | ContextChange::RemoveFolder { .. }
+                | ContextChange::RestoreFolder { .. }
                 | ContextChange::TurnSkill { .. }
                 | ContextChange::RemoveSkill { .. }
                 | ContextChange::RestoreSkill { .. } => Ok(()),

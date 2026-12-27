@@ -733,7 +733,8 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
         }
 
         let mut resume = None;
-        for go in ["it begins", "it goes on"] {
+        for go in ["it begins", "it goes on", "it was taken away"] {
+            let has_it = go != "it was taken away";
             // OpenCode has no such mode: it works like that by itself.
             let mode = (name != "opencode").then_some(PermissionMode::AcceptEdits);
             let mut cfg = computer.session(mode);
@@ -750,6 +751,9 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
                     folder: folder.clone(),
                 }),
             };
+            if !has_it {
+                cfg.given = Default::default();
+            }
             let mut session = Session::open(agent, cfg);
             session.answer = DecisionKind::Deny;
             for (folder, is_given) in [("given", true), ("other", false)] {
@@ -770,14 +774,16 @@ async fn an_agent_gets_what_the_person_gave_the_project() {
                 // Version 2 of OpenCode writes anywhere by itself.
                 let shown = computer.model.turn.lock().unwrap().shown.clone();
                 let anywhere = name == "opencode" && shown.iter().any(|t| t == "shell");
-                let writes = is_given || anywhere;
+                let writes = (is_given && has_it) || anywhere;
                 assert_eq!(file.exists(), writes, "{name}, {go}: {heard}, {seen:#?}");
-                assert!(!is_given || session.asked == 0, "{name}, {go}: {seen:#?}");
+                let may = is_given && has_it;
+                assert!(!may || session.asked == 0, "{name}, {go}: {seen:#?}");
                 _ = std::fs::remove_file(file);
             }
             let told = computer.model.turn.lock().unwrap().told.clone();
             let own = (name == "codex").then_some(OWN);
-            for what in [WORDS, SKILL].into_iter().chain(own) {
+            let given = [WORDS, SKILL].into_iter().filter(|_| has_it);
+            for what in given.chain(own) {
                 assert!(told.contains(what), "{name}, {go}, {what}: {told}");
             }
             resume = session.id.clone();

@@ -207,6 +207,8 @@ dependencies = [
 name = "aere-kit"
 version = "0.0.0"
 dependencies = [
+ "cap-fs-ext",
+ "cap-std",
  "loft-config",
  "serde",
  "serde_json",

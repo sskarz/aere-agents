@@ -1,7 +1,8 @@
 //! A project's own skills: folders with a SKILL.md that only its chats load, whichever agent runs them.
 
-use crate::copies::{self, Limits, erase};
-use crate::{Kit, MAX_SKILLS, Refusal, no, read};
+use crate::copies::{self, erase};
+use crate::take::{As, Entry, Kind, open_real, take};
+use crate::{Kit, MAX_SKILLS, Refusal, is_closed, is_unseen, no, shown};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,27 +31,27 @@ impl Kit {
         self.folder.join("skills")
     }
 
-    /// By name.
+    /// By name. One that can't be read says so, and leaves the others.
     pub fn skills(&self) -> Result<Vec<Skill>, Refusal> {
         let off = self.lists()?.skills_off;
         let folder = self.skills_folder();
         let mut skills = Vec::new();
         for id in names(&folder)? {
             let folder = folder.join(&id);
-            let front = front(&folder)?;
-            let problem = match &front {
-                Some(front) => front.problem(),
-                None => Some("Its SKILL.md is gone.".into()),
+            let (front, problem) = match copies::read(&folder, As::Look) {
+                Ok(entries) => match front(&entries) {
+                    Some(front) => {
+                        let problem = front.problem();
+                        (front, problem)
+                    }
+                    None => (Front::default(), Some("Its SKILL.md is gone.".into())),
+                },
+                Err(why) => (Front::default(), Some(why.0)),
             };
-            let problem = problem.or_else(|| {
-                let found = copies::check(&folder, Limits::SKILL);
-                found.err().map(|why| why.0)
-            });
-            let front = front.unwrap_or_default();
             skills.push(Skill {
                 is_on: !off.contains(&id),
-                name: front.name.unwrap_or_else(|| id.clone()),
-                description: front.description.unwrap_or_default(),
+                name: front.name_or(&id),
+                description: front.about(),
                 id,
                 problem,
                 folder,
@@ -60,13 +61,19 @@ impl Kit {
         Ok(skills)
     }
 
-    /// Copies the skill in the folder `picked`, which stays as it is. Its id here.
-    pub fn add_skill(&self, picked: &Path) -> Result<String, Refusal> {
-        let picked = fs::canonicalize(picked).or_else(|_| no("That folder isn’t there."))?;
+    /// Copies the skill in the folder `picked`, which stays as it is. Its id here. `closed`: Aere's own folder that no agent may read.
+    pub fn add_skill(&self, picked: &Path, closed: Option<&Path>) -> Result<String, Refusal> {
+        let isnt_there = |_| Refusal("That folder isn’t there.".into());
+        let picked = loft_config::canonicalize(picked).map_err(isnt_there)?;
+        if is_closed(&picked, closed) {
+            return no("Aere’s own files are in there. Pick a folder inside it.");
+        }
         let called = picked.file_name().unwrap_or_default().to_string_lossy();
-        let Some(front) = front(&picked)? else {
+        let entries = take(&open_real(&picked).map_err(isnt_there)?, &called, As::Skill)?;
+        let Some(front) = front(&entries) else {
             return no(format!(
-                "{called} has no SKILL.md. Pick the folder that has one."
+                "{} has no SKILL.md. Pick the folder that has one.",
+                shown(&called)
             ));
         };
         if let Some(problem) = front.problem() {
@@ -83,12 +90,13 @@ impl Kit {
         self.make()?;
         loft_config::private_dir(&folder)?;
         // Outside the lock: it may be large, and nobody else knows of it.
-        let making = folder.join(format!(".adding-{}", Uuid::new_v4()));
-        copies::check(&picked, Limits::SKILL)?;
-        let made = copies::copy(&picked, &making, Limits::SKILL).and_then(|()| {
+        let making = folder.join(format!("{HALF_MADE}{}", Uuid::new_v4()));
+        let made = copies::write(&entries, &making).map_err(Refusal::from);
+        let made = made.and_then(|()| {
             let _alone = self.alone();
             let now = names(&folder)?;
-            if now.contains(&id) {
+            let same = |skill: &Skill| skill.name.to_lowercase() == name.to_lowercase();
+            if self.skills()?.iter().any(same) {
                 return no(format!("This project already has a skill called {name}."));
             }
             if now.len() >= MAX_SKILLS {
@@ -96,18 +104,24 @@ impl Kit {
                     "A project can have {MAX_SKILLS} skills of its own."
                 ));
             }
+            // Other names can come to the same letters, as all in Japanese do.
+            let id = std::iter::once(id.clone())
+                .chain((2..).map(|n| format!("{id}-{n}")))
+                .find(|id| !now.contains(id))
+                .unwrap_or_default();
             // One of that name may have been turned off, and then removed.
             let mut lists = self.lists()?;
             if lists.skills_off.contains(&id) {
                 lists.skills_off.retain(|off| *off != id);
                 self.save_lists(&lists)?;
             }
-            Ok(fs::rename(&making, folder.join(&id))?)
+            fs::rename(&making, folder.join(&id))?;
+            Ok(id)
         });
         if made.is_err() {
             _ = erase(&making);
         }
-        made.map(|()| id)
+        made
     }
 
     pub fn turn_skill(&self, id: &str, is_on: bool) -> Result<(), Refusal> {
@@ -121,13 +135,14 @@ impl Kit {
         self.save_lists(&lists)
     }
 
-    /// The person may have changed its files here, so it can be put back until something else is removed.
+    /// The person may have changed its files here, so it can be put back until something else is removed, for a day.
     pub fn remove_skill(&self, id: &str) -> Result<Removed, Refusal> {
         let _alone = self.alone();
         self.has_skill(id)?;
         let removed = self.folder.join("removed");
         erase(&removed)?;
         loft_config::private_dir(&removed)?;
+        // (The folder it is put in has its time from this.)
         fs::rename(self.skills_folder().join(id), removed.join(id))?;
         Ok(Removed(id.to_owned()))
     }
@@ -152,6 +167,14 @@ impl Kit {
         }
         no("That skill isn’t there any more.")
     }
+}
+
+const HALF_MADE: &str = ".adding-";
+
+/// Whether it is a skill that was being added.
+pub(crate) fn is_half_made(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| name.starts_with(HALF_MADE))
 }
 
 /// The folders in `folder`, but for hidden ones and links.
@@ -191,6 +214,8 @@ fn dashed(name: &str) -> String {
     if out.is_empty() { "skill" } else { out }.to_owned()
 }
 
+const MAX_NAME: usize = 100;
+
 /// The lines on top of a SKILL.md.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Front {
@@ -202,6 +227,12 @@ impl Front {
     /// Agents choose a skill by these two: one without either is never used, or not loaded at all.
     fn problem(&self) -> Option<String> {
         let missing = match (&self.name, &self.description) {
+            (Some(name), Some(_)) if name.chars().any(is_unseen) => {
+                return Some("Its name has a hidden character in it.".into());
+            }
+            (Some(name), Some(_)) if name.chars().count() > MAX_NAME => {
+                return Some(format!("Its name is longer than {MAX_NAME} characters."));
+            }
             (Some(_), Some(_)) => return None,
             (Some(_), None) => "a description",
             (None, Some(_)) => "a name",
@@ -209,23 +240,35 @@ impl Front {
         };
         Some(format!("Its SKILL.md needs {missing} at the top."))
     }
+
+    fn name_or(&self, id: &str) -> String {
+        shown(self.name.as_deref().unwrap_or(id))
+    }
+
+    /// What is shown of the description.
+    fn about(&self) -> String {
+        const MOST: usize = 1_000;
+        let about = self.description.as_deref().unwrap_or_default();
+        let mut seen: String = about
+            .chars()
+            .filter(|c| !is_unseen(*c))
+            .take(MOST)
+            .collect();
+        if about.chars().nth(MOST).is_some() {
+            seen.push('…');
+        }
+        seen
+    }
 }
 
 /// `None`: the folder has no SKILL.md.
-fn front(folder: &Path) -> Result<Option<Front>, Refusal> {
-    const MAX: u64 = 1024 * 1024;
-    let file = folder.join("SKILL.md");
-    match fs::metadata(&file) {
-        Ok(found) if found.is_file() && found.len() <= MAX => {}
-        Ok(_) => return Ok(Some(Front::default())),
-        Err(_) => return Ok(None),
-    }
-    match read(&file) {
-        Ok(text) => Ok(text.map(|text| read_front(&text))),
-        // (Not text.)
-        Err(err) if err.kind() == io::ErrorKind::InvalidData => Ok(Some(Front::default())),
-        Err(err) => Err(err.into()),
-    }
+fn front(entries: &[Entry]) -> Option<Front> {
+    let file = entries.iter().find(|entry| entry.path == "SKILL.md")?;
+    let Kind::File { bytes, .. } = &file.kind else {
+        return None;
+    };
+    // (It is text, or it wouldn't have been taken.)
+    std::str::from_utf8(bytes).ok().map(read_front)
 }
 
 /// As much YAML as these lines have: plain, quoted, folded and literal text.

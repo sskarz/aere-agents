@@ -32,6 +32,38 @@ fn print_of(brought: &[Brought]) -> Option<String> {
     Some(format!("{:x}", hash.finalize()))
 }
 
+/// All that an agent would start or allow by itself where it is about to
+/// work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Brings {
+    /// By the project's own files.
+    pub own: Vec<Brought>,
+    /// By what the person gave the project: one list for each folder and
+    /// each skill, so that a yes to one stays when another comes.
+    pub given: Vec<Vec<Brought>>,
+}
+
+impl Brings {
+    pub fn is_empty(&self) -> bool {
+        self.own.is_empty() && self.given.is_empty()
+    }
+
+    fn lists(&self) -> impl Iterator<Item = &[Brought]> {
+        let own = (!self.own.is_empty()).then_some(&self.own);
+        own.into_iter().chain(&self.given).map(Vec::as_slice)
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = &Brought> {
+        self.lists().flatten()
+    }
+
+    /// Whether the agent can start without. (A folder or a skill the person
+    /// gave can always stay away.)
+    pub fn can_be_left_out(&self, harness: &dyn Harness) -> bool {
+        self.own.is_empty() || harness.leaves_out(&self.own)
+    }
+}
+
 /// Where the answers are kept: apart from the project's commands.
 fn key(project: &ProjectId, harness: &HarnessId) -> String {
     format!("{project}/{harness}")
@@ -45,6 +77,23 @@ impl Core {
         brought: &[Brought],
     ) -> bool {
         print_of(brought).is_some_and(|print| self.is_allowed(&key(project, harness), &print))
+    }
+
+    pub(crate) fn all_approved(
+        &self,
+        project: &ProjectId,
+        harness: &HarnessId,
+        brings: &Brings,
+    ) -> bool {
+        let mut lists = brings.lists();
+        lists.all(|brought| self.files_approved(project, harness, brought))
+    }
+
+    /// Remember the yes to all of it.
+    pub(crate) fn approve_all(&self, project: &ProjectId, harness: &HarnessId, brings: &Brings) {
+        for brought in brings.lists() {
+            self.approve_files(project, harness, brought);
+        }
     }
 
     /// Remember the yes to `brought`, with the project's allowed commands.
@@ -106,15 +155,15 @@ impl Core {
     }
 }
 
-/// The card that asks about `brought`.
+/// The card that asks about it.
 pub(crate) fn request(
     thread: &ThreadId,
     turn: Option<TurnId>,
     harness: &dyn Harness,
-    brought: &[Brought],
+    brings: &Brings,
 ) -> RuntimeRequest {
     let agent = crate::forks::harness_display(&harness.id());
-    let mut files: Vec<&str> = brought.iter().map(|b| b.file.as_str()).collect();
+    let mut files: Vec<&str> = brings.all().map(|b| b.file.as_str()).collect();
     files.dedup();
     let more = files.len().saturating_sub(3);
     files.truncate(3);
@@ -123,8 +172,8 @@ pub(crate) fn request(
     } else {
         String::new()
     };
-    let brings: Vec<serde_json::Value> = brought
-        .iter()
+    let shown: Vec<serde_json::Value> = brings
+        .all()
         .map(|b| {
             let name = if b.name.is_empty() {
                 b.file.clone()
@@ -136,13 +185,15 @@ pub(crate) fn request(
             serde_json::json!([name, b.what, is_all])
         })
         .collect();
-    let without = harness.leaves_out(brought);
+    let without = brings.can_be_left_out(harness);
     let mut options = vec![DecisionKind::AllowOnce];
     if without {
         options.push(DecisionKind::Deny);
     }
     options.push(DecisionKind::DenyAndStop);
-    let denied = if without {
+    let denied = if brings.own.is_empty() {
+        format!("Denied, {agent} starts without those folders and skills.")
+    } else if without {
         format!(
             "Denied, {agent} starts without this project's settings, and may not see its \
              instructions."
@@ -150,7 +201,7 @@ pub(crate) fn request(
     } else {
         format!("{agent} can't start without them.")
     };
-    let holds = if brought.iter().all(|b| b.whole.is_some()) {
+    let holds = if brings.all().all(|b| b.whole.is_some()) {
         "in this project without asking until they change"
     } else {
         "this time: not all of it could be looked at, so you are asked again"
@@ -163,7 +214,7 @@ pub(crate) fn request(
         kind: RequestKind::ToolApproval,
         title: format!("Project settings for {agent}: {}{more}", files.join(", ")),
         detail: serde_json::json!({
-            "project_files": brings,
+            "project_files": shown,
             "decision_reason": format!(
                 "{agent} starts or allows these by itself. Allowed, it does so {holds}. {denied}"
             ),
@@ -855,12 +906,16 @@ mod tests {
             what: "x".into(),
             whole: Some("x".into()),
         };
-        let ask = |needs_them, brought: &[Brought]| {
+        let asks = |needs_them, brings: &Brings| {
             let agent = Agent {
                 needs_them,
                 ..Default::default()
             };
-            request(&ThreadId::new(), None, &agent, brought)
+            request(&ThreadId::new(), None, &agent, brings)
+        };
+        let ask = |needs_them, own: &[Brought]| {
+            let (own, given) = (own.to_vec(), Vec::new());
+            asks(needs_them, &Brings { own, given })
         };
         let (yes, no, stop) = (
             DecisionKind::AllowOnce,
@@ -882,6 +937,17 @@ mod tests {
         let reason = card.detail["decision_reason"].as_str().unwrap();
         assert!(
             reason.ends_with("Fake can't start without them."),
+            "{reason}"
+        );
+        // What the person gave can always stay away.
+        let own = Vec::new();
+        let given = vec![vec![brought("a")], vec![brought("b")]];
+        let card = asks(true, &Brings { own, given });
+        assert_eq!(card.title, "Project settings for Fake: a, b");
+        assert_eq!(card.options, [yes, no, stop]);
+        let reason = card.detail["decision_reason"].as_str().unwrap();
+        assert!(
+            reason.ends_with("starts without those folders and skills."),
             "{reason}"
         );
     }

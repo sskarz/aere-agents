@@ -292,7 +292,7 @@ fn from_filled_in(text: &str) -> Option<Value> {
 }
 
 /// JSON with comments or without. `None` when it can't be made sense of.
-fn from_text(text: &str) -> Option<Value> {
+pub fn from_text(text: &str) -> Option<Value> {
     let strict = serde_json::from_str(text).ok();
     strict.or_else(|| serde_json::from_str(&without_comments(text)?).ok())
 }

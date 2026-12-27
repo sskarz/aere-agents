@@ -2,7 +2,7 @@
 //! Projects with stand-in agents: a coordinator and its threads, with nobody
 //! connected, and a daemon that is killed at every point.
 
-use crate::tests::thread_snapshot;
+use crate::tests::{thread_snapshot, wait_for};
 use crate::{Core, CoreOptions, McpBridge, SESSION_PASS_ENV};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,

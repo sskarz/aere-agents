@@ -79,42 +79,73 @@ pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
     }
     for dir in folders.iter().chain(&main) {
         let dir = dir.join(".claude");
-        if is_own(&dir) {
-            continue;
-        }
-        // A folder of skills can be a plugin, with servers and hooks. Claude
-        // takes it in a folder the person trusted in its terminal once.
-        let skills = dir.join("skills");
-        let in_plugin = |path: &Path| {
-            let folders = path.ancestors().skip(1);
-            let folders = folders.take_while(|dir| dir.starts_with(&skills));
-            let mut manifests = folders.map(|dir| dir.join(".claude-plugin"));
-            manifests.any(|dir| dir.symlink_metadata().is_ok())
-        };
-        for kind in ["agents", "commands", "skills"] {
-            finder.each(&dir.join(kind), &["md", "json"], |finder, path| {
-                let json = path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-                if json && in_plugin(path) {
-                    return finder.whole(path);
-                } else if json && path.is_file() && !path.is_symlink() {
-                    // A skill's own data.
-                    return;
-                }
-                let keys = [
-                    "hooks",
-                    "mcpServers",
-                    "allowed-tools",
-                    "allowed_tools",
-                    "allowedTools",
-                    "permissionMode",
-                ];
-                finder.front_matter(path, &keys);
-            });
+        if !is_own(&dir) {
+            words(&mut finder, &dir);
         }
     }
     finder.found()
+}
+
+/// What Claude Code takes from the `.claude` of a folder it was only given
+/// (`--add-dir`): agents, commands and skills, and which plugins to use. No
+/// hooks, servers or permissions, and nothing from the folders above.
+pub fn of_a_folder(folder: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+    let own = own_folder(env).and_then(|dir| dir.canonicalize().ok());
+    let dir = folder.join(".claude");
+    let mut finder = Finder::new(folder);
+    if own.is_some() && dir.canonicalize().ok() == own {
+        return Vec::new();
+    }
+    const PLUGINS: [&str; 2] = ["enabledPlugins", "extraKnownMarketplaces"];
+    for name in ["settings.json", "settings.local.json"] {
+        let path = dir.join(name);
+        match finder.parsed(&path) {
+            Some(mut value) => {
+                if let Some(settings) = value.as_object_mut() {
+                    settings.retain(|key, _| PLUGINS.contains(&key.as_str()));
+                }
+                finder.value(&path, &value, &[], &PLUGINS);
+            }
+            None => finder.whole(&path),
+        }
+    }
+    words(&mut finder, &dir);
+    finder.found()
+}
+
+/// The agents, commands and skills in a `.claude`.
+fn words(finder: &mut Finder, dir: &Path) {
+    // A folder of skills can be a plugin, with servers and hooks. Claude
+    // takes it in a folder the person trusted in its terminal once.
+    let skills = dir.join("skills");
+    let in_plugin = |path: &Path| {
+        let folders = path.ancestors().skip(1);
+        let folders = folders.take_while(|dir| dir.starts_with(&skills));
+        let mut manifests = folders.map(|dir| dir.join(".claude-plugin"));
+        manifests.any(|dir| dir.symlink_metadata().is_ok())
+    };
+    for kind in ["agents", "commands", "skills"] {
+        finder.each(&dir.join(kind), &["md", "json"], |finder, path| {
+            let json = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            if json && in_plugin(path) {
+                return finder.whole(path);
+            } else if json && path.is_file() && !path.is_symlink() {
+                // A skill's own data.
+                return;
+            }
+            let keys = [
+                "hooks",
+                "mcpServers",
+                "allowed-tools",
+                "allowed_tools",
+                "allowedTools",
+                "permissionMode",
+            ];
+            finder.front_matter(path, &keys);
+        });
+    }
 }
 
 /// Whether all of it is servers that can be named: then the rest of the
@@ -278,6 +309,46 @@ mod tests {
             assert_eq!(found.len(), 1, "{file} {text}");
             assert!(found[0].contains(name), "{found:?}");
         }
+    }
+
+    #[test]
+    fn of_a_given_folder_only_what_claude_takes_from_there_counts() {
+        let repo = Repo::new();
+        let found = |folder: &str| {
+            let named = |b: Brought| format!("{} {}: {}", b.file, b.name, b.what);
+            let found = of_a_folder(&repo.path(folder), &repo.env);
+            found.into_iter().map(named).collect::<Vec<_>>()
+        };
+        // Above it, and what is a project's alone.
+        repo.write("repo/.claude/skills/a/SKILL.md", AGENT);
+        repo.write("repo/app/.mcp.json", SERVER);
+        let hooks = r#"{"hooks": {"Stop": [1]}, "permissions": {"allow": ["Bash"]}}"#;
+        repo.write("repo/app/.claude/settings.json", hooks);
+        assert!(found("repo/app").is_empty(), "{:?}", found("repo/app"));
+
+        repo.write(
+            "repo/app/.claude/settings.local.json",
+            r#"{"hooks": {"Stop": [1]}, "enabledPlugins": {"p@m": true}}"#,
+        );
+        repo.write("repo/app/.claude/settings.json", "{not json");
+        repo.write("repo/app/.claude/agents/a.md", AGENT);
+        repo.write("repo/app/.claude/commands/b.md", AGENT);
+        repo.write("repo/app/.claude/skills/c/SKILL.md", AGENT);
+        repo.write("repo/app/.claude/skills/d/.claude-plugin/plugin.json", "{}");
+        assert_eq!(
+            found("repo/app"),
+            [
+                ".claude/settings.json : {not json",
+                ".claude/settings.local.json p@m: true",
+                ".claude/agents/a.md : hooks: 1",
+                ".claude/commands/b.md : hooks: 1",
+                ".claude/skills/c/SKILL.md : hooks: 1",
+                ".claude/skills/d/.claude-plugin/plugin.json : {}",
+            ]
+        );
+        // The person's own home, given as a folder.
+        repo.write("home/.claude/agents/a.md", AGENT);
+        assert!(found("home").is_empty());
     }
 
     #[test]

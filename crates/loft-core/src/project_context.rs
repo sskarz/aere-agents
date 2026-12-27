@@ -6,14 +6,15 @@
 //! An agent is given it as it starts. One that runs goes on with what it had.
 
 use crate::{Core, CoreResult, ErrorBody, ErrorCode, internal};
-use aere_kit::{Copies, Kit, Kits, Layout, Refusal, Removed};
+use aere_kit::{Copies, Held, Kit, Kits, Layout, Refusal, Removed};
 use loft_harness::given::{Given, Instructions, Skills, SkillsIn, Words, goes_without};
-use loft_harness::{Harness, Takes};
+use loft_harness::{Brought, Harness};
 use loft_protocol::{
     ContextChange, Event, Project, ProjectContext, ProjectFolder, ProjectId, ProjectSkill, Response,
 };
 use loft_store::now_ms;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Where it all is.
@@ -43,10 +44,66 @@ fn refused(why: Refusal) -> ErrorBody {
 #[derive(Debug, Default)]
 pub(crate) struct Gives {
     pub given: Given,
+    /// What the agent would start or allow by itself because of it: a list
+    /// for each folder and each skill. The person is asked first.
+    pub brings: Vec<Vec<Brought>>,
+    /// What it gets when they say no: all but those.
+    pub without: Given,
     pub notices: Vec<String>,
+    /// The agent's copies stay for as long as this.
+    pub held: Vec<Held>,
 }
 
-fn gives(kit: &Kit, copies: &Copies, project: Uuid, agent: &str, takes: Takes) -> Gives {
+/// Who it is for.
+struct For<'a> {
+    harness: &'a dyn Harness,
+    env: &'a HashMap<String, String>,
+    project: Uuid,
+    /// Aere's own folder.
+    closed: Option<&'a Path>,
+}
+
+impl For<'_> {
+    /// What the agent takes from `folder`, by names as `named` has them.
+    fn brought(&self, folder: &Path, named: impl Fn(&str) -> String) -> Vec<Brought> {
+        let mut brought = self.harness.folder_files(folder, self.env);
+        for b in &mut brought {
+            b.file = named(&b.file);
+        }
+        brought
+    }
+}
+
+impl For<'_> {
+    /// The same of a copy of skills, by the skill it is in. One without a
+    /// name is about all of them.
+    fn of_skills(&self, skills: &Skills) -> Vec<(String, Vec<Brought>)> {
+        let within = skills.folder.strip_prefix(&skills.root);
+        let within = within.unwrap_or(&skills.folder).components();
+        let within: String = within
+            .map(|part| part.as_os_str().to_string_lossy() + "/")
+            .collect();
+        let named = |file: &str| match file.strip_prefix(&within) {
+            Some(file) => format!("skills/{file}"),
+            None => file.to_owned(),
+        };
+        let mut by_skill: Vec<(String, Vec<Brought>)> = Vec::new();
+        for brought in self.brought(&skills.root, named) {
+            let file = brought.file.strip_prefix("skills/");
+            let skill = file.and_then(|file| file.split_once('/'));
+            let skill = skill.map(|(id, _)| id).unwrap_or_default();
+            match by_skill.iter_mut().find(|(id, _)| id == skill) {
+                Some((_, list)) => list.push(brought),
+                None => by_skill.push((skill.to_owned(), vec![brought])),
+            }
+        }
+        by_skill
+    }
+}
+
+fn gives(kit: &Kit, copies: &Copies, to: &For) -> Gives {
+    let (takes, project) = (to.harness.takes(), to.project);
+    let agent = crate::forks::harness_display(&to.harness.id());
     let mut gives = Gives::default();
     let mut without = Vec::new();
     // What can't be read never stops a chat. It is said instead.
@@ -63,7 +120,10 @@ fn gives(kit: &Kit, copies: &Copies, project: Uuid, agent: &str, takes: Takes) -
         Some(words) => {
             let file = match words {
                 Words::Text => Ok(None),
-                Words::File => copies.instructions(project, &text).map(Some),
+                Words::File => copies.instructions(project, &text).map(|(file, held)| {
+                    gives.held.push(held);
+                    Some(file)
+                }),
             };
             match file {
                 Ok(file) => gives.given.instructions = Some(Instructions { text, file }),
@@ -71,6 +131,7 @@ fn gives(kit: &Kit, copies: &Copies, project: Uuid, agent: &str, takes: Takes) -
             }
         }
     }
+    gives.without.instructions = gives.given.instructions.clone();
 
     let folders = kit.folders().unwrap_or_else(|why| {
         or_say(why);
@@ -78,12 +139,25 @@ fn gives(kit: &Kit, copies: &Copies, project: Uuid, agent: &str, takes: Takes) -
     });
     // One that is on a disk that isn't there is left out without a word: the
     // list says so.
-    let folders = folders.into_iter().map(|folder| folder.path);
-    let folders: Vec<_> = folders.filter(|path| path.is_dir()).collect();
-    if takes.folders {
-        gives.given.folders = folders;
-    } else if !folders.is_empty() {
+    let is_there = |folder: &aere_kit::Folder| {
+        folder.is_there(to.closed).unwrap_or_else(|why| {
+            or_say(why);
+            false
+        })
+    };
+    let folders: Vec<_> = folders.into_iter().filter(is_there).collect();
+    if !takes.folders && !folders.is_empty() {
         without.push("folders");
+    }
+    for folder in folders.into_iter().filter(|_| takes.folders) {
+        let path = folder.path;
+        let brought = to.brought(&path, |file| path.join(file).to_string_lossy().into_owned());
+        if brought.is_empty() {
+            gives.without.folders.push(path.clone());
+        } else {
+            gives.brings.push(brought);
+        }
+        gives.given.folders.push(path);
     }
 
     let skills = kit.skills().unwrap_or_else(|why| {
@@ -104,20 +178,44 @@ fn gives(kit: &Kit, copies: &Copies, project: Uuid, agent: &str, takes: Takes) -
     match layout {
         _ if on.is_empty() => {}
         None => without.push("skills"),
-        Some(layout) => match copies.skills(project, &on, layout) {
-            Ok(made) => {
-                for (name, why) in made.left_out {
-                    or_say(Refusal(format!("{name} was left out. {why}")));
-                }
-                gives.given.skills = made.copy.map(|copy| Skills {
-                    root: copy.root,
-                    folder: copy.skills,
+        Some(layout) => {
+            let mut give = |on: &[(String, PathBuf)]| {
+                let made = copies.skills(project, on, layout)?;
+                let left_out = made.left_out.into_iter();
+                let left_out = left_out.map(|(name, why)| format!("{name} was left out. {why}"));
+                let skills = made.copy.map(|copy| {
+                    gives.held.push(copy.held);
+                    Skills {
+                        root: copy.root,
+                        folder: copy.skills,
+                    }
                 });
+                Ok((skills, left_out.collect::<Vec<_>>()))
+            };
+            match give(&on) {
+                Ok((skills, left_out)) => {
+                    left_out.into_iter().for_each(|why| or_say(Refusal(why)));
+                    let brings = (skills.as_ref()).map(|skills| to.of_skills(skills));
+                    let brings = brings.unwrap_or_default();
+                    // Asked for only what is left when the person says no.
+                    if !brings.is_empty() {
+                        on.retain(|(id, _)| {
+                            brings.iter().all(|(of, _)| of != id && !of.is_empty())
+                        });
+                        let (skills, _) = give(&on).unwrap_or_default();
+                        gives.without.skills = skills;
+                    } else {
+                        gives.without.skills = skills.clone();
+                    }
+                    let brings = brings.into_iter().map(|(_, brought)| brought);
+                    gives.brings.extend(brings);
+                    gives.given.skills = skills;
+                }
+                Err(why) => or_say(why),
             }
-            Err(why) => or_say(why),
-        },
+        }
     }
-    notices.extend(goes_without(agent, &without));
+    notices.extend(goes_without(&agent, &without));
     gives.notices = notices;
     gives
 }
@@ -135,16 +233,28 @@ impl Core {
         let Ok(id) = of(project) else {
             return Gives::default();
         };
-        let agent = crate::forks::harness_display(&harness.id());
-        let kit = places.kits.of(id);
-        gives(&kit, &places.copies, id, &agent, harness.takes())
+        let hcfg = crate::harness_config(&self.config(), &harness.id());
+        let to = For {
+            harness,
+            env: &crate::agent_env(&self.env(), &hcfg),
+            project: id,
+            closed: self.closed_home(),
+        };
+        gives(&places.kits.of(id), &places.copies, &to)
+    }
+
+    /// Aere's own folder.
+    fn closed_home(&self) -> Option<&Path> {
+        self.opts().paths.as_ref().map(|paths| paths.home.as_path())
     }
 
     /// The folders the person gave a project beside its own.
     pub(crate) fn given_folders(&self, project: &ProjectId) -> Vec<std::path::PathBuf> {
         let kit = (self.places.as_ref()).and_then(|places| Some(places.kits.of(of(project).ok()?)));
         let folders = kit.and_then(|kit| kit.folders().ok()).unwrap_or_default();
-        folders.into_iter().map(|folder| folder.path).collect()
+        let folders = folders.into_iter();
+        let there = folders.filter(|folder| folder.is_there(self.closed_home()) == Ok(true));
+        there.map(|folder| folder.path).collect()
     }
 
     async fn with_kit<T: Send + 'static>(
@@ -164,13 +274,25 @@ impl Core {
         if self.is_chats(&of) {
             return Err(not_for_chats());
         }
-        let context = self.with_kit(project, |kit| {
-            let folders = kit.folders()?.into_iter().map(|folder| ProjectFolder {
-                is_there: folder.path.is_dir(),
+        let closed = self.closed_home().map(Path::to_owned);
+        let context = self.with_kit(project, move |kit| {
+            // What can't be read leaves the rest.
+            let mut problems = Vec::new();
+            let mut or_say = |why: Refusal| problems.push(why.0);
+            let folders = kit.folders().unwrap_or_else(|why| {
+                or_say(why);
+                Vec::new()
+            });
+            let folders = folders.into_iter().map(|folder| ProjectFolder {
+                is_there: folder.is_there(closed.as_deref()) == Ok(true),
                 path: folder.path.to_string_lossy().into_owned(),
                 added_at_ms: folder.added_at_ms,
             });
-            let skills = kit.skills()?.into_iter().map(|skill| ProjectSkill {
+            let skills = kit.skills().unwrap_or_else(|why| {
+                or_say(why);
+                Vec::new()
+            });
+            let skills = skills.into_iter().map(|skill| ProjectSkill {
                 id: skill.id,
                 name: skill.name,
                 description: skill.description,
@@ -178,10 +300,17 @@ impl Core {
                 problem: skill.problem,
                 path: skill.folder.to_string_lossy().into_owned(),
             });
+            let instructions = kit.instructions().unwrap_or_else(|why| {
+                or_say(why);
+                String::new()
+            });
+            // (The folders and which skills are off stand in one file.)
+            problems.dedup();
             Ok(ProjectContext {
-                instructions: kit.instructions()?,
+                instructions,
                 folders: folders.collect(),
                 skills: skills.collect(),
+                problem: (!problems.is_empty()).then(|| problems.join(" ")),
             })
         });
         Ok(Response::ProjectContext {
@@ -199,7 +328,15 @@ impl Core {
             return Err(not_for_chats());
         }
         let own = std::path::PathBuf::from(&of.root_path);
-        let closed = self.opts().paths.as_ref().map(|paths| paths.home.clone());
+        let closed = self.closed_home().map(Path::to_owned);
+        let private = self.opts().paths.as_ref().map(|paths| paths.private_dir());
+        // What isn't given any more isn't left for agents to read either.
+        let takes_away = matches!(
+            &change,
+            ContextChange::Instructions { .. }
+                | ContextChange::RemoveSkill { .. }
+                | ContextChange::TurnSkill { is_on: false, .. }
+        );
         let done = self.with_kit(project, move |kit| match change {
             ContextChange::Instructions { text, over } => kit.save_instructions(&text, &over),
             ContextChange::AddFolder { path } => kit.add_folder(
@@ -209,8 +346,10 @@ impl Core {
                 now_ms(),
             ),
             ContextChange::RemoveFolder { path } => kit.remove_folder(Path::new(&path)),
+            ContextChange::RestoreFolder { path } => kit.put_folder_back(Path::new(&path)),
             ContextChange::AddSkill { path } => {
-                kit.add_skill(&crate::expand_tilde(&path)).map(|_| ())
+                let path = crate::expand_tilde(&path);
+                kit.add_skill(&path, private.as_deref()).map(|_| ())
             }
             ContextChange::TurnSkill { id, is_on } => kit.turn_skill(&id, is_on),
             ContextChange::RemoveSkill { id } => kit.remove_skill(&id).map(|_| ()),
@@ -221,6 +360,13 @@ impl Core {
             // It was removed while this was being saved.
             self.forget_context(&of).await?;
             return Err(ErrorBody::new(ErrorCode::NotFound, "the project is gone"));
+        }
+        if takes_away && let Some(places) = &self.places {
+            let (copies, id) = (places.copies.clone(), self::of(project)?);
+            let drop = tokio::task::spawn_blocking(move || copies.drop_unused(id));
+            if let Ok(Err(err)) = drop.await {
+                tracing::warn!(%err, "a copy that isn't given any more stays");
+            }
         }
         self.commit(vec![Event::ProjectContextChanged {
             project_id: project.clone(),
@@ -243,7 +389,9 @@ impl Core {
     /// Copies for agents that no chat started with for a while go. Blocking.
     pub(crate) fn tidy_copies(&self) {
         let now = std::time::SystemTime::now();
-        if let Some(Err(err)) = self.places.as_ref().map(|places| places.copies.tidy(now)) {
+        let Some(places) = &self.places else { return };
+        let done = places.copies.tidy(now).and(places.kits.tidy(now));
+        if let Err(err) = done {
             tracing::warn!(%err, "old copies of skills stay");
         }
     }

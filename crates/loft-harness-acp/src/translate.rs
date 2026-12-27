@@ -488,9 +488,9 @@ impl Translator {
     /// Puts what the person gave the project into what opens the session,
     /// and says what the agent goes without: once in a conversation, as it
     /// begins.
-    fn give(&self, params: &mut Value) -> Option<Out> {
+    fn give(&self, params: &mut Value) -> Vec<Out> {
         let given = &self.given;
-        let mut without = Vec::new();
+        let (mut without, mut says) = (Vec::new(), Vec::new());
         if let Some(words) = &given.instructions {
             if self.takes_words {
                 params["_meta"]["antigravity"]["systemPrompt"] = json!({ "append": words.text });
@@ -502,8 +502,17 @@ impl Translator {
         if !given.folders.is_empty() {
             if self.takes_folders {
                 folders.extend(given.folders.iter().map(PathBuf::as_path));
-            } else if self.id != HarnessId::OPENCODE {
-                // (OpenCode is let into them by its permissions.)
+            } else if self.id == HarnessId::OPENCODE {
+                // It is let into them by its permissions.
+                let odd = given
+                    .folders
+                    .iter()
+                    .filter(|folder| !crate::given::is_plain(folder));
+                says.extend(odd.map(|folder| {
+                    let folder = loft_harness::modes::line(&folder.to_string_lossy(), 200);
+                    format!("OpenCode can’t be given {folder}: there is a * or ? in its name.")
+                }));
+            } else {
                 without.push("folders");
             }
         }
@@ -520,10 +529,10 @@ impl Translator {
         if !folders.is_empty() {
             params["additionalDirectories"] = json!(folders);
         }
-        let text = given::goes_without(&self.agent, &without)?;
-        self.resume
-            .is_none()
-            .then(|| Self::notice(NoticeLevel::Warning, text))
+        says.extend(given::goes_without(&self.agent, &without));
+        let says = says.into_iter().filter(|_| self.resume.is_none());
+        says.map(|text| Self::notice(NoticeLevel::Warning, text))
+            .collect()
     }
 
     fn open_session(&mut self) -> Vec<Out> {
