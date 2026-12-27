@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Live test against the installed `opencode` CLI (`opencode acp`). Uses the
 //! agent's configured model (OpenCode's free default works without an
 //! account), so it is ignored by default:
@@ -180,7 +181,7 @@ async fn live_opencode_turn_approval_interrupt_mcp_resume() {
     .unwrap();
 
     let d = daemon(&paths).await;
-    let (client, mut rx) = Client::connect(&paths.socket_file(), ClientKind::Test, "live")
+    let (client, mut rx) = Client::connect(&paths, ClientKind::Test, "live")
         .await
         .unwrap();
     let Response::Project { project } = client
@@ -302,7 +303,7 @@ async fn live_opencode_turn_approval_interrupt_mcp_resume() {
     drop(rx);
     d.shutdown().await;
     let d = daemon(&paths).await;
-    let (client, mut rx) = Client::connect(&paths.socket_file(), ClientKind::Test, "live")
+    let (client, mut rx) = Client::connect(&paths, ClientKind::Test, "live")
         .await
         .unwrap();
     client.subscribe(Topic::Thread(thread_id));

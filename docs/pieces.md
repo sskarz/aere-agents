@@ -75,9 +75,13 @@ The findings themselves are in the project's files, not here.
 
 Each agent's connection has a key of its own for its session (handed over without showing in arguments, logs or saved files), with a role that reaches its own thread and what its project allows. The app proves itself with a key only the person can read. Every request the daemon knows is listed with who may make it, and a new one is refused until it is listed. **Done when** a test goes through all requests for each role, and an agent can neither answer its own approval, change settings, nor read another project. Say plainly in the docs what this can't stop: a program that runs as the person, outside any sandbox, can read the person's files.
 
+**Done.** Every request, who may make it, and what this can't stop: [`who-may.md`](who-may.md).
+
 ### 8. No website, no tunnel, no calls home: `cloud/`, `loftd/src/web/`, `loft-config`, `loft-web`
 
 Take out the author's website, the account, the tunnel and everything that contacts them; the look for agentloft's newest release (`loft-core/src/lib.rs`, `check_app_update`); the prices fetched at start from models.dev only when they are shown, and not at all when the person turned them off. Keep what serves a browser on this machine, off by default. **Done when** a test starts the engine, runs a chat with the stand-in agent and shows that nothing tried to reach the network.
+
+**Done.** What the engine can still reach, and what makes it do so: [`network.md`](network.md).
 
 ### 9. The browser tools ask first: `loft-core/src/browser.rs`, `thread.rs`, `crates/loft-browser`
 

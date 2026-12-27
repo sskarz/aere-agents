@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The harness abstraction (PLAN §2.1–2.3).
 //!
 //! A [`Harness`] opens [`SessionHandle`]s. A session is an actor: the core sends
@@ -53,6 +54,10 @@ pub struct McpServer {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
+    /// Variables of [`SessionConfig::env`] this server needs. Handed on by
+    /// name, or on the agent's stdin: never a value in its arguments, which
+    /// every program on the computer can read.
+    pub env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

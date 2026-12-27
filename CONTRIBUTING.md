@@ -1,3 +1,4 @@
+<!-- Changed for Aere Agents. -->
 # Working on Aere Agents
 
 How a change gets in is in [`docs/rules.md`](docs/rules.md). This file is agentloft's own guide to the code we build on: `loft-*` crates, the app and the build. Its plan and decisions are kept in [`docs/PLAN.md`](docs/PLAN.md) and [`docs/adr/`](docs/adr/README.md); where they and `docs/rules.md` or `docs/pieces.md` differ, those two count.
@@ -34,7 +35,7 @@ If a command you expect to be quick recompiles dependencies, something has split
 
 ## Licences
 
-- Crates named `loft-*`, `workspace-hack`, `xtask/`, `packaging/`, `assets/`, `cloud/` and the older pages in `docs/` came from agentloft and stay under Apache-2.0 (`LICENSE-APACHE`), our changes to them too: that way its fixes can come here and ours can go there.
+- Crates named `loft-*`, `workspace-hack`, `xtask/`, `packaging/`, `assets/` and the older pages in `docs/` came from agentloft and stay under Apache-2.0 (`LICENSE-APACHE`), our changes to them too: that way its fixes can come here and ours can go there.
 - Crates named `aere-*` are ours, under GPL-3.0 (`LICENSE`). An Aere build holds both, so the whole is under GPL-3.0.
 - No code from a GPL project in a `loft-*` crate.
 - Never `git commit -s`: it would put an email address into a public commit. Commits use a GitHub noreply address.

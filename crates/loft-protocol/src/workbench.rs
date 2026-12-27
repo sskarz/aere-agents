@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Workbench wire types: file system, diffs, terminals and client calls.
 
 use crate::ids::{ItemId, ProjectId, TerminalId, ThreadId, TurnId};
@@ -492,16 +493,4 @@ pub struct VerifyCheckResult {
     pub output: String,
     #[serde(default)]
     pub duration_ms: u64,
-}
-
-/// Latest Agentloft release check (`Request::CheckAppUpdate`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AppUpdateInfo {
-    pub current: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub update_available: bool,
 }

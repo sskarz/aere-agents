@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Live test against the installed `claude` CLI. Costs real tokens, so it is
 //! ignored by default:
 //!
@@ -96,7 +97,7 @@ async fn live_claude_turns_approval_interrupt_resume() {
     .await
     .unwrap();
 
-    let (client, mut rx) = Client::connect(&paths.socket_file(), ClientKind::Test, "live")
+    let (client, mut rx) = Client::connect(&paths, ClientKind::Test, "live")
         .await
         .unwrap();
     let Response::Project { project } = client
@@ -219,7 +220,7 @@ async fn live_claude_turns_approval_interrupt_resume() {
     })
     .await
     .unwrap();
-    let (client, mut rx) = Client::connect(&paths.socket_file(), ClientKind::Test, "live")
+    let (client, mut rx) = Client::connect(&paths, ClientKind::Test, "live")
         .await
         .unwrap();
     client.subscribe(Topic::Thread(thread_id));

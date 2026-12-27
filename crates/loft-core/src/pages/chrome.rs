@@ -118,7 +118,10 @@ pub fn prepare(profile: &Path) -> std::io::Result<()> {
 /// extension (`sound.rs`), which the pipe may then load. Without it the
 /// whole browser is muted: sound would come out of a computer nobody may
 /// be sitting at.
-pub fn args(profile: &Path, sound: bool) -> Vec<String> {
+///
+/// `kept_from`: hosts (`*:4780`, `desk.example`) nothing in it reaches, by
+/// whatever name or number, redirects and web sockets included.
+pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--headless=new".into(),
         "--remote-debugging-pipe".into(),
@@ -164,9 +167,15 @@ pub fn args(profile: &Path, sound: bool) -> Vec<String> {
     } else {
         "--mute-audio".into()
     });
-    // Tests need sites that aren't this computer's own to the browser.
+    let rules = kept_from.iter().map(|host| format!("MAP {host} ~NOTFOUND"));
+    // Tests need sites that aren't this computer's own to the browser. The
+    // first rule that fits counts, and so does only one such argument.
     #[cfg(test)]
-    args.push("--host-resolver-rules=MAP *.test 127.0.0.1".into());
+    let rules = rules.chain(["MAP *.test 127.0.0.1".to_owned()]);
+    let rules: Vec<String> = rules.collect();
+    if !rules.is_empty() {
+        args.push(format!("--host-resolver-rules={}", rules.join(",")));
+    }
     args.push("about:blank".into());
     args
 }
@@ -222,7 +231,7 @@ mod tests {
     #[test]
     fn the_browser_listens_on_a_pipe_only() {
         for sound in [true, false] {
-            let args = args(Path::new("/tmp/profile"), sound);
+            let args = args(Path::new("/tmp/profile"), sound, &[]);
             assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
             assert!(!args.iter().any(|a| a.contains("remote-debugging-port")));
             assert!(args.iter().any(|a| a == "--user-data-dir=/tmp/profile"));
