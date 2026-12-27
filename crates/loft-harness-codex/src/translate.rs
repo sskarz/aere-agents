@@ -96,6 +96,26 @@ enum Pending {
     Other,
 }
 
+/// A message on its way to Codex.
+#[derive(Debug, Default)]
+pub struct Message {
+    pub text: String,
+    /// Files, sent as `localImage`.
+    pub images: Vec<String>,
+    /// `TurnInput::allowed`.
+    pub allowed: Vec<Value>,
+}
+
+impl Message {
+    fn of(text: &str, images: &[String]) -> Message {
+        Message {
+            text: text.to_owned(),
+            images: images.to_vec(),
+            allowed: Vec::new(),
+        }
+    }
+}
+
 const GOAL_RESUMED: &str = "Goal resumed: Codex picks it back up.";
 
 /// A request that starts work and waits for something: its kind, method and
@@ -199,7 +219,7 @@ pub struct Translator {
     thread_id: Option<String>,
     turn_id: Option<String>,
     /// Prompts queued until the thread exists.
-    queued: VecDeque<(String, Vec<String>, Option<HandoffContext>)>,
+    queued: VecDeque<(Message, Option<HandoffContext>)>,
     approvals: Asked<OpenApproval>,
     /// The file changes under way, by thread and item: a request about one
     /// names only the item.
@@ -242,7 +262,7 @@ pub struct Translator {
     own_turn_pending: bool,
     /// Messages for our turn that came before Codex told us its id; they
     /// go out as `turn/steer` once it does.
-    steer_backlog: Vec<(String, Vec<String>)>,
+    steer_backlog: Vec<Message>,
     /// Codex works toward a goal, one turn after the other.
     goal_active: bool,
     /// Commands Codex left running (its background terminals).
@@ -876,12 +896,16 @@ impl Translator {
                 return vec![Out::Send(request)];
             }
         }
+        // Only now: until here the person could take it back.
+        let allowed = std::mem::take(&mut self.allowed);
+        let mut out = self.say_allowed(allowed, &str_at(&params, "/threadId"));
         let request = self.request(then, method, params);
         if method == "turn/start" {
             self.turn_modes = vec![(self.mode, self.mode_id.clone())];
             self.sends_mode(&request);
         }
-        vec![Out::Send(request)]
+        out.push(Out::Send(request));
+        out
     }
 
     /// A pick for the turns Codex starts by itself toward a goal; for
@@ -1164,6 +1188,7 @@ impl Translator {
         self.own_turn_pending = false;
         self.stop_asked = false;
         self.queued.clear();
+        self.allowed.clear();
         let mut out = self.deny_open();
         if status == TurnStatus::Interrupted {
             out.push(Out::Event(HarnessEvent::Unsent));
@@ -1202,10 +1227,10 @@ impl Translator {
     fn unsent(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.steer_backlog)
             .into_iter()
-            .map(|(text, _)| {
+            .map(|message| {
                 Out::Event(HarnessEvent::Notice {
                     level: NoticeLevel::Warning,
-                    text: format!("Not sent: {text}"),
+                    text: format!("Not sent: {}", message.text),
                 })
             })
             .collect()
@@ -1301,14 +1326,13 @@ impl Translator {
 
     /// A prompt with image file paths (`localImage` inputs).
     pub fn start_turn_with(&mut self, text: &str, images: &[String]) -> Vec<Out> {
-        self.start_turn_with_handoff(text, images, None)
+        self.start_turn_with_handoff(Message::of(text, images), None)
     }
 
-    /// A prompt with image file paths and an optional cross-harness handoff.
+    /// A prompt with an optional cross-harness handoff.
     pub fn start_turn_with_handoff(
         &mut self,
-        text: &str,
-        images: &[String],
+        message: Message,
         handoff: Option<HandoffContext>,
     ) -> Vec<Out> {
         self.interrupted = false;
@@ -1319,12 +1343,12 @@ impl Translator {
         let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
         match self.thread_id.clone() {
             Some(thread) => {
-                out.extend(self.say_allowed(&thread));
+                self.allowed = message.allowed;
+                let (text, images) = (&message.text, &message.images);
                 out.extend(self.turn_start_with_handoff(text, images, handoff, &thread))
             }
             None => {
-                self.queued
-                    .push_back((text.to_owned(), images.to_vec(), handoff));
+                self.queued.push_back((message, handoff));
                 // It couldn't be opened for the message before.
                 if std::mem::take(&mut self.not_opened) {
                     if self.ready {
@@ -1341,32 +1365,34 @@ impl Translator {
     /// A message for the running turn (`turn/steer`); with no turn
     /// running, a new one.
     pub fn steer_with(&mut self, text: &str, images: &[String]) -> Vec<Out> {
+        self.steer(Message::of(text, images))
+    }
+
+    pub fn steer(&mut self, message: Message) -> Vec<Out> {
         let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) else {
             if self.own_turn_pending || !self.queued.is_empty() {
                 // Our turn is on its way: steer it once it has an id.
-                self.steer_backlog.push((text.to_owned(), images.to_vec()));
+                self.steer_backlog.push(message);
                 return vec![];
             }
-            return self.start_turn_with(text, images);
+            return self.start_turn_with_handoff(message, None);
         };
         // Codex takes another mode with the next turn only.
         if self.turn_allows_more() {
-            self.steer_backlog.push((text.to_owned(), images.to_vec()));
+            self.steer_backlog.push(message);
             return vec![Out::Event(HarnessEvent::Notice {
                 level: NoticeLevel::Info,
                 text: "Codex takes this message in the mode you picked, once it is done here."
                     .into(),
             })];
         }
-        let mut input = vec![json!({ "type": "text", "text": text })];
+        let mut input = vec![json!({ "type": "text", "text": message.text })];
         input.extend(
-            images
-                .iter()
-                .map(|path| json!({ "type": "localImage", "path": path })),
+            (message.images.iter()).map(|path| json!({ "type": "localImage", "path": path })),
         );
-        let mut outs = self.say_allowed(&thread);
+        let mut outs = self.say_allowed(message.allowed, &thread);
         outs.push(Out::Send(self.request(
-            Pending::Steer(text.to_owned(), images.to_vec()),
+            Pending::Steer(message.text, message.images),
             "turn/steer",
             json!({ "threadId": thread, "expectedTurnId": turn, "input": input }),
         )));
@@ -1414,7 +1440,7 @@ impl Translator {
     fn flush_steers(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.steer_backlog)
             .into_iter()
-            .flat_map(|(text, images)| self.steer_with(&text, &images))
+            .flat_map(|message| self.steer(message))
             .collect()
     }
 
@@ -1424,23 +1450,24 @@ impl Translator {
         if backlog.is_empty() {
             return vec![];
         }
-        let (text, images) = backlog.into_iter().fold(
-            (String::new(), Vec::new()),
-            |(mut text, mut images), (t, i)| {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
+        let all = backlog
+            .into_iter()
+            .fold(Message::default(), |mut all, message| {
+                if !all.text.is_empty() {
+                    all.text.push_str("\n\n");
                 }
-                text.push_str(&t);
-                images.extend(i);
-                (text, images)
-            },
-        );
-        self.start_turn_with(&text, &images)
+                all.text.push_str(&message.text);
+                all.images.extend(message.images);
+                all.allowed.extend(message.allowed);
+                all
+            });
+        self.start_turn_with_handoff(all, None)
     }
 
     pub fn interrupt(&mut self) -> Vec<Out> {
         // Still with us: it never goes out.
         let held = self.drop_held();
+        self.allowed.clear();
         let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone()) else {
             if !self.own_turn_pending {
                 return vec![];
@@ -1747,7 +1774,7 @@ impl Translator {
                     self.resume = None;
                     // If a delta handoff was queued for the resumed session,
                     // upgrade it to its full-thread fallback for the fresh one.
-                    for (_, _, handoff) in &mut self.queued {
+                    for (_, handoff) in &mut self.queued {
                         if let Some(full) = handoff.as_mut().and_then(|h| h.full_fallback.take()) {
                             *handoff = Some(*full);
                         }
@@ -1869,10 +1896,9 @@ impl Translator {
                     "skills/list",
                     json!({ "cwds": [cwd] }),
                 )));
-                if !self.queued.is_empty() {
-                    out.extend(self.say_allowed(&thread));
-                }
-                while let Some((text, images, handoff)) = self.queued.pop_front() {
+                while let Some((message, handoff)) = self.queued.pop_front() {
+                    let (text, images) = (message.text, message.images);
+                    self.allowed.extend(message.allowed);
                     out.extend(self.turn_start_with_handoff(&text, &images, handoff, &thread));
                 }
                 out
@@ -2227,20 +2253,15 @@ impl Translator {
         };
         let held = held(p, &step, thread).unwrap_or(HarnessEvent::Notice {
             level: NoticeLevel::Warning,
-            text: "Codex held back something it didn't show, so it can't be allowed here".into(),
+            text: "Codex held back something that can't be shown here whole, so it can't be allowed here"
+                .into(),
         });
         vec![Out::Event(held)]
     }
 
-    /// The person allowed what the reviewer refused.
-    pub fn allow_held(&mut self, approval: Value) {
-        self.allowed.push(approval);
-    }
-
     /// Say what the person allowed. It is about this conversation: another
     /// one that took its place knows nothing of it.
-    fn say_allowed(&mut self, thread: &str) -> Vec<Out> {
-        let allowed = std::mem::take(&mut self.allowed);
+    fn say_allowed(&mut self, allowed: Vec<Value>, thread: &str) -> Vec<Out> {
         let here = |one: &Value| one.get("threadId").and_then(Value::as_str) == Some(thread);
         allowed
             .into_iter()
@@ -4459,6 +4480,7 @@ echo two"###,
     fn what_the_reviewer_refused_is_allowed_with_the_next_message() {
         let mut t = Translator::new("/w".into(), None, None, None);
         t.thread_id = Some("T1".into());
+        let mut yes = Vec::new();
         for thread in ["T1", "helper"] {
             let out = t.on_line(&review(thread, "I1", "denied", push()).to_string());
             let [
@@ -4471,33 +4493,19 @@ echo two"###,
             };
             assert_eq!(title, "Shell: git push");
             assert_eq!(approval["threadId"], "T1");
-            t.allow_held(approval.clone());
+            yes.push(approval.clone());
         }
-        t.allow_held(json!({ "threadId": "another", "event": {} }));
-        let sent = |out: Vec<Out>| -> Vec<Value> {
-            let sent = |o| match o {
-                Out::Send(v) => Some(v),
-                _ => None,
-            };
-            out.into_iter().filter_map(sent).collect()
-        };
-        let first = sent(t.start_turn("go ahead"));
-        let methods: Vec<_> = first
-            .iter()
-            .map(|v| v["method"].as_str().unwrap())
-            .collect();
-        let allow = "thread/approveGuardianDeniedAction";
-        assert_eq!(methods, [allow, allow, "turn/start"]);
+        yes.push(json!({ "threadId": "another", "event": {} }));
+        let first = all_sent(t.start_turn_with_handoff(go_ahead(yes), None));
+        assert_eq!(methods(&first), [ALLOW, ALLOW, "turn/start"]);
         assert_eq!(first[0]["params"]["event"]["turn_id"], "U1");
         // Once is once.
-        let next = sent(t.start_turn("and now?"));
-        assert!(next.iter().all(|v| v["method"] != allow));
+        let next = all_sent(t.start_turn("and now?"));
+        assert!(!methods(&next).contains(&ALLOW));
         // Into the running turn, too.
         t.turn_id = Some("U2".into());
-        t.allow_held(json!({ "threadId": "T1", "event": {} }));
-        let into = sent(t.steer_with("go ahead", &[]));
-        let methods: Vec<_> = into.iter().map(|v| v["method"].as_str()).collect();
-        assert_eq!(methods, [Some(allow), Some("turn/steer")]);
+        let into = all_sent(t.steer(go_ahead(vec![yes_in("T1")])));
+        assert_eq!(methods(&into), [ALLOW, "turn/steer"]);
 
         let refused = json!({ "id": first[0]["id"], "error": { "message": "no" } });
         let out = t.on_line(&refused.to_string());
@@ -4509,29 +4517,92 @@ echo two"###,
         assert!(t.on_line(&taken.to_string()).is_empty());
     }
 
+    const ALLOW: &str = "thread/approveGuardianDeniedAction";
+
+    fn yes_in(thread: &str) -> Value {
+        json!({ "threadId": thread, "event": { "id": "R1" } })
+    }
+
+    fn go_ahead(allowed: Vec<Value>) -> Message {
+        let message = Message::of("go ahead", &[]);
+        Message { allowed, ..message }
+    }
+
+    fn all_sent(out: Vec<Out>) -> Vec<Value> {
+        let sent = |o| match o {
+            Out::Send(v) => Some(v),
+            _ => None,
+        };
+        out.into_iter().filter_map(sent).collect()
+    }
+
+    fn methods(sent: &[Value]) -> Vec<&str> {
+        sent.iter().filter_map(|v| v["method"].as_str()).collect()
+    }
+
+    fn opened(t: &mut Translator) -> Vec<Value> {
+        let open = all_sent(t.open_thread());
+        let opened = json!({ "id": open[0]["id"], "result": { "thread": { "id": "T1" } } });
+        all_sent(t.on_line(&opened.to_string()))
+    }
+
     #[test]
     fn a_conversation_opened_again_hears_what_was_allowed_first() {
         let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
-        t.allow_held(json!({ "threadId": "T1", "event": { "id": "R1" } }));
-        let _ = t.start_turn("go ahead");
-        let open = t.open_thread();
-        let [Out::Send(open)] = &open[..] else {
-            panic!("{open:?}")
-        };
-        let opened = json!({ "id": open["id"], "result": { "thread": { "id": "T1" } } });
-        let out = t.on_line(&opened.to_string());
-        let methods: Vec<_> = out
-            .iter()
-            .filter_map(|o| match o {
-                Out::Send(v) => v["method"].as_str(),
-                _ => None,
-            })
-            .collect();
-        let allow = methods
-            .iter()
-            .position(|m| *m == "thread/approveGuardianDeniedAction");
-        let turn = methods.iter().position(|m| *m == "turn/start");
-        assert!(allow.is_some() && allow < turn, "{methods:?}");
+        let _ = t.start_turn_with_handoff(go_ahead(vec![yes_in("T1")]), None);
+        let out = opened(&mut t);
+        assert_eq!(methods(&out), ["skills/list", ALLOW, "turn/start"]);
+    }
+
+    /// Wherever the message still was when the person stopped, what they
+    /// allowed is gone with it.
+    #[test]
+    fn stopped_before_its_message_goes_out_nothing_is_allowed() {
+        // The conversation wasn't open yet.
+        let mut t = Translator::new("/w".into(), None, None, Some("T1".into()));
+        let _ = t.start_turn_with_handoff(go_ahead(vec![yes_in("T1")]), None);
+        let _ = t.interrupt();
+        let _ = t.start_turn("another");
+        assert!(!methods(&opened(&mut t)).contains(&ALLOW));
+
+        // It waited for a turn that has no id yet, or for one in a mode
+        // that may do more.
+        for (turn, mode) in [(None, None), (Some("U1"), Some(PermissionMode::ReadOnly))] {
+            let mut t = Translator::new("/w".into(), None, None, None);
+            t.thread_id = Some("T1".into());
+            let started = all_sent(t.start_turn("first"));
+            let taken = json!({ "id": started[0]["id"], "result": { "turn": { "id": "U1" } } });
+            if turn.is_some() {
+                let _ = t.on_line(&taken.to_string());
+                let _ = t.set_mode(mode, None);
+            }
+            assert!(all_sent(t.steer(go_ahead(vec![yes_in("T1")]))).is_empty());
+            let _ = t.interrupt();
+            if turn.is_none() {
+                assert_eq!(
+                    methods(&all_sent(t.on_line(&taken.to_string()))),
+                    ["turn/interrupt"]
+                );
+            }
+            let ended = json!({ "method": "turn/completed", "params": { "threadId": "T1",
+                "turn": { "id": "U1", "status": "interrupted" } } });
+            let after = all_sent(t.on_line(&ended.to_string()));
+            assert!(!methods(&after).contains(&ALLOW), "{after:?}");
+            assert!(!methods(&all_sent(t.start_turn("another"))).contains(&ALLOW));
+        }
+
+        // Codex was being told the mode first.
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        t.set_mode(Some(PermissionMode::Auto), None);
+        t.allowed = vec![yes_in("T1")];
+        let params = json!({ "threadId": "T1" });
+        let first = all_sent(t.begin(Pending::GoalStart, "thread/goal/set", params));
+        assert_eq!(methods(&first), ["thread/settings/update"]);
+        let _ = t.interrupt();
+        let next = json!({ "id": first[0]["id"], "result": {} });
+        assert!(!methods(&all_sent(t.on_line(&next.to_string()))).contains(&ALLOW));
+        assert!(!methods(&all_sent(t.start_turn("another"))).contains(&ALLOW));
     }
 
     #[test]
@@ -5226,7 +5297,7 @@ echo two"###,
                 inline: "H".into(),
                 full_fallback: None,
             };
-            let out = t.start_turn_with_handoff("go", &[], Some(handoff));
+            let out = t.start_turn_with_handoff(Message::of("go", &[]), Some(handoff));
             let inject = sent_to(&out, "thread/inject_items")[0]["id"].clone();
             t.set_mode(Some(then), None);
             let out = t.on_value(&ok(&inject));
@@ -5480,7 +5551,7 @@ echo two"###,
         };
 
         // 1. Supported server: thread/inject_items succeeds, then clean turn/start.
-        let out = t.start_turn_with_handoff("Write tests", &[], Some(handoff.clone()));
+        let out = t.start_turn_with_handoff(Message::of("Write tests", &[]), Some(handoff.clone()));
         let inject = out
             .iter()
             .find_map(|o| match o {
@@ -5516,7 +5587,7 @@ echo two"###,
         assert_eq!(turn_start["params"]["input"][0]["text"], "Write tests");
 
         // 2. Older server (-32601): falls back to inline prompt text.
-        let out = t.start_turn_with_handoff("Second try", &[], Some(handoff.clone()));
+        let out = t.start_turn_with_handoff(Message::of("Second try", &[]), Some(handoff.clone()));
         let inject_id = out
             .iter()
             .find_map(|o| match o {
@@ -5549,7 +5620,7 @@ echo two"###,
         assert!(sent_text.ends_with("User message:\nSecond try"));
 
         // 3. Other error (-32602): fails the turn without sending turn/start.
-        let out = t.start_turn_with_handoff("Third try", &[], Some(handoff));
+        let out = t.start_turn_with_handoff(Message::of("Third try", &[]), Some(handoff));
         let inject_id = out
             .iter()
             .find_map(|o| match o {
@@ -5603,7 +5674,7 @@ echo two"###,
                 full_fallback: None,
             })),
         };
-        let _ = t.start_turn_with_handoff("Continue", &[], Some(delta));
+        let _ = t.start_turn_with_handoff(Message::of("Continue", &[]), Some(delta));
 
         // Resume fails -> starts fresh thread.
         let out = t.on_line(&format!(

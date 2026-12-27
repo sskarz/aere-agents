@@ -110,6 +110,7 @@ pub async fn deny_all(session: &mut SessionHandle) -> Vec<String> {
     let start = SessionCommand::StartTurn(crate::TurnInput {
         text: "go".into(),
         images: Vec::new(),
+        allowed: Vec::new(),
         handoff: None,
         name_for: None,
     });
@@ -179,20 +180,15 @@ async fn run(mut ends: SessionEnds, session_id: String) {
     });
     let mut turn_no = 0u32;
     let mut background = Background::default();
-    let mut allowed = Vec::new();
     while let Some(cmd) = ends.commands.recv().await {
         match cmd {
             SessionCommand::StartTurn(input) => {
                 turn_no += 1;
-                let mut text = input.prompt_text();
-                for approval in allowed.drain(..) {
-                    text = format!("{text} (allowed: {approval})").into();
-                }
+                let text = with_allowed(&input.prompt_text(), &input.allowed);
                 if !run_turn(&mut ends, &mut background, turn_no, &text).await {
                     return;
                 }
             }
-            SessionCommand::AllowHeld(approval) => allowed.push(approval),
             SessionCommand::Shutdown => break,
             // Outside a turn these are no-ops.
             _ => {}
@@ -202,6 +198,11 @@ async fn run(mut ends: SessionEnds, session_id: String) {
         code: Some(0),
         stderr_tail: String::new(),
     });
+}
+
+fn with_allowed(text: &str, allowed: &[serde_json::Value]) -> String {
+    let said = allowed.iter().map(|one| format!(" (allowed: {one})"));
+    std::iter::once(text.to_owned()).chain(said).collect()
 }
 
 /// Background work of a session: it ends with the session.
@@ -620,7 +621,6 @@ async fn run_turn(
     let words: Vec<&str> = reply.split_inclusive(' ').collect();
     // Messages sent into the turn, answered before it ends.
     let mut steered: Vec<String> = Vec::new();
-    let mut allowed = Vec::new();
     for word in words {
         tokio::select! {
             _ = tokio::time::sleep(chunk_delay) => {}
@@ -640,13 +640,8 @@ async fn run_turn(
                     return true;
                 }
                 Some(SessionCommand::Shutdown) | None => return false,
-                Some(SessionCommand::AllowHeld(approval)) => allowed.push(approval),
                 Some(SessionCommand::Steer(input)) => {
-                    let mut text = input.text;
-                    for approval in allowed.drain(..) {
-                        text = format!("{text} (allowed: {approval})");
-                    }
-                    steered.push(text);
+                    steered.push(with_allowed(&input.text, &input.allowed));
                 }
                 Some(_) => {}
             }

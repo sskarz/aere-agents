@@ -4,7 +4,6 @@
 
 use super::{Outgoing, StepDone, ThreadActor};
 use crate::{CoreResult, now_ms};
-use loft_harness::SessionCommand;
 use loft_protocol::{
     DecisionKind, ErrorBody, ErrorCode, Event, HELD, MessageFrom, RequestId, RequestKind,
     RequestStatus, Response, RuntimeRequest,
@@ -101,12 +100,8 @@ impl ThreadActor {
     /// The person's yes is taken back, with its message: they stopped, took
     /// that message out of the line, or went to another agent.
     pub(super) fn take_back_yes(&mut self) -> CoreResult<()> {
-        let mut events = self.forget_yes()?;
         let before = self.queue.clone();
-        self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
-        if self.queue.len() < before.len() {
-            events.push(self.queue_now());
-        }
+        let events = self.drop_yes()?;
         if !events.is_empty()
             && let Err(err) = self.core.commit(events)
         {
@@ -115,6 +110,17 @@ impl ThreadActor {
         }
         self.goes_ahead = false;
         Ok(())
+    }
+
+    /// The same, to be written down with what else happens.
+    pub(super) fn drop_yes(&mut self) -> CoreResult<Vec<Event>> {
+        let mut events = self.forget_yes()?;
+        let before = self.queue.len();
+        self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
+        if self.queue.len() < before {
+            events.push(self.queue_now());
+        }
+        Ok(events)
     }
 
     /// What the agent can't be told any more, with nothing left to tell it.
@@ -153,6 +159,12 @@ impl ThreadActor {
         if self.turn.is_some() && self.goes_ahead || self.yes_waits() {
             let answered = Event::RequestUpdated { request };
             self.core.commit_step(vec![answered], step)?;
+            // After a turn that failed that message rests in line, until the
+            // person goes on.
+            if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
+                self.person_goes_on();
+                self.send_next_queued();
+            }
             return Ok(Response::Ok);
         }
         let message = Outgoing {
@@ -164,24 +176,20 @@ impl ThreadActor {
         self.answer_goes_out(request, message, step)
     }
 
-    /// Say to the agent what the person allowed, ahead of the message that
-    /// goes with it and of no other. Each is said once: written down before it
-    /// goes.
-    pub(super) fn say_allowed(&mut self) -> CoreResult<()> {
+    /// What the person allowed, for the one message that tells the agent.
+    /// Each is said once: written down before it goes.
+    pub(super) fn say_allowed(&mut self) -> CoreResult<Vec<RuntimeRequest>> {
         self.goes_ahead = false;
         let unsaid = self.unsaid()?;
-        if unsaid.is_empty() {
-            return Ok(());
+        if !unsaid.is_empty() {
+            self.core.commit(said(unsaid.clone()).collect())?;
         }
-        let approvals: Vec<Value> = unsaid.iter().map(|r| r.detail[HELD].clone()).collect();
-        self.core.commit(said(unsaid).collect())?;
-        if let Some(session) = &self.session {
-            for approval in approvals {
-                let _ = session.commands.send(SessionCommand::AllowHeld(approval));
-            }
-        }
-        Ok(())
+        Ok(unsaid)
     }
+}
+
+pub(super) fn approvals(yes: &[RuntimeRequest]) -> Vec<Value> {
+    yes.iter().map(|r| r.detail[HELD].clone()).collect()
 }
 
 /// What the agent needs of them isn't kept, so it can't be said again.

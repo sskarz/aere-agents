@@ -1,20 +1,23 @@
 //! What an agent's own reviewer held back, with the scripted agent: `held:x`
 //! in a message has its reviewer refuse the command `x`.
 
-use super::held::MAX_HELD;
+use super::{ThreadCmd, held::MAX_HELD};
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{Core, CoreOptions};
 use loft_harness::fake::FakeHarness;
-use loft_harness::{Capabilities, Harness, SessionConfig, SessionHandle};
+use loft_harness::{Brought, Capabilities, Harness, SessionConfig, SessionHandle};
 use loft_protocol::{
     DecisionKind, HELD, HarnessId, ItemBody, MessageFrom, QueuedMessage, Request, RequestId,
     RequestStatus, RuntimeRequest, Snapshot, ThreadId, ThreadStatus, Topic, TurnStatus,
 };
 use loft_store::Store;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 const OTHER: &str = "other";
+/// With this file in its folder, the other agent may not begin unasked.
+const ASKS: &str = "asks";
 
 /// The same agent under another name.
 struct Other;
@@ -30,6 +33,21 @@ impl Harness for Other {
 
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
         FakeHarness.open_session(cfg)
+    }
+
+    fn project_files(&self, cwd: &Path, _env: &HashMap<String, String>) -> Vec<Brought> {
+        let hook = Brought {
+            file: ASKS.into(),
+            name: "hook".into(),
+            what: "serve".into(),
+            whole: Some("serve".into()),
+        };
+        let asks = cwd.join(ASKS).exists();
+        asks.then_some(hook).into_iter().collect()
+    }
+
+    fn leaves_out(&self, _brought: &[Brought]) -> bool {
+        false
     }
 }
 
@@ -56,6 +74,13 @@ impl Room {
         let core = core(dir.path());
         let id = new_thread(&core, dir.path()).await.id;
         Self { core, dir, id }
+    }
+
+    /// Aere is started again.
+    fn again(self) -> Self {
+        let core = core(self.dir.path());
+        core.recover().unwrap();
+        Self { core, ..self }
     }
 
     async fn say(&self, text: &str) {
@@ -125,7 +150,7 @@ impl Room {
             attachments: vec![],
         };
         self.ask(message).await;
-        let count = held.split_whitespace().count();
+        let count = held.matches("held:").count();
         wait_for(&self.core, &self.id, |_, _| self.open().len() == count).await;
     }
 
@@ -234,12 +259,7 @@ async fn a_card_outlives_a_restart() {
     let room = Room::new().await;
     room.say("held:push").await;
     let held = room.open().remove(0);
-    let again = Room {
-        core: core(room.dir.path()),
-        dir: room.dir,
-        id: room.id.clone(),
-    };
-    again.core.recover().unwrap();
+    let again = room.again();
     assert_eq!(again.open().len(), 1);
     assert!(again.answer(&held.id, DecisionKind::AllowOnce).await);
     again.done(2).await;
@@ -351,6 +371,86 @@ async fn stop_takes_a_yes_back() {
         thread_id: room.id.clone(),
     };
     room.ask(stop).await;
+    room.done(1).await;
+    room.heard_nothing().await;
+}
+
+/// What was said ahead of the agent's message, and rests with it after a turn
+/// that failed, goes once the person says yes again.
+#[tokio::test]
+async fn another_yes_starts_what_a_failed_turn_left_in_line() {
+    let room = Room::new().await;
+    room.at_work("held:push held:pull fail").await;
+    room.allow(0).await;
+    room.done(1).await;
+    assert_eq!(room.line().len(), 1);
+    room.allow(1).await;
+    room.done(2).await;
+    let heard = room.heard();
+    assert!(heard.contains("push") && heard.contains("pull"), "{heard}");
+}
+
+/// The app goes on by itself after a usage limit: the person said nothing.
+#[tokio::test]
+async fn going_on_after_a_limit_leaves_the_cards() {
+    let room = Room::new().await;
+    room.say("held:push held:pull limit:3600").await;
+    let limit = thread_snapshot(&room.core, &room.id).0.limit.unwrap();
+    let on = Request::ResumeAtReset {
+        thread_id: room.id.clone(),
+        on: true,
+    };
+    room.ask(on).await;
+    let resets = limit.resets_at_ms.unwrap();
+    assert_eq!(room.core.resume_due(resets + 60_000), None);
+    room.done(2).await;
+    assert_eq!(room.open().len(), 2);
+    room.allow(0).await;
+    room.done(3).await;
+    assert!(room.heard().contains("push"));
+}
+
+/// The agent never began with its message: the yes doesn't join a later one.
+#[tokio::test]
+async fn a_yes_ends_with_a_turn_that_never_began() {
+    let room = Room::new().await;
+    let switch = Request::SetThreadHarness {
+        thread_id: room.id.clone(),
+        harness: HarnessId(OTHER.into()),
+        model: None,
+        effort: None,
+    };
+    room.ask(switch).await;
+    room.say("held:push held:pull").await;
+    std::fs::write(room.dir.path().join(ASKS), "").unwrap();
+    // Started again, it has to ask first.
+    let room = room.again();
+    room.allow(0).await;
+    wait_for(&room.core, &room.id, |_, _| room.open().len() == 2).await;
+    let asked = room.open().into_iter().find(|r| !r.is_held()).unwrap();
+    assert!(room.answer(&asked.id, DecisionKind::Deny).await);
+    room.done(2).await;
+    std::fs::remove_file(room.dir.path().join(ASKS)).unwrap();
+    room.allow(1).await;
+    room.done(3).await;
+    let heard = room.heard();
+    assert!(heard.contains("pull") && !heard.contains("push"), "{heard}");
+}
+
+#[tokio::test]
+async fn a_yes_while_the_thread_is_put_away_is_none() {
+    let room = Room::new().await;
+    room.at_work("held:push").await;
+    let held = room.open().remove(0);
+    let put_away = room.core.thread_call(&room.id, |reply| ThreadCmd::Resolve {
+        resolved: true,
+        stop: true,
+        by_agent: false,
+        step: None,
+        reply,
+    });
+    let (put_away, _) = tokio::join!(put_away, room.answer(&held.id, DecisionKind::AllowOnce));
+    put_away.unwrap();
     room.done(1).await;
     room.heard_nothing().await;
 }

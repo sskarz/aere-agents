@@ -1052,8 +1052,6 @@ async fn run(
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
                     Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
                     Some(SessionCommand::SetPermissionMode(picked)) => t.set_picked(picked),
-                    // No reviewer of its own ever held anything back.
-                    Some(SessionCommand::AllowHeld(_)) => vec![],
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }
@@ -1417,6 +1415,7 @@ mod tests {
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Hello".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -1468,6 +1467,7 @@ mod tests {
         loft_harness::TurnInput {
             text: text.into(),
             images: Vec::new(),
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         }
@@ -1781,6 +1781,7 @@ read -r line
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Start daemon".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -1975,6 +1976,7 @@ read -r line
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Ask me two questions".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -2065,6 +2067,7 @@ read -r line
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Call ask_question with 1 single-select question 'Which fruit?' with options 'Apple', 'Mango'. After I answer, reply with only my chosen fruit.".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -2354,6 +2357,7 @@ done
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "draw".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))
@@ -2439,6 +2443,7 @@ done
             .send(SessionCommand::StartTurn(loft_harness::TurnInput {
                 text: "Invoke a single subagent (TypeName: \"self\", Role: \"Live Ping Helper\", Model: \"flash_lite\") with prompt \"Run `echo LIVE_SUB_PING` and reply LIVE_SUB_PONG.\" Wait for it to finish, then reply DONE.".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: None,
             }))

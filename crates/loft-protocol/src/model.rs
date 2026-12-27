@@ -1239,6 +1239,9 @@ pub const ASK_PERSON: &str = "ask_person";
 /// The same for a step the agent's own reviewer refused, which the person may
 /// allow once: what the agent is told then, `true` once it was.
 pub const HELD: &str = "held";
+/// The most characters of such a step, its call and its change together. Its
+/// card shows all of them, so that a yes is to nothing the person can't see.
+pub const MAX_HELD_CHARS: usize = 6000;
 
 impl RuntimeRequest {
     /// Whether a yes to it sets up a browser.

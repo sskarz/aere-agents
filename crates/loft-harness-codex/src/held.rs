@@ -8,7 +8,7 @@
 
 use crate::translate::{changes_text, str_at, whole_command};
 use loft_harness::HarnessEvent;
-use loft_protocol::RequestKind;
+use loft_protocol::{MAX_HELD_CHARS, RequestKind};
 use serde_json::{Map, Value, json};
 
 /// The longest review that is kept for an answer, with what it is about.
@@ -121,6 +121,10 @@ pub(crate) fn held(p: &Value, step: &Step, thread: &str) -> Option<HarnessEvent>
         }
         _ => return None,
     };
+    let shown = input.to_string().chars().count() + diff.as_ref().map_or(0, |d| d.chars().count());
+    if shown > MAX_HELD_CHARS {
+        return None;
+    }
     let event = review(p, action)?;
     let mut detail = json!({ "tool": tool, "input": input });
     let why = str_at(p, "/review/rationale");
@@ -422,7 +426,7 @@ mod tests {
     fn what_cannot_be_shown_whole_is_not_offered() {
         for action in [
             json!({ "type": "command", "command": " " }),
-            json!({ "type": "command", "command": "x".repeat(MAX_REVIEW) }),
+            json!({ "type": "command", "command": "x".repeat(MAX_HELD_CHARS) }),
             json!({ "type": "execve", "program": "/bin/rm", "argv": ["rm", 1] }),
             json!({ "type": "execve", "program": "/bin/rm", "argv": [] }),
             json!({ "type": "execve", "program": "/bin/rm" }),

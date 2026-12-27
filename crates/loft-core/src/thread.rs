@@ -108,6 +108,8 @@ struct With {
     left_queue: bool,
     /// When it was written, if not now.
     written_at_ms: Option<i64>,
+    /// The app goes on with a turn that was cut off: no word of the person's.
+    goes_on: bool,
     also: Vec<Event>,
 }
 
@@ -1466,6 +1468,7 @@ impl ThreadActor {
             let with = With {
                 left_queue: true,
                 written_at_ms: Some(message.queued_at_ms),
+                goes_on: message.most.is_some(),
                 ..With::default()
             };
             self.send(message.clone().into(), with)
@@ -1924,6 +1927,7 @@ impl ThreadActor {
         if !self.is_too_much(message.most.as_ref()) {
             let with = With {
                 left_queue: in_line.is_some(),
+                goes_on: true,
                 ..With::default()
             };
             return match self.send(message, with) {
@@ -2365,7 +2369,7 @@ impl ThreadActor {
         }
         // They go on without what the agent's reviewer held back.
         let mut dropped = Vec::new();
-        if is_persons && !carries_on {
+        if is_persons && !with.goes_on {
             let written_at_ms = with.written_at_ms.unwrap_or_else(now_ms);
             dropped = self.drop_held(Some(written_at_ms))?;
             // Its message went with a turn that never began.
@@ -2373,9 +2377,7 @@ impl ThreadActor {
                 dropped.extend(self.forget_yes()?);
             }
         }
-        // The message that carries on stands for the one before.
-        self.goes_ahead =
-            message.from == Some(MessageFrom::Allowed) || carries_on && !self.yes_waits();
+        self.goes_ahead = message.from == Some(MessageFrom::Allowed);
         self.turn_started = false;
         self.turn_deferred_handoff =
             is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
@@ -2736,21 +2738,30 @@ impl ThreadActor {
             self.goes_ahead |= is_yes;
             return Ok(Response::Ok);
         }
-        if is_yes {
-            self.say_allowed()?;
-        }
+        let yes = if is_yes {
+            self.say_allowed()?
+        } else {
+            Vec::new()
+        };
         let (text, images) = crate::agent_input(text, attachments);
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
                 .send(SessionCommand::Steer(TurnInput {
                     text,
                     images,
+                    allowed: held::approvals(&yes),
                     handoff: None,
                     name_for: None,
                 }))
                 .is_ok()
         });
         if !sent {
+            // Its message is tried again from the line, and this goes with it.
+            if !yes.is_empty() {
+                let unsaid = yes.into_iter();
+                let unsaid = unsaid.map(|request| Event::RequestUpdated { request });
+                self.core.commit(unsaid.collect())?;
+            }
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "the agent session closed; the message wasn't sent",
@@ -3379,18 +3390,23 @@ impl ThreadActor {
         };
         let (text, images) = crate::agent_input(text, attachments);
         // Not ahead of a compaction, which would leave nothing of it.
-        if self.goes_ahead
-            && self.after_compact.is_none()
-            && let Err(err) = self.say_allowed()
-        {
-            let _ = self.finish_turn(TurnStatus::Failed, None, Some(err.message));
-            return;
-        }
+        let yes = if self.goes_ahead && self.after_compact.is_none() {
+            match self.say_allowed() {
+                Ok(yes) => yes,
+                Err(err) => {
+                    let _ = self.finish_turn(TurnStatus::Failed, None, Some(err.message));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let sent = self.session.as_ref().is_some_and(|s| {
             s.commands
                 .send(SessionCommand::StartTurn(TurnInput {
                     text,
                     images,
+                    allowed: held::approvals(&yes),
                     handoff,
                     name_for,
                 }))
@@ -4671,6 +4687,7 @@ impl ThreadActor {
         }
         self.pending_start = None;
         self.after_compact = None;
+        self.goes_ahead = false;
         self.pending_handoff_ctx = None;
         let was_turn_started = std::mem::take(&mut self.turn_started);
         let deferred_handoff = std::mem::take(&mut self.turn_deferred_handoff);
@@ -4759,6 +4776,11 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, None);
             self.restart_session = true;
             events.extend(self.drop_held(None).unwrap_or_default());
+            // A yes that came while it was being stopped, too.
+            events.extend(self.drop_yes().inspect_err(unread).unwrap_or_default());
+        } else if !self.yes_waits() {
+            // Its message went with this turn, which may never have begun.
+            events.extend(self.forget_yes().inspect_err(unread).unwrap_or_default());
         }
         self.may_change(status);
         if std::mem::take(&mut self.goes_back) {

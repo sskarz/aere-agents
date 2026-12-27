@@ -276,8 +276,6 @@ async fn run(
                     // The core restarts the session with `--effort` instead.
                     Some(SessionCommand::SetEffort(_)) => vec![],
                     Some(SessionCommand::SetPermissionMode(picked)) => t.set_picked(picked),
-                    // No reviewer of its own ever held anything back.
-                    Some(SessionCommand::AllowHeld(_)) => vec![],
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
                 if dispatch(&events, &stdin, &mut waiting, outs).is_err() {
@@ -775,6 +773,7 @@ mod tests {
             let input = loft_harness::TurnInput {
                 text: "[A note.]\n\nfix the login".into(),
                 images: Vec::new(),
+                allowed: Vec::new(),
                 handoff: None,
                 name_for: name_for.map(str::to_owned),
             };

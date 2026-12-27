@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
-    DecisionKind, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, RequestKind,
-    RuntimeRequest, ThreadRole, ThreadStatus, ToolKind, TurnStatus,
+    DecisionKind, Item, ItemBody, ItemStatus, MAX_HELD_CHARS, MessageFrom, NoticeLevel,
+    RequestKind, RuntimeRequest, ThreadRole, ThreadStatus, ToolKind, TurnStatus,
 };
 
 const OUTPUT_PREVIEW_LINES: usize = 14;
@@ -3252,6 +3252,7 @@ pub(crate) fn first_line(text: &str) -> Option<String> {
 const ASKED_FIELD_CHARS: usize = 600;
 const ASKED_COMMAND_CHARS: usize = 6000;
 const ASKED_FIELDS: usize = 20;
+const ASKED_KEY_CHARS: usize = 60;
 
 /// `text` with the characters that hide or reorder what stands around them
 /// spelled out.
@@ -3312,7 +3313,8 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
         };
         let brought: Vec<_> = brought.into_iter().map(shown).collect();
         let fields = brought.iter().map(|(name, what)| (name.as_str(), what));
-        return Some(field_lines(fields.collect(), 3 * ASKED_FIELDS).join("\n"));
+        let most = (3 * ASKED_FIELDS, ASKED_KEY_CHARS, ASKED_FIELD_CHARS);
+        return Some(field_lines(fields.collect(), most).join("\n"));
     }
     let input = req.detail.get("input").filter(|v| !v.is_null())?;
     let Some(input) = input.as_object() else {
@@ -3356,7 +3358,13 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
             _ => !value.is_null(),
         })
         .map(|(key, value)| (key.as_str(), value));
-    lines.extend(field_lines(more.collect(), ASKED_FIELDS));
+    // Nothing of what the agent's reviewer refused is left out.
+    let most = if req.is_held() {
+        (usize::MAX, MAX_HELD_CHARS, MAX_HELD_CHARS)
+    } else {
+        (ASKED_FIELDS, ASKED_KEY_CHARS, ASKED_FIELD_CHARS)
+    };
+    lines.extend(field_lines(more.collect(), most));
     if let Some(diff) = diff.and_then(|diff| diff.as_str()) {
         lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
     }
@@ -3373,8 +3381,12 @@ fn project_files(req: &RuntimeRequest) -> Option<Vec<(&str, &serde_json::Value)>
     named.collect()
 }
 
-/// A line for each of the first `most` fields, and the names of the rest.
-fn field_lines(fields: Vec<(&str, &serde_json::Value)>, most: usize) -> Vec<String> {
+/// A line for each of the first `most` fields, and the names of the rest; of
+/// a name and of what it says at most so many characters.
+fn field_lines(
+    fields: Vec<(&str, &serde_json::Value)>,
+    (most, key_chars, chars): (usize, usize, usize),
+) -> Vec<String> {
     let mut lines = Vec::new();
     for (key, value) in fields.iter().take(most) {
         let value = match value.as_str() {
@@ -3383,8 +3395,8 @@ fn field_lines(fields: Vec<(&str, &serde_json::Value)>, most: usize) -> Vec<Stri
         };
         // Lines after a field's first stand in from it, to be told from the
         // next field.
-        let key = shortened(key, 60).replace('\n', " ⏎ ");
-        let value = shortened(&value, ASKED_FIELD_CHARS);
+        let key = shortened(key, key_chars).replace('\n', " ⏎ ");
+        let value = shortened(&value, chars);
         lines.push(format!("{key}: {}", value.replace('\n', "\n    ")));
     }
     if fields.len() > most {
@@ -4456,6 +4468,22 @@ mod tests {
         // In the order they are in, sorted or not.
         let left: Vec<String> = many.keys().skip(ASKED_FIELDS).cloned().collect();
         assert!(shown(many.into()).ends_with(&format!("\n… and 2 more: {}, {}", left[0], left[1])));
+    }
+
+    /// As long as it may be for the person to be asked at all.
+    #[test]
+    fn nothing_of_a_refused_step_is_left_out() {
+        use serde_json::json;
+        let mut input: serde_json::Map<_, _> =
+            (0..100).map(|n| (format!("k{n}"), json!(n))).collect();
+        input.insert("k".repeat(90), json!("x"));
+        input.insert("text".into(), json!("a".repeat(4000)));
+        assert!(json!(input).to_string().len() < MAX_HELD_CHARS);
+        let detail = json!({ "tool": "mcp__mail__send", "input": input, "held": {} });
+        let shown = asked_for(&asks(RequestKind::ToolApproval, "MCP: send", detail), "/w").unwrap();
+        assert!(!shown.contains('…'), "{shown}");
+        assert_eq!(shown.lines().count(), 102);
+        assert!(shown.contains(&"a".repeat(4000)));
     }
 
     #[test]

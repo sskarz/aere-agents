@@ -372,6 +372,7 @@ impl Session {
         let input = TurnInput {
             text: "go".into(),
             images: vec![],
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         };

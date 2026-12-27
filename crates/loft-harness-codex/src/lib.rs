@@ -245,26 +245,11 @@ async fn run(
             }
             cmd = ends.commands.recv() => {
                 let outs = match cmd {
-                    Some(SessionCommand::StartTurn(input)) => {
-                        let images: Vec<String> = input
-                            .images
-                            .iter()
-                            .map(|i| i.path.to_string_lossy().into_owned())
-                            .collect();
-                        t.start_turn_with_handoff(&input.text, &images, input.handoff)
+                    Some(SessionCommand::StartTurn(mut input)) => {
+                        let handoff = input.handoff.take();
+                        t.start_turn_with_handoff(message(input), handoff)
                     }
-                    Some(SessionCommand::Steer(input)) => {
-                        let images: Vec<String> = input
-                            .images
-                            .iter()
-                            .map(|i| i.path.to_string_lossy().into_owned())
-                            .collect();
-                        t.steer_with(&input.text, &images)
-                    }
-                    Some(SessionCommand::AllowHeld(approval)) => {
-                        t.allow_held(approval);
-                        vec![]
-                    }
+                    Some(SessionCommand::Steer(input)) => t.steer(message(input)),
                     Some(SessionCommand::Interrupt) => t.interrupt(),
                     Some(SessionCommand::StopSubagent(_)) => vec![],
                     Some(SessionCommand::Query { reply, .. }) => {
@@ -290,6 +275,15 @@ async fn run(
                 }
             }
         }
+    }
+}
+
+fn message(input: loft_harness::TurnInput) -> translate::Message {
+    let path = |image: loft_harness::ImageInput| image.path.to_string_lossy().into_owned();
+    translate::Message {
+        text: input.text,
+        images: input.images.into_iter().map(path).collect(),
+        allowed: input.allowed,
     }
 }
 
@@ -789,6 +783,7 @@ mod tests {
         let start = SessionCommand::StartTurn(loft_harness::TurnInput {
             text: "go".into(),
             images: Vec::new(),
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         });
@@ -799,13 +794,10 @@ mod tests {
         let start = SessionCommand::StartTurn(loft_harness::TurnInput {
             text: "go ahead".into(),
             images: Vec::new(),
+            allowed: vec![yes],
             handoff: None,
             name_for: None,
         });
-        session
-            .commands
-            .send(SessionCommand::AllowHeld(yes))
-            .unwrap();
         session.commands.send(start).unwrap();
         let order = [r#""thread/approveGuardianDeniedAction""#, r#""go ahead""#];
         was_told(&log, &order).await;
@@ -840,6 +832,7 @@ done
         let start = SessionCommand::StartTurn(loft_harness::TurnInput {
             text: "go".into(),
             images: Vec::new(),
+            allowed: Vec::new(),
             handoff: None,
             name_for: None,
         });

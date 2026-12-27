@@ -136,6 +136,10 @@ pub struct HandoffContext {
 pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageInput>,
+    /// What the person allowed of what the agent's reviewer had refused
+    /// ([`HarnessEvent::HeldBack`]'s `approval`). It is said with this
+    /// message or, when that never goes out, not at all.
+    pub allowed: Vec<serde_json::Value>,
     pub handoff: Option<HandoffContext>,
     /// The conversation has no name yet, and this is what the person wrote:
     /// an agent that names one only when its app asks (Claude Code) is
@@ -190,10 +194,6 @@ pub enum SessionCommand {
         /// Answers to a question, or feedback on a plan.
         reply: Option<loft_protocol::RequestReply>,
     },
-    /// The person allowed a [`HarnessEvent::HeldBack`]: its `approval`, for
-    /// the agent to hear ahead of the message that follows. Agents that hold
-    /// nothing back ignore it.
-    AllowHeld(serde_json::Value),
     SetModel(Option<String>),
     SetEffort(Option<String>),
     SetPermissionMode(modes::Picked),
@@ -340,7 +340,7 @@ pub enum HarnessEvent {
     /// A step the agent's own reviewer refused, and the agent goes on
     /// without: nothing waits for an answer, but the person may allow it
     /// once. `detail` says what as a request's does; `approval` is what the
-    /// agent then takes ([`SessionCommand::AllowHeld`]).
+    /// agent then takes ([`TurnInput::allowed`]).
     HeldBack {
         kind: RequestKind,
         title: String,
