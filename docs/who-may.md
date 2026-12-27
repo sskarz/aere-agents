@@ -58,7 +58,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `send_queued` | |
 | `dequeue` | |
 | `interrupt` | |
-| `respond_request` | A phone: allows once, never for good. A yes to a project's setup command counts once from any device. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, a plugged-in phone stays open to the agent until its session ends |
+| `respond_request` | A phone: allows once, never for good. A yes to a project's setup command counts once from any device. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | |
 | `set_effort` | |

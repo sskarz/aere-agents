@@ -1207,10 +1207,13 @@ impl Host {
         if !self.all_in().iter().any(|(_, is_phone)| *is_phone) {
             return;
         }
+        // One turned off since is still in `self.agents`.
+        let on = self.engine.agents();
         for (name, agent) in &mut self.agents {
             let says = [HarnessId::CLAUDE, HarnessId::CODEX, HarnessId::ANTIGRAVITY];
             let asked = self.asked_limits.get(name);
             if !says.contains(&name.as_str())
+                || !on.iter().any(|kind| kind.as_str() == name.as_str())
                 || !agent.is_installed
                 || agent.is_signed_out
                 || agent.limits_are_coming
