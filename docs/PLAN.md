@@ -24,7 +24,7 @@ Agentloft is a native desktop app, written in Rust with GPUI, that runs several 
 | 3 | Claude: the `claude -p` stream-json **control protocol, implemented in Rust**. No Node sidecar. | Decided | [0003](adr/0003-claude-stream-json-in-rust.md) |
 | 4 | Codex: `codex app-server` JSON-RPC over stdio, with Rust types **generated from the schema of a pinned Codex version**. | Proposed | [0004](adr/0004-codex-app-server-generated-types.md) |
 | 5 | GPUI through **gpui-kit's exact `gpui-pre` pin**, kept current with a regular bump cadence. | Proposed | [0005](adr/0005-gpui-pinning-and-staying-current.md) |
-| 6 | **SQLite** (rusqlite, WAL): CRUD tables plus an append-only per-thread event log. **TOML** config. Everything lives under `~/.agentloft`. | Proposed | [0006](adr/0006-storage-sqlite-event-log-toml.md) |
+| 6 | **SQLite** (rusqlite, WAL): tables, one row per turn and item. **TOML** config. Everything lives under `~/.agentloft`. | Proposed | [0006](adr/0006-storage-sqlite-event-log-toml.md) |
 | 7 | Terminal: PTYs are owned by the daemon. The UI renders them with **libghostty-vt** (`ghostty-vt`, Zig 0.17 build) and a custom GPUI element, with `alacritty_terminal` as the fallback backend. | Accepted (amended) | [0007](adr/0007-terminal-architecture.md) |
 | 8 | Git through the **`git` CLI**. Per-thread worktrees under `~/.agentloft/worktrees`. Checkpoints stored as hidden refs. | Proposed | [0008](adr/0008-git-worktrees-checkpoints.md) |
 | 9 | **Apache-2.0**. The dependency policy blocks GPL and AGPL; enforced by `cargo-deny`. | Decided | [0009](adr/0009-license-and-dependency-policy.md) |
@@ -107,7 +107,7 @@ The cost is an IPC protocol, version negotiation, and two processes to debug. We
 
 | Situation | Behaviour |
 |---|---|
-| UI-only change (most releases) | The UI restarts. The daemon and its agents are untouched, and the UI reconnects and catches up from the event log. |
+| UI-only change (most releases) | The UI restarts. The daemon and its agents are untouched, and the UI reconnects and gets the threads it shows again. |
 | Daemon change, daemon **idle** (no running turn, no pending approval) | 1. The new UI connects and sees `daemon_build != bundled_build`. 2. It sends `Shutdown{reason: Upgrade}`. 3. The daemon takes an online DB backup (`VACUUM INTO`), runs no migrations, closes harness processes gracefully and exits. 4. The UI (later launchd) starts the new daemon. 5. The new daemon migrates and resumes sessions lazily from their native IDs. Takes about 1–2 s. |
 | Daemon change, daemon **busy** | The UI shows a banner: "Core update ready — applies when agents are idle" plus **[Restart now]**. The daemon sets `upgrade_pending` and restarts itself at the next fully idle moment. |
 | Forced restart | In-flight turns are marked `interrupted`. The conversation is safe: the next message resumes the native session (`claude --resume`, Codex `thread/resume`). Terminal shells restart, with a warning if a foreground job was running. |
@@ -132,7 +132,7 @@ crates/
   loft-protocol/           # wire types: Hello, Command, Query, Event, Snapshot, ids, versioning (serde)
   loftd/                   # bin `agentloftd`: socket server, lifecycle, upgrade/shutdown, single-instance lock
   loft-core/               # domain model, pure decider, orchestrator, effect runner, session supervisor
-  loft-store/              # rusqlite, migrations, event log, projections, backups
+  loft-store/              # rusqlite, migrations, threads and their items, backups
   loft-harness/            # Harness/HarnessSession traits, canonical events, capabilities,
                            # stdio JSONL + JSON-RPC framing, process-group supervisor, env capture
   loft-harness-claude/     # stream-json + control protocol
@@ -191,7 +191,7 @@ The orchestration model, simplified:
   - `Request{id, Command|Query}` → `Response{id, Ok|Err}`
   - `Subscribe{topic: Workspace | Thread(id) | Terminal(id), after_seq?}` → `Snapshot{…, seq}`, then a stream of `Event{seq, …}`
   - Ephemeral `Delta{thread_id, item_id, chunk}` and `TerminalOutput{id, bytes}`
-- **Reconnect:** resubscribe with `after_seq`. The daemon replays from the event log, or sends a fresh snapshot if the gap is large.
+- **Reconnect:** resubscribe with `after_seq`. The daemon sends a fresh snapshot (ADR-0006).
 
 ### 1.7 Process environment
 
@@ -401,7 +401,7 @@ A thread is pinned to its provider. **Fork** creates a new thread from any turn 
 - **Same provider:** a native fork.
   - Claude: `--resume <id> --fork-session [--resume-session-at <msg>]`.
   - Codex: `thread/fork{threadId, lastTurnId, cwd}`.
-- **Different provider:** a **context handoff**. The new thread starts with a **deterministic digest** generated from the event log. It is instant, free and reproducible, and contains the user goals, the assistant's final answers, the files changed, the current diff summary and open TODOs. It is trimmed to a token budget, and the user can review and edit it.
+- **Different provider:** a **context handoff**. The new thread starts with a **deterministic digest** generated from the thread's items. It is instant, free and reproducible, and contains the user goals, the assistant's final answers, the files changed, the current diff summary and open TODOs. It is trimmed to a token budget, and the user can review and edit it.
   - The digest ends with a pointer: *"Full history: thread `<id>`. Use the `agentloft` MCP tools to read it."*
   - Through the MCP tools (§2.9), the new agent can pull exact details from the parent on demand. This replaces the "ask the source agent to summarise" option.
 - **Workspace:** by default the fork gets **a new worktree branched from the parent's checkpoint commit at that turn**, so the forked code state matches the conversation state. Option: share the parent's workspace.
@@ -559,7 +559,7 @@ Pragmas: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_time
 
 This is a **hybrid**:
 - **Projects, settings and UI state are plain CRUD.**
-- **Thread timelines are event-sourced.** `thread_events` is append-only and kept forever. It is the transcript, and it is small. The `turns`, `items` and `runtime_requests` projections are updated in the same transaction and **can be rebuilt** from the log (`xtask rebuild-projections`).
+- **A thread is its rows** in `turns`, `items` and `runtime_requests`. (agentloft also kept every event in `thread_events`; Aere Agents doesn't, so that what is deleted is gone: ADR-0006.)
 
 Why not full event sourcing? Projects and settings gain nothing from it.
 
