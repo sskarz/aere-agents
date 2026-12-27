@@ -3015,10 +3015,15 @@ impl Core {
         for t in threads.iter().filter(|t| &t.project_id == id) {
             self.delete_thread(&t.id).await?;
         }
-        self.forget_notes(&project).await;
+        self.forget_notes(&project).await?;
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
+        // Somebody may have saved one in between. Who does from here on sees
+        // that the project is gone.
+        if let Err(err) = self.forget_notes(&project).await {
+            tracing::warn!(project = %id, err = %err.message, "some of its notes stay");
+        }
         // And what its browser was signed in to.
         if let Some(profile) = self.browser_profile(id) {
             self.pages.remove_profile(&profile).await;

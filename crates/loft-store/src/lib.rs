@@ -162,6 +162,9 @@ const MIGRATIONS: &[&str] = &[
         thread_id TEXT PRIMARY KEY,
         command   TEXT NOT NULL
     );
+    -- For what the person wrote, which few of the items are.
+    CREATE INDEX IF NOT EXISTS items_user_messages
+        ON items(thread_id) WHERE json_extract(data, '$.body.kind') = 'user_message';
     -- As in 5, and those whose agent has to start again.
     DROP INDEX IF EXISTS threads_active_recovery;
     CREATE INDEX threads_active_recovery
@@ -171,6 +174,15 @@ const MIGRATIONS: &[&str] = &[
             OR json_extract(data, '$.handover') IS NOT NULL;
     "#,
 ];
+
+const PERSONS_WORDS: &str = "SELECT json_extract(items.data, '$.body.text')
+     FROM threads JOIN items INDEXED BY items_user_messages ON items.thread_id = threads.id
+     WHERE threads.project_id = ?1
+       AND json_extract(items.data, '$.body.kind') = 'user_message'
+       AND json_extract(items.data, '$.body.from') IS NULL
+       AND json_extract(items.data, '$.parent_id') IS NULL
+       AND coalesce(json_array_length(items.data, '$.body.attachments'), 0) = 0
+       AND length(json_extract(items.data, '$.body.text')) <= ?2";
 
 /// What a commit writes down of a project's inbox, in the same transaction
 /// as the events.
@@ -686,16 +698,7 @@ impl Store {
     /// longer than `most`, each whole. One that something came with isn't
     /// among them: its words may mean that.
     pub fn persons_words(&self, project: &ProjectId, most: usize) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT json_extract(items.data, '$.body.text')
-             FROM threads JOIN items ON items.thread_id = threads.id
-             WHERE threads.project_id = ?1
-               AND json_extract(items.data, '$.body.kind') = 'user_message'
-               AND json_extract(items.data, '$.body.from') IS NULL
-               AND json_extract(items.data, '$.parent_id') IS NULL
-               AND coalesce(json_array_length(items.data, '$.body.attachments'), 0) = 0
-               AND length(json_extract(items.data, '$.body.text')) <= ?2",
-        )?;
+        let mut stmt = self.conn.prepare_cached(PERSONS_WORDS)?;
         let most = i64::try_from(most).unwrap_or(i64::MAX);
         let rows = stmt.query_map((project.as_str(), most), |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1161,7 +1164,21 @@ mod tests {
         });
         store.commit(events).unwrap();
         assert_eq!(store.persons_words(&p.id, 9).unwrap(), ["one", "two"]);
-        assert_eq!(store.persons_words(&p.id, 100).unwrap().len(), 3);
+        assert_eq!(store.persons_words(&p.id, 12).unwrap().len(), 3);
+        assert_eq!(store.persons_words(&p.id, 11).unwrap().len(), 2);
+        // Without a look at everything else that was ever said there.
+        let plan = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {PERSONS_WORDS}"));
+        let mut plan = plan.unwrap();
+        let steps = plan.query_map((p.id.as_str(), 9), |row| row.get::<_, String>(3));
+        let steps: Vec<_> = steps.unwrap().map(Result::unwrap).collect();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("items_user_messages")),
+            "{steps:?}"
+        );
     }
 
     #[test]

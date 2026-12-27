@@ -106,7 +106,7 @@ fn a_rule_they_make_gets_aeres_line() {
         .unwrap();
     assert!(!write(&rule("Checks", "always check", "always check!")).index_changed);
     lab.notes
-        .replace("r.md", "check!", "check", &Author::person(), &[], lab.now())
+        .replace("r.md", "check!", "check", &Author::person(), lab.now())
         .unwrap();
     assert_eq!(lab.index(), "* [Checks](r.md): mine\n");
 }
@@ -210,12 +210,12 @@ fn deleted_notes_are_listed_until_they_are_back() {
     lab.replace("a.md", "One.", "Two.").unwrap();
     // One that was only changed isn't gone.
     assert_eq!(gone(9), [""; 0]);
-    for file in ["b.md", "a.md"] {
+    for file in ["a.md", "b.md"] {
         lab.notes.delete(file, &coordinator(), lab.now()).unwrap();
     }
-    assert_eq!(gone(9), ["a.md", "b.md"]);
-    assert_eq!(gone(1), ["a.md"]);
-    let (file, last) = lab.notes.gone(1).unwrap().remove(0);
+    assert_eq!(gone(9), ["b.md", "a.md"]);
+    assert_eq!(gone(1), ["b.md"]);
+    let (file, last) = lab.notes.gone(9).unwrap().remove(1);
     lab.notes.restore(&file, &last.id, lab.now()).unwrap();
     assert!(lab.text("a.md").unwrap().contains("Two."));
     assert_eq!(gone(9), ["b.md"]);

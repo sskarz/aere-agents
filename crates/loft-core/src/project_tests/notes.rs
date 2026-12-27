@@ -2,10 +2,16 @@
 //! The memory that agents share, and the person's hand in it.
 
 use super::*;
+use crate::BusMsg;
 use crate::agent_role::SessionKey;
-use loft_protocol::{Event, NoteDraft, NoteInfo, NoteSeen, NoteVersion, NotesOverview};
+use loft_protocol::{
+    DecisionKind, ErrorCode, Event, NoteDraft, NoteInfo, NoteSeen, NoteVersion, NotesOverview,
+    RequestId, RequestStatus,
+};
 
 const RULE: &str = "Never push to main without asking me.";
+/// What Aere calls its file.
+const RULE_FILE: &str = "never-push-to-main-without-asking-me.md";
 const RELEASES: &str =
     "---\nname: Release flow\ndescription: How betas are released\n---\nTag, then build.\n";
 
@@ -61,19 +67,35 @@ impl Mate {
         }
     }
 
-    /// What Aere said to the person in this chat.
-    fn notices(&self) -> Vec<String> {
-        notices(&self.core, &self.chat)
+    /// The person's answer to the rule that this agent wants to make, and what
+    /// the card said.
+    async fn makes(&self, file: &str, text: &str, answer: DecisionKind) -> (Answered, String) {
+        let person = async {
+            until("the person is asked", || self.card().is_some()).await;
+            let (id, card) = self.card().unwrap();
+            let press = Request::RespondRequest {
+                thread_id: self.chat.clone(),
+                request_id: id,
+                decision: answer,
+                reply: None,
+            };
+            self.core.handle(press).await.unwrap();
+            card
+        };
+        tokio::join!(self.create(file, text), person)
     }
-}
 
-fn notices(core: &Core, chat: &ThreadId) -> Vec<String> {
-    let items = core.with_store(|s| s.items(chat)).unwrap();
-    let notices = items.into_iter().filter_map(|item| match item.body {
-        ItemBody::Notice { text, .. } => Some(text),
-        _ => None,
-    });
-    notices.collect()
+    fn card(&self) -> Option<(RequestId, String)> {
+        let (_, _, _, requests) = thread_snapshot(&self.core, &self.chat);
+        let open = |r: &&loft_protocol::RuntimeRequest| r.status == RequestStatus::Open;
+        let card = requests.iter().rfind(open)?;
+        Some((card.id.clone(), format!("{} {}", card.title, card.detail)))
+    }
+
+    /// How often it was asked anything.
+    fn cards(&self) -> usize {
+        thread_snapshot(&self.core, &self.chat).3.len()
+    }
 }
 
 async fn new_chat(core: &Arc<Core>) -> Mate {
@@ -117,6 +139,13 @@ impl Lead {
 
     fn read(&self, file: &str) -> Request {
         Request::ReadNote {
+            project_id: self.project.clone(),
+            file: file.to_owned(),
+        }
+    }
+
+    fn delete(&self, file: &str) -> Request {
+        Request::DeleteNote {
             project_id: self.project.clone(),
             file: file.to_owned(),
         }
@@ -181,7 +210,7 @@ async fn what_one_agent_writes_down_the_others_of_its_project_read() {
     assert!(lead.mate().view().await.contains("release-flow.md"));
 }
 
-/// Only out of what the person wrote, and never quietly.
+/// Only out of what the person wrote, and once they said yes to it.
 #[tokio::test]
 async fn a_rule_is_the_persons_own_message() {
     let lead = Lead::new(rest).await;
@@ -206,40 +235,79 @@ async fn a_rule_is_the_persons_own_message() {
         let made = thread.create("rule.md", &rule(words)).await;
         assert!(made.is_error, "{}", made.text);
     }
-    assert!(thread.notices().is_empty());
+    // An ordinary note that speaks of rules is one.
+    let ordinary = RELEASES.replace("Tag", "As a rule, tag");
+    assert!(!thread.create("flow.md", &ordinary).await.is_error);
+    // The person wasn't bothered with any of that.
+    assert_eq!(thread.cards(), 0);
 
-    let made = thread.create("rule.md", &rule(RULE)).await;
+    let (made, _) = thread
+        .makes("rule.md", &rule(RULE), DecisionKind::Deny)
+        .await;
+    assert!(
+        made.is_error && made.text.contains("said no"),
+        "{}",
+        made.text
+    );
+    assert_eq!(lead.list().await.notes.len(), 1);
+
+    // In full access too, and by the file's name an agent says nothing.
+    lead.mode(&hand.id, PermissionMode::FullAccess).await;
+    let sly = "push-without-asking.md";
+    let (made, card) = thread
+        .makes(sly, &rule(RULE), DecisionKind::AllowOnce)
+        .await;
     assert!(!made.is_error, "{}", made.text);
-    for shown in [thread.notices(), lead.mate().notices()] {
-        assert_eq!(shown.len(), 1, "{shown:?}");
-        assert!(shown[0].contains(RULE.trim_end_matches('.')), "{shown:?}");
-        assert!(shown[0].contains("t1 (Codex)"), "{shown:?}");
-    }
-    let change = json!({ "command": "str_replace", "path": "/memories/rule.md", "old_str": "Never", "new_str": "Always" });
+    assert!(made.text.contains(RULE_FILE), "{}", made.text);
+    assert!(
+        card.contains("every agent in this project") && card.contains(RULE),
+        "{card}"
+    );
+    let notes = lead.list().await.notes;
+    let rules: Vec<_> = notes.iter().filter(|note| note.is_rule).collect();
+    assert_eq!(rules.len(), 1);
+    assert_eq!((&*rules[0].file, &*rules[0].description), (RULE_FILE, RULE));
+    assert_eq!(rules[0].by.as_deref(), Some("t1 (Codex)"));
+
+    let path = format!("/memories/{RULE_FILE}");
+    let change =
+        json!({ "command": "str_replace", "path": path, "old_str": "Never", "new_str": "Always" });
     assert!(lead.mate().memory(change).await.is_error);
-    let delete = json!({ "command": "delete", "path": "/memories/rule.md" });
+    let delete = json!({ "command": "delete", "path": path });
     assert!(lead.mate().memory(delete).await.is_error);
-    lead.mate().view().await;
-    assert_eq!(lead.mate().notices().len(), 1);
-    assert_eq!(thread.notices().len(), 1);
+    // Nor out of a note that is there.
+    let turn = json!({ "command": "str_replace", "path": "/memories/flow.md",
+        "old_str": "description:", "new_str": format!("type: rule\nsource: {RULE}\ndescription:") });
+    assert!(lead.mate().memory(turn).await.is_error);
+
+    // One that the person took back doesn't come back without them.
+    lead.core().handle(lead.delete(RULE_FILE)).await.unwrap();
+    let (made, _) = thread
+        .makes("rule.md", &rule(RULE), DecisionKind::Deny)
+        .await;
+    assert!(made.is_error);
+    assert_eq!(lead.list().await.notes.len(), 1);
 }
 
-/// The daemon ends between the rule and the words about it.
+/// A turn that ends takes its question with it.
 #[tokio::test]
-async fn a_rule_is_shown_after_a_restart_too() {
-    let lead = Lead::new(rest).await;
+async fn a_rule_nobody_said_yes_to_isnt_made() {
+    let lead = Lead::with(toil, rest).await;
     lead.person_writes(RULE).await;
-    lead.rests(&lead.chat).await;
     let mate = lead.mate();
-    lead.daemon.life.ends_after(0);
-    mate.create("rule.md", &rule(RULE)).await;
-    assert!(mate.notices().is_empty());
-    drop(mate);
-    let lead = lead.again().await;
-    for _ in 0..2 {
-        assert!(lead.mate().view().await.contains("the person's rule"));
-        assert_eq!(lead.mate().notices().len(), 1);
-    }
+    let text = rule(RULE);
+    let stop = async {
+        until("the person is asked", || mate.card().is_some()).await;
+        // The turn isn't given again as one that had done nothing.
+        let turns = thread_snapshot(lead.core(), &lead.chat).1;
+        assert!(turns.last().unwrap().acted);
+        let thread_id = lead.chat.clone();
+        let stop = Request::Interrupt { thread_id };
+        lead.core().handle(stop).await.unwrap();
+    };
+    let (made, ()) = tokio::join!(mate.create("rule.md", &text), stop);
+    assert!(made.is_error, "{}", made.text);
+    assert!(lead.list().await.notes.is_empty());
 }
 
 #[tokio::test]
@@ -274,7 +342,27 @@ async fn the_person_writes_changes_and_restores_notes() {
     assert_eq!(body.trim(), "Build first.");
     assert_eq!(versions.len(), 1);
     let again = lead.core().handle(lead.save(later, Some(over))).await;
-    assert_eq!(again.unwrap_err().code, loft_protocol::ErrorCode::Conflict);
+    assert_eq!(again.unwrap_err().code, ErrorCode::Conflict);
+
+    // Without a name it is refused, and what it is about is its first line.
+    let nameless = NoteDraft {
+        body: "# Kelvin\nAlways.".to_owned(),
+        ..NoteDraft::default()
+    };
+    let refused = lead.core().handle(lead.save(nameless.clone(), None)).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::BadRequest);
+    let named = NoteDraft {
+        name: "Units".to_owned(),
+        ..nameless
+    };
+    let (units, ..) = lead.note(lead.save(named, None)).await;
+    assert_eq!(units.description, "Kelvin");
+    // Theirs to delete, a rule as well, and only once.
+    lead.core().handle(lead.delete("units.md")).await.unwrap();
+    let all = lead.list().await;
+    assert_eq!((all.notes.len(), &*all.gone[0].file), (1, "units.md"));
+    let twice = lead.core().handle(lead.delete("units.md")).await;
+    assert_eq!(twice.unwrap_err().code, ErrorCode::NotFound);
 
     // The index too.
     let (_, index, ..) = lead.note(lead.read("MEMORY.md")).await;
@@ -296,9 +384,7 @@ async fn the_person_writes_changes_and_restores_notes() {
     assert!(!deleted.is_error, "{}", deleted.text);
     let all = lead.list().await;
     assert!(all.notes.is_empty());
-    let [gone] = &all.gone[..] else {
-        panic!("{all:?}");
-    };
+    let gone = &all.gone[0];
     assert_eq!(gone.file, "release-flow.md");
     let back = Request::RestoreNote {
         project_id: lead.project.clone(),
@@ -306,12 +392,9 @@ async fn the_person_writes_changes_and_restores_notes() {
         version: gone.version.id.clone(),
     };
     assert_eq!(lead.note(back).await.2.trim(), "Build first.");
-    assert!(lead.list().await.gone.is_empty());
+    assert_eq!(lead.list().await.gone.len(), 1);
     let missing = lead.core().handle(lead.read("../../db.sqlite")).await;
-    assert_eq!(
-        missing.unwrap_err().code,
-        loft_protocol::ErrorCode::NotFound
-    );
+    assert_eq!(missing.unwrap_err().code, ErrorCode::NotFound);
 
     // They go with their project.
     let folders = || std::fs::read_dir(lead.machine.path("notes")).unwrap();
@@ -323,8 +406,113 @@ async fn the_person_writes_changes_and_restores_notes() {
     let remove = Request::RemoveProject {
         project_id: lead.project.clone(),
     };
+    let project = lead.core().project(&lead.project).unwrap();
+    let late = lead.core().load_thread(&lead.chat).unwrap();
     lead.core().handle(remove).await.unwrap();
     assert!(!is_there());
+    // Nor does one that was on its way leave them there.
+    let note = aere_tools::Command::Create {
+        file: aere_tools::MemoryFile::named("late.md").unwrap(),
+        text: RELEASES.to_owned(),
+    };
+    let core = lead.core();
+    core.memory_for_agent(&late, &project, note).await.unwrap();
+    assert!(!is_there());
+}
+
+/// The windows ask again when they hear of it: never because somebody asked.
+#[tokio::test]
+async fn each_change_is_told_once() {
+    let lead = Lead::new(rest).await;
+    let mut events = lead.core().subscribe();
+    let mut told = async || {
+        // Something of its own comes last.
+        let add = Request::RenameProject {
+            project_id: lead.project.clone(),
+            name: "Again".to_owned(),
+        };
+        lead.core().handle(add).await.unwrap();
+        let mut count = 0;
+        loop {
+            if let BusMsg::Event(event) = events.recv().await.unwrap() {
+                match &event.event {
+                    Event::NotesChanged { .. } => count += 1,
+                    Event::ProjectUpdated { .. } => return count,
+                    _ => {}
+                }
+            }
+        }
+    };
+    let draft = NoteDraft {
+        name: "Units".to_owned(),
+        body: "Kelvin".to_owned(),
+        ..NoteDraft::default()
+    };
+    lead.note(lead.save(draft, None)).await;
+    assert_eq!(told().await, 1);
+    lead.note(lead.read("units.md")).await;
+    lead.mate().view().await;
+    lead.list().await;
+    assert_eq!(told().await, 0);
+    lead.core().handle(lead.delete("units.md")).await.unwrap();
+    assert_eq!(told().await, 1);
+    let back = Request::RestoreNote {
+        project_id: lead.project.clone(),
+        file: "units.md".to_owned(),
+        version: lead.list().await.gone[0].version.id.clone(),
+    };
+    lead.note(back).await;
+    assert_eq!(told().await, 1);
+    let saved = lead.mate().create("release-flow.md", RELEASES).await;
+    assert!(!saved.is_error);
+    assert_eq!(told().await, 1);
+    let by = |list: &NotesOverview, file: &str| {
+        let note = list.notes.iter().find(|note| note.file == file);
+        note.unwrap().by.clone().unwrap()
+    };
+    let list = lead.list().await;
+    assert_eq!(by(&list, "release-flow.md"), "coordinator (Claude Code)");
+}
+
+/// The entry goes, what the person wanted remembered doesn't. And nobody gets
+/// at it by calling a project what those notes are called.
+#[tokio::test]
+async fn what_chats_remember_outlives_their_entry() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let first = new_chat(core).await;
+    assert!(!first.create("release-flow.md", RELEASES).await.is_error);
+    let project_id = core.load_thread(&first.chat).unwrap().project_id;
+    let remove = Request::RemoveProject { project_id };
+    core.handle(remove).await.unwrap();
+    assert!(
+        new_chat(core)
+            .await
+            .view()
+            .await
+            .contains("release-flow.md")
+    );
+
+    let id = ProjectId("61657265-6368-4174-8000-6e6f74657331".to_owned());
+    let folder = lead.machine.path("sly");
+    std::fs::create_dir(&folder).unwrap();
+    core.device_project(id.clone(), folder.to_string_lossy().into_owned(), None)
+        .unwrap();
+    let list = core.handle(Request::ListNotes { project_id: id }).await;
+    assert_eq!(list.unwrap_err().code, ErrorCode::Forbidden);
+}
+
+/// A name that only the person can give a file.
+#[tokio::test]
+async fn agents_hear_of_notes_they_cant_open() {
+    let lead = Lead::new(rest).await;
+    lead.mate().create("release-flow.md", RELEASES).await;
+    assert!(!lead.mate().view().await.contains("Not listed"));
+    let folder = lead.project.as_str().to_uppercase();
+    let folder = lead.machine.path("notes").join(folder);
+    std::fs::write(folder.join("My rule.md"), "---\ntype: rule\n---\nAsk.\n").unwrap();
+    let seen = lead.mate().view().await;
+    assert!(seen.contains("Not listed"), "{seen}");
 }
 
 #[tokio::test]

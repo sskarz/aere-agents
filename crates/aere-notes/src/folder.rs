@@ -425,7 +425,7 @@ impl Folder {
         }
         let at = after(kept.iter().map(|version| version.at), now);
         let mut who = String::new();
-        let label = by.map_or("outside Aere", |by| by.label.as_str());
+        let label = by.map_or(OUTSIDE, |by| by.label.as_str());
         for c in label.chars().take(60) {
             // A file's name holds 255 bytes on most systems.
             if who.len() + c.len_utf8() > 200 {
@@ -438,13 +438,21 @@ impl Folder {
         file::write(&self.own(), &folder.join(name), text.as_bytes())?;
         file::remember(&folder);
         made_up_last(&mut kept, now, |version| version.at);
-        for old in kept.iter().skip(KEPT_VERSIONS - 1) {
+        // However often agents save after them, the last that the person wrote stays.
+        let (kept, old) = kept.split_at(kept.len().min(KEPT_VERSIONS - 1));
+        let mut has_persons = is_persons(label) || kept.iter().any(|one| is_persons(&one.by));
+        for old in old {
+            if !has_persons && is_persons(&old.by) {
+                has_persons = true;
+                continue;
+            }
             file::remove(&folder.join(&old.id))?;
         }
         Ok(())
     }
 
-    /// Makes room for one more note's versions: those of the note go that was deleted first.
+    /// Makes room for one more note's versions: those of the note go that was deleted first, and of the person's only when there
+    /// are no others.
     fn forget_old_histories(&self, all: &Path) -> io::Result<()> {
         let names = file::list(all)?;
         if names.len() < KEPT_HISTORIES {
@@ -453,17 +461,26 @@ impl Folder {
         let mut gone = Vec::new();
         for (name, kind) in names {
             if kind.is_dir() && fs::symlink_metadata(self.0.join(&name)).is_err() {
-                let last = versions_in(&all.join(&name))?
+                let versions = versions_in(&all.join(&name))?;
+                let has_persons = versions.iter().any(|version| is_persons(&version.by));
+                let last = versions
                     .first()
                     .map_or(SystemTime::UNIX_EPOCH, |version| version.at);
-                gone.push((last, name));
+                gone.push((has_persons, last, name));
             }
         }
         match gone.into_iter().min() {
-            Some((_, name)) => file::remove_folder(&all.join(name)),
+            Some((_, _, name)) => file::remove_folder(&all.join(name)),
             None => Ok(()),
         }
     }
+}
+
+/// Who wrote what an agent didn't.
+const OUTSIDE: &str = "outside Aere";
+
+fn is_persons(label: &str) -> bool {
+    label == OUTSIDE || label == Author::PERSON
 }
 
 /// `<when>~<who>.md`, newest first.

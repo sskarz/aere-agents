@@ -1326,6 +1326,8 @@ fn a_note_is_viewed_saved_and_refused() {
         outside(&refused),
         "old_str isn't in it.\nIt is called:\n\nIt says now:\n"
     );
+    let at = |words: &str| refused.text.find(words).unwrap();
+    assert!(at("It is called") < at("Release flow") && at("Release flow") < at("It says now"));
     assert_eq!(
         memory::refused(why(), None, None, NONCE).text,
         "old_str isn't in it."

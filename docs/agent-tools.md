@@ -66,7 +66,8 @@ These have nothing of ours beside them:
 - A coordinator whose turn failed gets its news with the person's next message, or when one of its threads asks it something. One the person stopped hears nothing until they write, also after a restart, and what its agent left running can only look: tools that do something are refused.
 - `crates/loft-core/src/project_tests.rs` ends the daemon after every write of a project with three threads, and looks at what is lost or there twice.
 - The notes are in `<home>/private/notes`, one folder for each project and one for all chats outside projects (`threads.remember_chats`). A project's go with it. The background tidy isn't there yet.
-- A rule that an agent made is said in the chat it was made in and in the coordinator's. The daemon may end between the two: whoever looks at the notes next has it said.
+- A rule waits for the person's yes on a card in the chat of the agent that wants to make it. Its file is named after the person's words, not by the agent. What the person pasted, or sent with a button on an agent's page, counts as their message: the card is where they see it.
+- A note can't be deleted for good yet: its earlier versions stay until the project goes.
 - While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
 
 ## For whoever adds the rest

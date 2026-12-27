@@ -1163,7 +1163,8 @@ pub enum Request {
         file: String,
     },
     /// The person saves a note: a new one, or `over` the one they were
-    /// shown. `Conflict` if it says something else by now. For the index
+    /// shown. `Conflict` if it says something else by now; one that was
+    /// deleted meanwhile is there again. For the index
     /// only the draft's `body` counts (`Response::Note`).
     SaveNote {
         project_id: ProjectId,

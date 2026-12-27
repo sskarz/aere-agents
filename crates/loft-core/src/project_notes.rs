@@ -5,12 +5,13 @@
 //! the person in the app.
 //!
 //! Who saves is known from the connection a call came in on. An agent makes
-//! a rule only out of one whole message of the person's, and they are shown
-//! each one that it makes.
+//! a rule only out of one whole message of the person's, and only once they
+//! said yes to it on a card: the message may have meant less than it says
+//! alone, or not have been typed by them.
 
 use crate::agent_limits::one_line;
 use crate::project_tools::{Done, agent, nonce};
-use crate::thread::{CARRY_ON, ThreadCmd};
+use crate::thread::CARRY_ON;
 use crate::worktrees::blocking;
 use crate::{Core, CoreResult, internal};
 use aere_notes::{Author, Notebook, Notes, Refusal};
@@ -18,10 +19,9 @@ use aere_tools::answer::memory::{self as words, Changed, Owner, no_such_note};
 use aere_tools::{Answer, Command, MemoryFile};
 use chrono::{DateTime, Local};
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, GoneNote, ItemId, NoteDraft, NoteInfo, NoteSeen, NoteVersion,
-    NotesOverview, Project, ProjectId, Response, Thread, ThreadId,
+    DecisionKind, ErrorBody, ErrorCode, Event, GoneNote, NoteDraft, NoteInfo, NoteSeen,
+    NoteVersion, NotesOverview, Project, ProjectId, Response, Thread,
 };
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -31,8 +31,9 @@ use uuid::Uuid;
 const CHATS: Uuid = Uuid::from_u128(0x6165_7265_6368_4174_8000_6e6f_7465_7331);
 /// A message longer than this is no rule, whatever stands around its words.
 const LONGEST_RULE: usize = 1_000;
-/// Deleted notes that the person is shown.
-const GONE: usize = 50;
+/// How often another name is looked for when somebody took the one that was
+/// free.
+const NAMES: usize = 5;
 
 fn ms(at: SystemTime) -> i64 {
     let since = at.duration_since(SystemTime::UNIX_EPOCH);
@@ -81,48 +82,11 @@ fn for_person(note: aere_notes::Note) -> NoteInfo {
     }
 }
 
-/// An agent's rule, as the person is shown it.
-struct Rule {
-    file: String,
-    says: String,
-    at: SystemTime,
-    by: String,
-}
-
-impl Rule {
-    fn of(note: &aere_notes::Note) -> Option<Self> {
-        let author = note.by.as_ref().filter(|by| !by.is_person())?;
-        note.is_rule.then_some(())?;
-        Some(Self {
-            file: note.file.clone(),
-            says: note.description.clone(),
-            at: note.at?,
-            by: by(author),
-        })
-    }
-
-    /// The same for the same rule in the same chat, so that it is there once.
-    fn item(&self, chat: &ThreadId) -> ItemId {
-        let mut hash = Sha256::new();
-        for part in [chat.as_str(), &self.file, &self.says] {
-            hash.update(part.as_bytes());
-            hash.update([0]);
-        }
-        let hash = hash.finalize();
-        let mut bytes = [0; 16];
-        bytes.copy_from_slice(&hash[..16]);
-        let id = uuid::Builder::from_random_bytes(bytes).into_uuid();
-        ItemId(id.to_string())
-    }
-}
-
 /// What a call of the tool did.
 struct Called {
     answer: Answer,
     /// The notes aren't as they were.
     changed: bool,
-    /// Rules that agents made, as far as this call saw them.
-    rules: Vec<Rule>,
 }
 
 impl Called {
@@ -130,7 +94,6 @@ impl Called {
         Self {
             answer: answer.into(),
             changed: false,
-            rules: Vec::new(),
         }
     }
 
@@ -143,7 +106,6 @@ impl Called {
 
 fn view(notes: &Notes, owner: Owner) -> Result<Called, Refusal> {
     let all = notes.overview()?;
-    let rules = all.notes.iter().filter_map(Rule::of).collect();
     let sizes: Vec<usize> = all
         .notes
         .iter()
@@ -160,7 +122,9 @@ fn view(notes: &Notes, owner: Owner) -> Result<Called, Refusal> {
         let text = text.flatten().map(|(_, text)| aere_notes::body(&text));
         shown.extend(for_agent(note, text));
     }
-    let nudge = all.nudge();
+    let nudge = [all.nudge(), closed(&all.notes)];
+    let nudge: Vec<_> = nudge.into_iter().flatten().collect();
+    let nudge = (!nudge.is_empty()).then(|| nudge.join(" "));
     let index = match all.index {
         None if all.index_bytes > 0 => {
             Some("(It can't be read here: it is too long, or not text.)".to_owned())
@@ -173,9 +137,22 @@ fn view(notes: &Notes, owner: Owner) -> Result<Called, Refusal> {
         notes: shown,
         nudge,
     };
-    Ok(Called {
-        rules,
-        ..Called::only(words::view(owner, &overview, nonce()))
+    Ok(Called::only(words::view(owner, &overview, nonce())))
+}
+
+/// Notes in files that the person gave a name which agents can't call them
+/// by. The person's rules may be among them.
+fn closed(notes: &[aere_notes::Note]) -> Option<String> {
+    let closed = notes
+        .iter()
+        .filter(|note| MemoryFile::named(&note.file).is_none());
+    let (all, rules) = closed.fold((0, 0), |(all, rules), note| {
+        (all + 1, rules + usize::from(note.is_rule))
+    });
+    (all > 0).then(|| {
+        format!(
+            "Not listed, because only the person can open files with such names: {all}, of which their rules: {rules}. Ask them when it matters."
+        )
     })
 }
 
@@ -204,7 +181,7 @@ fn do_command(
         ),
         Command::Replace { file, old, new } => (
             file,
-            notes.replace(file.as_str(), old, new, me, said, now)?,
+            notes.replace(file.as_str(), old, new, me, now)?,
             words::Done::Updated,
         ),
         Command::Delete(file) => (
@@ -213,16 +190,11 @@ fn do_command(
             words::Done::Deleted,
         ),
     };
-    // No agent changes a rule: one that is there now was made just now.
-    let made = if done == words::Done::Deleted {
-        None
-    } else {
-        notes.note(&saved.file).ok().flatten()
-    };
+    // A rule's file has another name than the agent gave it.
+    let file = MemoryFile::named(&saved.file).unwrap_or_else(|| file.clone());
     Ok(Called {
-        answer: words::done(done, file, saved.index_changed, &saved.nudges),
+        answer: words::done(done, &file, saved.index_changed, &saved.nudges),
         changed: true,
-        rules: made.iter().filter_map(|(note, _)| Rule::of(note)).collect(),
     })
 }
 
@@ -238,8 +210,7 @@ impl Core {
         if self.is_chats(project) {
             return Ok((self.notebook()?.notes(CHATS), Owner::Chats));
         }
-        let owner = Uuid::parse_str(project.id.as_str()).map_err(internal)?;
-        Ok((self.notebook()?.notes(owner), Owner::Project))
+        Ok((self.notebook()?.notes(owner_of(project)?), Owner::Project))
     }
 
     /// Whether the person's chats outside projects remember anything yet.
@@ -267,76 +238,94 @@ impl Core {
             Some(number) => Author::agent(&format!("t{number}"), name),
             None => Author::chat(name),
         };
-        let may_be_rule = match &command {
-            Command::Create { text, .. } => aere_notes::claims_rule(text),
-            Command::Replace { new, .. } => aere_notes::claims_rule(new),
-            Command::View(_) | Command::Delete(_) => false,
-        };
-        let core = self.clone();
-        let of = project.id.clone();
+        let mut said = Vec::new();
+        if let Command::Create { text, .. } = &command
+            && aere_notes::claims_rule(text)
+        {
+            match self.rule_to_make(&project.id, &notes, &author, text).await {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(words))) => {
+                    self.ask_for_rule(me, owner, &words).await?;
+                    said.push(words);
+                }
+                Ok(Err(why)) => return Ok(Called::refused(why).answer),
+                Err(err) => return Err(trouble(err)),
+            }
+        }
         let called = blocking(move || {
-            let said = if may_be_rule {
-                let said = core.with_store(|s| s.persons_words(&of, LONGEST_RULE));
-                let mut said = said.map_err(|err| anyhow::anyhow!(err.message))?;
-                // In a chat outside projects nothing says that Aere wrote it.
-                said.retain(|text| text != CARRY_ON);
-                said
-            } else {
-                Vec::new()
-            };
             let done = do_command(&notes, owner, &command, &author, &said);
             Ok(done.unwrap_or_else(Called::refused))
         });
         let called = called.await.map_err(trouble)?;
         if called.changed {
-            self.notes_changed(&project.id);
-        }
-        for rule in &called.rules {
-            // One that is only being read was shown where it was made.
-            let here = called.changed.then_some(&me.id);
-            self.show_rule(project, here, rule).await;
+            self.notes_changed(project).await;
         }
         Ok(called.answer)
     }
 
-    /// Shows the person a rule that an agent made of their words: in the
-    /// chat it was made in, and in the coordinator's. That is asked again
-    /// whenever an agent looks at the notes: the daemon may have ended right
-    /// after the rule was saved.
-    async fn show_rule(self: &Arc<Self>, project: &Project, here: Option<&ThreadId>, rule: &Rule) {
-        let coordinator = self.coordinator_of(&project.id).filter(|id| {
-            // An older rule isn't news to a new coordinator.
-            let chat = self.load_thread(id);
-            // Notes know the second.
-            chat.is_ok_and(|chat| chat.created_at_ms / 1000 <= ms(rule.at) / 1000)
-        });
-        let mut chats: Vec<ThreadId> = here.cloned().into_iter().chain(coordinator).collect();
-        chats.dedup();
-        for chat in chats {
-            let id = rule.item(&chat);
-            match self.with_store(|s| s.item(&chat, &id)) {
-                Ok(None) => {}
-                Ok(Some(_)) => continue,
-                Err(err) => {
-                    tracing::warn!(%chat, err = %err.message, "a new rule isn't shown");
-                    continue;
-                }
-            }
-            let text = format!(
-                "New rule for all agents here, from your words: \u{201c}{}\u{201d} Written down by {}.",
-                one_line(&rule.says, aere_notes::MAX_DESCRIPTION_CHARACTERS),
-                one_line(&rule.by, 60),
-            );
-            let put = self.thread_call(&chat, |reply| ThreadCmd::PutNotice { id, text, reply });
-            if let Err(err) = put.await {
-                tracing::warn!(%chat, err = %err.message, "a new rule isn't shown");
-            }
-        }
+    /// The person's words that the rule in an agent's `text` is made of, if it
+    /// is one.
+    async fn rule_to_make(
+        self: &Arc<Self>,
+        project: &ProjectId,
+        notes: &Notes,
+        author: &Author,
+        text: &str,
+    ) -> CoreResult<Result<Option<String>, Refusal>> {
+        let (core, project) = (self.clone(), project.clone());
+        let (notes, author, text) = (notes.clone(), author.clone(), text.to_owned());
+        blocking(move || {
+            let said = core.with_store(|s| s.persons_words(&project, LONGEST_RULE));
+            let mut said = said.map_err(|err| anyhow::anyhow!(err.message))?;
+            // In a chat outside projects nothing says that Aere wrote it.
+            said.retain(|text| text != CARRY_ON);
+            Ok(notes.rule_to_make(&text, &author, &said, SystemTime::now()))
+        })
+        .await
     }
 
-    fn notes_changed(&self, project: &ProjectId) {
+    /// Whatever the chat's mode is: it holds for other chats too.
+    async fn ask_for_rule(
+        self: &Arc<Self>,
+        me: &Thread,
+        owner: Owner,
+        words: &str,
+    ) -> Result<(), aere_tools::Refusal> {
+        let title = match owner {
+            Owner::Project => "Make this a rule for every agent in this project",
+            Owner::Chats => "Make this a rule for all your chats outside projects",
+        };
+        let words = one_line(words, aere_notes::MAX_DESCRIPTION_CHARACTERS);
+        let asked = self.ask_agent_for(
+            &me.id,
+            title.to_owned(),
+            format!("\u{201c}{words}\u{201d}"),
+            None,
+            vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            |_| (),
+        );
+        let why = match asked.await {
+            Ok(Some(DecisionKind::AllowOnce)) => return Ok(()),
+            Ok(Some(_)) => {
+                "The person said no to that rule. Don't save it another way; ask them what they want instead."
+            }
+            Ok(None) => "The person didn't answer, so there is no such rule.",
+            Err(err) => return Err(aere_tools::Refusal(err.message)),
+        };
+        Err(aere_tools::Refusal(why.to_owned()))
+    }
+
+    async fn notes_changed(&self, project: &Project) {
+        let is_there = self.with_store(|s| s.project(&project.id));
+        if is_there.is_ok_and(|project| project.is_none()) {
+            // It was removed while this was being saved.
+            if let Err(err) = self.forget_notes(project).await {
+                tracing::warn!(project = %project.id, err = %err.message, "its notes stay");
+            }
+            return;
+        }
         let changed = Event::NotesChanged {
-            project_id: project.clone(),
+            project_id: project.id.clone(),
         };
         if let Err(err) = self.commit(vec![changed]) {
             tracing::warn!(err = %err.message, "windows don't hear of new notes");
@@ -347,10 +336,10 @@ impl Core {
 
     async fn with_notes<T: Send + 'static>(
         &self,
-        project: &ProjectId,
+        project: &Project,
         work: impl FnOnce(&Notes) -> Result<T, Refusal> + Send + 'static,
     ) -> CoreResult<T> {
-        let (notes, _) = self.notes_of(&self.project(project)?)?;
+        let (notes, _) = self.notes_of(project)?;
         let done = tokio::task::spawn_blocking(move || work(&notes)).await;
         done.map_err(internal)?
             .map_err(|why| ErrorBody::new(ErrorCode::Conflict, why.for_person()))
@@ -358,7 +347,9 @@ impl Core {
 
     pub(crate) async fn list_notes(&self, project: &ProjectId) -> CoreResult<Response> {
         let (all, gone) = self
-            .with_notes(project, |notes| Ok((notes.overview()?, notes.gone(GONE)?)))
+            .with_notes(&self.project(project)?, |notes| {
+                Ok((notes.overview()?, notes.gone(aere_notes::KEPT_HISTORIES)?))
+            })
             .await?;
         let gone = gone.into_iter().map(|(file, last)| GoneNote {
             file,
@@ -378,7 +369,8 @@ impl Core {
         project: &ProjectId,
         file: String,
     ) -> CoreResult<Response> {
-        let found = self.with_notes(project, move |notes| {
+        let project = self.project(project)?;
+        let found = self.with_notes(&project, move |notes| {
             let Some((note, text)) = notes.note(&file)? else {
                 return Ok(None);
             };
@@ -386,10 +378,7 @@ impl Core {
             Ok(Some((note, text, versions)))
         });
         let Some((note, text, versions)) = found.await? else {
-            return Err(ErrorBody::new(
-                ErrorCode::NotFound,
-                "that note isn't there (any more)",
-            ));
+            return Err(isnt_there());
         };
         Ok(Response::Note {
             note: for_person(note),
@@ -405,28 +394,44 @@ impl Core {
         draft: NoteDraft,
         over: Option<NoteSeen>,
     ) -> CoreResult<Response> {
-        let saved = self.with_notes(project, move |notes| {
+        let is_index =
+            (over.as_ref()).is_some_and(|over| over.file.eq_ignore_ascii_case(aere_notes::INDEX));
+        if !is_index && draft.name.trim().is_empty() {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "the note needs a name",
+            ));
+        }
+        let of = self.project(project)?;
+        let saved = self.with_notes(&of, move |notes| {
             let now = SystemTime::now();
             let seen = over.as_ref().map(|over| over.text.as_str());
-            let compose = || {
-                let NoteDraft {
-                    name,
-                    description,
-                    is_rule,
-                    body,
-                } = &draft;
-                aere_notes::compose(name, description, *is_rule, body, seen)
+            let NoteDraft {
+                name,
+                description,
+                is_rule,
+                body,
+            } = &draft;
+            let description = match description.trim() {
+                "" => aere_notes::start_line(body),
+                description => description.to_owned(),
             };
-            match &over {
-                None => notes.write(&notes.free_name(&draft.name)?, &compose(), Some(""), now),
-                Some(over) if over.file.eq_ignore_ascii_case(aere_notes::INDEX) => {
-                    notes.write(aere_notes::INDEX, &draft.body, seen, now)
+            let text = aere_notes::compose(name, &description, *is_rule, body, seen);
+            let Some(over) = &over else {
+                let mut tries = 1..=NAMES;
+                loop {
+                    let saved = notes.write(&notes.free_name(name)?, &text, Some(""), now);
+                    let is_taken = saved.as_ref().is_err_and(|why| why.now.is_some());
+                    if tries.next().is_none() || !is_taken {
+                        return saved;
+                    }
                 }
-                Some(over) => notes.write(&over.file, &compose(), seen, now),
-            }
+            };
+            let text = if is_index { body } else { &text };
+            notes.write(&over.file, text, seen, now)
         });
         let saved = saved.await?;
-        self.notes_changed(project);
+        self.notes_changed(&of).await;
         self.read_note(project, saved.file).await
     }
 
@@ -435,11 +440,16 @@ impl Core {
         project: &ProjectId,
         file: String,
     ) -> CoreResult<Response> {
-        let gone = self.with_notes(project, move |notes| {
-            notes.delete(&file, &Author::person(), SystemTime::now())
+        let of = self.project(project)?;
+        let gone = self.with_notes(&of, move |notes| {
+            if notes.note(&file)?.is_none() {
+                return Ok(None);
+            }
+            let gone = notes.delete(&file, &Author::person(), SystemTime::now());
+            gone.map(Some)
         });
-        gone.await?;
-        self.notes_changed(project);
+        gone.await?.ok_or_else(isnt_there)?;
+        self.notes_changed(&of).await;
         self.list_notes(project).await
     }
 
@@ -449,29 +459,41 @@ impl Core {
         file: String,
         version: String,
     ) -> CoreResult<Response> {
-        let back = self.with_notes(project, move |notes| {
+        let of = self.project(project)?;
+        let back = self.with_notes(&of, move |notes| {
             notes.restore(&file, &version, SystemTime::now())
         });
         let back = back.await?;
-        self.notes_changed(project);
+        self.notes_changed(&of).await;
         self.read_note(project, back.file).await
     }
 
     /// The project is being removed, and its chats are gone already.
-    pub(crate) async fn forget_notes(&self, project: &Project) {
+    pub(crate) async fn forget_notes(&self, project: &Project) -> CoreResult<()> {
         // What the chats remember is the person's, not that entry's.
         if self.is_chats(project) || self.opts().notes_dir.is_none() {
-            return;
+            return Ok(());
         }
-        let owner = Uuid::parse_str(project.id.as_str()).map_err(internal);
-        let gone = match owner.and_then(|owner| Ok((self.notebook()?, owner))) {
-            Ok((notebook, owner)) => blocking(move || Ok(notebook.tidy(owner).forget(true)?)).await,
-            Err(err) => Err(err),
-        };
-        if let Err(err) = gone {
-            tracing::warn!(project = %project.id, err = %err.message, "its notes stay");
-        }
+        let (notebook, owner) = (self.notebook()?, owner_of(project)?);
+        blocking(move || Ok(notebook.tidy(owner).forget(true)?)).await
     }
+}
+
+fn isnt_there() -> ErrorBody {
+    ErrorBody::new(ErrorCode::NotFound, "that note isn't there (any more)")
+}
+
+/// Whose folder a project's notes are in.
+fn owner_of(project: &Project) -> CoreResult<Uuid> {
+    let owner = Uuid::parse_str(project.id.as_str()).map_err(internal)?;
+    if owner == CHATS {
+        // Whoever adds a project from another machine picks its id.
+        return Err(ErrorBody::new(
+            ErrorCode::Forbidden,
+            "these are the notes of the chats outside projects",
+        ));
+    }
+    Ok(owner)
 }
 
 fn version(one: aere_notes::Version) -> NoteVersion {

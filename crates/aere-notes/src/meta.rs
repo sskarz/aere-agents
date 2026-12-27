@@ -25,7 +25,7 @@ pub struct Author {
 }
 
 impl Author {
-    const PERSON: &str = "the person";
+    pub(crate) const PERSON: &str = "the person";
     const TIDY: &str = "tidy";
     const CHAT: &str = "chat";
 

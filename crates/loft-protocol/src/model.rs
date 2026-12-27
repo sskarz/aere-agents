@@ -1037,7 +1037,8 @@ pub struct NoteVersion {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GoneNote {
     pub file: String,
-    /// The last thing it said.
+    /// What it said when it was deleted. One that was taken away outside
+    /// the app: what the last save before that replaced.
     pub version: NoteVersion,
 }
 
