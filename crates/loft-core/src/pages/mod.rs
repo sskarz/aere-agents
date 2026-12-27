@@ -1281,7 +1281,7 @@ impl Browser {
     /// No page of this browser context gets the microphone or the camera:
     /// macOS would ask for them in the app's name, and a yes would be one
     /// for all the app runs. For the microphone this alone doesn't keep it
-    /// from asking (`--disable-audio-input` in `chrome.rs`).
+    /// from asking (`--use-fake-device-for-media-stream` in `chrome.rs`).
     async fn refuse_devices(&self, mut params: Value) -> Result<(), String> {
         params["setting"] = "denied".into();
         for name in ["microphone", "camera"] {

@@ -406,9 +406,9 @@ async fn live_a_computer_with_a_browser() {
     lab.core.shutdown().await;
 }
 
-/// macOS would ask for them in the app's name: it is never asked, and a page
-/// gets neither the microphone nor the camera. Where there are none, `AERE_INSTALLED` can be a script that starts a Chrome with
-/// `--use-fake-device-for-media-stream`.
+/// A page gets neither the microphone nor the camera, and Chrome sees only a
+/// stand-in for each, on a computer without any too: macOS would ask for the
+/// real ones in the app's name.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Chrome"]
 async fn live_a_page_gets_no_microphone_or_camera() {
@@ -432,9 +432,12 @@ async fn live_a_page_gets_no_microphone_or_camera() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     println!("the page: {told:?}");
-    // The first two say why it has neither.
-    assert!(told[..2].iter().all(|t| t.ends_with("Error")), "{told:?}");
-    assert_eq!(told[2..], ["camera-denied", "microphone-denied"]);
+    // Refused, not "there is none": Chrome has the stand-ins.
+    let refused = "NotAllowedError";
+    assert_eq!(
+        told,
+        [refused, refused, "camera-denied", "microphone-denied"]
+    );
     lab.core.shutdown().await;
 }
 

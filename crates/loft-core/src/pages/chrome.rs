@@ -153,10 +153,10 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
         // "restore pages?" after it was stopped, no notice bars.
         "--hide-crash-restore-bubble".into(),
         "--disable-infobars".into(),
-        // To Chrome this computer has no microphone. It looks at the device
-        // as soon as a page asks for one, refused or not, and macOS then
-        // asks the person in the app's name.
-        "--disable-audio-input".into(),
+        // Chrome only ever sees a stand-in microphone and camera. It opens
+        // the microphone as soon as a page asks for it, also where it then
+        // refuses the page, and macOS asks the person in the app's name.
+        "--use-fake-device-for-media-stream".into(),
         "--disable-prompt-on-repost".into(),
         // Going back loads the page again: one kept in memory would show
         // without a request that can be held (`holds.rs`).
@@ -253,6 +253,8 @@ mod tests {
             assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
             assert!(!args.iter().any(|a| a.contains("remote-debugging-port")));
             assert!(args.iter().any(|a| a == "--user-data-dir=/tmp/profile"));
+            // Never this computer's own microphone.
+            assert!(args.contains(&"--use-fake-device-for-media-stream".into()));
             // Muted whole, unless tabs are muted one by one.
             assert_eq!(args.iter().any(|a| a == "--mute-audio"), !sound);
             // Pages don't say a program drives them.
