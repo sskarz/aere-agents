@@ -180,6 +180,26 @@ pub fn private_temp_dir(name: &str) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Writes a program (a script, for the tests' stand-ins) that can be started
+/// at once. `cat` writes it, not this process: while a file is open for
+/// writing here, a child another thread starts inherits it for a moment, and
+/// Linux then refuses to run the file ("Text file busy").
+#[cfg(unix)]
+pub fn write_program(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut cat = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$0\" && chmod 755 \"$0\""])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    // Taken, so that it is closed before the wait.
+    let written = cat.stdin.take().map(|mut to| to.write_all(text.as_ref()));
+    if !cat.wait()?.success() {
+        return Err(std::io::Error::other("the program couldn't be written"));
+    }
+    written.unwrap_or(Ok(()))
+}
+
 /// [`private_temp_dir`] for any folder whose parent is safe.
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]

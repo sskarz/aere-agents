@@ -1359,7 +1359,6 @@ async fn config_reload_applies_to_new_threads() {
 #[cfg(unix)]
 #[tokio::test]
 async fn pull_request_pushes_branch_and_calls_gh() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -1392,15 +1391,12 @@ async fn pull_request_pushes_branch_and_calls_gh() {
     std::fs::create_dir_all(&bin).unwrap();
     let gh = bin.join("gh");
     let log = dir.path().join("gh.log");
-    std::fs::write(
-        &gh,
+    loft_config::write_program(&gh,
         format!(
             "#!/bin/sh\n[ \"$2\" = create ] || {{ echo 'no pull requests found' >&2; exit 1; }}\necho \"$@\" > '{log}'\ncat >> '{log}'\necho https://github.com/acme/repo/pull/7\n",
             log = log.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ).unwrap();
     let mut env: HashMap<String, String> = std::env::vars().collect();
     let path = format!(
         "{}:{}",
@@ -1809,13 +1805,11 @@ fn agents_get_the_device_command_on_their_path() {
     #[cfg(unix)]
     {
         // The script runs the daemon's binary with the home and its words.
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::write(
+        loft_config::write_program(
             &bridge.exe,
             "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\n",
         )
         .unwrap();
-        std::fs::set_permissions(&bridge.exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let out = std::process::Command::new(&script)
             .args(["tap", "ios:X", "1 2"])
             .output()
@@ -4065,7 +4059,6 @@ async fn only_full_access_opens_any_local_file() {
 #[cfg(unix)]
 #[tokio::test]
 async fn one_off_prompts_go_on_stdin_never_the_command_line() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
     std::fs::create_dir_all(&log).unwrap();
@@ -4073,7 +4066,7 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
     let mut config = String::new();
     for name in names {
         let script = dir.path().join(name);
-        std::fs::write(
+        loft_config::write_program(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -4084,7 +4077,6 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         config += &format!("[harness.{name}]\npath = \"{}\"\n", script.display());
     }
     let config_file = dir.path().join("config.toml");

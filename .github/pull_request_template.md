@@ -1,6 +1,6 @@
 ## What
 
-<!-- What does this change and why? Link the milestone item from docs/TRACKING.md. -->
+<!-- What does this change and why? Name the piece from docs/pieces.md. -->
 
 ## Verification
 
@@ -8,4 +8,4 @@
 
 - [ ] `cargo xtask ci` passes
 - [ ] UI changes include a screenshot
-- [ ] Commits are signed off (`git commit -s`)
+- [ ] Reviewed by someone else: the code; for a major change also security and tests (docs/rules.md)

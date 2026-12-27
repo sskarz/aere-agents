@@ -709,7 +709,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn plan_limits_probe_skips_behaviors_and_reads_rate_limits() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = loft_config::private_temp_dir(&format!(
             "agentloft-claude-limits-{}",
             std::process::id()
@@ -717,8 +716,7 @@ mod tests {
         .unwrap();
         let req_log = dir.join("requests.jsonl");
         let fake = dir.join("claude");
-        std::fs::write(
-            &fake,
+        loft_config::write_program(&fake,
             format!(
                 r#"#!/bin/sh
 read -r init
@@ -731,9 +729,7 @@ printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","req
                 req_log.display(),
                 req_log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ).unwrap();
         let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
         let info = ClaudeHarness
             .plan_limits(&env, Some(fake))

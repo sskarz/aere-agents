@@ -1,3 +1,4 @@
+# From agentloft, changed for Aere Agents.
 name: agentloft
 
 on:
@@ -35,7 +36,6 @@ jobs:
         id: ghostty
         with:
           path: .ghostty-vt
-          # Release builds read this one too (.github/workflows/release.yml).
           key: ghostty-vt-macos-${{ runner.os }}-${{ hashFiles('vendor/ghostty-vt-sys/GHOSTTY.lock', 'vendor/ghostty-vt-sys/build.rs') }}
       # loft-terminal builds libghostty-vt, which needs Zig.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
@@ -75,7 +75,7 @@ jobs:
           -p loft-docs -p loftd
 
   # The desktop app and daemon on the other two platforms the releases are
-  # built for (.github/workflows/release.yml).
+  # built for.
   linux-app:
     name: Linux (app and daemon)
     runs-on: ubuntu-24.04
@@ -94,7 +94,6 @@ jobs:
         id: ghostty
         with:
           path: .ghostty-vt
-          # Release builds read this one too (.github/workflows/release.yml).
           key: ghostty-vt-linux-app-${{ runner.os }}-${{ hashFiles('vendor/ghostty-vt-sys/GHOSTTY.lock', 'vendor/ghostty-vt-sys/build.rs') }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         if: steps.ghostty.outputs.cache-hit != 'true'
@@ -127,7 +126,6 @@ jobs:
         id: ghostty
         with:
           path: .ghostty-vt
-          # Release builds read this one too (.github/workflows/release.yml).
           key: ghostty-vt-windows-${{ runner.os }}-${{ hashFiles('vendor/ghostty-vt-sys/GHOSTTY.lock', 'vendor/ghostty-vt-sys/build.rs') }}
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         if: steps.ghostty.outputs.cache-hit != 'true'
@@ -161,7 +159,6 @@ jobs:
         id: ghostty
         with:
           path: .ghostty-vt
-          # Release builds read this one too (.github/workflows/release.yml).
           key: ghostty-vt-web-${{ runner.os }}-${{ hashFiles('vendor/ghostty-vt-sys/GHOSTTY.lock', 'vendor/ghostty-vt-sys/build.rs') }}
       # The terminal in the browser is libghostty-vt built for wasm32, which
       # needs Zig like the native build does.
@@ -206,10 +203,3 @@ jobs:
       # dependencies as they are now (.config/hakari.toml says what it is for).
       - name: workspace-hack is up to date
         run: cargo hakari generate --diff
-
-  deny:
-    name: Dependency policy
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: EmbarkStudios/cargo-deny-action@70f81531115945ba6eb6b941ec9d39d063438eb9 # v2

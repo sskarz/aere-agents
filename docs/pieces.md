@@ -26,7 +26,7 @@ How a phone or another machine is known, and the encrypted line to it.
 What a coordinator hears about its threads, and when.
 
 - **Spec:** `docs/features/coordinator-inbox.md`, `project-lead.md`, `project-to-project.md`; `Agents/Projects/ProjectInbox`, `ProjectCoordinator`, `ProjectAnswers`, `ProjectForwards`, `AwaySummary`; `AgentPaneE2ETests+CoordinatorInbox`, `AwaySummaryUnitTests`.
-- **Does:** one state per project. In go events (a thread started, reported, ended, failed, asks; the person wrote, left, came back; the coordinator is free or busy; it is now this time). Out come things to do (send this note, show or close this card, notify, wake me at this time). Batching, holding while others work, the limit without the person, the fence around threads' words, work left in the background, the line after being away, saving and reading back.
+- **Does:** one state per project. In go events (a thread started, reported, ended, failed, asks; the person wrote, left, came back; the coordinator is free or busy; it is now this time). Out come things to do (send this note, show or close this card, notify, wake me at this time). Batching, holding while others work, the limit without the person, the fence around threads' words, work left in the background, the line after being away, saving and reading back. A report the coordinator read by itself needs no note any more.
 - **Two rules today's Aere gets wrong. Get them right here, with tests:**
   1. A typed answer closes the question it answers. Pressing the old card afterwards sends nothing. When several questions wait, a typed message answers the one it was written under, or the only one; otherwise it is an ordinary message and every question stays.
   2. A coordinator may give a thread more separation than the project asks for, never less. A project whose threads each work in their own copy isn't overruled by a coordinator that asks for the project's folder. Only the person can.
@@ -75,7 +75,7 @@ Today every program of the same user can do everything, agents included. Give ea
 
 ### 8. No website, no tunnel, no calls home: `cloud/`, `loftd/src/web/`, `loft-config`, `loft-web`
 
-Take out the author's website, the account, the tunnel and everything that contacts them; the prices fetched at start from models.dev only when they are shown, and not at all when the person turned them off. Keep what serves a browser on this machine, off by default. **Done when** a test starts the engine, runs a chat with the stand-in agent and shows that nothing tried to reach the network.
+Take out the author's website, the account, the tunnel and everything that contacts them; the look for agentloft's newest release (`loft-core/src/lib.rs`, `check_app_update`); the prices fetched at start from models.dev only when they are shown, and not at all when the person turned them off. Keep what serves a browser on this machine, off by default. **Done when** a test starts the engine, runs a chat with the stand-in agent and shows that nothing tried to reach the network.
 
 ### 9. The browser tools ask first: `loft-core/src/browser.rs`, `thread.rs`, `crates/loft-browser`
 
@@ -103,7 +103,7 @@ After 1 and 7. Speaks today's language (`aere-wire`) over the secure line and ov
 
 ### 14. Our name: the whole workspace
 
-Agentloft becomes Aere Agents wherever a person or the system sees it: program names, folders, socket, app ids, icons, texts. The crates keep their names, so that agentloft's fixes can still be merged. Small, touches much, so it goes in alone and quickly.
+Agentloft becomes Aere Agents wherever a person or the system sees it: program names, folders, socket, app ids, icons, texts. The crates keep their names, so that agentloft's fixes can still be merged. The app's "Apache-2.0" (`xtask`, `loft-ui/src/workspace.rs`) becomes the whole's GPL-3.0. Small, touches much, so it goes in alone and quickly.
 
 ### 15. The look: `crates/loft-ui`
 
@@ -119,7 +119,7 @@ On 15. Setting up agents, signing in, connecting a phone or another machine. Few
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 
-Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines. Publishing anything needs Sanskar's yes, each time.
+Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. Publishing anything needs Sanskar's yes, each time.
 
 ## Later
 
