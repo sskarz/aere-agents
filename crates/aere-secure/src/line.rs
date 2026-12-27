@@ -92,6 +92,8 @@ pub struct SecureLine {
     sent: u64,
     received: u64,
     buffer: BytesMut,
+    /// A long frame went through it.
+    has_grown: bool,
     problem: Option<Problem>,
     is_trusted: bool,
 }
@@ -120,9 +122,15 @@ impl SecureLine {
             sent: 0,
             received: 0,
             buffer: BytesMut::new(),
+            has_grown: false,
             problem: None,
             is_trusted: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> usize {
+        self.buffer.capacity()
     }
 
     /// The one that dials sends this first.
@@ -171,7 +179,7 @@ impl SecureLine {
                 Read::Unknown => {}
                 Read::NotAllHere => {
                     // A long chat went through: its room isn't kept for the short lines that follow.
-                    if self.buffer.is_empty() && self.buffer.capacity() > MAX_STRANGER_BYTES {
+                    if self.buffer.is_empty() && std::mem::take(&mut self.has_grown) {
                         self.buffer = BytesMut::new();
                     }
                     return Ok(None);
@@ -280,6 +288,7 @@ impl SecureLine {
         if count > most + TAG_BYTES {
             return Err(Problem::TooLong);
         }
+        self.has_grown |= count > MAX_STRANGER_BYTES;
         if self.buffer.len() < LENGTH_BYTES + count {
             return Ok(Read::NotAllHere);
         }

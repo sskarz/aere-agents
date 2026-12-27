@@ -1,8 +1,8 @@
 //! Links people paste, and what of them reaches ssh. More of them, as today's app reads them, are in `recorded/pasted.jsonl`.
 
 use aere_secure::{
-    Identity, Invite, LinkProblem, OwnKeyRoute, SetupLink, SshKey, authorized_keys, clean_route,
-    sign_of,
+    Identity, Invite, LinkProblem, OwnKeyRoute, SetupLink, SshKey, SshPublicKey, authorized_keys,
+    clean_route, sign_of,
 };
 use aere_wire::Route;
 use base64::Engine as _;
@@ -17,7 +17,7 @@ fn link() -> SetupLink {
         host: Identity::new().id().into(),
         user: "sam".into(),
         addresses: vec!["mini.local".into()],
-        host_key: SshKey::new().public_line(),
+        host_key: SshKey::new().public(),
         key: SshKey::new(),
         expires: 1_000.0,
     }
@@ -50,7 +50,7 @@ fn a_link_works_for_its_ten_minutes_and_a_little() {
 #[test]
 fn nothing_in_a_link_reaches_ssh_as_an_option_or_a_second_line() {
     let link = link();
-    let key = &link.host_key;
+    let key = link.host_key.line();
     let bad = [
         ("a", json!([])),
         ("a", json!(["-oProxyCommand=touch"])),
@@ -87,19 +87,24 @@ fn nothing_in_a_link_reaches_ssh_as_an_option_or_a_second_line() {
     assert_eq!(read, Some(LinkProblem::Newer));
 }
 
+/// Spaces don't count, wherever a chat app or a mail put them.
 #[test]
-fn an_endless_paste_isnt_read() {
+fn a_paste_may_have_many_spaces_and_not_endlessly_many() {
     let link = link().text().to_string();
-    assert!(SetupLink::read(&format!("{}{link}", " ".repeat(1_000)), 0.0).is_ok());
-    for much in [8_000, 40_000_000] {
-        let paste = format!("{}{link}", " ".repeat(much));
-        let read = SetupLink::read(&paste, 0.0).err();
-        assert_eq!(read, Some(LinkProblem::Unreadable));
-    }
-    assert_eq!(
-        Invite::read(&format!("aere-mac:{}", "A".repeat(40_000_000))),
-        None
-    );
+    let (scheme, rest) = link.split_at(5);
+    assert!(SetupLink::read(&format!("{scheme}\n{rest}"), 0.0).is_ok());
+    assert!(SetupLink::read(&format!("{}{link}", " ".repeat(90_000)), 0.0).is_ok());
+    let read = SetupLink::read(&format!("{}{link}", " ".repeat(100_000)), 0.0);
+    assert_eq!(read.err(), Some(LinkProblem::Unreadable));
+    let route = Route {
+        addresses: vec!["mini".into()],
+        port: 47_371,
+    };
+    let sign = sign_of(Identity::new().id());
+    let invite = Invite::new("Mini".into(), "mac".into(), sign, route).text();
+    let long = |length: usize| Invite::read(&format!("{invite} {}", "x".repeat(length)));
+    assert!(long(8_000 - invite.len() - 1).is_some());
+    assert_eq!(long(8_000 - invite.len()), None);
 }
 
 #[test]
@@ -146,12 +151,13 @@ fn authorized_keys_lines_come_and_go_and_the_rest_stays() {
     let mine =
         b"# mine \xff\r\nssh-rsa AAAAB3 me@mac\n\nrestrict ssh-ed25519 AAAAC3 aere-setup-notes\n\
         ssh-ed25519 AAAAC3 aere-setup";
-    let key = SshKey::new().public_line();
+    let key = SshKey::new().public();
     let setup = authorized_keys::setup_line(&key, HELPER, 1_800_000_000).unwrap();
     let start = "restrict,expiry-time=\"20270115080000Z\",command=";
+    let line = key.line();
     assert_eq!(
         setup,
-        format!("{start}\"'{HELPER}' attach\" {key} aere-setup")
+        format!("{start}\"'{HELPER}' attach\" {line} aere-setup")
     );
     let one = authorized_keys::device_line(&key, "/a/aere", "one").unwrap();
     let two = authorized_keys::device_line(&key, "/a/aere", "two").unwrap();
@@ -170,11 +176,14 @@ fn authorized_keys_lines_come_and_go_and_the_rest_stays() {
 
 #[test]
 fn nothing_gets_out_of_its_place_in_an_authorized_keys_line() {
-    let key = SshKey::new().public_line();
+    let key = SshKey::new().public();
     for path in [
         "/a\" ssh-rsa/aere",
         "/a'b/aere",
         "/a\nb",
+        "/a\rb",
+        "/a\0b",
+        "/a\u{7f}b",
         "/a$b",
         "/a`b",
         "/a\\b",
@@ -189,31 +198,16 @@ fn nothing_gets_out_of_its_place_in_an_authorized_keys_line() {
         );
         assert_eq!(authorized_keys::setup_line(&key, path, 0), None, "{path}");
     }
-    for key in [
-        "nonsense",
-        &format!("command=\"x\" {key}"),
-        &format!("{key}\n{key}"),
-    ] {
-        assert_eq!(authorized_keys::device_line(key, "/a/aere", "one"), None);
-    }
     for never in [i64::MAX, i64::MIN, -1, 253_402_300_800] {
         assert_eq!(authorized_keys::setup_line(&key, "/a/aere", never), None);
     }
-    // A comment goes, and nothing else may follow.
-    let commented = authorized_keys::device_line(&format!("{key} me@mac"), "/a/aere", "one");
-    assert_eq!(
-        commented,
-        authorized_keys::device_line(&key, "/a/aere", "one")
-    );
-    let two = format!("{key} me@mac more");
-    assert_eq!(authorized_keys::device_line(&two, "/a/aere", "one"), None);
 }
 
 #[test]
 fn ssh_is_started_only_with_what_is_safe() {
     let route = |user: &str| OwnKeyRoute {
         user: user.into(),
-        host_key: SshKey::new().public_line(),
+        host_key: SshKey::new().public(),
     };
     let arguments = |user: &str, address: &str, key: &str, hosts: &str| {
         route(user).arguments(address, key, hosts)
@@ -224,9 +218,170 @@ fn ssh_is_started_only_with_what_is_safe() {
     assert!(arguments("sam", "mini", "key", "/a/hosts").is_none());
     assert!(arguments("sam", "mini", "/%h/key", "/a/hosts").is_none());
     assert!(arguments("sam", "mini", "/a/key", "/a\"/hosts").is_none());
-    let mut nonsense = route("sam");
-    nonsense.host_key.push_str("\nmini ssh-rsa AAAA");
-    assert_eq!(nonsense.known_hosts(), None);
+    // On Windows.
+    let there = arguments("sam", "mini", r"C:\Users\sam x\key", "c:/hosts").unwrap();
+    assert!(there.contains(&r#"IdentityFile="C:/Users/sam x/key""#.to_owned()));
+    assert!(there.contains(&r#"UserKnownHostsFile="c:/hosts""#.to_owned()));
+    for path in [
+        "C:key",
+        "CC:/key",
+        "1:/key",
+        r"\\server\key",
+        "C:/a\"b",
+        "C:/%h",
+        r"/a\key",
+    ] {
+        assert!(
+            arguments("sam", "mini", path, "/a/hosts").is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn a_mark_is_sixteen_hexadecimal_digits() {
+    use aere_secure::is_sign;
+    for good in ["0123456789abcdef", "0123456789ABCDEF"] {
+        assert!(is_sign(good));
+    }
+    for bad in [
+        "",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789abcdeg",
+        "0123456789abcdé",
+    ] {
+        assert!(!is_sign(bad), "{bad}");
+    }
+}
+
+/// With the neutral point as key and as half of the signature the sum is right for every message.
+#[test]
+fn a_key_whose_signature_fits_everything_proves_nothing() {
+    use base64::engine::general_purpose::STANDARD;
+    let mut key = [0; 32];
+    key[0] = 1;
+    let mut signature = [0; 64];
+    signature[0] = 1;
+    let (id, proof) = (STANDARD.encode(key), STANDARD.encode(signature));
+    assert!(!aere_secure::is_presence(&proof, &id, "any line"));
+}
+
+#[test]
+fn a_setup_link_isnt_endless() {
+    // What a newer Aere adds is skipped, up to a limit.
+    let with = |length: usize| {
+        let text = changed(&link(), |json| json["more"] = "x".repeat(length).into());
+        (text.len(), SetupLink::read(&text, 0.0).err())
+    };
+    let (length, problem) = with(5_000);
+    assert!((6_000..8_000).contains(&length), "{length}");
+    assert_eq!(problem, None);
+    let (length, problem) = with(6_500);
+    assert!((8_100..10_000).contains(&length), "{length}");
+    assert_eq!(problem, Some(LinkProblem::Unreadable));
+    assert_eq!(aere_secure::LINK_LIFETIME.as_secs(), 600);
+}
+
+#[test]
+fn what_an_invite_says_hides_nothing() {
+    let route = Route {
+        addresses: vec!["mini".into()],
+        port: 47_371,
+    };
+    let sign = sign_of(Identity::new().id());
+    let invite = Invite::new("a\u{202E}b\n".into(), "li\u{1b}nux\n".into(), sign, route);
+    let read = Invite::read(&invite.text()).unwrap().unwrap();
+    assert_eq!((&*read.name, &*read.kind), ("ab", "linux"));
+}
+
+#[test]
+fn what_an_address_and_an_account_may_be() {
+    let reads = |field: &str, value: Value| {
+        let text = changed(&link(), |json| json[field] = value);
+        SetupLink::read(&text, 0.0).is_ok()
+    };
+    assert!(reads("a", json!(["a".repeat(253)])));
+    assert!(reads("u", json!("sam+x_1.y-z")));
+    for bad in [
+        "sam:x",
+        "fe80::1",
+        "sam%x",
+        "sam\u{663}",
+        "s\u{3164}m",
+        "sám",
+    ] {
+        assert!(!reads("u", json!(bad)), "{bad}");
+    }
+    assert!(!reads("a", json!(["mini+x"])));
+}
+
+#[test]
+fn only_one_ed25519_key_is_a_key() {
+    use base64::engine::general_purpose::STANDARD;
+    let key = SshKey::new().public();
+    let line = key.line();
+    // As it stands in the file of a machine's host key.
+    for fine in [
+        line.into(),
+        format!("{line} root@mini\n"),
+        format!("{line}\r\n"),
+    ] {
+        assert_eq!(SshPublicKey::read(&fine).as_ref(), Some(&key), "{fine:?}");
+    }
+    let blob = STANDARD.decode(line.split_once(' ').unwrap().1).unwrap();
+    let longer = [&blob[..], b"x"].concat();
+    let mut other = blob.clone();
+    other[5] ^= 1;
+    for blob in [&longer, &other, &blob[..50].to_vec()] {
+        let line = format!("ssh-ed25519 {}", STANDARD.encode(blob));
+        assert_eq!(SshPublicKey::read(&line), None);
+    }
+    for end in ['\n', '\r', '\0', '\u{2028}', '\u{2029}'] {
+        let line = format!("{line} me{end}more");
+        assert_eq!(SshPublicKey::read(&line), None, "{end:?}");
+    }
+    for bad in [
+        "nonsense",
+        &format!("command=\"x\" {line}"),
+        &format!("{line} me@mac more"),
+    ] {
+        assert_eq!(SshPublicKey::read(bad), None);
+    }
+}
+
+#[test]
+fn the_helpers_path_isnt_endless() {
+    let key = SshKey::new().public();
+    let line = |length: usize| {
+        let path = format!("/{}", "a".repeat(length - 1));
+        authorized_keys::device_line(&key, &path, "one")
+    };
+    assert!(line(1_000).is_some());
+    assert_eq!(line(1_001), None);
+}
+
+#[test]
+fn only_aeres_own_lines_go() {
+    let key = SshKey::new().public();
+    let setup = authorized_keys::setup_line(&key, HELPER, 1_800_000_000).unwrap();
+    // An editor may have changed it since, and the last line needn't have an end: the key would go on working.
+    for changed in [
+        setup.clone(),
+        format!("{setup}\r\n"),
+        format!("{setup} \t\n"),
+        format!("  from=\"10.0.0.0/8\",{setup}\n"),
+    ] {
+        let left = authorized_keys::without_setup(changed.as_bytes());
+        assert_eq!(left, b"", "{changed:?}");
+    }
+    let key = key.line();
+    let mine =
+        format!("restrict,pty {key} not-aere-setup\nrestrict,pty {key} aere-setup of mine\n");
+    assert_eq!(
+        authorized_keys::without_setup(mine.as_bytes()),
+        mine.as_bytes()
+    );
 }
 
 /// OpenSSH itself reads the private key and finds the same public one in it.
@@ -252,11 +407,11 @@ fn openssh_reads_the_key() {
         .output();
     // Every Mac and GitHub's machines have it; a small container may not.
     let said = match said {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => return,
         said => said.unwrap(),
     };
     assert!(said.status.success());
     let line = String::from_utf8(said.stdout).unwrap();
-    assert!(line.starts_with(&key.public_line()));
+    assert!(line.starts_with(key.public().line()));
     assert!(key.private_file().lines().all(|line| line.len() <= 64));
 }

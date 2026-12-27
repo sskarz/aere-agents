@@ -17,14 +17,15 @@ pub fn make_folder(folder: &Path) -> io::Result<()> {
         _ => {}
     }
     // Not `metadata`: a link to a folder isn't one here.
-    let found = fs::symlink_metadata(folder)?;
-    if !found.is_dir() || found.uid() != geteuid().as_raw() {
+    let is_ours = |found: fs::Metadata| found.is_dir() && found.uid() == geteuid().as_raw();
+    if !is_ours(fs::symlink_metadata(folder)?) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    if found.mode() & OTHERS != 0 {
-        fs::set_permissions(folder, Permissions::from_mode(0o700))?;
+    let opened = private(OpenOptions::new().read(true)).open(folder)?;
+    if opened.metadata()?.mode() & OTHERS != 0 {
+        opened.set_permissions(Permissions::from_mode(0o700))?;
     }
-    Ok(())
+    close_to_others(&opened)
 }
 
 /// Made for this person only, and never through a link. A pipe that somebody put there isn't waited for.
@@ -35,10 +36,35 @@ pub fn private(options: &mut OpenOptions) -> &mut OpenOptions {
 
 pub fn is_private(file: &File) -> io::Result<bool> {
     let found = file.metadata()?;
-    Ok(found.is_file() && found.uid() == geteuid().as_raw() && found.mode() & OTHERS == 0)
+    let is_closed = found.mode() & OTHERS == 0 && !access_list::lets_somebody_in(file)?;
+    Ok(found.is_file() && found.uid() == geteuid().as_raw() && is_closed)
+}
+
+/// A new file has its mode from the start. On a Mac it may have got more from the folder it is in.
+pub fn close_to_others(file: &File) -> io::Result<()> {
+    access_list::clear(file)
 }
 
 /// A file that came or went is so on the disk too.
 pub fn settle(folder: &Path) -> io::Result<()> {
     File::open(folder)?.sync_all()
 }
+
+/// On Linux the mode says it all: a list can't let in more than its middle digit.
+#[cfg(not(target_os = "macos"))]
+mod access_list {
+    use std::fs::File;
+    use std::io;
+
+    pub fn lets_somebody_in(_file: &File) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn clear(_file: &File) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A Mac's files may have a list beside the mode (`chmod +a`), which the mode doesn't show, and new ones get it from their folder.
+#[cfg(target_os = "macos")]
+mod access_list;

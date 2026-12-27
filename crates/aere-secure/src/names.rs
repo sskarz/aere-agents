@@ -7,20 +7,37 @@ const MAX_BYTES: usize = 1_000;
 
 /// A machine's name as another one shows it: one line, nothing that hides or turns text around, at most 60 characters.
 pub fn clean_name(name: &str) -> String {
+    match clean(name) {
+        name if name.is_empty() => "Unnamed Mac".to_owned(),
+        name => name,
+    }
+}
+
+/// Letters that show as nothing, or only change the one before.
+fn is_blank(character: char) -> bool {
+    matches!(
+        character,
+        '\u{34F}' | '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+    )
+}
+
+/// Any other text from another machine, the same way. It may be empty.
+pub(crate) fn clean(text: &str) -> String {
     use GeneralCategory as Is;
-    let shown: String = name
+    let shown: String = text
         .chars()
         .filter(|character| {
-            !matches!(
-                character.general_category(),
-                Is::Control
-                    | Is::Format
-                    | Is::LineSeparator
-                    | Is::ParagraphSeparator
-                    | Is::PrivateUse
-                    | Is::Surrogate
-                    | Is::Unassigned
-            )
+            !is_blank(*character)
+                && !matches!(
+                    character.general_category(),
+                    Is::Control
+                        | Is::Format
+                        | Is::LineSeparator
+                        | Is::ParagraphSeparator
+                        | Is::PrivateUse
+                        | Is::Surrogate
+                        | Is::Unassigned
+                )
         })
         .collect();
     let words: Vec<_> = shown.split(' ').filter(|word| !word.is_empty()).collect();
@@ -32,8 +49,13 @@ pub fn clean_name(name: &str) -> String {
         }
         end = start + character.len();
     }
-    match line[..end].trim() {
-        "" => "Unnamed Mac".to_owned(),
-        short => short.to_owned(),
+    let line = line[..end].trim();
+    // These alone show nothing either (they choose how an emoji looks).
+    if line
+        .chars()
+        .all(|one| ('\u{FE00}'..='\u{FE0F}').contains(&one))
+    {
+        return String::new();
     }
+    line.to_owned()
 }

@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest as _, Sha256};
 
 use crate::identity::{Identity, is_id, is_signed, read_32};
-use crate::names::clean_name;
+use crate::names::{clean, clean_name};
 
 /// What both sides said, for the signatures and the six digits. A word changed on the way gives other ones.
 struct Together<'a> {
@@ -206,7 +206,7 @@ impl DeviceHandshake {
                 Some(host) => DeviceStep::Welcome {
                     host: host.id.clone(),
                     name: host.name.clone(),
-                    app: app.chars().take(40).collect(),
+                    app: clean(app).chars().take(40).collect(),
                 },
                 None => DeviceStep::Refused(Refusal::WrongProof),
             },
@@ -224,7 +224,9 @@ impl DeviceHandshake {
         host_nonce: &str,
         signature: &str,
     ) -> DeviceStep {
-        if self.host.is_some() || !is_nonce(host_nonce) {
+        // Its own greeting, sent back to it on the same line, has every signature right.
+        let is_itself = host == self.identity.id();
+        if self.host.is_some() || is_itself || !is_nonce(host_nonce) {
             return DeviceStep::Refused(Refusal::WrongProof);
         }
         if version < self.oldest() {
@@ -334,8 +336,10 @@ impl HostHandshake {
                 if *oldest > VERSION {
                     return Err(Refusal::HostIsOlder);
                 }
+                let is_itself = device == identity.id();
                 // No kind and an empty one are signed the same, and only the first is a Mac.
-                if !is_id(device) || !is_nonce(sealed) || kind.as_deref() == Some("") {
+                let is_odd = kind.as_deref() == Some("");
+                if !is_id(device) || is_itself || !is_nonce(sealed) || is_odd {
                     return Err(Refusal::WrongProof);
                 }
                 let version = VERSION.min(*version);

@@ -17,27 +17,17 @@ mod windows;
 #[cfg(windows)]
 use windows as system;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyName {
-    /// This machine's own ([`Identity`]): one for being opened and for opening others.
-    Identity,
-    /// The SSH key for reaching the machine with this id.
-    Ssh(Id),
-}
+const IDENTITY: &str = "identity";
 
-impl KeyName {
-    fn file(self) -> String {
-        match self {
-            Self::Identity => "identity".to_owned(),
-            Self::Ssh(machine) => format!("ssh-{machine}").to_ascii_lowercase(),
-        }
-    }
+/// The file of the SSH key for reaching the machine with this id.
+fn ssh_file(machine: Id) -> String {
+    format!("ssh-{machine}").to_ascii_lowercase()
 }
 
 /// What is wrong with a key. Never what is in it.
 #[derive(Debug, thiserror::Error)]
 pub enum KeyProblem {
-    #[error("{} can be read or changed by others", .0.display())]
+    #[error("{} isn't this person's alone", .0.display())]
     OpenToOthers(PathBuf),
     #[error("{} isn't a key", .0.display())]
     NotAKey(PathBuf),
@@ -48,15 +38,19 @@ pub enum KeyProblem {
 /// This machine's secrets: one file each, in a folder of their own, and only the person can read either. A program that runs as the
 /// person can too: this keeps other accounts out.
 ///
+/// The folder it is in has to be the person's own: whoever may write there can put another one in its place.
+///
 /// It waits for the disk, so not on a thread that must not wait. Several programs may use the same folder.
 pub struct KeyStore {
     folder: PathBuf,
 }
 
 impl KeyStore {
-    /// Makes the folder if there is none. One that isn't the person's own, or a link to another, is refused.
-    pub fn open(folder: impl Into<PathBuf>) -> Result<Self, KeyProblem> {
-        let folder = folder.into();
+    /// Makes the folder if there is none. One that isn't the person's own, or a link to another, is refused. One that others may read is
+    /// closed to them, but on Windows refused too.
+    pub fn open(folder: impl AsRef<Path>) -> Result<Self, KeyProblem> {
+        // Without a "/" at its end, with which a link is followed.
+        let folder: PathBuf = folder.as_ref().components().collect();
         let in_folder = |error| problem(&folder, error);
         if let Some(parent) = folder.parent() {
             fs::create_dir_all(parent).map_err(in_folder)?;
@@ -69,30 +63,31 @@ impl KeyStore {
     /// machines know this one by the old key.
     pub fn identity(&self) -> Result<Identity, KeyProblem> {
         let _lock = self.lock()?;
-        if let Some(secret) = self.read(KeyName::Identity)? {
+        if let Some(secret) = self.read(IDENTITY)? {
             return Ok(Identity::from_secret(&secret));
         }
         let made = Identity::new();
-        self.write(KeyName::Identity, &made.secret())?;
+        self.write(IDENTITY, &made.secret())?;
         Ok(made)
     }
 
     /// `None`: there is none.
     pub fn ssh_key(&self, machine: Id) -> Result<Option<SshKey>, KeyProblem> {
-        let secret = self.read(KeyName::Ssh(machine))?;
+        let secret = self.read(&ssh_file(machine))?;
         Ok(secret.map(|secret| SshKey::from_secret(&secret)))
     }
 
     /// Whole or not at all: a full disk or a crash leaves the one from before.
     pub fn save_ssh_key(&self, machine: Id, key: &SshKey) -> Result<(), KeyProblem> {
         let _lock = self.lock()?;
-        self.write(KeyName::Ssh(machine), &key.secret())
+        self.write(&ssh_file(machine), &key.secret())
     }
 
     /// Fine if there is none.
-    pub fn remove(&self, name: KeyName) -> Result<(), KeyProblem> {
+    pub fn remove_ssh_key(&self, machine: Id) -> Result<(), KeyProblem> {
         let _lock = self.lock()?;
-        for path in [self.path(name), self.new_path(name)] {
+        let name = ssh_file(machine);
+        for path in [self.path(&name), self.new_path(&name)] {
             match fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => {
                     return Err(problem(&path, error));
@@ -103,14 +98,14 @@ impl KeyStore {
         system::settle(&self.folder).map_err(|error| problem(&self.folder, error))
     }
 
-    fn path(&self, name: KeyName) -> PathBuf {
-        self.folder.join(name.file())
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.join(name)
     }
 
     /// Where it is written before it takes the other's place. Under the lock there is only one of them, so one that a crash left is
     /// written over by the next.
-    fn new_path(&self, name: KeyName) -> PathBuf {
-        self.folder.join(name.file() + ".new")
+    fn new_path(&self, name: &str) -> PathBuf {
+        self.folder.join(name.to_owned() + ".new")
     }
 
     /// One program at a time writes. The system lets go of it when the file is closed or the program ends, however it ends.
@@ -118,13 +113,17 @@ impl KeyStore {
         let path = self.folder.join("lock");
         let lock = || {
             let file = system::private(OpenOptions::new().write(true).create(true)).open(&path)?;
+            // Somebody else's could be held for ever.
+            if !system::is_private(&file)? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             file.lock()?;
             Ok(file)
         };
         lock().map_err(|error| problem(&path, error))
     }
 
-    fn read(&self, name: KeyName) -> Result<Option<Zeroizing<[u8; 32]>>, KeyProblem> {
+    fn read(&self, name: &str) -> Result<Option<Zeroizing<[u8; 32]>>, KeyProblem> {
         let path = self.path(name);
         let mut file = match system::private(OpenOptions::new().read(true)).open(&path) {
             Ok(file) => file,
@@ -152,7 +151,7 @@ impl KeyStore {
         }
     }
 
-    fn write(&self, name: KeyName, secret: &[u8; 32]) -> Result<(), KeyProblem> {
+    fn write(&self, name: &str, secret: &[u8; 32]) -> Result<(), KeyProblem> {
         let (path, new) = (self.path(name), self.new_path(name));
         let write = || {
             match fs::remove_file(&new) {
@@ -161,6 +160,11 @@ impl KeyStore {
             }
             let options = &mut OpenOptions::new();
             let mut file = system::private(options.write(true).create_new(true)).open(&new)?;
+            system::close_to_others(&file)?;
+            // Before there is anything in it.
+            if !system::is_private(&file)? {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             file.write_all(secret)?;
             // On the disk before it takes the other's place.
             file.sync_all()?;

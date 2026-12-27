@@ -261,3 +261,30 @@ fn a_frame_doesnt_print_what_it_carries() {
     let shown = format!("{:?}", line("between us"));
     assert_eq!(shown, "Asks Line, 10 bytes");
 }
+
+/// As every long one does.
+#[test]
+fn a_long_frame_comes_in_pieces() {
+    let (mut a, mut b) = pair();
+    b.trust();
+    let long = line(vec![7; MAX_STRANGER_BYTES * 4]);
+    let mut got = Vec::new();
+    for piece in seal(&mut a, &long).chunks(MAX_STRANGER_BYTES) {
+        got.extend(read(&mut b, piece).unwrap());
+    }
+    assert_eq!(got, [long]);
+    let longest = u32::try_from(MAX_LINE_BYTES + 2 + 16).unwrap();
+    assert_eq!(read(&mut b, &longest.to_be_bytes()), Ok(Vec::new()));
+    let (_, mut b) = pair();
+    b.trust();
+    let longer = (longest + 1).to_be_bytes();
+    assert_eq!(read(&mut b, &longer), Err(Problem::TooLong));
+}
+
+#[test]
+fn an_older_version_is_another_one_too() {
+    let mut opening = SecureLine::new(Side::Dials).opening().to_vec();
+    opening[10] = 0;
+    let mut line = SecureLine::new(Side::Listens);
+    assert_eq!(line.take(&opening), Err(Problem::OtherVersion(0)));
+}

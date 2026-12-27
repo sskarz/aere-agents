@@ -77,12 +77,15 @@ pub(crate) fn short_hash(text: &str) -> String {
 }
 
 /// 32 bytes in Base64, written the one way there is.
-pub(crate) fn read_32(text: &str) -> Option<[u8; 32]> {
-    // 44 characters: nothing longer is even decoded.
+pub(crate) fn read_32(text: &str) -> Option<Zeroizing<[u8; 32]>> {
+    // 44 characters are 33 bytes at the most: nothing longer is even decoded.
     if text.len() != 44 {
         return None;
     }
-    STANDARD.decode(text).ok()?.try_into().ok()
+    let mut bytes = Zeroizing::new([0; 33]);
+    let count = STANDARD.decode_slice(text, &mut *bytes).ok()?;
+    let secret = bytes.first_chunk().filter(|_| count == 32)?;
+    Some(Zeroizing::new(*secret))
 }
 
 pub(crate) fn is_id(text: &str) -> bool {
@@ -91,7 +94,7 @@ pub(crate) fn is_id(text: &str) -> bool {
 
 pub(crate) fn is_signed(bytes: &[u8], id: &str, signature: &str) -> bool {
     let check = || {
-        let key = VerifyingKey::from_bytes(&read_32(id)?).ok()?;
+        let key = VerifyingKey::from_bytes(&*read_32(id)?).ok()?;
         if signature.len() != 88 {
             return None;
         }

@@ -18,14 +18,25 @@
 //! They have a line of their own with each side. Both sides sign what was said together with the keys of their line
 //! ([`SecureLine::binding`]), so a signature can't be passed on, and the digits are made of the same: the two people see different
 //! ones. Each side fixes its random bytes before it knows the other's, so the digits can't be chosen. But a device can work them out
-//! before anybody is asked, and could begin again until they fit: one chance in a million each time. [`Gate`] counts these.
+//! before anybody is asked, and could begin again until they fit: one chance in a million each time. [`Gate`] counts these, on every way
+//! in, and lets none of them wait.
 //!
 //! # What this can't do
 //!
 //! A program that runs as the person, outside any sandbox, can read the person's files, the keys here too. The keys keep machines
 //! and other accounts out, not such a program.
 //!
-//! Nothing that holds a key has a `{:?}`, and keys are wiped from memory when they are let go.
+//! Nothing that holds a key has a `{:?}`, and what holds one wipes it when it is let go. Copies that the compiler makes on the stack it
+//! can't reach.
+//!
+//! # What whoever uses this has to do
+//!
+//! - Close a connection that is silent, or whose greeting isn't done within [`GREETING_TIME`], and keep only so many at once.
+//! - Close a line when it is told to: a [`Step::Refuse`], a [`Next::Leave`]. What comes on it after that is still somebody else's.
+//! - Let no connection from this same machine ask, nor one from a program that a chat's agent started: an agent could bring up a question.
+//! - Give a [`DeviceHandshake`] the host's key wherever it is known, after a [`SetupLink`] too. Over SSH nothing else ties it to the line.
+//! - Before it does what a device asks, look at [`Gate::is_still_allowed`], and at [`Gate::devices`] for whether it is a phone.
+//! - Never log a link, a key or a pasted text.
 
 mod direct;
 mod gate;
@@ -42,16 +53,16 @@ mod tests;
 
 pub use direct::{DirectLine, Heard, MAX_STRANGER_ASKS, Over, Said};
 pub use gate::{
-    ANSWER_TIME, Allowed, Asking, Gate, Guest, MAX_TRIES, MAX_UNASKED_NOES, Next, Now, Pairing,
-    Step, TRIES_TIME, Way,
+    ANSWER_TIME, Allowed, Asking, GREETING_TIME, Gate, Guest, MAX_TRIES, MAX_UNASKED_NOES, Next,
+    Now, Pairing, Step, TRIES_TIME, Way,
 };
 pub use handshake::{DeviceHandshake, DeviceStep};
 pub use identity::{Identity, is_presence, is_sign, sign_of};
-pub use keys::{KeyName, KeyProblem, KeyStore};
+pub use keys::{KeyProblem, KeyStore};
 pub use line::{Channel, Frame, FrameKind, Problem, SecureLine, Side};
 pub use links::{Invite, LINK_LIFETIME, LinkProblem, SetupLink, clean_route};
 pub use names::clean_name;
-pub use ssh::{OwnKeyRoute, SshKey, authorized_keys};
+pub use ssh::{OwnKeyRoute, SshKey, SshPublicKey, authorized_keys};
 
 use zeroize::Zeroizing;
 

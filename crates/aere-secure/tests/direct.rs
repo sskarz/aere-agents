@@ -1,6 +1,8 @@
 //! Two uses of one line, one each way.
 
-use aere_secure::{DirectLine, Heard, MAX_STRANGER_ASKS, Over, Problem, Said, Side};
+use aere_secure::{
+    Channel, DirectLine, FrameKind, Heard, MAX_STRANGER_ASKS, Over, Problem, Said, SecureLine, Side,
+};
 use aere_wire::DirectWord;
 
 struct Pair {
@@ -197,4 +199,103 @@ fn what_is_said_isnt_printed() {
         format!("{:?}", ours("between us")),
         "Ours(a line, 10 bytes)"
     );
+}
+
+/// The use before was ended before the other side had begun it: what it still says belongs to that one.
+#[test]
+fn an_answer_to_the_use_before_isnt_heard() {
+    let mut pair = Pair::open();
+    assert!(pair.dials.begin_use());
+    let begin = pair.dials.outgoing();
+    pair.listens.take(&begin);
+    assert_eq!(pair.listens.next_heard(), None);
+    assert!(pair.listens.answer(b"late"));
+    pair.dials.end_use();
+    assert!(pair.dials.begin_use());
+    assert_eq!(pair.flow().0, []);
+    // Nor anything once it is ended here.
+    pair.dials.end_use();
+    assert!(pair.listens.answer(b"later"));
+    assert_eq!(pair.flow().0, []);
+}
+
+/// Whoever knows only the bytes, and not the order of things.
+#[test]
+fn frames_that_no_aere_sends_do_nothing() {
+    let mut line = DirectLine::new(Side::Listens);
+    let mut other = SecureLine::new(Side::Dials);
+    line.take(other.opening());
+    other.take(&line.outgoing()).unwrap();
+    assert_eq!(line.next_heard(), Some(Heard::Opened));
+    let frames: [(Channel, FrameKind, &[u8]); 6] = [
+        (Channel::Asks, FrameKind::Line, b"without a begin"),
+        (Channel::Asks, FrameKind::End, b""),
+        (Channel::Asks, FrameKind::Begin, &[b'1'; 21]),
+        (Channel::Back, FrameKind::Begin, b"0"),
+        (Channel::Back, FrameKind::Line, b"an answer to nothing"),
+        (Channel::Word, FrameKind::Begin, b"1"),
+    ];
+    for (channel, kind, payload) in frames {
+        line.take(&other.seal(channel, kind, payload).unwrap());
+        assert_eq!(line.next_heard(), None, "{channel:?} {kind:?}");
+        assert!(line.outgoing().is_empty() && !line.is_in_use());
+    }
+    line.take(
+        &other
+            .seal(Channel::Asks, FrameKind::Begin, &[b'1'; 20])
+            .unwrap(),
+    );
+    assert_eq!(line.next_heard(), None);
+    assert!(line.is_in_use() && !line.outgoing().is_empty());
+    // Begun again without an end.
+    line.take(&other.seal(Channel::Asks, FrameKind::Begin, b"2").unwrap());
+    assert_eq!(line.next_heard(), Some(Heard::Theirs(Said::End)));
+    assert!(line.is_in_use());
+}
+
+#[test]
+fn whole_chats_come_once_it_is_known_who_it_is() {
+    let long = vec![b'x'; 100_000];
+    for is_known in [true, false] {
+        let mut pair = Pair::open();
+        assert!(!is_known || pair.listens.is_now("somebody"));
+        assert!(pair.dials.begin_use() && pair.dials.ask(&long));
+        let over = Heard::Over(Over::Broken(Problem::TooLong));
+        let expected = if is_known {
+            vec![Heard::Theirs(Said::Line(long.clone()))]
+        } else {
+            vec![Heard::Theirs(Said::End), over]
+        };
+        assert_eq!(pair.flow().1, expected);
+    }
+}
+
+#[test]
+fn nothing_goes_on_after_it_was_closed() {
+    let mut pair = Pair::open();
+    assert!(pair.dials.begin_use() && pair.listens.begin_use());
+    pair.flow();
+    pair.listens.end_use();
+    // Heard, and not read yet.
+    pair.dials.socket_ended();
+    pair.dials.close();
+    assert_eq!(pair.dials.next_heard(), None);
+    pair.dials = DirectLine::new(Side::Dials);
+    pair.dials.close();
+    pair.dials.outgoing();
+    pair.dials.take(SecureLine::new(Side::Listens).opening());
+    assert!(!pair.dials.is_open());
+    assert_eq!(pair.dials.next_heard(), None);
+    let mut pair = Pair::open();
+    assert!(pair.dials.begin_use());
+    pair.dials.outgoing();
+    pair.dials.close();
+    assert!(!pair.dials.is_in_use());
+    pair.dials.say(&DirectWord::WhoAreYou {});
+    assert!(pair.dials.outgoing().is_empty());
+    let mut line = DirectLine::new(Side::Listens);
+    line.close();
+    line.take(SecureLine::new(Side::Dials).opening());
+    assert!(line.outgoing().is_empty());
+    assert_eq!(MAX_STRANGER_ASKS, 8);
 }

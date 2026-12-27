@@ -4,7 +4,9 @@ use aere_wire::DirectWord;
 
 use crate::line::{Channel, Frame, FrameKind, Problem, SecureLine, Side};
 
-/// How often the other side may ask who is here, or begin a greeting, before it is known who it is.
+/// How often the other side may ask who is here, answer that, or begin a use, before it is known who it is. After that the line is over,
+/// also for what this machine does on it. How many lines it says in a use isn't counted here: the [`crate::Gate`] refuses it, and then
+/// the line has to be closed.
 pub const MAX_STRANGER_ASKS: usize = 8;
 
 /// One direct connection between two machines as the rest of Aere uses it: sealed ([`SecureLine`]), with room for both directions of
@@ -235,7 +237,12 @@ impl DirectLine {
         }
         match self.secure.seal(channel, kind, payload) {
             Some(bytes) => {
-                self.out.extend_from_slice(&bytes);
+                // A whole chat isn't copied where nothing else waits.
+                if self.out.is_empty() {
+                    self.out = bytes;
+                } else {
+                    self.out.extend_from_slice(&bytes);
+                }
                 true
             }
             None => false,

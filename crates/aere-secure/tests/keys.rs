@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::thread;
 
-use aere_secure::{KeyName, KeyProblem, KeyStore, SshKey};
+use aere_secure::{KeyProblem, KeyStore, SshKey};
 use aere_wire::Id;
 
 const MACHINE: Id = Id::NO_PROJECT;
@@ -40,8 +40,8 @@ fn a_machine_keeps_its_key() {
     store.save_ssh_key(MACHINE, &one).unwrap();
     store.save_ssh_key(MACHINE, &two).unwrap();
     assert!(store.ssh_key(MACHINE).unwrap() == Some(two));
-    store.remove(KeyName::Ssh(MACHINE)).unwrap();
-    store.remove(KeyName::Ssh(MACHINE)).unwrap();
+    store.remove_ssh_key(MACHINE).unwrap();
+    store.remove_ssh_key(MACHINE).unwrap();
     assert!(store.ssh_key(MACHINE).unwrap().is_none());
     assert_eq!(id(&store), first);
     assert_eq!(names(&folder), ["identity", "lock"]);
@@ -90,9 +90,13 @@ fn what_a_crash_left_is_no_key_and_in_nobodys_way() {
     let first = id(&store);
     fs::write(folder.join("identity.new"), [7; 32]).unwrap();
     assert_eq!(id(&store), first);
-    store.remove(KeyName::Identity).unwrap();
-    assert_eq!(names(&folder), ["lock"]);
-    assert_ne!(id(&store), first);
+    fs::write(
+        folder.join(format!("ssh-{MACHINE}.new").to_lowercase()),
+        [7; 32],
+    )
+    .unwrap();
+    store.remove_ssh_key(MACHINE).unwrap();
+    assert_eq!(names(&folder), ["identity", "identity.new", "lock"]);
 }
 
 /// A name on the way to a log or the screen has no key in it.
@@ -105,6 +109,59 @@ fn a_problem_says_which_file_and_not_what_is_in_it() {
     let problem = store.identity().err().unwrap();
     let said = format!("{problem} {problem:?}");
     assert!(said.contains("identity") && !said.contains("between us"));
+}
+
+#[test]
+fn each_machine_has_a_key_of_its_own() {
+    let (_outer, folder) = folder();
+    let store = KeyStore::open(&folder).unwrap();
+    let (one, two): (Id, Id) = (
+        serde_json::from_str("\"AAAAAAAA-0000-4000-8000-000000000001\"").unwrap(),
+        serde_json::from_str("\"AAAAAAAA-0000-4000-8000-000000000002\"").unwrap(),
+    );
+    store.save_ssh_key(one, &SshKey::new()).unwrap();
+    assert!(store.ssh_key(two).unwrap().is_none());
+    assert_eq!(
+        names(&folder),
+        ["lock", "ssh-aaaaaaaa-0000-4000-8000-000000000001"]
+    );
+}
+
+/// The new one never got as far as taking the old one's place. For every user and system: root may write in any folder.
+#[test]
+fn a_key_that_cant_be_written_leaves_the_old_one() {
+    let (_outer, folder) = folder();
+    let store = KeyStore::open(&folder).unwrap();
+    let old = SshKey::new();
+    store.save_ssh_key(MACHINE, &old).unwrap();
+    let name = format!("ssh-{MACHINE}").to_lowercase();
+    let new = folder.join(format!("{name}.new"));
+    fs::create_dir(&new).unwrap();
+    assert!(store.save_ssh_key(MACHINE, &SshKey::new()).is_err());
+    assert!(store.ssh_key(MACHINE).unwrap() == Some(old));
+    assert!(store.remove_ssh_key(MACHINE).is_err());
+    fs::remove_dir(&new).unwrap();
+    // Nor is the new one left lying about.
+    let _ = fs::remove_file(folder.join(&name));
+    fs::create_dir_all(folder.join(&name).join("full")).unwrap();
+    assert!(store.save_ssh_key(MACHINE, &SshKey::new()).is_err());
+    assert_eq!(names(&folder), ["lock".to_owned(), name]);
+}
+
+#[test]
+fn several_programs_save_at_once() {
+    let (_outer, folder) = folder();
+    KeyStore::open(&folder).unwrap();
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let store = KeyStore::open(&folder).unwrap();
+                for _ in 0..10 {
+                    store.save_ssh_key(MACHINE, &SshKey::new()).unwrap();
+                }
+            });
+        }
+    });
 }
 
 #[cfg(unix)]
@@ -178,8 +235,10 @@ mod on_unix {
         // For the folder.
         let link = outer.path().join("link");
         symlink(&elsewhere, &link).unwrap();
-        let problem = KeyStore::open(&link).err();
-        assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
+        for link in [link.clone(), link.join("")] {
+            let problem = KeyStore::open(&link).err();
+            assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
+        }
     }
 
     /// Opening one to read would wait until somebody writes into it.
@@ -193,24 +252,51 @@ mod on_unix {
             .arg(&path)
             .status();
         assert!(made.unwrap().success());
+        // On another thread: a test that waits for ever says nothing.
+        let (say, heard) = std::sync::mpsc::channel();
+        thread::spawn(move || say.send(store.identity().err()));
+        let problem = heard.recv_timeout(std::time::Duration::from_secs(60));
+        let problem = problem.expect("it waits for the pipe");
+        assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
+    }
+
+    /// Whoever could write here once may have put it there, and holds it for as long as they like.
+    #[test]
+    fn a_lock_of_somebody_elses_isnt_waited_for() {
+        let (_outer, folder) = folder();
+        let store = KeyStore::open(&folder).unwrap();
+        fs::write(folder.join("lock"), "").unwrap();
+        set_mode(&folder.join("lock"), 0o666);
         let problem = store.identity().err();
         assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
     }
 
+    /// Beside the mode, which doesn't show it.
+    #[cfg(target_os = "macos")]
     #[test]
-    fn a_full_or_closed_folder_leaves_the_old_key() {
-        // Whoever may write everywhere can't be kept from it here.
-        if rustix::process::geteuid().is_root() {
-            return;
-        }
-        let (_outer, folder) = folder();
+    fn a_macs_access_lists_count_too() {
+        let chmod = |rule: &str, path: &Path| {
+            let done = std::process::Command::new("/bin/chmod")
+                .args(["+a", rule])
+                .arg(path)
+                .status();
+            assert!(done.unwrap().success());
+        };
+        let (outer, folder) = folder();
+        // What is made in there would let everyone read it.
+        fs::create_dir(folder.parent().unwrap()).unwrap();
+        let rule = "everyone allow read,list,search,readattr,file_inherit,directory_inherit";
+        chmod(rule, folder.parent().unwrap());
         let store = KeyStore::open(&folder).unwrap();
-        let old = SshKey::new();
-        store.save_ssh_key(MACHINE, &old).unwrap();
-        set_mode(&folder, 0o500);
-        assert!(store.save_ssh_key(MACHINE, &SshKey::new()).is_err());
-        set_mode(&folder, 0o700);
-        assert!(store.ssh_key(MACHINE).unwrap() == Some(old));
+        let first = id(&store);
+        assert_eq!(id(&store), first);
+        chmod("everyone deny delete", &folder.join("identity"));
+        assert_eq!(id(&store), first, "that lets nobody in");
+        chmod("everyone allow read", &folder.join("identity"));
+        assert_eq!(mode(&folder.join("identity")), 0o600);
+        let problem = store.identity().err();
+        assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
+        drop(outer);
     }
 }
 
@@ -263,5 +349,32 @@ mod on_windows {
         icacls(&folder, &["/grant", &format!("{EVERYONE}:(OI)(CI)(R)")]);
         let problem = KeyStore::open(&folder).err();
         assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
+    }
+
+    /// A junction is a link that anybody may make.
+    #[test]
+    fn a_link_is_never_followed() {
+        let (outer, folder) = folder();
+        KeyStore::open(&folder).unwrap();
+        let link = outer.path().join("link");
+        let made = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &folder])
+            .output();
+        assert!(made.unwrap().status.success());
+        for link in [link.clone(), link.join("")] {
+            let problem = KeyStore::open(&link).err();
+            assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
+        }
+    }
+
+    /// Opened to others after the store was: nothing is written that they could read.
+    #[test]
+    fn no_key_is_written_where_others_can_read_it() {
+        let (_outer, folder) = folder();
+        let store = KeyStore::open(&folder).unwrap();
+        icacls(&folder, &["/grant", &format!("{EVERYONE}:(OI)(CI)(R)")]);
+        assert!(store.save_ssh_key(MACHINE, &SshKey::new()).is_err());
+        assert!(names(&folder).iter().all(|name| name == "lock"));
     }
 }

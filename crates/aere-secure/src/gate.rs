@@ -7,11 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::handshake::{Device, DeviceStep, HostHandshake, HostStep, new_nonce};
 use crate::identity::{Identity, sign_of};
-use crate::names::clean_name;
 
 /// How long a new device's question waits for the person.
 pub const ANSWER_TIME: Duration = Duration::from_secs(300);
-/// This many greetings that would end in a question may begin within [`TRIES_TIME`], on direct lines.
+/// A greeting has to be finished within this time. Close a connection, a silent one too, on which nobody has come in or is asked about
+/// by then: that isn't in [`Gate::deadline`].
+pub const GREETING_TIME: Duration = Duration::from_secs(20);
+/// This many greetings that would end in a question may begin within [`TRIES_TIME`].
 pub const MAX_TRIES: usize = 5;
 pub const TRIES_TIME: Duration = Duration::from_secs(300);
 /// Questions that came up without the page and got no yes. After these the page has to be open.
@@ -39,7 +41,8 @@ pub struct Allowed {
     pub id: String,
     pub name: String,
     pub kind: DeviceKind,
-    /// [`Identity::voucher`]. Without a right one the device is asked about again, so a list that another program wrote lets nobody in.
+    /// [`Identity::voucher`]. Without a right one the device is asked about again, so another program can't add one to the list. It can put
+    /// back an entry that was there before, and change the words in one: only the key and the kind are signed.
     pub voucher: String,
     pub allowed_at: i64,
     pub last_seen: i64,
@@ -57,8 +60,9 @@ pub enum Way {
     Direct {
         /// [`crate::DirectLine::binding`].
         binding: String,
-        /// [`crate::DirectLine::peer`]: this line is somebody's already, and nobody else comes in on it.
-        peer: Option<String>,
+        /// [`aere_wire::DirectWord::Connects`] was said on this line: the person there pressed Connect. Without it nobody is asked: one
+        /// that was removed here comes back by itself and doesn't know yet.
+        is_to_connect: bool,
         /// The person's own other machine, by Tailscale's name for it; `None`: it isn't, or nobody knows.
         own_machine: Option<String>,
     },
@@ -68,12 +72,11 @@ pub enum Way {
 pub struct Guest {
     number: u64,
     is_direct: bool,
-    peer: Option<String>,
+    is_to_connect: bool,
     own_machine: Option<String>,
-    /// [`aere_wire::DirectWord::Connects`] was said on its line: the person there pressed Connect. Without it nobody is asked: one that
-    /// was removed here comes back by itself and doesn't know yet.
-    pub is_to_connect: bool,
     handshake: HostHandshake,
+    /// When it said hello.
+    began: Option<Instant>,
     is_counted: bool,
     is_waiting: bool,
 }
@@ -89,13 +92,17 @@ impl Guest {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Step {
     Send(Greeting),
-    /// Save [`Gate::devices`], then send [`Greeting::Welcome`]. It is in.
+    /// On a direct line first [`crate::DirectLine::is_now`]: where that says no, call [`Gate::left`] and close it. Otherwise save
+    /// [`Gate::devices`] and [`Gate::is_sharing`], then send [`Greeting::Welcome`]. It is in.
     Welcome {
         device: String,
         kind: DeviceKind,
     },
-    /// Send [`Greeting::Waiting`] with [`Asking::code`], and ask the person ([`Gate::asking`]).
-    Ask,
+    /// Send [`Greeting::Waiting`] with [`Asking::code`], and ask the person ([`Gate::asking`]). `gave_way`: this machine was connecting
+    /// that one at the same moment, and its own question goes on instead: close the line this one dialled.
+    Ask {
+        gave_way: bool,
+    },
     /// Send it, and close.
     Refuse(Refusal),
     Nothing,
@@ -120,6 +127,7 @@ pub struct Asking {
 struct Unconfirmed {
     guest: u64,
     device: String,
+    until: Instant,
     /// It could open this machine before, one way. That stays if nothing comes of this.
     was_known: bool,
 }
@@ -148,15 +156,19 @@ struct Connecting {
     host: Option<(String, String)>,
     asked_again: bool,
     until: Option<Instant>,
+    /// Which line it is on.
+    line: u64,
 }
 
-/// What to do on the line to the machine that is being connected.
+/// What to do on a line to a machine that is being connected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Next {
     Nothing,
-    /// Say [`aere_wire::Request::AskAgain`], close the line and dial again. That machine lets this one in, but isn't known here, so both people
-    /// have to see digits.
-    AskAgain,
+    /// Say [`aere_wire::Request::AskAgain`], close the line and dial again; the new line has this number. That machine lets this one in, but
+    /// isn't known here, so both people have to see digits.
+    AskAgain {
+        line: u64,
+    },
     /// Ping it, and say with [`Gate::is_there`] whether it answered: it may have fallen asleep since its person said yes.
     CheckItIsThere,
     /// Save [`Gate::devices`], then say [`aere_wire::Request::Mutual`]. Each opens the other's projects now.
@@ -167,6 +179,8 @@ pub enum Next {
     ForgetMe(Option<Refusal>),
     /// Close it. With a reason: tell the person here.
     Leave(Option<Refusal>),
+    /// Close it, and tell the person here that the other machine is gone.
+    Lost,
 }
 
 /// Who may come in: the devices the person allowed, the one that is asking now, and how often anyone may try. One for each machine.
@@ -180,6 +194,7 @@ pub struct Gate {
     is_sharing: bool,
     is_looking: bool,
     guests: u64,
+    lines: u64,
     asking: Option<Asking>,
     unconfirmed: Option<Unconfirmed>,
     to_ask_again: BTreeSet<String>,
@@ -201,11 +216,12 @@ impl Gate {
         devices.retain(|device| !device.is_unconfirmed);
         Self {
             identity,
-            name: clean_name(name),
+            name: name.to_owned(),
             devices,
             is_sharing,
             is_looking: false,
             guests: 0,
+            lines: 0,
             asking: None,
             unconfirmed: None,
             to_ask_again: BTreeSet::new(),
@@ -234,9 +250,31 @@ impl Gate {
         self.is_sharing
     }
 
-    /// Off: end all connections too.
-    pub fn set_sharing(&mut self, is_sharing: bool) {
-        self.is_sharing = is_sharing;
+    /// The device that was allowed here while its own person hasn't said yes yet.
+    pub fn unconfirmed(&self) -> Option<&str> {
+        self.unconfirmed.as_ref().map(|one| &*one.device)
+    }
+
+    /// Whether `device`, which came in, may still do something: the person may have removed it, or stopped sharing, a moment ago.
+    pub fn is_still_allowed(&self, device: &str) -> bool {
+        let may_open = self.is_sharing || self.unconfirmed() == Some(device);
+        may_open && self.devices.iter().any(|known| known.id == device)
+    }
+
+    /// All that were allowed before may come in again.
+    pub fn start_sharing(&mut self) {
+        self.is_sharing = true;
+    }
+
+    /// End all connections of devices too, also of one that waits for an answer. What it returns is for the line to a machine that is being
+    /// connected.
+    pub fn stop_sharing(&mut self) -> Next {
+        self.is_sharing = false;
+        self.asking = None;
+        if let Some(guest) = self.unconfirmed.as_ref().map(|one| one.guest) {
+            self.left(guest);
+        }
+        self.stop(None)
     }
 
     /// The page for connecting machines is open here.
@@ -250,52 +288,63 @@ impl Gate {
     // Coming in
 
     pub fn guest(&mut self, way: Way) -> Result<Guest, Refusal> {
-        let (binding, peer, own_machine) = match way {
+        let (binding, is_to_connect, own_machine) = match way {
             Way::Ssh if !self.is_sharing => return Err(Refusal::SharingOff),
-            Way::Ssh => (None, None, None),
+            Way::Ssh => (None, false, None),
             Way::Direct {
                 binding,
-                peer,
+                is_to_connect,
                 own_machine,
             } => {
                 if !self.is_sharing && !self.is_looking && own_machine.is_none() {
                     return Err(Refusal::NotLooking);
                 }
-                (Some(binding), peer, own_machine)
+                (Some(binding), is_to_connect, own_machine)
             }
         };
         self.guests += 1;
         Ok(Guest {
             number: self.guests,
             is_direct: binding.is_some(),
-            peer,
+            is_to_connect,
             own_machine,
-            is_to_connect: false,
             handshake: HostHandshake::new(&self.name, binding, new_nonce()),
+            began: None,
             is_counted: false,
             is_waiting: false,
         })
     }
 
-    pub fn hear(&mut self, guest: &mut Guest, greeting: &Greeting, now: Now) -> Step {
+    /// `peer`: [`crate::DirectLine::peer`] as it is now. A line that is somebody's lets nobody else in. `None` over SSH.
+    pub fn hear(
+        &mut self,
+        guest: &mut Guest,
+        greeting: &Greeting,
+        peer: Option<&str>,
+        now: Now,
+    ) -> Step {
         if guest.is_waiting {
             return Step::Nothing;
         }
         // Before this machine says its name and its random bytes.
-        if let Greeting::Hello { device, .. } = greeting
-            && guest.is_direct
-        {
-            if !self.may_ask(device, guest) {
+        if let Greeting::Hello { device, .. } = greeting {
+            if guest.is_direct && !self.may_ask(device, guest) {
                 return Step::Refuse(Refusal::NotLooking);
             }
             if !self.may_try(device, guest, now) {
                 return Step::Refuse(Refusal::TryLater);
             }
+            guest.began.get_or_insert(now.steady);
+        }
+        // Otherwise a machine in between could keep many begun ones, until the digits of two are the same.
+        let is_late = |began| now.steady.saturating_duration_since(began) >= GREETING_TIME;
+        if guest.began.is_some_and(is_late) {
+            return Step::Refuse(Refusal::TryLater);
         }
         match guest.handshake.receive(greeting, &self.identity) {
             Ok(HostStep::Send(greeting)) => Step::Send(greeting),
             Ok(HostStep::Proved { device, code }) => self
-                .proved(guest, device, code, now)
+                .proved(guest, device, code, peer, now)
                 .unwrap_or_else(Step::Refuse),
             Err(why) => Step::Refuse(why),
         }
@@ -306,40 +355,45 @@ impl Gate {
         guest: &mut Guest,
         device: Device,
         code: String,
+        peer: Option<&str>,
         now: Now,
     ) -> Result<Step, Refusal> {
         if !self.is_sharing && !guest.is_direct {
             return Err(Refusal::SharingOff);
         }
-        if guest.peer.as_ref().is_some_and(|peer| *peer != device.id) {
+        if peer.is_some_and(|peer| peer != device.id) {
             return Err(Refusal::WrongProof);
         }
-        if guest.is_direct && !self.may_ask(&device.id, guest) {
-            return Err(Refusal::NotLooking);
-        }
+        // Once a phone, always one, whatever it says it is now.
+        let is_phone = |known: &Allowed| known.id == device.id && known.kind == DeviceKind::Phone;
+        let kind = if self.devices.iter().any(is_phone) {
+            DeviceKind::Phone
+        } else {
+            device.kind
+        };
         if let Some(index) = self.known(&device.id, guest) {
             let known = &mut self.devices[index];
             known.last_seen = now.unix;
             known.name = device.name;
             known.is_direct |= guest.is_direct;
-            // Once a phone, always one, whatever it says it is now.
-            let kind = match known.kind {
-                DeviceKind::Phone => DeviceKind::Phone,
-                DeviceKind::Mac => device.kind,
-            };
             return Ok(Step::Welcome {
                 device: device.id,
                 kind,
             });
         }
         // The page may have closed while the greeting went on.
-        if guest.is_direct && !(self.may_be_new(guest) && guest.is_counted) {
+        if guest.is_direct && !self.may_be_new(guest) {
             return Err(Refusal::NotLooking);
+        }
+        // It was known when it began.
+        if !guest.is_counted {
+            return Err(Refusal::TryLater);
         }
         let is_quiet = self.quiet_until.is_some_and(|until| now.steady < until);
         if self.asking.is_some() || self.unconfirmed.is_some() || is_quiet {
             return Err(Refusal::TryLater);
         }
+        let was_connecting = self.connecting.state != Pairing::Idle;
         if guest.is_direct && !self.gives_way_to(&device.id) {
             return Err(Refusal::TryLater);
         }
@@ -349,13 +403,15 @@ impl Gate {
             guest: guest.number,
             device: device.id,
             name: device.name,
-            kind: device.kind,
+            kind,
             code,
             unasked_from: guest.own_machine.clone().filter(|_| !self.is_looking),
             until: now.steady + ANSWER_TIME,
             is_direct: guest.is_direct,
         });
-        Ok(Step::Ask)
+        Ok(Step::Ask {
+            gave_way: was_connecting && guest.is_direct,
+        })
     }
 
     /// Its person pressed Connect there, and the person here has the page open, or it is another machine of their own.
@@ -384,10 +440,11 @@ impl Gate {
         })
     }
 
-    /// Before a new device on a direct line is told this machine's random bytes. From then on it can work out the six digits, before it
-    /// goes on and before the person sees anything. A machine in between could begin over and over, until they are the ones the other
-    /// machine shows, or begin with both until two of its numbers are the same. So each beginning counts, whatever comes of it, over all
-    /// lines and keys. Five in five minutes on each machine are 25 pairs: one chance in 40,000. Only an Allow clears them.
+    /// Before a new device is told this machine's random bytes. From then on it can work out the six digits, before it goes on and before
+    /// the person sees anything. A machine in between could begin over and over, until they are the ones the other machine shows, or begin
+    /// with both until two of its numbers are the same. So each beginning counts, whatever comes of it, over all lines, keys and ways in,
+    /// and ends after [`GREETING_TIME`]. Five in five minutes on each machine are 25 pairs: one chance in 40,000. Only an Allow clears
+    /// them.
     fn may_try(&mut self, device: &str, guest: &mut Guest, now: Now) -> bool {
         if self.known(device, guest).is_some() {
             return true;
@@ -403,11 +460,14 @@ impl Gate {
     }
 
     /// The person's answer. `code`: the digits they saw, since another device may be asking by now. What it returns is for the guest with
-    /// that number; `None`: nobody with these digits asks any more, so nothing was done.
+    /// that number; `None`: nobody with these digits asks any more, so nothing was done. After a Don't Allow save [`Self::devices`] too:
+    /// one that was known and had to be asked about again isn't any more.
     pub fn answer(&mut self, allow: bool, code: &str, now: Now) -> Option<(u64, Step)> {
-        let asked = self.asking.take_if(|asking| asking.code == code)?;
+        let is_it = |asking: &mut Asking| asking.code == code && now.steady < asking.until;
+        let asked = self.asking.take_if(is_it)?;
         if !allow {
             self.says_no(&asked, now);
+            self.remove(&asked.device);
             return Some((asked.guest, Step::Refuse(Refusal::Denied)));
         }
         self.noes = 0;
@@ -424,6 +484,8 @@ impl Gate {
             self.unconfirmed = Some(Unconfirmed {
                 guest: asked.guest,
                 device: asked.device.clone(),
+                // Its person's own question ends by then.
+                until: now.steady + PAIRING_TIME,
                 was_known,
             });
             if was_known {
@@ -465,6 +527,7 @@ impl Gate {
         now: Now,
     ) {
         self.devices.retain(|device| device.id != id);
+        self.to_ask_again.remove(&id);
         self.devices.push(Allowed {
             voucher: self.identity.voucher(&id, kind),
             id,
@@ -489,19 +552,15 @@ impl Gate {
         })
     }
 
-    /// `device`, which is in, said [`aere_wire::Request::Mutual`] on a direct line: its person allowed this machine too. Save
+    /// The guest with this number, which is in, said [`aere_wire::Request::Mutual`]: its person allowed this machine too. Save
     /// [`Self::devices`] and [`Self::is_sharing`].
-    pub fn is_mutual(&mut self, device: &str) {
-        if self
-            .unconfirmed
-            .take_if(|one| one.device == device)
-            .is_none()
-        {
+    pub fn is_mutual(&mut self, guest: u64) {
+        let Some(one) = self.unconfirmed.take_if(|one| one.guest == guest) else {
             return;
-        }
+        };
         self.is_sharing = true;
         for known in &mut self.devices {
-            if known.id == device {
+            if known.id == one.device {
                 known.is_unconfirmed = false;
                 known.is_direct = true;
             }
@@ -517,7 +576,7 @@ impl Gate {
     }
 
     /// The connection of the guest with this number is over, whether it was let in or not, or the person here stopped waiting for the other
-    /// one's yes. If one of the two people hadn't said yes, it is as if nobody had asked. Save [`Self::devices`].
+    /// one's yes: then end it. If one of the two people hadn't said yes, it is as if nobody had asked. Save [`Self::devices`].
     pub fn left(&mut self, guest: u64) {
         if let Some(asked) = self.asking.take_if(|asking| asking.guest == guest) {
             self.nothing_came_of(&asked);
@@ -538,7 +597,26 @@ impl Gate {
         }
     }
 
-    /// The person removed it, or it said [`aere_wire::Request::ForgetMe`]. End its connections.
+    /// `device`, which came in as the guest with this number, said [`aere_wire::Request::ForgetMe`]. Save [`Self::devices`], and end its
+    /// connections.
+    pub fn forget_me(&mut self, guest: u64, device: &str) {
+        if self
+            .unconfirmed
+            .as_ref()
+            .is_some_and(|one| one.guest == guest)
+        {
+            // Its person said no this time. What it could do before stays.
+            self.left(guest);
+        } else if self
+            .devices
+            .iter()
+            .any(|known| known.id == device && known.is_direct)
+        {
+            self.remove(device);
+        }
+    }
+
+    /// The person removed it. End its connections.
     pub fn remove(&mut self, device: &str) {
         self.devices.retain(|known| known.id != device);
         self.to_ask_again.remove(device);
@@ -550,11 +628,20 @@ impl Gate {
     /// When something has waited long enough.
     pub fn deadline(&self) -> Option<Instant> {
         let asking = self.asking.as_ref().map(|asking| asking.until);
-        asking.into_iter().chain(self.connecting.until).min()
+        let unconfirmed = self.unconfirmed.as_ref().map(|one| one.until);
+        let all = [asking, unconfirmed, self.connecting.until];
+        all.into_iter().flatten().min()
     }
 
-    /// Nobody answered in time: what to do with the guest that asked, and with the line to the machine that is being connected.
+    /// Somebody didn't answer in time: which guest to refuse, whether it was let in already or not, and what to do with the line to the
+    /// machine that is being connected. Save [`Self::devices`].
     pub fn tick(&mut self, now: Now) -> (Option<(u64, Refusal)>, Next) {
+        let unconfirmed = self.unconfirmed.as_ref();
+        let left = unconfirmed.filter(|one| now.steady >= one.until);
+        let left = left.map(|one| one.guest);
+        if let Some(guest) = left {
+            self.left(guest);
+        }
         let late = self.asking.take_if(|asking| now.steady >= asking.until);
         let refused = late.map(|asked| {
             let why = if asked.is_direct {
@@ -575,23 +662,35 @@ impl Gate {
         } else {
             Next::Nothing
         };
-        (refused, next)
+        let left = left.map(|guest| (guest, Refusal::Unanswered));
+        // Never both: nobody is asked about while another one is unconfirmed.
+        (refused.or(left), next)
     }
 
     // Connecting another machine
 
-    /// The person pressed Connect. `sign`: the machine's mark, where it was found by it. What it returns is for the line before, if there
-    /// was one; then dial, say [`aere_wire::DirectWord::Connects`], greet with a [`crate::DeviceHandshake`] and tell [`Self::reached`] each
-    /// step of it.
-    pub fn connect(&mut self, sign: Option<String>) -> Next {
+    /// The person pressed Connect. `sign`: the machine's mark, where it was found by it. What it returns: the number of the new line, and
+    /// what to do with the one before. Then dial, say [`aere_wire::DirectWord::Connects`], greet with a [`crate::DeviceHandshake`] and tell
+    /// [`Self::reached`] each step of it.
+    pub fn connect(&mut self, sign: Option<String>) -> (u64, Next) {
         let before = self.stop(None);
-        self.connecting.state = Pairing::Reaching;
-        self.connecting.sign = sign;
-        before
+        self.lines += 1;
+        self.connecting = Connecting {
+            state: Pairing::Reaching,
+            sign,
+            line: self.lines,
+            ..Connecting::default()
+        };
+        (self.lines, before)
     }
 
-    pub fn reached(&mut self, step: &DeviceStep, now: Now) -> Next {
-        if self.connecting.state == Pairing::Idle {
+    fn is_on(&self, line: u64) -> bool {
+        self.connecting.state != Pairing::Idle && self.connecting.line == line
+    }
+
+    pub fn reached(&mut self, line: u64, step: &DeviceStep, now: Now) -> Next {
+        // From a line before this one: what is said there isn't what the person sees.
+        if !self.is_on(line) {
             return Next::Leave(None);
         }
         match step {
@@ -640,7 +739,9 @@ impl Gate {
             // It could be anyone: this machine was set up anew, or has removed it.
             Pairing::Reaching if !self.connecting.asked_again => {
                 self.connecting.asked_again = true;
-                Next::AskAgain
+                self.lines += 1;
+                self.connecting.line = self.lines;
+                Next::AskAgain { line: self.lines }
             }
             _ => self.stop(Some(Refusal::WrongProof)),
         }
@@ -657,7 +758,7 @@ impl Gate {
             Pairing::Asks {
                 code: shown,
                 said_yes,
-            } if shown == code && !*said_yes => *said_yes = true,
+            } if shown == code => *said_yes = true,
             _ => return Next::Nothing,
         }
         if self.connecting.host.is_some() {
@@ -668,13 +769,12 @@ impl Gate {
     }
 
     /// Whether it answered the ping of [`Next::CheckItIsThere`]. Save [`Self::is_sharing`] too.
-    pub fn is_there(&mut self, is_there: bool, now: Now) -> Next {
-        if self.connecting.state != Pairing::Finishing {
-            return Next::Nothing;
+    pub fn is_there(&mut self, line: u64, is_there: bool, now: Now) -> Next {
+        if !self.is_on(line) || self.connecting.state != Pairing::Finishing {
+            return Next::Leave(None);
         }
         if !is_there {
-            self.connecting = Connecting::default();
-            return Next::Leave(Some(Refusal::Unanswered));
+            return self.lost(line);
         }
         let Some((host, name)) = std::mem::take(&mut self.connecting).host else {
             return Next::Leave(None);
@@ -684,7 +784,16 @@ impl Gate {
         Next::Done { host }
     }
 
-    /// Don't Allow or Cancel was pressed, or the line broke.
+    /// The line with this number broke.
+    pub fn lost(&mut self, line: u64) -> Next {
+        if !self.is_on(line) {
+            return Next::Leave(None);
+        }
+        self.connecting = Connecting::default();
+        Next::Lost
+    }
+
+    /// Don't Allow or Cancel was pressed.
     pub fn cancel(&mut self) -> Next {
         self.stop(None)
     }

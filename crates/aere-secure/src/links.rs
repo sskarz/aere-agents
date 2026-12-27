@@ -10,13 +10,15 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::identity::{is_id, is_sign, read_32};
 use crate::names::clean_name;
-use crate::ssh::{SshKey, clean_public_line};
+use crate::ssh::{SshKey, SshPublicKey};
 
 /// How long the key in a [`SetupLink`] works.
 pub const LINK_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// The two machines' clocks differ. The host's own decides.
 const LATE: f64 = 60.0;
 const MAX_LINK_CHARACTERS: usize = 8_000;
+/// With all the spaces around and in it.
+const MAX_PASTED_BYTES: usize = 100_000;
 
 /// Base64 with nothing in it that a chat app or an address takes for something else.
 const LINK_TEXT: GeneralPurpose = GeneralPurpose::new(
@@ -73,7 +75,16 @@ impl Invite {
 
     /// Reads what the person pasted. `None`: it is something else, a setup link say.
     pub fn read(pasted: &str) -> Option<Result<Self, LinkProblem>> {
-        after_scheme(pasted, Self::SCHEME).map(|rest| read_either_way(rest, Self::from_json))
+        if !is_short(pasted) {
+            return None;
+        }
+        after_scheme(pasted, Self::SCHEME).map(|rest| {
+            // With all its line breaks taken out, or, where other words stand after it ("Sent from my Mac"), its first word.
+            match read(&without_spaces(rest), Self::from_json) {
+                Err(LinkProblem::Unreadable) => read(first_word(rest), Self::from_json),
+                answer => answer,
+            }
+        })
     }
 
     fn from_json(json: &[u8]) -> Result<Self, LinkProblem> {
@@ -83,6 +94,8 @@ impl Invite {
         }
         invite.route = clean_route(&invite.route).ok_or(LinkProblem::Unreadable)?;
         invite.name = clean_name(&invite.name);
+        // One of a few words. An app draws one that it doesn't know as a Mac.
+        invite.kind.retain(|one| one.is_ascii_alphanumeric());
         Ok(invite)
     }
 }
@@ -97,8 +110,8 @@ pub struct SetupLink {
     pub user: String,
     /// Where it may be reached, the best first.
     pub addresses: Vec<String>,
-    /// Its SSH host key ("ssh-ed25519 AAAA…"), so that the other machine knows it reached the right one.
-    pub host_key: String,
+    /// Its SSH host key, so that the other machine knows it reached the right one.
+    pub host_key: SshPublicKey,
     pub key: SshKey,
     /// Seconds since 1970.
     pub expires: f64,
@@ -135,16 +148,21 @@ impl SetupLink {
     const SCHEME: &str = "aere-setup:";
 
     pub fn text(&self) -> Zeroizing<String> {
-        let json = Zeroizing::new(aere_wire::line(&SetupText {
+        let said = SetupText {
             addresses: self.addresses.clone(),
             expires: self.expires,
             host: self.host.clone(),
-            host_key: self.host_key.clone(),
+            host_key: self.host_key.line().to_owned(),
             name: self.name.clone(),
             secret: self.key.secret_text(),
             user: self.user.clone(),
             version: 1,
-        }));
+        };
+        // Room for all of it at once, so that no copy is left behind as it grows. JSON writes a byte with six characters at the most.
+        let words = said.addresses.iter().chain([&said.name, &said.user]);
+        let room: usize = words.map(|word| 6 * word.len() + 3).sum();
+        let mut json = Zeroizing::new(Vec::with_capacity(room + 512));
+        serde_json::to_writer(&mut *json, &said).expect("text and numbers");
         let mut text = Zeroizing::new(String::with_capacity(
             Self::SCHEME.len() + json.len().div_ceil(3) * 4,
         ));
@@ -153,10 +171,25 @@ impl SetupLink {
         text
     }
 
-    /// Reads what the person pasted: line breaks and spaces that a chat app put in are fine. `now`: seconds since 1970.
+    /// Reads what the person pasted: line breaks and spaces that a chat app put in are fine. `now`: seconds since 1970. Give
+    /// [`Self::host`] to the [`crate::DeviceHandshake`] as the machine it has to be.
     pub fn read(pasted: &str, now: f64) -> Result<Self, LinkProblem> {
-        let rest = after_scheme(pasted, Self::SCHEME).ok_or(LinkProblem::Unreadable)?;
-        let link = read_either_way(rest, Self::from_json)?;
+        if pasted.len() > MAX_PASTED_BYTES {
+            return Err(LinkProblem::Unreadable);
+        }
+        let read_in = |text: &str| {
+            let rest = after_scheme(text, Self::SCHEME).filter(|_| is_short(text));
+            read(rest.ok_or(LinkProblem::Unreadable)?, Self::from_json)
+        };
+        let link = match read_in(&without_spaces(pasted)) {
+            Err(LinkProblem::Unreadable) => {
+                // Words stand after it.
+                let rest = after_scheme(pasted, Self::SCHEME).ok_or(LinkProblem::Unreadable)?;
+                let link = Some(first_word(rest)).filter(|link| is_short(link));
+                read(link.ok_or(LinkProblem::Unreadable)?, Self::from_json)
+            }
+            answer => answer,
+        }?;
         // Said this way round, a time that is no number is over.
         if link.expires + LATE > now {
             Ok(link)
@@ -179,8 +212,8 @@ impl SetupLink {
                 host: text.host.clone(),
                 user: text.user.clone(),
                 addresses,
-                host_key: clean_public_line(&text.host_key)?,
-                key: SshKey::from_secret(&Zeroizing::new(read_32(&text.secret)?)),
+                host_key: SshPublicKey::read(&text.host_key)?,
+                key: SshKey::from_secret(&*read_32(&text.secret)?),
                 expires: text.expires,
             })
         };
@@ -189,38 +222,43 @@ impl SetupLink {
 }
 
 /// What stands after `scheme`, in whatever case a phone's keyboard wrote it.
-fn after_scheme<'a>(pasted: &'a str, scheme: &str) -> Option<&'a str> {
-    // Characters are counted only where there can't be too many.
-    if pasted.len() > 4 * MAX_LINK_CHARACTERS || pasted.chars().count() > MAX_LINK_CHARACTERS {
-        return None;
-    }
-    let start = pasted.to_ascii_lowercase().find(scheme)?;
-    Some(&pasted[start + scheme.len()..])
+fn after_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
+    let mut starts = text.as_bytes().windows(scheme.len());
+    let start = starts.position(|part| part.eq_ignore_ascii_case(scheme.as_bytes()))?;
+    Some(&text[start + scheme.len()..])
 }
 
-/// `rest` with all its line breaks taken out, or, where other words stand after the link ("Sent from my Mac"), its first word.
-fn read_either_way<T>(
-    rest: &str,
+fn is_short(text: &str) -> bool {
+    // Characters are counted only where there can't be too many.
+    text.len() <= 4 * MAX_LINK_CHARACTERS && text.chars().count() <= MAX_LINK_CHARACTERS
+}
+
+fn without_spaces(text: &str) -> Zeroizing<String> {
+    let mut rest = Zeroizing::new(String::with_capacity(text.len()));
+    rest.extend(text.chars().filter(|one| !one.is_whitespace()));
+    rest
+}
+
+fn first_word(text: &str) -> &str {
+    text.split_whitespace().next().unwrap_or_default()
+}
+
+fn read<T>(
+    text: &str,
     from_json: impl Fn(&[u8]) -> Result<T, LinkProblem>,
 ) -> Result<T, LinkProblem> {
     #[derive(Deserialize)]
     struct Version {
         v: i64,
     }
-    let read = |text: &str| {
-        let json = LINK_TEXT.decode(text).map(Zeroizing::new);
-        let json = json.map_err(|_| LinkProblem::Unreadable)?;
-        match serde_json::from_slice(&json) {
-            Ok(Version { v: 1 }) => from_json(&json),
-            Ok(Version { v }) if v > 1 => Err(LinkProblem::Newer),
-            _ => Err(LinkProblem::Unreadable),
-        }
-    };
-    let mut whole = Zeroizing::new(String::with_capacity(rest.len()));
-    whole.extend(rest.chars().filter(|one| !one.is_whitespace()));
-    match read(&whole) {
-        Err(LinkProblem::Unreadable) => read(rest.split_whitespace().next().unwrap_or_default()),
-        answer => answer,
+    // Wiped also where only the start of it can be read.
+    let mut json = Zeroizing::new(Vec::with_capacity(text.len()));
+    let read = LINK_TEXT.decode_vec(text, &mut json);
+    read.map_err(|_| LinkProblem::Unreadable)?;
+    match serde_json::from_slice(&json) {
+        Ok(Version { v: 1 }) => from_json(&json),
+        Ok(Version { v }) if v > 1 => Err(LinkProblem::Newer),
+        _ => Err(LinkProblem::Unreadable),
     }
 }
 
@@ -247,9 +285,9 @@ pub(crate) fn is_address(text: &str) -> bool {
     is_word(text, ":%") && text.matches(':').count() != 1
 }
 
-/// The name of an account.
+/// The name of an account on a Mac or on Linux.
 pub(crate) fn is_user(text: &str) -> bool {
-    is_word(text, "+")
+    text.is_ascii() && is_word(text, "+")
 }
 
 fn is_word(text: &str, also: &str) -> bool {

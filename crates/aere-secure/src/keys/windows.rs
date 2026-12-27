@@ -59,6 +59,11 @@ pub fn is_private(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.is_file() && is_the_persons(file)?)
 }
 
+/// It has its list from the folder.
+pub fn close_to_others(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 /// Windows keeps folders in order itself.
 pub fn settle(_folder: &Path) -> io::Result<()> {
     Ok(())

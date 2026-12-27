@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use aere_wire::{DeviceKind, Greeting, Id, Refusal};
+use aere_wire::{DeviceKind, Greeting, Refusal};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde::Deserialize;
@@ -274,6 +274,25 @@ fn what_a_machine_signs_is_the_same() {
 }
 
 #[test]
+fn a_machines_own_greeting_isnt_taken_for_anothers() {
+    let itself = Arc::new(Identity::new());
+    let nonce = STANDARD.encode([1; 32]);
+    let mut device = DeviceHandshake::new(itself.clone(), "M", DeviceKind::Mac, None, None);
+    let mut host = HostHandshake::new("M", None, nonce.clone());
+    let answer = host.receive(&device.hello(), &itself);
+    assert!(matches!(answer, Err(Refusal::WrongProof)));
+    let challenge = Greeting::Challenge {
+        version: 1,
+        host: itself.id().into(),
+        name: "M".into(),
+        nonce,
+        signature: String::new(),
+    };
+    let answer = device.receive(&challenge);
+    assert_eq!(answer, DeviceStep::Refused(Refusal::WrongProof));
+}
+
+#[test]
 fn names_are_cleaned_as_in_swift() {
     #[derive(Deserialize)]
     struct Name {
@@ -364,8 +383,8 @@ fn what_ssh_gets_is_the_same() {
     }
     for said in recorded::<Ssh>("ssh.jsonl", 1) {
         let key = SshKey::from_secret(&secret(&said.secret));
-        let line = key.public_line();
-        assert_eq!(line, said.public_line);
+        let line = key.public();
+        assert_eq!(line.line(), said.public_line);
         let hash = Sha256::digest(&*key.private_file());
         assert_eq!(STANDARD.encode(hash), said.private_file_hash);
         let helper = "/Applications/Aere Browser.app/Contents/Helpers/aere";
@@ -376,23 +395,194 @@ fn what_ssh_gets_is_the_same() {
         let host_key = said.known_hosts.trim_end().split_once(' ').unwrap().1;
         let route = OwnKeyRoute {
             user: "sam".into(),
-            host_key: host_key.into(),
+            host_key: SshPublicKey::read(host_key).unwrap(),
         };
-        assert_eq!(route.known_hosts(), Some(said.known_hosts.clone()));
-        let arguments = route.arguments("box.local", "/a b/key", "/a b/hosts");
-        assert_eq!(arguments, Some(said.arguments));
+        assert_eq!(route.known_hosts(), said.known_hosts);
+        // All but how the key is named: with `-i` a file that is missing would have ssh offer the person's own keys.
+        let mut arguments = route
+            .arguments("box.local", "/a b/key", "/a b/hosts")
+            .unwrap();
+        let named = arguments
+            .iter()
+            .position(|one| one == "IdentityFile=\"/a b/key\"");
+        arguments.drain(named.unwrap() - 1..=named.unwrap());
+        let mut theirs = said.arguments;
+        let named = theirs.iter().position(|one| one == "-i").unwrap();
+        assert_eq!(
+            theirs.drain(named..named + 2).next_back().unwrap(),
+            "/a b/key"
+        );
+        assert_eq!(arguments, theirs);
     }
 }
 
-/// The same key after it was in a file: nothing outside can read one, so this is here.
+/// A frame as another program could seal it: whatever is in it, with the keys as they are described.
+fn sealed_by_hand(own: &str, theirs: &[u8], openings: &[u8], number: u64, plain: &[u8]) -> Vec<u8> {
+    use chacha20poly1305::aead::AeadInOut as _;
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _};
+    let mut key = [0; 32];
+    key.copy_from_slice(&theirs[11..]);
+    let shared = StaticSecret::from(secret(own)).diffie_hellman(&key.into());
+    let made = hkdf::Hkdf::<Sha256>::new(Some(&Sha256::digest(openings)), shared.as_bytes());
+    let mut key = [0; 32];
+    made.expand(b"aere-direct from the one that dialled", &mut key)
+        .unwrap();
+    let length = (plain.len() as u32 + 16).to_be_bytes();
+    let mut nonce = [0; 12];
+    nonce[4..].copy_from_slice(&number.to_le_bytes());
+    let mut sealed = plain.to_vec();
+    let tag = ChaCha20Poly1305::new(&key.into())
+        .encrypt_inout_detached(&nonce.into(), &length, sealed.as_mut_slice().into())
+        .unwrap();
+    [&length[..], &sealed, &tag].concat()
+}
+
 #[test]
-fn a_key_comes_back_from_its_file() {
-    let folder = tempfile::tempdir().unwrap();
-    let store = KeyStore::open(folder.path().join("keys")).unwrap();
-    let made = store.identity().unwrap();
-    let again = KeyStore::open(folder.path().join("keys")).unwrap();
-    assert!(again.identity().unwrap().secret() == made.secret());
-    let key = SshKey::new();
-    store.save_ssh_key(Id::NO_PROJECT, &key).unwrap();
-    assert!(again.ssh_key(Id::NO_PROJECT).unwrap() == Some(key));
+fn what_a_newer_aere_seals_is_skipped_and_half_a_head_is_none() {
+    let line = &recorded::<RecordedLine>("secure-lines.jsonl", 2)[0];
+    let (dials, listens) = (bytes(&line.dials_opening), bytes(&line.listens_opening));
+    let own = StaticSecret::from(secret(&line.listens_secret));
+    let mut to = SecureLine::with_secret(Side::Listens, own);
+    to.take(&dials).unwrap();
+    let both = [&dials[..], &listens].concat();
+    let seal =
+        |number, plain: &[u8]| sealed_by_hand(&line.dials_secret, &listens, &both, number, plain);
+    let frames = [
+        seal(0, &[3, 0, b'x']),
+        seal(1, &[0, 3, b'x']),
+        seal(2, &[0, 0, b'x']),
+    ];
+    to.take(&frames.concat()).unwrap();
+    let known = to.next_frame().unwrap().unwrap();
+    assert_eq!(
+        (known.channel, known.payload),
+        (Channel::Asks, b"x".to_vec())
+    );
+    assert_eq!(to.next_frame(), Ok(None));
+    to.take(&seal(3, &[0])).unwrap();
+    assert_eq!(to.next_frame(), Err(Problem::Broken));
+}
+
+#[test]
+fn a_name_hides_nothing_wherever_it_stands() {
+    for (said, cleaned) in [
+        ("a\u{2028}b", "ab"),
+        ("a\u{2029}b", "ab"),
+        ("a\u{378}b", "ab"),
+        ("a\u{FFFF}b", "ab"),
+        // Letters that show as nothing: a name of these alone is none.
+        ("M\u{3164}i\u{115F}n\u{2800}i\u{34F}", "Mini"),
+        ("\u{3164}", "Unnamed Mac"),
+        ("\u{FE0F}", "Unnamed Mac"),
+        ("\u{2764}\u{FE0F}", "\u{2764}\u{FE0F}"),
+    ] {
+        assert_eq!(clean_name(said), cleaned, "{said:?}");
+    }
+    // One character of 3 bytes and then of 2 for each accent.
+    let accents = |count| "\u{3042}".to_owned() + &"\u{301}".repeat(count);
+    assert_eq!(clean_name(&("ab".to_owned() + &accents(498))).len(), 2);
+    assert_eq!(clean_name(&("a".to_owned() + &accents(498))).len(), 1_000);
+}
+
+/// What the other machine says it is called is shown to the person.
+#[test]
+fn the_other_machines_name_is_shown_clean() {
+    let (host, mac) = (Identity::new(), Arc::new(Identity::new()));
+    let said = "Mi\u{202E}ni\n";
+    let nonce = STANDARD.encode([1; 32]);
+    let sealed = |nonce: &str| {
+        let hash = Sha256::new()
+            .chain_update(b"aere-attach nonce ")
+            .chain_update(nonce);
+        STANDARD.encode(hash.finalize())
+    };
+    let signed = |by: &Identity, side: &str, parts: [&str; 9]| {
+        let mut hash = Sha256::new();
+        for part in parts {
+            hash.update((part.len() as u32).to_be_bytes());
+            hash.update(part);
+        }
+        by.sign(&[format!("aere-attach {side} ").as_bytes(), &hash.finalize()].concat())
+    };
+    let sealed_nonce = sealed(&nonce);
+    // To the device.
+    let mut device =
+        DeviceHandshake::with_nonce(mac.clone(), "M", DeviceKind::Mac, None, None, nonce.clone());
+    let parts = [
+        "aere-attach",
+        "2",
+        mac.id(),
+        "M",
+        &sealed_nonce,
+        host.id(),
+        said,
+        &nonce,
+        "mac",
+    ];
+    let challenge = Greeting::Challenge {
+        version: 2,
+        host: host.id().into(),
+        name: said.into(),
+        nonce: nonce.clone(),
+        signature: signed(&host, "host", parts),
+    };
+    assert!(matches!(device.receive(&challenge), DeviceStep::Send(_)));
+    let DeviceStep::Welcome { name, .. } =
+        device.receive(&Greeting::Welcome { app: String::new() })
+    else {
+        panic!()
+    };
+    assert_eq!(name, "Mini");
+    // To the host.
+    let mut here = HostHandshake::new(said, None, nonce.clone());
+    let hello = Greeting::Hello {
+        version: 2,
+        oldest: 1,
+        device: mac.id().into(),
+        name: said.into(),
+        sealed: sealed_nonce.clone(),
+        kind: Some("mac".into()),
+    };
+    let Ok(HostStep::Send(Greeting::Challenge { name, .. })) = here.receive(&hello, &host) else {
+        panic!()
+    };
+    assert_eq!(name, "Mini", "its own");
+    let parts = [
+        "aere-attach",
+        "2",
+        mac.id(),
+        said,
+        &sealed_nonce,
+        host.id(),
+        "Mini",
+        &nonce,
+        "mac",
+    ];
+    let signature = signed(&mac, "device", parts);
+    let Ok(HostStep::Proved { device, .. }) =
+        here.receive(&Greeting::Prove { signature, nonce }, &host)
+    else {
+        panic!()
+    };
+    assert_eq!(device.name, "Mini");
+}
+
+/// A machine has many lines, and most of them say little most of the time.
+#[test]
+fn the_room_a_long_chat_took_is_given_back() {
+    let mut a = SecureLine::new(Side::Dials);
+    let mut b = SecureLine::new(Side::Listens);
+    let answer = b.take(a.opening()).unwrap().unwrap().to_vec();
+    a.take(&answer).unwrap();
+    b.trust();
+    let frame = Frame {
+        channel: Channel::Asks,
+        kind: FrameKind::Line,
+        payload: vec![b'x'; 1_000_000],
+    };
+    let sealed = a.seal(frame.channel, frame.kind, &frame.payload).unwrap();
+    b.take(&sealed).unwrap();
+    assert_eq!(b.next_frame().unwrap(), Some(frame));
+    assert_eq!(b.next_frame(), Ok(None));
+    assert!(b.room() < 100_000, "{}", b.room());
 }
