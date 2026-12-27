@@ -1,0 +1,5 @@
+disallowed-methods = [
+  { path = "gpui_component::text::TextView::new", reason = "shows any picture and opens any link: use loft-ui's text::view", allow-invalid = true },
+  { path = "gpui_component::text::TextView::markdown", reason = "shows any picture and opens any link: use loft-ui's text::markdown", allow-invalid = true },
+  { path = "gpui_component::text::TextView::html", reason = "shows any picture and opens any link", allow-invalid = true },
+]

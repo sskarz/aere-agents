@@ -1,41 +1,36 @@
-//! Looks a picture over before anything decodes it.
+//! Looks a picture over before it is decoded, and decodes it within limits.
 //!
-//! Pictures come from agents, repositories, documents and other computers. The
-//! decoders behind the window allocate by what a file says about itself, and
-//! the one for SVG follows the links in it. So the size a picture would take is
-//! worked out from its headers first, and an SVG keeps only what it brings with
-//! it. Nothing is decoded here: what comes back is the file, sometimes changed,
-//! ready for the usual decoder.
+//! Pictures come from agents, repositories, documents and other computers. A
+//! decoder allocates by what a file says about itself, so that is read first.
+//! What is decoded is made smaller at once if it is larger than can be drawn.
+//! An SVG isn't a picture but a program for drawing one: `aere-reader` runs it.
 
 use std::io::{Cursor, Read as _};
-use std::ops::Range;
 use std::path::Path;
+use std::time::Duration;
 
-use anyhow::{Context as _, ensure};
-use image::{AnimationDecoder as _, ImageDecoder as _};
+use anyhow::{Context as _, bail, ensure};
+use image::{AnimationDecoder as _, DynamicImage, Frame, ImageDecoder as _, RgbaImage};
 
-/// The most pixels one picture may have. The biggest phone cameras stay below
-/// it by a little, and 100 million take 400 MB decoded.
-pub const MAX_PIXELS: u64 = 100_000_000;
+/// The most pixels a picture's file may have. Phones take pictures of 108
+/// million.
+const MAX_PIXELS: u64 = 120_000_000;
 /// The most memory a still picture's decoder may fill (16 bits a channel, or
 /// floats, take more than four bytes a pixel).
 const MAX_DECODED: u64 = 800_000_000;
-/// The most pixels all the frames of one animation may have together. Frames
-/// past it are left out: 256 MB decoded.
-pub const MAX_ANIMATION_PIXELS: u64 = 64_000_000;
-/// The most frames kept of one animation.
-const MAX_FRAMES: usize = 4_000;
+/// The widest and highest a picture is drawn: some graphics cards take no more.
+const MAX_SIDE: u32 = 8192;
+/// The most pixels all the frames of one animation have together, 256 MB. A
+/// longer one is made smaller, then loses frames in between.
+const MAX_ANIMATION_PIXELS: u64 = 64_000_000;
+/// How small a long animation's frames are made at most.
+const SMALL_FRAME: u64 = 300_000;
+/// The most pixels unpacked for one animation. It ends there.
+const MAX_UNPACKED: u64 = 2_000_000_000;
 /// The biggest picture file that is read.
 pub const MAX_PICTURE_BYTES: u64 = 100 * 1024 * 1024;
-/// The biggest SVG that is read, and the most elements in one.
-const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SVG_NODES: u32 = 500_000;
-/// GPUI draws an SVG at most this many pixels wide and high.
-const SVG_SIDE: f64 = 8192.;
-/// Each level of an SVG may need a canvas of its own.
-const MAX_SVG_CANVASES: u64 = 512_000_000;
-/// SVGs inside SVGs, so deep.
-const MAX_SVG_INSIDE: usize = 3;
+/// The biggest SVG that is drawn.
+pub const MAX_SVG_BYTES: usize = 16 * 1024 * 1024;
 
 /// A picture's format, as far as decoding it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,39 +45,64 @@ pub enum PictureKind {
     Svg,
 }
 
-/// A picture that was looked over.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Checked {
-    pub bytes: Vec<u8>,
-    /// About how many pixels it decodes to, all frames together.
-    pub pixels: u64,
-}
-
-/// Look `bytes` over. An error says why the picture can't be shown.
-pub fn check(kind: PictureKind, bytes: Vec<u8>) -> anyhow::Result<Checked> {
+/// Look at what `bytes` say about themselves. Gives about how many pixels they
+/// decode to, all frames together (for an SVG, as many as `most`), when one
+/// picture may have `most`. An error says why the picture can't be shown.
+pub fn check(kind: PictureKind, bytes: &[u8], most: u64) -> anyhow::Result<u64> {
     ensure!(
         bytes.len() as u64 <= MAX_PICTURE_BYTES,
         "the picture's file is too large"
     );
-    let still = |format| still_pixels(format, &bytes);
-    let pixels = match kind {
-        PictureKind::Png => still(image::ImageFormat::Png)?,
-        PictureKind::Jpeg => still(image::ImageFormat::Jpeg)?,
-        PictureKind::Webp => still(image::ImageFormat::WebP)?,
-        PictureKind::Bmp => still(image::ImageFormat::Bmp)?,
-        PictureKind::Tiff => still(image::ImageFormat::Tiff)?,
-        PictureKind::Ico => still(image::ImageFormat::Ico)?,
-        PictureKind::Gif => gif_pixels(&bytes)?,
-        PictureKind::Svg => {
-            let text = String::from_utf8(bytes).context("the SVG isn't text")?;
-            let (text, pixels) = svg(text, 0)?;
-            return Ok(Checked {
-                bytes: text.into_bytes(),
-                pixels,
-            });
-        }
-    };
-    Ok(Checked { bytes, pixels })
+    if kind == PictureKind::Svg {
+        ensure!(bytes.len() <= MAX_SVG_BYTES, "the SVG is too large to show");
+        return Ok(most);
+    }
+    if let Some(animation) = animation(kind, bytes)? {
+        let plan = Plan::of(&animation, most);
+        let frames = (animation.frames as u64).div_ceil(plan.every as u64);
+        return Ok(u64::from(plan.width) * u64::from(plan.height) * frames);
+    }
+    let (width, height) = still(kind, bytes)?.dimensions();
+    let (width, height) = fitting(width, height, most);
+    Ok(u64::from(width) * u64::from(height))
+}
+
+/// Decode a picture, [`check`]ed on the way: one frame, or those of an
+/// animation. None has more than about `most` pixels.
+pub fn decode(kind: PictureKind, bytes: &[u8], most: u64) -> anyhow::Result<Vec<Frame>> {
+    check(kind, bytes, most)?;
+    if let Some(animation) = animation(kind, bytes)? {
+        let plan = Plan::of(&animation, most);
+        let frames = match kind {
+            PictureKind::Gif => {
+                image::codecs::gif::GifDecoder::new(Cursor::new(animation.bytes))?.into_frames()
+            }
+            _ => {
+                let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
+                // Else what one frame leaves behind stays under the next.
+                decoder.set_background_color(image::Rgba([0; 4]))?;
+                decoder.into_frames()
+            }
+        };
+        let frames = plan.follow(frames);
+        ensure!(!frames.is_empty(), "no frame can be read");
+        return Ok(frames);
+    }
+    let mut decoder = still(kind, bytes)?;
+    let orientation = decoder.orientation()?;
+    let mut picture = DynamicImage::from_decoder(decoder)?;
+    let (width, height) = fitting(picture.width(), picture.height(), most);
+    if (width, height) != (picture.width(), picture.height()) {
+        picture = picture.thumbnail_exact(width, height);
+    }
+    picture.apply_orientation(orientation);
+    Ok(vec![Frame::new(picture.into_rgba8())])
+}
+
+/// Whether decoding takes so much memory that one at a time is enough.
+pub fn is_large(kind: PictureKind, bytes: &[u8]) -> bool {
+    kind != PictureKind::Svg
+        && still(kind, bytes).is_ok_and(|picture| picture.total_bytes() > 100_000_000)
 }
 
 /// Read the picture file at `path`: an ordinary file, and not a huge one.
@@ -104,70 +124,136 @@ pub fn read(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The pixels of a picture that stands still, by the decoder that will draw it.
-fn still_pixels(format: image::ImageFormat, bytes: &[u8]) -> anyhow::Result<u64> {
+/// The size a picture is kept in.
+fn fitting(width: u32, height: u32, most: u64) -> (u32, u32) {
+    let (w, h) = (f64::from(width), f64::from(height));
+    let side = f64::from(MAX_SIDE);
+    let scale = (side / w)
+        .min(side / h)
+        .min((most as f64 / (w * h)).sqrt())
+        .min(1.);
+    let scaled = |side: f64| ((side * scale).round() as u32).max(1);
+    (scaled(w), scaled(h))
+}
+
+/// The decoder of a picture that stands still, once its header is fine.
+fn still(kind: PictureKind, bytes: &[u8]) -> anyhow::Result<impl image::ImageDecoder> {
+    let format = match kind {
+        PictureKind::Png => image::ImageFormat::Png,
+        PictureKind::Jpeg => image::ImageFormat::Jpeg,
+        PictureKind::Gif => image::ImageFormat::Gif,
+        PictureKind::Webp => image::ImageFormat::WebP,
+        PictureKind::Bmp => image::ImageFormat::Bmp,
+        PictureKind::Tiff => image::ImageFormat::Tiff,
+        PictureKind::Ico => image::ImageFormat::Ico,
+        PictureKind::Svg => bail!("an SVG is drawn, not decoded"),
+    };
     let decoder = image::ImageReader::with_format(Cursor::new(bytes), format)
         .into_decoder()
         .context("reading the picture's header")?;
     let (width, height) = decoder.dimensions();
     let pixels = u64::from(width) * u64::from(height);
+    ensure!(pixels > 0, "the picture is empty");
     ensure!(
         pixels <= MAX_PIXELS && decoder.total_bytes() <= MAX_DECODED,
         "the picture is too large to show ({width} × {height})"
     );
-    Ok(pixels)
+    Ok(decoder)
 }
 
-/// The frames of an animated GIF or WebP, as many as fit, in RGBA. `None` for
-/// a picture that stands still. The first frame that can't be read ends it: the
-/// decoder may answer with the same error for ever.
-pub fn frames(kind: PictureKind, bytes: &[u8]) -> Option<Vec<image::Frame>> {
-    let bytes = Cursor::new(bytes);
-    let frames = match kind {
-        PictureKind::Gif => image::codecs::gif::GifDecoder::new(bytes)
-            .ok()?
-            .into_frames(),
-        PictureKind::Webp => {
-            let decoder = image::codecs::webp::WebPDecoder::new(bytes).ok()?;
-            if !decoder.has_animation() {
-                return None;
-            }
-            decoder.into_frames()
-        }
-        _ => return None,
+/// What an animation's file says about itself.
+struct Animation<'a> {
+    width: u32,
+    height: u32,
+    frames: usize,
+    /// A GIF: what was looked at. The rest is not for the decoder.
+    bytes: &'a [u8],
+}
+
+fn animation(kind: PictureKind, bytes: &[u8]) -> anyhow::Result<Option<Animation<'_>>> {
+    let animation = match kind {
+        PictureKind::Gif => gif(bytes)?,
+        PictureKind::Webp => match webp(bytes) {
+            Some(animation) => animation,
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
     };
-    Some(frames_that_fit(frames, MAX_ANIMATION_PIXELS, MAX_FRAMES))
+    let pixels = u64::from(animation.width) * u64::from(animation.height);
+    ensure!(pixels > 0 && animation.frames > 0, "the picture is empty");
+    ensure!(
+        pixels <= MAX_ANIMATION_PIXELS,
+        "the picture is too large to show ({} × {})",
+        animation.width,
+        animation.height
+    );
+    Ok(Some(animation))
 }
 
-fn frames_that_fit(
-    frames: impl Iterator<Item = image::ImageResult<image::Frame>>,
-    most_pixels: u64,
-    most_frames: usize,
-) -> Vec<image::Frame> {
-    let mut left = most_pixels;
-    let mut kept = Vec::new();
-    for frame in frames.take(most_frames) {
-        let Ok(frame) = frame else { break };
-        let (width, height) = frame.buffer().dimensions();
-        match left.checked_sub(u64::from(width) * u64::from(height)) {
-            Some(rest) => left = rest,
-            // One is always shown.
-            None if kept.is_empty() => left = 0,
-            None => break,
+/// How an animation is made to fit.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    width: u32,
+    height: u32,
+    /// Of so many frames one is kept, for as long as all of them.
+    every: usize,
+    /// So many are unpacked.
+    unpacked: usize,
+}
+
+impl Plan {
+    fn of(animation: &Animation<'_>, most: u64) -> Self {
+        let pixels = u64::from(animation.width) * u64::from(animation.height);
+        let unpacked = usize::try_from(MAX_UNPACKED / pixels)
+            .unwrap_or(usize::MAX)
+            .min(animation.frames);
+        let share = (MAX_ANIMATION_PIXELS / unpacked as u64).max(SMALL_FRAME);
+        let (width, height) = fitting(animation.width, animation.height, most.min(share));
+        let kept = u64::from(width) * u64::from(height) * unpacked as u64;
+        Self {
+            width,
+            height,
+            // A size is rounded to whole pixels: a little over is fine.
+            every: kept.div_ceil(MAX_ANIMATION_PIXELS / 100 * 101) as usize,
+            unpacked,
         }
-        kept.push(frame);
     }
-    kept
+
+    /// The first frame that can't be read ends it: the decoder may answer with
+    /// the same error for ever.
+    fn follow(&self, frames: impl Iterator<Item = image::ImageResult<Frame>>) -> Vec<Frame> {
+        let mut kept: Vec<(RgbaImage, Duration)> = Vec::new();
+        let frames = frames.take(self.unpacked).map_while(Result::ok);
+        for (number, frame) in frames.enumerate() {
+            let delay = Duration::from(frame.delay());
+            if number % self.every != 0
+                && let Some((_, shown)) = kept.last_mut()
+            {
+                *shown += delay;
+                continue;
+            }
+            let mut picture = frame.into_buffer();
+            if picture.dimensions() != (self.width, self.height) {
+                picture = image::imageops::thumbnail(&picture, self.width, self.height);
+            }
+            kept.push((picture, delay));
+        }
+        kept.into_iter()
+            .map(|(picture, delay)| {
+                let delay = image::Delay::from_saturating_duration(delay);
+                Frame::from_parts(picture, 0, 0, delay)
+            })
+            .collect()
+    }
 }
 
-/// About how many pixels a GIF's frames take together, as many as fit: walks
-/// its blocks without unpacking any. Every frame is kept in memory as large as
-/// the whole picture.
-fn gif_pixels(bytes: &[u8]) -> anyhow::Result<u64> {
+/// Walks a GIF's blocks without unpacking any, up to the first one that is no
+/// block. A frame that reaches out of the picture is refused.
+fn gif(bytes: &[u8]) -> anyhow::Result<Animation<'_>> {
     let cut = "the GIF ends too early";
-    let u16_at = |at: usize| -> Option<u64> {
+    let u16_at = |at: usize| -> Option<u32> {
         let pair = bytes.get(at..at + 2)?;
-        Some(u64::from(u16::from_le_bytes([pair[0], pair[1]])))
+        Some(u32::from(u16::from_le_bytes([pair[0], pair[1]])))
     };
     // The bytes a colour table takes, from the flags that announce it.
     let table = |flags: u8| match flags & 0x80 {
@@ -185,426 +271,273 @@ fn gif_pixels(bytes: &[u8]) -> anyhow::Result<u64> {
         }
     };
     ensure!(bytes.starts_with(b"GIF8"), "not a GIF");
-    let canvas = u16_at(6).context(cut)? * u16_at(8).context(cut)?;
-    ensure!(
-        canvas <= MAX_ANIMATION_PIXELS,
-        "the GIF is too large to show"
-    );
-    let mut at = Some(13 + table(*bytes.get(10).context(cut)?));
-    let mut pixels = canvas;
+    let (width, height) = (u16_at(6).context(cut)?, u16_at(8).context(cut)?);
     let mut frames = 0;
-    while pixels < MAX_ANIMATION_PIXELS
-        && let Some(here) = at
-    {
-        at = match bytes.get(here) {
-            Some(0x21) => skip_chain(here + 2),
-            Some(0x2c) => {
+    let mut end = 13 + table(*bytes.get(10).context(cut)?);
+    while let Some(kind) = bytes.get(end) {
+        let next = match kind {
+            0x21 => skip_chain(end + 2),
+            0x2c => {
+                let side = |at| u16_at(end + at).context(cut);
+                let (right, bottom) = (side(1)? + side(5)?, side(3)? + side(7)?);
+                ensure!(
+                    right <= width && bottom <= height,
+                    "a frame of the GIF is larger than the GIF"
+                );
                 frames += 1;
-                pixels = pixels.max(canvas * frames);
                 // The colour table, one byte for the code size, then the data.
                 bytes
-                    .get(here + 9)
-                    .and_then(|flags| skip_chain(here + 10 + table(*flags) + 1))
+                    .get(end + 9)
+                    .and_then(|flags| skip_chain(end + 10 + table(*flags) + 1))
             }
-            _ => None,
+            _ => break,
         };
+        // A last frame that is cut off is drawn as far as it goes.
+        end = next.unwrap_or(bytes.len());
     }
-    Ok(pixels.min(MAX_ANIMATION_PIXELS))
+    Ok(Animation {
+        width,
+        height,
+        frames,
+        bytes: &bytes[..end.min(bytes.len())],
+    })
 }
 
-/// Take out of an SVG what points outside it. Gives the text and the pixels it
-/// is drawn with.
-fn svg(text: String, inside: usize) -> anyhow::Result<(String, u64)> {
-    ensure!(text.len() <= MAX_SVG_BYTES, "the SVG is too large to show");
-    let (links, pixels) = look_at_svg(&text, inside)?;
-    if links.is_empty() {
-        return Ok((text, pixels));
+/// `None` for a WebP that stands still.
+fn webp(bytes: &[u8]) -> Option<Animation<'_>> {
+    let u24_at = |at: usize| -> Option<u32> {
+        let three = bytes.get(at..at + 3)?;
+        Some(u32::from_le_bytes([three[0], three[1], three[2], 0]))
+    };
+    const MOVES: u8 = 2;
+    if bytes.get(12..16)? != b"VP8X" || bytes.get(20)? & MOVES == 0 {
+        return None;
     }
-    let mut kept = text;
-    for link in links.into_iter().rev() {
-        kept.replace_range(link, "");
+    let (width, height) = (u24_at(24)? + 1, u24_at(27)? + 1);
+    let mut frames = 0;
+    let mut at = 12;
+    while let Some(head) = bytes.get(at..at + 8) {
+        frames += usize::from(&head[..4] == b"ANMF");
+        let length = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        at = at.saturating_add(8 + length + length % 2);
     }
-    // Read again: only a text in which nothing is left goes on.
-    let (links, pixels) = look_at_svg(&kept, inside)?;
-    ensure!(links.is_empty(), "the SVG points outside itself");
-    Ok((kept, pixels))
-}
-
-/// Where the links are, as bytes of `text` in order, that lead out of the SVG
-/// or to a picture in it that can't be shown, and the pixels it is drawn with.
-/// Refuses one that would need too much for the canvases of its levels.
-fn look_at_svg(text: &str, inside: usize) -> anyhow::Result<(Vec<Range<usize>>, u64)> {
-    let doc = roxmltree::Document::parse_with_options(
-        text,
-        roxmltree::ParsingOptions {
-            allow_dtd: true,
-            nodes_limit: MAX_SVG_NODES,
-            ..Default::default()
-        },
-    )
-    .context("the SVG can't be read")?;
-
-    let mut links = Vec::new();
-    // How deep each node is, by its number; a parent comes before its children.
-    let mut depths: Vec<u64> = Vec::new();
-    for node in doc.descendants() {
-        let above = node
-            .parent()
-            .map_or(0, |parent| depths[parent.id().get_usize()]);
-        depths.resize(node.id().get_usize(), 0);
-        depths.push(above + 1);
-        links.extend(
-            node.attributes()
-                .filter(|attribute| {
-                    attribute.name() == "href"
-                        && !attribute.value().is_empty()
-                        && !link_stays(attribute.value(), inside)
-                })
-                .map(|attribute| attribute.range_value()),
-        );
-    }
-    // An entity used twice names the same bytes twice.
-    links.sort_by_key(|link| (link.start, link.end));
-    links.dedup();
-    ensure!(
-        links.windows(2).all(|pair| pair[0].end <= pair[1].start),
-        "the SVG can't be read"
-    );
-
-    let (width, height) = svg_size(doc.root_element());
-    let scale = (SVG_SIDE / width).min(SVG_SIDE / height).min(1.);
-    let pixels = (width * scale).ceil().max(1.) * (height * scale).ceil().max(1.);
-    let pixels = pixels as u64;
-    let levels = depths.iter().copied().max().unwrap_or(1);
-    ensure!(
-        pixels * levels <= MAX_SVG_CANVASES,
-        "the SVG is too large to show"
-    );
-    Ok((links, pixels))
-}
-
-/// Whether a link leads to something the SVG brings with it.
-fn link_stays(link: &str, inside: usize) -> bool {
-    if let Some(id) = link.strip_prefix('#') {
-        // Some readers take what isn't an element's name for a file's.
-        return !id.is_empty() && !id.contains(['/', '\\', ':']);
-    }
-    let Ok(url) = data_url::DataUrl::process(link) else {
-        return false;
-    };
-    let Ok((bytes, _)) = url.decode_to_vec() else {
-        return false;
-    };
-    let kind = match bytes.as_slice() {
-        [0x89, b'P', b'N', b'G', ..] => PictureKind::Png,
-        [0xff, 0xd8, 0xff, ..] => PictureKind::Jpeg,
-        [b'G', b'I', b'F', b'8', ..] => PictureKind::Gif,
-        [b'R', b'I', b'F', b'F', ..] => PictureKind::Webp,
-        _ => {
-            // An SVG in an SVG has to be fine as it is.
-            return inside < MAX_SVG_INSIDE
-                && String::from_utf8(bytes).is_ok_and(|text| {
-                    svg(text.clone(), inside + 1).is_ok_and(|(kept, _)| kept == text)
-                });
-        }
-    };
-    check(kind, bytes).is_ok()
-}
-
-/// An SVG's size in pixels: its width and height, else its view box's. What
-/// can't be made out counts as the largest there is.
-fn svg_size(root: roxmltree::Node<'_, '_>) -> (f64, f64) {
-    let view: Vec<f64> = root
-        .attribute("viewBox")
-        .unwrap_or_default()
-        .split([' ', ',', '\t', '\n', '\r'])
-        .filter(|part| !part.is_empty())
-        .filter_map(|part| part.parse().ok())
-        .collect();
-    let view = match view[..] {
-        [_, _, w, h] if w > 0. && h > 0. && w.is_finite() && h.is_finite() => Some((w, h)),
-        _ => None,
-    };
-    let side = |name: &str, view: Option<f64>| -> f64 {
-        let given = root.attribute(name).map(str::trim);
-        let length = match given {
-            None => view,
-            Some(text) => match text.strip_suffix('%') {
-                Some(part) => part
-                    .trim()
-                    .parse::<f64>()
-                    .ok()
-                    .map(|part| view.unwrap_or(100.) * part / 100.),
-                None => pixels_of(text),
-            },
-        };
-        // An SVG that says nothing at all is drawn 100 by 100.
-        let length = length.unwrap_or(if given.is_none() { 100. } else { SVG_SIDE });
-        if length.is_finite() && length > 0. {
-            length
-        } else {
-            SVG_SIDE
-        }
-    };
-    (
-        side("width", view.map(|(w, _)| w)),
-        side("height", view.map(|(_, h)| h)),
-    )
-}
-
-/// A length such as `12`, `3.5cm` or `2em` in pixels.
-fn pixels_of(length: &str) -> Option<f64> {
-    let unit = length.trim_start_matches(|c: char| !c.is_ascii_alphabetic());
-    // `1e3` has an exponent, `1em` a unit.
-    let (number, scale) = match unit {
-        "" => (length, 1.),
-        "px" => (length.strip_suffix("px")?, 1.),
-        "pt" => (length.strip_suffix("pt")?, 4. / 3.),
-        "pc" => (length.strip_suffix("pc")?, 16.),
-        "mm" => (length.strip_suffix("mm")?, 96. / 25.4),
-        "cm" => (length.strip_suffix("cm")?, 96. / 2.54),
-        "in" => (length.strip_suffix("in")?, 96.),
-        "em" | "ex" => (&length[..length.len() - 2], 16.),
-        _ => (length, 1.),
-    };
-    Some(number.trim().parse::<f64>().ok()? * scale)
+    Some(Animation {
+        width,
+        height,
+        frames,
+        bytes,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn png(width: u32, height: u32) -> Vec<u8> {
+    const MOST: u64 = 16_000_000;
+
+    fn written(picture: DynamicImage, format: image::ImageFormat) -> Vec<u8> {
         let mut out = Cursor::new(Vec::new());
-        image::DynamicImage::new_rgba8(width, height)
-            .write_to(&mut out, image::ImageFormat::Png)
-            .unwrap();
+        picture.write_to(&mut out, format).unwrap();
         out.into_inner()
     }
 
-    /// A header with another width and height written into it.
-    fn with_u32s(mut bytes: Vec<u8>, at: usize, sides: [[u8; 4]; 2]) -> Vec<u8> {
-        bytes[at..at + 4].copy_from_slice(&sides[0]);
-        bytes[at + 4..at + 8].copy_from_slice(&sides[1]);
-        bytes
-    }
+    /// Where a GIF's frame lies, and its size.
+    type Area = [u16; 4];
 
-    fn base64(bytes: &[u8]) -> String {
-        const DIGITS: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for three in bytes.chunks(3) {
-            let mut word = [0; 4];
-            word[1..=three.len()].copy_from_slice(three);
-            let word = u32::from_be_bytes(word);
-            for digit in 0..4 {
-                if digit > three.len() {
-                    out.push('=');
-                } else {
-                    out.push(DIGITS[(word >> (18 - 6 * digit)) as usize & 63] as char);
-                }
-            }
-        }
-        out
-    }
-
-    /// A GIF of `frames` one-colour frames.
-    fn gif(width: u16, height: u16, frames: usize) -> Vec<u8> {
+    /// A GIF of one-colour frames, a tenth of a second each. Its first frame
+    /// starts at byte 19.
+    fn gif_of(width: u16, height: u16, frames: &[Area]) -> Vec<u8> {
         let mut out = b"GIF89a".to_vec();
         out.extend(width.to_le_bytes());
         out.extend(height.to_le_bytes());
         out.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
-        for _ in 0..frames {
-            out.extend([0x21, 0xf9, 4, 0, 1, 0, 0, 0]);
+        for area in frames {
+            out.extend([0x21, 0xf9, 4, 0, 10, 0, 0, 0]);
             out.push(0x2c);
-            out.extend([0; 4]);
-            out.extend(1u16.to_le_bytes());
-            out.extend(1u16.to_le_bytes());
+            out.extend(area.iter().flat_map(|number| number.to_le_bytes()));
             out.extend([0, 2, 2, 0x44, 1, 0]);
         }
         out.push(0x3b);
         out
     }
 
-    fn svg_text(svg: &str) -> anyhow::Result<String> {
-        check(PictureKind::Svg, svg.as_bytes().to_vec())
-            .map(|checked| String::from_utf8(checked.bytes).unwrap())
+    fn frames(width: u16, height: u16, frames: usize) -> Vec<u8> {
+        gif_of(width, height, &vec![[0, 0, 1, 1]; frames])
+    }
+
+    /// A WebP that moves: each frame is a dot of one
+    /// colour at `x`, on a picture 8 by 2, gone before the next.
+    fn webp_of(dots: &[u32]) -> Vec<u8> {
+        let mut dot = Cursor::new(Vec::new());
+        image::codecs::webp::WebPEncoder::new_lossless(&mut dot)
+            .encode(&[255; 16], 2, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let dot = &dot.into_inner()[12..];
+        let chunk = |name: &[u8], inside: &[u8]| {
+            let mut out = name.to_vec();
+            out.extend((inside.len() as u32).to_le_bytes());
+            out.extend(inside);
+            out
+        };
+        let mut inside = b"WEBP".to_vec();
+        // Has transparency and moves.
+        inside.extend(chunk(b"VP8X", &[0x12, 0, 0, 0, 7, 0, 0, 1, 0, 0]));
+        inside.extend(chunk(b"ANIM", &[0; 6]));
+        for x in dots {
+            let mut frame = Vec::new();
+            for number in [x / 2, 0, 1, 1, 100] {
+                frame.extend(&number.to_le_bytes()[..3]);
+            }
+            frame.push(1);
+            frame.extend(dot);
+            inside.extend(chunk(b"ANMF", &frame));
+        }
+        chunk(b"RIFF", &inside)
     }
 
     #[test]
-    fn an_ordinary_picture_comes_back_as_it_was() {
-        let bytes = png(30, 20);
-        let checked = check(PictureKind::Png, bytes.clone()).unwrap();
-        assert_eq!(checked, Checked { bytes, pixels: 600 });
+    fn every_kind_is_decoded() {
         for (kind, format) in [
+            (PictureKind::Png, image::ImageFormat::Png),
             (PictureKind::Bmp, image::ImageFormat::Bmp),
             (PictureKind::Ico, image::ImageFormat::Ico),
             (PictureKind::Tiff, image::ImageFormat::Tiff),
             (PictureKind::Webp, image::ImageFormat::WebP),
         ] {
-            let mut out = Cursor::new(Vec::new());
-            image::DynamicImage::new_rgba8(30, 20)
-                .write_to(&mut out, format)
-                .unwrap();
-            assert_eq!(
-                check(kind, out.into_inner()).unwrap().pixels,
-                600,
-                "{kind:?}"
-            );
+            let bytes = written(DynamicImage::new_rgba8(30, 20), format);
+            assert_eq!(check(kind, &bytes, MOST).unwrap(), 600, "{kind:?}");
+            let frames = decode(kind, &bytes, MOST).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].buffer().dimensions(), (30, 20));
         }
+        let bytes = written(DynamicImage::new_rgb8(30, 20), image::ImageFormat::Jpeg);
+        assert_eq!(decode(PictureKind::Jpeg, &bytes, MOST).unwrap().len(), 1);
+        assert!(decode(PictureKind::Png, b"nothing", MOST).is_err());
+        assert!(decode(PictureKind::Svg, b"<svg/>", MOST).is_err());
     }
 
     #[test]
     fn a_picture_that_says_it_is_huge_is_refused() {
         // A BMP has no checksum to get right.
-        let bmp = {
-            let mut out = Cursor::new(Vec::new());
-            image::DynamicImage::new_rgb8(4, 4)
-                .write_to(&mut out, image::ImageFormat::Bmp)
-                .unwrap();
-            out.into_inner()
+        let with_side = |side: u32| {
+            let mut bmp = written(DynamicImage::new_rgb8(4, 4), image::ImageFormat::Bmp);
+            bmp[18..22].copy_from_slice(&side.to_le_bytes());
+            bmp[22..26].copy_from_slice(&side.to_le_bytes());
+            bmp
         };
-        let side = |side: u32| [side.to_le_bytes(), side.to_le_bytes()];
-        assert!(check(PictureKind::Bmp, with_u32s(bmp.clone(), 18, side(9_000))).is_ok());
-        assert!(check(PictureKind::Bmp, with_u32s(bmp, 18, side(30_000))).is_err());
+        assert!(check(PictureKind::Bmp, &with_side(9_000), MOST).is_ok());
+        assert!(is_large(PictureKind::Bmp, &with_side(9_000)));
+        assert!(!is_large(PictureKind::Bmp, &with_side(4)));
+        assert!(check(PictureKind::Bmp, &with_side(30_000), MOST).is_err());
+        assert!(check(PictureKind::Svg, &vec![0; MAX_SVG_BYTES + 1], MOST).is_err());
     }
 
     #[test]
-    fn an_animation_keeps_the_frames_that_fit() {
-        let pixels = |bytes| check(PictureKind::Gif, bytes).unwrap().pixels;
-        assert_eq!(pixels(gif(1000, 1000, 5)), 5_000_000);
-        assert_eq!(pixels(gif(1000, 1000, 500)), MAX_ANIMATION_PIXELS);
-        assert!(check(PictureKind::Gif, gif(60_000, 60_000, 1)).is_err());
+    fn a_large_picture_is_made_smaller() {
+        let wide = written(DynamicImage::new_luma8(9_000, 3), image::ImageFormat::Png);
+        let frames = decode(PictureKind::Png, &wide, MOST).unwrap();
+        assert_eq!(frames[0].buffer().dimensions(), (8192, 3));
+        let square = written(DynamicImage::new_luma8(100, 100), image::ImageFormat::Png);
+        assert_eq!(check(PictureKind::Png, &square, 2_500).unwrap(), 2_500);
+        let frames = decode(PictureKind::Png, &square, 2_500).unwrap();
+        assert_eq!(frames[0].buffer().dimensions(), (50, 50));
+        assert_eq!(fitting(1, 1_000_000, MOST), (1, 8192));
+    }
 
-        let few = frames(PictureKind::Gif, &gif(100, 100, 5)).unwrap();
-        assert_eq!(few.len(), 5);
-        assert_eq!(few[4].buffer().dimensions(), (100, 100));
-
-        let kept = |most_pixels, most_frames| {
-            let whole = gif(100, 100, 5);
-            let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(whole)).unwrap();
-            frames_that_fit(decoder.into_frames(), most_pixels, most_frames).len()
+    #[test]
+    fn a_long_animation_plays_to_its_end() {
+        let plan = |width, height, frames| {
+            let animation = Animation {
+                width,
+                height,
+                frames,
+                bytes: &[],
+            };
+            Plan::of(&animation, MOST)
         };
-        assert_eq!(kept(50_000, 10), 5);
-        assert_eq!(kept(49_999, 10), 4);
-        assert_eq!(kept(1, 10), 1);
-        assert_eq!(kept(50_000, 3), 3);
+        let of = |width, height, every, unpacked| Plan {
+            width,
+            height,
+            every,
+            unpacked,
+        };
+        // As it is; smaller; smaller and with fewer frames; cut at last.
+        assert_eq!(plan(1000, 1000, 64), of(1000, 1000, 1, 64));
+        assert_eq!(plan(1920, 1080, 150), of(871, 490, 1, 150));
+        assert_eq!(plan(1000, 1000, 1000), of(548, 548, 5, 1000));
+        assert_eq!(plan(8000, 8000, 1000), of(1437, 1437, 1, 31));
+
+        let bytes = frames(100, 100, 7);
+        let plan = Plan {
+            width: 50,
+            height: 50,
+            every: 3,
+            unpacked: 7,
+        };
+        let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes)).unwrap();
+        let kept = plan.follow(decoder.into_frames());
+        let shown: Vec<_> = kept
+            .iter()
+            .map(|frame| Duration::from(frame.delay()).as_millis())
+            .collect();
+        assert_eq!(shown, [300, 300, 100]);
+        assert_eq!(kept[0].buffer().dimensions(), (50, 50));
+    }
+
+    #[test]
+    fn an_animations_frames_stay_inside_it() {
+        assert_eq!(
+            check(PictureKind::Gif, &frames(1000, 1000, 5), MOST).unwrap(),
+            5_000_000
+        );
+        assert!(check(PictureKind::Gif, &frames(60_000, 60_000, 1), MOST).is_err());
+        assert!(check(PictureKind::Gif, &frames(0, 0, 1), MOST).is_err());
+        assert!(check(PictureKind::Gif, &frames(9, 9, 0), MOST).is_err());
+        for (area, fine) in [
+            ([0, 0, 9, 9], true),
+            ([8, 8, 1, 1], true),
+            ([0, 0, 10, 1], false),
+            ([9, 0, 1, 1], false),
+            ([0, 0, 65_535, 65_535], false),
+        ] {
+            let bytes = gif_of(9, 9, &[[0, 0, 1, 1], area]);
+            assert_eq!(check(PictureKind::Gif, &bytes, MOST).is_ok(), fine);
+            assert_eq!(decode(PictureKind::Gif, &bytes, MOST).is_ok(), fine);
+        }
     }
 
     #[test]
     fn a_broken_animation_ends_at_its_first_broken_frame() {
-        let whole = gif(10, 10, 3);
+        let whole = frames(10, 10, 3);
         for end in 0..whole.len() {
-            let _ = check(PictureKind::Gif, whole[..end].to_vec());
-            let _ = frames(PictureKind::Gif, &whole[..end]);
+            let _ = decode(PictureKind::Gif, &whole[..end], MOST);
         }
-        // Where the second frame starts: an unknown block, an unknown note, a
-        // code size that can't be.
-        for (at, byte) in [(42, 7), (43, 7), (60, 12)] {
+        // Where the second frame starts: an unknown block, a code size that
+        // can't be.
+        for (at, byte) in [(42, 7), (60, 12)] {
             let mut bytes = whole.clone();
             bytes[at] = byte;
-            let kept = frames(PictureKind::Gif, &bytes).unwrap();
+            let kept = decode(PictureKind::Gif, &bytes, MOST).unwrap();
             assert_eq!(kept.len(), 1, "{byte} at {at}");
         }
     }
 
     #[test]
-    fn an_svg_keeps_what_it_brings_with_it() {
-        let png = base64(&png(3, 3));
-        let inner = base64(br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#);
-        let svg = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="20" height="10">
-            <defs><g id="a"/><filter id="f"><feImage href="#a"/></filter></defs><use xlink:href="#a"/>
-            <image href="data:image/png;base64,{png}"/><image href="data:image/svg+xml;base64,{inner}"/></svg>"##
-        );
-        assert_eq!(svg_text(&svg).unwrap(), svg);
-        let checked = check(PictureKind::Svg, svg.into_bytes()).unwrap();
-        assert_eq!(checked.pixels, 200);
-    }
-
-    #[test]
-    fn links_out_of_an_svg_are_emptied() {
-        for link in [
-            "/tmp/a.png",
-            "a.png",
-            "../a.png",
-            "file:///tmp/a.png",
-            "https://example.com/a.png",
-            r"\\computer\share\a.png",
-            "#",
-            "#/../a.png",
-            r"#\..\a.png",
-            "&#x2f;tmp/a.png",
-            "data:image/png;base64,AAAA",
-        ] {
-            for name in ["href", "xlink:href"] {
-                let with = |link: &str| {
-                    format!(
-                        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image {name}="{link}"/></svg>"#
-                    )
-                };
-                assert_eq!(svg_text(&with(link)).unwrap(), with(""), "{link}");
-            }
-        }
-    }
-
-    #[test]
-    fn links_made_of_entities_are_emptied_or_the_svg_refused() {
-        for (entity, body) in [
-            ("/tmp/a.png", r#"<image href="&e;"/>"#),
-            ("<image href='/tmp/a.png'/>", "&e;&e;"),
-            ("a.png", r#"<image href="/tmp/&e;"/><image href="&e;"/>"#),
-        ] {
-            let svg = format!(
-                r#"<!DOCTYPE svg [<!ENTITY e "{entity}">]><svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#
-            );
-            if let Ok(kept) = svg_text(&svg) {
-                let doc = roxmltree::Document::parse_with_options(
-                    &kept,
-                    roxmltree::ParsingOptions {
-                        allow_dtd: true,
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-                for node in doc.descendants() {
-                    assert_eq!(node.attribute("href").unwrap_or_default(), "", "{kept}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn an_svg_that_needs_too_much_is_refused() {
-        let nested = |side: &str, levels: usize| {
-            format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}">{}{}</svg>"#,
-                "<g>".repeat(levels),
-                "</g>".repeat(levels)
-            )
-        };
-        assert!(svg_text(&nested("1000", 200)).is_ok());
-        assert!(svg_text(&nested("1e9", 2)).is_ok());
-        assert!(svg_text(&nested("1e9", 20)).is_err());
-        assert!(svg_text(&nested("999cm", 20)).is_err());
-        assert!(svg_text(&nested("a lot", 20)).is_err());
-        // Packed ones aren't text.
-        assert!(check(PictureKind::Svg, vec![0x1f, 0x8b, 8, 0]).is_err());
-    }
-
-    #[test]
-    fn sizes_are_read_as_they_are_drawn() {
-        for (attributes, size) in [
-            (r#"width="20" height="10px""#, (20., 10.)),
-            (r#"viewBox="0 0 30,40""#, (30., 40.)),
-            (r#"viewBox="0 0 30 40" width="50%""#, (15., 40.)),
-            (r#"width="1in" height="2em""#, (96., 32.)),
-            ("", (100., 100.)),
-            (r#"width="-4" height="NaN""#, (SVG_SIDE, SVG_SIDE)),
-        ] {
-            let text = format!("<svg {attributes}/>");
-            let doc = roxmltree::Document::parse(&text).unwrap();
-            assert_eq!(svg_size(doc.root_element()), size, "{attributes}");
+    fn a_webp_that_moves_leaves_nothing_behind() {
+        let bytes = webp_of(&[0, 2, 4]);
+        assert_eq!(check(PictureKind::Webp, &bytes, MOST).unwrap(), 48);
+        let shown: Vec<String> = decode(PictureKind::Webp, &bytes, MOST)
+            .unwrap()
+            .iter()
+            .map(|frame| {
+                let row = frame.buffer().rows().next().unwrap();
+                row.map(|pixel| if pixel[3] == 0 { '.' } else { '#' })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(shown, ["##......", "..##....", "....##.."]);
+        for end in 0..bytes.len() {
+            let _ = decode(PictureKind::Webp, &bytes[..end], MOST);
         }
     }
 

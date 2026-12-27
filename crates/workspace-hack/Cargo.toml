@@ -64,6 +64,7 @@ serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 simd-adler32 = { version = "0.3" }
 slab = { version = "0.4" }
+slotmap = { version = "1" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
 stable_deref_trait = { version = "1" }
 subtle = { version = "2" }
@@ -73,6 +74,7 @@ toml_datetime = { version = "1", features = ["serde"] }
 toml_edit = { version = "0.25" }
 toml_writer = { version = "1" }
 tracing-core = { version = "0.1" }
+ttf-parser = { version = "0.25", features = ["no-std-float"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 winnow = { version = "0.7" }

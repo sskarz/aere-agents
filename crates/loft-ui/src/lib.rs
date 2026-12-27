@@ -48,6 +48,7 @@ pub mod settings;
 mod shell_highlight;
 mod spinner;
 pub mod store;
+mod text;
 pub mod theme;
 pub mod themes;
 mod thread_ref;

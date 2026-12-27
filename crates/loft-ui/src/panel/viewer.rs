@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::input::Rope;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, Focusable as _, FontWeight,
@@ -1012,12 +1012,7 @@ impl Render for FileViewer {
                         .relative()
                         .child(
                             div().absolute().inset_0().px_6().py_4().child(
-                                TextView::new(preview)
-                                    // A repository's Markdown: its links are
-                                    // its author's, not the user's.
-                                    .on_link_click(|url, _, _, cx| {
-                                        crate::file_links::open_outside(url, cx)
-                                    })
+                                crate::text::view(preview)
                                     .selectable(true)
                                     .scrollable(true)
                                     .size_full(),

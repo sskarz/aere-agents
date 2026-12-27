@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The main window: an integrated sidebar (search, projects → threads,
 //! status), a breadcrumb header, the conversation timeline and a floating
 //! composer.
@@ -9044,7 +9045,6 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::dialog::{DialogClose, DialogFooter};
-    use gpui_kit::component::text::TextView;
     let lines = text.lines().count();
     let size = human_bytes(text.len());
     let body = crate::items::plain_markdown(&text);
@@ -9065,7 +9065,7 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
                     .bg(p.muted)
                     .font_family(p.mono.clone())
                     .text_sm()
-                    .child(TextView::markdown("pasted-text", body.clone()).selectable(true)),
+                    .child(crate::text::markdown("pasted-text", body.clone()).selectable(true)),
             )
             .footer(
                 DialogFooter::new().child(

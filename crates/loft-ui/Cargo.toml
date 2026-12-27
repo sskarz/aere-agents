@@ -18,7 +18,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Image dimensions from file headers (reply images keep their proportions).
 imagesize = "0.14"
 # Pictures of the daemon's browser pages (JPEG), decoded for GPUI.
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+base64.workspace = true
 # The web access pairing link as a QR code, for a phone's camera.
 qrcode = { version = "0.14", default-features = false }
 loft-protocol.workspace = true

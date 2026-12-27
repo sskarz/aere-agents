@@ -489,14 +489,16 @@ mod imp {
                                 name
                             };
                             let image = image_format(&name, &file.bytes.0)
-.and_then(|format| crate::pictures::SafeImage::new(format, file.bytes.0));
-match image {
-Some(image) => {
-let len = image.bytes().len();
-let ratio = blob_ratio(image.bytes());
-Picture::Ready(image, len, ratio)
-}
-None => Picture::Missing,
+                                .and_then(|format| {
+                                    crate::pictures::SafeImage::new(format, file.bytes.0)
+                                });
+                            match image {
+                                Some(image) => {
+                                    let len = image.bytes().len();
+                                    let ratio = blob_ratio(image.bytes());
+                                    Picture::Ready(image, len, ratio)
+                                }
+                                None => Picture::Missing,
                             }
                         }
                     }
@@ -912,14 +914,16 @@ mod imp {
                             name
                         };
                         let image = image_format(&name, &file.bytes.0)
-.and_then(|format| crate::pictures::SafeImage::new(format, file.bytes.0));
-match image {
-Some(image) => {
-let len = image.bytes().len();
-let ratio = blob_ratio(image.bytes());
-Picture::Ready(image, len, ratio)
-}
-None => Picture::Missing,
+                                .and_then(|format| {
+                                    crate::pictures::SafeImage::new(format, file.bytes.0)
+                                });
+                            match image {
+                                Some(image) => {
+                                    let len = image.bytes().len();
+                                    let ratio = blob_ratio(image.bytes());
+                                    Picture::Ready(image, len, ratio)
+                                }
+                                None => Picture::Missing,
                         }
                     }
                 }

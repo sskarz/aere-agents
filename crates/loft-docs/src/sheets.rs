@@ -330,7 +330,8 @@ impl<'a> Grid<'a> {
             r.resize(width, Cell::Empty);
         }
         Sheet {
-            name,
+            // Excel takes 31 letters.
+            name: name.chars().take(100).collect(),
             rows,
             total_rows: self.total_rows,
             total_cols: self.total_cols,

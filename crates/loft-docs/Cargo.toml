@@ -19,8 +19,6 @@ hayro-jbig2.workspace = true
 # Looking pictures over before they are drawn (pictures.rs), with what GPUI
 # decodes them with: the same versions, so nothing is built twice.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
-roxmltree = "0.21"
-data-url = "0.3"
 # What was read goes from the process that reads to the app (aere-reader).
 serde.workspace = true
 serde_bytes = "0.11"

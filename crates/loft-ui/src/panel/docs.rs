@@ -16,9 +16,10 @@ use crate::pictures::SafeImage;
 use crate::spinner::Spinner;
 use crate::theme::Palette;
 use aere_reader::{Opened, Pdf};
+use anyhow::Context as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Entity,
@@ -160,6 +161,8 @@ struct PageSlot {
     image: Option<(Arc<RenderImage>, u32)>,
     /// The width a picture is being drawn for right now.
     drawing: Option<u32>,
+    /// Why it can't be drawn.
+    failed: Option<SharedString>,
     /// When the page was last on screen, counted in looks.
     seen: u64,
     bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -332,7 +335,7 @@ impl DocPreview {
         // Parse off the main thread; big workbooks take a moment.
         let task = cx
             .background_executor()
-            .spawn(async move { aere_reader::open(kind, &ext, bytes) });
+            .spawn(async move { aere_reader::open(kind, &ext, bytes).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -452,15 +455,14 @@ impl DocPreview {
         by_page.sort_by_key(|(page, _)| *page);
         let doc = doc.clone();
         Some(cx.background_executor().spawn(async move {
-            by_page
-                .into_iter()
-                .filter_map(|(page, pins)| {
-                    let png = doc
-                        .render_marked_png(page, NOTE_PICTURE_WIDTH, &pins)
-                        .ok()?;
-                    Some((page + 1, png))
-                })
-                .collect()
+            let mut pictures = Vec::new();
+            for (page, pins) in by_page {
+                let png = doc.render_marked_png(page, NOTE_PICTURE_WIDTH, &pins);
+                if let Ok(png) = png.await {
+                    pictures.push((page + 1, png));
+                }
+            }
+            pictures
         }))
     }
 
@@ -1072,19 +1074,30 @@ impl DocPreview {
             find.reading = true;
         }
         let doc = doc.clone();
-        let read = cx.background_executor().spawn(async move {
-            missing
-                .into_iter()
-                .map(|i| (i, doc.page_text(i).unwrap_or_default()))
-                .collect::<Vec<_>>()
-        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let texts = read.await;
+            // Some at a time: a view that is closed needs no more of them.
+            for some in missing.chunks(8) {
+                let (doc, some) = (doc.clone(), some.to_vec());
+                let read = cx.background_executor().spawn(async move {
+                    let mut texts = Vec::new();
+                    for page in some {
+                        texts.push((page, doc.page_text(page).await.unwrap_or_default()));
+                    }
+                    texts
+                });
+                let texts = read.await;
+                if this
+                    .update(cx, |this, cx| this.take_text(texts, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 if let Some(find) = &mut this.find {
                     find.reading = false;
                 }
-                this.take_text(texts, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -1285,7 +1298,7 @@ impl DocPreview {
             let doc = doc.clone();
             let read = cx
                 .background_executor()
-                .spawn(async move { doc.page_text(ix).unwrap_or_default() });
+                .spawn(async move { doc.page_text(ix).await.unwrap_or_default() });
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 let text = read.await;
                 let _ = this.update(cx, |this, cx| {
@@ -1294,7 +1307,8 @@ impl DocPreview {
             })
             .detach();
         }
-        if slot.drawing.is_some() || width == 0 {
+        // A page that couldn't be drawn isn't tried again.
+        if slot.drawing.is_some() || slot.failed.is_some() || width == 0 {
             return;
         }
         // A picture drawn for nearly this width is stretched the little that
@@ -1308,13 +1322,10 @@ impl DocPreview {
         slot.drawing = Some(width);
         let doc = doc.clone();
         let drawn = cx.background_executor().spawn(async move {
-            let page = doc.render(ix, width as f32 / page_w).ok()?;
-            let mut pixels = image::RgbaImage::from_raw(page.width, page.height, page.rgba)?;
-            // GPUI paints BGRA.
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-            Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+            let page = doc.render(ix, width as f32 / page_w).await?;
+            let pixels = image::RgbaImage::from_raw(page.width, page.height, page.rgba)
+                .context("this page can't be shown")?;
+            anyhow::Ok(crate::pictures::rendered(vec![image::Frame::new(pixels)]))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let image = drawn.await;
@@ -1324,10 +1335,13 @@ impl DocPreview {
                 };
                 if let Some(slot) = pages.get_mut(ix) {
                     slot.drawing = None;
-                    if let Some(image) = image
-                        && let Some((old, _)) = slot.image.replace((image, width))
-                    {
-                        cx.drop_image(old, None);
+                    match image {
+                        Ok(image) => {
+                            if let Some((old, _)) = slot.image.replace((image, width)) {
+                                cx.drop_image(old, None);
+                            }
+                        }
+                        Err(err) => slot.failed = Some(format!("{err:#}").into()),
                     }
                 }
                 // Keep the pages looked at most recently; let the rest go.
@@ -1665,9 +1679,9 @@ impl DocPreview {
         let info = format!(
             "{total_rows} rows × {total_cols} columns{}",
             if truncated {
-                " (showing the first 10,000 × 200)"
+                format!(" (showing the first {rows} × {cols})")
             } else {
-                ""
+                String::new()
             }
         );
         let header = grid_row(None, (0..cols).map(column_name).collect(), p, true, None);
@@ -1775,6 +1789,8 @@ fn column_name(mut ix: usize) -> String {
 fn cell_text(c: &Cell) -> String {
     match c {
         Cell::Empty => String::new(),
+        // More than a cell shows.
+        Cell::Text(text) => text.chars().take(500).collect(),
         other => other.to_string(),
     }
 }
@@ -2059,7 +2075,7 @@ impl Render for DocPreview {
                             .border_color(p.border)
                             .bg(p.elevated)
                             .shadow_sm()
-                            .child(TextView::new(md).image_source(resolver(images.clone()))),
+                            .child(crate::text::view(md).image_source(resolver(images.clone()))),
                     ),
                 )
                 .into_any_element(),
@@ -2150,7 +2166,9 @@ impl Render for DocPreview {
                                 d.child(div().text_xl().font_weight(FontWeight::BOLD).child(t))
                             })
                             .when_some(md.as_ref(), |d, md| {
-                                d.child(TextView::new(md).image_source(resolver(images.clone())))
+                                d.child(
+                                    crate::text::view(md).image_source(resolver(images.clone())),
+                                )
                             }),
                     };
                     list = list.child(
@@ -2247,6 +2265,22 @@ impl Render for DocPreview {
                         .when_some(slot.image.as_ref(), |d, (image, _)| {
                             d.child(img(image.clone()).absolute().top_0().left_0().size_full())
                         })
+                        .when_some(
+                            slot.failed.clone().filter(|_| slot.image.is_none()),
+                            |d, why| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .text_color(gpui_kit::black().opacity(0.5))
+                                        .child(why),
+                                )
+                            },
+                        )
                         .child(sensor);
                     // What a note is about, outlined, with its pin on the top
                     // right corner; a point has only the pin, its tip on it.

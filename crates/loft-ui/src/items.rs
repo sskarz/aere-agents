@@ -701,7 +701,7 @@ fn render_item_spaced(
                             .text_sm()
                             .text_color(p.muted_foreground)
                             .child(
-                                TextView::markdown(
+                                crate::text::markdown(
                                     SharedString::from(format!("context-md-{}", item.id)),
                                     text.clone(),
                                 )
@@ -849,7 +849,7 @@ fn render_item_spaced(
                             })
                             .child(
                                 div().text_sm().text_color(p.muted_foreground).child(
-                                    TextView::markdown(
+                                    crate::text::markdown(
                                         SharedString::from(format!("handoff-md-{}", item.id)),
                                         text.clone(),
                                     )
@@ -970,8 +970,8 @@ fn render_item_spaced(
                     // Its own document once find in the conversation has
                     // looked in it (to highlight what it found).
                     let view = match state.markdown.get(&item.id) {
-                        Some(md) => TextView::new(md),
-                        None => TextView::markdown(
+                        Some(md) => crate::text::view(md),
+                        None => crate::text::markdown(
                             SharedString::from(format!("user-md-{}", item.id)),
                             sized_images(&user_markdown(text)).into_owned(),
                         )
@@ -1068,10 +1068,12 @@ fn render_item_spaced(
                 .unwrap_or_default();
             let thread_id = state.model.as_ref().map(|m| m.thread.id.clone());
             match state.markdown.get(&item.id) {
-                Some(md) => reply_text_view(TextView::new(md).stream_fade(true), cwd, thread_id)
-                    .into_any_element(),
+                Some(md) => {
+                    reply_text_view(crate::text::view(md).stream_fade(true), cwd, thread_id)
+                        .into_any_element()
+                }
                 None => reply_text_view(
-                    TextView::markdown(
+                    crate::text::markdown(
                         SharedString::from(format!("md-{}", item.id)),
                         sized_images(text).into_owned(),
                     ),
