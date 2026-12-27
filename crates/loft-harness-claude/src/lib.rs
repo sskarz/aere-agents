@@ -5,7 +5,7 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
+use loft_harness::process::{Asked, Lines, MAX_LINE, StderrTail, configure_group, stop_child};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
@@ -13,7 +13,7 @@ use loft_protocol::HarnessId;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator, permission_mode_arg};
 
@@ -160,7 +160,7 @@ async fn run(
         String,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     > = std::collections::HashMap::new();
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = Lines::new(stdout, MAX_LINE);
 
     let init = t.initialize();
     let cost = t.ask_cost_so_far();
@@ -174,7 +174,11 @@ async fn run(
             line = lines.next_line() => {
                 let line = match line {
                     Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => return RunEnd::Eof,
+                    Ok(None) => return RunEnd::Eof,
+                    Err(err) => {
+                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
+                        return RunEnd::Eof;
+                    }
                 };
                 if line.trim().is_empty() {
                     continue;

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Live Antigravity subagent tracking from local session transcripts.
 //!
 //! `agy acp` emits `tool_call` + immediate `tool_call_update(completed)` for
@@ -174,10 +175,15 @@ impl LineTailer {
             return Vec::new();
         }
         let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        let limit = loft_harness::process::MAX_LINE;
+        if file.take(limit as u64).read_to_end(&mut buf).is_err() || buf.is_empty() {
             return Vec::new();
         }
         let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            // Too long to be an entry: go on after it.
+            if buf.len() == limit {
+                self.offset += limit as u64;
+            }
             return Vec::new();
         };
         self.offset += (last_nl + 1) as u64;

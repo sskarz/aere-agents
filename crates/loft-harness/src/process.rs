@@ -298,6 +298,63 @@ pub async fn stop_child(child: &mut Child, grace: Duration, term_grace: Duration
     let _ = child.kill().await;
 }
 
+/// The longest line an agent may print. Pictures come in its lines.
+pub const MAX_LINE: usize = 64 * 1024 * 1024;
+
+/// A program's output, line by line, none longer than told: whoever prints
+/// without end doesn't fill the engine's memory.
+pub struct Lines<R> {
+    from: BufReader<R>,
+    line: Vec<u8>,
+    longest: usize,
+}
+
+impl<R: AsyncRead + Unpin> Lines<R> {
+    pub fn new(from: R, longest: usize) -> Self {
+        Self {
+            from: BufReader::new(from),
+            line: Vec::new(),
+            longest,
+        }
+    }
+
+    /// The next line without its end, `None` after the last. An error of
+    /// kind `InvalidData` when it isn't text or is too long: what came of it
+    /// is gone, and the next call goes on after that.
+    ///
+    /// Nothing is lost when this is dropped before it is done (`select!`).
+    pub async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            let more = self.from.fill_buf().await?;
+            let end = more.iter().position(|b| *b == b'\n');
+            let part = &more[..end.unwrap_or(more.len())];
+            let (used, last) = (part.len() + usize::from(end.is_some()), more.is_empty());
+            let fits = self.line.len() + part.len() <= self.longest;
+            if fits {
+                self.line.extend_from_slice(part);
+            }
+            self.from.consume(used);
+            if !fits {
+                self.line = Vec::new();
+                let long = format!("a line longer than {} bytes", self.longest);
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, long));
+            }
+            if last && self.line.is_empty() {
+                return Ok(None);
+            }
+            if last || end.is_some() {
+                let mut line = std::mem::take(&mut self.line);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return String::from_utf8(line)
+                    .map(Some)
+                    .map_err(|_| std::io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+}
+
 /// Bounded tail of a child's stderr.
 #[derive(Clone, Default)]
 pub struct StderrTail {
@@ -306,13 +363,20 @@ pub struct StderrTail {
 
 impl StderrTail {
     const MAX_LINES: usize = 60;
+    const MAX_LINE: usize = 64 * 1024;
 
     /// Drain `stream` into the tail (and tracing) until EOF.
     pub fn collect<R: AsyncRead + Unpin + Send + 'static>(&self, stream: R, label: String) {
         let lines = self.lines.clone();
         tokio::spawn(async move {
-            let mut reader = BufReader::new(stream).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let mut reader = Lines::new(stream, Self::MAX_LINE);
+            loop {
+                let line = match reader.next_line().await {
+                    Ok(Some(line)) => line,
+                    // Its end may still say something.
+                    Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
+                    Ok(None) | Err(_) => break,
+                };
                 tracing::debug!(target: "harness.stderr", %label, "{line}");
                 let mut buf = lines.lock().unwrap_or_else(|e| e.into_inner());
                 if buf.len() == Self::MAX_LINES {
@@ -326,6 +390,54 @@ impl StderrTail {
     pub fn snapshot(&self) -> String {
         let buf = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         buf.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt as _;
+
+    async fn all(text: &[u8], longest: usize) -> Vec<Result<String, std::io::ErrorKind>> {
+        let mut lines = Lines::new(text, longest);
+        let mut all = Vec::new();
+        while let Some(line) = lines.next_line().await.map_err(|e| e.kind()).transpose() {
+            all.push(line);
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn lines_come_as_they_are_and_none_too_long() {
+        let line = |s: &str| Ok(s.to_owned());
+        let wrong = || Err(std::io::ErrorKind::InvalidData);
+        assert_eq!(all(b"", 4).await, []);
+        assert_eq!(
+            all(b"one\r\n\n\xc3\xa9\nlast", 4).await,
+            [line("one"), line(""), line("\u{e9}"), line("last")]
+        );
+        assert_eq!(all(b"four\n", 4).await, [line("four")]);
+        assert_eq!(all(b"fives\nok\n", 4).await, [wrong(), line("ok")]);
+        assert_eq!(all(b"\xff\nok\n", 4).await, [wrong(), line("ok")]);
+        // Longer than one read: it is given up on, not read to its end.
+        let mut endless = Lines::new(tokio::io::repeat(b'x'), 100_000);
+        assert!(endless.next_line().await.is_err());
+        assert!(endless.line.is_empty());
+    }
+
+    #[tokio::test]
+    async fn half_a_line_is_kept_while_something_else_happens() {
+        let (mut program, ours) = tokio::io::duplex(64);
+        let mut lines = Lines::new(ours, 100);
+        program.write_all(b"half").await.unwrap();
+        tokio::select! {
+            biased;
+            line = lines.next_line() => panic!("{line:?}"),
+            () = std::future::ready(()) => {}
+        }
+        program.write_all(b" and half\n").await.unwrap();
+        let line = lines.next_line().await.unwrap().unwrap();
+        assert_eq!(line, "half and half");
     }
 }
 

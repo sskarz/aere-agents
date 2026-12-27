@@ -12,7 +12,7 @@ mod subagents;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
+use loft_harness::process::{Asked, Lines, MAX_LINE, StderrTail, configure_group, stop_child};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
 
@@ -845,7 +845,7 @@ async fn run(
     mut subagent_watcher: Option<subagents::SubagentWatcher>,
 ) -> RunEnd {
     let events = ends.events.clone();
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = Lines::new(stdout, MAX_LINE);
     let init = t.initialize();
     if write_json(&mut stdin, &init, &t).await.is_err() {
         return RunEnd::Eof;
@@ -860,7 +860,11 @@ async fn run(
             line = lines.next_line() => {
                 let line = match line {
                     Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => return RunEnd::Eof,
+                    Ok(None) => return RunEnd::Eof,
+                    Err(err) => {
+                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
+                        return RunEnd::Eof;
+                    }
                 };
                 if line.trim().is_empty() {
                     continue;
