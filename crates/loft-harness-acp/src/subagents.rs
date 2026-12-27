@@ -81,6 +81,8 @@ struct LineTailer {
     paths: Vec<PathBuf>,
     chosen: Option<PathBuf>,
     offset: u64,
+    /// The most read at a time, and the longest entry.
+    at_once: usize,
 }
 
 impl LineTailer {
@@ -89,6 +91,7 @@ impl LineTailer {
             paths,
             chosen: None,
             offset: 0,
+            at_once: 64 * 1024 * 1024,
         }
     }
 
@@ -175,7 +178,7 @@ impl LineTailer {
             return Vec::new();
         }
         let mut buf = Vec::new();
-        let limit = loft_harness::process::MAX_LINE;
+        let limit = self.at_once;
         if file.take(limit as u64).read_to_end(&mut buf).is_err() || buf.is_empty() {
             return Vec::new();
         }
@@ -1034,6 +1037,21 @@ fn one_line(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn an_entry_that_is_too_long_is_passed_over() {
+        let dir = temp_brain("long");
+        let path = dir.join("log.jsonl");
+        let long = Value::from("x".repeat(250));
+        for entry in [&Value::from(1), &long, &Value::from(2)] {
+            append_line(&path, entry);
+        }
+        let mut tailer = LineTailer::new(vec![path.clone()]);
+        tailer.at_once = 100;
+        let read: Vec<Value> = (0..10).flat_map(|_| tailer.read_entries()).collect();
+        assert_eq!(read, [Value::from(1), Value::from(2)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn append_line(path: &Path, value: &Value) {
         if let Some(parent) = path.parent() {

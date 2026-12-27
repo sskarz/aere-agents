@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 
 /// Configure `cmd` to start a new process group and die with its handle.
@@ -133,19 +133,28 @@ pub fn end_groups() {
     }
 }
 
-/// What a command prints, or `None` when it takes longer than `limit`: then
+/// What a command prints last ([`MAX_KEPT`]), or `None` when it takes longer than `limit`: then
 /// it ends with all it started.
 pub async fn output_within(
     cmd: &mut Command,
     limit: Duration,
 ) -> std::io::Result<Option<std::process::Output>> {
     configure_group(cmd);
-    let child = cmd
+    let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
     let pid = child.id();
-    let mut output = std::pin::pin!(child.wait_with_output());
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let mut output = std::pin::pin!(async move {
+        let (stdout, stderr, status) =
+            tokio::try_join!(end_of(stdout), end_of(stderr), child.wait())?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    });
     // After `output`, so dropped before it: while the program still has its
     // number.
     let group = pid.map(Group::of);
@@ -156,6 +165,22 @@ pub async fn output_within(
         group.leave();
     }
     output.map(Some)
+}
+
+/// How much of the end of a command's output is kept.
+const MAX_KEPT: usize = 1024 * 1024;
+
+async fn end_of(from: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut kept = Vec::new();
+    if let Some(mut from) = from {
+        while from.read_buf(&mut kept).await? > 0 {
+            if kept.len() > 2 * MAX_KEPT {
+                kept.drain(..kept.len() - MAX_KEPT);
+            }
+        }
+    }
+    kept.drain(..kept.len().saturating_sub(MAX_KEPT));
+    Ok(kept)
 }
 
 /// A program started to be asked something, off the async runtime: dropped,
@@ -298,8 +323,46 @@ pub async fn stop_child(child: &mut Child, grace: Duration, term_grace: Duration
     let _ = child.kill().await;
 }
 
-/// The longest line an agent may print. Pictures come in its lines.
-pub const MAX_LINE: usize = 64 * 1024 * 1024;
+/// The longest line an agent may print. Pictures come in its lines, and a
+/// whole conversation when one is opened again.
+pub const MAX_LINE: usize = 256 * 1024 * 1024;
+
+/// The lines a program that is asked something prints, until one is too
+/// long ([`MAX_LINE`]) or no text.
+pub fn text_lines(from: impl std::io::Read) -> impl Iterator<Item = String> {
+    use std::io::{BufRead as _, Read as _};
+    let mut from = std::io::BufReader::new(from);
+    std::iter::from_fn(move || {
+        let mut line = String::new();
+        let read = from
+            .by_ref()
+            .take(MAX_LINE as u64)
+            .read_line(&mut line)
+            .ok()?;
+        let whole = line.ends_with('\n') || read < MAX_LINE;
+        line.truncate(line.trim_end_matches(['\r', '\n']).len());
+        (read > 0 && whole).then_some(line)
+    })
+}
+
+/// What such a program answers, in JSON, a line each. Read on a thread, so
+/// one that is stuck can't hang whoever waits for it past their time, and
+/// only a few at a time.
+pub fn answers(
+    from: impl std::io::Read + Send + 'static,
+) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(4);
+    std::thread::spawn(move || {
+        for line in text_lines(from) {
+            if let Ok(answer) = serde_json::from_str(&line)
+                && tx.send(answer).is_err()
+            {
+                break;
+            }
+        }
+    });
+    rx
+}
 
 /// A program's output, line by line, none longer than told: whoever prints
 /// without end doesn't fill the engine's memory.
@@ -423,6 +486,37 @@ mod line_tests {
         let mut endless = Lines::new(tokio::io::repeat(b'x'), 100_000);
         assert!(endless.next_line().await.is_err());
         assert!(endless.line.is_empty());
+    }
+
+    #[test]
+    fn a_program_that_is_asked_answers_in_json() {
+        let said = b"hello\n{\"id\":1}\r\n\n[2]\n3".as_slice();
+        let all: Vec<_> = answers(said).iter().map(|v| v.to_string()).collect();
+        assert_eq!(all, [r#"{"id":1}"#, "[2]", "3"]);
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_long_output_is_kept() {
+        let long = [vec![b'x'; 5 * MAX_KEPT], b"the end".to_vec()].concat();
+        let kept = end_of(Some(long.as_slice())).await.unwrap();
+        assert_eq!(kept.len(), MAX_KEPT);
+        assert!(kept.ends_with(b"xthe end"));
+        assert_eq!(end_of(Some(b"short".as_slice())).await.unwrap(), b"short");
+    }
+
+    #[tokio::test]
+    async fn what_a_program_complains_last_is_kept() {
+        let tail = StderrTail::default();
+        let long = [
+            vec![b'x'; 2 * StderrTail::MAX_LINE],
+            b"\n\xff\nlast\n".to_vec(),
+        ]
+        .concat();
+        tail.collect(std::io::Cursor::new(long), "test".into());
+        while tail.snapshot().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(tail.snapshot().ends_with("last"));
     }
 
     #[tokio::test]

@@ -6,7 +6,9 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, Lines, MAX_LINE, StderrTail, configure_group, stop_child};
+use loft_harness::process::{
+    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
+};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
@@ -134,7 +136,7 @@ impl Harness for CodexHarness {
                 }
                 RunEnd::Eof => {
                     let status = child.wait().await.ok();
-                    let _ = events.send(HarnessEvent::Exited {
+                    events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
                         stderr_tail: tail.snapshot(),
                     });
@@ -168,7 +170,7 @@ async fn run(
     }
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
                     Ok(None) => return RunEnd::Eof,
@@ -183,6 +185,7 @@ async fn run(
                 if dispatch(&events, &mut stdin, &mut waiting, t.on_line(&line)).await.is_err() {
                     return RunEnd::Eof;
                 }
+                events.end_of_line(line.len());
             }
             cmd = ends.commands.recv() => {
                 let outs = match cmd {
@@ -229,7 +232,7 @@ async fn run(
 }
 
 async fn dispatch(
-    events: &tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
+    events: &loft_harness::events::EventSender,
     stdin: &mut ChildStdin,
     waiting: &mut std::collections::HashMap<
         u64,
@@ -240,7 +243,7 @@ async fn dispatch(
     for out in outs {
         match out {
             Out::Event(e) => {
-                let _ = events.send(e);
+                events.send(e);
             }
             Out::Send(v) => write_json(stdin, &v).await?,
             Out::Reply { query, result } => {
@@ -276,7 +279,7 @@ fn app_server_call(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
         .env_clear()
@@ -289,19 +292,7 @@ fn app_server_call(
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let wait_for = |id: u64| -> Result<serde_json::Value> {
         loop {
@@ -344,7 +335,7 @@ fn probe_plan_limits(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
         .env_clear()
@@ -356,19 +347,7 @@ fn probe_plan_limits(
         Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let recv = || -> Result<serde_json::Value> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());

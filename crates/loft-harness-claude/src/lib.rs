@@ -5,7 +5,9 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, Lines, MAX_LINE, StderrTail, configure_group, stop_child};
+use loft_harness::process::{
+    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
+};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
@@ -131,7 +133,7 @@ impl Harness for ClaudeHarness {
                 RunEnd::Eof => {
                     let status = child.wait().await.ok();
                     tracing::info!(?status, "claude session exited");
-                    let _ = events.send(HarnessEvent::Exited {
+                    events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
                         stderr_tail: tail.snapshot(),
                     });
@@ -171,7 +173,7 @@ async fn run(
 
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
                     Ok(None) => return RunEnd::Eof,
@@ -186,6 +188,7 @@ async fn run(
                 if dispatch(&events, &mut stdin, &mut waiting, t.on_line(&line)).await.is_err() {
                     return RunEnd::Eof;
                 }
+                events.end_of_line(line.len());
             }
             cmd = ends.commands.recv() => {
                 let outs = match cmd {
@@ -237,7 +240,7 @@ async fn run(
 }
 
 async fn dispatch(
-    events: &tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
+    events: &loft_harness::events::EventSender,
     stdin: &mut ChildStdin,
     waiting: &mut std::collections::HashMap<
         String,
@@ -248,7 +251,7 @@ async fn dispatch(
     for out in outs {
         match out {
             Out::Event(e) => {
-                let _ = events.send(e);
+                events.send(e);
             }
             Out::Send(v) => write_json(stdin, &v).await?,
             Out::Reply { request_id, result } => {
@@ -481,24 +484,12 @@ fn probe_plan_limits(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
     let mut child = spawn_probe(binary, env, &cwd, &["--disable-slash-commands"])?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let result = (|| {
         let mut t = Translator::new();
         let init = t.initialize();
@@ -549,23 +540,11 @@ fn probe_initialize(
     env: &std::collections::HashMap<String, String>,
     cwd: &std::path::Path,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let mut child = spawn_probe(binary, env, cwd, &[])?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let result = (|| {
         let init = Translator::new().initialize();
         writeln!(stdin, "{init}")?;

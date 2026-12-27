@@ -5,6 +5,7 @@
 //! [`SessionCommand`]s and receives canonical [`HarnessEvent`]s. Adapters
 //! (Claude, Codex, ACP, fake) translate their native protocol into these.
 
+pub mod events;
 pub mod fake;
 pub mod process;
 
@@ -294,7 +295,7 @@ pub enum HarnessEvent {
 
 pub struct SessionHandle {
     pub commands: mpsc::UnboundedSender<SessionCommand>,
-    pub events: mpsc::UnboundedReceiver<HarnessEvent>,
+    pub events: events::Events,
     /// OS pid of the agent process (process-group leader), if any.
     pub pid: Option<u32>,
 }
@@ -304,7 +305,7 @@ impl SessionHandle {
     /// the handle.
     pub fn pair() -> (SessionHandle, SessionEnds) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = events::pair();
         (
             SessionHandle {
                 commands: cmd_tx,
@@ -322,12 +323,12 @@ impl SessionHandle {
 /// The adapter side of a session.
 pub struct SessionEnds {
     pub commands: mpsc::UnboundedReceiver<SessionCommand>,
-    pub events: mpsc::UnboundedSender<HarnessEvent>,
+    pub events: events::EventSender,
 }
 
 impl SessionEnds {
     pub fn emit(&self, event: HarnessEvent) {
-        let _ = self.events.send(event);
+        self.events.send(event);
     }
 }
 
