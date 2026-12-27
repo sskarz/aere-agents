@@ -485,7 +485,7 @@ fn with_nested_fences(markdown: &str) -> String {
             in_list = has_list_mark(line);
         }
         let Some((start, mut fence)) =
-            start.and_then(|start| Some((start, Fence::opening(&line[start..], start)?)))
+            start.and_then(|start| Some((start, Fence::opening(line, start)?)))
         else {
             out.push_str(lines[at]);
             at += 1;
@@ -559,11 +559,19 @@ fn fence_start(line: &str, in_list: bool) -> Option<usize> {
     (!is_code).then(|| line.len() - start.len())
 }
 
+/// How far in a line's text begins after `before`: a tab goes on to the next multiple of four.
+fn width(before: &str) -> usize {
+    before.chars().fold(0, |column, char| match char {
+        '\t' => column / 4 * 4 + 4,
+        _ => column + 1,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Level {
     /// How many marks it began with.
     run: usize,
-    /// How far in.
+    /// How far in, as `width` counts.
     column: usize,
     /// Whether others may open in it.
     nests: bool,
@@ -579,9 +587,10 @@ struct Fence {
 }
 
 impl Fence {
-    /// `line` from where its fence could begin, `column` characters in.
-    fn opening(line: &str, column: usize) -> Option<Self> {
-        let line = line.trim();
+    /// The block that `line` opens, whose fence could begin at `start`.
+    fn opening(line: &str, start: usize) -> Option<Self> {
+        let column = width(&line[..start]);
+        let line = line[start..].trim();
         let mark = line
             .chars()
             .next()
@@ -610,7 +619,7 @@ impl Fence {
     /// Reads the block's next line. Whether it closes the block.
     fn closes(&mut self, line: &str) -> bool {
         let marks = after_list_marks(line);
-        let column = line.len() - line[marks..].trim_start().len();
+        let column = width(&line[..line.len() - line[marks..].trim_start().len()]);
         let line = line[marks..].trim();
         let info = line.trim_start_matches(self.mark);
         let run = line.len() - info.len();
@@ -895,6 +904,9 @@ mod tests {
             "1. 2) ```\n  a\n  ```\n\n```\nc\n```\n\n```js\nd\n```\n",
             "    ```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
             "```python\n    ```\n    x\n    ```\n```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
+            "```python\n\t```\n\tx\n\t```\n```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
+            "```python\n  \t```\n```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
+            "-\t```js\n\ta\n       ```\n\n```\nb\n```\n\n```js\nc\n```\n\n# After\n",
             "```text\n- ```\n```\n\n```\nb\n```\n\n# After\n",
             "\t```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
         ] {
