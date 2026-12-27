@@ -54,7 +54,7 @@ A coordinator can ask another project's something, and that one answers from wha
 
 The person's Stop on a coordinator holds: nothing but their own message has it go on. It doesn't stop the coordinator's threads, which each have a Stop of their own.
 
-A card in the coordinator's chat is allowed only if it shows all that is asked for: a shell command, or a tool with nothing to it. Any other says that there is more, and can be denied there or answered in the thread. So does one that offers a yes for good and none for once. An answer from another device counts there as one given in the thread from it.
+A card in the coordinator's chat is allowed only if it shows all that is asked for: a shell command, or a tool with nothing to it. Any other says that there is more, and can be denied there or answered in the thread. So does one that offers a yes for good and none for once.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 

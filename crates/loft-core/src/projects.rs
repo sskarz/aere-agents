@@ -37,6 +37,9 @@ use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
 /// Why a turn that ran when the daemon ended is over.
+/// Nobody stopped such a turn: its message waits in line for the person.
+pub(crate) const HELD: &str =
+    "The message waits for the person: the thread may do more than who wrote it";
 pub(crate) const RESTARTED: &str = "Agentloft daemon restarted during this turn";
 /// How long the message of a turn that was cut off waits before it is begun
 /// again, by how many were in a row. It may be what ends the daemon: so more
@@ -270,9 +273,10 @@ impl Rest {
         match turn.status {
             TurnStatus::Failed => Some(Self::Failed),
             // One that the end of the daemon cut off goes on.
-            TurnStatus::Interrupted if turn.error.as_deref() != Some(RESTARTED) => {
-                Some(Self::Stopped)
-            }
+            TurnStatus::Interrupted => match turn.error.as_deref() {
+                Some(RESTARTED | HELD) => None,
+                _ => Some(Self::Stopped),
+            },
             _ => None,
         }
     }
@@ -1297,6 +1301,7 @@ impl Projects {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
+        crate::InStore::is_not_entered();
         lock(&self.state)
     }
 }
@@ -1704,12 +1709,13 @@ impl Core {
             Some(is_taken)
         });
         if is_taken != Some(true) {
+            let chat = self.coordinator_of(project);
             let is_there = self.with_store(|s| {
                 let is_it = |r: &RuntimeRequest| r.id == *request;
                 Ok(s.requests(thread)?.iter().any(is_it)
-                    || match (self.coordinator_of(project), wire(request.as_str())) {
+                    || match (&chat, wire(request.as_str())) {
                         // One of several that were asked at once.
-                        (Some(chat), Some(id)) => s.items(&chat)?.iter().any(|item| {
+                        (Some(chat), Some(id)) => s.items(chat)?.iter().any(|item| {
                             matches!(&item.body, ItemBody::Card { card, .. } if is_card_of(card, id))
                         }),
                         _ => false,

@@ -2464,8 +2464,9 @@ async fn an_agent_that_was_to_start_again_has_with_the_engine() {
             assert!(d.thread().starts_again);
         }
         if ends_by_itself {
+            // It waits for the threads only so long.
             d.core.shutdown().await;
-            assert!(!d.thread().starts_again);
+            d.until(|t, _| !t.starts_again).await;
         }
         d.restart();
         let now = d.thread();
@@ -2949,4 +2950,228 @@ async fn a_plain_chat_goes_on_in_plain_words() {
         let last = d.sent().pop().unwrap();
         assert!(last.ends_with(&format!("): {CARRY_ON}")), "{last}");
     }
+}
+
+impl Desk {
+    fn queue(&self) -> Vec<(String, bool)> {
+        let queue = self.core.with_store(|s| s.queue(&self.thread)).unwrap();
+        queue.into_iter().map(|m| (m.text, m.is_held)).collect()
+    }
+
+    /// Claude's turn, the `n`th, is ended by its limit.
+    async fn ends_at_limit(&self, n: usize) {
+        let resets_at_ms = Some(reset());
+        self.emit(
+            CLAUDE,
+            HarnessEvent::LimitReached(LimitHit { resets_at_ms }),
+        );
+        self.works_on(&[]);
+        self.ends_as(n, TurnStatus::Failed).await;
+    }
+
+    /// Going on at the reset doesn't work, again and again, until the disk
+    /// has room again.
+    async fn waits_to_go_on(&self) {
+        self.starts_again_after("background and a limit").await;
+        assert_eq!(self.core.resume_due(reset() + 60_000), None);
+        self.is_through().await;
+        self.brings_if(CLAUDE, false);
+        let before = self.life().refused();
+        self.life().ends_after(0);
+        self.works_on(&[]);
+        self.until(|_, _| self.life().refused() > before + 5).await;
+    }
+}
+
+/// A turn that the agent began by itself goes on with what it was told, by
+/// whom it was told.
+#[tokio::test]
+async fn an_agents_own_turn_gets_no_more_rights_at_the_reset() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    assert!(!d.told("background", &by).await.unwrap());
+    d.turns(1).await;
+    d.begins(2).await;
+    d.ends_at_limit(2).await;
+    d.until(|t, _| t.limit.is_some()).await;
+    d.mode(PermissionMode::FullAccess).await;
+    d.sent();
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.until(|t, _| t.limit.is_none()).await;
+    d.is_through().await;
+    assert_eq!(d.queue(), [(CARRY_ON.to_owned(), true)]);
+    assert_eq!(d.sent(), [""; 0]);
+
+    // After the person's own word it is theirs.
+    d.send("three").await;
+    d.turns(3).await;
+    d.begins(4).await;
+    d.ends_at_limit(4).await;
+    d.until(|t, _| t.limit.is_some()).await;
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.turns(5).await;
+    assert!(d.sent().pop().unwrap().ends_with(CARRY_ON));
+}
+
+/// What the next agent isn't to be sent without the person holds up nothing
+/// else.
+#[tokio::test]
+async fn a_held_go_on_holds_nothing_else() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    let shut = d.door.clone().acquire_owned().await.unwrap();
+    d.told("limit", &by).await.unwrap();
+    d.heard("codex: asked from outside").await;
+    d.turns(1).await;
+    d.mode(PermissionMode::FullAccess).await;
+    let full = d.thread();
+    assert!(d.told("two", &full).await.unwrap());
+    drop(shut);
+    d.turns(2).await;
+    d.until(|_, _| !d.core.is_busy()).await;
+    assert_eq!(d.queue(), [(CARRY_ON.to_owned(), true)]);
+    let last = d.sent().pop().unwrap();
+    assert!(
+        last.starts_with("codex (") && last.contains("two"),
+        "{last}"
+    );
+    d.ask(Request::SetThreadResolved {
+        thread_id: d.thread.clone(),
+        resolved: true,
+    })
+    .await
+    .unwrap();
+}
+
+/// The next agent's first message is held behind its card: that agent has the
+/// chat then, and nobody else goes on.
+#[tokio::test]
+async fn a_go_on_held_behind_a_card_is_there_once() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    d.brings(CODEX);
+    d.told("limit", &by).await.unwrap();
+    d.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+        .await;
+    d.mode(PermissionMode::FullAccess).await;
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(2).await;
+    d.until(|_, _| !d.core.is_busy()).await;
+    let now = d.thread();
+    assert_eq!(
+        (now.harness.as_str(), now.limit, now.left),
+        (CODEX, None, None)
+    );
+    assert_eq!(d.queue(), [(CARRY_ON.to_owned(), true)]);
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.is_through().await;
+    d.turns(2).await;
+
+    let queue = d.core.with_store(|s| s.queue(&d.thread)).unwrap();
+    d.sent();
+    d.ask(Request::SendQueued {
+        thread_id: d.thread.clone(),
+        id: queue[0].id,
+    })
+    .await
+    .unwrap();
+    d.turns(3).await;
+    let sent = d.sent();
+    assert!(
+        sent.len() == 1 && sent[0].starts_with("codex (") && sent[0].ends_with(CARRY_ON),
+        "{sent:?}"
+    );
+}
+
+/// Also if it is put away between two agents.
+#[tokio::test]
+async fn a_resolved_thread_given_back_does_not_go_on() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.send("limit").await;
+    d.until(|t, _| t.low.is_some()).await;
+    // Both are in line before the thread looks at the first.
+    let (goes_on, put_away) = tokio::join!(d.hand_off(Some(CODEX)), d.resolve(true));
+    goes_on.unwrap();
+    put_away.unwrap();
+    d.is_through().await;
+    let now = d.thread();
+    assert_eq!((now.harness.as_str(), now.is_resolved()), (CLAUDE, true));
+    assert!(now.limit.is_none_or(|limit| !limit.resume));
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.is_through().await;
+    d.turns(1).await;
+    assert!(d.thread().is_resolved());
+}
+
+/// Whoever the person picks meanwhile isn't told to go on.
+#[tokio::test]
+async fn a_reset_is_not_the_next_agents() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.waits_to_go_on().await;
+    // Both before the next try.
+    d.life().ends_after(usize::MAX);
+    d.pick(CODEX).await;
+    let n = d.core.with_store(|s| s.turns(&d.thread)).unwrap().len();
+    assert_eq!(n, 1);
+    d.sent();
+    // Longer than it would wait.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.is_through().await;
+    assert_eq!(d.sent(), [""; 0]);
+    d.turns(1).await;
+}
+
+/// A Stop that couldn't be written down is none, and the person is told.
+#[tokio::test]
+async fn a_stop_holds_or_fails() {
+    let agents = [(CLAUDE, Some(1.0))];
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.waits_to_go_on().await;
+    let thread_id = d.thread.clone();
+    assert!(d.ask(Request::Interrupt { thread_id }).await.is_err());
+    assert!(d.thread().limit.unwrap().resume);
+    d.life().ends_after(usize::MAX);
+    d.stop().await;
+    assert_eq!(d.thread().limit, None);
+    d.turns(1).await;
+}
+
+/// Nobody stopped a coordinator whose message waits for the person.
+#[tokio::test]
+async fn a_held_message_stops_no_coordinator() {
+    let mut d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    let project = d.thread().project_id;
+    d.thread = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE)
+        .await
+        .id;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    d.brings(CLAUDE);
+    d.told("two", &by).await.unwrap();
+    d.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+        .await;
+    d.mode(PermissionMode::FullAccess).await;
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(1).await;
+    assert_eq!(d.queue().len(), 1);
+    assert!(!d.core.is_stopped_coordinator(&d.thread));
+    let full = d.thread();
+    assert!(!d.told("three", &full).await.unwrap());
+    d.turns(2).await;
 }

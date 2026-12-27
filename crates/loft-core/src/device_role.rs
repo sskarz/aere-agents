@@ -69,6 +69,7 @@ impl Core {
                     .respond(&thread_id, request_id, decision, answer, None, true)
                     .await;
             }
+            // Once `check_device` lets it through.
             Request::PressCard {
                 project_id,
                 thread_id,

@@ -641,7 +641,9 @@ impl Core {
     }
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> CoreResult<T> {
-        f(&mut lock(&self.store)).map_err(internal)
+        let mut store = lock(&self.store);
+        let _in_store = InStore::enter();
+        f(&mut store).map_err(internal)
     }
 
     pub(crate) fn live(&self) -> MutexGuard<'_, HashMap<ItemId, Item>> {
@@ -3389,6 +3391,36 @@ impl Core {
         }
         self.record_process(pid, kind, thread);
         Recorded(self.clone(), pid)
+    }
+}
+
+/// This thread has the store, and takes no lock now that comes before it.
+/// Two threads that took them the other way round would wait for ever, which
+/// happens seldom: debug builds look each time.
+pub(crate) struct InStore;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static IN_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl InStore {
+    fn enter() -> Self {
+        #[cfg(debug_assertions)]
+        IN_STORE.set(true);
+        Self
+    }
+
+    pub(crate) fn is_not_entered() {
+        #[cfg(debug_assertions)]
+        assert!(!IN_STORE.get(), "this lock comes before the store's");
+    }
+}
+
+impl Drop for InStore {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        IN_STORE.set(false);
     }
 }
 

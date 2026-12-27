@@ -1365,6 +1365,7 @@ impl Inbox {
         {
             away.news.remove(at);
             away.count = away.count.saturating_sub(1);
+            away.said = away.said.min(away.count);
         }
     }
 

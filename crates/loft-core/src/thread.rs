@@ -1481,7 +1481,7 @@ impl ThreadActor {
         }
     }
 
-    fn stay_at_limit(&mut self, stays: bool) {
+    pub(super) fn stay_at_limit(&mut self, stays: bool) {
         if let Some(limit) = &mut self.thread.limit {
             limit.resume &= !stays;
         }
@@ -1537,7 +1537,11 @@ impl ThreadActor {
             if resolved {
                 self.core.limit_changed(&self.thread.id, None);
                 self.restart_session = true;
-                self.nothing_goes_on();
+                if let Err(err) = self.nothing_goes_on() {
+                    // It doesn't in a thread that is put away, whatever is written.
+                    (self.reset_waits, self.reset_again) = (false, None);
+                    tracing::warn!(thread = %self.thread.id, err = %err.message, "forget a limit");
+                }
             }
         } else if step.is_some() {
             self.core.commit_step(Vec::new(), step)?;
@@ -1572,7 +1576,7 @@ impl ThreadActor {
             // What it left running may never end by itself.
             self.restart_session = true;
         }
-        if self.nothing_goes_on() || starts_again {
+        if self.nothing_goes_on()? || starts_again {
             Ok(Response::Ok)
         } else {
             Err(ErrorBody::new(ErrorCode::Conflict, "no running turn"))
@@ -1581,7 +1585,7 @@ impl ThreadActor {
 
     /// As after a turn that is stopped, nothing goes on alone, nor does
     /// another agent. Whether one was about to.
-    fn nothing_goes_on(&mut self) -> bool {
+    fn nothing_goes_on(&mut self) -> CoreResult<bool> {
         let was_changing = self.stop_changing();
         if was_changing {
             self.core.line_stopped(&self.thread.id);
@@ -1590,15 +1594,18 @@ impl ThreadActor {
             self.look_is_moot();
             self.send_next = false;
         }
-        let was_waiting = std::mem::take(&mut self.reset_waits);
+        let was_waiting = self.reset_waits;
         if was_waiting {
-            self.reset_again = None;
-            self.thread.limit = None;
+            let limit = self.thread.limit.take();
             if let Err(err) = self.save_quietly() {
-                tracing::warn!(thread = %self.thread.id, err = %err.message, "forget a limit");
+                // It isn't stopped until that is written down.
+                self.thread.limit = limit;
+                return Err(err);
             }
+            (self.reset_waits, self.reset_again) = (false, None);
+            self.core.limit_changed(&self.thread.id, None);
         }
-        was_changing || was_waiting
+        Ok(was_changing || was_waiting)
     }
 
     fn put_card(&mut self, id: ItemId, body: ItemBody, step: StepDone) -> CoreResult<Response> {
@@ -1766,7 +1773,7 @@ impl ThreadActor {
     /// got there first (a turn since clears the limit).
     fn on_limit_reset(&mut self, at: i64) {
         let limit = self.thread.limit.filter(|l| l.resume);
-        if limit.and_then(|l| l.resets_at_ms) != Some(at) {
+        if limit.and_then(|l| l.resets_at_ms) != Some(at) || self.thread.is_resolved() {
             return;
         }
         if self.waits_for.is_some() {
@@ -1832,6 +1839,8 @@ impl ThreadActor {
         self.queue[0].is_held = true;
         self.resumed = false;
         self.carries_on = false;
+        // What else is in line needn't wait for this one.
+        self.look_is_moot();
         Ok(())
     }
 
@@ -1890,6 +1899,8 @@ impl ThreadActor {
         let turns = self.core.with_store(|s| s.turns(&self.thread.id))?;
         let started = !turns.is_empty();
         let old_harness = self.thread.harness.clone();
+        // It isn't the new one's reset.
+        (self.reset_waits, self.reset_again) = (false, None);
         let mut events = Vec::new();
 
         if started {
@@ -3273,13 +3284,17 @@ impl ThreadActor {
             return false;
         };
         let most = turn.most.clone();
+        // An agent that was to go on for another one keeps the chat: once the
+        // person sends the message, it does.
+        self.thread.left = None;
         let ended = match self.core.turn_prompt(&self.thread.id, &turn.id) {
             Ok(message) => {
                 let message = self.queued(Outgoing { most, ..message });
                 self.queue.insert(0, message);
                 self.queue[0].is_held = true;
                 self.goes_back = true;
-                self.finish_turn(TurnStatus::Interrupted, None, None)
+                let why = Some(projects::HELD.to_owned());
+                self.finish_turn(TurnStatus::Interrupted, None, why)
             }
             Err(err) => self.finish_turn(TurnStatus::Failed, None, Some(err.message)),
         };
@@ -3850,9 +3865,12 @@ impl ThreadActor {
                 self.carries_on = false;
                 self.thread.left = None;
                 let now = now_ms();
-                let ordinal = self
-                    .core
-                    .with_store(|s| s.next_turn_ordinal(&self.thread.id))?;
+                let (ordinal, turns) = self.core.with_store(|s| {
+                    let turns = s.turns(&self.thread.id)?;
+                    Ok((s.next_turn_ordinal(&self.thread.id)?, turns))
+                })?;
+                // It goes on with what it was told last, by whoever did.
+                let most = turns.into_iter().next_back().and_then(|turn| turn.most);
                 let turn = Turn {
                     id: TurnId::new(),
                     thread_id: self.thread.id.clone(),
@@ -3866,7 +3884,7 @@ impl ThreadActor {
                     checkpoint_after: None,
                     native_turn: None,
                     acted: false,
-                    most: None,
+                    most,
                     changes: None,
                     context: None,
                     model: None,

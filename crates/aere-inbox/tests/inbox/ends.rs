@@ -679,3 +679,18 @@ fn a_failure_that_another_agent_goes_on_after_is_no_news() {
     desk.after(200);
     assert_eq!(desk.told.len(), count);
 }
+
+/// Nor does it keep what comes after it from being said.
+#[test]
+fn the_person_hears_of_the_end_after_a_failure_that_was_gone_on_after() {
+    let mut desk = Desk::with_threads(1);
+    desk.hear(Event::Left);
+    desk.end(1, TurnEnd::Failed("At its limit".into()));
+    assert_eq!(desk.notices.len(), 1);
+    desk.notices.clear();
+    desk.hear(Event::GoesOn { thread: id(1) });
+    desk.turn(1);
+    desk.end(1, TurnEnd::Finished);
+    desk.after(600);
+    assert_eq!(desk.notices.len(), 1);
+}

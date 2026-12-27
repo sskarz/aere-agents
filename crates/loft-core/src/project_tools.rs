@@ -270,6 +270,9 @@ impl Core {
                     Some((TurnStatus::Interrupted, Some(crate::projects::RESTARTED))) => {
                         "Cut off · Aere restarted while it worked".to_owned()
                     }
+                    Some((TurnStatus::Interrupted, Some(crate::projects::HELD))) => {
+                        "Not begun · the message waits for the person".to_owned()
+                    }
                     Some((TurnStatus::Interrupted, _)) => "Stopped".to_owned(),
                     Some(_) => "Resting".to_owned(),
                 },

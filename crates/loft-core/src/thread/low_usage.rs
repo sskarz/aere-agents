@@ -291,6 +291,8 @@ impl ThreadActor {
         self.carries_on = false;
         self.look.in_a_row = 0;
         self.thread.limit = limit;
+        self.stay_at_limit(self.thread.is_resolved());
+        let limit = self.thread.limit;
         self.save_quietly()?;
         if limit.is_some() {
             self.core.limit_changed(&self.thread.id, limit);
