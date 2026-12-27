@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! iOS simulators and Android emulators on the daemon's computer
 //! (ADR-0020). The manager here keeps the list of devices, boots and stops
 //! them, and holds each running device's [`Screen`] while someone watches

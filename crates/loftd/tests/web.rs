@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Web access end to end (ADR-0016): a real daemon, its real listener on a
 //! loopback port, and hand-written HTTP so every header is ours to forge.
 // The tunnel tests need a shell-script `cloudflared`: Unix only.

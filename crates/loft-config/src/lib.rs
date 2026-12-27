@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Paths under `~/.agentloft`, the user's `config.toml`, and the login-shell
 //! environment used to spawn agent CLIs (PLAN §1.7, §4.1, §4.5).
 
@@ -183,7 +184,8 @@ pub fn private_temp_dir(name: &str) -> std::io::Result<PathBuf> {
 /// Writes a program (a script, for the tests' stand-ins) that can be started
 /// at once. `cat` writes it, not this process: while a file is open for
 /// writing here, a child another thread starts inherits it for a moment, and
-/// Linux then refuses to run the file ("Text file busy").
+/// Linux then refuses to run the file ("Text file busy"). Not over a program
+/// that runs: it is written in place.
 #[cfg(unix)]
 pub fn write_program(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write as _;

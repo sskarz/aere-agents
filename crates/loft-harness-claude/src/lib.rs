@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Claude Code harness (ADR-0003): one `claude -p` process per active thread,
 //! speaking stream-json with the bidirectional control protocol.
 

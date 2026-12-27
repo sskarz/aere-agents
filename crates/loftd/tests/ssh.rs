@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Agentloft on another computer over SSH, end to end: a real daemon, the
 //! real `agentloftd bridge`, and the client's real remote command, with a
 //! stand-in `ssh` that runs that command here (as sshd would there).
