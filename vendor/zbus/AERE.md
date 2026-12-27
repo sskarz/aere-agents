@@ -20,10 +20,14 @@ What differs from the published crate, each marked in its file:
   6.9 does. Code 0, which isn't valid, still is an error.
 - `src/connection/socket/mod.rs`: a message whose header fields can't be read
   all the same (the value of an unknown field is a handle that didn't come, or
-  nests too deep) is dropped, and the one after it is read. The published
-  crate ends the connection.
-- `src/message/header.rs`: flags that zbus doesn't know are left out, as 6.0
-  and later do.
+  nests too deep) is dropped, and the one after it is read. This is ours: 6.9
+  reads more of them and ends the connection at the rest. If the dropped one
+  was the answer to a call, that call waits as for an answer that never comes.
+  Messages that came together with file descriptors during the handshake are
+  as before: one that can't be read ends the connection.
+- `src/message/header.rs`: flags that zbus doesn't know are accepted, as in 6.0
+  and later; here they are left out.
+- `Cargo.toml`: only the test below is named. `CHANGELOG.md` isn't here.
 
 Left as it is, in 6.9 too: a message of an unknown type (not a call, a reply,
 an error or a signal) ends the connection.

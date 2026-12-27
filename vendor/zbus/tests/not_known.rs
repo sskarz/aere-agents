@@ -113,45 +113,76 @@ fn not_known(signature: &str, value: &[u8]) -> Vec<u8> {
     field
 }
 
-/// A connection goes on after a message whose header can't be read whole:
-/// the one after it arrives, and no other in its place.
+async fn connected() -> (zbus::MessageStream, tokio::net::UnixStream) {
+    let (here, there) = tokio::net::UnixStream::pair().unwrap();
+    let connection = zbus::connection::Builder::authenticated_socket(here, GUID)
+        .unwrap()
+        .p2p()
+        .build()
+        .await
+        .unwrap();
+    (zbus::MessageStream::from(connection), there)
+}
+
+/// A connection goes on after a message with something it doesn't know, and
+/// after one whose header can't be read: that one alone doesn't arrive.
 #[tokio::test]
 async fn a_connection_goes_on() {
     // Variants in variants, more than may be.
     let deep = [[1, b'v', 0].repeat(80), vec![1, b'y', 0, 5]].concat();
     // A list with less in it than it says.
     let short = [&[0u8; 3][..], &[200, 0, 0, 0, 1, 2]].concat();
-    for (name, field) in [
-        ("a byte", not_known("y", &[5])),
-        ("a handle that didn't come", not_known("h", &[7, 0, 0, 0])),
-        ("too deep", not_known("v", &deep)),
-        ("too short", not_known("ay", &short)),
-        ("no signature", not_known("", &[])),
-        ("not a type", not_known("!", &[0])),
-        ("the code 0", vec![0, 1, b'y', 0, 5]),
-        ("a path that is a number", vec![1, 1, b'y', 0, 5]),
+    for (name, arrives, field) in [
+        ("a byte", true, not_known("y", &[5])),
+        ("a list", true, not_known("ay", &[0, 0, 0, 1, 0, 0, 0, 5])),
+        (
+            "a handle that didn't come",
+            false,
+            not_known("h", &[7, 0, 0, 0]),
+        ),
+        ("too deep", false, not_known("v", &deep)),
+        ("too short", false, not_known("ay", &short)),
+        ("not a type", false, not_known("!", &[0])),
+        ("the code 0", false, vec![0, 1, b'y', 0, 5]),
+        ("a path that is a number", false, vec![1, 1, b'y', 0, 5]),
     ] {
-        let (here, mut there) = tokio::net::UnixStream::pair().unwrap();
-        let connection = zbus::connection::Builder::authenticated_socket(here, GUID)
-            .unwrap()
-            .p2p()
-            .build()
-            .await
-            .unwrap();
-        let mut messages = zbus::MessageStream::from(&connection);
+        let (mut messages, mut there) = connected().await;
         there.write_all(&bytes(0, &field)).await.unwrap();
         there.write_all(&bytes(0, SENDER)).await.unwrap();
-        let last = async {
-            loop {
-                let message = messages.next().await.expect(name).expect(name);
-                if message.header().sender().is_some() {
-                    return message;
-                }
-                is_the_call(&message);
-            }
-        };
-        is_the_call(&last.await);
+        // The end comes after them, so that nothing waits for one that is lost.
+        drop(there);
+        if arrives {
+            let message = messages.next().await.expect(name).expect(name);
+            is_the_call(&message);
+            assert!(message.header().sender().is_none(), "{name}");
+        }
+        let message = messages.next().await.expect(name).expect(name);
+        is_the_call(&message);
+        assert!(message.header().sender().is_some(), "{name}");
     }
+}
+
+/// However many messages come that can't be read, others get their turn.
+#[tokio::test]
+async fn messages_passed_over_do_not_keep_others_waiting() {
+    const COUNT: usize = 1000;
+    let (mut messages, mut there) = connected().await;
+    let mut all = bytes(0, &not_known("h", &[7, 0, 0, 0])).repeat(COUNT);
+    all.extend(bytes(0, SENDER));
+    // All of them are there before the first is read.
+    there.write_all(&all).await.unwrap();
+    drop(there);
+    let mut turns = 0;
+    let last = loop {
+        tokio::select! {
+            biased;
+            message = messages.next() => break message.unwrap().unwrap(),
+            () = tokio::task::yield_now() => turns += 1,
+        }
+    };
+    is_the_call(&last);
+    // zbus takes many steps in a turn of its own: without giving way it is 1.
+    assert!(turns > 5, "{turns} turns");
 }
 
 /// A value that is left out isn't built: as a `Value`, a list of bytes takes

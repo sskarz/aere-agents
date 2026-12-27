@@ -135,6 +135,9 @@ impl<'de> Visitor<'de> for FieldVisitor {
             .next_element::<FieldCode>()?
             .ok_or_else(|| V::Error::invalid_length(0, &self))?;
         let field = match code {
+            FieldCode::Invalid => {
+                return Err(V::Error::custom("0 is not the code of a header field"));
+            }
             FieldCode::Unknown => visitor.next_element::<IgnoredAny>()?.map(|_| Field(None)),
             _ => visitor
                 .next_element::<Value<'de>>()?
