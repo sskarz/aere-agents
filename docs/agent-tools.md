@@ -44,7 +44,7 @@ agentloft has 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat g
 | `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators. |
 | `stop_thread` | `resolve_thread` | ours | It stops a thread at work only after the person said so. |
 | `wait_for_threads`, `thread_status` | the coordinator's inbox, `list_threads` | neither of theirs | Aere wakes the coordinator when a thread is done. Waiting in a turn costs tokens and holds the chat. |
-| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. A page of `show_ui` can also send words that it wrote as the person's next message, on a click. |
+| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. |
 | `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn't set up is refused in words. |
 | `get_settings`, `change_setting`, `save_theme`, the project tools | none | neither | Settings and projects are the person's. |
 
