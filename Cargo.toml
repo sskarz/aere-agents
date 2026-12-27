@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 # internal: crates named loft-* came from agentloft (Apache-2.0, README.md), those named aere-* are ours (GPL-3.0)
+aere-inbox = { path = "crates/aere-inbox" }
 aere-wire = { path = "crates/aere-wire" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
@@ -56,6 +57,7 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 unicode-segmentation = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.9"

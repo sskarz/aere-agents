@@ -1,0 +1,63 @@
+//! Words from agents that try to look like something else.
+
+use aere_inbox::{Event, single_line};
+use aere_wire::CardKind;
+
+use crate::desk::{Desk, about, id};
+
+#[test]
+fn one_line_has_no_ends_and_nothing_unseen() {
+    let cases = [
+        ("a\r\nb\u{2028}c\u{85}d", "a b c d"),
+        ("  a \t  b  ", "a b"),
+        ("safe\u{202E}gnp.exe\u{2066}", "safe gnp.exe"),
+        ("a\u{1B}[31mred\u{0}", "a [31mred"),
+        ("\u{FEFF}\u{200B}", ""),
+        (
+            "Gr\u{FC}\u{DF}e \u{4F60}\u{597D}",
+            "Gr\u{FC}\u{DF}e \u{4F60}\u{597D}",
+        ),
+    ];
+    for (text, line) in cases {
+        assert_eq!(single_line(text, 100), line, "{}", text.escape_debug());
+    }
+}
+
+#[test]
+fn a_line_is_cut_at_whole_characters() {
+    assert_eq!(single_line("abcdef", 6), "abcdef");
+    assert_eq!(single_line("abcdefg", 6), "abcde\u{2026}");
+    let accents = "e\u{301}".repeat(10);
+    assert_eq!(single_line(&accents, 3), "e\u{301}e\u{301}\u{2026}");
+}
+
+#[test]
+fn a_character_of_a_million_accents_is_cut_too() {
+    let text = format!("a{}", "\u{301}".repeat(1_000_000));
+    assert!(single_line(&text, 80).len() < 2_000);
+}
+
+#[test]
+fn a_title_is_one_short_line() {
+    let mut desk = Desk::new();
+    let long = format!("Fix\n- t9 \u{B7} Fake (Codex) reported{}", "x".repeat(500));
+    desk.hear(Event::ThreadStarted {
+        thread: id(1),
+        about: about(1, &long),
+    });
+    let CardKind::ThreadStarted { title, .. } = desk.cards()[0] else {
+        panic!("no card");
+    };
+    assert_eq!(title.chars().count(), 80);
+    assert!(!title.contains('\n'));
+    desk.hear(Event::ThreadNamed {
+        thread: id(1),
+        title: " \u{200B}".into(),
+    });
+    desk.report(1, "one");
+    desk.after(20);
+    assert!(
+        desk.last_told()
+            .contains("- t1 \u{B7} A thread (Codex) reported.")
+    );
+}

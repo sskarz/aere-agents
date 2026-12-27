@@ -12,6 +12,7 @@ It is being written now, in Rust, on top of [agentloft](https://github.com/agent
 | Folder | What |
 |---|---|
 | `crates/loft-*` | agentloft's background program (`loftd`, `loft-core`), its agents (`loft-harness-*`) and its app (`loft-ui`, `loft-app`) |
+| `crates/aere-inbox` | What a project's coordinator hears about its threads, and when |
 | `crates/aere-wire` | What the background program and the apps say to each other |
 | `recorded/` | Lines of that language written by today's Swift code, which the tests read and write |
 | `tools/record-lines` | How those lines were recorded |

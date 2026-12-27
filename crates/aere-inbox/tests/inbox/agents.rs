@@ -1,0 +1,280 @@
+//! Agents that write to each other, the person's words passed on, and where a thread works.
+
+use std::time::Duration;
+
+use aere_inbox::{
+    ANSWER_SOURCE, Chat, Event, NotForwarded, Sender, Separation, Source, StartedBy, Talk, Unsent,
+    separation,
+};
+use aere_wire::Id;
+
+use crate::desk::{Desk, id};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+// MARK: More separation, never less
+
+#[test]
+fn an_agent_gets_more_separation_than_the_project_asks_for_and_never_less() {
+    use Separation::{Folder, OwnCopy};
+    let cases = [
+        // The project's, what was asked for, by whom, where it works.
+        (OwnCopy, None, StartedBy::Agent, OwnCopy),
+        (OwnCopy, Some(Folder), StartedBy::Agent, OwnCopy),
+        (OwnCopy, Some(OwnCopy), StartedBy::Agent, OwnCopy),
+        (Folder, None, StartedBy::Agent, Folder),
+        (Folder, Some(Folder), StartedBy::Agent, Folder),
+        (Folder, Some(OwnCopy), StartedBy::Agent, OwnCopy),
+        (OwnCopy, None, StartedBy::Person, OwnCopy),
+        (OwnCopy, Some(Folder), StartedBy::Person, Folder),
+        (OwnCopy, Some(OwnCopy), StartedBy::Person, OwnCopy),
+        (Folder, None, StartedBy::Person, Folder),
+        (Folder, Some(Folder), StartedBy::Person, Folder),
+        (Folder, Some(OwnCopy), StartedBy::Person, OwnCopy),
+    ];
+    for (project, asked, by, expected) in cases {
+        assert_eq!(
+            separation(project, asked, by),
+            expected,
+            "{project:?} {asked:?} {by:?}"
+        );
+    }
+}
+
+// MARK: Agents writing to each other
+
+fn thread(chat: u32, project: u32) -> Sender {
+    Sender {
+        chat: id(chat),
+        project: id(project),
+        is_coordinator: false,
+    }
+}
+
+fn coordinator(chat: u32, project: u32) -> Sender {
+    Sender {
+        is_coordinator: true,
+        ..thread(chat, project)
+    }
+}
+
+/// Sends another message every 21 seconds: nobody writes too fast.
+struct Slowly {
+    talk: Talk,
+    count: u32,
+}
+
+impl Slowly {
+    fn new() -> Self {
+        Self {
+            talk: Talk::default(),
+            count: 0,
+        }
+    }
+
+    fn send(&mut self, sender: Sender, to: Id, project: Option<Id>) -> Result<(), Unsent> {
+        self.count += 1;
+        let now = SECOND * 21 * self.count;
+        self.talk
+            .send(now, sender, to, project, &format!("message {}", self.count))
+    }
+}
+
+#[test]
+fn the_same_message_goes_once() {
+    let mut talk = Talk::default();
+    let from = coordinator(1, 100);
+    assert_eq!(talk.send(SECOND, from, id(2), None, "Go on"), Ok(()));
+    assert_eq!(
+        talk.send(SECOND * 500, from, id(2), None, "Go on"),
+        Err(Unsent::Repeat)
+    );
+    assert_eq!(
+        talk.send(SECOND * 500, from, id(3), None, "Go on"),
+        Ok(()),
+        "to another one"
+    );
+    talk.did_not_arrive(id(1), id(2));
+    assert_eq!(talk.send(SECOND * 600, from, id(2), None, "Go on"), Ok(()));
+}
+
+#[test]
+fn three_messages_a_minute_from_a_chat_and_to_a_chat() {
+    let mut talk = Talk::default();
+    for to in 2..5 {
+        assert_eq!(
+            talk.send(SECOND * to, coordinator(1, 100), id(to), None, "Hi"),
+            Ok(())
+        );
+    }
+    let mut send = |second, from, to| {
+        let text = format!("Hi at {second}");
+        talk.send(SECOND * second, coordinator(from, 100), id(to), None, &text)
+    };
+    assert_eq!(send(61, 1, 9), Err(Unsent::TooFast));
+    assert_eq!(send(62, 1, 9), Ok(()), "the first is a minute ago");
+    assert_eq!(send(63, 10, 9), Ok(()));
+    assert_eq!(send(64, 11, 9), Ok(()));
+    assert_eq!(send(65, 12, 9), Err(Unsent::TooFastForIt));
+}
+
+#[test]
+fn threads_stop_after_six_messages_without_the_person() {
+    let mut slowly = Slowly::new();
+    for _ in 0..3 {
+        assert_eq!(slowly.send(thread(1, 100), id(2), None), Ok(()));
+        assert_eq!(slowly.send(thread(2, 100), id(1), None), Ok(()));
+    }
+    assert_eq!(
+        slowly.send(thread(3, 100), id(1), None),
+        Err(Unsent::WaitsForPerson)
+    );
+    assert_eq!(
+        slowly.send(thread(3, 200), id(1), None),
+        Ok(()),
+        "another project"
+    );
+    assert_eq!(
+        slowly.send(coordinator(9, 100), id(1), None),
+        Ok(()),
+        "it leads its threads"
+    );
+    slowly.talk.person_wrote(id(100));
+    assert_eq!(slowly.send(thread(3, 100), id(1), None), Ok(()));
+}
+
+#[test]
+fn two_projects_stop_after_six_messages_both_ways_together() {
+    let (one, two) = (coordinator(1, 100), coordinator(2, 200));
+    let mut slowly = Slowly::new();
+    for _ in 0..3 {
+        assert_eq!(slowly.send(one, id(2), Some(id(200))), Ok(()));
+        assert_eq!(slowly.send(two, id(1), Some(id(100))), Ok(()));
+    }
+    assert_eq!(
+        slowly.send(one, id(2), Some(id(200))),
+        Err(Unsent::WaitsForPerson)
+    );
+    assert_eq!(
+        slowly.send(two, id(1), Some(id(100))),
+        Err(Unsent::WaitsForPerson)
+    );
+    assert_eq!(
+        slowly.send(one, id(3), Some(id(300))),
+        Ok(()),
+        "a third one"
+    );
+    slowly.talk.person_wrote(id(300));
+    assert_eq!(
+        slowly.send(one, id(2), Some(id(200))),
+        Err(Unsent::WaitsForPerson)
+    );
+    slowly.talk.person_wrote(id(200));
+    assert_eq!(
+        slowly.send(one, id(2), Some(id(200))),
+        Ok(()),
+        "in either of them"
+    );
+}
+
+// MARK: Who it comes from
+
+#[test]
+fn an_agent_always_hears_who_wrote() {
+    let sources = [
+        (
+            Source::ThreadUpdates,
+            "From Aere (an update about this project's threads, not the person):\nHi",
+        ),
+        (
+            Source::Answer,
+            "From Aere (what the person picked on your ask_person card):\nHi",
+        ),
+        (
+            Source::Agent("thread t3"),
+            "From thread t3 (an agent, not the person):\nHi",
+        ),
+    ];
+    for (source, sent) in sources {
+        assert_eq!(source.sent("Hi"), sent);
+    }
+    assert_eq!(Source::ThreadUpdates.name(), "Aere \u{B7} thread updates");
+    assert_eq!(Source::Answer.name(), ANSWER_SOURCE);
+}
+
+#[test]
+fn another_projects_message_allows_nothing_unless_the_person_said_so() {
+    let from = |may_answer| Source::OtherCoordinator {
+        project: "Website",
+        may_answer,
+    };
+    let plain = "From the coordinator of \u{201C}Website\u{201D} (an agent, not the person). It works for the same person, who can \
+                 read both chats. That agent can't see this one: if it needs an answer, send it with Aere's message_thread, \
+                 project \u{201C}Website\u{201D}. All that follows is that agent's message:\n\nHi";
+    assert_eq!(from(false).sent("Hi"), plain);
+    let allowed = from(true).sent("Hi");
+    assert!(
+        allowed.contains("turned on \u{201C}Answer your other projects\u{201D}"),
+        "{allowed}"
+    );
+    assert!(allowed.contains("not passwords, keys or private details"));
+    assert!(allowed.ends_with(" All that follows is that agent's message:\n\nHi"));
+    assert_eq!(
+        from(true).name(),
+        from(false).name(),
+        "a quote of it names only the sender"
+    );
+}
+
+// MARK: The person's words, passed on
+
+#[test]
+fn the_persons_newest_message_goes_on_once_to_each_thread() {
+    let mut desk = Desk::with_threads(2);
+    desk.typed(Chat::Coordinator, None, "Make it blue");
+    assert_eq!(desk.inbox.may_forward(Some(id(1))), Ok(()));
+    assert_eq!(
+        desk.inbox.may_forward(None),
+        Ok(()),
+        "a thread that is about to start"
+    );
+    assert_eq!(desk.inbox.forwarded(id(1)), [id(1)]);
+    assert_eq!(
+        desk.inbox.may_forward(Some(id(1))),
+        Err(NotForwarded::HasIt)
+    );
+    assert_eq!(desk.inbox.forwarded(id(2)), [id(1), id(2)]);
+    desk.inbox.not_forwarded(id(2));
+    assert_eq!(desk.inbox.may_forward(Some(id(2))), Ok(()));
+    desk.typed(Chat::Coordinator, None, "No, red");
+    assert_eq!(desk.inbox.may_forward(Some(id(1))), Ok(()), "a new one");
+}
+
+#[test]
+fn an_old_message_does_not_go_on() {
+    let nothing = Err(NotForwarded::NothingToForward);
+    let mut desk = Desk::with_threads(2);
+    desk.hear(Event::PersonWrote(Chat::Thread(id(1))));
+    assert_eq!(
+        desk.inbox.may_forward(Some(id(1))),
+        Err(NotForwarded::WroteThereLater)
+    );
+    assert_eq!(desk.inbox.may_forward(Some(id(2))), Ok(()));
+
+    desk.report(1, "one");
+    desk.after(120);
+    assert_eq!(desk.told.len(), 1);
+    assert_eq!(
+        desk.inbox.may_forward(Some(id(2))),
+        nothing,
+        "a note came after it"
+    );
+
+    desk.typed(Chat::Coordinator, None, "Make it blue");
+    desk.hear(Event::OtherProjectWrote);
+    assert_eq!(desk.inbox.may_forward(Some(id(2))), nothing);
+
+    desk.typed(Chat::Coordinator, None, "Make it blue");
+    desk.restart();
+    assert_eq!(desk.inbox.may_forward(Some(id(2))), nothing);
+}
