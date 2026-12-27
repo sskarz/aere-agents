@@ -76,4 +76,4 @@ jobs:
           { echo '```json'; cat result.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: The engine's log
         if: failure()
-        run: tail -n 50 "$RUNNER_TEMP/probe/engine.log" "$RUNNER_TEMP/probe/home/logs/agentloftd.log" || true
+        run: tail -n 50 "$RUNNER_TEMP/probe/engine.log" "$RUNNER_TEMP/probe/home/private/logs/agentloftd.log" || true

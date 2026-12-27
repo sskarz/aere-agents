@@ -166,28 +166,17 @@ pub(crate) async fn serve_local(
         None => MAX_FRAME_LEN,
     };
     framed.codec_mut().set_max_frame_length(longest);
-    let (mut sink, source): (SplitSink<_, Bytes>, _) = framed.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
-
-    let mut writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let bytes = match encode_within(&msg, longest) {
-                Encoded::Ready(bytes) => bytes,
-                Encoded::Skip => continue,
-                Encoded::TooBig => return,
-            };
-            if let Err(err) = sink.send(Bytes::from(bytes)).await {
-                tracing::warn!(%err, "couldn't write to a client; closing its connection");
-                return;
-            }
-        }
-    });
+    let (sink, source): (SplitSink<_, Bytes>, _) = framed.split();
+    let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let (answers_tx, answers_rx) = mpsc::unbounded_channel();
+    let patience = agent.is_some().then_some(UNREAD_TIME);
+    let mut writer = tokio::spawn(write(sink, out_rx, answers_rx, longest, patience));
     // A read error (oversized frame, reset) ends the connection.
     let frames = source
         .take_while(|frame| futures::future::ready(frame.is_ok()))
         .filter_map(|frame| futures::future::ready(frame.ok().map(|f| f.freeze())));
     tokio::select! {
-        () = run(frames, out_tx, hub, peer) => {
+        () = run(frames, out_tx, Some(answers_tx), hub, peer) => {
             let _ = (&mut writer).await;
         }
         // Its session is over, so nothing that is left of it is heard.
@@ -204,6 +193,56 @@ pub(crate) async fn serve_local(
         _ = &mut writer => {}
     }
     tracing::debug!("client disconnected");
+}
+
+/// How long an agent's program may leave an answer unread.
+const UNREAD_TIME: Duration = Duration::from_secs(30);
+
+/// An answer to an agent, which keeps its place until it is written: a
+/// request counts as running until then, and so many refusals wait at most.
+pub(crate) struct Answer {
+    msg: ServerMsg,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+/// Write to a client what comes for it, until nothing more can or it doesn't
+/// read for as long as `patience`.
+async fn write<S>(
+    mut sink: S,
+    mut out: mpsc::UnboundedReceiver<ServerMsg>,
+    mut answers: mpsc::UnboundedReceiver<Answer>,
+    longest: usize,
+    patience: Option<Duration>,
+) where
+    S: futures::Sink<Bytes, Error = std::io::Error> + Unpin,
+{
+    loop {
+        let (msg, _slot) = tokio::select! {
+            // The welcome comes before any answer.
+            biased;
+            Some(msg) = out.recv() => (msg, None),
+            Some(answer) = answers.recv() => (answer.msg, Some(answer._slot)),
+            else => return,
+        };
+        let bytes = match encode_within(&msg, longest) {
+            Encoded::Ready(bytes) => bytes,
+            Encoded::Skip => continue,
+            Encoded::TooBig => return,
+        };
+        // Only the bytes from here on.
+        drop(msg);
+        let sent = sink.send(Bytes::from(bytes));
+        let sent = match patience {
+            Some(patience) => tokio::time::timeout(patience, sent)
+                .await
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
+            None => sent.await,
+        };
+        if let Err(err) = sent {
+            tracing::warn!(%err, "couldn't write to a client; closing its connection");
+            return;
+        }
+    }
 }
 
 /// What somebody says first, if they do `within` this long.
@@ -316,6 +355,8 @@ impl Drop for Registered {
 pub(crate) async fn run<S>(
     mut frames: S,
     out_tx: mpsc::UnboundedSender<ServerMsg>,
+    // For an agent's answers.
+    answers: Option<mpsc::UnboundedSender<Answer>>,
     hub: Hub,
     peer: Peer,
 ) where
@@ -383,6 +424,17 @@ pub(crate) async fn run<S>(
     };
     let in_flight = Arc::new(Semaphore::new(MAX_REMOTE_IN_FLIGHT));
 
+    let refusals = Arc::new(Semaphore::new(MAX_REMOTE_IN_FLIGHT));
+    // Tell an agent no; `false` when it doesn't read what it is told.
+    let refuse = |answers: &mpsc::UnboundedSender<Answer>, id, error| {
+        let Ok(slot) = refusals.clone().try_acquire_owned() else {
+            return false;
+        };
+        let result = Err(error);
+        let msg = ServerMsg::Response { id, result };
+        answers.send(Answer { msg, _slot: slot }).is_ok()
+    };
+
     while let Some(frame) = frames.next().await {
         let msg = match serde_json::from_slice::<ClientMsg>(&frame) {
             Ok(m) => m,
@@ -395,16 +447,25 @@ pub(crate) async fn run<S>(
                     && let Some(id) = v["id"].as_u64()
                 {
                     let op = v["body"]["op"].as_str().unwrap_or("?");
-                    let _ = out_tx.send(ServerMsg::Response {
-                        id,
-                        result: Err(ErrorBody::new(
-                            ErrorCode::Unsupported,
-                            format!(
-                                "agentloftd {} doesn't understand `{op}`; it's older than the app. Restart it (quit Agentloft with no agents running) to update.",
-                                crate::BUILD
-                            ),
-                        )),
-                    });
+                    let op: String = op.chars().take(64).collect();
+                    let error = ErrorBody::new(
+                        ErrorCode::Unsupported,
+                        format!(
+                            "agentloftd {} doesn't understand `{op}`; it's older than the app. Restart it (quit Agentloft with no agents running) to update.",
+                            crate::BUILD
+                        ),
+                    );
+                    match &answers {
+                        Some(answers) if agent.is_some() => {
+                            if !refuse(answers, id, error) {
+                                return;
+                            }
+                        }
+                        _ => {
+                            let result = Err(error);
+                            let _ = out_tx.send(ServerMsg::Response { id, result });
+                        }
+                    }
                 }
                 continue;
             }
@@ -413,10 +474,14 @@ pub(crate) async fn run<S>(
             ClientMsg::Key { .. } | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
                 if let Some(agent) = &agent {
-                    let Some(permit) = agent.slot().or_else(|| too_many(id, &out_tx)) else {
-                        continue;
+                    let Some(answers) = &answers else { return };
+                    let Some(slot) = agent.slot() else {
+                        if refuse(answers, id, too_many()) {
+                            continue;
+                        }
+                        return;
                     };
-                    let (core, out, agent) = (core.clone(), out_tx.clone(), agent.clone());
+                    let (core, answers, agent) = (core.clone(), answers.clone(), agent.clone());
                     let op = peek_op(&frame);
                     tokio::spawn(async move {
                         let result = core.handle_agent(body, &agent).await;
@@ -425,8 +490,8 @@ pub(crate) async fn run<S>(
                         {
                             tracing::info!(thread = %agent.thread(), op, "refused an agent's request");
                         }
-                        let _ = out.send(ServerMsg::Response { id, result });
-                        drop(permit);
+                        let msg = ServerMsg::Response { id, result };
+                        let _ = answers.send(Answer { msg, _slot: slot });
                     });
                     continue;
                 }
@@ -461,7 +526,9 @@ pub(crate) async fn run<S>(
                         continue;
                     }
                     let slot = in_flight.clone().try_acquire_owned().ok();
-                    let Some(permit) = slot.or_else(|| too_many(id, &out_tx)) else {
+                    let Some(permit) = slot else {
+                        let result = Err(too_many());
+                        let _ = out_tx.send(ServerMsg::Response { id, result });
                         continue;
                     };
                     let (core, out, policy) = (core.clone(), out_tx.clone(), *policy);
@@ -570,15 +637,8 @@ pub(crate) async fn run<S>(
 }
 
 /// Answer that there is no place for one more request.
-fn too_many<T>(id: u64, out: &mpsc::UnboundedSender<ServerMsg>) -> Option<T> {
-    let _ = out.send(ServerMsg::Response {
-        id,
-        result: Err(ErrorBody::new(
-            ErrorCode::Conflict,
-            "too many requests at once",
-        )),
-    });
-    None
+fn too_many() -> ErrorBody {
+    ErrorBody::new(ErrorCode::Conflict, "too many requests at once")
 }
 
 /// The app's own request: the daemon's own (shutdown, web access), else
@@ -1167,6 +1227,51 @@ async fn forward_device(
 mod tests {
     use super::*;
     use loft_protocol::{Delta, DeltaChannel, ItemId, ThreadId};
+
+    fn answer(slots: &Arc<Semaphore>, text: &str) -> Answer {
+        let result = Err(ErrorBody::new(ErrorCode::Conflict, text));
+        Answer {
+            msg: ServerMsg::Response { id: 1, result },
+            _slot: slots.clone().try_acquire_owned().unwrap(),
+        }
+    }
+
+    /// An agent's request counts until its answer is written, and one that
+    /// doesn't read its answers loses the connection.
+    #[tokio::test]
+    async fn an_unread_answer_keeps_its_place() {
+        let slots = Arc::new(Semaphore::new(2));
+        for reads in [true, false] {
+            let (ours, theirs) = tokio::io::duplex(64);
+            let (out, out_rx) = mpsc::unbounded_channel();
+            let (answers, answers_rx) = mpsc::unbounded_channel();
+            for _ in 0..2 {
+                assert!(answers.send(answer(&slots, &"x".repeat(1000))).is_ok());
+            }
+            // Said after them, but not an answer: it goes first.
+            let first = ServerMsg::Fatal(ErrorBody::new(ErrorCode::Conflict, "first"));
+            out.send(first).unwrap();
+            let patience = (!reads).then_some(Duration::from_millis(50));
+            let sink = Framed::new(ours, codec());
+            let writer = tokio::spawn(write(sink, out_rx, answers_rx, MAX_FRAME_LEN, patience));
+            let mut theirs = Framed::new(theirs, codec());
+            if reads {
+                // The first is on its way, so not written before we read it.
+                tokio::task::yield_now().await;
+                assert_eq!(slots.available_permits(), 0);
+                let first = theirs.next().await.unwrap().unwrap();
+                assert!(String::from_utf8_lossy(&first).contains("first"));
+                for _ in 0..2 {
+                    theirs.next().await.unwrap().unwrap();
+                }
+                drop(slots.acquire_many(2).await.unwrap());
+                writer.abort();
+            } else {
+                writer.await.unwrap();
+                assert_eq!(slots.available_permits(), 2);
+            }
+        }
+    }
 
     /// A far link that keeps up: more pictures go out at once, up to the
     /// most. One that queues them: fewer. One that loses them: fewer still.

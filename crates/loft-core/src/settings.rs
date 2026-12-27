@@ -464,10 +464,9 @@ fn theme_slug(name: &str) -> String {
 impl Core {
     fn home(&self) -> CoreResult<PathBuf> {
         self.opts()
-            .config_file
+            .paths
             .as_ref()
-            .and_then(|f| f.parent())
-            .map(Path::to_path_buf)
+            .map(|p| p.home.clone())
             .ok_or_else(|| bad("settings aren't available here"))
     }
 

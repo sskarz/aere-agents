@@ -23,5 +23,5 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Relevant lines from ~/.agentloft/logs/agentloftd.log and agentloft.log
+      description: Relevant lines from ~/.agentloft/private/logs/agentloftd.log and agentloft.log
       render: text

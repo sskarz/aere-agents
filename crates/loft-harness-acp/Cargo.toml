@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 [package]
 name = "loft-harness-acp"
 description = "ACP harnesses (OpenCode, Antigravity, Kiro, …): Agent Client Protocol over stdio (PLAN §2.6)"
@@ -19,6 +20,9 @@ tracing.workspace = true
 # One build of each dependency whatever the cargo command (.config/hakari.toml).
 [target.'cfg(target_os = "macos")'.dependencies]
 workspace-hack.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@
 //!   browser trades it once for a session, which outlives the token.
 //! - A **session** is another 256 random bits, handed to the browser as an
 //!   HttpOnly cookie. Only its SHA-256 is kept (in memory and in
-//!   `<home>/web/sessions.json`), so reading that file signs nobody in.
+//!   `<home>/private/web/sessions.json`), so reading that file signs nobody in.
 //! - Sessions expire, can be revoked one by one or all at once, and a
 //!   revoked session's open connections are told to close.
 
@@ -254,7 +254,7 @@ impl Drop for ConnectionGuard {
 }
 
 impl Auth {
-    /// Load what's on disk under `dir` (`<home>/web`); nothing is created
+    /// Load what's on disk under `dir` (`<home>/private/web`); nothing is created
     /// until web access is first used.
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
         let mut state = State::default();

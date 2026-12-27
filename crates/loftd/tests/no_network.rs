@@ -65,7 +65,7 @@ impl Engine {
     async fn start(config: &str, prepare: impl FnOnce(&mut Command)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
-        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::create_dir_all(paths.private_dir()).unwrap();
         std::fs::write(paths.config_file(), config).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_agentloftd"));
         command.env_clear();

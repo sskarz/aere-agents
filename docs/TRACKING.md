@@ -174,7 +174,8 @@ Then in the app: Settings ▸ Web access ▸ turn on "Use Agentloft in a browser
 Without the app, on any home:
 
 ```sh
-printf '[web]\nenabled = true\n' >> "$AGENTLOFT_HOME/config.toml"
+mkdir -p "$AGENTLOFT_HOME/private"
+printf '[web]\nenabled = true\n' >> "$AGENTLOFT_HOME/private/config.toml"
 target/debug/agentloftd --home "$AGENTLOFT_HOME" &
 target/debug/agentloftd web --home "$AGENTLOFT_HOME"     # prints the pairing link
 ```

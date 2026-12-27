@@ -6,7 +6,7 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 
 | Who | Its key | Where it is |
 |---|---|---|
-| **The app**, and the person's own commands | New each time the engine starts | `<home>/run/app.key`, a file only the person's account can read |
+| **The app**, and the person's own commands | New each time the engine starts | `<home>/private/app.key`, a file only the person's account can read |
 | **An agent** | New for each session of a thread, good until that session ends | Given to the agent's program in its environment, `AGENTLOFT_SESSION_PASS`. Never in arguments, a log or a file of ours |
 | **A browser elsewhere** | Pairing (ADR-0016). The link's secret is new each time the engine starts; a browser that has paired stays signed in | The web listener, not the socket. The link's secret is kept in no file (on Linux, *Open in browser* puts it in one for 20 seconds), the browsers' only as hashes |
 
@@ -35,7 +35,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - For a thread it starts in a new worktree, the project's setup command is asked about each time, below full access.
 - At most eight threads it started run at once, those it writes to again among them.
 - A phone of the person's plugged in to this computer is asked about, below full access. A yes holds for the session.
-- What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most.
+- What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most. One runs until its answer is read; a program that leaves one unread for 30 seconds is cut off.
 - The browser it drives doesn't reach the engine's own web page at its port or names, unless a proxy set for the whole computer takes it there; it would still have to pair. When web access is turned on or changed, that browser starts again and its tabs close.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
@@ -43,9 +43,27 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - **limits**: within what the note says.
 - **terminal**, **browser**: only where that is allowed for the web (`[web] allow_terminal`, `allow_browser`). Unset, it is while only this computer can reach the page, and isn't otherwise. With either, a browser that has paired can do what a shell here can (ADR-0016).
 
+## The private folder
+
+`<home>/private` holds what is the engine's own: the app's key, every conversation, the settings with agents' variables, who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
+
+| Agent | How it is told | What it holds back |
+|---|---|---|
+| Claude Code | `--disallowedTools "Read(//…/private)"` | Its file tools, through links too, and shell commands that name the folder or a file in it (`cat` and its like), in every mode |
+| OpenCode | `OPENCODE_PERMISSION` in its environment | Its file tools, and shell commands that name the folder, as long as the person hasn't allowed a folder above it for good, or folders outside the project for one of their agents. Not through a link, and not a shell command where the project itself holds the folder |
+| Codex | Not told | It could only be with a setting that also takes the network from commands the person approves. Its sandbox lets a command read the folder, but not connect to the engine, unless the person's settings give its commands the network |
+| Copilot, Antigravity, Kiro and other agents | Not told | |
+
+- A program an agent starts reads what the person can read: a script that opens the file isn't held back by any of this.
+- The folder is marked to be left out by searches (`.ignore`) and by git (`.gitignore`), for a project that holds it: no diff or checkpoint has it.
+- The agents' browser uploads nothing from it, and opens nothing in it below full access.
+- A question asked on the side (a title, a suggestion) runs without this.
+- A home that has these files where agentloft keeps them (beside `private`, not in it) is left as it is: it may be agentloft's own. The engine starts new in `private` and reads nothing of the old ones.
+- What the real programs make of it is tried by `crates/loftd/tests/real_agents.rs`, on each system, with the versions in `tools/real-agents`.
+
 ## What this can't stop
 
-- **A program that runs as the person, outside any sandbox, can read the person's files.** That includes `run/app.key`, and with it the program can do whatever the app can. It can also read what other programs of the person's were started with, an agent's key among it, where the system shows that. An agent in full access is such a program, and so is any command the person allows outside a sandbox. Several agents' own tools also read files outside the project without asking; what keeps such an agent from using what it read is that it can't start a program that connects without its mode allowing that, or the person.
+- **A program that runs as the person, outside any sandbox, can read the person's files.** That includes `private/app.key`, and with it the program can do whatever the app can. It can also read what other programs of the person's were started with, an agent's key among it, where the system shows that. An agent in full access is such a program, and so is any command the person allows outside a sandbox. Several agents' own tools also read files outside the project without asking; what keeps such an agent from using what it read is that it can't start a program that connects without its mode allowing that, or the person.
 - **A mode is as strict as the agent's own program makes it.** Aere Agents tells the program which mode it runs in and answers what it asks; it doesn't stand between the program and the computer.
 - An agent's program holds its key and can hand it on, or print it. Whoever has it is that agent until the session ends, another agent included.
 - What was asked for while the session ran may still finish after it: a script in the browser, a thread it started.

@@ -2139,6 +2139,11 @@ impl ThreadActor {
             } else {
                 vec![]
             },
+            private_dir: opts.paths.as_ref().map(|paths| {
+                // As the computer names it, behind any link on the way.
+                let dir = paths.private_dir();
+                loft_config::canonicalize(&dir).unwrap_or(dir)
+            }),
         };
         let session = harness
             .open_session(cfg)

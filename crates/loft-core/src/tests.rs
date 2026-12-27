@@ -1,10 +1,18 @@
 // Changed for Aere Agents.
 use super::*;
+use loft_config::Paths;
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{
     DecisionKind, ItemBody, PermissionMode, RequestStatus, Snapshot, ThreadWorkspace,
 };
 use std::time::Duration;
+
+/// A home folder of Aere's in `dir`, for settings to be written in.
+fn scratch_paths(dir: &std::path::Path) -> Paths {
+    let paths = Paths::new(dir);
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
+    paths
+}
 
 struct Fixture {
     core: Arc<Core>,
@@ -1172,13 +1180,14 @@ async fn the_sweep_fetches_only_to_clean_up() {
     let origin = remote.to_string_lossy();
     git(&repo, &["remote", "add", "origin", &origin]);
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
-    let config_file = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config_file = paths.config_file();
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             worktrees_dir: dir.path().join("worktrees"),
-            config_file: Some(config_file.clone()),
+            paths: Some(paths),
             ..Default::default()
         },
     );
@@ -1390,12 +1399,13 @@ async fn config_reload_applies_to_new_threads() {
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "t"]);
     git(&repo, &["config", "user.email", "t@t"]);
-    let config = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config = paths.config_file();
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(config.clone()),
+            paths: Some(paths),
             ..Default::default()
         },
     );
@@ -1742,7 +1752,7 @@ async fn a_projects_setup_command_runs_only_once_allowed() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(home.join("config.toml")),
+            paths: Some(Paths::new(&home)),
             flush_interval: Duration::from_millis(20),
             worktrees_dir: dir.path().join("worktrees"),
             ..Default::default()
@@ -2230,12 +2240,13 @@ async fn project_defaults_shape_new_threads() {
 #[tokio::test]
 async fn settings_are_changed_and_themes_added() {
     let dir = tempfile::tempdir().unwrap();
-    let config_file = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config_file = paths.config_file();
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(config_file.clone()),
+            paths: Some(paths),
             ..Default::default()
         },
     );
@@ -3273,12 +3284,13 @@ async fn stopping_a_thread_stops_the_threads_it_spawned() {
 #[tokio::test]
 async fn a_suggested_next_message_lasts_until_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config = paths.config_file();
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(config.clone()),
+            paths: Some(paths),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },
@@ -3472,7 +3484,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(dir.path().join("config.toml")),
+            paths: Some(Paths::new(dir.path())),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },
@@ -3622,7 +3634,7 @@ async fn agents_read_only_threads_in_their_scope() {
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             chats_dir: dir.path().join("chats"),
-            config_file: Some(dir.path().join("config.toml")),
+            paths: Some(Paths::new(dir.path())),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },
@@ -4007,7 +4019,7 @@ async fn only_images_become_project_icons() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(home.join("config.toml")),
+            paths: Some(Paths::new(&home)),
             ..Default::default()
         },
     );
@@ -4047,9 +4059,11 @@ async fn only_images_become_project_icons() {
 #[tokio::test]
 async fn only_full_access_opens_any_local_file() {
     let f = fixture();
+    let private = f.core.opts.paths.as_ref().map(|p| p.private_dir());
     let thread = new_thread(&f.core, f._dir.path()).await;
     let options = f.core.drive_options(Some(&thread));
     assert!(!options.any_local_file);
+    assert_eq!(options.private_dir, private);
     assert!(
         options
             .file_roots
@@ -4097,7 +4111,8 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
         .unwrap();
         config += &format!("[harness.{name}]\npath = \"{}\"\n", script.display());
     }
-    let config_file = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config_file = paths.config_file();
     std::fs::write(&config_file, config).unwrap();
     // An empty PATH: never this computer's real agent CLIs.
     let empty = dir.path().join("empty-bin");
@@ -4106,7 +4121,7 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(config_file),
+            paths: Some(paths),
             env: Arc::new([("PATH".to_owned(), empty.display().to_string())].into()),
             ..Default::default()
         },
@@ -5174,7 +5189,7 @@ async fn prompts_save_list_and_delete_round_trip() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(home.join("config.toml")),
+            paths: Some(Paths::new(&home)),
             chats_dir: home.join("chats"),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
@@ -5406,7 +5421,7 @@ fn core_with_prices(dir: &std::path::Path, fetch: impl Fn() + Send + Sync + 'sta
         Store::open(&dir.join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(dir.join("config.toml")),
+            paths: Some(scratch_paths(dir)),
             fetch_prices: Some(Arc::new(move |url| {
                 assert_eq!(url, loft_config::UsageConfig::default().price_catalog);
                 fetch();
@@ -5461,7 +5476,7 @@ async fn prices_are_fetched_only_to_be_shown() {
         }
     });
     let configure = async |text: &str| {
-        std::fs::write(dir.path().join("config.toml"), text).unwrap();
+        std::fs::write(dir.path().join("private/config.toml"), text).unwrap();
         core.handle(Request::ReloadConfig).await.unwrap();
     };
 
@@ -5695,6 +5710,60 @@ async fn session_uses_updated_login_env_after_cold_boot() {
 
     let seen = seen_paths.lock().unwrap().clone();
     assert_eq!(seen, vec!["/fresh/login/bin:/usr/bin:/bin".to_owned()]);
+    core.shutdown().await;
+}
+
+/// An agent is told which folder is the engine's own, by the name the
+/// computer has for it.
+#[tokio::test]
+async fn a_session_is_told_the_private_folder() {
+    struct Telling(tokio::sync::mpsc::UnboundedSender<Option<PathBuf>>);
+
+    impl Harness for Telling {
+        fn id(&self) -> HarnessId {
+            FakeHarness.id()
+        }
+
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            FakeHarness.capabilities()
+        }
+
+        fn open_session(
+            &self,
+            cfg: loft_harness::SessionConfig,
+        ) -> anyhow::Result<loft_harness::SessionHandle> {
+            self.0.send(cfg.private_dir.clone()).unwrap();
+            FakeHarness.open_session(cfg)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let real = scratch_paths(&home).private_dir();
+    #[cfg(unix)]
+    let home = {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        link
+    };
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(Telling(tell))],
+        CoreOptions {
+            paths: Some(Paths::new(home)),
+            ..Default::default()
+        },
+    );
+    let thread = new_thread(&core, dir.path()).await;
+    let hello = Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "hello".into(),
+        attachments: vec![],
+    };
+    core.handle(hello).await.unwrap();
+    let told = told.recv().await.unwrap();
+    assert_eq!(told, Some(loft_config::canonicalize(real).unwrap()));
     core.shutdown().await;
 }
 

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Agents drive a thread's page (ADR-0017): the `browser_*` tools'
 //! [`BrowserCommand`]s run here, over the same DevTools connection the
 //! viewers' pictures and input use, so the app, the web client and the
@@ -101,6 +102,9 @@ pub struct DriveOptions {
     /// The thread has full access: it may open any local file (its agent
     /// can read any anyway).
     pub any_local_file: bool,
+    /// The engine's own folder: nothing in it is uploaded, nor opened below
+    /// full access.
+    pub private_dir: Option<PathBuf>,
 }
 
 /// The main frame's loads, as the browser reports them.
@@ -893,7 +897,9 @@ impl Agent<'_> {
         if let Ok(captures) = super::capture::folder(self.page) {
             roots.push(captures);
         }
+        let private = self.options.private_dir.as_deref();
         super::uploads::check_open(&path, &super::uploads::real_roots(&roots))
+            .and_then(|real| super::uploads::not_private(real, private))
             .map(|_| ())
             .map_err(BrowserError::Blocked)
     }

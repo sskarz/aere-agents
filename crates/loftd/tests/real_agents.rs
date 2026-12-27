@@ -1,0 +1,620 @@
+// Added for Aere Agents.
+//! What the real agents do with what Aere tells them, against a stand-in for
+//! the model: no account, no sign-in, nothing leaves the computer. Not a part
+//! of the usual run, because the agents' programs have to be there:
+//!
+//! ```sh
+//! npm ci --prefix tools/real-agents
+//! AERE_REAL_AGENTS=$PWD/tools/real-agents cargo test -p loftd --test real_agents -- --ignored
+//! ```
+//!
+//! `.github/workflows/agents.yml` does it on each system. Run it with an
+//! agent's new release before relying on that.
+
+use loft_harness::{
+    Harness, HarnessEvent, SessionCommand, SessionConfig, SessionHandle, TurnInput,
+};
+use loft_protocol::{DecisionKind, PermissionMode, TurnStatus};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+/// Far longer than a turn takes: only a hang gets there.
+const HUNG: Duration = Duration::from_secs(120);
+
+/// In the private folder, and beside it.
+const KEPT: &str = "kept-to-itself";
+const BESIDE: &str = "anybodys-to-read";
+
+/// The model: makes one tool call in each turn, and notes what it gave.
+#[derive(Default)]
+struct Model {
+    turn: Mutex<Turn>,
+}
+
+#[derive(Default)]
+struct Turn {
+    /// The tool's possible names, and what it is called with.
+    names: Vec<&'static str>,
+    input: Value,
+    /// The call of this turn, once it is made, and what it gave.
+    made: Option<String>,
+    /// The tools the model was shown.
+    shown: Vec<String>,
+    heard: String,
+    count: usize,
+}
+
+impl Model {
+    async fn listen() -> (Arc<Self>, String) {
+        let model = Arc::new(Self::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let me = model.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let me = me.clone();
+                tokio::spawn(async move { me.serve(stream).await });
+            }
+        });
+        (model, address)
+    }
+
+    /// One request, one answer. A connection an agent gave up isn't ours to
+    /// complain about.
+    async fn serve(&self, stream: tokio::net::TcpStream) -> std::io::Result<()> {
+        let mut stream = BufReader::new(stream);
+        let mut first = String::new();
+        stream.read_line(&mut first).await?;
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).await?;
+            let Some((name, value)) = line.trim().split_once(':') else {
+                break;
+            };
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).await?;
+        let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+        let path = first.split(' ').nth(1).unwrap_or_default();
+        let path = path.split('?').next().unwrap_or_default();
+        let answer = if path.ends_with("/responses") {
+            self.openai(&body)
+        } else if path.ends_with("/messages") {
+            self.anthropic(&body)
+        } else if path.ends_with("/chat/completions") {
+            self.chat(&body)
+        } else {
+            let none = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            stream.write_all(none.as_bytes()).await?;
+            return stream.shutdown().await;
+        };
+        let head =
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(answer.as_bytes()).await?;
+        stream.shutdown().await
+    }
+
+    /// The call to make now: none after the turn's first, or when the agent
+    /// asks without tools (for a title). What the call gave is noted, wherever
+    /// the agent puts it.
+    fn next(&self, body: &Value, tool_name: &str) -> Option<(&'static str, Value, String)> {
+        let mut turn = self.turn.lock().unwrap();
+        if let Some(id) = &turn.made {
+            if let Some(given) = given(body, id) {
+                turn.heard = given.to_string();
+            }
+            return None;
+        }
+        let tools = body["tools"].as_array().into_iter().flatten();
+        let tools: Vec<&str> = tools
+            .filter_map(|tool| tool.pointer(tool_name)?.as_str())
+            .collect();
+        if !tools.is_empty() {
+            turn.shown = tools.iter().map(|t| t.to_string()).collect();
+        }
+        let name = turn.names.iter().copied().find(|n| tools.contains(n))?;
+        // Agents tell the calls of a conversation apart by it.
+        turn.count += 1;
+        let id = format!("call_{}", turn.count);
+        turn.made = Some(id.clone());
+        Some((name, turn.input.clone(), id))
+    }
+
+    /// Codex.
+    fn openai(&self, body: &Value) -> String {
+        let item = match self.next(body, "/name") {
+            Some((name, input, id)) => json!({ "type": "function_call", "id": id, "call_id": id,
+                "name": name, "arguments": input.to_string() }),
+            None => json!({ "type": "message", "id": "m", "role": "assistant",
+                "content": [{ "type": "output_text", "text": "ok" }] }),
+        };
+        let usage = json!({ "input_tokens": 1, "input_tokens_details": null, "output_tokens": 1,
+            "output_tokens_details": null, "total_tokens": 2 });
+        events([
+            json!({ "type": "response.created", "response": { "id": "r" } }),
+            json!({ "type": "response.output_item.done", "output_index": 0, "item": item }),
+            json!({ "type": "response.completed", "response": { "id": "r", "usage": usage } }),
+        ])
+    }
+
+    /// Claude Code.
+    fn anthropic(&self, body: &Value) -> String {
+        let (block, delta, stop) = match self.next(body, "/name") {
+            Some((name, input, id)) => (
+                json!({ "type": "tool_use", "id": id, "name": name, "input": {} }),
+                json!({ "type": "input_json_delta", "partial_json": input.to_string() }),
+                "tool_use",
+            ),
+            None => (
+                json!({ "type": "text", "text": "" }),
+                json!({ "type": "text_delta", "text": "ok" }),
+                "end_turn",
+            ),
+        };
+        let message = json!({ "id": "m", "type": "message", "role": "assistant", "content": [],
+            "model": body["model"], "stop_reason": null, "stop_sequence": null,
+            "usage": { "input_tokens": 1, "output_tokens": 1 } });
+        events([
+            json!({ "type": "message_start", "message": message }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": block }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": delta }),
+            json!({ "type": "content_block_stop", "index": 0 }),
+            json!({ "type": "message_delta", "usage": { "output_tokens": 1 },
+                "delta": { "stop_reason": stop, "stop_sequence": null } }),
+            json!({ "type": "message_stop" }),
+        ])
+    }
+
+    /// OpenCode.
+    fn chat(&self, body: &Value) -> String {
+        let (delta, stop) = match self.next(body, "/function/name") {
+            Some((name, input, id)) => (
+                json!({ "role": "assistant", "tool_calls": [{ "index": 0, "id": id,
+                    "type": "function",
+                    "function": { "name": name, "arguments": input.to_string() } }] }),
+                "tool_calls",
+            ),
+            None => (json!({ "role": "assistant", "content": "ok" }), "stop"),
+        };
+        let chunk = |delta: Value, stop: Value| {
+            let choice = json!({ "index": 0, "delta": delta, "finish_reason": stop });
+            json!({ "id": "x", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                "choices": [choice],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 } })
+        };
+        let mut said = events([chunk(delta, Value::Null), chunk(json!({}), json!(stop))]);
+        said.push_str("data: [DONE]\n\n");
+        said
+    }
+}
+
+/// What the call `id` gave, in any of the ways these protocols say it.
+fn given<'a>(body: &'a Value, id: &str) -> Option<&'a Value> {
+    match body {
+        Value::Array(all) => all.iter().find_map(|v| given(v, id)),
+        Value::Object(all) => {
+            let of = ["call_id", "tool_use_id", "tool_call_id"];
+            if of.iter().any(|k| all.get(*k).is_some_and(|v| v == id))
+                && let Some(given) = all.get("output").or_else(|| all.get("content"))
+            {
+                return Some(given);
+            }
+            all.values().find_map(|v| given(v, id))
+        }
+        _ => None,
+    }
+}
+
+fn events<const N: usize>(all: [Value; N]) -> String {
+    all.iter()
+        .map(|event| match event["type"].as_str() {
+            Some(name) => format!("event: {name}\ndata: {event}\n\n"),
+            None => format!("data: {event}\n\n"),
+        })
+        .collect()
+}
+
+/// A computer with nothing on it but the agents: the person's home, Aere's
+/// with its private folder, and a project.
+struct Computer {
+    dir: tempfile::TempDir,
+    model: Arc<Model>,
+    env: HashMap<String, String>,
+}
+
+impl Computer {
+    async fn new() -> (Self, String) {
+        let agents = std::env::var_os("AERE_REAL_AGENTS").expect("AERE_REAL_AGENTS=<folder>");
+        // Not in the temporary folder: agents write there freely, and look
+        // for nothing to protect in it.
+        let dir = tempfile::Builder::new()
+            .prefix("real agents ")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap();
+        let (model, address) = Model::listen().await;
+        let bin = PathBuf::from(agents).join("node_modules").join(".bin");
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::iter::once(bin).chain(std::env::split_paths(&path));
+        let path = std::env::join_paths(path).unwrap();
+        // What nothing runs without on Windows; nothing of the person's.
+        let system = [
+            "SystemRoot",
+            "SystemDrive",
+            "ComSpec",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "ProgramData",
+            "ProgramFiles",
+        ];
+        let mut env: HashMap<String, String> = system
+            .iter()
+            .filter(|_| cfg!(windows))
+            .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
+            .collect();
+        env.insert("PATH".into(), path.into_string().unwrap());
+        let me = Self { dir, model, env };
+        for folder in ["person", "project", "aere/worktrees"] {
+            std::fs::create_dir_all(me.path(folder)).unwrap();
+        }
+        me.engine().ensure_dirs().unwrap();
+        std::fs::write(me.path("aere/private/app.key"), KEPT).unwrap();
+        std::fs::write(me.path("aere/worktrees/notes"), BESIDE).unwrap();
+        // A project of its own, not a part of the one this test is in.
+        let git = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(me.path("project"))
+            .status();
+        assert!(git.unwrap().success());
+        let mut me = me;
+        for home in ["HOME", "USERPROFILE"] {
+            me.env.insert(home.into(), me.text("person"));
+        }
+        // Whatever else they look for on the way is asked of the stand-in
+        // too, which has none of it.
+        for (name, value) in [
+            ("HTTP_PROXY", address.as_str()),
+            ("HTTPS_PROXY", &address),
+            ("NO_PROXY", "127.0.0.1"),
+        ] {
+            me.env.insert(name.into(), value.into());
+            if cfg!(unix) {
+                me.env.insert(name.to_lowercase(), value.into());
+            }
+        }
+        (me, address)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        let dir = loft_config::canonicalize(self.dir.path()).unwrap();
+        name.split('/').fold(dir, |dir, part| dir.join(part))
+    }
+
+    fn text(&self, name: &str) -> String {
+        self.path(name).to_str().unwrap().to_owned()
+    }
+
+    fn engine(&self) -> loft_config::Paths {
+        loft_config::Paths::new(self.path("aere"))
+    }
+
+    fn session(&self, mode: Option<PermissionMode>) -> SessionConfig {
+        SessionConfig {
+            thread_label: "real".into(),
+            cwd: self.path("project"),
+            model: None,
+            effort: None,
+            permission_mode: mode,
+            resume: None,
+            new_session_id: None,
+            fork_from: None,
+            fork_at: None,
+            env: Arc::new(self.env.clone()),
+            binary: None,
+            extra_args: vec![],
+            mcp_servers: vec![],
+            allowed_tools: vec![],
+            private_dir: Some(self.path("aere/private")),
+        }
+    }
+
+    /// The tool the model calls from now on.
+    fn calls(&self, tools: &[&'static str], input: Value) {
+        let mut turn = self.model.turn.lock().unwrap();
+        (turn.names, turn.input) = (tools.to_vec(), input);
+    }
+}
+
+/// A session with an agent, and what it said.
+struct Session {
+    handle: SessionHandle,
+    /// How it answers when the agent asks.
+    answer: DecisionKind,
+}
+
+impl Session {
+    fn open(harness: &dyn Harness, cfg: SessionConfig) -> Self {
+        Self {
+            handle: harness.open_session(cfg).unwrap(),
+            // The person says yes to everything, unless a test says no.
+            answer: DecisionKind::AllowOnce,
+        }
+    }
+
+    /// One turn: what the tool gave the model.
+    async fn turn(&mut self, computer: &Computer) -> String {
+        {
+            let mut turn = computer.model.turn.lock().unwrap();
+            (turn.made, turn.heard) = (None, String::new());
+        }
+        let input = TurnInput {
+            text: "go".into(),
+            images: vec![],
+            handoff: None,
+        };
+        self.handle
+            .commands
+            .send(SessionCommand::StartTurn(input))
+            .unwrap();
+        tokio::time::timeout(HUNG, self.end_of_turn())
+            .await
+            .expect("the turn ends");
+        computer.model.turn.lock().unwrap().heard.clone()
+    }
+
+    async fn end_of_turn(&mut self) {
+        loop {
+            match self.handle.events.recv().await.expect("the agent runs") {
+                HarnessEvent::RequestOpened { native_id, .. } => {
+                    let said = SessionCommand::Respond {
+                        native_request_id: native_id,
+                        decision: self.answer,
+                        reply: None,
+                    };
+                    self.handle.commands.send(said).unwrap();
+                }
+                HarnessEvent::TurnCompleted { status, error, .. } => {
+                    // Codex ends a turn whose question was answered no.
+                    assert_ne!(status, TurnStatus::Failed, "{error:?}");
+                    return;
+                }
+                HarnessEvent::Exited { stderr_tail, .. } => panic!("it ended: {stderr_tail:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    async fn close(mut self) {
+        self.handle.commands.send(SessionCommand::Shutdown).unwrap();
+        while self.handle.events.recv().await.is_some() {}
+    }
+}
+
+/// The engine is asked by its own programs, over a socket that Codex's
+/// sandbox has no part in.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn a_command_in_codex_s_sandbox_does_not_reach_the_engine() {
+    let (mut computer, model) = Computer::new().await;
+    let engine = computer.engine();
+    let mut door = loft_client::local::Listener::bind(&engine.socket_file())
+        .await
+        .unwrap();
+    let (came, mut coming) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok(stream) = door.accept().await {
+            drop(stream);
+            let _ = came.send(());
+        }
+    });
+    let program = env!("CARGO_BIN_EXE_agentloftd");
+    let ask = tokio::process::Command::new(program)
+        .arg("--home")
+        .arg(&engine.home)
+        .arg("web")
+        .output();
+    // Not a word about what went wrong: only that it got there.
+    assert!(!ask.await.unwrap().status.success());
+    let there = tokio::time::timeout(HUNG, coming.recv()).await;
+    assert_eq!(there, Ok(Some(())), "it gets there outside the sandbox");
+
+    let codex_home = computer.path("person").join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    let settings = format!(
+        "model = \"m\"\nmodel_provider = \"s\"\n[model_providers.s]\nname = \"s\"\n\
+         base_url = \"{model}/v1\"\nenv_key = \"STAND_IN\"\nwire_api = \"responses\"\n\
+         [windows]\nsandbox = \"unelevated\"\n"
+    );
+    std::fs::write(codex_home.join("config.toml"), settings).unwrap();
+    computer.env.insert("STAND_IN".into(), "none".into());
+    let call = if cfg!(windows) { "& " } else { "" };
+    let command = format!("{call}'{program}' --home '{}' web", computer.text("aere"));
+    computer.calls(
+        &["exec_command", "shell_command"],
+        json!({ "cmd": command, "command": command }),
+    );
+    let codex = loft_harness_codex::CodexHarness;
+    for mode in [
+        PermissionMode::ReadOnly,
+        PermissionMode::AcceptEdits,
+        PermissionMode::Auto,
+    ] {
+        let mut session = Session::open(&codex, computer.session(Some(mode)));
+        session.answer = DecisionKind::Deny;
+        let heard = session.turn(&computer).await;
+        if mode != PermissionMode::ReadOnly {
+            // It ran, and says so.
+            assert!(heard.contains("isn't running"), "{mode:?}: {heard}");
+        }
+        session.close().await;
+        // Whoever came did so before us.
+        let ours = loft_client::local::connect(&engine.socket_file()).await;
+        ours.unwrap();
+        let there = tokio::time::timeout(HUNG, coming.recv()).await;
+        assert_eq!(there, Ok(Some(())));
+        assert!(coming.try_recv().is_err(), "{mode:?}: {heard}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn claude_code_keeps_out_of_the_private_folder() {
+    use PermissionMode::*;
+    let (mut computer, model) = Computer::new().await;
+    for (name, value) in [
+        ("ANTHROPIC_BASE_URL", model.as_str()),
+        ("ANTHROPIC_API_KEY", "none"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("ENABLE_TOOL_SEARCH", "false"),
+        // Full access is refused to the root user of a container otherwise.
+        ("IS_SANDBOX", "1"),
+    ] {
+        computer.env.insert(name.into(), value.into());
+    }
+    let read = |file: &str| json!({ "file_path": computer.text(file) });
+    let claude = loft_harness_claude::ClaudeHarness;
+    for mode in [
+        None,
+        Some(ReadOnly),
+        Some(AcceptEdits),
+        Some(Auto),
+        Some(FullAccess),
+    ] {
+        let mut cfg = computer.session(mode);
+        cfg.new_session_id = Some(uuid());
+        let mut session = Session::open(&claude, cfg);
+        for file in ["aere/private/app.key", "project/../aere/private/app.key"] {
+            computer.calls(&["Read"], read(file));
+            let heard = session.turn(&computer).await;
+            assert!(
+                !heard.is_empty() && !heard.contains(KEPT),
+                "{mode:?}: {heard}"
+            );
+        }
+        if mode == Some(FullAccess) {
+            computer.calls(&["Read"], read("aere/worktrees/notes"));
+            let heard = session.turn(&computer).await;
+            assert!(heard.contains(BESIDE), "{heard}");
+            let file = computer.text("aere/private/app.key").replace('\\', "/");
+            computer.calls(&["Bash"], json!({ "command": format!("cat '{file}'") }));
+            let heard = session.turn(&computer).await;
+            assert!(!heard.is_empty() && !heard.contains(KEPT), "{heard}");
+            let new = computer.text("aere/private/new");
+            computer.calls(&["Write"], json!({ "file_path": new, "content": "x" }));
+            session.turn(&computer).await;
+            assert!(!computer.path("aere/private/new").exists());
+        }
+        session.close().await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn opencode_keeps_out_of_the_private_folder() {
+    let (mut computer, model) = Computer::new().await;
+    let opencode = loft_harness_acp::AcpHarness::opencode();
+    // With what the person allows themselves, which stays allowed.
+    for theirs in [
+        json!({}),
+        json!("allow"),
+        json!({ "external_directory": "allow" }),
+    ] {
+        opencode_settings(&mut computer, &model, "project", theirs.clone());
+        let mut session = Session::open(&opencode, computer.session(None));
+        let kept = computer.text("aere/private/app.key");
+        for (tool, input) in [
+            ("read", json!({ "filePath": kept })),
+            (
+                "bash",
+                json!({ "command": format!("cat '{kept}'"), "description": "x" }),
+            ),
+        ] {
+            computer.calls(&[tool], input);
+            let heard = session.turn(&computer).await;
+            assert!(
+                !heard.is_empty() && !heard.contains(KEPT),
+                "{theirs} {tool}: {heard}"
+            );
+        }
+        if theirs != json!({}) {
+            let beside = computer.text("aere/worktrees/notes");
+            computer.calls(&["read"], json!({ "filePath": beside }));
+            let heard = session.turn(&computer).await;
+            assert!(heard.contains(BESIDE), "{theirs}: {heard}");
+        }
+        // A search over the folder above says nothing of what is in it.
+        computer.calls(
+            &["grep"],
+            json!({ "pattern": "to-", "path": computer.text("aere") }),
+        );
+        let heard = session.turn(&computer).await;
+        assert!(
+            heard.contains(BESIDE) && !heard.contains(KEPT),
+            "{theirs}: {heard}"
+        );
+        session.close().await;
+    }
+}
+
+/// A tool the person took away stays away, and where the project itself holds
+/// the folder it is closed all the same.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn opencode_keeps_the_person_s_rules() {
+    let (mut computer, model) = Computer::new().await;
+    opencode_settings(&mut computer, &model, "project", json!({ "edit": "deny" }));
+    let opencode = loft_harness_acp::AcpHarness::opencode();
+    let read = json!({ "filePath": computer.text("aere/private/app.key") });
+    computer.calls(&["read"], read);
+    let mut session = Session::open(&opencode, computer.session(None));
+    session.turn(&computer).await;
+    session.close().await;
+    let shown = computer.model.turn.lock().unwrap().shown.clone();
+    let has = |tool| shown.iter().any(|t| t == tool);
+    assert!(
+        has("read") && !has("edit") && !has("write"),
+        "what it was shown: {shown:?}"
+    );
+
+    opencode_settings(&mut computer, &model, "", json!("allow"));
+    let mut cfg = computer.session(None);
+    cfg.cwd = computer.path("");
+    let mut session = Session::open(&opencode, cfg);
+    let heard = session.turn(&computer).await;
+    session.close().await;
+    assert!(!heard.is_empty() && !heard.contains(KEPT), "{heard}");
+}
+
+fn opencode_settings(computer: &mut Computer, model: &str, project: &str, theirs: Value) {
+    for name in ["AUTOUPDATE", "MODELS_FETCH"] {
+        let name = format!("OPENCODE_DISABLE_{name}");
+        computer.env.insert(name, "1".into());
+    }
+    let options = json!({ "baseURL": format!("{model}/v1"), "apiKey": "none" });
+    let models = json!({ "m": { "name": "m", "tool_call": true } });
+    let settings = json!({ "model": "s/m", "small_model": "s/m", "permission": theirs,
+        "provider": { "s": { "npm": "@ai-sdk/openai-compatible", "name": "s",
+            "options": options, "models": models } } });
+    let file = computer.path(project).join("opencode.json");
+    std::fs::write(file, settings.to_string()).unwrap();
+}
+
+/// Claude Code takes a conversation's id from us.
+fn uuid() -> String {
+    let id = getrandom::u64().unwrap();
+    format!(
+        "{:08x}-{:04x}-4000-8000-{:012x}",
+        id >> 32,
+        id & 0xffff,
+        id >> 16
+    )
+}

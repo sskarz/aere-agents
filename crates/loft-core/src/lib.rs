@@ -206,8 +206,10 @@ pub struct CoreOptions {
     /// Where new projects (made from a name) go.
     pub projects_dir: PathBuf,
     pub worktrees_dir: PathBuf,
-    /// `config.toml`, re-read on `Request::ReloadConfig`.
-    pub config_file: Option<PathBuf>,
+    /// The home folder: its `config.toml` is re-read on
+    /// `Request::ReloadConfig`, and agents are told to keep out of what is
+    /// private in it. `None`: nothing is read or kept there (tests).
+    pub paths: Option<loft_config::Paths>,
     /// Where uploaded attachments are stored (`~/.agentloft/attachments`).
     pub attachments_dir: PathBuf,
     /// Where ephemeral out-of-band secrets are written (`~/.agentloft/run/secrets`).
@@ -243,7 +245,7 @@ impl Default for CoreOptions {
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
-            config_file: None,
+            paths: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
@@ -294,7 +296,7 @@ pub struct Core {
     /// Worktree setup commands to run before a thread's first prompt.
     pending_setup: Mutex<HashMap<ThreadId, String>>,
     /// The worktree setup command the user allowed per project (by id),
-    /// kept in `<home>/setup-approved.json`: a project's own config names
+    /// kept in `<private>/setup-approved.json`: a project's own config names
     /// it, so a cloned repository (or an agent editing that file) must not
     /// get a command run outside any sandbox unasked.
     setup_approved: Mutex<HashMap<String, String>>,
@@ -596,8 +598,8 @@ impl Core {
     }
 
     fn setup_approvals_file(&self) -> Option<PathBuf> {
-        let home = self.opts().config_file.as_ref()?.parent()?;
-        Some(home.join("setup-approved.json"))
+        let private = self.opts().paths.as_ref()?.private_dir();
+        Some(private.join("setup-approved.json"))
     }
 
     /// Whether the user allowed exactly `cmd` as `project`'s worktree setup.
@@ -1175,10 +1177,10 @@ impl Core {
     }
 
     fn reload_config(&self) -> CoreResult<Response> {
-        let Some(file) = &self.opts.config_file else {
+        let Some(paths) = &self.opts.paths else {
             return Ok(Response::Ok);
         };
-        let config = loft_config::Config::load_file(file)
+        let config = loft_config::Config::load(paths)
             .map_err(|e| ErrorBody::new(ErrorCode::BadRequest, format!("{e:#}")))?;
         self.voice.unload_after_changed(config.voice.unload_after());
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
@@ -1483,10 +1485,9 @@ impl Core {
     fn browser_setup(&self) -> CoreResult<(PathBuf, Option<String>)> {
         let profile = self
             .opts()
-            .config_file
+            .paths
             .as_ref()
-            .and_then(|f| f.parent())
-            .map(|home| home.join("browser").join("profile"))
+            .map(|paths| paths.private_dir().join("browser").join("profile"))
             .ok_or_else(|| {
                 ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
             })?;
@@ -1531,6 +1532,7 @@ impl Core {
             // temporary folder); local pages from the workspace.
             file_roots,
             any_local_file,
+            private_dir: self.opts.paths.as_ref().map(|p| p.private_dir()),
         }
     }
 
@@ -1743,10 +1745,7 @@ impl Core {
                 let icon = icon.map(|i| i.trim().to_owned()).filter(|i| !i.is_empty());
                 // An image from elsewhere (an agent's pick) is copied in,
                 // so it stays put.
-                let icon = match (
-                    icon,
-                    self.opts().config_file.as_ref().and_then(|f| f.parent()),
-                ) {
+                let icon = match (icon, self.opts().paths.as_ref().map(|p| p.home.as_path())) {
                     (Some(src), Some(home))
                         if !already_an_icon(std::path::Path::new(&src), home) =>
                     {

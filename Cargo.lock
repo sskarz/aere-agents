@@ -5421,6 +5421,7 @@ dependencies = [
  "loft-harness",
  "loft-protocol",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "workspace-hack",

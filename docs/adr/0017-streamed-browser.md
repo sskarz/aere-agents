@@ -1,3 +1,4 @@
+<!-- Changed for Aere Agents. -->
 # ADR-0017: A browser the daemon runs, streamed to every viewer
 
 - **Status:** Accepted. Merged to main on 2026-11-10; the decisions marked "to review" are still the product owner's to revisit.
@@ -15,7 +16,7 @@
 ### 1. The browser
 
 - A Chromium-family browser that is already installed (Chrome, Chromium, Edge or Brave; `[browser] executable` picks one). Agentloft doesn't ship one.
-- Headless, with a profile of its own under the Agentloft home (`browser/profile`, mode 0700), so its cookies and logins are separate from the user's everyday browser.
+- Headless, with a profile of its own under the Agentloft home (`private/browser/profile`, mode 0700), so its cookies and logins are separate from the user's everyday browser.
 - Driven over the DevTools protocol on a **pipe** (`--remote-debugging-pipe`), not a port. Only the daemon holds the pipe; no other program on the machine, and no web page, can attach to it.
 - Started with the first page, asked to close when the daemon stops, and stopped five minutes after its last page closes.
 - Settings ▸ Browser (`[browser]` in `config.toml`) holds what both browser panels share, the search engine and the home page, and which browser the daemon runs. A browser session may change the first two, not the last.
