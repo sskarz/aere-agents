@@ -40,7 +40,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - The browser it drives doesn't reach the engine's own web page at its port or names, unless a proxy set for the whole computer takes it there; it would still have to pair. When web access is turned on or changed, that browser starts again and its tabs close.
 - Each project has a browser of its own, so its agents don't have the sign-ins the person made in another project's. All chats without a project share one.
 
-**A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has none. With them an agent
+**A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has the memory alone. With them an agent
 
 - lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart, when a card or the project's setup held it up, and when it would go on by itself after a limit. A name that no project has is answered with the names there are, 40 at most.
 - asks its coordinator something, if it is a thread, whatever the coordinator's mode is. The question says that an agent wrote it.
@@ -48,6 +48,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - has a thread work in the folder its coordinator works in, or in a copy of it. What two threads write in the same folder, each can read.
 - is named, by the engine, as the one who wrote, in the chat and at the top of what the other agent gets: nothing it writes arrives as the person's, also when an automation it saved sends it. Where the person's message is passed on, the engine takes it from the chat.
 - fills the person's composer with a button on a page it made, and sends nothing with it.
+- reads and writes the project's notes, whatever its mode is: all its agents and the person share them. A chat outside projects does that with the notes of those chats, while the person has *Remember across chats* on, and with no project's. Each note says who saved it, known from the key. It is given to an agent as text that somebody else wrote. What an agent changes or deletes can be put back. It never changes a rule of the person's, and makes one only out of one whole message that the person wrote in these chats, which they are shown.
 - can send so much in a minute, and two agents write to and fro only so often before the person writes. All lengths have limits (`aere_tools::limits`).
 
 A coordinator can ask another project's something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats.
@@ -103,7 +104,7 @@ Besides, it can start a chat, and add a project. To pick a folder it sees the na
 
 ## The private folder
 
-`<home>/private` holds what is the engine's own: the app's key, the door's key and its list of devices, every conversation, the settings with agents' variables, who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
+`<home>/private` holds what is the engine's own: the app's key, the door's key and its list of devices, every conversation, the notes, the settings with agents' variables, who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
 
 | Agent | How it is told | What it holds back |
 |---|---|---|
@@ -149,6 +150,11 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
 | `project_icon` | no | yes | |
+| `list_notes` | no | yes | An agent has its `memory` tool |
+| `read_note` | no | yes | |
+| `save_note` | no | yes | As the person's |
+| `delete_note` | no | yes | It can be put back |
+| `restore_note` | no | yes | |
 | `project_actions` | no | yes | |
 | `get_settings` | no | yes | Elsewhere: agents' variables and arguments are left out |
 | `change_setting` | no | limits | How it looks and behaves, not what runs |

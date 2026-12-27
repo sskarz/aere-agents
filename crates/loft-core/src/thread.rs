@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
 /// What an agent is sent to go on with a turn that was cut off.
-const CARRY_ON: &str = "Continue where you left off.";
+pub(crate) const CARRY_ON: &str = "Continue where you left off.";
 
 pub(crate) type Reply = oneshot::Sender<CoreResult<Response>>;
 
@@ -144,6 +144,13 @@ pub(crate) enum ThreadCmd {
         id: ItemId,
         body: ItemBody,
         step: StepDone,
+        reply: Reply,
+    },
+    /// Say something to the person at the end of the chat, unless `id` is
+    /// there already.
+    PutNotice {
+        id: ItemId,
+        text: String,
         reply: Reply,
     },
     /// The agent is about to do something with a project's tool.
@@ -870,6 +877,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.put_card(id, body, step));
+            }
+            ThreadCmd::PutNotice { id, text, reply } => {
+                let _ = reply.send(self.put_notice(id, text));
             }
             ThreadCmd::Acts { reply } => {
                 let _ = reply.send(self.write_down_that_it_acts());
@@ -1630,6 +1640,20 @@ impl ThreadActor {
         };
         self.core
             .commit_step(vec![Event::ItemUpserted { item }], Some(step))?;
+        Ok(Response::Ok)
+    }
+
+    /// Once, however often it is asked for.
+    fn put_notice(&mut self, id: ItemId, text: String) -> CoreResult<Response> {
+        if self.load_item(&id)?.is_none() {
+            let level = loft_protocol::NoticeLevel::Info;
+            let body = ItemBody::Notice { level, text };
+            let item = Item {
+                id,
+                ..self.new_item(None, body, ItemStatus::Completed)?
+            };
+            self.core.commit(vec![Event::ItemUpserted { item }])?;
+        }
         Ok(Response::Ok)
     }
 
@@ -3596,7 +3620,7 @@ impl ThreadActor {
         let standing_note = (self.thread.harness.as_str() == HarnessId::CODEX
             && opts.mcp_bridge.is_some()
             && self.core.config().threads.codex_note)
-            .then(|| Core::seat(&self.thread).note_for_codex(false))
+            .then(|| self.core.seat(&self.thread).note_for_codex(false))
             .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));

@@ -368,6 +368,30 @@ impl Folder {
         Ok(versions_in(&self.history(file))?)
     }
 
+    /// Of files that aren't there any more, the last version of each. The last to go comes first.
+    pub fn gone(&self, most: usize) -> Result<Vec<(String, Version)>, Refusal> {
+        let all = self.own().join("history");
+        for folder in [&self.0, &self.own(), &all] {
+            if !file::folder_is_there(folder)? {
+                return Ok(Vec::new());
+            }
+        }
+        let listing = self.list()?;
+        let mut gone = Vec::new();
+        for (name, kind) in file::list(&all)? {
+            if kind.is_dir()
+                && is_file_name(&name)
+                && !listing.is_taken(&name)
+                && let Some(last) = versions_in(&all.join(&name))?.into_iter().next()
+            {
+                gone.push((name, last));
+            }
+        }
+        gone.sort_by(|(a, was), (b, is)| is.at.cmp(&was.at).then_with(|| a.cmp(b)));
+        gone.truncate(most);
+        Ok(gone)
+    }
+
     pub fn read_version(&self, file: &str, id: &str) -> Result<Option<String>, Refusal> {
         if !self.versions(file)?.iter().any(|version| version.id == id) {
             return Ok(None);

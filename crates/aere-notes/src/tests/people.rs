@@ -197,6 +197,31 @@ fn an_earlier_version_comes_back_and_can_be_undone() {
 }
 
 #[test]
+fn deleted_notes_are_listed_until_they_are_back() {
+    let lab = Lab::new();
+    let gone = |most| {
+        let gone = lab.notes.gone(most).unwrap().into_iter();
+        gone.map(|(file, _)| file).collect::<Vec<_>>()
+    };
+    assert_eq!(gone(9), [""; 0]);
+    for (file, name) in [("a.md", "Alpha"), ("b.md", "Beta"), ("c.md", "Gamma")] {
+        lab.create(file, &note(name, name, "One.\n")).unwrap();
+    }
+    lab.replace("a.md", "One.", "Two.").unwrap();
+    // One that was only changed isn't gone.
+    assert_eq!(gone(9), [""; 0]);
+    for file in ["b.md", "a.md"] {
+        lab.notes.delete(file, &coordinator(), lab.now()).unwrap();
+    }
+    assert_eq!(gone(9), ["a.md", "b.md"]);
+    assert_eq!(gone(1), ["a.md"]);
+    let (file, last) = lab.notes.gone(1).unwrap().remove(0);
+    lab.notes.restore(&file, &last.id, lab.now()).unwrap();
+    assert!(lab.text("a.md").unwrap().contains("Two."));
+    assert_eq!(gone(9), ["b.md"]);
+}
+
+#[test]
 fn a_file_they_took_away_leaves_nothing_to_the_next_one() {
     let lab = Lab::new();
     let theirs = rule("Alpha", "always check", "always check");

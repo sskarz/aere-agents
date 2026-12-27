@@ -16,8 +16,8 @@ use aere_inbox::{NotForwarded, Reported, Separation, Unsent, separation};
 use aere_tools::answer::Said;
 use aere_tools::answer::threads::{self as words, OtherProject, Problem};
 use aere_tools::{
-    Agent, Answer, Call, Forward, Name, Nonce, PersonQuestion, Place, Refusal, Role, Seat, Sharer,
-    Start, To, Workplace, limits,
+    Agent, Answer, Call, Command, Forward, Name, Nonce, PersonQuestion, Place, Refusal, Role, Seat,
+    Sharer, Start, To, Workplace, limits,
 };
 use loft_protocol::{
     ErrorBody, ErrorCode, Event, HarnessId, ItemBody, MessageFrom, Project, ProjectId, Question,
@@ -29,9 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 use uuid::Uuid;
 
-/// Those that are done here. The others come with the notes, the artifacts
-/// and the plans.
-const READY: [Name; 9] = [
+/// Those that are done here. The others come with the artifacts and the
+/// plans.
+const READY: [Name; 10] = [
     Name::ListThreads,
     Name::ReadThread,
     Name::StartThread,
@@ -41,9 +41,11 @@ const READY: [Name; 9] = [
     Name::AskCoordinator,
     Name::Report,
     Name::AskPerson,
+    Name::Memory,
 ];
 const NOT_READY: &str =
-    "(No memory tool, artifacts, propose_threads or aere-projects skill in this version yet.)";
+    "(No artifacts, propose_threads or aere-projects skill in this version yet.)";
+const NO_CHAT_SKILL: &str = "(No artifacts or aere-memory skill in this version yet.)";
 /// Rows of `list_threads`.
 const LISTED: usize = 40;
 
@@ -51,9 +53,9 @@ const LISTED: usize = 40;
 const FULL: ErrorCode = ErrorCode::Unsupported;
 
 /// Done, or why not: both are answers for the agent.
-type Done = Result<Answer, Refusal>;
+pub(crate) type Done = Result<Answer, Refusal>;
 
-fn nonce() -> Nonce {
+pub(crate) fn nonce() -> Nonce {
     // A v4 id is random but for six bits, none of them in the last bytes.
     let (a, b) = (Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes());
     let mut bytes = [0; 8];
@@ -62,7 +64,7 @@ fn nonce() -> Nonce {
     Nonce(bytes)
 }
 
-fn agent(harness: &HarnessId) -> Agent {
+pub(crate) fn agent(harness: &HarnessId) -> Agent {
     let mut all = Agent::ALL.into_iter();
     all.find(|agent| agent.name() == harness.as_str())
         .unwrap_or(Agent::Other)
@@ -143,7 +145,11 @@ impl Caller {
 }
 
 impl Core {
-    pub(crate) fn seat(me: &Thread) -> Seat {
+    pub(crate) fn seat(&self, me: &Thread) -> Seat {
+        let in_chats = || {
+            let project = self.project(&me.project_id);
+            project.is_ok_and(|project| self.is_chats(&project))
+        };
         Seat {
             role: match me.role {
                 Some(ThreadRole::Coordinator) => Role::Coordinator,
@@ -151,7 +157,7 @@ impl Core {
                 None => Role::Chat,
             },
             asks_by_itself: me.harness.as_str() == HarnessId::CLAUDE,
-            remembers: false,
+            remembers: self.config().threads.remember_chats && me.role.is_none() && in_chats(),
             carries_on: false,
         }
     }
@@ -169,19 +175,24 @@ impl Core {
     }
 
     /// The tools of this agent's chat, and what it is told of its part.
-    pub(crate) fn agent_tools(&self, me: &ThreadId) -> CoreResult<Response> {
+    pub(crate) async fn agent_tools(&self, me: &ThreadId) -> CoreResult<Response> {
         let me = self.load_thread(me)?;
-        let seat = Self::seat(&me);
-        let (tools, instructions) = if seat.role == Role::Chat {
-            (Vec::new(), String::new())
+        let seat = self.seat(&me);
+        let mut tools = seat.tools();
+        tools.retain(|tool| READY.iter().any(|one| one.as_str() == tool.name));
+        let instructions = if seat.role == Role::Chat {
+            let has_notes = seat.remembers && self.has_chat_notes().await;
+            let told = seat.instructions("", None, has_notes);
+            if seat.remembers {
+                format!("{told}\n\n{NO_CHAT_SKILL}")
+            } else {
+                told
+            }
         } else {
-            let caller = self.caller(&me.id)?;
-            let place = caller.place(&me);
-            let mut tools = seat.tools();
-            tools.retain(|tool| READY.iter().any(|one| one.as_str() == tool.name));
+            let place = self.caller(&me.id)?.place(&me);
             let told = seat.instructions("", Some(&place), false);
             // First: some agents get only the beginning.
-            (tools, format!("{NOT_READY}\n\n{told}"))
+            format!("{NOT_READY}\n\n{told}")
         };
         Ok(Response::Json {
             value: serde_json::json!({ "tools": tools, "instructions": instructions }),
@@ -199,11 +210,14 @@ impl Core {
             let value = serde_json::to_value(answer).map_err(internal)?;
             Ok(Response::Json { value })
         };
-        let answer = match aere_tools::read(Self::seat(&caller.me), name, arguments) {
+        let answer = match aere_tools::read(self.seat(&caller.me), name, arguments) {
             Ok(call) => {
                 let only_reads = matches!(
                     call,
-                    Call::ListThreads | Call::ReadThread { .. } | Call::ReadReports { .. }
+                    Call::ListThreads
+                        | Call::ReadThread { .. }
+                        | Call::ReadReports { .. }
+                        | Call::Memory(Command::View(_))
                 );
                 if !only_reads {
                     if self.is_stopped_coordinator(agent.thread()) {
@@ -237,6 +251,10 @@ impl Core {
             Call::ReopenThread(thread) => self.reopen_for_agent(&caller, thread).await,
             Call::AskCoordinator { question } => self.ask_coordinator(&caller, question).await,
             Call::Report { text, done } => self.report(&caller, &text, done).await,
+            Call::Memory(command) => {
+                self.memory_for_agent(&caller.me, &caller.project, command)
+                    .await
+            }
             Call::AskPerson(question) => self.ask_the_person(&caller, question).await,
             other => Err(Refusal(format!(
                 "{} isn't in this version of Aere yet. Go on without it.",

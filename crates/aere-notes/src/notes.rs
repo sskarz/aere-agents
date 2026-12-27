@@ -211,6 +211,12 @@ impl Notes {
         self.folder.versions(file)
     }
 
+    /// Notes that were deleted, each with the last thing it said, the last deleted first. At most `most`.
+    pub fn gone(&self, most: usize) -> Result<Vec<(String, Version)>, Refusal> {
+        let _lock = self.lock()?;
+        self.folder.gone(most)
+    }
+
     // Changing, for agents and the person
 
     /// Makes a note, or the index if there is none. A new note gets its line in the index.

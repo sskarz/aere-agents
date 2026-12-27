@@ -55,9 +55,9 @@ These have nothing of ours beside them:
 
 ## In the engine
 
-`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `read_chat` alone.
+`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory` and `read_chat`. `project_notes.rs` does the `memory` calls, and what the person asks of the notes.
 
-- **Not there yet:** `memory`, the artifacts, `propose_threads`, `update_status`, `earlier_chat` and the skills. They are left out of the list, and the agent is told so.
+- **Not there yet:** the artifacts, `propose_threads`, `update_status`, `earlier_chat` and the skills. They are left out of the list, and the agent is told so.
 - An agent asks for its tools once, when its session starts. The list doesn't change after that (`listChanged: false`): one that changes makes an agent read its whole conversation again.
 - What an agent of a project is told begins with the project's part, because agents show only the start of it.
 - A thread's first message is written down in the same stroke as the thread, a card in the chat in the same stroke as the number of the step that shows it. What is written down is done, and done once.
@@ -65,6 +65,8 @@ These have nothing of ours beside them:
 - A write that fails is as if nothing had been heard: the inbox is put back, and a step that couldn't be done is tried again a little later, as is news for a coordinator whose program didn't start.
 - A coordinator whose turn failed gets its news with the person's next message, or when one of its threads asks it something. One the person stopped hears nothing until they write, also after a restart, and what its agent left running can only look: tools that do something are refused.
 - `crates/loft-core/src/project_tests.rs` ends the daemon after every write of a project with three threads, and looks at what is lost or there twice.
+- The notes are in `<home>/private/notes`, one folder for each project and one for all chats outside projects (`threads.remember_chats`). A project's go with it. The background tidy isn't there yet.
+- A rule that an agent made is said in the chat it was made in and in the coordinator's. The daemon may end between the two: whoever looks at the notes next has it said.
 - While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
 
 ## For whoever adds the rest

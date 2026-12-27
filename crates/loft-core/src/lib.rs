@@ -22,6 +22,7 @@ mod pages;
 mod plan_use;
 mod ports;
 mod project_files;
+mod project_notes;
 mod project_tools;
 mod projects;
 mod prompts;
@@ -231,6 +232,9 @@ pub struct CoreOptions {
     /// Where new projects (made from a name) go.
     pub projects_dir: PathBuf,
     pub worktrees_dir: PathBuf,
+    /// What agents and the person write down for later chats. `None`: there
+    /// are no notes.
+    pub notes_dir: Option<PathBuf>,
     /// The home folder: its `config.toml` is re-read on
     /// `Request::ReloadConfig`, and agents are told to keep out of what is
     /// private in it. `None`: nothing is read or kept there (tests).
@@ -282,6 +286,7 @@ impl Default for CoreOptions {
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
+            notes_dir: None,
             paths: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
@@ -2101,6 +2106,19 @@ impl Core {
                 self.press_card(&project_id, &thread_id, &request_id, &press, false)
                     .await
             }
+            Request::ListNotes { project_id } => self.list_notes(&project_id).await,
+            Request::ReadNote { project_id, file } => self.read_note(&project_id, file).await,
+            Request::SaveNote {
+                project_id,
+                draft,
+                over,
+            } => self.save_note(&project_id, draft, over).await,
+            Request::DeleteNote { project_id, file } => self.delete_note(&project_id, file).await,
+            Request::RestoreNote {
+                project_id,
+                file,
+                version,
+            } => self.restore_note(&project_id, file, version).await,
             Request::AgentTools | Request::AgentToolCall { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
                 "only an agent has these tools",
@@ -2980,9 +2998,9 @@ impl Core {
     /// Delete every thread of the project (stopping them, removing their
     /// worktrees and checkpoints), then its entry. Files stay on disk.
     async fn remove_project(self: &Arc<Self>, id: &ProjectId) -> CoreResult<Response> {
-        if self.with_store(|s| s.project(id))?.is_none() {
-            return Err(ErrorBody::new(ErrorCode::NotFound, "project not found"));
-        }
+        let project = self
+            .with_store(|s| s.project(id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         // Its automations first: they would start threads in it.
         let gone: Vec<Event> = self
             .with_store(|s| s.automations())?
@@ -2997,6 +3015,7 @@ impl Core {
         for t in threads.iter().filter(|t| &t.project_id == id) {
             self.delete_thread(&t.id).await?;
         }
+        self.forget_notes(&project).await;
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;

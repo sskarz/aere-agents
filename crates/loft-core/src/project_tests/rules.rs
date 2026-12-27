@@ -166,7 +166,7 @@ impl Working {
 }
 
 impl Lead {
-    fn core(&self) -> &Arc<Core> {
+    pub(super) fn core(&self) -> &Arc<Core> {
         &self.daemon.core
     }
 
@@ -175,7 +175,7 @@ impl Lead {
     }
 
     /// A thread of the coordinator's whose task is `task`.
-    async fn thread(&self, task: &str) -> Thread {
+    pub(super) async fn thread(&self, task: &str) -> Thread {
         let start = json!({ "agent": HAND, "task": task, "title": "Part", "pass_on": "none" });
         let started = self.call("start_thread", start).await;
         assert!(!started.is_error, "{}", started.text);
@@ -212,7 +212,7 @@ impl Lead {
         delivered(self.core(), chat)
     }
 
-    async fn rests(&self, chat: &ThreadId) {
+    pub(super) async fn rests(&self, chat: &ThreadId) {
         until("it rests", || {
             is_free(self.core(), chat) && self.waiting(chat).is_empty()
         })
@@ -220,7 +220,7 @@ impl Lead {
     }
 
     /// The daemon again, with what is on its disk. Nobody has ended a turn.
-    async fn again(self) -> Self {
+    pub(super) async fn again(self) -> Self {
         self.daemon.life.ends_after(0);
         let Self {
             daemon, machine, ..

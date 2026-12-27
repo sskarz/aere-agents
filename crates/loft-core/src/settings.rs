@@ -215,6 +215,11 @@ const KEYS: &[Key] = &[
         about: "When an agent has nearly used up its plan, or its limit stopped it: \"ask\" whether another agent goes on (default), or hand the thread over without a question, to the one with the most left (\"most_left\") or always to one agent (its id: \"codex\", \"claude\", …). The other agent's maker then gets the conversation",
     },
     Key {
+        key: "threads.remember_chats",
+        kind: Kind::Bool,
+        about: "The agents of chats outside projects share one memory of what you want remembered (default on)",
+    },
+    Key {
         key: "threads.suggest_next",
         kind: Kind::Bool,
         about: "After each turn, offer the agent's guess at your next message in the empty composer (Tab takes it); the agent is asked once per turn (default off)",
