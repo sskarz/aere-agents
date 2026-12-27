@@ -3089,6 +3089,9 @@ impl Core {
             let answer_file = dir.join(format!("agentloft-ask-{}.txt", uuid::Uuid::new_v4()));
             let mut cmd = tokio::process::Command::new(&binary);
             loft_harness::process::configure_group(&mut cmd);
+            // `EndGroup` ends it. Were it killed first, Windows could no
+            // longer find what it started.
+            cmd.kill_on_drop(false);
             match kind.as_str() {
                 HarnessId::CLAUDE => {
                     cmd.args(["-p", "--output-format", "text"]);
