@@ -1238,7 +1238,7 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
                         })
                         .await
                     {
-                        Ok(Response::Models { models }) => models
+                        Ok(Response::Models { models, .. }) => models
                             .into_iter()
                             .map(|m| {
                                 json!({

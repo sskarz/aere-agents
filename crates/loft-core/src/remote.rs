@@ -63,6 +63,8 @@ fn browser_off() -> ErrorBody {
 fn remote_may_set(key: &str) -> bool {
     let parts: Vec<&str> = key.split('.').collect();
     match parts.as_slice() {
+        // Hands chats to another agent's maker by itself.
+        ["threads", "when_low"] => false,
         ["ui", ..] | ["worktrees", _] | ["titles", _] | ["threads", _] | ["voice", _] => true,
         // How the browser tab behaves; not which program is run for it.
         ["browser", "search" | "home"] => true,
@@ -594,6 +596,7 @@ impl Core {
             | Request::MoveQueued { .. }
             | Request::SendQueued { .. }
             | Request::ResumeAtReset { .. }
+            | Request::HandOff { .. }
             | Request::Interrupt { .. }
             | Request::AgentInfo { .. }
             | Request::PlanLimits { .. }
@@ -1318,6 +1321,8 @@ mod tests {
             "web.bind",
             // Which program the daemon runs as its browser.
             "browser.executable",
+            // Whose maker gets the conversations.
+            "threads.when_low",
         ] {
             let r = remote(&f, set(key, serde_json::json!("x"))).await;
             assert!(is_forbidden(&r), "{key}: {r:?}");

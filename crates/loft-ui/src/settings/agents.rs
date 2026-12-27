@@ -692,7 +692,7 @@ impl SettingsView {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let key = this.agent_key("default_permission_mode");
                         let v = match mode {
-                            None => SettingValue::Unset,
+                            None => SettingValue::Str("harness-default".into()),
                             Some(m) => SettingValue::Str(
                                 serde_json::to_value(m)
                                     .ok()

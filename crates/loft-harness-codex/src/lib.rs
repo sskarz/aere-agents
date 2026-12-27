@@ -8,14 +8,15 @@ pub mod translate;
 
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
+use loft_harness::modes::Picked;
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
-    Brought, Capabilities, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
-    SessionEnds, SessionHandle,
+    Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
+    SessionConfig, SessionEnds, SessionHandle,
 };
-use loft_protocol::HarnessId;
+use loft_protocol::{HarnessId, PermissionMode};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -47,7 +48,7 @@ impl Harness for CodexHarness {
         &self,
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
-    ) -> Result<Vec<loft_protocol::ModelInfo>> {
+    ) -> Result<Offered> {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
@@ -122,6 +123,10 @@ impl Harness for CodexHarness {
         }
         let translator = translator_for(&cfg);
         let (mut handle, ends) = SessionHandle::pair();
+        let (asked, now) = (cfg.picked(), starts_in(&cfg));
+        if now != asked {
+            ends.emit(HarnessEvent::InMode { asked, now });
+        }
         handle.pid = child.id();
         tokio::spawn(async move {
             let events = ends.events.clone();
@@ -151,25 +156,37 @@ enum RunEnd {
     Eof,
 }
 
+/// The mode a session starts in. Codex has an automatic one, unless an
+/// administrator took it away: then what it has by itself.
+fn starts_in(cfg: &SessionConfig) -> Picked {
+    let picked = cfg.picked();
+    if !picked.open {
+        return picked;
+    }
+    let has = cfg.modes.is_empty()
+        || (cfg.modes.iter()).any(|m| m.level == Some(PermissionMode::Auto) && !m.at_least);
+    Picked {
+        level: has.then_some(PermissionMode::Auto),
+        open: true,
+        ..Default::default()
+    }
+}
+
 /// What `cfg` says, in Codex's words.
 fn translator_for(cfg: &SessionConfig) -> Translator {
+    let picked = starts_in(cfg);
     let mut translator = Translator::new(
         cfg.cwd.to_string_lossy().into_owned(),
         cfg.model.clone(),
-        cfg.permission_mode,
+        picked.level,
         cfg.resume.clone(),
     );
     translator.effort = cfg.effort.clone();
     translator.left_mode = cfg.left_mode;
+    translator.mode_id = picked.id;
     translator.fork_from = cfg.fork_from.clone();
     translator.fork_at = cfg.fork_at.clone();
     translator.standing_note = cfg.standing_note.clone();
-    translator.auto_allow_mcp = cfg
-        .mcp_servers
-        .iter()
-        .filter(|s| allowed(cfg, s))
-        .map(|s| s.name.clone())
-        .collect();
     translator
 }
 
@@ -190,8 +207,24 @@ async fn run(
     if write_json(&stdin, &init).is_err() {
         return RunEnd::Eof;
     }
+    let mut look_at: Option<tokio::time::Instant> = None;
     loop {
+        look_at = t.next_look().map(|wait| {
+            let next = tokio::time::Instant::now() + wait;
+            look_at.map_or(next, |at| at.min(next))
+        });
         tokio::select! {
+            () = async {
+                match look_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                look_at = None;
+                if dispatch(&events, &stdin, &mut waiting, t.look()).is_err() {
+                    return RunEnd::Eof;
+                }
+            }
             line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
@@ -234,12 +267,17 @@ async fn run(
                         waiting.insert(query, reply);
                         outs
                     }
+                    Some(SessionCommand::Limits { reply }) => {
+                        let (query, outs) = t.limits();
+                        waiting.insert(query, reply);
+                        outs
+                    }
                     Some(SessionCommand::Respond { native_request_id, decision, reply }) => {
                         t.respond(&native_request_id, decision, reply)
                     }
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
                     Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
-                    Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
+                    Some(SessionCommand::SetPermissionMode(p)) => t.set_mode(p.level, p.id),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
                 if dispatch(&events, &stdin, &mut waiting, outs).is_err() {
@@ -281,13 +319,27 @@ fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
     stdin.send(line)
 }
 
-/// Ask a short-lived `codex app-server` for `model/list`.
+/// Ask a short-lived `codex app-server` for its models and its modes.
 fn probe_models(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
-) -> Result<Vec<loft_protocol::ModelInfo>> {
-    let list = app_server_call(binary, env, "model/list", serde_json::json!({}))?;
-    Ok(translate::models(&list))
+) -> Result<Offered> {
+    let mut answers = app_server_calls(
+        binary,
+        env,
+        &[
+            ("model/list", serde_json::json!({})),
+            ("permissionProfile/list", serde_json::json!({})),
+        ],
+    )?
+    .into_iter();
+    let models = translate::models(&answers.next().context("no answer")??);
+    // One too old to list them is told of the usual ones another way.
+    let modes = match answers.next() {
+        Some(Ok(list)) => translate::modes(&list),
+        _ => translate::usual_modes(),
+    };
+    Ok(Offered { models, modes })
 }
 
 /// One request to a short-lived `codex app-server`: its `result`.
@@ -297,6 +349,17 @@ fn app_server_call(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    let mut answers = app_server_calls(binary, env, &[(method, params)])?;
+    answers.pop().context("no answer")?
+}
+
+/// Requests to a short-lived `codex app-server`, one after the other: the
+/// `result` of each.
+fn app_server_calls(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    calls: &[(&str, serde_json::Value)],
+) -> Result<Vec<Result<serde_json::Value>>> {
     use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
@@ -336,12 +399,16 @@ fn app_server_call(
         )?;
         wait_for(1)?;
         send(serde_json::json!({"method": "initialized"}))?;
-        send(serde_json::json!({"id": 2, "method": method, "params": params}))?;
-        let reply = wait_for(2)?;
-        if let Some(err) = reply.get("error") {
-            anyhow::bail!("{method}: {err}");
+        let mut answers = Vec::new();
+        for (id, (method, params)) in (2..).zip(calls) {
+            send(serde_json::json!({"id": id, "method": method, "params": params}))?;
+            let mut reply = wait_for(id)?;
+            answers.push(match reply.get("error") {
+                Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
+                None => Ok(reply["result"].take()),
+            });
         }
-        Ok(reply["result"].clone())
+        Ok(answers)
     })();
     drop(child);
     result
@@ -409,9 +476,10 @@ fn probe_plan_limits(
                 _ => {}
             }
         }
+        let rate_limits = rate_limits.filter(|limits| !limits.is_null());
         Ok(serde_json::json!({
             "account": account.unwrap_or(serde_json::Value::Null),
-            "rateLimits": rate_limits.unwrap_or(serde_json::Value::Null),
+            "rateLimits": rate_limits.context("codex didn't say what is left of the plan")?,
         }))
     })();
     drop(stdin);
@@ -488,12 +556,38 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    /// Asks the installed `codex` (nothing is sent to a model): `cargo test
+    /// -p loft-harness-codex -- --ignored live_modes --nocapture`.
+    #[test]
+    #[ignore = "runs the real `codex`"]
+    fn live_modes() {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let modes = CodexHarness.list_models(&env, None).unwrap().modes;
+        let known = |id: &str| {
+            let mode = modes.iter().find(|m| m.id.as_deref() == Some(id));
+            mode.unwrap_or_else(|| panic!("no {id} in {modes:?}")).level
+        };
+        assert_eq!(
+            known(":workspace"),
+            Some(loft_protocol::PermissionMode::Auto)
+        );
+        assert_eq!(
+            known(":read-only"),
+            Some(loft_protocol::PermissionMode::ReadOnly)
+        );
+        println!("{modes:#?}");
+    }
+
     pub(crate) fn cfg() -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),
             model: None,
             permission_mode: None,
+            mode_id: None,
+            mode_open: false,
+            modes: Vec::new(),
+            own_mode: None,
             effort: None,
             resume: None,
             new_session_id: None,
@@ -570,6 +664,25 @@ mod tests {
         assert_eq!(note.as_deref(), Some("Be brief."));
     }
 
+    /// With none picked it is Codex's Auto, unless it is known to have none.
+    #[test]
+    fn a_mode_nobody_picked_is_codexs_own_automatic_one() {
+        let auto = Some(PermissionMode::Auto);
+        let mut cfg = cfg();
+        cfg.permission_mode = auto;
+        cfg.mode_open = true;
+        assert_eq!(starts_in(&cfg).level, auto);
+        cfg.modes = loft_harness::modes::tidy([loft_protocol::ModeInfo {
+            id: Some("mine".into()),
+            ..Default::default()
+        }]);
+        assert_eq!(starts_in(&cfg).level, None, "as it works by itself");
+        assert!(starts_in(&cfg).open);
+        assert_eq!(translator_for(&cfg).mode, None);
+        cfg.mode_open = false;
+        assert_eq!(starts_in(&cfg).level, auto, "picked");
+    }
+
     /// Codex as the engine starts it, with our own tools allowed.
     #[cfg(unix)]
     #[tokio::test]
@@ -625,6 +738,177 @@ mod tests {
         assert_eq!(answers[2]["result"]["decision"], "decline");
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The picked mode, and each one picked later, reach the program.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_picked_mode_reaches_the_program() {
+        use loft_harness::fake::was_told;
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-codex-mode-{}", std::process::id()))
+                .unwrap();
+        let log = dir.join("told");
+        let _ = std::fs::remove_file(&log);
+        let binary = dir.join("codex");
+        let script = loft_harness::fake::recorder(
+            &[
+                (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+                (
+                    r#""thread/start""#,
+                    r#"{"id":2,"result":{"thread":{"id":"T"}}}"#,
+                ),
+            ],
+            &log,
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.permission_mode = Some(PermissionMode::ReadOnly);
+        c.mode_id = Some("mine".into());
+        let session = CodexHarness.open_session(c).unwrap();
+        was_told(&log, &[r#""thread/start""#]).await;
+        let opened = std::fs::read_to_string(&log).unwrap();
+        assert!(opened.contains(r#""permissions":"mine""#), "{opened}");
+        let pick = |id: &str| {
+            let level = Some(PermissionMode::ReadOnly);
+            let pick = SessionCommand::SetPermissionMode(Picked {
+                level,
+                id: Some(id.into()),
+                ..Default::default()
+            });
+            session.commands.send(pick).unwrap();
+        };
+        pick("another");
+        let start = SessionCommand::StartTurn(loft_harness::TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+            handoff: None,
+            name_for: None,
+        });
+        session.commands.send(start).unwrap();
+        was_told(&log, &[r#""permissions":"another""#]).await;
+        let _ = session.commands.send(SessionCommand::Shutdown);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A command that Codex has passed, and no longer runs, ends for us too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_no_longer_runs_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.cwd = dir.path().to_owned();
+        c.binary = Some(dir.path().join("codex"));
+        let script = r#"#!/bin/sh
+started() { printf '{"method":"item/started","params":{"threadId":"T","item":%s}}\n' "$1"; }
+while read -r line; do
+id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+case "$line" in
+*'"initialize"'*) echo "{\"id\":$id,\"result\":{}}";;
+*'"thread/start"'*) echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"T\"}}}";;
+*'"turn/start"'*)
+started '{"type":"commandExecution","id":"c","command":"x","processId":"1"}'
+started '{"type":"agentMessage","id":"m"}';;
+*backgroundTerminals*) echo "{\"id\":$id,\"result\":{\"data\":[],\"nextCursor\":null}}";;
+esac
+done
+"#;
+        loft_config::write_program(c.binary.as_ref().unwrap(), script).unwrap();
+        let mut session = CodexHarness.open_session(c).unwrap();
+        let start = SessionCommand::StartTurn(loft_harness::TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+            handoff: None,
+            name_for: None,
+        });
+        session.commands.send(start).unwrap();
+        let ended = async {
+            while let Some(event) = session.events.recv().await {
+                if let HarnessEvent::ItemCompleted { native_id, .. } = event {
+                    return native_id;
+                }
+            }
+            panic!("the agent is gone")
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+        assert_eq!(ended.unwrap(), "c");
+        let _ = session.commands.send(SessionCommand::Shutdown);
+    }
+
+    /// One too old to list its profiles still gives its models, and what
+    /// every Codex can do.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_codex_gives_its_models() {
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-codex-old-{}", std::process::id()))
+                .unwrap();
+        let binary = dir.join("codex");
+        let script = loft_harness::fake::recorder(
+            &[
+                (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+                (
+                    r#""model/list""#,
+                    r#"{"id":2,"result":{"data":[{"id":"m"}]}}"#,
+                ),
+                (
+                    r#""permissionProfile/list""#,
+                    r#"{"id":3,"error":{"code":-32600,"message":"unknown"}}"#,
+                ),
+            ],
+            &dir.join("told"),
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
+        let offered = CodexHarness.list_models(&env, Some(binary)).unwrap();
+        assert_eq!(offered.models[0].id, "m");
+        assert_eq!(offered.modes, translate::usual_modes());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What it says, or that it couldn't: that is no plan with nothing used.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_agent_says_what_is_left_of_its_plan() {
+        use serde_json::json;
+        for (answer, expected) in [
+            (
+                r#""result":{"rateLimits":{}}"#,
+                Ok(json!({"rateLimits": {}})),
+            ),
+            (
+                r#""error":{"code":1,"message":"no network"}"#,
+                Err("no network"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let say = |id: u8, what: &str| [format!("{{\"id\":{id},{what}}}")];
+            let script = loft_harness::fake::stand_in(
+                &[
+                    (r#""initialize""#, &say(1, r#""result":{}"#)),
+                    (
+                        r#""thread/start""#,
+                        &say(2, r#""result":{"thread":{"id":"T"}}"#),
+                    ),
+                    ("account/rateLimits/read", &say(3, answer)),
+                ],
+                ("nothing like this", 1),
+                &dir.path().join("log"),
+                "",
+            );
+            let mut c = cfg();
+            c.cwd = dir.path().to_owned();
+            c.binary = Some(dir.path().join("codex"));
+            loft_config::write_program(c.binary.as_ref().unwrap(), script).unwrap();
+            let session = CodexHarness.open_session(c).unwrap();
+            let (reply, said) = tokio::sync::oneshot::channel();
+            let _ = session.commands.send(SessionCommand::Limits { reply });
+            let said = said.await.unwrap().map(|v| v["rateLimits"].clone());
+            assert_eq!(said, expected.map_err(str::to_owned));
+            let _ = session.commands.send(SessionCommand::Shutdown);
+        }
     }
 
     #[cfg(unix)]

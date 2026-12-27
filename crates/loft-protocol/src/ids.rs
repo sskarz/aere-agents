@@ -73,6 +73,12 @@ impl HarnessId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether this agent was seen to ask in the modes that are for asking.
+    /// Of the others' only the names are known (nobody here has an account).
+    pub fn is_seen_to_ask(&self) -> bool {
+        matches!(self.as_str(), Self::CLAUDE | Self::CODEX)
+    }
 }
 
 impl fmt::Display for HarnessId {

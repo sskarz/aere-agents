@@ -462,7 +462,7 @@ fn build(
                 move |v, window, cx| v.quote_text(&text, window, cx),
             ));
         }
-        if running {
+        if running || t.starts_again {
             items.push(entry(
                 "Stop turn",
                 IconName::Square,

@@ -39,6 +39,21 @@ pub(crate) fn rank(mode: PermissionMode) -> u8 {
     }
 }
 
+/// What a thread's mode counts as. One left to the agent itself (`None`)
+/// counts as asking, whatever the agent's own settings say.
+pub(crate) fn thread_level(mode: Option<PermissionMode>) -> PermissionMode {
+    mode.unwrap_or(PermissionMode::AskAll)
+}
+
+/// How much a thread's agent may do at most: everything, in a mode of its own
+/// nobody knows, or as it works by itself.
+pub(crate) fn thread_reach(thread: &Thread) -> PermissionMode {
+    thread
+        .permission_mode
+        .filter(|_| !thread.mode_unsure)
+        .unwrap_or(PermissionMode::FullAccess)
+}
+
 pub(crate) fn label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => "read-only",
@@ -54,15 +69,31 @@ pub(crate) fn refused(message: String) -> ErrorBody {
 }
 
 impl Core {
+    /// The person's model, mode and effort for `harness` when it goes on with
+    /// a thread. The one place for it: they are the agent's, whichever thread
+    /// it is, a project's coordinator and threads included.
+    pub(crate) fn defaults_for(
+        &self,
+        _thread: &Thread,
+        harness: &HarnessId,
+    ) -> (Option<String>, Option<PermissionMode>, Option<String>) {
+        crate::thread_defaults(&self.config(), harness)
+    }
+
     /// The mode `harness` runs with when `mode` is unset: the user's
     /// default for it, else asking.
-    pub fn mode_or_default(
+    pub(crate) fn mode_or_default(
         &self,
         harness: &HarnessId,
         mode: Option<PermissionMode>,
     ) -> PermissionMode {
-        mode.or_else(|| crate::thread_defaults(&self.config(), harness).1)
-            .unwrap_or(PermissionMode::AskAll)
+        thread_level(mode.or_else(|| self.default_mode(harness)))
+    }
+
+    /// The user's own setting for what a new thread of `harness` begins with.
+    /// `None`: as the agent is by itself.
+    pub fn default_mode(&self, harness: &HarnessId) -> Option<PermissionMode> {
+        crate::thread_defaults(&self.config(), harness).1
     }
 
     /// The mode thread `id`'s agent runs with.
@@ -70,7 +101,7 @@ impl Core {
         let thread = self
             .with_store(|s| s.thread(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
-        let mode = self.mode_or_default(&thread.harness, thread.permission_mode);
+        let mode = thread_level(thread.permission_mode);
         Ok((thread, mode))
     }
 
@@ -93,6 +124,22 @@ impl Core {
             )));
         }
         Ok(())
+    }
+
+    /// Refuse what thread `from`'s agent would have `other` do if that may do
+    /// more than it. Two of the same agent in the same mode may do the same.
+    pub(crate) fn check_agent_reaches(
+        &self,
+        from: &ThreadId,
+        other: &Thread,
+        what: &str,
+    ) -> CoreResult<()> {
+        let (caller, _) = self.caller_mode(from)?;
+        let mode = |t: &Thread| (t.harness.clone(), t.permission_mode, t.mode_id.clone());
+        if mode(&caller) == mode(other) {
+            return Ok(());
+        }
+        self.check_agent_grants(from, thread_reach(other), what)
     }
 
     /// Which other threads thread `from`'s agent may read.

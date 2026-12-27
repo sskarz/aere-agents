@@ -10,7 +10,7 @@ use loft_protocol::{
 use serde_json::json;
 
 use super::devices::{asked, watch};
-use super::fake::{CHAT, item, request, turn};
+use super::fake::{CHAT, PROJECT, item, request, thread, turn};
 use super::room::Room;
 
 fn tool(id: &str, ordinal: u64, kind: ToolKind, input: serde_json::Value) -> Item {
@@ -341,4 +341,18 @@ async fn a_choice_with_hidden_characters_is_shown_and_answered_as_the_agent_wrot
     };
     let answers = &reply.as_ref().expect("answers").answers;
     assert_eq!(answers[0].answers, ["Yes\u{200b}", "No"]);
+}
+
+/// The iPhone app has its Stop where a turn runs and where a chat is "waiting".
+/// Without it nobody there could write to such a chat, however long that takes.
+#[tokio::test]
+async fn an_agent_that_has_to_start_again_can_be_stopped() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    assert_eq!(seen(&mut room, conn).await.state.status, "resting");
+    let mut thread = thread(CHAT, PROJECT);
+    thread.starts_again = true;
+    room.engine.happen(EngineEvent::ThreadUpdated { thread });
+    room.settle().await;
+    assert_eq!(seen(&mut room, conn).await.state.status, "waiting");
 }

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What a device that came in sees and does. Nothing here has a socket, a clock or a task: what happened comes in, what to do goes out
 //! ([`Out`]). `door.rs` does it.
 
@@ -16,8 +17,8 @@ use aere_wire::{
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use loft_protocol::{
-    ErrorBody, Event as EngineEvent, HarnessId, HarnessStatus, ModelInfo, ProjectId, Request,
-    Response, SlashCommandInfo, Snapshot, ThreadId, ThreadStatus, Topic,
+    ErrorBody, Event as EngineEvent, HarnessId, HarnessStatus, ModeInfo, ModelInfo, ProjectId,
+    Request, Response, SlashCommandInfo, Snapshot, ThreadId, ThreadStatus, Topic,
 };
 
 use crate::agents::{self, Agent};
@@ -116,7 +117,11 @@ pub(crate) enum Done {
         event: Event,
     },
     Status(HarnessId, Option<HarnessStatus>),
-    Offers(HarnessId, Vec<ModelInfo>, Vec<SlashCommandInfo>),
+    Offers(
+        HarnessId,
+        (Vec<ModelInfo>, Vec<ModeInfo>),
+        Vec<SlashCommandInfo>,
+    ),
     Limits(HarnessId, Option<serde_json::Value>),
 }
 
@@ -786,12 +791,15 @@ impl Host {
                 self.list_at.get_or_insert(now.steady);
                 self.next_presses(now);
             }
-            Done::Offers(kind, models, commands) => {
+            Done::Offers(kind, (models, modes), commands) => {
                 if let Some(agent) = self.agents.get_mut(kind.as_str()) {
                     agent.is_coming = false;
                     // One that couldn't say it now said it before.
                     if !models.is_empty() {
                         agent.models = models;
+                    }
+                    if !modes.is_empty() {
+                        agent.modes = modes;
                     }
                     if !commands.is_empty() {
                         agent.commands = commands;
@@ -1211,13 +1219,13 @@ impl Host {
         let engine = self.engine.clone();
         let cwd = self.machine.home.to_string_lossy().into_owned();
         let job = async move {
-            let models = jobs::models(&*engine, kind.clone()).await;
+            let offers = jobs::offers(&*engine, kind.clone()).await;
             let harness = kind.clone();
             let commands = match engine.ask(Request::ListCommands { harness, cwd }).await {
                 Ok(Response::Commands { commands }) => commands,
                 _ => Vec::new(),
             };
-            Done::Offers(kind, models, commands)
+            Done::Offers(kind, offers, commands)
         };
         self.out.push(Out::Start(job.boxed()));
     }
@@ -1649,11 +1657,12 @@ impl Host {
                 let Some(agent) = self.agent_for(agent, project) else {
                     return Begun::no(NO_AGENT);
                 };
-                let models = self.agents.get(agent.as_str());
+                let known = self.agents.get(agent.as_str());
                 let start = Start {
                     id: ThreadId(engine_id(chat)),
                     place,
-                    models: models.map(|it| it.models.clone()).unwrap_or_default(),
+                    models: known.map(|it| it.models.clone()).unwrap_or_default(),
+                    modes: known.map(|it| it.modes.clone()).unwrap_or_default(),
                     agent,
                     picks: setup.picks,
                     own_copy: setup.own_copy,
@@ -1713,7 +1722,10 @@ impl Host {
                     return Begun::no(GONE);
                 };
                 let offered = match self.agents.get(thread.harness.as_str()) {
-                    Some(agent) => agent.options(Some(thread), engine.usual_mode(&thread.harness)),
+                    Some(agent) => {
+                        let usual = engine.usual_mode(&thread.harness);
+                        agent.options(&thread.harness, Some(thread), usual)
+                    }
                     None => Vec::new(),
                 };
                 let offers = |one: &&aere_wire::PickOption| one.id == option;
@@ -1727,7 +1739,7 @@ impl Host {
                     return Begun::no(ONLY_ON_THE_HOST);
                 }
                 let failed = format!("{} couldn\u{2019}t be changed right now.", offered.name);
-                match agents::set(&thread.id, &option, &value) {
+                match agents::set(thread, &option, &value) {
                     Some(request) => Begun::job(async move {
                         let took = engine.ask(request).await;
                         took.err().map(|_| failed)

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -33,8 +34,9 @@ pub trait Engine: Send + Sync + 'static {
     /// The agents it can start, whether they are installed or not.
     fn agents(&self) -> Vec<HarnessId>;
 
-    /// What an agent may do without asking in a chat where nobody picked it: the person's own setting.
-    fn usual_mode(&self, agent: &HarnessId) -> PermissionMode;
+    /// How much an agent may do without asking in a new chat where nobody picked it: the person's own setting here. `None`: as the
+    /// agent is by itself. An agent without an automatic mode stays as it is too.
+    fn usual_mode(&self, agent: &HarnessId) -> Option<PermissionMode>;
 
     /// The project that holds the chats outside projects. It isn't shown as one.
     fn is_chats(&self, project: &Project) -> bool;

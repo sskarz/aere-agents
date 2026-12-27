@@ -72,7 +72,12 @@ pub fn is_steer(items: &[loft_protocol::Item], ix: usize) -> bool {
         .iter()
         .rev()
         .take_while(|earlier| earlier.turn_id.as_ref() == Some(turn))
-        .any(|earlier| earlier.parent_id.is_none() && !is_said(earlier))
+        .any(|earlier| {
+            earlier.parent_id.is_none()
+                && !is_said(earlier)
+                // It opens the turn: the agent that takes over is told first.
+                && !matches!(earlier.body, ItemBody::Handoff { .. })
+        })
 }
 
 #[cfg(test)]
@@ -143,6 +148,23 @@ mod steer_tests {
             note(&turn, "ok"),
         ];
         assert!(!is_steer(&items, 0) && !is_steer(&items, 1));
+    }
+
+    #[test]
+    fn the_first_message_to_another_agent_is_no_steer() {
+        let turn = TurnId::new();
+        let handoff = serde_json::json!({
+            "kind": "handoff", "from_harness": "claude", "from_model": null, "to_harness": "codex",
+            "strategy": "full", "selected_items": 2, "omitted_items": 0, "delivery": "injected",
+            "text": "",
+        });
+        let items = vec![
+            item(&turn, serde_json::from_value(handoff).unwrap()),
+            said(&turn, "go on"),
+            note(&turn, "ok"),
+            said(&turn, "wait"),
+        ];
+        assert!(!is_steer(&items, 1) && is_steer(&items, 3));
     }
 
     fn thought(turn: &TurnId, text: &str, status: ItemStatus) -> Item {
@@ -338,7 +360,8 @@ mod steer_tests {
                 } => format!("agent {}", harness.as_str()),
                 Request::SetModel { model, .. } => format!("model {model:?}"),
                 Request::SetEffort { effort, .. } => format!("effort {effort:?}"),
-                Request::SetPermissionMode { mode, .. } => format!("mode {mode:?}"),
+                Request::SetPermissionMode { mode, id: None, .. } => format!("mode {mode:?}"),
+                Request::SetPermissionMode { mode, id, .. } => format!("mode {mode:?} {id:?}"),
                 other => panic!("{other:?}"),
             })
             .collect()
@@ -357,7 +380,7 @@ mod steer_tests {
     fn what_was_picked_goes_along_to_another_folder() {
         let (claude, codex) = (HarnessId::claude(), HarnessId(HarnessId::CODEX.into()));
         let ask = Some(PermissionMode::AskAll);
-        let (old, new) = (blank(claude.clone(), ask), blank(claude.clone(), ask));
+        let (mut old, new) = (blank(claude.clone(), ask), blank(claude.clone(), ask));
         let mut picked = Picked::default();
         assert_eq!(steps(&picked, &old, &new), [""; 0]);
         // Nothing picked: the new folder's own agent stays.
@@ -365,7 +388,8 @@ mod steer_tests {
 
         picked.model = Some(Some("small".into()));
         picked.effort = Some(None);
-        picked.mode = Some(Some(PermissionMode::FullAccess));
+        picked.mode = Some((Some(PermissionMode::FullAccess), None));
+        old.permission_mode = Some(PermissionMode::FullAccess);
         let set = [
             "model Some(\"small\")",
             "effort None",
@@ -380,6 +404,7 @@ mod steer_tests {
 
         // Another agent: what was picked for the first doesn't come back.
         picked.switch_agent(codex);
+        old.permission_mode = ask;
         assert_eq!(
             steps(&picked, &old, &new),
             ["agent codex", "mode Some(AskAll)"]
@@ -450,7 +475,78 @@ mod steer_tests {
             ["mode Some(ReadOnly)"]
         );
         assert_eq!(steps(&none, &with(None), &with(Some(full))), ["mode None"]);
+        // Left to itself, an agent is held to nothing.
+        for held in [read, PermissionMode::AskAll, PermissionMode::Auto] {
+            let set = [format!("mode Some({held:?})")];
+            assert_eq!(steps(&none, &with(Some(held)), &with(None)), set);
+            let mut open = with(Some(PermissionMode::Auto));
+            open.mode_open = true;
+            assert_eq!(steps(&none, &with(Some(held)), &open), set);
+        }
+        assert_eq!(steps(&none, &with(Some(full)), &with(None)), [""; 0]);
+        assert_eq!(steps(&none, &with(None), &with(None)), [""; 0]);
         assert_eq!(steps(&none, &with(Some(full)), &with(Some(read))), [""; 0]);
+    }
+
+    #[test]
+    fn a_pick_changed_in_another_window_is_not_brought_back() {
+        let with = |mode| blank(HarnessId::claude(), Some(mode));
+        let (read, full) = (PermissionMode::ReadOnly, PermissionMode::FullAccess);
+        let ask = PermissionMode::AskAll;
+        let picked = |mode| Picked {
+            mode: Some((Some(mode), None)),
+            ..Default::default()
+        };
+        let set = |mode: PermissionMode| [format!("mode Some({mode:?})")];
+        assert_eq!(steps(&picked(full), &with(read), &with(ask)), set(read));
+        // One that is only on its way to the engine holds.
+        assert_eq!(steps(&picked(read), &with(full), &with(ask)), set(read));
+        let mut open = with(PermissionMode::Auto);
+        open.mode_open = true;
+        assert_eq!(steps(&picked(full), &open, &with(ask)), set(full));
+    }
+
+    #[test]
+    fn an_agents_own_mode_goes_along_by_its_name() {
+        let (opencode, auto) = (HarnessId("opencode".into()), Some(PermissionMode::Auto));
+        let open = |harness: &HarnessId| {
+            let mut thread = blank(harness.clone(), auto);
+            thread.mode_open = true;
+            thread
+        };
+        let (mut old, new) = (open(&opencode), open(&HarnessId::claude()));
+        let mut picked = Picked::default();
+        picked.switch_agent(opencode.clone());
+        // Nobody picked a mode: it stays the agent's.
+        assert_eq!(steps(&picked, &old, &new), ["agent opencode"]);
+
+        // One that is picked goes along by its name.
+        picked.mode = Some((Some(PermissionMode::ReadOnly), Some("plan".into())));
+        let set = ["agent opencode", "mode Some(ReadOnly) Some(\"plan\")"];
+        assert_eq!(steps(&picked, &old, &new), set);
+        // Also Auto, where nobody had picked it.
+        picked = Picked::default();
+        picked.mode = Some((auto, None));
+        assert_eq!(
+            steps(&picked, &open(&opencode), &open(&opencode)),
+            ["mode Some(Auto)"]
+        );
+
+        // Kept from what the folder allows: by its name for the same agent,
+        // by how much it allows for another.
+        old.mode_open = false;
+        old.mode_id = Some("plan".into());
+        old.permission_mode = Some(PermissionMode::ReadOnly);
+        let none = Picked::default();
+        let same = ["mode Some(ReadOnly) Some(\"plan\")"];
+        assert_eq!(steps(&none, &old, &open(&opencode)), same);
+        assert_eq!(steps(&none, &old, &new), ["mode Some(ReadOnly)"]);
+
+        // One nobody knows may allow more than the chat showed.
+        let mut unsure = open(&opencode);
+        (unsure.mode_open, unsure.mode_unsure) = (false, true);
+        (unsure.permission_mode, unsure.mode_id) = (old.permission_mode, Some("build".into()));
+        assert_eq!(steps(&none, &old, &unsure), same);
     }
 
     #[test]
@@ -764,8 +860,12 @@ pub struct Picked {
     pub harness: Option<HarnessId>,
     pub model: Option<Option<String>>,
     pub effort: Option<Option<String>>,
-    pub mode: Option<Option<PermissionMode>>,
+    pub mode: Option<ModePick>,
 }
+
+/// A mode as it is asked for: its level, and the agent's own name for it if
+/// it was picked by that.
+type ModePick = (Option<PermissionMode>, Option<String>);
 
 impl Picked {
     /// Another agent was picked: it comes with settings of its own.
@@ -793,24 +893,52 @@ impl Picked {
                 effort: None,
             });
         }
+        // The one it has once these are done.
+        let agent = Some(if another { harness } else { &new.harness }.clone());
         out.extend(self.model.clone().map(|model| Request::SetModel {
             thread_id: id(),
             model,
+            agent: agent.clone(),
         }));
         out.extend(self.effort.clone().map(|effort| Request::SetEffort {
             thread_id: id(),
             effort,
+            agent: agent.clone(),
         }));
-        let (shown, there) = (old.permission_mode, new.permission_mode);
-        let mode = self.mode.unwrap_or(if freedom(shown) < freedom(there) {
-            shown
-        } else {
-            there
+        let there = (new.permission_mode, new.mode_id.clone());
+        let same = old.harness == *if another { harness } else { &new.harness };
+        let shown = (old.permission_mode, old.mode_id.clone().filter(|_| same));
+        // One that says more than the chat does was changed in another window
+        // since. It is still on its way to a chat where nobody picked one.
+        let picked = self.mode.as_ref().map(|picked| {
+            let is = match &picked.1 {
+                Some(id) => old.mode_id.as_ref() == Some(id),
+                None => old.mode_id.is_none() && old.permission_mode == picked.0,
+            };
+            match is || old.mode_open || freedom(picked) < freedom(&shown) {
+                true => picked.clone(),
+                false => shown.clone(),
+            }
         });
-        if another || mode != there {
+        // An agent left to itself is held to nothing.
+        let unheld = |t: &Thread| t.mode_open || t.permission_mode.is_none();
+        let full = old.permission_mode == Some(PermissionMode::FullAccess);
+        let lets_go = unheld(new) && !unheld(old) && !full;
+        let mode = match picked {
+            Some(picked) => Some(picked),
+            // Nobody picked one, here or there: each agent has its own.
+            None if old.mode_open && new.mode_open => None,
+            None if lets_go || new.mode_unsure || freedom(&shown) < freedom(&there) => Some(shown),
+            // The agent it was called that by is another one now.
+            None if another => Some((there.0, None)),
+            None => None,
+        };
+        if let Some((mode, name)) = mode.filter(|m| another || new.mode_open || *m != there) {
             out.push(Request::SetPermissionMode {
                 thread_id: id(),
                 mode,
+                id: name,
+                agent,
             });
         }
         out
@@ -859,10 +987,11 @@ fn same_page(page: &loft_protocol::PageInfo, to: &ThreadId) -> Option<Request> {
     })
 }
 
-/// How much a mode lets an agent do without asking, in order. Unset is
-/// asking.
-fn freedom(mode: Option<PermissionMode>) -> u8 {
-    match mode {
+/// How much a mode lets an agent do without asking, in order. Unset is asking,
+/// and one that only its agent knows is the least.
+fn freedom((level, name): &ModePick) -> u8 {
+    match level {
+        None if name.is_some() => 0,
         Some(PermissionMode::ReadOnly) => 0,
         None | Some(PermissionMode::AskAll) => 1,
         Some(PermissionMode::AcceptEdits) => 2,
@@ -874,6 +1003,8 @@ fn freedom(mode: Option<PermissionMode>) -> u8 {
 pub struct AppStore {
     /// What was picked under the box of a chat with no message yet.
     pub picked: HashMap<ThreadId, Picked>,
+    /// Running chats that another agent was picked for, until it goes on.
+    choosing: HashMap<ThreadId, crate::picks_up::Choosing>,
     /// A chat was given another folder: what is typed in the first goes to
     /// the second, which took its place.
     pub moved: Option<(ThreadId, ThreadId)>,
@@ -959,6 +1090,8 @@ pub struct AppStore {
     pub inbox_read: HashMap<ThreadId, i64>,
     /// Model pickers' options per harness (`ListModels`).
     pub models: HashMap<HarnessId, Vec<loft_protocol::ModelInfo>>,
+    /// The modes each harness offers, from the same answers.
+    pub modes: HashMap<HarnessId, Vec<loft_protocol::ModeInfo>>,
     /// Why the last `ListModels` for a harness failed.
     model_errors: HashMap<HarnessId, String>,
     /// Harnesses with an in-flight `ListModels` request (value = generation).
@@ -1100,6 +1233,7 @@ impl AppStore {
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
             picked: HashMap::new(),
+            choosing: HashMap::new(),
             moved: None,
             browser_setup: Default::default(),
             set_aside: set_aside.into_iter().collect(),
@@ -1115,6 +1249,7 @@ impl AppStore {
             unread: Default::default(),
             inbox_read,
             models: HashMap::new(),
+            modes: HashMap::new(),
             model_errors: HashMap::new(),
             models_loading: HashMap::new(),
             models_req_gen: 0,
@@ -1331,6 +1466,20 @@ impl AppStore {
             .unwrap_or_else(|| crate::workspace::pretty_model(model))
     }
 
+    /// The modes `thread`'s agent offers: in its own conversation, if it said
+    /// so there, else anywhere.
+    pub fn modes_of<'a>(
+        &'a self,
+        thread: &'a loft_protocol::Thread,
+    ) -> &'a [loft_protocol::ModeInfo] {
+        let own = thread.harness_sessions.get(thread.harness.as_str());
+        own.map(|own| &own.modes)
+            .filter(|modes| !modes.is_empty())
+            .or_else(|| self.modes.get(&thread.harness))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     /// Whether `harness`'s models are currently being fetched.
     pub fn is_models_loading(&self, harness: &HarnessId) -> bool {
         self.models_loading.contains_key(harness)
@@ -1371,8 +1520,9 @@ impl AppStore {
             }
             store.models_loading.remove(&harness);
             match result {
-                Ok(Response::Models { models }) => {
+                Ok(Response::Models { models, modes }) => {
                     store.model_errors.remove(&harness);
+                    store.modes.insert(harness.clone(), modes);
                     store.models.insert(harness, models);
                 }
                 Ok(_) => {}
@@ -2230,6 +2380,11 @@ impl AppStore {
             self.set_aside.insert(to);
             self.save_sidebar();
         }
+        // A list of agents that was left open is done with too.
+        let others = self.choosing.keys().filter(|k| **k != id).cloned();
+        for other in others.collect::<Vec<_>>() {
+            self.agent_chosen(other, cx);
+        }
         self.automations_open = false;
         self.inbox_open = false;
         self.board_open = false;
@@ -3051,22 +3206,60 @@ impl AppStore {
             .is_some_and(|m| !m.turns.is_empty());
         if !started {
             self.default_harness = harness.clone();
+        } else {
+            self.choosing
+                .entry(thread_id.clone())
+                .or_default()
+                .pick(harness.clone());
         }
         let picked = self.picked.get(&thread_id).and_then(|p| p.harness.as_ref());
         let now = picked.or_else(|| self.workspace.thread(&thread_id).map(|t| &t.harness));
         if now != Some(&harness) {
             self.pick(&thread_id, |p| p.switch_agent(harness.clone()));
         }
-        self.request(
-            Request::SetThreadHarness {
-                thread_id,
-                harness,
-                model: None,
-                effort: None,
-            },
-            cx,
-            |_, _, _| {},
-        );
+        let set = Request::SetThreadHarness {
+            thread_id: thread_id.clone(),
+            harness,
+            model: None,
+            effort: None,
+        };
+        self.choose(thread_id, set, cx);
+    }
+
+    /// Set something of the agent that is being picked for a thread.
+    fn choose(&mut self, thread_id: ThreadId, set: Request, cx: &mut Context<Self>) {
+        let Some(choosing) = self.choosing.get_mut(&thread_id) else {
+            return self.request(set, cx, |_, _, _| {});
+        };
+        choosing.asked();
+        self.request_result(set, cx, move |store, set, cx| {
+            if let Err(err) = set {
+                store.choosing.remove(&thread_id);
+                return store.fail(err.message, cx);
+            }
+            if let Some(choosing) = store.choosing.get_mut(&thread_id) {
+                choosing.answered();
+            }
+            store.goes_on(thread_id, cx);
+        });
+    }
+
+    /// The list of agents was closed: whoever was picked in it goes on, if the
+    /// one before was cut off.
+    pub fn agent_chosen(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(choosing) = self.choosing.get_mut(&thread_id) {
+            choosing.closed();
+            self.goes_on(thread_id, cx);
+        }
+    }
+
+    /// With the model and the mode picked for it, not before.
+    fn goes_on(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let to = (self.choosing.get(&thread_id)).and_then(crate::picks_up::Choosing::goes_on);
+        if to.is_some() {
+            self.choosing.remove(&thread_id);
+            self.hand_off(thread_id, to, cx);
+        }
     }
 
     /// Like [`Self::request`], but the callback also gets errors.
@@ -3554,6 +3747,12 @@ impl AppStore {
         self.request(Request::ResumeAtReset { thread_id, on }, cx, |_, _, _| {});
     }
 
+    /// The answer when a thread's agent is nearly out of its plan: `to` goes
+    /// on, or (`None`) nobody else does.
+    pub fn hand_off(&mut self, thread_id: ThreadId, to: Option<HarnessId>, cx: &mut Context<Self>) {
+        self.request(Request::HandOff { thread_id, to }, cx, |_, _, _| {});
+    }
+
     /// Say something in a thread as the user, from outside the composer
     /// (a button in a view the agent drew): sent now, or queued behind the
     /// turn that is running, as a typed message would be.
@@ -3607,14 +3806,18 @@ impl AppStore {
         &mut self,
         thread_id: ThreadId,
         mode: Option<loft_protocol::PermissionMode>,
+        id: Option<String>,
+        agent: HarnessId,
         cx: &mut Context<Self>,
     ) {
-        self.pick(&thread_id, |p| p.mode = Some(mode));
-        self.request(
-            Request::SetPermissionMode { thread_id, mode },
-            cx,
-            |_, _, _| {},
-        );
+        self.pick(&thread_id, |p| p.mode = Some((mode, id.clone())));
+        let set = Request::SetPermissionMode {
+            thread_id: thread_id.clone(),
+            mode,
+            id,
+            agent: Some(agent),
+        };
+        self.choose(thread_id, set, cx);
     }
 
     /// Compact idle threads before a message (`threads.compact_when_idle`,
@@ -3641,20 +3844,32 @@ impl AppStore {
         &mut self,
         thread_id: ThreadId,
         model: Option<String>,
+        agent: HarnessId,
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.model = Some(model.clone()));
-        self.request(Request::SetModel { thread_id, model }, cx, |_, _, _| {});
+        let set = Request::SetModel {
+            thread_id: thread_id.clone(),
+            model,
+            agent: Some(agent),
+        };
+        self.choose(thread_id, set, cx);
     }
 
     pub fn set_effort(
         &mut self,
         thread_id: ThreadId,
         effort: Option<String>,
+        agent: HarnessId,
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.effort = Some(effort.clone()));
-        self.request(Request::SetEffort { thread_id, effort }, cx, |_, _, _| {});
+        let set = Request::SetEffort {
+            thread_id: thread_id.clone(),
+            effort,
+            agent: Some(agent),
+        };
+        self.choose(thread_id, set, cx);
     }
 
     /// Save a thread's unsent composer text (empty clears it).
@@ -3913,6 +4128,9 @@ pub enum Row {
     /// The agent's usage limit stopped the thread: when it resets, and
     /// whether the thread carries on then.
     Limit,
+    /// Another agent was picked and waits for the next message, which it
+    /// gets with what was said so far.
+    PicksUp,
     /// The worktree's work is all in its base (offer to clean it up), or
     /// it was cleaned up (the next message makes a new one).
     Worktree,
@@ -3967,6 +4185,7 @@ impl Row {
             }
             (Row::Waiting, Row::Waiting)
             | (Row::Limit, Row::Limit)
+            | (Row::PicksUp, Row::PicksUp)
             | (Row::Worktree, Row::Worktree) => true,
             (Row::Card(a), Row::Card(b)) => a == b,
             (Row::TurnFooter { turn_ix: a }, Row::TurnFooter { turn_ix: b }) => a == b,
@@ -4424,6 +4643,7 @@ impl ThreadState {
             | Row::TurnFooter { .. }
             | Row::Card(_)
             | Row::Limit
+            | Row::PicksUp
             | Row::Worktree
             | Row::Queued(_) => false,
         })
@@ -4468,7 +4688,11 @@ impl ThreadState {
                     )
                 })
                 .count();
-            push_runs(&mut rows, items, &run[..lead]);
+            push_runs(
+                &mut rows,
+                items,
+                &crate::picks_up::said(items, &run[..lead]),
+            );
             let rest = &run[lead..];
             // A turn that ends on a notice and no reply (a compaction: what
             // it saved) has that for its answer.
@@ -4538,12 +4762,17 @@ impl ThreadState {
             if !done {
                 continue;
             }
-            let visible: Vec<usize> = rest[..answer_at]
+            let mut visible: Vec<usize> = rest[..answer_at]
                 .iter()
                 .copied()
                 .filter(|&i| is_error(i))
                 .chain(rest[answer_at..].iter().copied())
                 .collect();
+            if visible.last().is_some_and(|&i| is_error(i))
+                && crate::picks_up::went_on(model, turn_ix)
+            {
+                visible.pop();
+            }
             push_runs(&mut rows, items, &visible);
             rows.push(Row::TurnFooter { turn_ix });
         }
@@ -4576,6 +4805,9 @@ impl ThreadState {
         }
         if model.thread.limit.is_some() && model.running_turn().is_none() {
             rows.push(Row::Limit);
+        }
+        if crate::picks_up::waits(model).is_some() {
+            rows.push(Row::PicksUp);
         }
         let released = matches!(
             model.thread.workspace,
@@ -5045,7 +5277,8 @@ impl ThreadState {
         // and over as it grows.
         if let ItemBody::AssistantMessage { text } = &item.body {
             // `set_text` appends incrementally when the new text extends the old.
-            Self::sync_markdown_text(&mut self.markdown, &item.id, text, cx);
+            let shown = crate::items::arrived(text);
+            Self::sync_markdown_text(&mut self.markdown, &item.id, shown, cx);
             // A chunk that may close an inline code span, on a daemon
             // elsewhere: what is in it might be a file there.
             if self.elsewhere && delta.text.contains('`') {

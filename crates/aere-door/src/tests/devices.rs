@@ -708,15 +708,29 @@ async fn a_phone_never_allows_for_good_and_another_machine_may() {
     }
 }
 
+/// Nor one that nobody knows, unless that is what new chats begin with there.
 #[tokio::test]
-async fn a_phone_never_picks_a_mode_that_doesnt_ask() {
-    let pick = |id: &str, value: &str| {
-        asked(json!({ "option": { "id": id, "chat": CHAT, "option": "mode", "value": value } }))
+async fn a_phone_never_picks_a_mode_that_may_not_ask() {
+    use PermissionMode::*;
+    let pick = |value: &str| {
+        asked(json!({ "option": { "id": value, "chat": CHAT, "option": "mode", "value": value } }))
     };
+    let known = [
+        ("plan", None, Some("plan")),
+        ("default", None, Some("default")),
+        ("auto", None, Some("auto")),
+    ];
+    let others = [
+        ("aere.full-access", Some(FullAccess), None),
+        ("build", None, Some("build")),
+        ("mine", None, Some("mine")),
+    ];
     for (kind, usual) in [
-        (DeviceKind::Phone, PermissionMode::AskAll),
-        (DeviceKind::Phone, PermissionMode::FullAccess),
-        (DeviceKind::Mac, PermissionMode::FullAccess),
+        (DeviceKind::Phone, Some(AskAll)),
+        (DeviceKind::Phone, Some(Auto)),
+        (DeviceKind::Phone, Some(FullAccess)),
+        (DeviceKind::Phone, None),
+        (DeviceKind::Mac, Some(AskAll)),
     ] {
         let mut room = Room::new();
         room.engine.state().usual_mode = Some(usual);
@@ -725,17 +739,29 @@ async fn a_phone_never_picks_a_mode_that_doesnt_ask() {
         room.lines(conn);
         room.engine.told();
         let is_phone = kind == DeviceKind::Phone;
-        let never = is_phone.then_some(aere_wire::ONLY_ON_THE_HOST);
-        let full = room.press(conn, &pick("a", "full-access")).await;
-        assert_eq!(full.as_deref(), never);
-        // The usual one, whatever that is.
-        let default = room.press(conn, &pick("b", "default")).await;
-        let is_full = usual == PermissionMode::FullAccess;
-        assert_eq!(default.as_deref(), never.filter(|_| is_full));
-        assert_eq!(room.press(conn, &pick("c", "ask-all")).await, None);
-        let count = [true, !is_phone, !is_phone || !is_full];
-        let count = count.into_iter().filter(|it| *it).count();
-        assert_eq!(room.engine.told().len(), count);
+        // As the agent is by itself, by settings that nobody here has read.
+        let own = ("aere.own", None, None);
+        let begins_so = usual.is_none();
+        let known = known.into_iter().map(|one| (one, true));
+        let others = others.into_iter().map(|one| (one, !is_phone));
+        let all = known.chain(others).chain([(own, !is_phone || begins_so)]);
+        for ((value, level, name), may) in all {
+            let problem = room.press(conn, &pick(value)).await;
+            let never = (!may).then_some(aere_wire::ONLY_ON_THE_HOST);
+            assert_eq!(problem.as_deref(), never, "{value} {usual:?}");
+            let told = room.engine.told();
+            match &told[..] {
+                [] => assert!(!may, "{value}"),
+                [Request::SetPermissionMode { mode, id, .. }] => {
+                    assert!(may, "{value}");
+                    assert_eq!((*mode, id.as_deref()), (level, name));
+                }
+                _ => panic!("{told:?}"),
+            }
+        }
+        let gone = room.press(conn, &pick("bypassPermissions")).await;
+        assert!(gone.is_some_and(|why| why.contains("any more")));
+        assert!(room.engine.told().is_empty());
     }
 }
 
@@ -787,7 +813,7 @@ async fn a_new_chat_is_there_once_with_what_was_picked_for_it() {
     let conn = room.phone().await;
     room.engine.told();
     let picks = json!({ "project": PROJECT, "agent": "codex",
-        "setup": { "ownCopy": true, "picks": { "thought_level": "high", "model": "sonnet", "mode": "read-only" } } });
+        "setup": { "ownCopy": true, "picks": { "thought_level": "high", "model": "sonnet", "mode": "plan" } } });
     assert_eq!(room.press(conn, &new_chat("a", picks.clone())).await, None);
     let made = room.engine.state().threads.last().cloned().expect("a chat");
     assert_eq!(made.id.as_str(), "ab12cd34-0000-4000-8000-0000000000ee");
@@ -805,7 +831,9 @@ async fn a_new_chat_is_there_once_with_what_was_picked_for_it() {
     let model = at(|it| matches!(it, Request::SetModel { .. }));
     let effort = at(|it| matches!(it, Request::SetEffort { .. }));
     assert!(model < effort);
-    at(|it| matches!(it, Request::SetPermissionMode { .. }));
+    at(
+        |it| matches!(it, Request::SetPermissionMode { mode: None, id: Some(id), .. } if id == "plan"),
+    );
 
     // Its answer got lost, and the device asks with a new press.
     assert_eq!(room.press(conn, &new_chat("b", picks)).await, None);
@@ -821,10 +849,17 @@ async fn a_new_chat_is_there_once_with_what_was_picked_for_it() {
 #[tokio::test]
 async fn a_new_chat_from_a_phone_asks_first() {
     use PermissionMode::*;
-    for (kind, usual, asks) in [
-        (DeviceKind::Phone, FullAccess, true),
-        (DeviceKind::Phone, Auto, false),
-        (DeviceKind::Mac, FullAccess, false),
+    for (kind, usual, picks, asks) in [
+        (DeviceKind::Phone, Some(FullAccess), json!({}), true),
+        (DeviceKind::Phone, Some(Auto), json!({}), false),
+        (DeviceKind::Mac, Some(FullAccess), json!({}), false),
+        // It says the mode it sees. A chat that begins in it isn't told.
+        (
+            DeviceKind::Phone,
+            None,
+            json!({ "mode": "aere.own" }),
+            false,
+        ),
     ] {
         let mut room = Room::new();
         room.engine.state().usual_mode = Some(usual);
@@ -832,7 +867,8 @@ async fn a_new_chat_from_a_phone_asks_first() {
         room.wait(SECOND).await;
         room.lines(conn);
         room.engine.told();
-        assert_eq!(room.press(conn, &new_chat("a", json!({}))).await, None);
+        let setup = json!({ "setup": { "picks": picks } });
+        assert_eq!(room.press(conn, &new_chat("a", setup)).await, None);
         let told = room.engine.told();
         let mode = told.iter().find_map(|one| match one {
             Request::SetPermissionMode { mode, .. } => Some(*mode),
@@ -847,7 +883,7 @@ async fn a_new_chat_from_a_phone_asks_first() {
 async fn a_new_chat_that_cant_be_as_picked_isnt_left_behind() {
     let mut room = Room::new();
     let conn = room.phone().await;
-    let full = json!({ "setup": { "picks": { "mode": "full-access" } } });
+    let full = json!({ "setup": { "picks": { "mode": "aere.full-access" } } });
     let count = room.engine.state().threads.len();
     let why = room.press(conn, &new_chat("a", full)).await;
     assert_eq!(why.as_deref(), Some(aere_wire::ONLY_ON_THE_HOST));

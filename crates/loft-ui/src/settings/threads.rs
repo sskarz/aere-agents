@@ -5,7 +5,8 @@
 //! are deleted for good (`[threads] delete_archived_after_days`), and
 //! whether threads a usage limit stopped carry on at its reset
 //! (`[threads] resume_at_reset`). And whether the empty composer offers
-//! the agent's guess at the next message (`[threads] suggest_next`).
+//! the agent's guess at the next message (`[threads] suggest_next`). And what
+//! happens when an agent is nearly out of its plan (`[threads] when_low`).
 
 use super::{Field, SettingsView, agents::AGENTS, web::heading};
 use crate::theme::Palette;
@@ -42,6 +43,37 @@ fn archive_label(days: u32) -> String {
     match ARCHIVE_PRESETS.iter().find(|(d, _)| *d == days) {
         Some((_, label)) => (*label).to_owned(),
         None => format!("After {days} days"),
+    }
+}
+
+const ASK_ME: &str = "Ask me";
+
+/// What `[threads] when_low` can be, each with its words. `now` is among them
+/// also when that agent isn't there any more.
+fn when_low_options(agents: &[(String, String)], now: &str) -> Vec<(String, String)> {
+    let mut options = vec![
+        ("ask".to_owned(), ASK_ME.to_owned()),
+        (
+            "most_left".to_owned(),
+            "Switch to the one with most left".to_owned(),
+        ),
+    ];
+    options
+        .extend((agents.iter()).map(|(id, name)| (id.clone(), format!("Always switch to {name}"))));
+    if !now.is_empty() && !options.iter().any(|(value, _)| value == now) {
+        let name = crate::workspace::harness_name(&HarnessId(now.to_owned()));
+        options.push((now.to_owned(), format!("Always switch to {name}")));
+    }
+    options
+}
+
+/// Said once it isn't "Ask me": the chat goes to another maker.
+fn when_low_hint(now: &str) -> &'static str {
+    match now {
+        "" | "ask" => "",
+        "most_left" | HarnessId::CLAUDE | HarnessId::CODEX => "The next one reads the chat.",
+        // They don't keep to a mode as those two do (`low_usage::keeps_to`).
+        _ => "The next one reads the chat. Asks first, unless the chat has full access.",
     }
 }
 
@@ -153,6 +185,7 @@ impl SettingsView {
                 "A thread whose agent runs out of its plan's usage stops and says when the limit resets.",
                 p,
             ))
+            .child(self.when_low_row(p, cx))
             .child(self.toggle_row(
                 "Carry on when the limit resets",
                 "Limited threads go on by themselves a minute after the reset, then send what was queued. Off: each thread offers it on its own.",
@@ -193,6 +226,45 @@ impl SettingsView {
             ));
         }
         page.into_any_element()
+    }
+
+    /// Ask when an agent runs low, or have another go on by itself.
+    fn when_low_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let agents = self.store.read(cx).available_harnesses_all();
+        let now = self.config.threads.when_low.trim().to_owned();
+        let options = when_low_options(&agents, &now);
+        let label = (options.iter())
+            .find(|(value, _)| *value == now)
+            .map_or(ASK_ME, |(_, label)| label);
+        let hint = when_low_hint(&now);
+        let label = label.to_owned();
+        let view = cx.entity();
+        let picker = Button::new("threads-when-low")
+            .cursor_pointer()
+            .outline()
+            .small()
+            .label(label.clone())
+            .dropdown_menu(move |mut menu, _, _| {
+                for (value, name) in options.clone() {
+                    let view = view.clone();
+                    let checked = name == label;
+                    menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(
+                        move |_, _, cx| {
+                            let value = match value.as_str() {
+                                // It is the default.
+                                "ask" => SettingValue::Unset,
+                                value => SettingValue::Str(value.to_owned()),
+                            };
+                            view.update(cx, |this, cx| {
+                                this.write(&["threads", "when_low"], value, true, cx)
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element();
+        self.setting_row("When an agent runs low", hint, picker, p)
     }
 
     fn archive_picker(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -257,5 +329,34 @@ impl SettingsView {
                     ))
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_running_low_has_three_kinds_of_answer() {
+        let words = |agents: &[(&str, &str)], now: &str| -> Vec<String> {
+            let agents: Vec<_> = (agents.iter())
+                .map(|(id, name)| ((*id).to_owned(), (*name).to_owned()))
+                .collect();
+            (when_low_options(&agents, now).into_iter())
+                .map(|(value, words)| format!("{value}: {words}"))
+                .collect()
+        };
+        let first = [
+            "ask: Ask me",
+            "most_left: Switch to the one with most left",
+            "codex: Always switch to Codex",
+        ];
+        assert_eq!(words(&[("codex", "Codex")], "ask"), first);
+        assert_eq!(words(&[("codex", "Codex")], "codex"), first);
+        assert_eq!(when_low_hint("ask"), "");
+        assert_eq!(when_low_hint("codex"), "The next one reads the chat.");
+        assert!(when_low_hint("opencode").contains("Asks first"));
+        // Its program is gone: the setting still says so.
+        assert_eq!(words(&[], "codex"), first);
     }
 }
