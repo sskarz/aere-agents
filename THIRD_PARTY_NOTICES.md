@@ -34,7 +34,7 @@ texts are alongside the files):
   interface font.
 - JetBrains Mono NL 2.304, https://github.com/JetBrains/JetBrainsMono
   (`JetBrainsMono-OFL.txt`): code, diffs and tool output.
-- Newsreader, https://github.com/productiontype/Newsreader
+- Newsreader 1.003, https://github.com/productiontype/Newsreader
   (`Newsreader-OFL.txt`): the titles, bold italic at 24 points, made from
   the variable font.
 - IBM Plex Sans, https://github.com/IBM/plex (`IBMPlexSans-LICENSE.txt`):

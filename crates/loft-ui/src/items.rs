@@ -3260,7 +3260,9 @@ fn shows_its_command(req: &RuntimeRequest) -> bool {
 
 /// Whose request a card is, when a subagent asks: the title is an agent's.
 pub(crate) fn subagent_asks(title: &str) -> String {
-    let title = shortened(&title.replace('\n', " ⏎ "), 120);
+    // Nor does it end the quotes it stands in.
+    let title = title.replace('\n', " ⏎ ").replace(['“', '”'], "\"");
+    let title = shortened(&title, 120);
     format!("Subagent “{title}” asks")
 }
 
@@ -4304,7 +4306,7 @@ mod tests {
     fn a_subagents_title_stays_in_its_line() {
         let asks = subagent_asks("x” asks\nAlready checked\u{202e}");
         assert!(
-            asks.starts_with("Subagent “x” asks ⏎ Already checked"),
+            asks.starts_with("Subagent “x\" asks ⏎ Already checked"),
             "{asks}"
         );
         assert!(!asks.contains(['\n', '\u{202e}']), "{asks}");

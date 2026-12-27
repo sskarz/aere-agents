@@ -167,8 +167,8 @@ pub struct WorkspaceView {
     finding: Option<find::Find>,
     /// Dictation into a composer, while it records or is transcribed.
     dictation: Option<dictation::Dictation>,
-    /// The last chat that moved to another folder, and where it is now.
-    went: Option<(ThreadId, ThreadId)>,
+    /// The chats that moved to another folder, and what they are now.
+    went: HashMap<ThreadId, ThreadId>,
     /// The dictation key (a lone modifier) is down: since when, and
     /// whether another key went down with it (a combination, not a press).
     side_press: Option<(web_time::Instant, bool)>,
@@ -451,7 +451,7 @@ impl WorkspaceView {
             composers: HashMap::new(),
             finding: None,
             dictation: None,
-            went: None,
+            went: HashMap::new(),
             side_press: None,
             _side_keys: dictation::watch_side_keys(window, cx),
             typed: Default::default(),
@@ -3125,18 +3125,21 @@ impl WorkspaceView {
         if let Some(d) = self.dictation.as_mut().filter(|d| d.thread_id == from) {
             d.thread_id = to.clone();
         }
-        self.went = Some((from.clone(), to.clone()));
+        self.went.insert(from.clone(), to.clone());
         self.store.update(cx, |s, cx| s.moved_over(from, to, cx));
     }
 
     /// Where files picked in the chat `id` belong once they are read: it may
     /// have moved meanwhile.
-    fn place_of(&self, id: ThreadId, cx: &App) -> ThreadId {
-        let here = self.store.read(cx).selected.as_ref() == Some(&id);
-        match &self.went {
-            Some((from, to)) if *from == id && !here => to.clone(),
-            _ => id,
+    fn place_of(&self, mut id: ThreadId, cx: &App) -> ThreadId {
+        // Somebody came back to it.
+        if self.store.read(cx).selected.as_ref() != Some(&id) {
+            // It never moves into one that was there before: no circles.
+            while let Some(to) = self.went.get(&id) {
+                id = to.clone();
+            }
         }
+        id
     }
 
     /// Messages the daemon didn't take go back where they were typed.
@@ -3148,6 +3151,11 @@ impl WorkspaceView {
         for message in unsent {
             if !message.text.is_empty() {
                 self.back_to_composer(thread_id, &message.text, window, cx);
+                // Listed, and kept, also when nobody is in that chat.
+                self.typed.insert(thread_id.clone());
+                if let Some(composer) = self.composers.get(thread_id).cloned() {
+                    self.queue_draft_save(thread_id, &composer, cx);
+                }
             }
             self.add_images(thread_id, message.images, cx);
         }

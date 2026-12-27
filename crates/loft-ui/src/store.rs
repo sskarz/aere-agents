@@ -390,12 +390,11 @@ mod steer_tests {
     fn a_thread_left_for_another_folder_is_no_new_chat() {
         let mut thread = blank(HarnessId::claude(), None);
         let (none, left) = (HashSet::new(), HashSet::from([thread.id.clone()]));
-        assert!(is_blank(&thread, &none, false) && is_blank(&thread, &left, true));
-        assert!(!is_blank(&thread, &left, false) && !is_blank(&thread, &none, true));
+        assert!(is_blank(&thread, &none) && !is_blank(&thread, &left));
         thread.draft = Some("words".into());
-        assert!(!is_blank(&thread, &none, false) && !is_blank(&thread, &left, true));
+        assert!(!is_blank(&thread, &none));
         (thread.draft, thread.started_at_ms) = (None, Some(1));
-        assert!(!is_blank(&thread, &none, false) && !is_blank(&thread, &left, true));
+        assert!(!is_blank(&thread, &none));
     }
 
     #[test]
@@ -776,14 +775,13 @@ impl Picked {
 }
 
 /// Whether a new chat may use `t` rather than another one: nothing is in it.
-/// One that was set aside is only for a chat that moves there, and that
-/// never gets one the person may have set up.
-fn is_blank(t: &Thread, set_aside: &HashSet<ThreadId>, moving: bool) -> bool {
+/// One that was set aside has settings that were picked for something else.
+fn is_blank(t: &Thread, set_aside: &HashSet<ThreadId>) -> bool {
     t.status != ThreadStatus::Archived
         && t.parent.is_none()
         && !t.is_started()
         && t.draft_text().is_none()
-        && set_aside.contains(&t.id) == moving
+        && !set_aside.contains(&t.id)
 }
 
 /// How much a mode lets an agent do without asking, in order. Unset is
@@ -805,8 +803,8 @@ pub struct AppStore {
     /// the second, which took its place.
     pub moved: Option<(ThreadId, ThreadId)>,
     /// Blank threads left for another folder, or made for a move that didn't
-    /// happen. Only a move uses them again: they may have settings nobody
-    /// picked for a new thread.
+    /// happen. No new chat uses them: they may have settings nobody picked
+    /// for it.
     set_aside: HashSet<ThreadId>,
     runtime: crate::host::Runtime,
     paths: Paths,
@@ -962,6 +960,7 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) -> Self {
         let unfolded_projects = load_list::<ProjectId>(&paths, "unfolded_projects");
+        let set_aside = load_list::<ThreadId>(&paths, "set_aside");
         let folded_threads = load_folded_threads(&paths);
         let pinned_projects = load_list::<ProjectId>(&paths, "pinned_projects");
         let pinned_threads = load_list::<ThreadId>(&paths, "pinned_threads");
@@ -994,7 +993,7 @@ impl AppStore {
             default_harness: HarnessId::claude(),
             picked: HashMap::new(),
             moved: None,
-            set_aside: HashSet::new(),
+            set_aside: set_aside.into_iter().collect(),
             automations_open: false,
             requests_on_screen: Default::default(),
             request_tops_seen: Default::default(),
@@ -2277,6 +2276,10 @@ impl AppStore {
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
+        let set_aside: Vec<&str> = (self.set_aside.iter())
+            .filter(|id| self.is_unstarted(id))
+            .map(|id| id.as_str())
+            .collect();
         let inbox_read: HashMap<&str, i64> = self
             .inbox_read
             .iter()
@@ -2284,7 +2287,7 @@ impl AppStore {
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&serde_json::json!({
             "unfolded_projects": unfolded, "folded_threads": threads, "pinned_projects": pinned,
-            "pinned_threads": pinned_threads, "inbox_read": inbox_read,
+            "pinned_threads": pinned_threads, "inbox_read": inbox_read, "set_aside": set_aside,
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
         }
@@ -2712,20 +2715,17 @@ impl AppStore {
             .filter(|p| self.is_chats(p))
             .map(|p| p.id.clone())
             .collect();
-        // What was begun elsewhere never goes into one that may be set up by
-        // the person, and a new one is never one that was left.
         let from = from.filter(|from| self.is_unstarted(from));
         let blank = self
             .workspace
             .threads
             .iter()
-            .find(|t| chats.contains(&t.project_id) && is_blank(t, &self.set_aside, from.is_some()))
-            .cloned();
-        if let Some(blank) = blank {
-            match from {
-                Some(from) => self.take_over(from, blank, false, cx),
-                None => self.select_thread(blank.id, cx),
-            }
+            .find(|t| chats.contains(&t.project_id) && is_blank(t, &self.set_aside))
+            .map(|t| t.id.clone());
+        // What was begun elsewhere gets a fresh one: this may be set up
+        // already.
+        if let Some(id) = blank.filter(|_| from.is_none()) {
+            self.select_thread(id, cx);
             return;
         }
         let revision = self.selection_revision;
@@ -2761,20 +2761,17 @@ impl AppStore {
         from: Option<ThreadId>,
         cx: &mut Context<Self>,
     ) {
-        // What was begun elsewhere never goes into one that may be set up by
-        // the person, and a new one is never one that was left.
         let from = from.filter(|from| self.is_unstarted(from));
         let blank = self
             .workspace
             .threads
             .iter()
-            .find(|t| t.project_id == project_id && is_blank(t, &self.set_aside, from.is_some()))
-            .cloned();
-        if let Some(blank) = blank {
-            match from {
-                Some(from) => self.take_over(from, blank, false, cx),
-                None => self.select_thread(blank.id, cx),
-            }
+            .find(|t| t.project_id == project_id && is_blank(t, &self.set_aside))
+            .map(|t| t.id.clone());
+        // What was begun elsewhere gets a fresh one: this may be set up
+        // already.
+        if let Some(id) = blank.filter(|_| from.is_none()) {
+            self.select_thread(id, cx);
             return;
         }
         let revision = self.selection_revision;
@@ -2839,16 +2836,7 @@ impl AppStore {
             self.set_draft(from.clone(), String::new(), cx);
         }
         self.set_aside.insert(from);
-        cx.notify();
-    }
-
-    /// Whether `thread` is a blank one that nobody is in: left for another
-    /// folder, or never reached.
-    pub fn is_left(&self, thread: &Thread) -> bool {
-        self.set_aside.contains(&thread.id)
-            && self.selected.as_ref() != Some(&thread.id)
-            && !thread.is_started()
-            && thread.draft_text().is_none()
+        self.save_sidebar();
     }
 
     /// Each once the one before is done; `then`, if none failed.

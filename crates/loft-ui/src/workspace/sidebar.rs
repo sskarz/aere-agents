@@ -152,7 +152,6 @@ impl WorkspaceView {
                     .workspace
                     .threads
                     .iter()
-                    .filter(|t| !store.is_left(t))
                     .map(loft_protocol::Thread::without_commands)
                     .collect::<Vec<_>>(),
                 store.unread.clone(),
