@@ -34,7 +34,7 @@ pub(crate) const ROOM: f32 = 52.;
 /// Between two pictures: while he moves, while he only breathes, and while an agent works.
 const FRAME: f64 = 0.016;
 const SLOW: f64 = 0.033;
-const LOOP: f64 = 0.045;
+const LOOP: f64 = 0.095;
 /// With less motion a pose stands for a moment; so often he is asked whether it is over.
 const STILL: f64 = 0.2;
 /// With less motion a pose fades into the next in this time (seconds).
@@ -192,7 +192,11 @@ impl CueView {
             // (After a rest, or a hitch, he goes on from where he was.)
             let seconds = if ran { now - self.stepped } else { 1. / 60. };
             // (Nothing jumps with less motion: there he is asked rarely.)
-            let most = if less { STILL } else { 0.05 };
+            let most = match less {
+                true => STILL,
+                false if moves => 0.05,
+                false => 1.2 * LOOP,
+            };
             self.perch.step(seconds.clamp(0.001, most) as f32, now);
             self.stepped = now;
         } else {
@@ -436,7 +440,7 @@ impl CueView {
 impl Render for CueView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.perch.loops() {
-            crate::spinner::keep_drawing(true, window, cx);
+            crate::spinner::keep_drawing(false, window, cx);
         }
         let (before, after) = (cx.entity(), cx.entity());
         canvas(

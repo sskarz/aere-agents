@@ -3727,6 +3727,8 @@ impl AppStore {
         cx: &mut Context<Self>,
         on_result: impl FnOnce(Result<(), String>, &mut AsyncApp) + 'static,
     ) {
+        #[cfg(all(test, feature = "test-support"))]
+        crate::items::built::one(&thread_id, "answer");
         let Some(client) = self.client.clone() else {
             return;
         };

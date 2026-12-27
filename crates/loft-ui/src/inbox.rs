@@ -438,8 +438,9 @@ impl Render for InboxPage {
                     let rid_a = req_id.clone();
                     let tid_d = tid.clone();
                     let rid_d = req_id;
-                    actions = actions
+                    let answers = h_flex()
                         .relative()
+                        .gap_1p5()
                         .child(crate::just_came::guard(&self.store, &rid_a, cx))
                         .child(
                             div()
@@ -447,6 +448,7 @@ impl Render for InboxPage {
                                     "inbox-approve-{}",
                                     rid_a.as_str()
                                 )))
+                                .debug_selector(|| "inbox-approve".into())
                                 .px_2p5()
                                 .py_1()
                                 .rounded(px(6.))
@@ -496,6 +498,7 @@ impl Render for InboxPage {
                                     });
                                 })),
                         );
+                    actions = actions.child(answers);
                 }
                 if let Some(pr) = pr_opt {
                     let store_pr = self.store.clone();
@@ -557,6 +560,7 @@ impl Render for InboxPage {
                     actions = actions.child(
                         h_flex()
                             .id(SharedString::from(format!("inbox-read-{}", tid.as_str())))
+                            .debug_selector(|| "inbox-read".into())
                             .gap_1()
                             .items_center()
                             .px_2()

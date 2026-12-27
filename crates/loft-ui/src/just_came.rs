@@ -1,11 +1,12 @@
 // Changed for Aere Agents: new here.
 //! A request's card takes no press and no key right after it came under the pointer: they were meant for what was there before it.
-//! It can come there by being new, by coming back with its chat, or by taking the place of another request's.
+//! It can come there by being new, by coming back with its chat, by taking the place of another request's, or by being pushed there. Where a
+//! person scrolls it to is no surprise to them.
 
 use crate::store::AppStore;
 use gpui_kit::{
-    App, Bounds, DispatchPhase, Entity, HitboxBehavior, IntoElement, MouseDownEvent, Pixels,
-    Styled as _, canvas,
+    App, Bounds, DispatchPhase, Entity, HitboxBehavior, IntoElement, MouseDownEvent, Pixels, Point,
+    ScrollEvent, Styled as _, canvas,
 };
 use loft_protocol::RequestId;
 use std::time::Duration;
@@ -15,6 +16,10 @@ use web_time::Instant;
 const ALL: Duration = Duration::from_millis(700);
 /// So long it doesn't take the second press of a double-click.
 const DOUBLE: Duration = Duration::from_secs(3);
+/// So long after a key somebody may still be typing.
+const TYPING: Duration = Duration::from_secs(1);
+/// So long after a turn of the wheel what moves may be moved by it.
+const SCROLLING: Duration = Duration::from_millis(300);
 
 struct Card {
     id: RequestId,
@@ -28,6 +33,13 @@ struct Card {
 pub struct JustCame {
     last: Vec<Card>,
     now: Vec<Card>,
+    /// The last key, wherever it went, and the last turn of the wheel.
+    typed: Option<Instant>,
+    scrolled: Option<Instant>,
+}
+
+fn within(then: Option<Instant>, time: Duration, now: Instant) -> bool {
+    then.is_some_and(|then| now.duration_since(then) < time)
 }
 
 impl JustCame {
@@ -38,11 +50,26 @@ impl JustCame {
 
     /// A request was answered: the others may move up.
     pub(crate) fn start_over(&mut self) {
-        (self.last, self.now) = Default::default();
+        self.last.clear();
+        self.now.clear();
     }
 
-    fn drawn(&mut self, id: &RequestId, at: Bounds<Pixels>, now: Instant) {
-        let stood = |card: &&Card| card.id == *id;
+    /// A key was pressed in the window.
+    pub(crate) fn typed(&mut self, now: Instant) {
+        self.typed = Some(now);
+    }
+
+    /// Somebody may be typing: what comes now doesn't take the keys from them.
+    pub(crate) fn is_typing(&self, now: Instant) -> bool {
+        within(self.typed, TYPING, now)
+    }
+
+    fn drawn(&mut self, id: &RequestId, at: Bounds<Pixels>, pointer: Point<Pixels>, now: Instant) {
+        let scrolled = within(self.scrolled, SCROLLING, now);
+        let stood = |card: &&Card| {
+            let pushed = at.contains(&pointer) && !card.at.contains(&pointer);
+            card.id == *id && (scrolled || !pushed)
+        };
         let others = |card: &Card| card.id != *id && card.at.intersects(&at);
         let since = (self.last.iter().find(stood))
             .filter(|_| !self.last.iter().any(others))
@@ -51,8 +78,17 @@ impl JustCame {
         self.now.push(Card { id, at, since });
     }
 
+    /// Whether a key comes too soon for this one. Then the next ones do too, as long as they keep coming.
+    pub(crate) fn ignores_key(&mut self, id: &RequestId, now: Instant) -> bool {
+        let ignores = self.is_too_soon(id, 1, now);
+        if ignores && let Some(card) = self.now.iter_mut().find(|card| card.id == *id) {
+            card.since = now;
+        }
+        ignores
+    }
+
     /// Whether a key, or the `clicks`th press in a row, comes too soon for this one.
-    pub(crate) fn is_too_soon(&self, id: &RequestId, clicks: usize, now: Instant) -> bool {
+    fn is_too_soon(&self, id: &RequestId, clicks: usize, now: Instant) -> bool {
         self.now
             .iter()
             .find(|card| card.id == *id)
@@ -77,11 +113,17 @@ pub(crate) fn guard(
             let at = bounds.intersect(&window.content_mask().bounds);
             if !at.is_empty() {
                 let now = cx.background_executor().now();
-                drawn.borrow_mut().drawn(&id, at, now);
+                (drawn.borrow_mut()).drawn(&id, at, window.mouse_position(), now);
             }
             window.insert_hitbox(bounds, HitboxBehavior::Normal)
         },
         move |_, card, window, _| {
+            let scrolled = cards.clone();
+            window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    scrolled.borrow_mut().scrolled = Some(cx.background_executor().now());
+                }
+            });
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
                 let now = cx.background_executor().now();
                 if phase == DispatchPhase::Capture
