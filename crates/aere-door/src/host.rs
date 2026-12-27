@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use aere_secure::{GREETING_TIME, Gate, Guest, Now, Step, Way};
+use aere_secure::{GREETING_TIME, Gate, Guest, Next, Now, Step, Way};
 use aere_wire::{
     About, AlertOffer, Artifact, ArtifactState, ChatEdit, DeviceKind, Ending, Event, FileState,
     Greeting, Id, Mark, Media, MediaState, Notes, Numbered, ONLY_ON_THE_HOST, PortMessage,
@@ -90,6 +90,13 @@ pub(crate) enum Out {
     },
     /// The gate's devices, and whether it shares.
     Save,
+    /// What the gate wants done with the machine that is being connected from here.
+    Next(Next),
+    /// This machine may open that one too, which says where it is.
+    Mutual {
+        device: String,
+        about: About,
+    },
     Start(BoxFuture<'static, Done>),
     /// Begin to say what changes in the engine, or stop.
     Follow(bool),
@@ -357,8 +364,10 @@ impl Host {
                 self.greet(conn, &Greeting::Refused { why });
                 self.end(conn, now);
             }
-            // No machine is connected from here yet, so there is none that gives way.
-            Step::Ask { gave_way: _ } => {
+            Step::Ask { gave_way } => {
+                if gave_way {
+                    self.out.push(Out::Next(Next::Leave(None)));
+                }
                 if let Some(asking) = self.gate.asking() {
                     let code = asking.code.clone();
                     self.greet(conn, &Greeting::Waiting { code });
@@ -529,6 +538,13 @@ impl Host {
         true
     }
 
+    /// Whoever is asked about as this guest may come in by itself now.
+    pub fn refuse(&mut self, guest: u64, why: Refusal, now: Now) {
+        if let Some(conn) = self.conn_of(guest) {
+            self.step(conn, Step::Refuse(why), now);
+        }
+    }
+
     pub fn remove(&mut self, device: &str, now: Now) {
         self.gate.remove(device);
         self.out.push(Out::Save);
@@ -553,7 +569,8 @@ impl Host {
         if is_on {
             self.gate.start_sharing();
         } else {
-            self.gate.stop_sharing();
+            let next = self.gate.stop_sharing();
+            self.out.push(Out::Next(next));
             for conn in self.conns.keys().copied().collect::<Vec<_>>() {
                 match self.conns[&conn].who {
                     Who::In(..) => self.put_out(conn, Ending::SharingOff, now),
@@ -587,7 +604,10 @@ impl Host {
     }
 
     pub fn tick(&mut self, now: Now) {
-        let (refused, _) = self.gate.tick(now);
+        let (refused, next) = self.gate.tick(now);
+        if next != Next::Nothing {
+            self.out.push(Out::Next(next));
+        }
         if let Some((guest, why)) = refused {
             self.out.push(Out::Save);
             if let Some(conn) = self.conn_of(guest) {
@@ -1377,10 +1397,12 @@ impl Host {
                 stream,
                 message: PortMessage::Open { .. },
             } if !is_phone => self.shut(conn, stream),
-            Asked::Mutual { .. } if self.conns[&conn].is_direct => {
+            Asked::Mutual { about } if self.conns[&conn].is_direct && !is_phone => {
                 let guest = self.conns[&conn].guest;
                 self.gate.is_mutual(guest, now);
                 self.out.push(Out::Save);
+                let device = device.to_owned();
+                self.out.push(Out::Mutual { device, about });
             }
             // One that came directly before may be here over SSH this time.
             Asked::ForgetMe {} if self.conns[&conn].is_direct || self.came_directly(device) => {

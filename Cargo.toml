@@ -25,6 +25,7 @@ aere-wire = { path = "crates/aere-wire" }
 aere-notes = { path = "crates/aere-notes" }
 aere-ink = { path = "crates/aere-ink" }
 aere-limits = { path = "crates/aere-limits" }
+aere-cue = { path = "crates/aere-cue" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
 loft-store = { path = "crates/loft-store" }
@@ -132,6 +133,13 @@ opt-level = 1
 # UI's thread: unoptimized it takes ten times as long, and turning the model
 # in a debug build would stutter.
 [profile.dev.package.loft-raster]
+opt-level = 3
+# So is Cue.
+[profile.dev.package.aere-cue]
+opt-level = 3
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.tiny-skia-path]
 opt-level = 3
 
 # Takes in the pictures of documents and pages.

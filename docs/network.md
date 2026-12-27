@@ -21,7 +21,10 @@ Without a press of a button, once there is a reason:
 | Automations | The agent's maker, through the agent's own program | At the time the person set | Turn the automation off |
 | Going on when a plan's limit is over (off unless turned on) | The agent's maker, through the agent's own program | When the limit is reset | `[threads] resume_at_reset = false`, or the chat's own switch |
 | Where this computer is, on the same local network (Bonjour: a mark of its key and a port, and its name while the page for it is open) | Everybody on that network, not past it | The page for other machines is open, or a device that comes without SSH was allowed | Turn sharing off there |
-| `tailscale status` | Tailscale's own program on this computer. It asks no server | A device comes in over Tailscale, once in 30 seconds at most | Turn sharing off |
+| A question where the person's other machines are (Bonjour: marks of their keys) | Everybody on the same local network, not past it | The page for other machines is open, or one that is connected both ways can't be reached while the app shows them | Take them out of the list |
+| A line to each machine that is connected both ways | That machine, where it was the last time or says it is now | The app shows them, and a minute longer | Take it out of the list |
+| `tailscale status` | Tailscale's own program on this computer. It asks no server | A device comes in over Tailscale, once in 30 seconds at most. Every ten seconds while the page for other machines is open | Turn sharing off, close the page |
+| A question who is there | The person's own machines on Tailscale that are on now, ports 47370 and 47371 | Every ten seconds while the page for other machines is open | Close the page |
 | A window on another computer | That computer, through the person's `ssh` | An app opens, if it was open last time | Close that window |
 
 ## When asked
@@ -40,9 +43,11 @@ Settings of agentloft's website and tunnel (`website`, `tunnel`, `cloudflared_cl
 
 ## The door for the person's other machines
 
-An iPhone or another machine of the person's connects to this computer, never the other way round (`crates/aere-door`). It opens one port, 47370 or one of the three after it, on every network this computer is in, only while the page for it is open or once such a device was allowed. The line is encrypted, nobody gets in without the person's yes on this computer, and nothing passes a server of anybody's. Over SSH it needs no port of its own.
+An iPhone or another machine of the person's connects to this computer (`crates/aere-door`). For them it opens one port, 47370 or one of the three after it, on every network this computer is in, only while the page for it is open or once such a device was allowed. The line is encrypted, nobody gets in without the person's yes on this computer, and nothing passes a server of anybody's. Over SSH it needs no port of its own.
 
-While it listens it also says on the local networks, though not over Tailscale, that it is there (Bonjour, `src/notices.rs`): once when that changes, and when somebody asks. It keeps nothing of what others say there. Once a minute it looks whether this computer is on another network; that asks nobody.
+The person can also connect another machine from here. Then both people see the same six digits, both say yes, and each opens the other one. This computer goes only to a machine that the person picked or allowed, and says nothing of itself before that machine has shown that it is the one: once it is known, with its key. Where that machine is, it says itself or the local network does: only numbers and Tailscale's own names count, so that nothing else is looked up, and never this computer.
+
+While it listens it also says on the local networks, though not over Tailscale, that it is there (Bonjour, `src/notices.rs`): once when that changes, and when somebody asks. Of what others say there it keeps only where the person's other machines are, and while the page is open those that could be connected: 64 at most, for two minutes. Once a minute it looks whether this computer is on another network; that asks nobody.
 
 ## How it is tested
 

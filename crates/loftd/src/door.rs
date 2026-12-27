@@ -104,7 +104,8 @@ pub(crate) fn unsaved(why: aere_door::Unsaved) -> ErrorBody {
 }
 
 /// A subscriber of it: how it is now, and again whenever that changes.
-/// While `is_page`, a new device may ask to come in.
+/// While `is_page`, a new device may ask to come in, and others are looked
+/// for.
 pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outbox) {
     let send = async |status: DoorStatus| {
         let snapshot = Snapshot::Door { status };
@@ -122,7 +123,7 @@ pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outb
             return;
         }
     };
-    let _looking = is_page.then(|| door.look());
+    let _looking = if is_page { door.look() } else { door.watch() };
     let mut status = door.status();
     loop {
         let now = status.borrow_and_update().clone();

@@ -565,8 +565,8 @@ impl Gate {
         });
     }
 
-    /// The person here allowed that machine: the list alone can be written by any program of this user.
-    fn is_vouched(&self, device: &str) -> bool {
+    /// The person here allowed that machine: the list alone can be written by any program of this user. Only such a one is opened by itself.
+    pub fn is_vouched(&self, device: &str) -> bool {
         self.devices.iter().any(|known| {
             known.id == device
                 && known.kind == DeviceKind::Mac

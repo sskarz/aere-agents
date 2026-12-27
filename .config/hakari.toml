@@ -32,8 +32,8 @@ platforms = [
 # xtask's dependencies count (it is part of `--workspace` builds), but xtask
 # itself is a build tool and shouldn't have to wait for the app's.
 workspace-members = ["xtask"]
-# What loft-terminal's `test-support` feature switches on (GPUI's test
-# platform, for tests/view.rs). Unified, it would be compiled into the app.
+# What loft-terminal's and loft-ui's `test-support` features switch on (GPUI's
+# test platform). Unified, it would be compiled into the app.
 third-party = [
     { name = "gpui-pre" },
     { name = "gpui-pre-collections" },

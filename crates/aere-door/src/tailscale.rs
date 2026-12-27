@@ -34,6 +34,13 @@ impl Tailscale {
         }
     }
 
+    /// The person's own other machines that are on now: their names there, and where they are.
+    pub async fn own_machines(&self) -> Vec<(String, Vec<IpAddr>)> {
+        let asked = tokio::time::timeout(self.answer_time, self.status()).await;
+        let own = asked.ok().flatten().map(|status| own(&status));
+        own.unwrap_or_default().on_now
+    }
+
     /// Tailscale's name for the machine with this address, if it is the same person's as this one. `here`: the address it came to.
     pub async fn own_machine(&self, there: IpAddr, here: IpAddr) -> Option<String> {
         if !is_tailscale(there) {
@@ -80,6 +87,7 @@ impl Tailscale {
 struct Own {
     here: HashSet<IpAddr>,
     others: BTreeMap<IpAddr, String>,
+    on_now: Vec<(String, Vec<IpAddr>)>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +113,8 @@ struct Machine {
     dns_name: String,
     #[serde(default)]
     host_name: String,
+    #[serde(default)]
+    online: bool,
 }
 
 impl Machine {
@@ -137,12 +147,21 @@ fn own(status: &[u8]) -> Own {
         };
         if machine.person() == Some(person) {
             let name = machine.name();
-            for address in machine.addresses.into_iter().flatten() {
-                own.others.insert(address, name.clone());
+            let addresses = machine.addresses.unwrap_or_default();
+            for address in &addresses {
+                own.others.insert(*address, name.clone());
+            }
+            if machine.online {
+                own.on_now.push((name, addresses));
             }
         }
     }
     own
+}
+
+/// The same for what another machine said, where it may be a name.
+pub(crate) fn is_tailscale_text(address: &str) -> bool {
+    address.ends_with(".ts.net") || address.parse().is_ok_and(is_tailscale)
 }
 
 /// One of the addresses that Tailscale gives to machines.
@@ -160,11 +179,12 @@ mod tests {
     const STATUS: &str = r#"{ "BackendState": "Running",
         "Self": { "UserID": 7, "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"], "DNSName": "here.tail.ts.net." },
         "Peer": {
-            "a": { "UserID": 7, "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"], "DNSName": "mini.tail.ts.net.", "HostName": "Mini" },
-            "b": { "UserID": 8, "TailscaleIPs": ["100.64.0.3"], "HostName": "a friend's" },
+            "a": { "UserID": 7, "TailscaleIPs": ["100.64.0.2", "fd7a:115c:a1e0::2"], "DNSName": "mini.tail.ts.net.", "HostName": "Mini", "Online": true },
+            "b": { "UserID": 8, "TailscaleIPs": ["100.64.0.3"], "HostName": "a friend's", "Online": true },
             "c": { "UserID": 7, "Tags": ["tag:server"], "TailscaleIPs": ["100.64.0.4"], "HostName": "server" },
             "d": { "UserID": "?", "TailscaleIPs": ["100.64.0.5"] },
-            "e": { "UserID": 0, "TailscaleIPs": ["100.64.0.6"], "HostName": "nobody's" }
+            "e": { "UserID": 0, "TailscaleIPs": ["100.64.0.6"], "HostName": "nobody's" },
+            "f": { "UserID": 7, "TailscaleIPs": ["100.64.0.7"], "HostName": "asleep", "Online": false }
         } }"#;
 
     fn ip(text: &str) -> IpAddr {
@@ -181,7 +201,13 @@ mod tests {
             .map(|(ip, name)| (ip.to_string(), name.as_str()))
             .collect();
         let mini = |ip: &str| (ip.to_owned(), "mini");
-        assert_eq!(others, [mini("100.64.0.2"), mini("fd7a:115c:a1e0::2")]);
+        let asleep = ("100.64.0.7".to_owned(), "asleep");
+        assert_eq!(
+            others,
+            [mini("100.64.0.2"), asleep, mini("fd7a:115c:a1e0::2")]
+        );
+        let addresses = vec![ip("100.64.0.2"), ip("fd7a:115c:a1e0::2")];
+        assert_eq!(own.on_now, [("mini".to_owned(), addresses)]);
     }
 
     #[test]
