@@ -358,7 +358,7 @@ mod steer_tests {
     fn what_was_picked_goes_along_to_another_folder() {
         let (claude, codex) = (HarnessId::claude(), HarnessId(HarnessId::CODEX.into()));
         let ask = Some(PermissionMode::AskAll);
-        let (old, new) = (blank(claude.clone(), ask), blank(claude.clone(), ask));
+        let (mut old, new) = (blank(claude.clone(), ask), blank(claude.clone(), ask));
         let mut picked = Picked::default();
         assert_eq!(steps(&picked, &old, &new), [""; 0]);
         // Nothing picked: the new folder's own agent stays.
@@ -367,6 +367,7 @@ mod steer_tests {
         picked.model = Some(Some("small".into()));
         picked.effort = Some(None);
         picked.mode = Some((Some(PermissionMode::FullAccess), None));
+        old.permission_mode = Some(PermissionMode::FullAccess);
         let set = [
             "model Some(\"small\")",
             "effort None",
@@ -381,6 +382,7 @@ mod steer_tests {
 
         // Another agent: what was picked for the first doesn't come back.
         picked.switch_agent(codex);
+        old.permission_mode = ask;
         assert_eq!(
             steps(&picked, &old, &new),
             ["agent codex", "mode Some(AskAll)"]
@@ -451,7 +453,35 @@ mod steer_tests {
             ["mode Some(ReadOnly)"]
         );
         assert_eq!(steps(&none, &with(None), &with(Some(full))), ["mode None"]);
+        // Left to itself, an agent is held to nothing.
+        for held in [read, PermissionMode::AskAll, PermissionMode::Auto] {
+            let set = [format!("mode Some({held:?})")];
+            assert_eq!(steps(&none, &with(Some(held)), &with(None)), set);
+            let mut open = with(Some(PermissionMode::Auto));
+            open.mode_open = true;
+            assert_eq!(steps(&none, &with(Some(held)), &open), set);
+        }
+        assert_eq!(steps(&none, &with(Some(full)), &with(None)), [""; 0]);
+        assert_eq!(steps(&none, &with(None), &with(None)), [""; 0]);
         assert_eq!(steps(&none, &with(Some(full)), &with(Some(read))), [""; 0]);
+    }
+
+    #[test]
+    fn a_pick_changed_in_another_window_is_not_brought_back() {
+        let with = |mode| blank(HarnessId::claude(), Some(mode));
+        let (read, full) = (PermissionMode::ReadOnly, PermissionMode::FullAccess);
+        let ask = PermissionMode::AskAll;
+        let picked = |mode| Picked {
+            mode: Some((Some(mode), None)),
+            ..Default::default()
+        };
+        let set = |mode: PermissionMode| [format!("mode Some({mode:?})")];
+        assert_eq!(steps(&picked(full), &with(read), &with(ask)), set(read));
+        // One that is only on its way to the engine holds.
+        assert_eq!(steps(&picked(read), &with(full), &with(ask)), set(read));
+        let mut open = with(PermissionMode::Auto);
+        open.mode_open = true;
+        assert_eq!(steps(&picked(full), &open, &with(ask)), set(full));
     }
 
     #[test]
@@ -850,22 +880,34 @@ impl Picked {
             effort,
         }));
         let there = (new.permission_mode, new.mode_id.clone());
-        let mode = match &self.mode {
-            Some(picked) => Some(picked.clone()),
+        let same = old.harness == *if another { harness } else { &new.harness };
+        let shown = (old.permission_mode, old.mode_id.clone().filter(|_| same));
+        // One that says more than the chat does was changed in another window
+        // since. It is still on its way to a chat where nobody picked one.
+        let picked = self.mode.as_ref().map(|picked| {
+            let is = match &picked.1 {
+                Some(id) => old.mode_id.as_ref() == Some(id),
+                None => old.mode_id.is_none() && old.permission_mode == picked.0,
+            };
+            match is || old.mode_open || freedom(picked) < freedom(&shown) {
+                true => picked.clone(),
+                false => shown.clone(),
+            }
+        });
+        // An agent left to itself is held to nothing.
+        let unheld = |t: &Thread| t.mode_open || t.permission_mode.is_none();
+        let full = old.permission_mode == Some(PermissionMode::FullAccess);
+        let lets_go = unheld(new) && !unheld(old) && !full;
+        let mode = match picked {
+            Some(picked) => Some(picked),
             // Nobody picked one, here or there: each agent has its own.
             None if old.mode_open && new.mode_open => None,
-            None if new.mode_unsure || freedom(old) < freedom(new) => {
-                let same = old.harness == *if another { harness } else { &new.harness };
-                let name = old.mode_id.clone().filter(|_| same);
-                Some((old.permission_mode, name))
-            }
+            None if lets_go || new.mode_unsure || freedom(&shown) < freedom(&there) => Some(shown),
             // The agent it was called that by is another one now.
             None if another => Some((there.0, None)),
             None => None,
         };
-        if let Some((mode, name)) =
-            mode.filter(|m| another || *m != there || (self.mode.is_some() && new.mode_open))
-        {
+        if let Some((mode, name)) = mode.filter(|m| another || new.mode_open || *m != there) {
             out.push(Request::SetPermissionMode {
                 thread_id: id(),
                 mode,
@@ -918,10 +960,11 @@ fn same_page(page: &loft_protocol::PageInfo, to: &ThreadId) -> Option<Request> {
     })
 }
 
-/// How much `t`'s mode lets its agent do without asking, in order. Unset is
-/// asking.
-fn freedom(t: &Thread) -> u8 {
-    match t.permission_mode {
+/// How much a mode lets an agent do without asking, in order. Unset is asking,
+/// and one that only its agent knows is the least.
+fn freedom((level, name): &ModePick) -> u8 {
+    match level {
+        None if name.is_some() => 0,
         Some(PermissionMode::ReadOnly) => 0,
         None | Some(PermissionMode::AskAll) => 1,
         Some(PermissionMode::AcceptEdits) => 2,

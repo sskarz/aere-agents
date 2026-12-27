@@ -772,22 +772,29 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
         // One the person saved last goes on wherever they let it.
         let spec = saved.spec.clone();
         automation_in(f.core.handle(save(Some(&made.id), spec)).await);
-        f.core
-            .handle(Request::SetPermissionMode {
-                thread_id: after.id.clone(),
-                mode: Some(PermissionMode::AcceptEdits),
-                id: None,
-            })
-            .await
-            .unwrap();
-        let theirs = thread_in(f.core.handle(run()).await);
-        assert_eq!(theirs.id, after.id);
-        f.at_rest(&theirs).await;
-        // What the person reads is what that thread runs with.
-        let (_, asked) = f.with_a_yes(run(), &agent).await;
-        let said = asked.detail["decision_reason"].as_str().unwrap();
-        for part in ["thread of its last run", "fake-model", "accept-edits"] {
-            assert!(said.contains(part), "{part}: {said}");
+        for (mode, id, words) in [
+            (Some(PermissionMode::AcceptEdits), None, "accept-edits"),
+            (None, Some("mine"), "permissions of its own"),
+        ] {
+            f.core
+                .handle(Request::SetPermissionMode {
+                    thread_id: after.id.clone(),
+                    mode,
+                    id: id.map(str::to_owned),
+                })
+                .await
+                .unwrap();
+            let theirs = thread_in(f.core.handle(run()).await);
+            assert_eq!(theirs.id, after.id);
+            f.at_rest(&theirs).await;
+            // What the person reads is what that thread runs with.
+            let (ran, asked) = f.with_a_yes(run(), &agent).await;
+            f.at_rest(&thread_in(ran)).await;
+            let said = asked.detail["decision_reason"].as_str().unwrap();
+            for part in ["thread of its last run", "fake-model", words] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+            assert!(!said.contains("read-only"), "{said}");
         }
     }
 }

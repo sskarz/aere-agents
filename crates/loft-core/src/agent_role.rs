@@ -677,17 +677,22 @@ impl Core {
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "its project is gone"))?;
         // What a thread that is there runs with is its own.
         let (harness, mode, model, effort) = match &goes_on {
-            Some(t) => (t.harness.clone(), t.permission_mode, &t.model, &t.effort),
+            Some(t) => {
+                let known = t.permission_mode.filter(|_| !t.mode_unsure);
+                (t.harness.clone(), known, &t.model, &t.effort)
+            }
             None => {
                 // One that isn't set up any more is still deleted by name.
                 let harness = match (self.run_harness(spec, &project), &spec.harness) {
                     (Err(_), Some(gone)) => gone.clone(),
                     (harness, _) => harness?,
                 };
-                (harness, spec.permission_mode, &spec.model, &spec.effort)
+                let mode = spec
+                    .permission_mode
+                    .or_else(|| crate::thread_defaults(&self.config(), &harness).1);
+                (harness, mode, &spec.model, &spec.effort)
             }
         };
-        let mode = self.mode_or_default(&harness, mode);
         let mut words = format!(
             "{}: {}, {}, with {}",
             if spec.enabled {
@@ -708,7 +713,10 @@ impl Core {
                 words.push_str(&format!(", {what} {}", one_line(name, MAX_NAME)));
             }
         }
-        words.push_str(&format!(" and {} permissions", mode_label(mode)));
+        words.push_str(&match mode {
+            Some(mode) => format!(" and {} permissions", mode_label(mode)),
+            None => " and permissions of its own, whatever they allow".into(),
+        });
         if spec.worktree && goes_on.is_none() {
             words.push_str(
                 ", in a new worktree, where the project's setup command runs if you allowed it",
