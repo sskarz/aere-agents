@@ -65,16 +65,58 @@ fn he_is_small_and_ends_at_the_edge() {
 
 #[test]
 fn his_shadow_lies_still_while_he_moves() {
-    // Every pixel of the ink's shadow is on the same squares of the screen, whatever the picture's own corner is.
+    // Every square of it is on the same squares of the screen, whatever the picture's own corner is.
     let mut perch = perch(Job::Rest);
-    let mut corners = std::collections::HashSet::new();
+    let (mut corners, mut on) = (std::collections::HashSet::new(), [0, 0]);
+    let side = (CHECK * 2.).round() as i32;
+    perch.play.perform(Act::Tapped(2));
     for _ in 0..40 {
-        perch.play.perform(Act::Tapped(2));
         perch.step(1. / 60., 1.);
         let picture = draw(&perch, &inks(2.), 1.).expect("he is there");
         corners.insert((picture.x, picture.y));
+        // The last inked pixel of a row is in the shadow at his right.
+        let row = picture.width as usize * 4;
+        for (y, row) in picture.bgra.chunks(row).enumerate().skip(30) {
+            let inked = row.chunks(4).rposition(|pixel| pixel[3] == 255);
+            let x = picture.x + inked.expect("he is in every row") as i32;
+            on[((x / side + (picture.y + y as i32) / side) % 2) as usize] += 1;
+        }
     }
     assert!(corners.len() > 1, "he didn't move");
+    let [one, other] = on;
+    assert!(one.min(other) * 20 < one.max(other), "{on:?}");
+}
+
+#[test]
+fn only_his_fingertips_are_seen_below_the_edge() {
+    let mut perch = perch(Job::Rest);
+    perch.play.perform(Act::Hello);
+    let mut below = 0;
+    for _ in 0..60 {
+        perch.step(1. / 60., 1.);
+        let picture = draw(&perch, &inks(2.), 1.).expect("he is there");
+        if picture.y + picture.height as i32 > 304 {
+            below += 1;
+            // Between his hands.
+            assert_eq!(pixel(&picture, 200., 151.5, 2.)[3], 0);
+        }
+    }
+    assert!(below > 0);
+}
+
+#[test]
+fn he_is_never_larger_than_a_picture_may_be() {
+    let mut perch = perch(Job::Rest);
+    perch.play.sit_at(Some(Seat {
+        edge: 90_000.,
+        right: 90_000.,
+        scale: 400.,
+        field: (0., 90_000.),
+        ..SEAT
+    }));
+    if let Some(picture) = draw(&perch, &inks(1.), 1.) {
+        assert!(picture.width <= 4096 && picture.height <= 4096);
+    }
 }
 
 #[test]

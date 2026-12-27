@@ -439,6 +439,8 @@ impl Render for InboxPage {
                     let tid_d = tid.clone();
                     let rid_d = req_id;
                     actions = actions
+                        .relative()
+                        .child(crate::just_came::guard(&self.store, &rid_a, cx))
                         .child(
                             div()
                                 .id(SharedString::from(format!(

@@ -3374,6 +3374,11 @@ impl WorkspaceView {
         else {
             return;
         };
+        let just_came = self.store.read(cx).requests_just_came.clone();
+        let now = cx.background_executor().now();
+        if just_came.borrow().is_too_soon(&req.id, 1, now) {
+            return;
+        }
         // Questions and plans answer through their form (the answers, the
         // feedback typed).
         if let Some(form) = self.ask_forms.get(&req.id).cloned() {
@@ -6441,7 +6446,9 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
         // The cards this frame draws say so again.
-        self.store.read(cx).requests_on_screen.borrow_mut().clear();
+        let store = self.store.read(cx);
+        store.requests_on_screen.borrow_mut().clear();
+        store.requests_just_came.borrow_mut().next_frame();
         let p = Palette::of(cx);
         if std::mem::take(&mut self.pending_add_project) {
             cx.defer_in(window, |this, window, cx| {
@@ -8660,6 +8667,13 @@ fn dev_click(spec: String, window: &mut Window, cx: &mut Context<WorkspaceView>)
 #[cfg(test)]
 mod tests {
     use super::pretty_model;
+
+    #[test]
+    fn the_ticks_drawn_are_those_around_the_lit_one() {
+        let shown = [(10, 0), (1000, 0), (1000, 500), (1000, 999), (0, 0)]
+            .map(|(count, lit)| super::ticks_shown(count, lit));
+        assert_eq!(shown, [0..10, 0..90, 455..545, 910..1000, 0..0]);
+    }
 
     #[test]
     fn a_first_chat_is_with_an_agent_that_is_there() {

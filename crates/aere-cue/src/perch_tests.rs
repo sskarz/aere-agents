@@ -374,3 +374,14 @@ fn he_says_hello_once() {
     other.sit_at(Some(SEAT), false, 1.);
     assert_eq!(other.play.act(), None);
 }
+
+#[test]
+fn his_joy_stays_in_the_chat_it_was_for() {
+    let mut chat = Chat::new(Job::Rest);
+    chat.ends("turn", Ended::Well, 600., Job::Rest);
+    assert_eq!(chat.perch.play.act(), Some(Act::Finishes { big: true }));
+    assert!(chat.perch.play.face().stamped);
+    chat.tell(|news| (news.chat, news.ended) = ("b".into(), None));
+    assert_eq!(chat.perch.play.act(), None);
+    assert!(!chat.perch.play.face().stamped);
+}

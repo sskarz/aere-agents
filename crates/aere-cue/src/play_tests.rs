@@ -365,3 +365,14 @@ fn an_edge_that_gets_shorter_takes_him_along() {
         play.foot()
     );
 }
+
+#[test]
+fn he_looks_at_no_answer_by_himself() {
+    for act in [Act::Points, Act::Knocks] {
+        let mut play = rested();
+        play.perform(act);
+        run(&mut play, 2., |play, _| {
+            assert!(play.gaze.is_none_or(|to| to.x == 0.), "{act:?}")
+        });
+    }
+}

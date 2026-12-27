@@ -871,10 +871,6 @@ fn freedom(mode: Option<PermissionMode>) -> u8 {
     }
 }
 
-/// When each request was seen first.
-type FirstSeen =
-    std::rc::Rc<std::cell::RefCell<HashMap<loft_protocol::RequestId, web_time::Instant>>>;
-
 pub struct AppStore {
     /// What was picked under the box of a chat with no message yet.
     pub picked: HashMap<ThreadId, Picked>,
@@ -941,8 +937,8 @@ pub struct AppStore {
     pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The requests whose card was in view with its top at some time.
     pub request_tops_seen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
-    /// When any of a request's card was first drawn in view.
-    pub request_first_seen: FirstSeen,
+    /// The requests' cards that take no press yet.
+    pub requests_just_came: std::rc::Rc<std::cell::RefCell<crate::just_came::JustCame>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -1107,7 +1103,7 @@ impl AppStore {
             automations_open: false,
             requests_on_screen: Default::default(),
             request_tops_seen: Default::default(),
-            request_first_seen: Default::default(),
+            requests_just_came: Default::default(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -3697,6 +3693,7 @@ impl AppStore {
     ) {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&thread_id, "answer");
+        self.requests_just_came.borrow_mut().start_over();
         self.request(
             Request::RespondRequest {
                 thread_id,

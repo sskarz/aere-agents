@@ -104,13 +104,18 @@ impl<'a> Shown<'a> {
             })
         });
         let shown = store.clone();
-        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(shown, window, cx));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| WorkspaceView::new(shown, window, cx));
+            view = Some(workspace.clone());
+            gpui_kit::component::Root::new(workspace, window, cx)
+        });
         cx.simulate_resize(size(px(1200.), px(800.)));
         Shown {
             _home: home,
             _runtime: runtime,
             store,
-            view,
+            view: view.unwrap(),
             cx,
         }
     }
@@ -170,9 +175,13 @@ impl<'a> Shown<'a> {
 
     /// The agent asks whether it may.
     fn asks(&mut self, name: &str, request: &str) {
+        self.asks_for(name, request, "tool_approval", json!({"command": "ls"}));
+    }
+
+    fn asks_for(&mut self, name: &str, request: &str, kind: &str, detail: Value) {
         let request = serde_json::from_value(json!({
-            "id": request, "thread_id": name, "turn_id": null, "item_id": null, "kind": "tool_approval", "title": "Bash",
-            "detail": {"command": "ls"}, "options": ["allow_once", "deny"], "status": "open", "decision": null, "opened_at_ms": 0,
+            "id": request, "thread_id": name, "turn_id": null, "item_id": null, "kind": kind, "title": "Bash",
+            "detail": detail, "options": ["allow_once", "deny"], "status": "open", "decision": null, "opened_at_ms": 0,
         }));
         self.state(name).update(self.cx, |state, cx| {
             let model = state.model.as_mut().unwrap();
@@ -180,6 +189,36 @@ impl<'a> Shown<'a> {
             cx.notify();
         });
         self.draws();
+    }
+
+    /// The engine says that a request was answered.
+    fn hears(&mut self, name: &str, request: &str) {
+        self.state(name).update(self.cx, |state, cx| {
+            let model = state.model.as_mut().unwrap();
+            let mut requests = model.requests.iter_mut();
+            let request = requests.find(|r| r.id.as_str() == request).unwrap();
+            request.status = loft_protocol::RequestStatus::Resolved;
+            cx.notify();
+        });
+        self.draws();
+    }
+
+    /// The agent is done in this chat.
+    fn ends(&mut self, name: &str) {
+        self.state(name).update(self.cx, |state, cx| {
+            let model = state.model.as_mut().unwrap();
+            let turn = model.turns.last_mut().unwrap();
+            (turn.status, turn.ended_at_ms) = (loft_protocol::TurnStatus::Completed, Some(2_000));
+            model.items.last_mut().unwrap().status = loft_protocol::ItemStatus::Completed;
+            cx.notify();
+        });
+        self.draws();
+    }
+
+    /// How often it was answered since it was asked last.
+    fn answered(&mut self, name: &str) -> usize {
+        self.cx.run_until_parked();
+        built::take(&id(name), "answer")
     }
 
     /// The `clicks`th click in a row on Allow, and how often it counted.
@@ -200,8 +239,7 @@ impl<'a> Shown<'a> {
             button,
             click_count: clicks,
         });
-        self.cx.run_until_parked();
-        built::take(&id(name), "answer")
+        self.answered(name)
     }
 
     fn waits(&mut self, ms: u64) {
@@ -312,8 +350,114 @@ fn an_approval_takes_no_press_meant_for_what_was_there_before(cx: &mut TestAppCo
     // Somebody who clicks fast is still clicking.
     assert_eq!(app.allows("chat", 2), 0);
     assert_eq!(app.allows("chat", 1), 1);
-    app.waits(2_500);
+    app.waits(3_100);
     assert_eq!(app.allows("chat", 2), 1);
+}
+
+#[gpui::test]
+fn the_second_press_on_one_approval_is_not_for_the_next(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.asks("chat", "first");
+    app.asks("chat", "second");
+    app.waits(5_000);
+    let at = |app: &mut Shown| app.cx.debug_bounds("AllowOnce").unwrap();
+    let before = at(&mut app);
+    assert_eq!(app.allows("chat", 1), 1);
+    app.waits(50);
+    app.hears("chat", "second");
+    assert_eq!(at(&mut app), before, "the other card is where this one was");
+    app.waits(100);
+    assert_eq!(app.allows("chat", 2), 0);
+    app.waits(3_000);
+    assert_eq!(app.allows("chat", 1), 1);
+
+    // The same when it was answered somewhere else.
+    app.asks("chat", "third");
+    app.waits(5_000);
+    app.hears("chat", "third");
+    assert_eq!(app.allows("chat", 1), 0);
+}
+
+#[gpui::test]
+fn an_approval_that_comes_back_takes_no_press_at_first(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.gets("other", 30);
+    app.opens("chat");
+    app.asks("chat", "first");
+    app.waits(5_000);
+    app.opens("other");
+    app.waits(5_000);
+    app.opens("chat");
+    assert_eq!(app.allows("chat", 1), 0);
+    app.waits(5_000);
+    assert_eq!(app.allows("chat", 1), 1);
+}
+
+#[gpui::test]
+fn an_approval_takes_no_key_at_first(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    // Into the message box.
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.asks("chat", "first");
+    app.cx.simulate_keystrokes("secondary-enter");
+    assert_eq!(app.answered("chat"), 0);
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("secondary-enter");
+    assert_eq!(app.answered("chat"), 1);
+}
+
+#[gpui::test]
+fn a_question_takes_no_key_at_first(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    let question = json!({"questions": [{
+        "id": "q", "question": "Which?", "header": "Which", "multi_select": false,
+        "options": [{"label": "One", "description": ""}, {"label": "Two", "description": ""}],
+    }]});
+    app.asks_for("chat", "first", "question", question);
+    app.cx.simulate_keystrokes("1 enter");
+    app.waits(300);
+    assert_eq!(app.answered("chat"), 0);
+    app.waits(1_000);
+    app.cx.simulate_keystrokes("1 enter");
+    app.waits(300);
+    assert_eq!(app.answered("chat"), 1);
+}
+
+#[gpui::test]
+fn a_new_approval_leaves_presses_beside_it_alone(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.plays(3_000);
+    app.asks("chat", "first");
+    let (on, ..) = app.cue();
+    let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+    app.cx.simulate_mouse_down(on, left, none);
+    assert_eq!(app.cue().1, State::Pressed);
+}
+
+#[gpui::test]
+fn nothing_is_drawn_when_nothing_happens(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.plays(1_000);
+    app.ends("chat");
+    app.plays(20_000);
+    app.built("chat");
+    for _ in 0..600 {
+        app.cx.executor().advance_clock(Duration::from_millis(100));
+        app.cx.run_until_parked();
+    }
+    assert_eq!(app.built("chat"), [0, 0]);
 }
 
 #[gpui::test]
@@ -350,6 +494,10 @@ fn with_less_motion_cue_still_shows_what_goes_on(cx: &mut TestAppContext) {
     app.plays(3_000);
     let (.., works) = app.cue();
     assert!(works.is_some());
+    app.plays(1_000);
+    let near = app.cue().0 - gpui::point(px(80.), px(60.));
+    app.cx
+        .simulate_mouse_move(near, None, gpui::Modifiers::default());
     app.plays(1_000);
     assert!(app.cue().2 == works, "he moved");
     app.asks("chat", "first");

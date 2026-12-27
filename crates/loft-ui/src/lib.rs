@@ -32,6 +32,7 @@ mod info_cards;
 mod ink;
 mod issue_picker;
 mod items;
+mod just_came;
 pub mod keymap;
 mod model_picker;
 mod new_in;
