@@ -6,7 +6,12 @@
 //!   starts and kept in no file. The desktop app shows it inside a link; a
 //!   browser trades it once for a session, which outlives the token.
 //! - A **session** is another 256 random bits, handed to the browser as an
-//!   HttpOnly cookie. Only its SHA-256 is kept (in memory and in
+//!   HttpOnly cookie. Browsers send a cookie to every port of a host, so to
+//!   any other server there too: it opens nothing without the session's
+//!   **page key**, 256 more bits that our page keeps in its own storage,
+//!   which belongs to one port. A program that isn't a browser gets one
+//!   secret, for `Authorization: Bearer`, and no cookie.
+//! - Of all these only the SHA-256 is kept (in memory and in
 //!   `<home>/web/sessions.json`), so reading that file signs nobody in.
 //! - Sessions expire, can be revoked one by one or all at once, and a
 //!   revoked session's open connections are told to close.
@@ -86,6 +91,9 @@ struct StoredSession {
     id: String,
     /// SHA-256 of the session secret, hex.
     hash: String,
+    /// `None`: from before there were page keys. It signs in again.
+    #[serde(default)]
+    shown_as: Option<StoredShownAs>,
     label: String,
     addr: String,
     created_ms: i64,
@@ -93,8 +101,45 @@ struct StoredSession {
     expires_ms: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StoredShownAs {
+    Bearer,
+    /// SHA-256 of the page key, hex.
+    Cookie(String),
+}
+
+/// How a session's secret comes with a request, and what must come with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShownAs {
+    Bearer,
+    /// With the page key of this hash.
+    Cookie(Hash),
+}
+
+/// What a request shows of its session.
+#[derive(Clone, Copy)]
+pub(crate) enum Shown<'a> {
+    Bearer(&'a str),
+    /// `key`: the page key, where the request can carry one.
+    Cookie {
+        secret: &'a str,
+        key: Option<&'a str>,
+    },
+}
+
+/// A new session's secrets, shown to its holder once.
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct Opened {
+    pub secret: String,
+    /// For a browser's page.
+    pub key: Option<String>,
+    pub session: Authed,
+}
+
 #[derive(Debug, Clone)]
 struct Session {
+    shown_as: ShownAs,
     /// Order of signing in (or of loading, after a restart): breaks ties
     /// between sessions seen in the same millisecond.
     seq: u64,
@@ -104,6 +149,15 @@ struct Session {
     created_ms: i64,
     last_seen_ms: i64,
     expires_ms: i64,
+}
+
+impl Session {
+    fn authed(&self) -> Authed {
+        Authed {
+            id: self.id.clone(),
+            expires_ms: self.expires_ms,
+        }
+    }
 }
 
 /// A session a request proved it holds.
@@ -266,11 +320,20 @@ impl Auth {
                 if s.expires_ms <= now {
                     continue;
                 }
+                let shown_as = match s.shown_as {
+                    Some(StoredShownAs::Bearer) => ShownAs::Bearer,
+                    Some(StoredShownAs::Cookie(key)) => match unhex(&key) {
+                        Some(key) => ShownAs::Cookie(key),
+                        None => continue,
+                    },
+                    None => continue,
+                };
                 if let Some(hash) = unhex(&s.hash) {
                     state.next_seq += 1;
                     state.sessions.insert(
                         hash,
                         Session {
+                            shown_as,
                             seq: state.next_seq,
                             id: s.id,
                             label: s.label,
@@ -313,16 +376,16 @@ impl Auth {
         Ok(())
     }
 
-    /// Trade the pairing token for a session. Returns the session secret
-    /// (shown to the browser once) and when it expires.
+    /// Trade the pairing token for a session.
     pub(crate) fn pair(
         &self,
         candidate: &str,
         addr: IpAddr,
         user_agent: &str,
         ttl: Duration,
-    ) -> Result<(String, Authed), PairError> {
-        self.pair_at(candidate, addr, user_agent, ttl, Instant::now())
+        bearer: bool,
+    ) -> Result<Opened, PairError> {
+        self.pair_at(candidate, addr, user_agent, ttl, bearer, Instant::now())
     }
 
     pub(crate) fn pair_at(
@@ -331,35 +394,45 @@ impl Auth {
         addr: IpAddr,
         user_agent: &str,
         ttl: Duration,
+        bearer: bool,
         now: Instant,
-    ) -> Result<(String, Authed), PairError> {
-        // A locked-out address is refused before its guess is looked at.
-        if let Some(wait) = self.lock().limiter.wait(addr, now) {
-            return Err(PairError::RateLimited(wait));
-        }
+    ) -> Result<Opened, PairError> {
         let token = self
             .token()
             .map_err(|e| PairError::Internal(e.to_string()))?;
+        // Only wrong guesses wait. Nobody guesses 256 bits, and behind a
+        // proxy all browsers have one address: one that keeps guessing
+        // would lock out the others.
         if !secrets_match(candidate, &token) {
-            self.lock().limiter.fail(addr, now);
+            let limiter = &mut self.lock().limiter;
+            if let Some(wait) = limiter.wait(addr, now) {
+                return Err(PairError::RateLimited(wait));
+            }
+            limiter.fail(addr, now);
             tracing::warn!(%addr, "web access: wrong pairing token");
             return Err(PairError::Invalid);
         }
-        self.open_session(addr, device_label(user_agent), ttl)
+        self.open_session(addr, device_label(user_agent), ttl, bearer)
     }
 
-    /// Sign a browser in, its right to proven by the pairing token. Returns
-    /// the session secret (shown to the browser once) and when it expires.
+    /// Sign a browser in, its right to proven by the pairing token.
     fn open_session(
         &self,
         addr: IpAddr,
         label: String,
         ttl: Duration,
-    ) -> Result<(String, Authed), PairError> {
-        let secret = new_secret().map_err(|e| PairError::Internal(e.to_string()))?;
+        bearer: bool,
+    ) -> Result<Opened, PairError> {
+        let new_secret = || new_secret().map_err(|e| PairError::Internal(e.to_string()));
+        let secret = new_secret()?;
+        let key = if bearer { None } else { Some(new_secret()?) };
         let hash = sha256(secret.as_bytes());
         let created_ms = now_ms();
         let mut session = Session {
+            shown_as: match &key {
+                Some(key) => ShownAs::Cookie(sha256(key.as_bytes())),
+                None => ShownAs::Bearer,
+            },
             seq: 0,
             // Names the session in lists; derived from the hash, so it
             // can't be turned back into the secret.
@@ -371,10 +444,7 @@ impl Auth {
             expires_ms: created_ms
                 .saturating_add(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX)),
         };
-        let authed = Authed {
-            id: session.id.clone(),
-            expires_ms: session.expires_ms,
-        };
+        let authed = session.authed();
         tracing::info!(%addr, session = %session.id, label = %session.label, "web access: browser paired");
         {
             let mut state = self.lock();
@@ -396,16 +466,34 @@ impl Auth {
             state.sessions.insert(hash, session);
         }
         self.save();
-        Ok((secret, authed))
+        Ok(Opened {
+            secret,
+            key,
+            session: authed,
+        })
     }
 
-    /// The session `secret` belongs to, if it's still good.
-    pub(crate) fn authenticate(&self, secret: &str) -> Option<Authed> {
-        self.authenticate_at(secret, now_ms())
+    /// The session a request shows, if it's still good: in full, a cookie
+    /// with its page key.
+    pub(crate) fn authenticate(&self, shown: Shown<'_>) -> Option<Authed> {
+        self.authenticate_at(shown, now_ms())
+    }
+
+    /// The session of a cookie that came without its page key. Good for the
+    /// app's own files, which are no secret, and for being asked for the key.
+    pub(crate) fn has_cookie(&self, secret: &str) -> Option<Authed> {
+        let hash = sha256(secret.as_bytes());
+        let state = self.lock();
+        let session = state.sessions.get(&hash)?;
+        let good = session.expires_ms > now_ms() && matches!(session.shown_as, ShownAs::Cookie(_));
+        good.then(|| session.authed())
     }
 
     /// [`Auth::authenticate`] as of `now` (ms since the epoch).
-    pub(crate) fn authenticate_at(&self, secret: &str, now: i64) -> Option<Authed> {
+    pub(crate) fn authenticate_at(&self, shown: Shown<'_>, now: i64) -> Option<Authed> {
+        let secret = match shown {
+            Shown::Bearer(secret) | Shown::Cookie { secret, .. } => secret,
+        };
         // Looked up by hash: timing says nothing about the secret itself.
         let hash = sha256(secret.as_bytes());
         let mut state = self.lock();
@@ -418,11 +506,29 @@ impl Auth {
             self.save();
             return None;
         }
+        let good = match (shown, session.shown_as) {
+            (Shown::Bearer(_), ShownAs::Bearer) => true,
+            (Shown::Cookie { key: Some(key), .. }, ShownAs::Cookie(hash)) => {
+                sha256(key.as_bytes()).ct_eq(&hash).into()
+            }
+            _ => false,
+        };
+        if !good {
+            return None;
+        }
         session.last_seen_ms = now;
-        Some(Authed {
-            id: session.id.clone(),
-            expires_ms: session.expires_ms,
-        })
+        Some(session.authed())
+    }
+
+    /// Whether `key` is the page key of session `id`.
+    pub(crate) fn is_page_key(&self, id: &str, key: &str) -> bool {
+        let key = sha256(key.as_bytes());
+        let now = now_ms();
+        self.lock()
+            .sessions
+            .values()
+            .find(|s| s.id == id && s.expires_ms > now)
+            .is_some_and(|s| matches!(s.shown_as, ShownAs::Cookie(hash) if key.ct_eq(&hash).into()))
     }
 
     /// Whether session `id` is still signed in.
@@ -502,6 +608,10 @@ impl Auth {
             .map(|(hash, s)| StoredSession {
                 id: s.id.clone(),
                 hash: hex(hash),
+                shown_as: Some(match &s.shown_as {
+                    ShownAs::Bearer => StoredShownAs::Bearer,
+                    ShownAs::Cookie(key) => StoredShownAs::Cookie(hex(key)),
+                }),
                 label: s.label.clone(),
                 addr: s.addr.clone(),
                 created_ms: s.created_ms,
@@ -608,6 +718,11 @@ mod tests {
         (dir, auth)
     }
 
+    fn opened(paired: Result<Opened, PairError>) -> (String, Authed) {
+        let opened = paired.unwrap();
+        (opened.secret, opened.session)
+    }
+
     #[test]
     fn token_is_long_random_and_in_no_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -629,7 +744,7 @@ mod tests {
         assert_eq!(auth.token().unwrap(), token, "stable until rotated");
         // Each start of the daemon has its own.
         assert_ne!(Auth::new(web.clone()).token().unwrap(), token);
-        auth.pair(&token, addr(1), "", TTL).unwrap();
+        auth.pair(&token, addr(1), "", TTL, true).unwrap();
         for entry in std::fs::read_dir(&web).unwrap() {
             let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
             assert!(!text.contains(&token) && !text.contains(&old));
@@ -642,20 +757,23 @@ mod tests {
         let token = auth.token().unwrap();
         for wrong in ["", "nope", &token[..42], &format!("{token}x")] {
             assert_eq!(
-                auth.pair(wrong, addr(1), "", TTL).unwrap_err(),
+                auth.pair(wrong, addr(1), "", TTL, true).unwrap_err(),
                 PairError::Invalid,
                 "{wrong:?}"
             );
         }
-        let (secret, authed) = auth.pair(&token, addr(2), "", TTL).unwrap();
+        let (secret, authed) = opened(auth.pair(&token, addr(2), "", TTL, true));
         assert_eq!(secret.len(), 43);
         assert_ne!(secret, token);
-        assert_eq!(auth.authenticate(&secret), Some(authed.clone()));
+        assert_eq!(
+            auth.authenticate(Shown::Bearer(&secret)),
+            Some(authed.clone())
+        );
         assert!(
-            auth.authenticate(&token).is_none(),
+            auth.authenticate(Shown::Bearer(&token)).is_none(),
             "the token isn't a session"
         );
-        assert!(auth.authenticate("").is_none());
+        assert!(auth.authenticate(Shown::Bearer("")).is_none());
         assert!(auth.is_live(&authed.id));
     }
 
@@ -671,23 +789,32 @@ mod tests {
                     addr(1),
                     "",
                     TTL,
+                    true,
                     t0 + Duration::from_secs(i as u64)
                 )
                 .unwrap_err(),
                 PairError::Invalid
             );
         }
-        // Locked out: even the right token is refused, and the wait is told.
+        // Locked out: the next guess isn't looked at, and the wait is told.
         let locked = t0 + Duration::from_secs(MAX_FAILURES as u64);
-        match auth.pair_at(&token, addr(1), "", TTL, locked).unwrap_err() {
+        match auth
+            .pair_at("wrong", addr(1), "", TTL, true, locked)
+            .unwrap_err()
+        {
             PairError::RateLimited(wait) => assert!(wait <= LOCKOUT && wait > LOCKOUT / 2),
             other => panic!("{other:?}"),
         }
-        // Another address isn't affected.
-        assert!(auth.pair_at(&token, addr(2), "", TTL, locked).is_ok());
+        // Another address isn't affected, nor is the right token.
+        let wrong = |from, at| {
+            let refused = auth.pair_at("wrong", from, "", TTL, true, at);
+            refused.unwrap_err()
+        };
+        assert_eq!(wrong(addr(2), locked), PairError::Invalid);
+        assert!(auth.pair_at(&token, addr(1), "", TTL, true, locked).is_ok());
         // After the lockout the address may try again.
         let later = locked + LOCKOUT + Duration::from_secs(1);
-        assert!(auth.pair_at(&token, addr(1), "", TTL, later).is_ok());
+        assert_eq!(wrong(addr(1), later), PairError::Invalid);
     }
 
     #[test]
@@ -697,8 +824,15 @@ mod tests {
         // One wrong guess every 20 s: never five within a minute.
         for i in 0..20 {
             assert_eq!(
-                auth.pair_at("wrong", addr(1), "", TTL, t0 + Duration::from_secs(i * 20))
-                    .unwrap_err(),
+                auth.pair_at(
+                    "wrong",
+                    addr(1),
+                    "",
+                    TTL,
+                    true,
+                    t0 + Duration::from_secs(i * 20)
+                )
+                .unwrap_err(),
                 PairError::Invalid
             );
         }
@@ -707,14 +841,14 @@ mod tests {
     #[test]
     fn many_addresses_trip_the_global_brake() {
         let (_dir, auth) = auth();
-        let token = auth.token().unwrap();
         let t0 = Instant::now();
         for i in 0..MAX_FAILURES_GLOBAL {
             let from = IpAddr::from([198, 51, (i / 250) as u8, (i % 250) as u8]);
-            let _ = auth.pair_at("wrong", from, "", TTL, t0);
+            let _ = auth.pair_at("wrong", from, "", TTL, true, t0);
         }
         assert!(matches!(
-            auth.pair_at(&token, addr(9), "", TTL, t0).unwrap_err(),
+            auth.pair_at("wrong", addr(9), "", TTL, true, t0)
+                .unwrap_err(),
             PairError::RateLimited(_)
         ));
     }
@@ -730,22 +864,59 @@ mod tests {
         assert_eq!(limiter_key(mapped), addr(5));
     }
 
+    /// A session from before there were page keys isn't taken over: its
+    /// cookie alone would open it.
+    #[test]
+    fn a_browser_keeps_its_session_and_one_without_a_page_key_signs_in_again() {
+        let (dir, auth) = auth();
+        let token = auth.token().unwrap();
+        let browser = auth.pair(&token, addr(1), "", TTL, false).unwrap();
+        let key = browser.key.as_deref().unwrap();
+        let (secret, _) = opened(auth.pair(&token, addr(1), "", TTL, true));
+        let cookie = |key| Shown::Cookie {
+            secret: &browser.secret,
+            key,
+        };
+
+        let file = dir.path().join("web/sessions.json");
+        let stored = std::fs::read_to_string(&file).unwrap();
+        assert!(!stored.contains(key) && !stored.contains(&browser.secret));
+        let again = Auth::new(dir.path().join("web"));
+        assert_eq!(
+            again.authenticate(cookie(Some(key))),
+            Some(browser.session.clone())
+        );
+        assert_eq!(again.authenticate(cookie(None)), None);
+        assert_eq!(again.authenticate(Shown::Bearer(&browser.secret)), None);
+        assert!(again.authenticate(Shown::Bearer(&secret)).is_some());
+
+        let old = stored.replace("\"shown_as\"", "\"before\"");
+        assert_ne!(old, stored);
+        std::fs::write(&file, old).unwrap();
+        let again = Auth::new(dir.path().join("web"));
+        assert!(again.sessions().is_empty());
+        assert!(again.has_cookie(&browser.secret).is_none());
+    }
+
     #[test]
     fn sessions_expire() {
         let (_dir, auth) = auth();
         let token = auth.token().unwrap();
-        let (secret, authed) = auth.pair(&token, addr(1), "", TTL).unwrap();
+        let (secret, authed) = opened(auth.pair(&token, addr(1), "", TTL, true));
         let ttl_ms = i64::try_from(TTL.as_millis()).unwrap();
         // Good until the moment it expires…
         assert!(
-            auth.authenticate_at(&secret, authed.expires_ms - 1)
+            auth.authenticate_at(Shown::Bearer(&secret), authed.expires_ms - 1)
                 .is_some()
         );
         assert!((authed.expires_ms - now_ms() - ttl_ms).abs() < 5_000);
         let mut revoked = auth.revocations();
         // …then gone, for good.
-        assert!(auth.authenticate_at(&secret, authed.expires_ms).is_none());
-        assert!(auth.authenticate(&secret).is_none());
+        assert!(
+            auth.authenticate_at(Shown::Bearer(&secret), authed.expires_ms)
+                .is_none()
+        );
+        assert!(auth.authenticate(Shown::Bearer(&secret)).is_none());
         assert!(!auth.is_live(&authed.id));
         assert!(auth.sessions().is_empty());
         // Its connections are told to close.
@@ -756,39 +927,39 @@ mod tests {
     fn sessions_can_be_revoked_one_by_one_or_all() {
         let (_dir, auth) = auth();
         let token = auth.token().unwrap();
-        let (s1, a1) = auth.pair(&token, addr(1), "", TTL).unwrap();
-        let (s2, _) = auth.pair(&token, addr(2), "", TTL).unwrap();
-        let (s3, _) = auth.pair(&token, addr(3), "", TTL).unwrap();
+        let (s1, a1) = opened(auth.pair(&token, addr(1), "", TTL, true));
+        let (s2, _) = opened(auth.pair(&token, addr(2), "", TTL, true));
+        let (s3, _) = opened(auth.pair(&token, addr(3), "", TTL, true));
         let mut revoked = auth.revocations();
 
         assert!(auth.revoke(&a1.id));
         assert!(!auth.revoke(&a1.id), "already gone");
-        assert!(auth.authenticate(&s1).is_none());
-        assert!(auth.authenticate(&s2).is_some());
+        assert!(auth.authenticate(Shown::Bearer(&s1)).is_none());
+        assert!(auth.authenticate(Shown::Bearer(&s2)).is_some());
         assert_eq!(revoked.try_recv().unwrap(), Revoked::One(a1.id));
 
         auth.revoke_all();
-        assert!(auth.authenticate(&s2).is_none());
-        assert!(auth.authenticate(&s3).is_none());
+        assert!(auth.authenticate(Shown::Bearer(&s2)).is_none());
+        assert!(auth.authenticate(Shown::Bearer(&s3)).is_none());
         assert_eq!(revoked.try_recv().unwrap(), Revoked::All);
         // The pairing link still works.
-        assert!(auth.pair(&token, addr(1), "", TTL).is_ok());
+        assert!(auth.pair(&token, addr(1), "", TTL, true).is_ok());
     }
 
     #[test]
     fn rotating_the_token_ends_the_old_one_and_every_session() {
         let (_dir, auth) = auth();
         let old = auth.token().unwrap();
-        let (secret, _) = auth.pair(&old, addr(1), "", TTL).unwrap();
+        let (secret, _) = opened(auth.pair(&old, addr(1), "", TTL, true));
         auth.rotate_token().unwrap();
         let new = auth.token().unwrap();
         assert_ne!(old, new);
-        assert!(auth.authenticate(&secret).is_none());
+        assert!(auth.authenticate(Shown::Bearer(&secret)).is_none());
         assert_eq!(
-            auth.pair(&old, addr(1), "", TTL).unwrap_err(),
+            auth.pair(&old, addr(1), "", TTL, true).unwrap_err(),
             PairError::Invalid
         );
-        assert!(auth.pair(&new, addr(1), "", TTL).is_ok());
+        assert!(auth.pair(&new, addr(1), "", TTL, true).is_ok());
     }
 
     #[test]
@@ -796,7 +967,7 @@ mod tests {
         let (dir, auth) = auth();
         let token = auth.token().unwrap();
         let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/150.0 Safari/537.36";
-        let (secret, authed) = auth.pair(&token, addr(1), ua, TTL).unwrap();
+        let (secret, authed) = opened(auth.pair(&token, addr(1), ua, TTL, true));
         let on_disk = std::fs::read_to_string(dir.path().join("web/sessions.json")).unwrap();
         assert!(!on_disk.contains(&secret), "the secret is never written");
         assert!(on_disk.contains(&authed.id));
@@ -813,7 +984,7 @@ mod tests {
 
         let reopened = Auth::new(dir.path().join("web"));
         assert_eq!(
-            reopened.authenticate(&secret).map(|a| a.id),
+            reopened.authenticate(Shown::Bearer(&secret)).map(|a| a.id),
             Some(authed.id)
         );
         let listed = reopened.sessions();
@@ -826,7 +997,7 @@ mod tests {
     fn connections_are_counted_per_session() {
         let (_dir, auth) = auth();
         let token = auth.token().unwrap();
-        let (_, authed) = auth.pair(&token, addr(1), "", TTL).unwrap();
+        let (_, authed) = opened(auth.pair(&token, addr(1), "", TTL, true));
         let g1 = auth.connected(&authed.id);
         let g2 = auth.connected(&authed.id);
         assert_eq!(auth.sessions()[0].connections, 2);
@@ -840,12 +1011,12 @@ mod tests {
     fn the_oldest_session_makes_room() {
         let (_dir, auth) = auth();
         let token = auth.token().unwrap();
-        let (first, _) = auth.pair(&token, addr(1), "", TTL).unwrap();
+        let (first, _) = opened(auth.pair(&token, addr(1), "", TTL, true));
         for _ in 0..MAX_SESSIONS {
-            auth.pair(&token, addr(2), "", TTL).unwrap();
+            auth.pair(&token, addr(2), "", TTL, true).unwrap();
         }
         assert_eq!(auth.sessions().len(), MAX_SESSIONS);
-        assert!(auth.authenticate(&first).is_none());
+        assert!(auth.authenticate(Shown::Bearer(&first)).is_none());
     }
 
     #[test]

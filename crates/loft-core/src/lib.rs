@@ -35,7 +35,7 @@ mod worktrees;
 
 pub use automations::{describe as describe_schedule, local_text, parse_local};
 
-pub use agent_role::AgentPass;
+pub use agent_role::{AgentPass, MAX_UNREAD};
 use anyhow::Result;
 use loft_harness::Harness;
 use loft_protocol::{

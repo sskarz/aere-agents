@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The WebSocket a browser session talks over: the same `ClientMsg` /
 //! `ServerMsg` JSON as the Unix socket, one message per WebSocket message.
 //! A browser whose hello offers [`DEFLATE`] gets large messages compressed
@@ -9,8 +10,9 @@
 //! answering pings.
 
 use super::auth::{Authed, Revoked};
-use super::http::{Body, Ctx};
+use super::http::{Body, Ctx, Proof};
 use crate::conn::{self, Peer};
+use crate::outbox::Outbox;
 use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Empty};
@@ -19,7 +21,7 @@ use hyper::header::{self, HeaderValue};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use loft_core::RemotePolicy;
-use loft_protocol::{ClientMsg, DEFLATE, DEFLATE_FROM, MAX_REMOTE_FRAME_LEN, ServerMsg};
+use loft_protocol::{ClientMsg, DEFLATE, DEFLATE_FROM, MAX_FRAME_LEN, MAX_REMOTE_FRAME_LEN};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Instant;
@@ -33,8 +35,6 @@ const PING_EVERY: Duration = Duration::from_secs(25);
 const DEAD_AFTER: Duration = Duration::from_secs(75);
 /// One write stuck for this long: the browser isn't reading.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Messages waiting to be written before a slow browser is dropped.
-const MAX_BACKLOG: usize = 20_000;
 
 /// Close code telling the page its session is over (pair again), as
 /// opposed to a dropped connection (reconnect).
@@ -84,10 +84,10 @@ fn header_has(request: &Request<Incoming>, name: header::HeaderName, token: &str
 
 /// `GET /ws`: check the caller, then switch protocols.
 pub(crate) fn upgrade(mut request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
-    let Some((authed, cookie)) = super::http::ws_session(ctx, request.headers(), host) else {
+    let Some((authed, caller)) = super::http::ws_session(ctx, request.headers(), host) else {
         return refuse(StatusCode::UNAUTHORIZED, "Sign in first.\n");
     };
-    if !cookie.origin_ok {
+    if !caller.origin_ok {
         tracing::warn!(peer = %ctx.peer, "web access: refused a cross-site WebSocket");
         return refuse(StatusCode::FORBIDDEN, "Cross-site request refused.\n");
     }
@@ -109,7 +109,7 @@ pub(crate) fn upgrade(mut request: Request<Incoming>, ctx: &Ctx, host: &str) -> 
             Ok(upgraded) => {
                 let mut config = WebSocketConfig::default();
                 // What the browser may send; what it is sent is bounded by
-                // `conn::encode`.
+                // `outbox`.
                 config.max_message_size = Some(MAX_REMOTE_FRAME_LEN);
                 config.max_frame_size = Some(MAX_REMOTE_FRAME_LEN);
                 let socket = WebSocketStream::from_raw_socket(
@@ -118,7 +118,7 @@ pub(crate) fn upgrade(mut request: Request<Incoming>, ctx: &Ctx, host: &str) -> 
                     Some(config),
                 )
                 .await;
-                session(socket, ctx, authed).await;
+                session(socket, ctx, authed, caller.proof).await;
             }
             Err(err) => tracing::debug!(%err, "web access: upgrade failed"),
         }
@@ -142,20 +142,47 @@ fn close(code: u16, reason: &'static str) -> Message {
     }))
 }
 
-async fn session<S>(socket: WebSocketStream<S>, ctx: Ctx, authed: Authed)
+/// Whether the first message, soon, is the page key of `authed`'s session.
+async fn shows_key<S>(socket: &mut WebSocketStream<S>, ctx: &Ctx, authed: &Authed) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let first = tokio::time::timeout(conn::KEY_TIME, socket.next()).await;
+    let Ok(Some(Ok(Message::Text(first)))) = first else {
+        return false;
+    };
+    match serde_json::from_str(&first) {
+        Ok(ClientMsg::Key { key }) => ctx.web.auth.is_page_key(&authed.id, key.expose()),
+        _ => false,
+    }
+}
+
+async fn session<S>(mut socket: WebSocketStream<S>, ctx: Ctx, authed: Authed, proof: Proof)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let _connected = ctx.web.auth.connected(&authed.id);
     let _slot = ctx.web.ws_slots.clone().try_acquire_owned();
-    let (mut sink, mut source) = socket.split();
     if _slot.is_err() {
-        let _ = sink.send(close(1013, "too many connections")).await;
+        let _ = socket.send(close(1013, "too many connections")).await;
         return;
     }
+    let mut revocations = ctx.web.auth.revocations();
+    // The cookie alone may come from another server on this host.
+    if proof == Proof::Cookie && !shows_key(&mut socket, &ctx, &authed).await {
+        tracing::warn!(peer = %ctx.peer, "web access: a WebSocket without its page's key");
+        let _ = socket.send(close(CLOSE_SIGNED_OUT, "signed out")).await;
+        return;
+    }
+    // Signed out since it asked.
+    if !ctx.web.auth.is_live(&authed.id) {
+        let _ = socket.send(close(CLOSE_SIGNED_OUT, "signed out")).await;
+        return;
+    }
+    let _connected = ctx.web.auth.connected(&authed.id);
+    let (mut sink, mut source) = socket.split();
     tracing::info!(peer = %ctx.peer, session = %authed.id, "web access: connected");
 
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let (out_tx, mut waiting) = Outbox::new(MAX_FRAME_LEN);
     // Bounded: a browser that floods us waits on its own socket.
     let (frames_tx, frames_rx) = mpsc::channel::<Bytes>(64);
     let hub = ctx.web.hub();
@@ -173,7 +200,6 @@ where
         peer,
     ));
 
-    let mut revocations = ctx.web.auth.revocations();
     let mut stop = ctx.stop.clone();
     let mut shutdown = hub.shutdown.subscribe();
     let expires = {
@@ -185,10 +211,21 @@ where
     // Settled by the browser's first message, its hello.
     let mut greeted = false;
     let mut deflate = false;
+    let mut place = None;
 
     let farewell = loop {
         tokio::select! {
-            incoming = source.next() => match incoming {
+            // A message is read once there is a place for it: waiting for
+            // one below would keep what the browser is sent from going out,
+            // which is what makes places.
+            free = frames_tx.reserve(), if place.is_none() => match free {
+                Ok(free) => {
+                    place = Some(free);
+                    heard = Instant::now();
+                }
+                Err(_) => break Some(close(1011, "closed")),
+            },
+            incoming = source.next(), if place.is_some() => match incoming {
                 Some(Ok(message)) => {
                     heard = Instant::now();
                     let frame = match message {
@@ -203,8 +240,8 @@ where
                         greeted = true;
                         deflate = offers_deflate(&frame);
                     }
-                    if frames_tx.send(frame).await.is_err() {
-                        break Some(close(1011, "closed"));
+                    if let Some(place) = place.take() {
+                        place.send(frame);
                     }
                 }
                 // An oversized or malformed frame, or the socket dropped.
@@ -214,19 +251,9 @@ where
                 }
                 None => break None,
             },
-            outgoing = out_rx.recv() => match outgoing {
-                Some(message) => {
-                    if out_rx.len() > MAX_BACKLOG {
-                        tracing::warn!(session = %authed.id, "web access: browser too slow; dropping");
-                        break Some(close(1013, "too slow"));
-                    }
-                    let json = match conn::encode(&message) {
-                        conn::Encoded::Ready(json) => json,
-                        conn::Encoded::Skip => continue,
-                        // The browser would miss it without knowing: start
-                        // over (it reconnects and takes fresh snapshots).
-                        conn::Encoded::TooBig => break Some(close(1009, "message too big")),
-                    };
+            outgoing = waiting.next() => match outgoing {
+                Some(mut waiting) => {
+                    let json = std::mem::take(&mut waiting.bytes);
                     let Some(message) = to_message(json, deflate) else { continue };
                     match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
                         Ok(Ok(())) => {}
@@ -234,11 +261,14 @@ where
                     }
                 }
                 // The connection handler finished (a fatal handshake error
-                // was already sent as a message).
+                // was already sent as a message), or a message was too large
+                // to send: the browser would miss it without knowing, so it
+                // starts over (it reconnects and takes fresh snapshots).
                 None => break Some(close(1000, "bye")),
             },
             _ = ping.tick() => {
-                if heard.elapsed() > DEAD_AFTER {
+                // While nothing is read, nothing is heard.
+                if place.is_some() && heard.elapsed() > DEAD_AFTER {
                     break None;
                 }
                 if tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Ping(Bytes::new())))
@@ -271,7 +301,9 @@ where
         let _ = tokio::time::timeout(Duration::from_secs(2), sink.send(farewell)).await;
     }
     // The handler ends once its input does (cleaning up after itself).
+    drop(place);
     drop(frames_tx);
+    drop(waiting);
     let abort = serving.abort_handle();
     if tokio::time::timeout(Duration::from_secs(5), serving)
         .await

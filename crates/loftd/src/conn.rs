@@ -8,9 +8,11 @@
 //! person's own program, which may do everything, or a thread's agent, held
 //! to `Core::handle_agent`. Without a good one nothing else is read.
 
+use crate::outbox::{Outbox, Stalled, WRITE_TIMEOUT};
 use bytes::Bytes;
 use futures::stream::SplitSink;
 use futures::{SinkExt as _, Stream, StreamExt as _};
+use loft_client::local::ServerStream;
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
 use loft_protocol::{
     ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PROTOCOL_VERSION,
@@ -20,7 +22,7 @@ use loft_protocol::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 /// What every connection needs from the daemon.
@@ -47,7 +49,7 @@ pub(crate) enum Peer {
 }
 
 /// How long somebody has to say who they are.
-const KEY_TIME: Duration = Duration::from_secs(10);
+pub(crate) const KEY_TIME: Duration = Duration::from_secs(10);
 
 /// Requests one remote session may have running at once.
 const MAX_REMOTE_IN_FLIGHT: usize = 64;
@@ -60,106 +62,31 @@ pub(crate) fn codec() -> LengthDelimitedCodec {
         .new_codec()
 }
 
-/// A message for a client, as it goes on the wire.
-pub(crate) enum Encoded {
-    Ready(Vec<u8>),
-    /// It doesn't serialize (a bug, logged): there is nothing to send.
-    Skip,
-    /// Too large to send, and not an answer that could say so instead. The
-    /// connection has to end: the client would carry on without it, never
-    /// knowing (a thread that stops updating, answers that never come).
-    TooBig,
-}
-
-/// Serialize `msg` for a client. An answer too large to send becomes an
-/// error answer, so the request that asked for it fails and nothing else.
-pub(crate) fn encode(msg: &ServerMsg) -> Encoded {
-    encode_within(msg, MAX_FRAME_LEN)
-}
-
-fn encode_within(msg: &ServerMsg, limit: usize) -> Encoded {
-    let bytes = match serde_json::to_vec(msg) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::error!(%err, kind = msg_kind(msg), "a message for a client doesn't serialize");
-            return Encoded::Skip;
-        }
-    };
-    if bytes.len() <= limit {
-        return Encoded::Ready(bytes);
-    }
-    let len = bytes.len();
-    match msg {
-        ServerMsg::Response { id, .. } => {
-            tracing::error!(len, "an answer is too large to send; it fails instead");
-            let failed = ServerMsg::Response {
-                id: *id,
-                result: Err(ErrorBody::new(
-                    ErrorCode::Internal,
-                    format!(
-                        "The answer is too large to send ({} MB).",
-                        len.div_ceil(1024 * 1024)
-                    ),
-                )),
-            };
-            serde_json::to_vec(&failed).map_or(Encoded::Skip, Encoded::Ready)
-        }
-        other => {
-            tracing::error!(
-                len,
-                kind = msg_kind(other),
-                "a message is too large to send; closing the connection"
-            );
-            Encoded::TooBig
-        }
-    }
-}
-
-/// What kind of message this is, for logs.
-fn msg_kind(msg: &ServerMsg) -> &'static str {
-    match msg {
-        ServerMsg::Welcome(_) => "welcome",
-        ServerMsg::Response { .. } => "response",
-        ServerMsg::Snapshot { .. } => "snapshot",
-        ServerMsg::Event { .. } => "event",
-        ServerMsg::Delta { .. } => "delta",
-        ServerMsg::TerminalOutput { .. } => "terminal_output",
-        ServerMsg::TerminalExited { .. } => "terminal_exited",
-        ServerMsg::PageFrame { .. } => "page_frame",
-        ServerMsg::PageState { .. } => "page_state",
-        ServerMsg::PageClosed { .. } => "page_closed",
-        ServerMsg::PageAction { .. } => "page_action",
-        ServerMsg::PageDriven { .. } => "page_driven",
-        ServerMsg::PageTabs { .. } => "page_tabs",
-        ServerMsg::DeviceFrame { .. } => "device_frame",
-        ServerMsg::DeviceState { .. } => "device_state",
-        ServerMsg::DeviceList { .. } => "device_list",
-        ServerMsg::DeviceDriven { .. } => "device_driven",
-        ServerMsg::Fatal(_) => "fatal",
-    }
-}
-
 /// Serve a local client on the daemon's socket (`loft_client::local`).
 /// `app_key` is what the person's own programs show.
-pub(crate) async fn serve_local(
-    stream: loft_client::local::ServerStream,
-    hub: Hub,
-    app_key: Arc<SecretString>,
-) {
+pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<SecretString>) {
     let mut codec = codec();
     codec.set_max_frame_length(loft_client::key::MAX_KEY_FRAME_LEN);
-    let mut framed = Framed::new(stream, codec);
+    let mut framed = Framed::new(Stalled::new(stream, WRITE_TIMEOUT), codec);
     let peer = first_message(&mut framed, KEY_TIME)
         .await
         .and_then(|frame| who(&frame, &app_key, &hub.core));
     let Some(peer) = peer else {
         tracing::warn!("refused a program that didn't say who it is, or not truly");
-        refuse(framed).await;
+        refuse(framed, "this program didn't show a key that is good now").await;
         return;
     };
     let agent = match &peer {
         Peer::Agent(agent) => Some(agent.clone()),
         _ => None,
+    };
+    let _connection = match agent.as_ref().map(AgentPass::connection) {
+        Some(None) => {
+            tracing::warn!("refused an agent's connection: it has too many");
+            refuse(framed, "too many connections with this key").await;
+            return;
+        }
+        connection => connection,
     };
     let longest = match agent {
         Some(_) => MAX_AGENT_FRAME_LEN,
@@ -167,16 +94,16 @@ pub(crate) async fn serve_local(
     };
     framed.codec_mut().set_max_frame_length(longest);
     let (mut sink, source): (SplitSink<_, Bytes>, _) = framed.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let (out_tx, mut waiting) = match &agent {
+        Some(agent) => Outbox::sharing(agent.room().clone(), longest),
+        None => Outbox::new(longest),
+    };
 
     let mut writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let bytes = match encode_within(&msg, longest) {
-                Encoded::Ready(bytes) => bytes,
-                Encoded::Skip => continue,
-                Encoded::TooBig => return,
-            };
-            if let Err(err) = sink.send(Bytes::from(bytes)).await {
+        while let Some(mut msg) = waiting.next().await {
+            let bytes = Bytes::from(std::mem::take(&mut msg.bytes));
+            // `msg` keeps its place in the queue until this is written.
+            if let Err(err) = sink.send(bytes).await {
                 tracing::warn!(%err, "couldn't write to a client; closing its connection");
                 return;
             }
@@ -229,12 +156,9 @@ fn who(frame: &[u8], app_key: &SecretString, core: &Core) -> Option<Peer> {
     core.agent_with_key(key.expose()).map(Peer::Agent)
 }
 
-/// Say that the key wasn't good and hang up.
-async fn refuse(mut framed: Framed<loft_client::local::ServerStream, LengthDelimitedCodec>) {
-    let no = ServerMsg::Fatal(ErrorBody::new(
-        ErrorCode::Forbidden,
-        "this program didn't show a key that is good now",
-    ));
+/// Say `why` not and hang up.
+async fn refuse(mut framed: Framed<Stalled<ServerStream>, LengthDelimitedCodec>, why: &str) {
+    let no = ServerMsg::Fatal(ErrorBody::new(ErrorCode::Forbidden, why));
     let Ok(no) = serde_json::to_vec(&no) else {
         return;
     };
@@ -313,12 +237,8 @@ impl Drop for Registered {
 
 /// Run one connection: `frames` are the client's messages (ending when it
 /// goes away), `out_tx` takes ours. Returns when the client is gone.
-pub(crate) async fn run<S>(
-    mut frames: S,
-    out_tx: mpsc::UnboundedSender<ServerMsg>,
-    hub: Hub,
-    peer: Peer,
-) where
+pub(crate) async fn run<S>(mut frames: S, out_tx: Outbox, hub: Hub, peer: Peer)
+where
     S: Stream<Item = Bytes> + Unpin,
 {
     let core = hub.core.clone();
@@ -345,32 +265,38 @@ pub(crate) async fn run<S>(
                 && agent.is_none()
                 && h.capabilities.iter().any(|c| c == loft_protocol::SOUND);
             tracing::debug!(kind = ?h.client_kind, build = %h.client_build, remote = remote.is_some(), "client connected");
-            let _ = out_tx.send(ServerMsg::Welcome(Welcome {
-                protocol_version: PROTOCOL_VERSION,
-                daemon_build: crate::BUILD.into(),
-                daemon_pid: std::process::id(),
-                daemon_exe_mtime_ms: *crate::EXE_MTIME,
-                remote: remote.as_ref().map(|(_, policy)| RemoteAccess {
-                    terminal: policy.allow_terminal,
-                    browser: policy.allow_browser,
-                }),
-            }));
+            let _ = out_tx
+                .send(ServerMsg::Welcome(Welcome {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_build: crate::BUILD.into(),
+                    daemon_pid: std::process::id(),
+                    daemon_exe_mtime_ms: *crate::EXE_MTIME,
+                    remote: remote.as_ref().map(|(_, policy)| RemoteAccess {
+                        terminal: policy.allow_terminal,
+                        browser: policy.allow_browser,
+                    }),
+                }))
+                .await;
         }
         Some(ClientMsg::Hello(h)) => {
-            let _ = out_tx.send(ServerMsg::Fatal(ErrorBody::new(
-                ErrorCode::IncompatibleVersion,
-                format!(
-                    "client protocol {} is not supported (daemon speaks {PROTOCOL_VERSION})",
-                    h.protocol_version
-                ),
-            )));
+            let _ = out_tx
+                .send(ServerMsg::Fatal(ErrorBody::new(
+                    ErrorCode::IncompatibleVersion,
+                    format!(
+                        "client protocol {} is not supported (daemon speaks {PROTOCOL_VERSION})",
+                        h.protocol_version
+                    ),
+                )))
+                .await;
             return;
         }
         _ => {
-            let _ = out_tx.send(ServerMsg::Fatal(ErrorBody::new(
-                ErrorCode::BadRequest,
-                "expected hello",
-            )));
+            let _ = out_tx
+                .send(ServerMsg::Fatal(ErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "expected hello",
+                )))
+                .await;
             return;
         }
     }
@@ -387,7 +313,9 @@ pub(crate) async fn run<S>(
         let msg = match serde_json::from_slice::<ClientMsg>(&frame) {
             Ok(m) => m,
             Err(err) => {
-                tracing::warn!(%err, "bad client frame");
+                // Without its words: they may be anything the client sent.
+                let (what, column) = (err.classify(), err.column());
+                tracing::warn!(?what, column, "bad client frame");
                 // A newer app asking for something this daemon predates:
                 // answer instead of leaving the request hanging.
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&frame)
@@ -395,6 +323,7 @@ pub(crate) async fn run<S>(
                     && let Some(id) = v["id"].as_u64()
                 {
                     let op = v["body"]["op"].as_str().unwrap_or("?");
+                    let op: String = op.chars().take(100).collect();
                     let _ = out_tx.send(ServerMsg::Response {
                         id,
                         result: Err(ErrorBody::new(
@@ -404,7 +333,7 @@ pub(crate) async fn run<S>(
                                 crate::BUILD
                             ),
                         )),
-                    });
+                    }).await;
                 }
                 continue;
             }
@@ -413,7 +342,8 @@ pub(crate) async fn run<S>(
             ClientMsg::Key { .. } | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
                 if let Some(agent) = &agent {
-                    let Some(permit) = agent.slot().or_else(|| too_many(id, &out_tx)) else {
+                    let Some(permit) = agent.slot() else {
+                        too_many(id, &out_tx).await;
                         continue;
                     };
                     let (core, out, agent) = (core.clone(), out_tx.clone(), agent.clone());
@@ -425,7 +355,7 @@ pub(crate) async fn run<S>(
                         {
                             tracing::info!(thread = %agent.thread(), op, "refused an agent's request");
                         }
-                        let _ = out.send(ServerMsg::Response { id, result });
+                        let _ = out.answer(id, result).await;
                         drop(permit);
                     });
                     continue;
@@ -457,38 +387,40 @@ pub(crate) async fn run<S>(
                         tracing::info!(target: "agentloft::web::audit", session = %session, op = %op, "remote request");
                     }
                     if let Some(result) = core.handle_inline_remote(&body, policy) {
-                        let _ = out_tx.send(ServerMsg::Response { id, result });
+                        let _ = out_tx.send(ServerMsg::Response { id, result }).await;
                         continue;
                     }
-                    let slot = in_flight.clone().try_acquire_owned().ok();
-                    let Some(permit) = slot.or_else(|| too_many(id, &out_tx)) else {
+                    let Ok(permit) = in_flight.clone().try_acquire_owned() else {
+                        too_many(id, &out_tx).await;
                         continue;
                     };
                     let (core, out, policy) = (core.clone(), out_tx.clone(), *policy);
                     tokio::spawn(async move {
                         let result = core.handle_remote(body, &policy).await;
-                        let _ = out.send(ServerMsg::Response { id, result });
+                        let _ = out.send(ServerMsg::Response { id, result }).await;
                         drop(permit);
                     });
                     continue;
                 }
                 if let Some(result) = core.handle_inline(&body) {
-                    let _ = out_tx.send(ServerMsg::Response { id, result });
+                    let _ = out_tx.send(ServerMsg::Response { id, result }).await;
                     continue;
                 }
                 let hub = hub.clone();
                 let out = out_tx.clone();
                 tokio::spawn(async move {
                     let result = handle_app(&hub, body).await;
-                    let _ = out.send(ServerMsg::Response { id, result });
+                    let _ = out.send(ServerMsg::Response { id, result }).await;
                 });
             }
             // An agent asks and is answered; it doesn't look on.
             ClientMsg::Subscribe { .. } if agent.is_some() => {
-                let _ = out_tx.send(ServerMsg::Fatal(ErrorBody::new(
-                    ErrorCode::Forbidden,
-                    "an agent can't follow what happens in the app",
-                )));
+                let _ = out_tx
+                    .send(ServerMsg::Fatal(ErrorBody::new(
+                        ErrorCode::Forbidden,
+                        "an agent can't follow what happens in the app",
+                    )))
+                    .await;
                 return;
             }
             ClientMsg::Subscribe { sub_id, topic } => {
@@ -506,7 +438,7 @@ pub(crate) async fn run<S>(
                         }
                     });
                     if let Err(err) = allowed {
-                        let _ = out_tx.send(ServerMsg::Fatal(err));
+                        let _ = out_tx.send(ServerMsg::Fatal(err)).await;
                         continue;
                     }
                 }
@@ -570,15 +502,16 @@ pub(crate) async fn run<S>(
 }
 
 /// Answer that there is no place for one more request.
-fn too_many<T>(id: u64, out: &mpsc::UnboundedSender<ServerMsg>) -> Option<T> {
-    let _ = out.send(ServerMsg::Response {
-        id,
-        result: Err(ErrorBody::new(
-            ErrorCode::Conflict,
-            "too many requests at once",
-        )),
-    });
-    None
+async fn too_many(id: u64, out: &Outbox) {
+    let _ = out
+        .send(ServerMsg::Response {
+            id,
+            result: Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "too many requests at once",
+            )),
+        })
+        .await;
 }
 
 /// The app's own request: the daemon's own (shutdown, web access), else
@@ -643,20 +576,14 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
 
 /// Send a snapshot, then every later event/delta for the topic (and, for a
 /// thread, word that an agent is using its page, when `pages`).
-async fn forward(
-    core: Arc<Core>,
-    sub_id: u64,
-    topic: Topic,
-    out: mpsc::UnboundedSender<ServerMsg>,
-    pages: bool,
-) {
+async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages: bool) {
     loop {
         // Subscribe before snapshotting so nothing falls in between.
         let mut bus = core.subscribe();
         let snapshot = match core.snapshot(&topic) {
             Ok(s) => s,
             Err(err) => {
-                let _ = out.send(ServerMsg::Fatal(err));
+                let _ = out.send(ServerMsg::Fatal(err)).await;
                 return;
             }
         };
@@ -668,7 +595,11 @@ async fn forward(
             | Snapshot::Device { seq, .. } => *seq,
             Snapshot::Devices { .. } => 0,
         };
-        if out.send(ServerMsg::Snapshot { sub_id, snapshot }).is_err() {
+        if out
+            .send(ServerMsg::Snapshot { sub_id, snapshot })
+            .await
+            .is_err()
+        {
             return;
         }
         loop {
@@ -678,13 +609,13 @@ async fn forward(
                         continue;
                     }
                     let event = Arc::unwrap_or_clone(env);
-                    if out.send(ServerMsg::Event { sub_id, event }).is_err() {
+                    if out.send(ServerMsg::Event { sub_id, event }).await.is_err() {
                         return;
                     }
                 }
                 Ok(BusMsg::Delta(delta)) => {
                     if topic == Topic::Thread(delta.thread_id.clone())
-                        && out.send(ServerMsg::Delta { sub_id, delta }).is_err()
+                        && out.send(ServerMsg::Delta { sub_id, delta }).await.is_err()
                     {
                         return;
                     }
@@ -704,6 +635,7 @@ async fn forward(
                                         id,
                                         data: data.into(),
                                     })
+                                    .await
                                     .is_err()
                             {
                                 return;
@@ -718,6 +650,7 @@ async fn forward(
                     if topic == Topic::Terminal(id.clone())
                         && out
                             .send(ServerMsg::TerminalExited { sub_id, id, code })
+                            .await
                             .is_err()
                     {
                         return;
@@ -726,7 +659,10 @@ async fn forward(
                 Ok(BusMsg::PageDriven { thread_id, page }) => {
                     if pages
                         && topic == Topic::Thread(thread_id.clone())
-                        && out.send(ServerMsg::PageDriven { thread_id, page }).is_err()
+                        && out
+                            .send(ServerMsg::PageDriven { thread_id, page })
+                            .await
+                            .is_err()
                     {
                         return;
                     }
@@ -736,6 +672,7 @@ async fn forward(
                         && topic == Topic::Thread(thread_id.clone())
                         && out
                             .send(ServerMsg::DeviceDriven { thread_id, device })
+                            .await
                             .is_err()
                     {
                         return;
@@ -752,6 +689,7 @@ async fn forward(
                                 thread_id,
                                 pages: tabs,
                             })
+                            .await
                             .is_err()
                     {
                         return;
@@ -892,7 +830,7 @@ async fn forward_page(
     (conn_id, plays_sound): (u64, bool),
     sub_id: u64,
     page: loft_protocol::PageId,
-    out: mpsc::UnboundedSender<ServerMsg>,
+    out: Outbox,
     mut acks: watch::Receiver<u64>,
 ) {
     // Subscribe before snapshotting so nothing falls in between.
@@ -900,11 +838,13 @@ async fn forward_page(
     let snapshot = match core.snapshot(&Topic::Page(page.clone())) {
         Ok(snapshot) => snapshot,
         Err(err) => {
-            let _ = out.send(ServerMsg::PageClosed {
-                sub_id,
-                id: page,
-                reason: err.message,
-            });
+            let _ = out
+                .send(ServerMsg::PageClosed {
+                    sub_id,
+                    id: page,
+                    reason: err.message,
+                })
+                .await;
             return;
         }
     };
@@ -920,7 +860,11 @@ async fn forward_page(
     if sent > 0 {
         window.sent(sent, tokio::time::Instant::now());
     }
-    if out.send(ServerMsg::Snapshot { sub_id, snapshot }).is_err() {
+    if out
+        .send(ServerMsg::Snapshot { sub_id, snapshot })
+        .await
+        .is_err()
+    {
         return;
     }
     core.page_watching(&page, true).await;
@@ -948,7 +892,7 @@ async fn forward_page(
                     id: page.clone(),
                     frame,
                 };
-                if out.send(frame).is_err() {
+                if out.send(frame).await.is_err() {
                     return;
                 }
             }
@@ -959,13 +903,13 @@ async fn forward_page(
                 Ok(BusMsg::PageFrame { id, seq }) if id == page && seq > sent => newer = true,
                 Ok(BusMsg::PageState { id }) if id == page => {
                     if let Some(info) = core.page_info(&page)
-                        && out.send(ServerMsg::PageState { sub_id, page: info }).is_err()
+                        && out.send(ServerMsg::PageState { sub_id, page: info }).await.is_err()
                     {
                         return;
                     }
                 }
                 Ok(BusMsg::PageClosed { id, reason }) if id == page => {
-                    let _ = out.send(ServerMsg::PageClosed { sub_id, id, reason });
+                    let _ = out.send(ServerMsg::PageClosed { sub_id, id, reason }).await;
                     return;
                 }
                 // What a view asked for goes to whoever clicked in it (to
@@ -973,7 +917,7 @@ async fn forward_page(
                 Ok(BusMsg::PageAction { id, action, to })
                     if id == page && to.is_none_or(|conn| conn == conn_id) =>
                 {
-                    if out.send(ServerMsg::PageAction { sub_id, id, action }).is_err() {
+                    if out.send(ServerMsg::PageAction { sub_id, id, action }).await.is_err() {
                         return;
                     }
                 }
@@ -984,7 +928,7 @@ async fn forward_page(
                     newer = true;
                     match core.page_info(&page) {
                         Some(info) => {
-                            if out.send(ServerMsg::PageState { sub_id, page: info }).is_err() {
+                            if out.send(ServerMsg::PageState { sub_id, page: info }).await.is_err() {
                                 return;
                             }
                         }
@@ -993,7 +937,7 @@ async fn forward_page(
                                 sub_id,
                                 id: page,
                                 reason: "The tab was closed.".into(),
-                            });
+                            }).await;
                             return;
                         }
                     }
@@ -1021,7 +965,7 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
 /// A subscriber of the list of simulators and emulators (ADR-0020): the
 /// list now, then again whenever it changes. The list is read again every
 /// few seconds while anyone subscribes.
-async fn forward_devices(core: Arc<Core>, sub_id: u64, out: mpsc::UnboundedSender<ServerMsg>) {
+async fn forward_devices(core: Arc<Core>, sub_id: u64, out: Outbox) {
     let mut bus = core.subscribe();
     let devices = core.devices().clone();
     devices.watching_list(true);
@@ -1035,7 +979,11 @@ async fn forward_devices(core: Arc<Core>, sub_id: u64, out: mpsc::UnboundedSende
     let Ok(snapshot) = core.device_snapshot(&Topic::Devices).await else {
         return;
     };
-    if out.send(ServerMsg::Snapshot { sub_id, snapshot }).is_err() {
+    if out
+        .send(ServerMsg::Snapshot { sub_id, snapshot })
+        .await
+        .is_err()
+    {
         return;
     }
     loop {
@@ -1048,6 +996,7 @@ async fn forward_devices(core: Arc<Core>, sub_id: u64, out: mpsc::UnboundedSende
                         devices: list,
                         support,
                     })
+                    .await
                     .is_err()
                 {
                     return;
@@ -1067,7 +1016,7 @@ async fn forward_device(
     core: Arc<Core>,
     sub_id: u64,
     device: loft_protocol::DeviceId,
-    out: mpsc::UnboundedSender<ServerMsg>,
+    out: Outbox,
     mut acks: watch::Receiver<u64>,
 ) {
     let mut bus = core.subscribe();
@@ -1075,7 +1024,7 @@ async fn forward_device(
     let snapshot = match core.device_snapshot(&Topic::Device(device.clone())).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
-            let _ = out.send(ServerMsg::Fatal(err));
+            let _ = out.send(ServerMsg::Fatal(err)).await;
             return;
         }
     };
@@ -1091,7 +1040,11 @@ async fn forward_device(
     if sent > 0 {
         window.sent(sent, tokio::time::Instant::now());
     }
-    if out.send(ServerMsg::Snapshot { sub_id, snapshot }).is_err() {
+    if out
+        .send(ServerMsg::Snapshot { sub_id, snapshot })
+        .await
+        .is_err()
+    {
         return;
     }
     devices.watching(&device, true).await;
@@ -1119,7 +1072,7 @@ async fn forward_device(
                     id: device.clone(),
                     frame,
                 };
-                if out.send(frame).is_err() {
+                if out.send(frame).await.is_err() {
                     return;
                 }
             }
@@ -1137,7 +1090,7 @@ async fn forward_device(
                 }
                 Ok(BusMsg::DeviceState { id }) if id == device => {
                     if let Some(info) = devices.info(&device)
-                        && out.send(ServerMsg::DeviceState { sub_id, device: info }).is_err()
+                        && out.send(ServerMsg::DeviceState { sub_id, device: info }).await.is_err()
                     {
                         return;
                     }
@@ -1146,7 +1099,7 @@ async fn forward_device(
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     newer = true;
                     if let Some(info) = devices.info(&device)
-                        && out.send(ServerMsg::DeviceState { sub_id, device: info }).is_err()
+                        && out.send(ServerMsg::DeviceState { sub_id, device: info }).await.is_err()
                     {
                         return;
                     }
@@ -1166,7 +1119,6 @@ async fn forward_device(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loft_protocol::{Delta, DeltaChannel, ItemId, ThreadId};
 
     /// A far link that keeps up: more pictures go out at once, up to the
     /// most. One that queues them: fewer. One that loses them: fewer still.
@@ -1224,54 +1176,5 @@ mod tests {
         says.write_all(&[0, 0, 0, 2, b'h', b'i']).await.unwrap();
         let first = first_message(&mut framed, KEY_TIME).await;
         assert_eq!(first.as_deref(), Some(&b"hi"[..]));
-    }
-
-    fn decoded(encoded: Encoded) -> ServerMsg {
-        match encoded {
-            Encoded::Ready(bytes) => serde_json::from_slice(&bytes).unwrap(),
-            Encoded::Skip => panic!("skipped"),
-            Encoded::TooBig => panic!("too big"),
-        }
-    }
-
-    /// An answer too large to send fails that request, and the connection
-    /// carries on; anything else too large ends the connection, so the
-    /// client reconnects instead of silently missing it.
-    #[test]
-    fn a_message_too_large_fails_its_request_or_ends_the_connection() {
-        let big = "x".repeat(4096);
-        let answer = ServerMsg::Response {
-            id: 7,
-            result: Ok(Response::Text { text: big.clone() }),
-        };
-        match decoded(encode_within(&answer, 1024)) {
-            ServerMsg::Response {
-                id: 7,
-                result: Err(err),
-            } => {
-                assert!(err.message.contains("too large"), "{}", err.message);
-            }
-            other => panic!("expected an error answer, got {other:?}"),
-        }
-        // Within the limit it goes as it is.
-        assert!(matches!(
-            decoded(encode_within(&answer, 1 << 20)),
-            ServerMsg::Response {
-                id: 7,
-                result: Ok(_)
-            }
-        ));
-
-        let delta = ServerMsg::Delta {
-            sub_id: 1,
-            delta: Delta {
-                thread_id: ThreadId::new(),
-                item_id: ItemId::new(),
-                channel: DeltaChannel::Text,
-                offset: 0,
-                text: big,
-            },
-        };
-        assert!(matches!(encode_within(&delta, 1024), Encoded::TooBig));
     }
 }

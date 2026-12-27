@@ -26,6 +26,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 /// Requests one agent's programs may have running at once, all together.
 const MAX_IN_FLIGHT: usize = 64;
+/// Connections they may hold open, all together.
+const MAX_CONNECTIONS: usize = 64;
+/// Bytes of answers that may wait for them to read, all together.
+pub const MAX_UNREAD: usize = 64 * 1024 * 1024;
 /// The longest prompt or message an agent may write to another, in bytes.
 const MAX_PROMPT: usize = 256 * 1024;
 /// The longest name of an automation of an agent's, in characters: the
@@ -41,6 +45,8 @@ pub struct AgentPass {
     /// Its sender is the session's [`SessionKey`].
     session: watch::Receiver<()>,
     in_flight: Arc<Semaphore>,
+    connections: Arc<Semaphore>,
+    unread: Arc<Semaphore>,
     /// Held while a thread is started, so that how many run is counted
     /// before the next one.
     starting: Arc<tokio::sync::Mutex<()>>,
@@ -77,6 +83,16 @@ impl AgentPass {
     pub fn slot(&self) -> Option<OwnedSemaphorePermit> {
         self.in_flight.clone().try_acquire_owned().ok()
     }
+
+    /// A place for one more connection, if there is one.
+    pub fn connection(&self) -> Option<OwnedSemaphorePermit> {
+        self.connections.clone().try_acquire_owned().ok()
+    }
+
+    /// Room for the answers it hasn't read yet: [`MAX_UNREAD`] bytes.
+    pub fn room(&self) -> &Arc<Semaphore> {
+        &self.unread
+    }
 }
 
 /// The keys of the sessions that run now. In memory only.
@@ -98,6 +114,8 @@ impl AgentKeys {
             thread: thread.clone(),
             session,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            unread: Arc::new(Semaphore::new(MAX_UNREAD)),
             starting: Arc::default(),
             phones: Arc::default(),
         };
@@ -323,8 +341,8 @@ impl Core {
             // Answering for the person: approvals, questions, secrets, a tab
             // handed to them, a project's commands.
             Request::RespondRequest { .. }
-            | Request::SubmitSecret { .. }
             | Request::AllowCommands { .. }
+            | Request::SubmitSecret { .. }
             | Request::PageHandoffDone { .. } => return Err(not_an_agents("Answering a question")),
 
             // What agents may do, and with what.

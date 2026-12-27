@@ -13,6 +13,7 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 - The key is the first message, alone, with 10 seconds to arrive and 1 KB at most. A wrong one gets the same answer as none.
 - What the caller says about itself after that (`from`, a thread's id, the kind of client) gives it nothing: who it is comes from the key.
 - When a session ends, its key opens nothing any more, and the connections made with it are closed.
+- All connections with one key together: 64 open, 64 requests running, and 64 MB of answers that weren't read yet. Past that an answer says only that there was no room for it. Whoever takes nothing for 30 seconds is hung up on, the app too: it connects again.
 - Another computer over SSH signs in to this one as the person. `agentloftd bridge` reads the app's key there; it never travels.
 
 ## What each may do
@@ -50,7 +51,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - An agent's program holds its key and can hand it on, or print it. Whoever has it is that agent until the session ends, another agent included.
 - What was asked for while the session ran may still finish after it: a script in the browser, a thread it started.
 - The person's account on this computer, and its administrator, can look into the engine's memory.
-- How many connections an agent's programs hold open isn't limited, only what runs on them.
+- Programs that show no key, or a wrong one, may hold connections open for ten seconds each. How many isn't limited.
 - Simulators, phones and the browser's sign-ins belong to the computer, not to a thread. An agent that uses them sees what another left there. A simulator or a phone may also reach what this computer serves, the engine's web page among it when that is turned on; it still has to pair there.
 
 ## A new request

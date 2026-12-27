@@ -477,6 +477,38 @@ async fn an_agent_asks_for_so_much_at_once() {
     env.daemon.shutdown().await;
 }
 
+/// All of an agent's programs together hold so many connections open.
+#[tokio::test]
+async fn an_agent_holds_so_many_connections() {
+    let env = Env::start().await;
+    let (app, _rx) = env.app().await;
+    let thread = env.thread(&app, "here").await;
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    let connect = || Client::connect_as_agent(&env.paths, &key, ClientKind::Test, "agent");
+    // The session's own tools may hold some already.
+    let mut held = Vec::new();
+    let refused = loop {
+        match connect().await {
+            Ok(one) => held.push(one),
+            Err(refused) => break refused,
+        }
+        assert!(held.len() <= 64, "no end to it");
+    };
+    assert!(held.len() > 32, "{}", held.len());
+    assert!(refused.to_string().contains("too many"), "{refused:#}");
+    // The person's own aren't counted with them.
+    let (_second, _rx) = env.app().await;
+    // One that ends makes a place.
+    held.pop();
+    let again = async {
+        while connect().await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(HUNG, again).await.expect("a place");
+    env.daemon.shutdown().await;
+}
+
 /// A shell of an agent's that isn't given its key is told so, and isn't
 /// taken for the person's.
 #[tokio::test]

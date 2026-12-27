@@ -10,6 +10,7 @@ pub mod mcp;
 mod mcp_automations;
 mod mcp_devices;
 mod mcp_tabs;
+mod outbox;
 mod prices;
 mod reaper;
 pub mod web;
