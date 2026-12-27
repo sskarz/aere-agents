@@ -21,6 +21,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+mod artifacts;
 mod notes;
 mod rules;
 
@@ -371,6 +372,10 @@ struct Machine {
     dir: tempfile::TempDir,
     log: Arc<Mutex<Log>>,
     scripts: [(&'static str, Script); 2],
+    /// How long a deleted artifact can be had back.
+    undo: Duration,
+    /// Aere's own folder, for tests that have one.
+    paths: Option<loft_config::Paths>,
 }
 
 impl Machine {
@@ -384,6 +389,8 @@ impl Machine {
             dir,
             log: Arc::default(),
             scripts: [(LEAD, lead), (HAND, hand)],
+            undo: HUNG,
+            paths: None,
         }
     }
 
@@ -437,6 +444,9 @@ impl Machine {
             secrets_dir: self.path("secrets"),
             worktrees_dir: self.path("worktrees"),
             notes_dir: Some(self.path("notes")),
+            artifacts_file: Some(self.path("private/artifacts.db")),
+            artifact_undo: self.undo,
+            paths: self.paths.clone(),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
             inbox_speed: SPEED,
@@ -928,7 +938,10 @@ impl Lead {
     }
 
     async fn with(lead: Script, hand: Script) -> Self {
-        let machine = Machine::new(lead, hand);
+        Self::on(Machine::new(lead, hand)).await
+    }
+
+    async fn on(machine: Machine) -> Self {
         let daemon = machine.start(None);
         let (project, chat) = daemon.open(&machine.path("work")).await.unwrap();
         let (_key, agent) = crate::tests::agent_of(&daemon.core, &chat);

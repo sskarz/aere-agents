@@ -149,6 +149,11 @@ pub(crate) enum ThreadCmd {
         step: StepDone,
         reply: Reply,
     },
+    /// The agent made or changed an artifact: its card, one for a turn.
+    ArtifactCard {
+        card: aere_wire::ArtifactCard,
+        reply: Reply,
+    },
     /// The agent is about to do something with a project's tool.
     Acts {
         reply: Reply,
@@ -873,6 +878,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.put_card(id, body, step));
+            }
+            ThreadCmd::ArtifactCard { card, reply } => {
+                let _ = reply.send(self.artifact_card(card));
             }
             ThreadCmd::Acts { reply } => {
                 let _ = reply.send(self.write_down_that_it_acts());
@@ -1633,6 +1641,44 @@ impl ThreadActor {
         };
         self.core
             .commit_step(vec![Event::ItemUpserted { item }], Some(step))?;
+        Ok(Response::Ok)
+    }
+
+    /// Several changes of one artifact in a turn are one card, where the first
+    /// was.
+    fn artifact_card(&mut self, mut card: aere_wire::ArtifactCard) -> CoreResult<Response> {
+        let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+        let items = self.core.with_store(|s| s.items(&self.thread.id))?;
+        let of_turn = items
+            .into_iter()
+            .rev()
+            .take_while(|item| turn.is_some() && item.turn_id == turn);
+        let mut earlier = of_turn.filter_map(|item| {
+            let there = projects::artifact_on(&item.body)?;
+            (there.artifact == card.artifact).then_some((item, there))
+        });
+        let item = match earlier.next() {
+            Some((item, there)) => {
+                if there.state == "saved" {
+                    card.state = there.state;
+                }
+                Item {
+                    body: projects::artifact_body(&item.id, card)?,
+                    updated_at_ms: now_ms(),
+                    ..item
+                }
+            }
+            None => {
+                let nothing = ItemBody::Card {
+                    card: serde_json::Value::Null,
+                    words: String::new(),
+                };
+                let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
+                item.body = projects::artifact_body(&item.id, card)?;
+                item
+            }
+        };
+        self.core.commit(vec![Event::ItemUpserted { item }])?;
         Ok(Response::Ok)
     }
 

@@ -156,6 +156,23 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `save_note` | no | yes | As the person's |
 | `delete_note` | no | yes | It can be put back |
 | `restore_note` | no | yes | |
+| `list_artifacts` | no | yes | An agent has its artifact tools |
+| `read_artifact` | no | yes | |
+| `artifact_open` | no | yes | A page that reaches nothing |
+| `artifact_picture` | no | yes | |
+| `rename_artifact` | no | yes | |
+| `make_artifact_latest` | no | yes | |
+| `duplicate_artifact` | no | yes | |
+| `delete_artifact` | no | yes | Only the person deletes one |
+| `restore_artifact` | no | yes | |
+| `save_artifact` | no | no | It writes to a path the person picked at the computer |
+| `artifact_at` | no | yes | |
+| `artifact_pins` | no | yes | |
+| `add_artifact_comment` | no | yes | |
+| `edit_artifact_comment` | no | yes | |
+| `remove_artifact_comments` | no | yes | |
+| `restore_artifact_comments` | no | yes | |
+| `send_artifact_comments` | no | yes | A message from the person |
 | `project_actions` | no | yes | |
 | `get_settings` | no | yes | Elsewhere: agents' variables and arguments are left out |
 | `change_setting` | no | limits | How it looks and behaves, not what runs |

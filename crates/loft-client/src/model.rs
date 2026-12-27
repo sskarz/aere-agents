@@ -178,7 +178,8 @@ impl ThreadModel {
             | Event::ThreadDeleted { .. }
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
-            | Event::NotesChanged { .. } => return false,
+            | Event::NotesChanged { .. }
+            | Event::ArtifactsChanged { .. } => return false,
         }
         true
     }
