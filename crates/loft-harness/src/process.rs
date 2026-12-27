@@ -19,7 +19,8 @@ pub fn configure_group(cmd: &mut Command) {
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub fn signal_group(pid: u32, signal: i32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
+    // 0 would be the engine's own group, 1 every process of this user.
+    let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 1) else {
         return false;
     };
     // SAFETY: kill(2) with a negative pid targets the process group; no memory
@@ -417,6 +418,10 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_takes_too_long_ends_with_all_it_started() {
         let (mut theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Now: macOS refuses once the other end is gone.
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
         // Open in the one it starts, too (as 3: a shell takes 0 from what it
         // starts beside itself): read to its end when both are gone.
         let mut cmd = Command::new("/bin/sh");
@@ -427,9 +432,6 @@ mod tests {
             output_within(&mut cmd, limit).await.unwrap().is_none()
         });
         assert!(run.await.unwrap(), "it ended by itself");
-        theirs
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .unwrap();
         let mut rest = Vec::new();
         theirs.read_to_end(&mut rest).expect("something still runs");
     }
