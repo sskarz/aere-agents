@@ -1074,6 +1074,8 @@ mod tests {
         /// `None`: the one that is installed.
         browser: Option<String>,
         lax: bool,
+        /// Goes with it. (Only a test for Linux looks into it.)
+        #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
         dir: tempfile::TempDir,
     }
 
