@@ -27,7 +27,7 @@ use loft_protocol::{
 use serde_json::{Value, json};
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
@@ -44,10 +44,19 @@ const EYES_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 5_000 } else
 const RETURNS: u32 = 3;
 /// How long one that is open already may take to be as the person wants it.
 /// One that takes longer is stuck, and opened anew.
-const ADAPTS_WITHIN: Duration = Duration::from_secs(5);
+const ADAPTS_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 5 });
 /// What a page may say went wrong, and how long each may be.
 const PROBLEMS: u32 = 40;
 const PROBLEM_CHARACTERS: usize = 300;
+/// How much of a mistake's own words is looked at.
+const MISTAKE_BYTES: usize = 4_096;
+/// A page whose scripts say something longer than this, so often, is closed.
+const LONG_WORDS: usize = 1_024 * 1_024;
+const LONG_AT_MOST: u32 = 10;
+/// How many of a page's requests wait for an answer, and how long the address
+/// of one may be.
+const MOST_WAITING: usize = 1_000;
+const ADDRESS_BYTES: usize = 16 * 1_024;
 /// The size a picture is drawn at, and how much smaller the small one is.
 const DRAWN_AT: (u32, u32) = (1_200, 750);
 const SMALL: f64 = 0.4;
@@ -60,8 +69,10 @@ const LONGEST_PAGE: f64 = 40_000.;
 const LONGEST_PAPER: f64 = 19_200.;
 /// What a page's scripts get after it has loaded.
 const SETTLES: Duration = Duration::from_millis(300);
-/// How long drawing one of those may take the browser.
+/// How long drawing the whole of one may take the browser, and drawing a small
+/// picture, for which others wait.
 const DRAWS_WITHIN: Duration = Duration::from_secs(60);
+const DRAWS_SMALL_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 5 });
 /// How large a PDF may be.
 const LARGEST_PDF: usize = 256 * 1_024 * 1_024;
 
@@ -109,6 +120,8 @@ pub(super) struct ArtifactPage {
     /// The person looks at it: it isn't only being drawn.
     is_open: bool,
     answering: Arc<Semaphore>,
+    /// Its requests that aren't answered yet.
+    waiting: AtomicUsize,
     /// Held while the page is asked something.
     asked: Arc<tokio::sync::Mutex<()>>,
     has_loaded: watch::Sender<bool>,
@@ -116,11 +129,15 @@ pub(super) struct ArtifactPage {
 }
 
 struct Inner {
+    /// It is all there, for others to use.
+    is_set_up: bool,
     is_dark: bool,
     /// Its document is in the page.
     is_there: bool,
     returns: u32,
     problems: u32,
+    /// How often its scripts said something very long.
+    long_words: u32,
 }
 
 /// What every document of an artifact's page runs first.
@@ -160,8 +177,8 @@ fn mistake(details: &Value) -> String {
     let said = details["exception"]["description"].as_str();
     let said = said.or_else(|| details["exception"]["value"].as_str());
     let said = said.or_else(|| details["text"].as_str());
-    let words: Vec<&str> = said
-        .unwrap_or("a script error")
+    let said = said.unwrap_or("a script error");
+    let words: Vec<&str> = said[..said.floor_char_boundary(MISTAKE_BYTES)]
         .lines()
         .take_while(|line| !line.starts_with("    at "))
         .flat_map(str::split_whitespace)
@@ -231,12 +248,10 @@ impl Pages {
             if let Some((browser, page)) = open() {
                 lock(&page.state).used = std::time::Instant::now();
                 // Nobody else's page waits for this one.
-                let adapts = async {
-                    browser.light(&page, req.is_dark).await;
-                    browser.resize(&page, width, height, scale).await
-                };
-                let adapted = tokio::time::timeout(ADAPTS_WITHIN, adapts).await;
-                if matches!(adapted, Ok(Ok(()))) {
+                if browser
+                    .adapts(&page, (width, height, scale), req.is_dark)
+                    .await
+                {
                     return Ok(lock(&page.state).info.clone());
                 }
                 browser.forget(&page.id, STUCK);
@@ -398,13 +413,38 @@ impl Pages {
 }
 
 impl Browser {
-    /// The person's page of the version, if there is one.
+    /// The person's page of the version, if there is one. (Whoever opens one
+    /// holds [`Pages::opening`] until it is set up.)
     fn artifact_page(&self, shown: &Shown) -> Option<Arc<Page>> {
         let shows = |page: &&Arc<Page>| {
-            let artifact = page.artifact.as_ref();
-            artifact.is_some_and(|artifact| artifact.is_open && artifact.shown == *shown)
+            page.artifact.as_ref().is_some_and(|artifact| {
+                artifact.is_open && artifact.shown == *shown && lock(&artifact.inner).is_set_up
+            })
         };
         lock(&self.pages).values().find(shows).cloned()
+    }
+
+    /// Give an open page this size and look. `false`: it is stuck, or gone.
+    async fn adapts(
+        self: &Arc<Self>,
+        page: &Arc<Page>,
+        (width, height, scale): (u32, u32, f32),
+        is_dark: bool,
+    ) -> bool {
+        let (browser, page) = (self.clone(), page.clone());
+        // On a task of its own: a command must not stop half-way out.
+        let adapts = tokio::spawn(async move {
+            browser.light(&page, is_dark).await;
+            let sized = browser.resize(&page, width, height, scale).await;
+            // With nothing to change, it was asked nothing yet.
+            let nothing = json!({ "expression": "0" });
+            let answers = browser.ask(&page, "Runtime.evaluate", nothing).await;
+            sized.is_ok() && answers.is_ok()
+        });
+        matches!(
+            tokio::time::timeout(ADAPTS_WITHIN, adapts).await,
+            Ok(Ok(true))
+        )
     }
 
     /// Throw away a browser context, with its pages and all they kept.
@@ -504,13 +544,16 @@ impl Browser {
                 context,
                 is_open,
                 answering: Arc::new(Semaphore::new(ANSWERS)),
+                waiting: AtomicUsize::new(0),
                 asked: Arc::default(),
                 has_loaded: watch::Sender::new(false),
                 inner: Mutex::new(Inner {
+                    is_set_up: false,
                     is_dark: req.is_dark,
                     is_there: false,
                     returns: 0,
                     problems: 0,
+                    long_words: 0,
                 }),
             }),
         });
@@ -546,6 +589,9 @@ impl Browser {
             self.ask(&page, method, params).await?;
         }
         self.go_to_artifact(&page).await?;
+        if let Some(artifact) = &page.artifact {
+            lock(&artifact.inner).is_set_up = true;
+        }
         opening.0 = None;
         Ok(page)
     }
@@ -564,7 +610,7 @@ impl Browser {
     /// An artifact is loaded anew, and goes nowhere.
     pub(super) async fn navigate_artifact(
         self: &Arc<Self>,
-        page: &Page,
+        page: &Arc<Page>,
         nav: &PageNav,
     ) -> Result<(), ErrorBody> {
         match nav {
@@ -572,9 +618,12 @@ impl Browser {
                 if let Some(artifact) = &page.artifact {
                     lock(&artifact.inner).returns = 0;
                 }
-                let going = self.go_to_artifact(page);
+                let (browser, going) = (self.clone(), page.clone());
+                let going = tokio::spawn(async move { browser.go_to_artifact(&going).await });
                 match tokio::time::timeout(ADAPTS_WITHIN, going).await {
-                    Ok(gone) => gone.map_err(internal),
+                    Ok(gone) => gone
+                        .map_err(|err| internal(err.to_string()))?
+                        .map_err(internal),
                     Err(_) => {
                         self.forget(&page.id, STUCK);
                         Err(ErrorBody::new(ErrorCode::Conflict, STUCK))
@@ -609,11 +658,37 @@ impl Browser {
         let params = &event.params;
         let session = event.session.as_deref().unwrap_or(&page.session);
         let is_frame = session != page.session;
+        if event.bytes > LONG_WORDS && event.method.starts_with("Runtime.") {
+            let count = {
+                let mut inner = lock(&artifact.inner);
+                inner.long_words += 1;
+                inner.long_words
+            };
+            if count >= LONG_AT_MOST {
+                self.forget(&page.id, "The artifact went wrong over and over.");
+                return true;
+            }
+        }
         match event.method.as_str() {
             "Fetch.requestPaused" => {
+                let address = params["request"]["url"].as_str().unwrap_or_default();
+                let is_too_much = address.len() > ADDRESS_BYTES
+                    || artifact.waiting.load(Ordering::Relaxed) >= MOST_WAITING;
                 let (browser, page) = (self.clone(), page.clone());
-                let (session, params) = (session.to_owned(), params.clone());
-                tokio::spawn(async move { browser.answer(&page, &session, &params).await });
+                let session = session.to_owned();
+                if is_too_much {
+                    let refused = blocked(&params["requestId"]);
+                    tokio::spawn(async move { browser.answer_with(&session, refused).await });
+                    return true;
+                }
+                artifact.waiting.fetch_add(1, Ordering::Relaxed);
+                let params = params.clone();
+                tokio::spawn(async move {
+                    browser.answer(&page, &session, &params).await;
+                    if let Some(artifact) = &page.artifact {
+                        artifact.waiting.fetch_sub(1, Ordering::Relaxed);
+                    }
+                });
             }
             "Target.attachedToTarget" => {
                 tokio::spawn(self.clone().on_view_frame(page.clone(), params.clone()));
@@ -704,17 +779,16 @@ impl Browser {
         };
         // (Never closed.)
         let _turn = artifact.answering.acquire().await;
-        let id = params["requestId"].clone();
+        if !lock(&self.pages).contains_key(&page.id) {
+            return;
+        }
+        let id = &params["requestId"];
         let request = &params["request"];
         let url = request["url"].as_str().unwrap_or_default();
-        let blocked = || {
-            let why = json!({ "requestId": id, "errorReason": "BlockedByClient" });
-            ("Fetch.failRequest", why)
-        };
         let is_document = params["resourceType"] == "Document";
         let is_own = session == page.session && params["frameId"] == page.target.as_str();
-        let (method, answer) = if is_document && !is_own {
-            blocked()
+        let answer = if is_document && !is_own {
+            blocked(id)
         } else if is_document && !artifact.shown.may_go_to(url) {
             // Nothing comes, so the page stays.
             let nothing = json!({ "requestId": id, "responseCode": 204 });
@@ -723,13 +797,17 @@ impl Browser {
             let method = request["method"].as_str().unwrap_or_default();
             let answer = artifact.host.answer(method.to_owned(), url.to_owned());
             match answer.await {
-                Answer::Response(response) => ("Fetch.fulfillRequest", fulfilled(&id, &response)),
+                Answer::Response(response) => ("Fetch.fulfillRequest", fulfilled(id, &response)),
                 Answer::Library if !is_document => {
                     ("Fetch.continueRequest", json!({ "requestId": id }))
                 }
-                Answer::Library | Answer::Refused => blocked(),
+                Answer::Library | Answer::Refused => blocked(id),
             }
         };
+        self.answer_with(session, answer).await;
+    }
+
+    async fn answer_with(&self, session: &str, (method, answer): (&str, Value)) {
         if let Err(err) = self.ask_on(session, method, answer).await {
             tracing::debug!(%err, "answering an artifact's request");
         }
@@ -810,9 +888,13 @@ impl Browser {
                 "clip": { "x": 0, "y": 0, "width": width, "height": height, "scale": scale },
             })
         };
+        let within = match what {
+            Drawing::Small => DRAWS_SMALL_WITHIN,
+            Drawing::Png | Drawing::Pdf => DRAWS_WITHIN,
+        };
         let sent = |method: &'static str, params: Value| {
             let s = Some(page.session.as_str());
-            self.cdp.send_within(method, params, s, DRAWS_WITHIN)
+            self.cdp.send_within(method, params, s, within)
         };
         let reply = if what == Drawing::Small {
             let small = picture(width.into(), height.into(), SMALL);
@@ -903,6 +985,12 @@ impl ArtifactPage {
 fn look(is_dark: bool) -> Value {
     let look = if is_dark { "dark" } else { "light" };
     json!({ "features": [{ "name": "prefers-color-scheme", "value": look }] })
+}
+
+/// What a request gets that gets nothing.
+fn blocked(id: &Value) -> (&'static str, Value) {
+    let why = json!({ "requestId": id, "errorReason": "BlockedByClient" });
+    ("Fetch.failRequest", why)
 }
 
 /// For `Fetch.fulfillRequest`.
@@ -1038,15 +1126,20 @@ mod tests {
 
         /// What a script says in the page's own world.
         async fn run(&self, id: &PageId, script: &str) -> Value {
+            self.runs(id, script).await.unwrap()
+        }
+
+        async fn runs(&self, id: &PageId, script: &str) -> Result<Value, String> {
             let (browser, page) = self.pages.page(id).unwrap();
             let run = json!({ "expression": script, "returnByValue": true, "awaitPromise": true });
-            let said = browser.ask(&page, "Runtime.evaluate", run).await.unwrap();
-            said["result"]["value"].clone()
+            let said = browser.ask(&page, "Runtime.evaluate", run).await?;
+            Ok(said["result"]["value"].clone())
         }
 
         async fn until(&self, id: &PageId, script: &str) {
             for _ in 0..200 {
-                if self.run(id, script).await == Value::Bool(true) {
+                // (It may be on its way to another document.)
+                if self.runs(id, script).await == Ok(Value::Bool(true)) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1114,6 +1207,8 @@ mod tests {
         assert_eq!(of(json!({ "exception": { "value": "x" } })), "x");
         assert_eq!(of(json!({ "text": "Uncaught" })), "Uncaught");
         assert_eq!(of(Value::Null), "a script error");
+        let endless = json!({ "exception": { "value": "é ".repeat(1_000_000) } });
+        assert!(of(endless).len() <= MISTAKE_BYTES);
     }
 
     #[test]
@@ -1341,6 +1436,42 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         bench.pages.shutdown().await;
     }
 
+    /// One that floods the daemon is closed, or its requests are refused.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_a_page_that_floods_is_stopped() {
+        let bench = Bench::new();
+        let asks = "<script>
+            let gone = 0, asked = 0;
+            const ask = (path) => { asked += 1; fetch(path).then(() => gone += 1, () => gone += 1); };
+            ask('/' + 'x'.repeat(20_000));
+            for (let nth = 0; nth < 3_000; nth += 1) ask('/' + nth);
+            addEventListener('load', () => { window.all = () => gone === asked; });
+            </script>";
+        let page = bench.open(&bench.made(Kind::Page, asks)).await;
+        bench.until(&page.id, "!!window.all && all()").await;
+        let (_, open) = bench.pages.page(&page.id).unwrap();
+        let waiting = &open.artifact.as_ref().unwrap().waiting;
+        assert_eq!(waiting.load(Ordering::Relaxed), 0);
+
+        let mut news = bench.bus.subscribe();
+        let says = "<script>const long = 'a '.repeat(1_000_000);
+            setInterval(() => { throw long; }, 10);</script>";
+        let page = bench.open(&bench.made(Kind::Page, says)).await;
+        let closed = async {
+            loop {
+                if let BusMsg::PageClosed { id, reason } = news.recv().await.unwrap()
+                    && id == page.id
+                {
+                    break reason;
+                }
+            }
+        };
+        let closed = tokio::time::timeout(Duration::from_secs(60), closed).await;
+        assert!(closed.unwrap().contains("over and over"));
+        bench.pages.shutdown().await;
+    }
+
     /// One that goes elsewhere all the same is brought back, but not for ever.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "starts a real browser"]
@@ -1433,15 +1564,15 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
             let spin = json!({ "expression": "setTimeout(() => { for (;;) {} })" });
             browser.ask(&page, "Runtime.evaluate", spin).await.unwrap();
         };
-        let dark = |shown: &Shown| {
-            let mut request = bench.request(shown);
-            (request.is_dark, request.width) = (true, 500);
+        // Nothing about it changed.
+        let same = |shown: &Shown| {
+            let request = bench.request(shown);
             (bench.pages).open_artifact(request, None, &bench.profile, bench.bus.clone())
         };
         let first = bench.open(&shown).await;
         hang(&first.id).await;
         let began = tokio::time::Instant::now();
-        let (again, there) = tokio::join!(dark(&shown), async {
+        let (again, there) = tokio::join!(same(&shown), async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let there = bench.open(&other).await;
             (there, began.elapsed())

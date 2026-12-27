@@ -369,6 +369,7 @@ mod tests {
 
     fn event(method: &str, params: Value, session: Option<&str>) -> Event {
         Event {
+            bytes: 0,
             method: method.into(),
             params,
             session: session.map(str::to_owned),

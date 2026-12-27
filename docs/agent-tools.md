@@ -72,7 +72,7 @@ These have nothing of ours beside them:
 - How much agents can make is in `aere_artifacts::limits`: for a place, for one chat outside projects and in a minute. Agents leave some of the room to the person. When an artifact has too many versions the oldest go, but never the first, the latest, the person's newest, or one with comments that weren't sent.
 - An artifact is shown by a Chrome that the daemon starts for artifacts alone, not the one with the agents' tabs. Each page has a context of its own there, which is gone when it closes. The daemon answers every address the page asks for. Out of the network it gets only the code libraries that `aere_artifacts::LIBRARIES` names. What goes wrong in it is told to the agent with its next `read_artifact`.
 - A page that hangs is closed and opened anew when somebody next asks for it. One that keeps leaving is closed.
-- Comments that couldn't be sent, or whose message the person took back, are unsent comments again.
+- Comments whose message never got to the chat, or that the person took back, are unsent comments again. Once it is in the chat it stays sent, also when the daemon ends: it may still be given to the agent.
 - A click in an artifact never leaves it: a link is told to the app, which asks the person.
 - While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
 

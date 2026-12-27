@@ -127,6 +127,8 @@ pub struct Event {
     pub params: Value,
     /// The page session it belongs to; `None` for the browser itself.
     pub session: Option<String>,
+    /// How long its message was.
+    pub bytes: usize,
 }
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
@@ -443,6 +445,7 @@ fn parse(bytes: &[u8]) -> Option<Incoming> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         params: value.get_mut("params").map(Value::take).unwrap_or_default(),
+        bytes: bytes.len(),
     }))
 }
 

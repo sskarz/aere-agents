@@ -479,17 +479,26 @@ fn insert(db: &Connection, comment: &Comment) -> Result<(), Problem> {
     Ok(())
 }
 
+/// `on_way` of a comment that isn't in its chat yet, and of one whose message is there and waits for an answer.
+const LEAVING: u8 = 1;
+const THERE: u8 = 2;
+
 const COME_BACK: &str = "SET state = 'unsent', sent_to = NULL, sent_chat = NULL, sent_number = NULL, sent_ms = NULL, on_way = 0";
 
 impl Artifacts {
-    /// What the last run left: comments that were on their way are unsent, and what was removed or answered goes.
+    /// What the last run left: comments that never got to their chat are unsent, and what was removed or answered goes. Those that did are
+    /// there for the person to see, and may still be given to its agent: they stay sent.
     pub(crate) fn settle_comments(&mut self) -> Result<(), Problem> {
         let tx = self.write()?;
         tx.execute(
             "DELETE FROM comments WHERE removed_ms IS NOT NULL OR state = 'done'",
             [],
         )?;
-        tx.execute(&format!("UPDATE comments {COME_BACK} WHERE on_way = 1"), [])?;
+        tx.execute(
+            &format!("UPDATE comments {COME_BACK} WHERE on_way = {LEAVING}"),
+            [],
+        )?;
+        tx.execute("UPDATE comments SET on_way = 0 WHERE on_way <> 0", [])?;
         Ok(tx.commit()?)
     }
 
@@ -632,6 +641,16 @@ impl Artifacts {
         Ok(tx.commit()?)
     }
 
+    /// The message with `ids` is in the chat now, or in its line. It stays there, also when the engine ends.
+    pub fn got_there(&mut self, ids: &[Uuid]) -> Result<(), Problem> {
+        let tx = self.write()?;
+        for id in ids {
+            tx.prepare_cached("UPDATE comments SET on_way = ?2 WHERE id = ?1 AND on_way = ?3")?
+                .execute(params![id.to_string(), THERE, LEAVING])?;
+        }
+        Ok(tx.commit()?)
+    }
+
     /// What became of comments on their way: the agent has them, or (`arrived` false: its turn never started, or failed before any answer)
     /// they are unsent again. How many came back.
     pub fn settle_sent(&mut self, ids: &[Uuid], arrived: bool) -> Result<usize, Problem> {
@@ -640,7 +659,7 @@ impl Artifacts {
         for id in ids {
             let is_removed: Option<bool> = tx
                 .prepare_cached(
-                    "SELECT removed_ms IS NOT NULL FROM comments WHERE id = ?1 AND on_way = 1",
+                    "SELECT removed_ms IS NOT NULL FROM comments WHERE id = ?1 AND on_way <> 0",
                 )?
                 .query_row([id.to_string()], |row| row.get(0))
                 .optional()?;

@@ -1118,6 +1118,45 @@ fn answer(began_ms: i64) -> Update {
     }
 }
 
+/// The engine ends while two are being sent: only the one whose message was in the chat by then stays sent.
+#[test]
+fn a_comment_that_got_there_stays_sent() {
+    let mut s = Scratch::new();
+    let made = s.make("one");
+    let (there, not_there, taken_out) = (
+        s.comment(&made, "a"),
+        s.comment(&made, "b"),
+        s.comment(&made, "c"),
+    );
+    s.store
+        .mark_sent(
+            &[there, not_there, taken_out],
+            "t3",
+            Some(RECIPIENT),
+            true,
+            NOW,
+        )
+        .unwrap();
+    s.store.got_there(&[there, taken_out]).unwrap();
+    let is_on_way = |one: &aere_artifacts::Comment| {
+        matches!(
+            one.state,
+            CommentState::Sent {
+                is_on_way: true,
+                ..
+            }
+        )
+    };
+    assert!(s.store.comments(made.id).unwrap().iter().all(is_on_way));
+    assert_eq!(s.store.settle_sent(&[taken_out], false).unwrap(), 1);
+    let s = s.reopened();
+    assert_eq!(
+        s.bodies(&made),
+        [("a".into(), true), ("b".into(), false), ("c".into(), false)]
+    );
+    assert!(!s.store.comments(made.id).unwrap().iter().any(is_on_way));
+}
+
 #[test]
 fn comments_are_kept_until_they_are_answered() {
     let mut s = Scratch::new();

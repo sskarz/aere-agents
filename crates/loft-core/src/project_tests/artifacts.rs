@@ -556,17 +556,48 @@ async fn comments_that_do_not_arrive_are_unsent_again() {
         panic!("{queue:?}");
     };
     assert!(waiting.text.contains("And how."));
-    let out = Request::Dequeue {
-        thread_id: lead.chat.clone(),
-        id: waiting.id,
+    // Whatever else comes and goes there.
+    let out = async |id| {
+        let out = Request::Dequeue {
+            thread_id: lead.chat.clone(),
+            id,
+        };
+        core.handle(out).await.unwrap();
     };
-    core.handle(out).await.unwrap();
+    let more = Request::Enqueue {
+        thread_id: lead.chat.clone(),
+        text: "And more.".to_owned(),
+        attachments: Vec::new(),
+    };
+    core.handle(more).await.unwrap();
+    let queue = core.with_store(|s| s.queue(&lead.chat)).unwrap();
+    out(waiting.id).await;
+    out(queue.last().unwrap().id).await;
     let is_back = async {
         while sent(&read(core, &on.id).await.2).is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     tokio::time::timeout(HUNG, is_back).await.unwrap();
+}
+
+/// What waits in line is still there after a restart, and isn't sent twice.
+#[tokio::test]
+async fn comments_in_line_stay_sent() {
+    let lead = Lead::new(toil).await;
+    lead.mate().does("create_artifact", doc("Prices")).await;
+    let on = all(lead.core(), &lead.project).await.remove(0);
+    lead.person_writes("Work.").await;
+    let one = remark(lead.core(), &on, "Say why.").await;
+    lead.core().handle(send(&on, &[one])).await.unwrap();
+    let lead = lead.again().await;
+    let there = read(lead.core(), &on.id).await.2;
+    assert!(there[0].sent.is_some());
+    let queue = lead.core().with_store(|s| s.queue(&lead.chat)).unwrap();
+    let given = super::delivered(lead.core(), &lead.chat);
+    let given = given.iter().map(|(text, _)| text);
+    let texts = queue.iter().map(|m| &m.text).chain(given);
+    assert_eq!(texts.filter(|text| text.contains("Say why.")).count(), 1);
 }
 
 /// Its agent goes on with them once its plan has room again.
@@ -645,7 +676,7 @@ async fn each_deletion_has_its_own_undo() {
 }
 
 /// Files that take for ever to read, or a picture that is being unpacked,
-/// keep nobody from the rest.
+/// keep nobody from the rest, and what needs no file is made meanwhile.
 #[tokio::test]
 async fn a_slow_file_holds_up_nobody() {
     let lead = Lead::new(rest).await;
@@ -655,18 +686,25 @@ async fn a_slow_file_holds_up_nobody() {
     image::RgbImage::new(30, 30).save(&picture).unwrap();
     let photo = json!({ "title": "Photo", "kind": "image", "path": "photo.png" });
     mate.does("create_artifact", photo).await;
+    let hand = lead.thread("Look.").await.id;
+    lead.rests(&hand).await;
+    let hand = Mate::of(core, &hand);
+    std::fs::write(lead.machine.path("work/prices.md"), "Ten.").unwrap();
     let shelf = &core.shelf;
     let readers = crate::project_artifacts::READERS as u32;
     let reads = shelf.reading.acquire_many(readers).await.unwrap();
     let unpacks = shelf.unpacking.acquire().await.unwrap();
-    let mut made = std::pin::pin!(mate.does("create_artifact", doc("Prices")));
+    let prices = json!({ "title": "Prices", "kind": "doc", "path": "prices.md" });
+    let mut made = std::pin::pin!(hand.does("create_artifact", prices));
     let look = json!({ "artifact": "a1" });
     let mut seen = std::pin::pin!(mate.does("read_artifact", look));
     let others = async {
-        for _ in 0..3 {
-            assert_eq!(all(core, &lead.project).await.len(), 1);
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let other = lead.thread("Look too.").await.id;
+        lead.rests(&other).await;
+        let other = Mate::of(core, &other);
+        let made = other.does("create_artifact", doc("Words"));
+        tokio::time::timeout(HUNG, made).await.unwrap();
+        assert_eq!(all(core, &lead.project).await.len(), 2);
     };
     tokio::select! {
         biased;
@@ -677,7 +715,7 @@ async fn a_slow_file_holds_up_nobody() {
     drop((reads, unpacks));
     made.await;
     seen.await;
-    assert_eq!(all(core, &lead.project).await.len(), 2);
+    assert_eq!(all(core, &lead.project).await.len(), 3);
 }
 
 /// A project goes also when its artifacts can't be read.

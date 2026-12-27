@@ -67,8 +67,12 @@ pub(crate) struct Shelf {
     /// unpacked. Neither keeps anybody from the store.
     pub(crate) reading: Arc<Semaphore>,
     pub(crate) unpacking: Arc<Semaphore>,
-    /// Held while a page is drawn unseen: one at a time.
+    /// Held while a page is drawn unseen: one small picture at a time, and one
+    /// thing that the person saves.
     drawing: tokio::sync::Mutex<()>,
+    saving: tokio::sync::Mutex<()>,
+    /// One for each chat whose agent has a call running.
+    calls: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
     /// Versions whose small picture couldn't be drawn, and isn't tried again.
     pub(crate) undrawn: Mutex<HashMap<Uuid, u32>>,
     wrongs: Wrongs,
@@ -83,6 +87,8 @@ impl Default for Shelf {
             reading: Arc::new(Semaphore::new(READERS)),
             unpacking: Arc::new(Semaphore::new(1)),
             drawing: tokio::sync::Mutex::default(),
+            saving: tokio::sync::Mutex::default(),
+            calls: Mutex::default(),
             undrawn: Mutex::default(),
             wrongs: Wrongs::default(),
         }
@@ -90,6 +96,21 @@ impl Default for Shelf {
 }
 
 impl Shelf {
+    /// The turn of `chat`'s agent: one call after the other, so that no agent
+    /// has much in memory at once, or keeps the others waiting.
+    async fn turn_of(&self, chat: Uuid) -> Result<Turn, Problem> {
+        let call = {
+            let mut calls = lock(&self.calls);
+            calls.retain(|_, call| Arc::strong_count(call) > 1);
+            calls.entry(chat).or_default().clone()
+        };
+        let turn = tokio::time::timeout(READ_WITHIN, call.lock_owned()).await;
+        let turn = turn.map_err(|_| {
+            Problem::Refused("Aere is still at work on what you handed over before.".into())
+        })?;
+        Ok(Arc::new(turn))
+    }
+
     /// Nothing is known any more of what these showed.
     fn forget(&self, ids: &[Uuid]) {
         for id in ids {
@@ -98,6 +119,9 @@ impl Shelf {
         }
     }
 }
+
+/// Held by an agent's call, and by what it had read, for as long as that takes.
+type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
 /// What went wrong in the page of an artifact's latest version, by its
 /// scripts' own words.
@@ -409,7 +433,12 @@ fn unpacked(data: &[u8]) -> Result<image::DynamicImage, Problem> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(UNPACKED);
     reader.limits(limits);
-    reader.decode().map_err(|_| unreadable())
+    let picture = reader.decode().map_err(|_| unreadable())?;
+    // What becomes of it has four bytes a pixel, whatever this one has.
+    if u64::from(picture.width()) * u64::from(picture.height()) > UNPACKED / 4 {
+        return Err(unreadable());
+    }
+    Ok(picture)
 }
 
 fn png(picture: &image::DynamicImage) -> Result<Vec<u8>, Problem> {
@@ -690,13 +719,17 @@ impl Core {
         reads: &Folders,
         content: Content,
         kind: Kind,
+        turn: Turn,
     ) -> Result<Payload, Problem> {
-        let (reads, turn) = (reads.clone(), self.shelf.reading.clone());
+        let (reads, readers) = (reads.clone(), self.shelf.reading.clone());
         let read = async {
-            // It stays with the reading, however long that takes.
-            let turn = turn.acquire_owned().await;
+            // Both stay with the reading, however long that takes.
+            let reader = match content {
+                Content::Text(_) => None,
+                Content::Path(_) => Some(readers.acquire_owned().await),
+            };
             let read = tokio::task::spawn_blocking(move || {
-                let _turn = turn;
+                let _until_read = (turn, reader);
                 reads.read(&content, kind)
             });
             let failed = || Problem::Failed("Aere couldn't read that.".to_owned());
@@ -783,6 +816,8 @@ impl Core {
             reads: self.folders_of(me, project),
             wrongs: self.shelf.wrongs.clone(),
         };
+        let turn = self.shelf.turn_of(by.maker.chat).await;
+        let turn = turn.map_err(for_agent)?;
         if matches!(call, Call::ListArtifacts { .. } | Call::ReadArtifact { .. }) {
             let looked = self.on_shelf(move |all| look(all, &by, call)).await;
             return Ok(match looked.map_err(for_agent)? {
@@ -810,7 +845,8 @@ impl Core {
         };
         let files = match content.zip(kind) {
             Some((content, kind)) => {
-                let files = self.handed_over(&by.reads, content, kind).await;
+                let files = self.handed_over(&by.reads, content, kind, turn.clone());
+                let files = files.await;
                 Some(files.map_err(for_agent)?)
             }
             None => None,
@@ -1229,7 +1265,7 @@ impl Core {
                 Some(png.map_err(for_person)?)
             }
             Some(what) => {
-                let _one_at_a_time = self.shelf.drawing.lock().await;
+                let _one_at_a_time = self.shelf.saving.lock().await;
                 Some(self.draw_artifact(&artifact, version, what).await?)
             }
             None => None,
@@ -1429,6 +1465,10 @@ impl Core {
                 .await;
             return Err(err);
         }
+        let there = sent.clone();
+        if let Err(why) = self.on_shelf(move |all| all.got_there(&there)).await {
+            tracing::warn!(%why, "comments may be sent again");
+        }
         self.artifact_changed(&project, artifact.id, None);
         let core = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -1505,8 +1545,11 @@ async fn answered(mut news: broadcast::Receiver<BusMsg>, id: &ThreadId, text: &s
             Event::QueueUpdated { thread_id, queue } if thread_id == id && turn.is_none() => {
                 let was_there = waits_in_line;
                 waits_in_line = queue.iter().any(|message| message.text == text);
-                left_the_line =
-                    (was_there && !waits_in_line).then(|| tokio::time::Instant::now() + BETWEEN);
+                if waits_in_line {
+                    left_the_line = None;
+                } else if was_there {
+                    left_the_line = Some(tokio::time::Instant::now() + BETWEEN);
+                }
             }
             Event::TurnUpdated { turn: ended }
                 if turn.as_ref() == Some(&ended.id) && ended.status != TurnStatus::Running =>

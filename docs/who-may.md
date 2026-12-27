@@ -293,12 +293,12 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_open` | no | browser | |
 | `page_open_file` | no | browser | |
 | `page_list` | no | browser | |
-| `page_navigate` | no | browser | |
+| `page_navigate` | no | browser | Elsewhere: an artifact's always |
 | `page_input` | no | browser | Elsewhere: a view's always |
 | `page_resize` | no | browser | The same |
 | `page_selection` | no | browser | The same |
-| `page_close` | no | browser | |
-| `page_zoom` | no | browser | |
+| `page_close` | no | browser | Elsewhere: an artifact's always |
+| `page_zoom` | no | browser | Elsewhere: an artifact's always |
 | `page_emulate` | no | browser | |
 | `page_clear_data` | no | browser | |
 | `page_capture` | no | browser | |
