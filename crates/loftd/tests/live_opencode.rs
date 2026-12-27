@@ -279,7 +279,7 @@ async fn live_opencode_turn_approval_interrupt_mcp_resume() {
         "cancelled command must not run"
     );
 
-    // 3. The Agentloft MCP server is attached: list threads (auto-approved).
+    // 3. The Agentloft MCP server is attached: list threads (the person is asked: OpenCode can't be told beforehand).
     let asked = turn(&client, &mut rx, &mut model, "Call the agentloft MCP tool list_threads and tell me how many threads it returned, as a single number.", OnApproval::Allow).await;
     let mcp = agentloft_calls(&model);
     println!(
@@ -293,10 +293,6 @@ async fn live_opencode_turn_approval_interrupt_mcp_resume() {
     );
     // This test's daemon has exactly one thread.
     assert!(last_text(&model).contains('1'), "{}", last_text(&model));
-    assert!(
-        !asked.iter().any(|t| t.contains("agentloft")),
-        "agentloft tools are pre-approved: {asked:?}"
-    );
 
     // 4. Restart the daemon; the next turn resumes the same ACP session.
     let thread_id = model.thread.id.clone();

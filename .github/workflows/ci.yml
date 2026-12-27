@@ -66,7 +66,7 @@ jobs:
           cargo test -p 'aere-*' --locked --quiet --release
           cargo test -p 'aere-*' --locked --quiet -- --test-threads=1
           for run in $(seq 25); do
-            cargo test -p 'aere-*' --locked --quiet > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
+            cargo test -p 'aere-*' --locked --quiet --release > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
             cargo test -p loftd --locked --test no_network --test who_may --quiet > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
           done
 

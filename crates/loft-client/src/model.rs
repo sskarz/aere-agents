@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Client-side mirrors of daemon projections. Pure data; the UI wraps these in
 //! GPUI entities.
 
@@ -282,11 +283,37 @@ impl ThreadModel {
             .filter(|r| r.status == RequestStatus::Open)
     }
 
+    /// The open request, when it is the only one: a key press that names none
+    /// can be for no other.
+    pub fn only_open_request(&self) -> Option<&RuntimeRequest> {
+        let mut open = self.open_requests();
+        let one = open.next()?;
+        open.next().is_none().then_some(one)
+    }
+
+    /// The request a shortcut's `decision` answers: the only one open, when
+    /// its card is on the screen and offers that.
+    pub fn request_for_key(
+        &self,
+        on_screen: &std::collections::HashSet<loft_protocol::RequestId>,
+        decision: loft_protocol::DecisionKind,
+    ) -> Option<&RuntimeRequest> {
+        self.only_open_request()
+            .filter(|req| on_screen.contains(&req.id) && req.options.contains(&decision))
+    }
+
+    /// An agent can ask more than once about one step.
+    pub fn open_requests_of(&self, item: &ItemId) -> impl Iterator<Item = &RuntimeRequest> {
+        self.open_requests()
+            .filter(move |r| r.item_id.as_ref() == Some(item))
+    }
+
+    /// The item's open request, else its last one.
     pub fn request_for_item(&self, item: &ItemId) -> Option<&RuntimeRequest> {
         self.requests
             .iter()
             .filter(|r| r.item_id.as_ref() == Some(item))
-            .max_by_key(|r| r.opened_at_ms)
+            .max_by_key(|r| (r.status == RequestStatus::Open, r.opened_at_ms))
     }
 
     pub fn last_turn(&self) -> Option<&Turn> {
@@ -375,6 +402,72 @@ mod tests {
         assert_eq!(m.items[1].id, id);
         assert!(matches!(&m.items[1].body, ItemBody::AssistantMessage { text } if text == "now"));
         assert_eq!(m.first_ordinal(), Some(3));
+    }
+
+    #[test]
+    fn requests_about_one_step_are_all_seen() {
+        let (mut m, id) = model_with_item("");
+        let ask = |at, status| RuntimeRequest {
+            id: RequestId::new(),
+            thread_id: ThreadId::new(),
+            turn_id: None,
+            item_id: Some(id.clone()),
+            kind: RequestKind::ToolApproval,
+            title: String::new(),
+            detail: Default::default(),
+            options: vec![],
+            status,
+            decision: None,
+            opened_at_ms: at,
+            reply: None,
+        };
+        m.requests = vec![
+            ask(1, RequestStatus::Open),
+            ask(2, RequestStatus::Open),
+            ask(3, RequestStatus::Resolved),
+        ];
+        assert_eq!(m.open_requests_of(&id).count(), 2);
+        assert_eq!(m.open_requests_of(&ItemId::new()).count(), 0);
+        assert_eq!(m.request_for_item(&id).unwrap().opened_at_ms, 2);
+        assert!(m.only_open_request().is_none());
+        m.requests[1].status = RequestStatus::Expired;
+        assert_eq!(m.only_open_request().unwrap().opened_at_ms, 1);
+        assert_eq!(m.request_for_item(&id).unwrap().opened_at_ms, 1);
+        m.requests[0].status = RequestStatus::Resolved;
+        assert!(m.only_open_request().is_none());
+        assert_eq!(m.request_for_item(&id).unwrap().opened_at_ms, 3);
+    }
+
+    #[test]
+    fn a_shortcut_answers_the_only_request_and_only_on_the_screen() {
+        let (mut m, _) = model_with_item("");
+        let ask = |id: &RequestId| RuntimeRequest {
+            id: id.clone(),
+            thread_id: ThreadId::new(),
+            turn_id: None,
+            item_id: None,
+            kind: RequestKind::ToolApproval,
+            title: String::new(),
+            detail: Default::default(),
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: RequestStatus::Open,
+            decision: None,
+            opened_at_ms: 0,
+            reply: None,
+        };
+        let (one, two) = (RequestId::new(), RequestId::new());
+        let once = DecisionKind::AllowOnce;
+        let mut on_screen = std::collections::HashSet::from([two.clone()]);
+        m.requests = vec![ask(&one)];
+        assert!(m.request_for_key(&on_screen, once).is_none());
+        on_screen.insert(one.clone());
+        assert_eq!(m.request_for_key(&on_screen, once).unwrap().id, one);
+        // Not offered.
+        let always = DecisionKind::AllowSession;
+        assert!(m.request_for_key(&on_screen, always).is_none());
+        // Two open: which one is meant?
+        m.requests.push(ask(&two));
+        assert!(m.request_for_key(&on_screen, once).is_none());
     }
 
     fn delta(m: &ThreadModel, id: &ItemId, offset: usize, text: &str) -> Delta {

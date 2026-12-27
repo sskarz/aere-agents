@@ -626,13 +626,8 @@ impl Harness for AcpHarness {
         translator.auth_hint = self.auth_hint.map(str::to_owned);
         translator.effort = cfg.effort.clone();
         translator.env = cfg.env.clone();
-        // `mcp__agentloft` in allowed_tools → auto-approve that server's tools.
-        translator.auto_allow_mcp = cfg
-            .allowed_tools
-            .iter()
-            .filter_map(|t| t.strip_prefix("mcp__"))
-            .map(|s| s.split("__").next().unwrap_or(s).to_owned())
-            .collect();
+        // `cfg.allowed_tools` has no counterpart in ACP: these agents ask about
+        // our own tools as about any other, and remember an "always" themselves.
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         let agent = self.id.clone();
@@ -1348,6 +1343,82 @@ read l
         assert_eq!(seen, (2, 2));
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The agent as the engine starts it, with our own tools allowed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_question_of_a_running_agent_reaches_the_person() {
+        use serde_json::json;
+        let titles = [
+            "mcp__agentloft__list_threads",
+            "agentloft_read_thread",
+            "touch x",
+        ];
+        for harness in [
+            AcpHarness::opencode(),
+            AcpHarness::antigravity(),
+            AcpHarness::kiro(),
+        ] {
+            let dir = loft_config::private_temp_dir(&format!(
+                "agentloft-acp-asks-{}-{}",
+                harness.id,
+                std::process::id()
+            ))
+            .unwrap();
+            let log = dir.join("answers.jsonl");
+            let _ = std::fs::remove_file(&log);
+            let requests: Vec<String> = titles
+                .iter()
+                .enumerate()
+                .map(|(i, title)| {
+                    json!({"jsonrpc": "2.0", "id": i, "method": "session/request_permission",
+                        "params": {"sessionId": "S",
+                            "toolCall": {"toolCallId": title, "name": title, "title": title, "kind": "other"},
+                            "options": [{"optionId": "yes", "kind": "allow_once", "name": "Yes"},
+                                        {"optionId": "no", "kind": "reject_once", "name": "No"}]}})
+                    .to_string()
+                })
+                .collect();
+            let opened = json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "S",
+                "models": {"currentModelId": "m", "availableModels": [{"modelId": "m", "name": "M"}]}}});
+            let script = loft_harness::fake::stand_in(
+                &[
+                    (
+                        r#""initialize""#,
+                        &[r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_owned()],
+                    ),
+                    (r#""session/new""#, &[opened.to_string()]),
+                    (r#""session/prompt""#, &requests),
+                ],
+                (r#""outcome""#, titles.len()),
+                &log,
+                r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
+            );
+            let binary = dir.join(&harness.binary_name);
+            loft_config::write_program(&binary, script).unwrap();
+            let mut config = cfg(Vec::new());
+            config.cwd = dir.clone();
+            config.binary = Some(binary);
+            config.allowed_tools = vec!["mcp__agentloft".into()];
+            config.mcp_servers = vec![loft_harness::McpServer {
+                name: "agentloft".into(),
+                command: "/bin/agentloftd".into(),
+                args: vec!["mcp".into()],
+                env: vec![],
+            }];
+            let mut session = harness.open_session(config).unwrap();
+            let asked = loft_harness::fake::deny_all(&mut session).await;
+            assert_eq!(asked.len(), titles.len(), "{}: {asked:?}", harness.id);
+            let answers = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(answers.lines().count(), titles.len(), "{answers}");
+            for answer in answers.lines() {
+                let answer: serde_json::Value = serde_json::from_str(answer).unwrap();
+                assert_eq!(answer["result"]["outcome"]["optionId"], "no");
+            }
+            let _ = session.commands.send(SessionCommand::Shutdown);
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[cfg(unix)]
