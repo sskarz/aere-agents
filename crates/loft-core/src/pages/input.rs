@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! An agent's mouse and keyboard: real input over DevTools
 //! (`Input.dispatchMouseEvent`, `dispatchKeyEvent`, `insertText`), which
 //! pages see as trusted, human-like in its timing when `[browser]
@@ -9,8 +10,9 @@
 //! another scale.
 
 use super::automation::{Agent, In};
+use super::holds::User;
 use super::human::{self, InputState, Point};
-use super::keys;
+use super::{keys, lock};
 use loft_page_script::{BrowserError, SCRIPT_TIMEOUT};
 use loft_protocol::page_modifiers::{ALT, CONTROL, META, SHIFT};
 use serde_json::{Value, json};
@@ -280,6 +282,19 @@ pub(super) struct Input<'a> {
     modifiers: u8,
     /// The viewport's size, once asked for (`None` inside: unknown).
     viewport: Option<Option<(f64, f64)>>,
+    /// A paste has the clipboard in hand ([`Input::paste`]).
+    pasting: bool,
+}
+
+/// What is on the browser's clipboard for an agent that is about to use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clipboard {
+    /// Its own text, or none.
+    Own,
+    /// Nothing any more.
+    Emptied,
+    /// Perhaps what somebody else copied.
+    Others,
 }
 
 impl<'a> Input<'a> {
@@ -290,11 +305,62 @@ impl<'a> Input<'a> {
             keys: Vec::new(),
             modifiers: 0,
             viewport: None,
+            pasting: false,
         }
     }
 
     pub fn human(&self) -> bool {
         self.agent.options.human_input
+    }
+
+    /// Before a key goes to the page: every one, as the page may move the
+    /// focus after any.
+    async fn typing(&self) -> Result<(), BrowserError> {
+        self.agent.may_type().await?;
+        if self.pasting {
+            return Ok(());
+        }
+        let mine = self.mine();
+        if lock(&self.agent.browser.copied).is_of(&mine) {
+            return Ok(());
+        }
+        self.take_clipboard().await.map(drop)
+    }
+
+    fn mine(&self) -> User {
+        User::Agent(lock(&self.agent.page.state).info.thread_id.clone())
+    }
+
+    /// What the person, or another thread's agent, copied in this browser
+    /// is not this agent's to paste: before it copies, pastes or clicks (on
+    /// what may do either), the clipboard is emptied unless what is there
+    /// is surely its own.
+    async fn take_clipboard(&self) -> Result<Clipboard, BrowserError> {
+        if self.agent.options.gate.is_none() {
+            return Ok(Clipboard::Own);
+        }
+        let mine = self.mine();
+        let copied = &self.agent.browser.copied;
+        let own = || {
+            let mut copied = lock(copied);
+            copied.used_by(mine.clone());
+            let own = copied.is_surely_of(&mine);
+            if own {
+                copied.now_of(mine.clone());
+            }
+            own
+        };
+        if own() {
+            return Ok(Clipboard::Own);
+        }
+        // Not in the middle of another agent's paste.
+        let _clipboard = self.agent.browser.clipboard.lock().await;
+        match self.put_on_clipboard("", None).await {
+            Ok(()) => Ok(Clipboard::Emptied),
+            Err(err @ (BrowserError::DialogOpen(_) | BrowserError::Closed)) => Err(err),
+            // Not every page may write it. It stays whose it was.
+            Err(_) => Ok(Clipboard::Others),
+        }
     }
 
     async fn send(&self, method: &str, params: Value, what: &str) -> Result<Value, BrowserError> {
@@ -421,6 +487,8 @@ impl<'a> Input<'a> {
             Self::wait_since(arrived, settle).await;
         }
         let at = self.state.pointer.unwrap_or(Point::new(0.0, 0.0));
+        self.agent.may_press(at).await?;
+        self.take_clipboard().await?;
         self.state.buttons |= button_bit(button);
         let params = json!({
             "type": "mousePressed",
@@ -431,13 +499,22 @@ impl<'a> Input<'a> {
             "clickCount": count.max(1),
             "modifiers": self.modifiers,
         });
-        self.send(
-            "Input.dispatchMouseEvent",
-            params,
-            "pressing the mouse button",
-        )
-        .await
-        .map(drop)
+        // For the length of a picture the page is drawn at another scale, and
+        // until it is drawn again the browser takes from that where frames of
+        // other processes are: the press would land elsewhere.
+        let _shaping = self.agent.page.shaping.lock().await;
+        if lock(&self.agent.driver.frames).attached() > 0 {
+            self.frames_drawn(2).await?;
+        }
+        self.agent
+            .send(
+                "Input.dispatchMouseEvent",
+                params,
+                SCRIPT_TIMEOUT,
+                "pressing the mouse button",
+            )
+            .await
+            .map(drop)
     }
 
     /// Release `button` where the pointer is.
@@ -525,6 +602,9 @@ impl<'a> Input<'a> {
         at: Point,
         data: &Value,
     ) -> Result<(), BrowserError> {
+        if kind == "dragEnter" {
+            self.agent.may_press(at).await?;
+        }
         let params = json!({
             "type": kind,
             "x": at.x,
@@ -559,6 +639,7 @@ impl<'a> Input<'a> {
     }
 
     async fn key_down(&mut self, key: &KeyDef) -> Result<(), BrowserError> {
+        self.typing().await?;
         if key.modifier != 0 {
             self.modifiers |= key.modifier;
             self.keys.push(key.clone());
@@ -585,6 +666,21 @@ impl<'a> Input<'a> {
                 .then(|| keys::mac_command(&key.key, self.modifiers))
                 .flatten()
         });
+        let copies = command
+            .filter(|c| matches!(*c, "copy" | "cut" | "paste"))
+            .or_else(|| keys::field_command(&key.key, self.modifiers));
+        if let Some(copies) = copies
+            && !self.pasting
+        {
+            let clipboard = self.take_clipboard().await?;
+            if copies == "paste" && clipboard != Clipboard::Own {
+                return Err(BrowserError::Blocked(
+                    "the clipboard may have held what somebody else copied, so it wasn't pasted. \
+                     Use browser_paste with the text instead"
+                        .into(),
+                ));
+            }
+        }
         if let Some(command) = command {
             params["commands"] = json!([command]);
         }
@@ -619,6 +715,7 @@ impl<'a> Input<'a> {
     /// Text put in at once, as a paste or an input method does (replacing
     /// any selection).
     pub async fn insert_text(&self, text: &str) -> Result<(), BrowserError> {
+        self.typing().await?;
         self.send(
             "Input.insertText",
             json!({ "text": text }),
@@ -638,9 +735,16 @@ impl<'a> Input<'a> {
     /// agent from being so. Errors don't count (a load in between), except
     /// a dialog the key opened.
     pub async fn settle(&self) -> Result<(), BrowserError> {
+        self.frames_drawn(1).await
+    }
+
+    /// Wait for the page's next `count` frames and the task after them (at
+    /// most [`SETTLE_LATE`]). When a second one begins, the first is drawn.
+    async fn frames_drawn(&self, count: u32) -> Result<(), BrowserError> {
         let body = format!(
             "await new Promise((done) => {{\n  const late = setTimeout(done, {});\n  \
-             requestAnimationFrame(() => setTimeout(() => {{ clearTimeout(late); done(); }}));\n}});",
+             const next = (left) => requestAnimationFrame(() => left > 1 ? next(left - 1) : \
+             setTimeout(() => {{ clearTimeout(late); done(); }}));\n  next({count});\n}});",
             SETTLE_LATE.as_millis()
         );
         match self
@@ -675,8 +779,9 @@ impl<'a> Input<'a> {
                 SCRIPT_TIMEOUT,
                 "putting the text on the browser's clipboard",
             )
-            .await
-            .map(drop)
+            .await?;
+        lock(&self.agent.browser.copied).now_of(self.mine());
+        Ok(())
     }
 
     /// A real paste of `text` (and `html`, for editors that take
@@ -690,6 +795,8 @@ impl<'a> Input<'a> {
     /// `Ok(false)` when the browser's clipboard couldn't be written (the
     /// caller then puts the text in as typed input).
     pub async fn paste(&mut self, text: &str, html: Option<&str>) -> Result<bool, BrowserError> {
+        // Asked before the clipboard is in hand, which others wait for.
+        self.agent.may_type().await?;
         let browser = self.agent.browser.clone();
         let _clipboard = browser.clipboard.lock().await;
         match self.put_on_clipboard(text, html).await {
@@ -700,9 +807,12 @@ impl<'a> Input<'a> {
                 return Ok(false);
             }
         }
+        self.pasting = true;
         let pasted = self.press("ControlOrMeta+v").await;
+        self.pasting = false;
         // What was pasted isn't left for later pastes, nor for pages that
         // may read the clipboard.
+        let _letting_go = self.agent.letting_go();
         let _ = self.put_on_clipboard("", None).await;
         pasted?;
         Ok(true)
@@ -828,6 +938,8 @@ impl<'a> Input<'a> {
     /// Let go of every key and button still held (after a failure), errors
     /// ignored.
     pub async fn reset(&mut self) {
+        // Also when the tab is on its way elsewhere: it may not get there.
+        let _letting_go = self.agent.letting_go();
         while let Some(key) = self.keys.last().cloned() {
             // `key_up` lets go of it here even when the page doesn't hear.
             let _ = self.key_up(&key).await;

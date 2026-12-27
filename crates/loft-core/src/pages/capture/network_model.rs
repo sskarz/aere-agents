@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Captured network exchanges as an agent gets them, the limits on their
 //! bodies, and the redaction of a whole capture.
 //!
@@ -85,6 +86,8 @@ pub(super) enum Omitted {
     Unavailable,
     UnsupportedEncoding,
     Unredactable,
+    /// From a site the agent may not use.
+    NotAllowed,
 }
 
 impl Omitted {
@@ -97,13 +100,14 @@ impl Omitted {
             Omitted::BudgetUsed => "the capture's 25 MB for bodies was used up",
             Omitted::Unavailable => "the browser no longer had it",
             Omitted::UnsupportedEncoding => "its content-encoding can't be decoded",
+            Omitted::NotAllowed => "not returned, nor are the headers: you may not use that site",
             Omitted::Unredactable => "it couldn't be parsed to check it for credentials",
         }
     }
 
     /// Kept out by a limit or a failure (counted), rather than by its kind.
     fn truncates(self) -> bool {
-        self != Omitted::NotReturned
+        !matches!(self, Omitted::NotReturned | Omitted::NotAllowed)
     }
 }
 

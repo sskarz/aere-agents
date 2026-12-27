@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Scripts against a fake `Tabs`: no browser.
 
 use super::*;
@@ -11,6 +12,9 @@ struct Fake {
     calls: Mutex<Vec<(String, Value)>>,
     url: Mutex<Option<String>>,
     closed: Mutex<bool>,
+    /// Since when the person is asked something, and how long before.
+    asking: Mutex<Option<Instant>>,
+    waited: Mutex<Duration>,
 }
 
 impl Fake {
@@ -56,6 +60,7 @@ impl Fake {
                 _ => json!({"count": 1, "refs": [7], "elements": ["button \"Go\""]}),
             },
             "handoff" => json!({"done": true}),
+            "hover" => json!({"hovered": command["ref_id"]}),
             "tabs" if command["op"] == "close" => {
                 *self.closed.lock().unwrap() = true;
                 json!({"closed": ["t1"]})
@@ -83,6 +88,13 @@ impl Tabs for Fake {
             if wire["action"] == "handoff" {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
+            // Asks the person first.
+            if wire["action"] == "hover" {
+                *self.asking.lock().unwrap() = Some(Instant::now());
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                *self.waited.lock().unwrap() +=
+                    self.asking.lock().unwrap().take().unwrap().elapsed();
+            }
             self.answer(&wire)
         })
     }
@@ -92,6 +104,11 @@ impl Tabs for Fake {
             url: self.url(),
             title: "T".into(),
         })
+    }
+
+    fn waited(&self) -> Duration {
+        let asking = self.asking.lock().unwrap().map(|since| since.elapsed());
+        *self.waited.lock().unwrap() + asking.unwrap_or_default()
     }
 }
 
@@ -544,6 +561,32 @@ async fn handoffs_pause_the_clock() {
     assert_eq!(
         fake.calls()[0].1,
         json!({"action": "handoff", "reason": "Sign in please"})
+    );
+}
+
+#[tokio::test]
+async fn the_clock_stands_still_while_the_person_is_asked() {
+    let asks = |code| Script {
+        timeout: Duration::from_secs(4),
+        ..script(code)
+    };
+    let (first, second) = (Fake::default(), Fake::default());
+    let (answered, went_on) = tokio::join!(
+        run(asks("await page.hover('#go'); return 1"), &first),
+        // Only while they are: what comes after counts again.
+        run(
+            asks(
+                "await page.hover('#go'); await new Promise((r) => setTimeout(r, 60000)); return 1"
+            ),
+            &second
+        ),
+    );
+    assert!(!answered.is_error, "{}", answered.text);
+    assert!(went_on.is_error, "{}", went_on.text);
+    assert!(
+        went_on.text.contains("timed out after 4000 ms"),
+        "{}",
+        went_on.text
     );
 }
 

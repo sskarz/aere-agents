@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `browser_demonstrate` (ADR-0017 §9): what a person shows an agent in a
 //! tab, written down as steps the agent can repeat with its own tools.
 //!
@@ -100,6 +101,10 @@ enum Step {
     Navigation {
         url: String,
     },
+    /// What was done on a site the agent may not use: only which.
+    Elsewhere {
+        origin: String,
+    },
 }
 
 impl Step {
@@ -192,6 +197,9 @@ impl Step {
             }
             Step::Press { key } => json!({ "kind": "press", "key": key }),
             Step::Navigation { url } => json!({ "kind": "navigation", "url": url }),
+            Step::Elsewhere { origin } => {
+                json!({ "kind": "elsewhere", "origin": origin, "redacted": true })
+            }
         }
     }
 
@@ -220,6 +228,9 @@ impl Step {
             }
             Step::Press { key } => format!("Pressed {key}"),
             Step::Navigation { url } => format!("Went to {url}"),
+            Step::Elsewhere { origin } => {
+                format!("Used {origin} (not recorded: you may not use that site)")
+            }
         }
     }
 }
@@ -365,6 +376,16 @@ impl Recording {
         .unwrap_or(true)
     }
 
+    fn elsewhere(&self, origin: String) {
+        self.edit(|steps| {
+            let known =
+                matches!(steps.last(), Some(Step::Elsewhere { origin: last }) if *last == origin);
+            if !known && steps.len() < MAX_STEPS {
+                steps.push(Step::Elsewhere { origin });
+            }
+        });
+    }
+
     fn navigated(&self, url: &str) {
         self.edit(|steps| {
             if matches!(steps.last(), Some(Step::Navigation { url: last }) if last == url) {
@@ -385,6 +406,13 @@ impl Browser {
         let Some(recording) = self.recording(&page.id) else {
             return;
         };
+        let url = lock(&page.state).info.url.clone();
+        if self.is_off_limits(page, &url) {
+            if super::acts(input) {
+                recording.elsewhere(super::agents::origin_of(&url));
+            }
+            return;
+        }
         match input {
             PageInput::Mouse {
                 action: PageMouse::Down,
@@ -448,7 +476,17 @@ impl Browser {
         if url.is_empty() || url == "about:blank" || url.starts_with("chrome-error:") {
             return;
         }
-        recording.navigated(url);
+        if self.is_off_limits(page, url) {
+            recording.elsewhere(super::agents::origin_of(url));
+        } else {
+            recording.navigated(url);
+        }
+    }
+
+    fn is_off_limits(&self, page: &Page, url: &str) -> bool {
+        self.drivers
+            .get(&page.id)
+            .is_some_and(|d| d.tab.hold.is_off_limits(url))
     }
 
     /// The element at a point (`Some`), or the one with focus (`None`).

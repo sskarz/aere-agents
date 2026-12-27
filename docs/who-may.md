@@ -25,7 +25,7 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 - **yes**: allowed; it touches no thread, or only what the note says.
 - **own**: for its own thread only.
 - **started**: for threads it started only.
-- **project**: for threads of its project, those it started or was started from, and those the person named to it with @ in a message of their own. Chats without a project share nothing.
+- **project**: for threads of its project, those it started or was started from, and those the person named to it with @ in a message of their own. Chats without a project read nothing of each other.
 - **asks**: the person is asked in the agent's thread first, and shown what they say yes to (of a long prompt, its beginning and how long it is). In full access they aren't, except for a secret.
 - **asks unless started**: the same for a thread of its project; one it started is stopped at once.
 
@@ -36,7 +36,9 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - At most eight threads it started run at once, those it writes to again among them.
 - A phone of the person's plugged in to this computer is asked about, below full access. A yes holds for the session.
 - What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most.
+- A web site is asked about before its browser uses it, below full access. A yes holds until the turn ends or until the engine stops, as the person chooses, for that thread only (ADR-0017 §11).
 - The browser it drives doesn't reach the engine's own web page at its port or names. When web access is turned on or changed, that browser starts again and its tabs close.
+- Each project has a browser of its own, so its agents don't have the sign-ins the person made in another project's. All chats without a project share one.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 
@@ -48,10 +50,10 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - **A program that runs as the person, outside any sandbox, can read the person's files.** That includes `run/app.key`, and with it the program can do whatever the app can. It can also read what other programs of the person's were started with, an agent's key among it, where the system shows that. An agent in full access is such a program, and so is any command the person allows outside a sandbox. Several agents' own tools also read files outside the project without asking; what keeps such an agent from using what it read is that it can't start a program that connects without its mode allowing that, or the person.
 - **A mode is as strict as the agent's own program makes it.** Aere Agents tells the program which mode it runs in and answers what it asks; it doesn't stand between the program and the computer.
 - An agent's program holds its key and can hand it on, or print it. Whoever has it is that agent until the session ends, another agent included.
-- What was asked for while the session ran may still finish after it: a script in the browser, a thread it started.
+- What was asked for while the session ran may still finish after it: a script in the browser (on sites the person allows that thread, also later), a thread it started.
 - The person's account on this computer, and its administrator, can look into the engine's memory.
 - How many connections an agent's programs hold open isn't limited, only what runs on them.
-- Simulators, phones and the browser's sign-ins belong to the computer, not to a thread. An agent that uses them sees what another left there. A simulator or a phone may also reach what this computer serves, the engine's web page among it when that is turned on; it still has to pair there.
+- Simulators and phones belong to the computer, a browser's sign-ins to its project, not to a thread. An agent that uses them sees what another left there. A simulator or a phone may also reach what this computer serves, the engine's web page among it when that is turned on; it still has to pair there.
 
 ## A new request
 
@@ -180,7 +182,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
-| `browser_call` | own | no | All of an agent's browser tools |
+| `browser_call` | own | no | All of an agent's browser tools. Each site is asked about, below full access |
 | `page_open` | no | browser | |
 | `page_open_file` | no | browser | |
 | `page_list` | no | browser | |

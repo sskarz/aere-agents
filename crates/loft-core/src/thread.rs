@@ -23,11 +23,12 @@ pub(crate) type Reply = oneshot::Sender<CoreResult<Response>>;
 pub(crate) enum ThreadCmd {
     /// The agent asks to do something that deletes or lasts beyond its
     /// turn (`Core::ask_agent`): ask the person; `decided` gets their
-    /// answer (dropped unanswered if the turn ends first).
+    /// answer, one of `options` (dropped unanswered if the turn ends first).
     AskAgent {
         title: String,
         reason: String,
-        decided: oneshot::Sender<bool>,
+        options: Vec<DecisionKind>,
+        decided: oneshot::Sender<DecisionKind>,
     },
     SendMessage {
         text: String,
@@ -299,7 +300,7 @@ struct ThreadActor {
     /// What the agent asked to do through Agentloft's own tools, by the
     /// key its request is filed under in `requests`: who waits for the
     /// answer.
-    agent_asked: HashMap<String, oneshot::Sender<bool>>,
+    agent_asked: HashMap<String, oneshot::Sender<DecisionKind>>,
     /// Pending out-of-band secret requests (`request_secret` MCP tool), by
     /// their key in `requests`.
     secret_asked: HashMap<
@@ -407,9 +408,10 @@ impl ThreadActor {
             ThreadCmd::AskAgent {
                 title,
                 reason,
+                options,
                 decided,
             } => {
-                if let Err(err) = self.ask_agent(title, reason, decided) {
+                if let Err(err) = self.ask_agent(title, reason, options, decided) {
                     tracing::warn!(?err, "ask about an agent's action");
                 }
             }
@@ -628,10 +630,13 @@ impl ThreadActor {
                 let res = self.save_thread().map(|_| Response::Ok);
                 if res.is_err() {
                     self.thread.permission_mode = previous;
-                } else if restart {
-                    self.restart_session = true;
-                } else if matches && let Some(s) = &self.session {
-                    let _ = s.commands.send(SessionCommand::SetPermissionMode(mode));
+                } else {
+                    self.core.sites_narrowed(&self.thread.id);
+                    if restart {
+                        self.restart_session = true;
+                    } else if matches && let Some(s) = &self.session {
+                        let _ = s.commands.send(SessionCommand::SetPermissionMode(mode));
+                    }
                 }
                 let _ = reply.send(res);
             }
@@ -1294,6 +1299,7 @@ impl ThreadActor {
         }
         self.thread.suggestion = None;
         self.suggest_after = None;
+        self.core.sites_turn_ended(&self.thread.id);
         let mut events = vec![Event::TurnStarted { turn: turn.clone() }];
         events.extend(handoff_item.map(|item| Event::ItemUpserted { item }));
         events.push(Event::ItemUpserted { item: user_item });
@@ -1428,7 +1434,8 @@ impl ThreadActor {
         &mut self,
         title: String,
         reason: String,
-        decided: oneshot::Sender<bool>,
+        options: Vec<DecisionKind>,
+        decided: oneshot::Sender<DecisionKind>,
     ) -> CoreResult<()> {
         let key = format!("agentloft-ask-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
@@ -1439,7 +1446,7 @@ impl ThreadActor {
             kind: RequestKind::ToolApproval,
             title: format!("Agentloft: {title}"),
             detail: serde_json::json!({ "decision_reason": reason }),
-            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            options,
             status: RequestStatus::Open,
             decision: None,
             opened_at_ms: now_ms(),
@@ -1980,11 +1987,7 @@ impl ThreadActor {
         }
         if let Some(decided) = self.agent_asked.remove(&native) {
             self.resolve_request(&native, Some(decision))?;
-            let allowed = matches!(
-                decision,
-                DecisionKind::AllowOnce | DecisionKind::AllowSession
-            );
-            let _ = decided.send(allowed);
+            let _ = decided.send(decision);
             return Ok(Response::Ok);
         }
         if self.secret_asked.contains_key(&native) {
@@ -2345,6 +2348,7 @@ impl ThreadActor {
                 };
                 self.thread.status = ThreadStatus::Running;
                 self.thread.updated_at_ms = now;
+                self.core.sites_turn_ended(&self.thread.id);
                 self.core.commit(vec![
                     Event::TurnStarted { turn: turn.clone() },
                     Event::ThreadUpdated {
@@ -2750,6 +2754,8 @@ impl ThreadActor {
         }
         self.dirty.retain(|id| keep.values().any(|k| k == id));
         self.items = keep;
+        // First, so that a store that fails can't leave the turn's yeses standing.
+        self.core.sites_turn_ended(&self.thread.id);
         events.extend(self.expire_requests()?);
         if let Some(error) = error.clone().filter(|_| status == TurnStatus::Failed) {
             let item = self.new_item(
