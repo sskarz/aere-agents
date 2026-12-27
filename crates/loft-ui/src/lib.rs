@@ -43,6 +43,7 @@ mod picks_up;
 mod pictures;
 mod plan_limits;
 mod press;
+mod project;
 mod project_icon;
 mod prompt_library;
 mod pull_request;

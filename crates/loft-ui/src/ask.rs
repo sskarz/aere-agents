@@ -17,8 +17,8 @@ use gpui_kit::{
     Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
-    DecisionKind, Item, ItemBody, ItemStatus, Question, QuestionAnswer, RequestKind, RequestReply,
-    RequestStatus, RuntimeRequest, SecretString, SecretTarget,
+    CardPress, DecisionKind, Item, ItemBody, ItemStatus, Question, QuestionAnswer, RequestKind,
+    RequestReply, RequestStatus, RuntimeRequest, SecretString, SecretTarget,
 };
 
 /// Claude's tool names for these (their tool calls get a record in the
@@ -44,7 +44,10 @@ pub(crate) fn is_record(item: &Item) -> bool {
 pub(crate) struct AskForm {
     pub(crate) request: RuntimeRequest,
     store: Entity<AppStore>,
-    agent: &'static str,
+    /// Who asks.
+    agent: SharedString,
+    /// The project whose coordinator's chat shows it, when it isn't the chat that asked.
+    on_card_of: Option<loft_protocol::ProjectId>,
     questions: Vec<Question>,
     /// The question on show.
     current: usize,
@@ -73,6 +76,9 @@ pub(crate) struct AskForm {
 impl AskForm {
     /// The key that sends the form, while this is the one request open.
     fn enter_hint(&self, cx: &App) -> String {
+        if self.on_card_of.is_some() {
+            return String::new();
+        }
         let store = self.store.read(cx);
         let thread = store.threads.get(&self.request.thread_id);
         let model = thread.and_then(|t| t.read(cx).model.as_ref());
@@ -87,11 +93,12 @@ impl AskForm {
     pub(crate) fn new(
         request: RuntimeRequest,
         store: Entity<AppStore>,
-        agent: &'static str,
+        agent: impl Into<SharedString>,
         takes_keys: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let agent = agent.into();
         let questions = request.questions();
         let mut subs = Vec::new();
         let other: Vec<Entity<InputState>> = questions
@@ -194,6 +201,7 @@ impl AskForm {
             request,
             store,
             agent,
+            on_card_of: None,
             current: 0,
             other,
             feedback,
@@ -203,6 +211,21 @@ impl AskForm {
             expanded: false,
             sent: false,
             _subs: subs,
+        }
+    }
+
+    /// A question that one of the project's threads asked, on its card in the coordinator's chat. It leaves the keys where they are.
+    pub(crate) fn on_card(
+        project: loft_protocol::ProjectId,
+        request: RuntimeRequest,
+        store: Entity<AppStore>,
+        thread: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            on_card_of: Some(project),
+            ..Self::new(request, store, thread, false, window, cx)
         }
     }
 
@@ -328,10 +351,41 @@ impl AskForm {
     ) {
         self.sent = true;
         let (thread_id, request_id) = (self.request.thread_id.clone(), self.request.id.clone());
-        self.store.update(cx, |s, cx| {
-            s.respond_with(thread_id, request_id, decision, reply, cx)
-        });
+        if let Some(project) = self.on_card_of.clone() {
+            let press = self.pressed(decision, cx);
+            let form = cx.weak_entity();
+            self.store.update(cx, |s, cx| {
+                s.press_card(project, thread_id, request_id, press, cx, move |cx| {
+                    // It wasn't taken: it can be answered again.
+                    _ = form.update(cx, |form, cx| {
+                        form.sent = false;
+                        cx.notify();
+                    });
+                })
+            });
+        } else {
+            self.store.update(cx, |s, cx| {
+                s.respond_with(thread_id, request_id, decision, reply, cx)
+            });
+        }
         cx.notify();
+    }
+
+    /// What the card's one question gets for an answer.
+    fn pressed(&self, decision: DecisionKind, cx: &App) -> CardPress {
+        if decision != DecisionKind::AllowOnce {
+            return CardPress::Skip;
+        }
+        if self.typed(0, cx).is_none() {
+            let mut picked = self.picked.first().cloned().unwrap_or_default();
+            picked.sort_unstable();
+            return CardPress::Choices { picked };
+        }
+        // Own words, after what was picked with them.
+        let answers = self.answers(cx).into_iter().flat_map(|a| a.answers);
+        CardPress::Words {
+            text: answers.collect::<Vec<_>>().join(", "),
+        }
     }
 
     fn submit_secret(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
@@ -454,12 +508,21 @@ impl AskForm {
                 .child(Icon::new(IconName::MessageCircleQuestionMark).xsmall()),
         );
         if count == 1 {
-            top = top.child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child(format!("{} has a question", self.agent)),
-            );
+            let who = div()
+                .id(SharedString::from(format!("ask-who-{id}")))
+                .min_w_0()
+                .text_xs()
+                .text_color(p.muted_foreground)
+                .child(format!("{} has a question", self.agent));
+            // On a card: from there to the thread that asks.
+            top = top.child(who.when(self.on_card_of.is_some(), |who| {
+                who.cursor_pointer()
+                    .hover(|d| d.text_color(p.foreground).underline())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let thread = this.request.thread_id.clone();
+                        (this.store).update(cx, |s, cx| s.select_thread(thread, cx));
+                    }))
+            }));
         } else {
             for (k, question) in self.questions.iter().enumerate() {
                 let active = k == ix;
@@ -565,9 +628,11 @@ impl AskForm {
             } else {
                 format!("{}", o + 1).into_any_element()
             };
+            let choice = h_flex().id(SharedString::from(format!("ask-opt-{id}-{ix}-{o}")));
+            #[cfg(all(test, feature = "test-support"))]
+            let choice = choice.debug_selector(move || format!("choice {o}"));
             options = options.child(
-                h_flex()
-                    .id(SharedString::from(format!("ask-opt-{id}-{ix}-{o}")))
+                choice
                     .gap_2p5()
                     .items_start()
                     .px_2()
@@ -662,7 +727,10 @@ impl AskForm {
             );
         }
         let primary = if ready || last {
-            Button::new(SharedString::from(format!("{id}-submit")))
+            let submit = Button::new(SharedString::from(format!("{id}-submit")));
+            #[cfg(all(test, feature = "test-support"))]
+            let submit = submit.debug_selector(|| "send answers".into());
+            submit
                 .label(format!("Submit{}", self.enter_hint(cx)))
                 .primary()
                 .small()

@@ -428,11 +428,11 @@ fn build(
             let mut keywords = vec![project.clone(), harness_name(&t.harness).to_owned()];
             keywords.extend(t.workspace.branch().map(str::to_owned));
             let id = t.id.clone();
-            let (title, harness) = (t.title.clone(), t.harness.clone());
+            let (title, harness) = (store.title_of(t), t.harness.clone());
             let (fork, branch) = (t.parent.is_some(), t.workspace.branch().is_some());
             Entry {
                 item: CommandItem::new()
-                    .label(format!("{} — {project}", t.title))
+                    .label(format!("{title} — {project}"))
                     .keywords(keywords)
                     .child(move |_, cx| thread_row(&title, &project, &harness, fork, branch, cx)),
                 run: Rc::new(move |v, _, cx| {
@@ -710,7 +710,7 @@ fn build(
             IconName::PanelRight,
             Some(Box::new(TogglePanel)),
             |v, _, cx| {
-                v.panel_open = !v.panel_open;
+                v.toggle_panel();
                 cx.notify();
             },
         ),

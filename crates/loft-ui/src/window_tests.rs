@@ -6,6 +6,9 @@
 //! A long chat opens and switches at once: only the rows on the screen are built, nothing is built twice, and nothing for a chat nobody sees.
 //! Counts, not times.
 
+#[path = "project/window_tests.rs"]
+mod project;
+
 use super::*;
 use crate::items::built;
 use crate::workspace::WorkspaceView;

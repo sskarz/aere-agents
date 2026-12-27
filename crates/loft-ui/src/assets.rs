@@ -30,6 +30,7 @@ gpui_kit::assets::icon_assets!(
         ZoomIn,
         ZoomOut,
         Archive,
+        MessagesSquare,
         Ban,
         Bot,
         Brain,
