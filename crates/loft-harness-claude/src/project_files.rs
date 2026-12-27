@@ -4,7 +4,7 @@
 //! folder is trusted first, with `-p` it doesn't.
 
 use loft_harness::Brought;
-use loft_harness::brought::{Finder, folders_up, parsed};
+use loft_harness::brought::{Finder, folders_up};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,14 +48,22 @@ pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
     let is_own = |dir: &Path| own.is_some() && dir.canonicalize().ok() == own;
     let mut finder = Finder::new(cwd);
     // Claude reads this one in every folder above, too.
-    for dir in folders_up(cwd, true) {
+    for dir in cwd.ancestors() {
         finder.settings(&dir.join(SERVERS), &[], &["mcpServers"]);
     }
-    let settings = cwd.join(".claude");
-    if !is_own(&settings) {
-        for name in ["settings.json", "settings.local.json"] {
-            let path = settings.join(name);
-            match parsed(&path) {
+    let main = finder.in_main_checkout();
+    let folders = folders_up(cwd);
+    // The one that isn't committed it also takes from the repository's root
+    // and from the main checkout of a linked worktree. For the root it takes
+    // any folder with a `.git`, so all of them are looked at.
+    let mut settings = vec![(cwd, "settings.json")];
+    let local = folders.iter().chain(&main);
+    settings.extend(local.map(|dir| (dir.as_path(), "settings.local.json")));
+    for (dir, name) in settings {
+        let dir = dir.join(".claude");
+        if !is_own(&dir) {
+            let path = dir.join(name);
+            match finder.parsed(&path) {
                 Some(mut value) => {
                     // A rule that asks or refuses allows nothing.
                     if let Some(rules) = value.pointer_mut("/permissions")
@@ -69,7 +77,7 @@ pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
             }
         }
     }
-    for dir in folders_up(cwd, false) {
+    for dir in folders.iter().chain(&main) {
         let dir = dir.join(".claude");
         if is_own(&dir) {
             continue;
@@ -168,6 +176,13 @@ mod tests {
             let path = self.path(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
+        }
+
+        /// Makes `repo` a linked worktree of `main`, beside it.
+        fn link_worktree(&self) {
+            let own = self.path("main/.git/worktrees/repo");
+            self.write("main/.git/worktrees/repo/commondir", "../..\n");
+            self.write("repo/.git", &format!("gitdir: {}\n", own.display()));
         }
 
         /// What is found, but for what stands above the repository: this
@@ -309,6 +324,73 @@ mod tests {
         // The rest of what is there doesn't.
         repo.write(".claude/agents/a.md", "---\nhooks: 1\n---\n");
         assert_eq!(above(), before + 1);
+    }
+
+    const HOOK: &str = r#"{"hooks": {"Stop": [1]}}"#;
+    const AGENT: &str = "---\nhooks: 1\n---\n";
+
+    #[test]
+    fn local_settings_of_the_repositorys_root_count_in_its_folders() {
+        let repo = Repo::new();
+        repo.write("repo/.claude/settings.json", HOOK);
+        assert!(repo.found().is_empty());
+        repo.write("repo/.mcp.json", SERVER);
+        repo.write("repo/.claude/settings.local.json", HOOK);
+        assert_eq!(
+            repo.found(),
+            [
+                "../.claude/settings.local.json Stop: [1]",
+                "../.mcp.json one: npx x"
+            ]
+        );
+        assert_eq!(repo.left_out(&[]), USER);
+        // So do those of any folder with a `.git`, for Claude.
+        repo.write("repo/app/in/README.md", "");
+        std::fs::create_dir(repo.path("repo/app/.git")).unwrap();
+        repo.write("repo/app/.claude/settings.local.json", HOOK);
+        let found = repo.found_in("repo/app/in");
+        assert_eq!(found.len(), 3, "{found:?}");
+        // From the root itself, once.
+        let from_root = [
+            ".claude/settings.json Stop: [1]",
+            ".claude/settings.local.json Stop: [1]",
+            ".mcp.json one: npx x",
+        ];
+        assert_eq!(repo.found_in("repo"), from_root);
+    }
+
+    #[test]
+    fn settings_of_the_main_checkout_count_in_a_linked_worktree() {
+        let repo = Repo::new();
+        let count = |cwd: &str| find(&repo.path(cwd), &repo.env).len();
+        let before = (count("repo"), count("repo/app"));
+        repo.write("main/.claude/settings.local.json", HOOK);
+        repo.write("main/.claude/agents/a.md", AGENT);
+        repo.write("main/.claude/skills/a/SKILL.md", AGENT);
+        assert_eq!((count("repo"), count("repo/app")), before);
+        repo.link_worktree();
+        let now = (count("repo"), count("repo/app"));
+        assert_eq!(now, (before.0 + 3, before.1 + 3));
+        assert_eq!(repo.left_out(&[]), USER);
+        // Not its other settings, nor the person's own.
+        repo.write("main/.claude/settings.json", HOOK);
+        assert_eq!(count("repo"), now.0);
+        let mut env = repo.env.clone();
+        let own = repo.path("main/.claude").to_string_lossy().into_owned();
+        env.insert("CLAUDE_CONFIG_DIR".into(), own);
+        assert_eq!(find(&repo.path("repo"), &env).len(), before.0);
+    }
+
+    #[test]
+    fn all_folders_count_without_a_repository() {
+        let repo = Repo::new();
+        std::fs::remove_file(repo.path("repo/.git")).unwrap();
+        let count = || find(&repo.path("repo/app"), &repo.env).len();
+        let before = count();
+        repo.write(".claude/agents/a.md", AGENT);
+        repo.write("repo/.claude/commands/a.md", AGENT);
+        repo.write("repo/.claude/settings.local.json", HOOK);
+        assert_eq!(count(), before + 3);
     }
 
     #[cfg(unix)]

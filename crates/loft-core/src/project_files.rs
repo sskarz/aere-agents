@@ -12,7 +12,7 @@ use crate::{Core, agent_env, harness_config, lock};
 use loft_harness::{Brought, Harness, ProjectFiles};
 use loft_protocol::{
     DecisionKind, HarnessId, PermissionMode, ProjectId, RequestId, RequestKind, RequestStatus,
-    RuntimeRequest, ThreadId, TurnId,
+    RuntimeRequest, ThreadId, ThreadStatus, TurnId,
 };
 use sha2::{Digest as _, Sha256};
 use std::path::Path;
@@ -64,6 +64,7 @@ impl Core {
     }
 
     /// What the project's files bring for an agent that starts in `cwd`.
+    /// Blocking.
     pub(crate) fn project_files(&self, harness: &dyn Harness, cwd: &Path) -> Vec<Brought> {
         let hcfg = harness_config(&self.config(), &harness.id());
         harness.project_files(cwd, &agent_env(&self.env(), &hcfg))
@@ -91,7 +92,8 @@ impl Core {
         let id = harness.id();
         // An agent with full access works here: it could run all of it.
         let full = here.any(|t| {
-            t.harness == id
+            t.status != ThreadStatus::Archived
+                && t.harness == id
                 && self.mode_or_default(&id, t.permission_mode) == PermissionMode::FullAccess
         });
         if full || project.is_some_and(|p| self.files_approved(&p, &id, &brought)) {
@@ -180,7 +182,7 @@ mod tests {
     use loft_harness::fake::FakeHarness;
     use loft_harness::{Capabilities, SessionConfig, SessionHandle};
     use loft_protocol::{
-        ErrorCode, ItemBody, Request, Response, SlashCommandInfo, Thread, ThreadStatus, TurnStatus,
+        ErrorCode, ItemBody, Request, Response, SlashCommandInfo, Thread, TurnStatus,
     };
     use loft_store::Store;
     use std::collections::HashMap;
@@ -196,6 +198,8 @@ mod tests {
         /// The second of two.
         other: bool,
         needs_them: bool,
+        /// The one thread that everything else here waits for.
+        busy: Option<std::thread::ThreadId>,
         fails: Arc<AtomicBool>,
         started: Arc<Mutex<Vec<ProjectFiles>>>,
     }
@@ -214,6 +218,7 @@ mod tests {
 
         fn project_files(&self, cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
             assert!(env.contains_key("OURS"), "not the agent's environment");
+            assert_ne!(self.busy, Some(std::thread::current().id()));
             let mut finder = Finder::new(cwd);
             finder.settings(&cwd.join("agent.json"), &["model"], &["servers"]);
             finder.found()
@@ -257,6 +262,7 @@ mod tests {
             let dir = loft_config::canonicalize(temp.path()).unwrap();
             let agent = Agent {
                 needs_them,
+                busy: Some(std::thread::current().id()),
                 ..Default::default()
             };
             let core = Self::core(&dir, &agent);
@@ -447,6 +453,52 @@ mod tests {
         assert_eq!(three.detail["project_files"][0][1], "serve three");
         assert_eq!(bench.ended(&sixth).await, (stopped, 2));
         assert!(bench.started().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_yes_on_another_machine_counts_in_that_chat_alone() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let done = TurnStatus::Completed;
+        let first = bench.start(&project).await;
+        let request = bench.asked(&first).await;
+        let yes = Request::RespondRequest {
+            thread_id: first.id.clone(),
+            request_id: request.id,
+            decision: DecisionKind::AllowOnce,
+            reply: None,
+        };
+        bench.core.handle_device(yes, &bench.dir).await.unwrap();
+        assert_eq!(bench.ended(&first).await, (done, 1));
+        assert_eq!(bench.commands(&project).await, "LeftOut");
+        // Its agent starts again without a question, another chat's doesn't.
+        bench.effort(&first, "low").await;
+        bench.send(&first).await;
+        assert_eq!(bench.ended(&first).await, (done, 1));
+        assert_eq!(bench.started(), [ProjectFiles::Allowed; 2]);
+        let second = bench.start(&project).await;
+        bench.answer(&second, DecisionKind::Deny).await;
+        assert_eq!(bench.ended(&second).await, (done, 1));
+        assert_eq!(bench.started(), [ProjectFiles::LeftOut]);
+    }
+
+    #[tokio::test]
+    async fn an_archived_chats_full_access_counts_no_more() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let thread = new_thread(&bench.core, &project).await;
+        bench.mode(&thread, PermissionMode::FullAccess).await;
+        assert_eq!(bench.commands(&project).await, "Allowed");
+        let thread_id = thread.id.clone();
+        let force = true;
+        let archive = Request::ArchiveThread { thread_id, force };
+        bench.core.handle(archive).await.unwrap();
+        assert_eq!(
+            bench.commands_of(HarnessId::claude(), &project).await,
+            "LeftOut"
+        );
+        lock(&bench.core.commands).clear();
+        assert_eq!(bench.commands(&project).await, "LeftOut");
     }
 
     #[tokio::test]

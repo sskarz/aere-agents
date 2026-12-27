@@ -16,6 +16,8 @@ use crate::text::{counted, one_line, visible};
 pub(crate) const NOT_WAITING: &str = "That question was already answered, or the agent moved on.";
 const MAX_TITLE: usize = 1_000;
 const SHELLS: [&str; 3] = ["Bash", "Shell", "PowerShell"];
+/// How the engine ends a text it shows only the start of.
+const MORE: &str = " more characters)";
 const TOO_LONG: &str = "That answer is too long.";
 
 /// The questions that are open now, the oldest first in each chat.
@@ -324,22 +326,42 @@ impl Waiting {
             tool.changes = Some(seen(changes));
         }
         tool.input = input.map(|input| visible(&input.to_string()));
+        // A break in somebody else's words could pass for another line of these.
+        let line = |text: &str| visible(text).replace('\n', " \u{23CE} ");
+        // What a project's own files have an agent do: a line for each.
+        let brought = detail.get("project_files").map(|brought| {
+            let one = |one: &Value| {
+                let (name, what) = (one.get(0)?.as_str()?, one.get(1)?.as_str()?);
+                let said = format!("{}: {}", line(name), line(what));
+                Some((said, what.ends_with(MORE)))
+            };
+            let all: Option<Vec<_>> = brought.as_array()?.iter().map(one).collect();
+            all
+        });
+        let mut is_brought_cut = false;
+        if let Some(all) = brought {
+            is_brought_cut = all.as_ref().is_none_or(|all| all.iter().any(|it| it.1));
+            let lines = all.into_iter().flatten().map(|it| it.0);
+            tool.input = Some(lines.collect::<Vec<_>>().join("\n"));
+        }
         // Nobody says yes to what they can't see all of.
         let is_title_cut = one_line(&self.request.title, usize::MAX) != tool.title;
         let shows_nothing = tool.kind == "edit" && tool.changes.is_none();
-        let is_diff_cut = diff.is_some_and(|diff| diff.ends_with(" more characters)"));
+        let is_diff_cut = diff.is_some_and(|diff| diff.ends_with(MORE));
         // Beside the changes a device leaves out what of the input they should have said.
         let changes = tool.changes.as_deref().unwrap_or_default();
         let says_more = input.is_some_and(|input| says_more(input, changes));
-        if tool.input.is_none() && (is_title_cut || shows_nothing) || is_diff_cut || says_more {
+        if tool.input.is_none() && (is_title_cut || shows_nothing)
+            || is_diff_cut
+            || is_brought_cut
+            || says_more
+        {
             tool.is_cut = Some(true);
         }
         let said = |key: &str| {
             let text = detail.get(key).and_then(Value::as_str);
             text.filter(|text| !text.trim().is_empty())
         };
-        // A break in the agent's own words could pass for another line of these.
-        let line = |text: &str| visible(text).replace('\n', " \u{23CE} ");
         let mut why = Vec::new();
         // Which tool it is, where the title doesn't say. The agent may have a kinder name for it there.
         let named = tool.title.replace(" \u{B7} ", "__");
@@ -632,6 +654,32 @@ mod tests {
         request.options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
         let why = Waiting::new(request).ask(None).tool.detail;
         assert!(!why.expect("the rest").contains("covers"));
+    }
+
+    #[test]
+    fn what_a_projects_files_bring_is_shown_line_by_line() {
+        let ask = |brought: Value| {
+            let detail = json!({ "project_files": brought, "decision_reason": "why" });
+            let title = "Project settings for Claude Code: .mcp.json";
+            shown(RequestKind::ToolApproval, title, detail)
+        };
+        let tool = ask(json!([
+            [".mcp.json \u{b7} a", "npx a\nb: c"],
+            ["b\u{202E}", "d"]
+        ]));
+        let lines = ".mcp.json \u{b7} a: npx a \u{23CE} b: c\nb\u{FFFD}: d";
+        assert_eq!(tool.input.as_deref(), Some(lines));
+        assert_eq!(tool.detail.as_deref(), Some("why"));
+        assert_eq!(tool.is_cut, None);
+        // Only the start of one, or something it can't tell.
+        for brought in [
+            json!([["a", "x\u{2026} (1 more characters)"], ["b", "x"]]),
+            json!([["a", "x"], ["b"]]),
+            json!([["a", { "b": 1 }]]),
+            json!("a"),
+        ] {
+            assert_eq!(ask(brought.clone()).is_cut, Some(true), "{brought}");
+        }
     }
 
     #[test]
