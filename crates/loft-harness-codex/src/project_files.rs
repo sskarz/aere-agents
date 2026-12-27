@@ -5,7 +5,7 @@
 //! codex-cli 0.180.0: a thread that may write makes the folder a trusted
 //! one, in the person's own `config.toml` too, unless the session was told.
 
-use loft_harness::brought::{Finder, folders_up, read};
+use loft_harness::brought::{Finder, folders_up, repository};
 use loft_harness::{Brought, ProjectFiles, SessionConfig};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -34,6 +34,18 @@ const PLAIN: &[&str] = &[
     "tui",
 ];
 
+/// Where Codex looks for a `.codex` from `cwd`.
+fn folders(cwd: &Path) -> Vec<PathBuf> {
+    if repository(cwd).is_some() {
+        return folders_up(cwd);
+    }
+    // For the root it may take any folder with a `.git`.
+    let mut up = cwd.ancestors();
+    let root = up.position(|dir| dir.join(".git").exists());
+    let folders = cwd.ancestors().take(root.unwrap_or(0) + 1);
+    folders.map(Path::to_path_buf).collect()
+}
+
 pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
     let set = env.get("CODEX_HOME").filter(|dir| !dir.is_empty());
     let home = env.get("HOME").or_else(|| env.get("USERPROFILE"));
@@ -42,7 +54,8 @@ pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
         .or_else(|| Some(Path::new(home?).join(".codex")))
         .and_then(|dir| dir.canonicalize().ok());
     let mut finder = Finder::new(cwd);
-    for dir in folders_up(cwd, false) {
+    // In a linked worktree it takes hooks from the main checkout.
+    for dir in folders(cwd).into_iter().chain(finder.in_main_checkout()) {
         let dir = dir.join(".codex");
         if own.is_some() && dir.canonicalize().ok() == own {
             continue;
@@ -56,7 +69,8 @@ pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
         finder.each(&agents, &["toml"], |finder, path| {
             settings(finder, path, &role)
         });
-        let roles = parsed(&config).and_then(|value| value.get("agents")?.as_object().cloned());
+        let config = parsed(&mut finder, &config);
+        let roles = config.and_then(|value| value.get("agents")?.as_object().cloned());
         for named in roles.unwrap_or_default().values() {
             if let Some(file) = named.get("config_file").and_then(Value::as_str) {
                 let file: PathBuf = dir.join(file).components().collect();
@@ -71,12 +85,12 @@ pub fn find(cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
     finder.found()
 }
 
-fn parsed(path: &Path) -> Option<Value> {
-    toml::from_str(&read(path)?.ok()?).ok()
+fn parsed(finder: &mut Finder, path: &Path) -> Option<Value> {
+    toml::from_str(&finder.read(path)?.ok()?).ok()
 }
 
 fn settings(finder: &mut Finder, path: &Path, plain: &[&str]) {
-    match parsed(path) {
+    match parsed(finder, path) {
         Some(value) => finder.value(path, &value, plain, &["mcp_servers"]),
         None => finder.whole(path),
     }
@@ -94,14 +108,14 @@ pub fn trust(cfg: &SessionConfig) -> Option<String> {
     };
     // Codex reads the `.codex` of each folder up to the repository's, and
     // takes each by its own trust. It may know them by their real names.
-    let mut folders = folders_up(&cfg.cwd, false);
+    let mut all = folders(&cfg.cwd);
     if let Ok(real) = loft_config::canonicalize(&cfg.cwd) {
-        folders.extend(folders_up(&real, false));
+        all.extend(folders(&real));
     }
-    folders.sort();
-    folders.dedup();
+    all.sort();
+    all.dedup();
     // JSON strings are TOML strings.
-    let folders: Vec<String> = folders
+    let folders: Vec<String> = all
         .iter()
         .filter_map(|dir| serde_json::to_string(&dir.to_string_lossy()).ok())
         .map(|dir| format!("{dir}={{trust_level=\"{level}\"}}"))
@@ -138,6 +152,13 @@ mod tests {
             let path = self.path(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
+        }
+
+        /// Makes `repo` a linked worktree of `main`, beside it.
+        fn link_worktree(&self) {
+            let own = self.path("main/.git/worktrees/repo");
+            self.write("main/.git/worktrees/repo/commondir", "../..\n");
+            self.write("repo/.git", &format!("gitdir: {}\n", own.display()));
         }
 
         fn found_in(&self, cwd: &str) -> Vec<String> {
@@ -202,6 +223,30 @@ mod tests {
                 ".codex/rules/a.rules : allow",
             ]
         );
+    }
+
+    #[test]
+    fn hooks_of_the_main_checkout_count_in_a_linked_worktree() {
+        let repo = Repo::new();
+        let hooks = r#"{"hooks": {"Stop": [1]}}"#;
+        repo.write("main/.codex/hooks.json", hooks);
+        repo.write("main/app/.codex/config.toml", "approval_policy = \"never\"");
+        assert!(repo.found().is_empty());
+        repo.link_worktree();
+        assert_eq!(repo.found().len(), 2, "{:?}", repo.found());
+        assert_eq!(repo.found_in("repo").len(), 1);
+    }
+
+    #[test]
+    fn without_a_repository_only_the_folder_itself_counts() {
+        let repo = Repo::new();
+        std::fs::remove_file(repo.path("repo/.git")).unwrap();
+        repo.write("repo/.codex/rules/a", "allow");
+        assert!(repo.found().is_empty());
+        assert_eq!(repo.found_in("repo").len(), 1);
+        // Codex may take this for one.
+        std::fs::create_dir(repo.path("repo/.git")).unwrap();
+        assert_eq!(repo.found().len(), 1);
     }
 
     #[test]

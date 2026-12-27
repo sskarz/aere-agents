@@ -145,7 +145,9 @@ fn requests_nobody_sees_are_told_by_their_headers() {
 
 // -- with a real browser: `cargo test -p loft-core pages::holds -- --ignored` --
 
-use crate::pages::{Browser, DriveOptions, HandoffOutcome, Pages, Unready, Which};
+#[cfg(unix)]
+use crate::pages::{Browser, Unready};
+use crate::pages::{DriveOptions, HandoffOutcome, Pages, Which};
 use crate::sites::testing::Person;
 use loft_page_script::{BrowserCommand, Target};
 use loft_protocol::{HandoffKind, PageButton, PageInput, PageMouse, PageNav};
