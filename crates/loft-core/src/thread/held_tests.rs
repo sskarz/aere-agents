@@ -1,13 +1,16 @@
 //! What an agent's own reviewer held back, with the scripted agent: `held:x`
 //! in a message has its reviewer refuse the command `x`.
 
-use super::{ThreadCmd, held::MAX_HELD};
+use super::{
+    ThreadCmd,
+    held::{MAX_HELD, cut_off},
+};
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{Core, CoreOptions};
 use loft_harness::fake::FakeHarness;
 use loft_harness::{Brought, Capabilities, Harness, SessionConfig, SessionHandle};
 use loft_protocol::{
-    DecisionKind, HELD, HarnessId, ItemBody, MessageFrom, QueuedMessage, Request, RequestId,
+    DecisionKind, Event, HELD, HarnessId, ItemBody, MessageFrom, QueuedMessage, Request, RequestId,
     RequestStatus, RuntimeRequest, Snapshot, ThreadId, ThreadStatus, Topic, TurnStatus,
 };
 use loft_store::Store;
@@ -18,6 +21,8 @@ use std::sync::Arc;
 const OTHER: &str = "other";
 /// With this file in its folder, the other agent may not begin unasked.
 const ASKS: &str = "asks";
+/// With this one it hears nothing.
+const DEAF: &str = "deaf";
 
 /// The same agent under another name.
 struct Other;
@@ -32,6 +37,9 @@ impl Harness for Other {
     }
 
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+        if cfg.cwd.join(DEAF).exists() {
+            return Ok(SessionHandle::pair().0);
+        }
         FakeHarness.open_session(cfg)
     }
 
@@ -81,6 +89,16 @@ impl Room {
         let core = core(self.dir.path());
         core.recover().unwrap();
         Self { core, ..self }
+    }
+
+    async fn other(&self) {
+        let switch = Request::SetThreadHarness {
+            thread_id: self.id.clone(),
+            harness: HarnessId(OTHER.into()),
+            model: None,
+            effort: None,
+        };
+        self.ask(switch).await;
     }
 
     async fn say(&self, text: &str) {
@@ -271,13 +289,7 @@ async fn a_card_outlives_a_restart() {
 async fn another_agent_is_not_asked_about_it() {
     let room = Room::new().await;
     room.say("held:push").await;
-    let switch = Request::SetThreadHarness {
-        thread_id: room.id.clone(),
-        harness: HarnessId(OTHER.into()),
-        model: None,
-        effort: None,
-    };
-    room.core.handle(switch).await.unwrap();
+    room.other().await;
     assert!(room.open().is_empty());
 }
 
@@ -414,13 +426,7 @@ async fn going_on_after_a_limit_leaves_the_cards() {
 #[tokio::test]
 async fn a_yes_ends_with_a_turn_that_never_began() {
     let room = Room::new().await;
-    let switch = Request::SetThreadHarness {
-        thread_id: room.id.clone(),
-        harness: HarnessId(OTHER.into()),
-        model: None,
-        effort: None,
-    };
-    room.ask(switch).await;
+    room.other().await;
     room.say("held:push held:pull").await;
     std::fs::write(room.dir.path().join(ASKS), "").unwrap();
     // Started again, it has to ask first.
@@ -437,6 +443,83 @@ async fn a_yes_ends_with_a_turn_that_never_began() {
     assert!(heard.contains("pull") && !heard.contains("push"), "{heard}");
 }
 
+/// Aere ended before the agent heard the yes: it waits in line with its
+/// message, and where nothing waits the card is back.
+#[tokio::test]
+async fn a_yes_that_was_cut_off_is_not_lost() {
+    let room = Room::new().await;
+    room.other().await;
+    room.say("held:push held:pull").await;
+    std::fs::write(room.dir.path().join(ASKS), "").unwrap();
+    let room = room.again();
+    room.allow(0).await;
+    wait_for(&room.core, &room.id, |_, _| room.open().len() == 2).await;
+    std::fs::remove_file(room.dir.path().join(ASKS)).unwrap();
+    let room = room.again();
+    let line = room.line();
+    assert_eq!(line.len(), 1, "{line:?}");
+    assert_eq!(cut_off(room.requests(), &line), []);
+    let [Event::RequestUpdated { request }] = &cut_off(room.requests(), &[])[..] else {
+        panic!("{:?}", room.requests())
+    };
+    assert_eq!(request.title, "Shell: push");
+    assert_eq!(
+        (request.status, request.decision),
+        (RequestStatus::Open, None)
+    );
+
+    room.allow(1).await;
+    room.done(3).await;
+    let heard = room.heard();
+    assert!(heard.contains("push") && heard.contains("pull"), "{heard}");
+}
+
+/// The agent couldn't be told: the person can say it again.
+#[tokio::test]
+async fn a_yes_the_agent_never_heard_is_asked_for_again() {
+    let room = Room::new().await;
+    room.other().await;
+    room.say("held:push").await;
+    std::fs::write(room.dir.path().join(DEAF), "").unwrap();
+    let room = room.again();
+    room.allow(0).await;
+    room.done(2).await;
+    let turns = thread_snapshot(&room.core, &room.id).1;
+    assert_eq!(turns[1].status, TurnStatus::Failed);
+    std::fs::remove_file(room.dir.path().join(DEAF)).unwrap();
+    assert_eq!(room.open().len(), 1);
+    room.allow(0).await;
+    room.done(3).await;
+    assert!(room.heard().contains("push"));
+}
+
+/// One message for all that is allowed by then, also the one of a turn that
+/// is tried again.
+#[tokio::test]
+async fn a_retry_leaves_no_second_message() {
+    let room = Room::new().await;
+    room.say("held:push held:slow-fail held:pull").await;
+    // The agent hears "slow" and "fail" in what it is told.
+    room.allow(1).await;
+    wait_for(&room.core, &room.id, |_, _| {
+        room.requests()[1].detail[HELD] == true
+    })
+    .await;
+    room.allow(2).await;
+    room.done(2).await;
+    let failed = thread_snapshot(&room.core, &room.id).1.remove(1);
+    assert_eq!(failed.status, TurnStatus::Failed);
+    assert_eq!(room.line().len(), 1);
+    let retry = Request::RetryTurn {
+        thread_id: room.id.clone(),
+        turn_id: failed.id,
+    };
+    room.ask(retry).await;
+    room.done(3).await;
+    assert_eq!(room.line(), []);
+    assert!(room.heard().contains("pull"));
+}
+
 #[tokio::test]
 async fn a_yes_while_the_thread_is_put_away_is_none() {
     let room = Room::new().await;
@@ -449,8 +532,10 @@ async fn a_yes_while_the_thread_is_put_away_is_none() {
         step: None,
         reply,
     });
-    let (put_away, _) = tokio::join!(put_away, room.answer(&held.id, DecisionKind::AllowOnce));
+    let (put_away, is_taken) =
+        tokio::join!(put_away, room.answer(&held.id, DecisionKind::AllowOnce));
     put_away.unwrap();
+    assert!(is_taken, "the turn was over too soon to tell");
     room.done(1).await;
     room.heard_nothing().await;
 }

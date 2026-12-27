@@ -3,7 +3,7 @@
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
 
-mod held;
+pub(crate) mod held;
 mod low_usage;
 mod starts_again;
 pub(crate) use low_usage::{starts, took_over};
@@ -2553,7 +2553,12 @@ impl ThreadActor {
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
         });
-        if with.left_queue {
+        let line = self.queue.clone();
+        if self.goes_ahead {
+            // This one speaks for whatever else was allowed by now.
+            self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
+        }
+        if with.left_queue || self.queue.len() < line.len() {
             events.push(self.queue_now());
         }
         events.extend(with.also);
@@ -2561,6 +2566,7 @@ impl ThreadActor {
         if let Err(err) = self.core.commit_step(events, with.step) {
             // None of it happened.
             self.thread = before;
+            self.queue = line;
             return Err(err);
         }
         if before.limit.is_some() {
@@ -2757,11 +2763,7 @@ impl ThreadActor {
         });
         if !sent {
             // Its message is tried again from the line, and this goes with it.
-            if !yes.is_empty() {
-                let unsaid = yes.into_iter();
-                let unsaid = unsaid.map(|request| Event::RequestUpdated { request });
-                self.core.commit(unsaid.collect())?;
-            }
+            self.unsay(yes)?;
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "the agent session closed; the message wasn't sent",
@@ -3414,6 +3416,9 @@ impl ThreadActor {
         });
         self.unprompted &= !sent;
         if !sent {
+            if let Err(err) = self.unsay(yes) {
+                tracing::error!(thread = %self.thread.id, err = %err.message, "keep what was allowed");
+            }
             let _ = self.finish_turn(
                 TurnStatus::Failed,
                 None,
@@ -4780,7 +4785,12 @@ impl ThreadActor {
             events.extend(self.drop_yes().inspect_err(unread).unwrap_or_default());
         } else if !self.yes_waits() {
             // Its message went with this turn, which may never have begun.
-            events.extend(self.forget_yes().inspect_err(unread).unwrap_or_default());
+            let unheard = if status == TurnStatus::Failed {
+                self.ask_again()
+            } else {
+                self.forget_yes()
+            };
+            events.extend(unheard.inspect_err(unread).unwrap_or_default());
         }
         self.may_change(status);
         if std::mem::take(&mut self.goes_back) {

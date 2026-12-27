@@ -397,10 +397,11 @@ impl Waiting {
             // The engine's own words.
             None => visible(text),
         }));
+        let covers = said("covers").map(line);
         if self.request.options.contains(&DecisionKind::AllowSession) {
-            why.extend(
-                said("covers").map(|text| format!("A yes that lasts covers {}", line(text))),
-            );
+            why.extend(covers.map(|text| format!("A yes that lasts covers {text}")));
+        } else if self.request.is_held() {
+            why.extend(covers.map(|text| format!("A yes covers {text}")));
         }
         if self.request.sets_up_a_browser() {
             why.push("You can allow it on the computer it runs on.".into());
@@ -689,8 +690,15 @@ mod tests {
         let names: Vec<_> = ask.options.iter().map(|one| one.name.as_str()).collect();
         assert_eq!(names, ["Allow", "Always allow", "Deny", "Deny & stop"]);
         request.options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
-        let why = Waiting::new(request).ask(None).tool.detail;
+        let why = Waiting::new(request.clone()).ask(None).tool.detail;
         assert!(!why.expect("the rest").contains("covers"));
+        // What the agent's reviewer refused.
+        request.detail["held"] = json!({});
+        let why = Waiting::new(request).ask(None).tool.detail;
+        assert!(
+            why.expect("the rest")
+                .ends_with("\nA yes covers every use of Edit")
+        );
     }
 
     #[test]

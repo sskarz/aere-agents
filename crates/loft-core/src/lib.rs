@@ -1481,6 +1481,13 @@ impl Core {
         let recovered_turns = turns.len();
         let resumed = self.resume_projects(&turns)?;
         for mut turn in turns {
+            let id = &turn.thread_id;
+            let line = resumed.iter().find_map(|event| match event {
+                Event::QueueUpdated { thread_id, queue } if thread_id == id => Some(queue.clone()),
+                _ => None,
+            });
+            let (requests, before) = self.with_store(|s| Ok((s.requests(id)?, s.queue(id)?)))?;
+            events.extend(thread::held::cut_off(requests, &line.unwrap_or(before)));
             turn.status = TurnStatus::Interrupted;
             turn.ended_at_ms = Some(now);
             turn.error = Some(projects::RESTARTED.into());

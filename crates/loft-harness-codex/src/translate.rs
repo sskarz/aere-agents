@@ -2263,14 +2263,19 @@ impl Translator {
     /// one that took its place knows nothing of it.
     fn say_allowed(&mut self, allowed: Vec<Value>, thread: &str) -> Vec<Out> {
         let here = |one: &Value| one.get("threadId").and_then(Value::as_str) == Some(thread);
-        allowed
-            .into_iter()
-            .filter(here)
-            .map(|one| {
-                let method = "thread/approveGuardianDeniedAction";
-                Out::Send(self.request(Pending::AllowHeld, method, one))
+        let (here, elsewhere): (Vec<_>, Vec<_>) = allowed.into_iter().partition(here);
+        let void = (!elsewhere.is_empty()).then(|| {
+            Out::Event(HarnessEvent::Notice {
+                level: NoticeLevel::Warning,
+                text: "What you allowed was for the Codex conversation before this one. It may hold it back again."
+                    .into(),
             })
-            .collect()
+        });
+        let said = here.into_iter().map(|one| {
+            let method = "thread/approveGuardianDeniedAction";
+            Out::Send(self.request(Pending::AllowHeld, method, one))
+        });
+        void.into_iter().chain(said).collect()
     }
 
     /// Codex asks before a step, or has a question. The person answers every

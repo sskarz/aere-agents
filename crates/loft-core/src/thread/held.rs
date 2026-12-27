@@ -5,8 +5,8 @@
 use super::{Outgoing, StepDone, ThreadActor};
 use crate::{CoreResult, now_ms};
 use loft_protocol::{
-    DecisionKind, ErrorBody, ErrorCode, Event, HELD, MessageFrom, RequestId, RequestKind,
-    RequestStatus, Response, RuntimeRequest,
+    DecisionKind, ErrorBody, ErrorCode, Event, HELD, MessageFrom, QueuedMessage, RequestId,
+    RequestKind, RequestStatus, Response, RuntimeRequest,
 };
 use serde_json::Value;
 
@@ -86,15 +86,9 @@ impl ThreadActor {
         Ok(expired(open.into_iter()))
     }
 
-    /// Those the person said yes to and the agent hasn't heard of.
     fn unsaid(&self) -> CoreResult<Vec<RuntimeRequest>> {
-        let mut requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
-        requests.retain(|r| {
-            r.status == RequestStatus::Resolved
-                && r.decision == Some(DecisionKind::AllowOnce)
-                && r.detail.get(HELD).is_some_and(Value::is_object)
-        });
-        Ok(requests)
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        Ok(unsaid(requests).collect())
     }
 
     /// The person's yes is taken back, with its message: they stopped, took
@@ -126,6 +120,12 @@ impl ThreadActor {
     /// What the agent can't be told any more, with nothing left to tell it.
     pub(super) fn forget_yes(&self) -> CoreResult<Vec<Event>> {
         Ok(said(self.unsaid()?).collect())
+    }
+
+    /// The turn that was to tell the agent failed before it could: the cards
+    /// are back.
+    pub(super) fn ask_again(&self) -> CoreResult<Vec<Event>> {
+        Ok(asked_again(self.unsaid()?.into_iter()))
     }
 
     /// The message that tells of a yes waits in line.
@@ -186,6 +186,43 @@ impl ThreadActor {
         }
         Ok(unsaid)
     }
+
+    /// The message with these never left.
+    pub(super) fn unsay(&self, yes: Vec<RuntimeRequest>) -> CoreResult<()> {
+        if yes.is_empty() {
+            return Ok(());
+        }
+        let as_before = |request| Event::RequestUpdated { request };
+        (self.core.commit(yes.into_iter().map(as_before).collect())).map(|_| ())
+    }
+}
+
+/// Those the person said yes to and the agent hasn't heard of.
+fn unsaid(requests: Vec<RuntimeRequest>) -> impl Iterator<Item = RuntimeRequest> {
+    requests.into_iter().filter(|r| {
+        r.status == RequestStatus::Resolved
+            && r.decision == Some(DecisionKind::AllowOnce)
+            && r.detail.get(HELD).is_some_and(Value::is_object)
+    })
+}
+
+fn asked_again(requests: impl Iterator<Item = RuntimeRequest>) -> Vec<Event> {
+    requests
+        .map(|mut request| {
+            request.status = RequestStatus::Open;
+            request.decision = None;
+            Event::RequestUpdated { request }
+        })
+        .collect()
+}
+
+/// Aere ended in a turn of a thread with these requests; `line` is what waits
+/// in it now. A yes with no message left to tell of it is asked for again.
+pub(crate) fn cut_off(requests: Vec<RuntimeRequest>, line: &[QueuedMessage]) -> Vec<Event> {
+    if line.iter().any(|m| m.from == Some(MessageFrom::Allowed)) {
+        return Vec::new();
+    }
+    asked_again(unsaid(requests))
 }
 
 pub(super) fn approvals(yes: &[RuntimeRequest]) -> Vec<Value> {
