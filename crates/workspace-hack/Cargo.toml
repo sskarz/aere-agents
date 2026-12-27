@@ -82,7 +82,6 @@ toml_datetime = { version = "1", features = ["serde"] }
 toml_edit = { version = "0.25" }
 toml_writer = { version = "1" }
 tracing-core = { version = "0.1" }
-ttf-parser = { version = "0.25", features = ["no-std-float"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 usvg = { version = "0.46", default-features = false, features = ["memmap-fonts", "system-fonts", "text"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
