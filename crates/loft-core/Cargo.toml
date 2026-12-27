@@ -54,6 +54,10 @@ prost = { version = "0.14", default-features = false, features = ["derive", "std
 # The headless browser's DevTools pipes, on its fds 3 and 4 (pages/cdp.rs).
 command-fds = { version = "0.3.3", features = ["tokio"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# The headless browser's core limit (pages/cdp.rs).
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The engine as it ships, a chat with the stand-in agent, and nothing that
 //! tries to reach another computer. The one thing it may ask for by itself,
 //! model prices, it asks for when they are shown.
@@ -65,7 +66,7 @@ impl Engine {
     async fn start(config: &str, prepare: impl FnOnce(&mut Command)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
-        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::create_dir_all(paths.private_dir()).unwrap();
         std::fs::write(paths.config_file(), config).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_agentloftd"));
         command.env_clear();
@@ -94,7 +95,12 @@ impl Engine {
                 write_program(&bin.join(program), &stand_in).unwrap();
             }
             let shell = dir.path().join("shell");
-            write_program(&shell, "#!/bin/sh\nexec /usr/bin/env -0\n").unwrap();
+            let is_told = format!(
+                "#!/bin/sh\n[ -z \"$AGENTLOFT_SESSION_PASS$AGENTLOFT_THREAD_ID\" ] || \
+                 echo 'a session of an agent' >> '{}'\nexec /usr/bin/env -0\n",
+                calls.display()
+            );
+            write_program(&shell, &is_told).unwrap();
             command.env("SHELL", shell);
         }
         command.env("PATH", &bin);
@@ -102,6 +108,9 @@ impl Engine {
             command.env(home, &person);
         }
         command
+            // As if a program of an agent's started it: that is not handed on.
+            .env("AGENTLOFT_SESSION_PASS", "an agent's")
+            .env("AGENTLOFT_THREAD_ID", "an agent's")
             .env("AGENTLOFT_FAKE_DEVICES", "1")
             .arg("--home")
             .arg(&paths.home)

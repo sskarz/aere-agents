@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Colour themes: built-in palettes plus your own, each with a light and a
 //! dark variant. Your themes are small TOML files in `~/.agentloft/themes/`
 //! (written by the editor, an agent, or by hand):
@@ -287,6 +288,19 @@ pub fn builtins() -> Vec<Theme> {
     };
     vec![
         t(
+            "paper",
+            "Paper",
+            "Ink on paper",
+            full(
+                "#1d1d1b", "#f2f0e8", "#f2f0e8", "#141413", "#232321", "#31302c", "#282825",
+                "#a8a59c", "#2c2b28", "#2c2b28", "#30302d", "#3b3a35",
+            ),
+            full(
+                "#fffdf8", "#151515", "#151515", "#f7f5ef", "#fffdf8", "#e4e0d5", "#f1eee5",
+                "#5b5953", "#ece8dd", "#ece8dd", "#eceae3", "#d8d3c6",
+            ),
+        ),
+        t(
             "loft",
             "Loft",
             "Quiet neutrals with a violet accent",
@@ -444,7 +458,7 @@ pub fn all(home: &Path) -> Vec<Theme> {
     v
 }
 
-/// The theme `id` (falls back to Loft).
+/// The theme `id` (falls back to Paper).
 pub fn find(home: &Path, id: &str) -> Theme {
     let mut all = all(home);
     let ix = all.iter().position(|t| t.id == id).unwrap_or(0);
@@ -589,7 +603,7 @@ mod tests {
     #[test]
     fn save_and_load_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let file = builtins()[3].file.clone();
+        let file = find(dir.path(), "glacier").file;
         let id = save(dir.path(), &file, None).unwrap();
         assert_eq!(id, "custom:glacier");
         let again = save(dir.path(), &file, None).unwrap();

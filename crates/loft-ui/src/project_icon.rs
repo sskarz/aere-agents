@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A project's icon: the image chosen for it, else its favicon (found in
 //! the usual places), else its initials on a colour of its own.
 
@@ -119,8 +120,11 @@ pub fn badge(project: &loft_protocol::Project, size: f32, p: &Palette) -> AnyEle
 }
 
 /// Initials on the project's colour.
-pub fn initials_badge(name: &str, size: f32, _p: &Palette) -> AnyElement {
+pub fn initials_badge(name: &str, size: f32, p: &Palette) -> AnyElement {
     let c = color(name);
+    // Dark letters on light paper, light ones on dark.
+    let mut ink = c;
+    ink.l = if p.background.l > 0.5 { 0.3 } else { 0.78 };
     div()
         .size(px(size))
         .flex_none()
@@ -131,7 +135,7 @@ pub fn initials_badge(name: &str, size: f32, _p: &Palette) -> AnyElement {
         .justify_center()
         .text_size(px(size * 0.45))
         .font_weight(gpui_kit::FontWeight::BOLD)
-        .text_color(c)
+        .text_color(ink)
         .child(initials(name))
         .into_any_element()
 }

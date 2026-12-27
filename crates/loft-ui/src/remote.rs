@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Agentloft on another computer, over SSH: "Connect to Another
 //! Computer…" picks a host (one connected to before, one from
 //! `~/.ssh/config`, or one typed in) and opens a window on its Agentloft.
@@ -233,6 +234,8 @@ pub fn open(window: &mut Window, cx: &mut App) {
             "Agentloft must be installed there. SSH signs in with your keys."
         };
         let command = Command::new(&state)
+            // As round as the dialog: a corner isn't cut off for it.
+            .rounded(gpui_kit::component::ActiveTheme::theme(cx).radius_lg)
             .placeholder("Connect to another computer over SSH…")
             .bordered(false)
             .filterable(false)

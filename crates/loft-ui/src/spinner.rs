@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Everything that moves in a loop, by one clock: the spinner, and what
 //! fades (the "Thinking…" pulse, a waiting thread, a working subagent's halo).
 //!
@@ -98,10 +99,10 @@ fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
     .detach();
 }
 
-/// How far round the spinner is, in steps. All spinners turn together.
+/// Steps so far. All that moves in steps moves together.
 fn step(window: &Window, cx: &mut App) -> u64 {
     keep_drawing(false, window, cx);
-    cx.default_global::<Clock>().ticks / 2 % STEPS
+    cx.default_global::<Clock>().ticks / 2
 }
 
 /// Where this moment is in a loop `period` long, from 0 to 1.
@@ -123,6 +124,21 @@ pub(crate) fn looping(period: Duration, draw: impl FnOnce(f32) -> AnyElement + '
     Looping {
         period,
         draw: Box::new(draw),
+    }
+}
+
+/// Something that moves in steps, ten a second: `draw` makes it for a step,
+/// counted from when the first such thing was drawn.
+pub(crate) fn stepping(draw: impl FnOnce(u64) -> AnyElement + 'static) -> Stepping {
+    Stepping(Box::new(draw))
+}
+
+#[derive(IntoElement)]
+pub(crate) struct Stepping(Box<dyn FnOnce(u64) -> AnyElement>);
+
+impl RenderOnce for Stepping {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        (self.0)(step(window, cx))
     }
 }
 
@@ -168,7 +184,7 @@ impl Sizable for Spinner {
 
 impl RenderOnce for Spinner {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let turned = step(window, cx) as f32 / STEPS as f32;
+        let turned = (step(window, cx) % STEPS) as f32 / STEPS as f32;
         div().child(
             Icon::empty()
                 .path(SPOKES)

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What agents do on a page besides going places and reading it: click,
 //! fill, type, press, select, hover, drag, scroll, wait, answer dialogs,
 //! upload files and use the page's own WebMCP tools (ADR-0017 §7).
@@ -833,9 +834,14 @@ impl Agent<'_> {
             return Err(BrowserError::Action("upload needs files".into()));
         }
         let roots = uploads::upload_roots(&self.options.file_roots);
+        let private = self.options.private_dir.as_deref();
         let paths = files
             .iter()
-            .map(|f| uploads::check_upload(f, &roots).map_err(BrowserError::Blocked))
+            .map(|f| {
+                uploads::check_upload(f, &roots)
+                    .and_then(|real| uploads::not_private(real, private))
+                    .map_err(BrowserError::Blocked)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let args = json!({ "target": element_json(target) });
         let object = self.element_object(&script::file_input_call(&args)).await?;
@@ -1094,7 +1100,7 @@ impl Agent<'_> {
             "state": state,
             "url": url,
         });
-        let started = Instant::now();
+        let started = self.patience(timeout);
         let mut unmet = Vec::new();
         loop {
             // A ref in another site's frame: everything is looked for there.
@@ -1124,7 +1130,7 @@ impl Agent<'_> {
                 // Between documents: look again in the next one.
                 Err(_) => {}
             }
-            if started.elapsed() >= timeout {
+            if started.over() {
                 let what = if unmet.is_empty() {
                     "the page to settle".to_owned()
                 } else {

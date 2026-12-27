@@ -588,7 +588,7 @@ fn stop_dev() -> Result<()> {
         Ok(())
     };
     // Random letters and digits: nothing in it to escape.
-    let key = std::fs::read_to_string(dev_home().join("run/app.key"))?;
+    let key = std::fs::read_to_string(dev_home().join("private/app.key"))?;
     send(
         &mut s,
         &format!(r#"{{"type":"key","key":"{}"}}"#, key.trim()),

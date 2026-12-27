@@ -288,11 +288,7 @@ pub(crate) fn confine(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
 
 impl Core {
     fn home_dir(&self) -> Option<PathBuf> {
-        self.opts()
-            .config_file
-            .as_ref()
-            .and_then(|f| f.parent())
-            .map(Path::to_path_buf)
+        self.opts().paths.as_ref().map(|p| p.home.clone())
     }
 
     /// Folders Agentloft works in: every project and every thread's folder
@@ -529,7 +525,7 @@ impl Core {
             tokio::task::spawn_blocking(move || core.preview_file_url(&root, &rel_path, confined))
                 .await
                 .map_err(internal)??;
-        let (profile, executable) = self.browser_setup()?;
+        let (profile, executable) = self.browser_setup(&thread_id)?;
         self.pages
             .open_preview(
                 thread_id,
@@ -981,10 +977,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let project = dir.path().join("work/app");
-        std::fs::create_dir_all(&home).unwrap();
+        let paths = loft_config::Paths::new(&home);
+        std::fs::create_dir_all(paths.private_dir()).unwrap();
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
-            home.join("config.toml"),
+            paths.config_file(),
             "[harness.claude]\nextra_args = [\"--key\", \"sk-secret\"]\nenv = { ANTHROPIC_API_KEY = \"sk-secret\" }\n\n[web]\nenabled = true\n",
         )
         .unwrap();
@@ -992,7 +989,7 @@ mod tests {
             Store::open(&dir.path().join("db.sqlite")).unwrap(),
             vec![Arc::new(FakeHarness)],
             CoreOptions {
-                config_file: Some(home.join("config.toml")),
+                paths: Some(paths),
                 attachments_dir: home.join("attachments"),
                 projects_dir: home.join("projects"),
                 secrets_dir: home.join("run/secrets"),
@@ -1130,7 +1127,7 @@ mod tests {
             assert!(remote(&f, read(path, None)).await.is_err(), "{path}");
         }
         // The home's own secrets aren't in a readable folder.
-        let config = f.dir.path().join("home/config.toml");
+        let config = f.dir.path().join("home/private/config.toml");
         assert!(
             remote(&f, read(config.to_string_lossy(), None))
                 .await
@@ -1444,14 +1441,14 @@ mod tests {
         for id in [
             "custom:../config",
             "custom:../../secret",
-            "custom:mine/../../config",
+            "custom:mine/../../private/config",
             "custom:",
             "/etc/passwd",
             "custom:Mine.toml",
         ] {
             assert!(remote(&f, delete(id)).await.is_err(), "{id}");
         }
-        assert!(home.join("config.toml").exists());
+        assert!(home.join("private/config.toml").exists());
         assert!(remote(&f, delete("custom:mine")).await.is_ok());
         assert!(!home.join("themes/mine.toml").exists());
         assert!(

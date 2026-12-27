@@ -79,7 +79,7 @@ impl Daemon {
         let store = loft_store::Store::open(&paths.db_file())?;
         reaper::reap_orphans(&store);
 
-        let env_cache = paths.run_dir().join("login-env.json");
+        let env_cache = paths.login_env_file();
         let mut initial_env = loft_config::process_env();
         let (env_ready_tx, env_ready_rx) = if opts.capture_login_env {
             initial_env.extend(load_env_cache(&env_cache));
@@ -106,7 +106,7 @@ impl Daemon {
                 worktrees_dir: paths.worktrees_dir(),
                 chats_dir: paths.chats_dir(),
                 projects_dir: paths.projects_dir(),
-                config_file: Some(paths.config_file()),
+                paths: Some(paths.clone()),
                 attachments_dir: paths.attachments_dir(),
                 secrets_dir: paths.secrets_dir(),
                 device_backends,
