@@ -205,6 +205,17 @@ impl ChangesView {
         request_in(&self.store, body, cx, |this, result, cx| {
             this.loading = false;
             match result {
+                // Nothing to compare the branch with: what is there to see
+                // is what isn't committed.
+                Ok(Response::Diff { diff })
+                    if this.result.is_none()
+                        && this.scope == DiffScope::Origin
+                        && diff.scope == DiffScope::Origin
+                        && diff.note.is_some() =>
+                {
+                    this.set_scope(DiffScope::WorkingTree, cx);
+                    return;
+                }
                 Ok(Response::Diff { diff }) => {
                     this.error = None;
                     this.action_error = None;

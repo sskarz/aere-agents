@@ -3269,7 +3269,7 @@ impl AppStore {
         mode: Option<loft_protocol::PermissionMode>,
         cx: &mut Context<Self>,
     ) {
-        self.pick(&thread_id, |p| p.mode = Some(mode.clone()));
+        self.pick(&thread_id, |p| p.mode = Some(mode));
         self.request(
             Request::SetPermissionMode { thread_id, mode },
             cx,
