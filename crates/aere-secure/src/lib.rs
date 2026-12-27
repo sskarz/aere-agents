@@ -38,6 +38,8 @@
 //! - Before it does what a device asks, look at [`Gate::is_still_allowed`], and at [`Gate::devices`] for whether it is a phone.
 //! - Never log a link, a key or a pasted text.
 
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod direct;
 mod gate;
 mod handshake;

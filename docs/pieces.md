@@ -15,7 +15,7 @@ Each is a library with plain types: no window, no socket, no clock of its own (t
 How a phone or another machine is known, and the encrypted line to it.
 
 - **Spec:** `Aere AgentKit/Remote/RemoteHandshake`, `RemoteSecureLine`, `RemoteKeyStore`, `RemoteDirect`, `RemoteDirectLine`, `RemoteSetup`; `Aere Browser/Agents/Remote/Direct/RemotePairing`; `docs/features/your-machines.md`; `RemoteSecureLineUnitTests`.
-- **Does:** the greeting (`aere-wire` has its messages), six digits both sides show, the line's two channels, the links in `recorded/links.jsonl`, keys kept in a file only the person can read (its folder too, on Windows by its access list), counting tries against guessing.
+- **Does:** the greeting (`aere-wire` has its messages), six digits both sides show, the line's two channels, the links in `recorded/links.jsonl`, keys kept in a file only the person can read (its folder too, on Windows by its access list), counting tries against guessing. Also who may come in (`Gate`): the list of allowed devices, the question to the person as it stands, and connecting two machines both ways.
 - **Not:** opening ports, finding machines, asking the person. It takes bytes and gives bytes.
 - **Use** RustCrypto or `ring` for every primitive. None of our own. Keys are wiped from memory and have no `Debug`.
 - **Done when** lines and signatures made by the Swift code open here and the other way round (record them with `tools/record-lines`), and a wrong key, a changed byte, a repeated, dropped or moved frame, someone in between and an endless frame are each refused in a test.
@@ -97,7 +97,7 @@ After 2 to 5 and 7. A project has a coordinator that stays, is woken by its thre
 
 ### 13. The door for the iPhone and other machines: `crates/aere-door`
 
-After 1 and 7. Speaks today's language (`aere-wire`) over the secure line and over SSH, and turns it into the engine's own requests. A phone may do what `aere-wire` lets it. **Done when** the recorded lines of today's iPhone app are answered as the Mac answers them, and a device nobody allowed gets nothing.
+After 1 and 7. Speaks today's language (`aere-wire`) over the secure line and over SSH, and turns it into the engine's own requests. It has the sockets and the clock for `aere-secure`, whose first page says what whoever uses it has to do, and finds the other machines (Bonjour, Tailscale). A phone may do what `aere-wire` lets it. **Done when** the recorded lines of today's iPhone app are answered as the Mac answers them, and a device nobody allowed gets nothing.
 
 ### Then the app and the way to people
 
