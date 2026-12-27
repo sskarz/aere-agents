@@ -6,6 +6,7 @@
 //! `aere-wire`'s, and the door (`crates/aere-door`) asks the person about a
 //! machine it doesn't know, whoever holds the SSH sign-in.
 
+use crate::outbox::Stalled;
 use aere_door::Door;
 use aere_wire::{Greeting, MAX_LINE_BYTES, Refusal};
 use anyhow::{Context as _, Result};
@@ -20,10 +21,6 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
-/// How long the other side may take for each part of a line. A slow network
-/// takes a long one all the same.
-const SEND_TIME: Duration = Duration::from_secs(60);
-const SEND_SIZE: usize = 64 * 1024;
 /// How long what was said last may take to arrive, once it is over.
 const LEAVE_TIME: Duration = Duration::from_secs(5);
 /// Instead of a line, from the daemon: it is over, and nothing follows. An
@@ -31,11 +28,10 @@ const LEAVE_TIME: Duration = Duration::from_secs(5);
 const OVER: Bytes = Bytes::new();
 
 /// The daemon's side: what comes and goes on this connection is the door's.
-pub(crate) async fn serve(
-    mut framed: Framed<loft_client::local::ServerStream, LengthDelimitedCodec>,
-    door: Option<&Door>,
-) {
-    framed.codec_mut().set_max_frame_length(MAX_LINE_BYTES);
+pub(crate) async fn serve(stream: Stalled<loft_client::local::ServerStream>, door: Option<&Door>) {
+    let mut codec = LengthDelimitedCodec::new();
+    codec.set_max_frame_length(MAX_LINE_BYTES);
+    let mut framed = Framed::new(stream, codec);
     let seat = match door {
         Some(door) => door.attach().await,
         None => None,
@@ -57,7 +53,7 @@ pub(crate) async fn serve(
                 let Some(line) = line else {
                     break;
                 };
-                if send(framed.get_mut(), &line, SEND_TIME).await.is_err() {
+                if framed.send(Bytes::from(line)).await.is_err() {
                     return;
                 }
             }
@@ -66,23 +62,10 @@ pub(crate) async fn serve(
     leave(framed).await;
 }
 
-/// As the codec does it, which waits for all of it at once. Nothing of the
-/// codec's own waits to be sent then: it sends each line to its end.
-async fn send(
-    to: &mut (impl tokio::io::AsyncWrite + Unpin),
-    line: &[u8],
-    time: Duration,
-) -> std::io::Result<()> {
-    let length = u32::try_from(line.len()).map_err(std::io::Error::other)?;
-    let length = length.to_be_bytes();
-    for part in [&length[..]].into_iter().chain(line.chunks(SEND_SIZE)) {
-        tokio::time::timeout(time, to.write_all(part)).await??;
-    }
-    tokio::time::timeout(time, to.flush()).await?
-}
-
 /// Until the command has heard it all and hangs up.
-async fn leave(mut framed: Framed<loft_client::local::ServerStream, LengthDelimitedCodec>) {
+async fn leave(
+    mut framed: Framed<Stalled<loft_client::local::ServerStream>, LengthDelimitedCodec>,
+) {
     let left = async {
         if framed.send(OVER).await.is_ok() {
             while let Some(Ok(_)) = framed.next().await {}
@@ -192,8 +175,6 @@ fn refusal(why: Refusal) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
 
     #[test]
     fn only_another_machine_comes_from_elsewhere() {
@@ -216,53 +197,6 @@ mod tests {
                 "{connection}"
             );
         }
-    }
-
-    /// How much it was given at a time.
-    struct Parts(Vec<usize>);
-
-    impl tokio::io::AsyncWrite for Parts {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            part: &[u8],
-        ) -> Poll<std::io::Result<usize>> {
-            self.0.push(part.len());
-            Poll::Ready(Ok(part.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    #[tokio::test]
-    async fn a_long_line_goes_part_by_part_and_not_to_one_that_takes_nothing() {
-        let line = vec![b'x'; 3 * SEND_SIZE + 5];
-        let (mut here, there) = tokio::io::duplex(1_000);
-        let mut there = Framed::new(there, LengthDelimitedCodec::new());
-        let sent = async {
-            for line in [&line[..], b"next"] {
-                send(&mut here, line, Duration::from_secs(60))
-                    .await
-                    .unwrap();
-            }
-        };
-        let taken = async { [there.next().await, there.next().await] };
-        let ((), taken) = futures::join!(sent, taken);
-        let taken = taken.map(|line| line.unwrap().unwrap());
-        assert!(taken[0] == line && &taken[1][..] == b"next");
-        let mut parts = Parts(Vec::new());
-        send(&mut parts, &line, Duration::from_secs(60))
-            .await
-            .unwrap();
-        assert_eq!(parts.0, [4, SEND_SIZE, SEND_SIZE, SEND_SIZE, 5]);
-        let stuck = send(&mut here, &line, Duration::from_millis(10)).await;
-        assert_eq!(stuck.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

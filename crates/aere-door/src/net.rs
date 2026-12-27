@@ -10,7 +10,7 @@ use std::time::Duration;
 use aere_secure::{DirectLine, Heard, Identity, Said, Side, Way, sign_of};
 use aere_wire::{DirectWord, Nearby};
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
@@ -353,10 +353,23 @@ async fn serve(
     }
 }
 
-/// A slow network takes a long line all the same, as long as it takes some of it.
 async fn send(socket: &mut TcpStream, out: &[u8]) -> io::Result<()> {
-    for part in out.chunks(SEND_SIZE) {
-        tokio::time::timeout(SEND_TIME, socket.write_all(part)).await??;
+    send_within(SEND_TIME, socket, out).await
+}
+
+/// `time`: for each part that it takes. A slow network takes a long line all the same.
+async fn send_within(
+    time: Duration,
+    socket: &mut (impl AsyncWrite + Unpin),
+    mut out: &[u8],
+) -> io::Result<()> {
+    while !out.is_empty() {
+        // Windows takes all of it at once, and then nothing for as long as it is on its way.
+        let part = &out[..out.len().min(SEND_SIZE)];
+        match tokio::time::timeout(time, socket.write(part)).await?? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            sent => out = &out[sent..],
+        }
     }
     Ok(())
 }
@@ -408,6 +421,23 @@ mod tests {
         );
         drop(lan);
         assert!(from("192.0.2.7").is_some());
+    }
+
+    /// However slowly, as long as it takes something.
+    #[tokio::test]
+    async fn a_line_waits_for_whoever_still_reads() {
+        let time = Duration::from_secs(1);
+        let (mut here, mut there) = tokio::io::duplex(1);
+        let read = async {
+            for _ in 0..60 {
+                tokio::time::sleep(time / 40).await;
+                there.read_u8().await.expect("some of it");
+            }
+        };
+        let (sent, ()) = tokio::join!(send_within(time, &mut here, &[b'x'; 60]), read);
+        assert!(sent.is_ok());
+        let stuck = send_within(time / 40, &mut here, b"xx").await;
+        assert_eq!(stuck.expect_err("full").kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

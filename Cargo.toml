@@ -15,6 +15,7 @@ publish = false
 
 [workspace.dependencies]
 # internal: crates named loft-* came from agentloft (Apache-2.0, README.md), those named aere-* are ours (GPL-3.0)
+aere-reader = { path = "crates/aere-reader" }
 aere-secure = { path = "crates/aere-secure" }
 aere-door = { path = "crates/aere-door" }
 aere-artifacts = { path = "crates/aere-artifacts" }
@@ -130,6 +131,10 @@ opt-level = 1
 # in a debug build would stutter.
 [profile.dev.package.loft-raster]
 opt-level = 3
+
+# Takes in the pictures of documents and pages.
+[profile.dev.package.aere-reader]
+opt-level = 1
 
 # Their tests cut and read texts of many megabytes.
 [profile.dev.package.aere-wire]

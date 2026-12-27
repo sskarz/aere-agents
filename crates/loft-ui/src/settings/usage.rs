@@ -534,6 +534,7 @@ fn agent_name(id: &str) -> String {
         HarnessId::OPENCODE => "OpenCode".into(),
         HarnessId::ANTIGRAVITY => "Antigravity".into(),
         HarnessId::KIRO => "Kiro".into(),
+        HarnessId::COPILOT => "GitHub Copilot".into(),
         other => other.to_owned(),
     }
 }

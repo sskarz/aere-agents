@@ -1080,11 +1080,18 @@ pub enum Request {
         project_id: ProjectId,
     },
     /// Run one or all `[[verify]]` verification gates in `thread_id`'s working
-    /// directory (`Response::VerifyResults`).
+    /// directory (`Response::VerifyResults`). None runs while the person has
+    /// not allowed every one of them (`Response::VerifyAsk`).
     RunVerify {
         thread_id: ThreadId,
         #[serde(default)]
         check: Option<String>,
+    },
+    /// The person was shown these commands of a project's checks or actions
+    /// and allowed them, to the letter, from now on.
+    AllowCommands {
+        project_id: ProjectId,
+        commands: Vec<String>,
     },
 }
 
@@ -1416,6 +1423,11 @@ pub enum Response {
     VerifyResults {
         results: Vec<VerifyCheckResult>,
     },
+    /// The checks whose commands the person has to allow first
+    /// (`Request::AllowCommands`), then ask for the run again.
+    VerifyAsk {
+        checks: Vec<VerifyCheckSpec>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1523,7 +1535,7 @@ pub struct EventEnvelope {
     pub event: Event,
 }
 
-/// Domain events. Persisted in the daemon's event log and fanned out to
+/// Domain events. Applied to what the daemon keeps and fanned out to
 /// subscribers. Each variant carries the full new state of the entity it
 /// touches, so clients can apply them without extra queries.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

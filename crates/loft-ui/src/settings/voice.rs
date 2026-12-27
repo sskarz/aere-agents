@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings ▸ Voice: dictation into the composer (`[voice]`). Which speech
 //! model turns speech into text (downloaded to the daemon's computer), the
 //! language, how long a model stays in memory, and what tidies transcripts:
@@ -67,12 +68,11 @@ const LANGUAGES: &[(&str, &str)] = &[
     ("vi", "Vietnamese"),
 ];
 
-/// Agents that can tidy a transcript on the user's plan, each with the
-/// small model offered first (`None`: the agent's default).
-const AGENTS: &[(&str, &str, Option<&str>)] = &[
-    (HarnessId::CLAUDE, "Claude Code", Some("haiku")),
-    (HarnessId::CODEX, "Codex", None),
-    (HarnessId::OPENCODE, "OpenCode", None),
+/// Agents that can tidy a transcript on the user's plan.
+const AGENTS: &[(&str, &str)] = &[
+    (HarnessId::CLAUDE, "Claude Code"),
+    (HarnessId::CODEX, "Codex"),
+    (HarnessId::OPENCODE, "OpenCode"),
 ];
 
 /// An agent (id, name) with its small models (id, name).
@@ -758,18 +758,15 @@ impl SettingsView {
         // Agents installed here, each with its small models.
         let agents: Vec<AgentModels> = AGENTS
             .iter()
-            .filter(|(id, _, _)| {
+            .filter(|(id, _)| {
                 store
                     .harness_status
                     .get(&HarnessId((*id).to_owned()))
                     .is_none_or(|s| s.installed)
                     && !store.disabled_agents.contains(*id)
             })
-            .map(|(id, name, small)| {
+            .map(|(id, name)| {
                 let mut models: Vec<(String, String)> = Vec::new();
-                if let Some(small) = small {
-                    models.push(((*small).to_owned(), capitalized(small)));
-                }
                 for m in store
                     .models
                     .get(&HarnessId((*id).to_owned()))
@@ -879,7 +876,7 @@ impl SettingsView {
         }
         // The agents' small models, for the cleanup picker.
         self.store.update(cx, |s, cx| {
-            for (id, _, _) in AGENTS {
+            for (id, _) in AGENTS {
                 s.ensure_models(HarnessId((*id).to_owned()), cx);
             }
         });
@@ -1003,14 +1000,6 @@ fn languages_label(languages: &[String]) -> String {
     }
 }
 
-fn capitalized(s: &str) -> String {
-    let mut chars = s.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
-}
-
 fn loaded_hint(status: &VoiceStatus) -> String {
     let names: Vec<&str> = status
         .loaded
@@ -1054,8 +1043,8 @@ fn cleanup_label(current: &str, status: &VoiceStatus, agents: &[AgentModels]) ->
     let (agent, model) = current.split_once(':').unwrap_or((current, ""));
     let name = AGENTS
         .iter()
-        .find(|(id, _, _)| *id == agent)
-        .map(|(_, name, _)| *name)
+        .find(|(id, _)| *id == agent)
+        .map(|(_, name)| *name)
         .unwrap_or(agent);
     if model.is_empty() {
         return name.to_owned();

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A simulator's screen when it is turned.
 //!
 //! The device's framebuffer is always as the screen is built (portrait for
@@ -8,6 +9,17 @@
 //! built.
 
 use loft_protocol::DeviceOrientation;
+
+/// Whether a picture of `width` × `height` pixels of four bytes, a row every
+/// `row_bytes`, lies within `size` bytes.
+pub fn lies_within(width: usize, height: usize, row_bytes: usize, size: usize) -> bool {
+    let row = width.checked_mul(4);
+    let all = row_bytes.checked_mul(height);
+    width > 0
+        && height > 0
+        && row.is_some_and(|row| row <= row_bytes)
+        && all.is_some_and(|all| all <= size)
+}
 
 /// Which way the frontmost interface is turned, as CoreSimulator reports it
 /// (`UIInterfaceOrientation`: 1 portrait, 2 upside down, 3 landscape left,
@@ -169,6 +181,17 @@ mod tests {
 
     fn close(a: (f64, f64), b: (f64, f64)) -> bool {
         (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_picture_lies_within_its_memory() {
+        assert!(lies_within(100, 10, 400, 4000));
+        assert!(lies_within(100, 10, 448, 4480));
+        assert!(!lies_within(100, 10, 399, 4000));
+        assert!(!lies_within(100, 10, 400, 3999));
+        assert!(!lies_within(0, 10, 400, 4000));
+        assert!(!lies_within(usize::MAX, 2, 400, usize::MAX));
+        assert!(!lies_within(1, usize::MAX, usize::MAX, usize::MAX));
     }
 
     #[test]

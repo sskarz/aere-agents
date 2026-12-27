@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Startup reaper (PLAN §5.4): agent processes recorded by a previous daemon
 //! that are still alive get their process group terminated.
 
@@ -134,6 +135,19 @@ mod tests {
         assert!(matches_command("/path with spaces/kiro-cli acp", kind));
         assert!(!matches_command("/bin/kiro-cli chat", kind));
         assert!(!matches_command("/bin/sleep kiro-cli acp", kind));
+    }
+
+    #[test]
+    fn recognizes_a_copilot_process() {
+        let kind = loft_protocol::HarnessId::COPILOT;
+        // It is a script of Node's or a program of its own.
+        assert!(matches_command("/bin/copilot --acp --stdio", kind));
+        assert!(matches_command(
+            "node /lib/@github/copilot/index.js --acp",
+            kind
+        ));
+        assert!(!matches_command("/bin/sleep 300", kind));
+        assert!(!matches_command("", kind));
     }
 
     #[test]

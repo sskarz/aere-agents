@@ -3,6 +3,7 @@
 //! (`crates/aere-door`) on this daemon's core.
 
 use crate::conn::Hub;
+use crate::outbox::Outbox;
 use aere_door::{Change, Door, Engine, FindProgram, Made, NewChat};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
@@ -16,7 +17,7 @@ use loft_protocol::{
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::broadcast;
 
 /// The door, or why there is none, for the person.
 pub(crate) type Doorway = Result<Arc<Door>, Arc<str>>;
@@ -103,15 +104,11 @@ pub(crate) fn unsaved(why: aere_door::Unsaved) -> ErrorBody {
 
 /// A subscriber of it: how it is now, and again whenever that changes.
 /// While `is_page`, a new device may ask to come in.
-pub(crate) async fn forward(
-    door: Doorway,
-    is_page: bool,
-    sub_id: u64,
-    out: mpsc::UnboundedSender<ServerMsg>,
-) {
-    let send = |status: DoorStatus| {
+pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outbox) {
+    let send = async |status: DoorStatus| {
         let snapshot = Snapshot::Door { status };
-        out.send(ServerMsg::Snapshot { sub_id, snapshot }).is_ok()
+        let sent = out.send(ServerMsg::Snapshot { sub_id, snapshot });
+        sent.await.is_ok()
     };
     let door = match door {
         Ok(door) => door,
@@ -119,7 +116,8 @@ pub(crate) async fn forward(
             send(DoorStatus {
                 problem: Some(why.to_string()),
                 ..DoorStatus::default()
-            });
+            })
+            .await;
             return;
         }
     };
@@ -127,7 +125,7 @@ pub(crate) async fn forward(
     let mut status = door.status();
     loop {
         let now = status.borrow_and_update().clone();
-        if !send(now) || status.changed().await.is_err() {
+        if !send(now).await || status.changed().await.is_err() {
             return;
         }
     }

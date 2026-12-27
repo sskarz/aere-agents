@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Thin helpers over quick-xml's streaming reader.
 //!
 //! Elements are matched by local name (`w:p` → `p`) so documents that use
@@ -147,9 +148,26 @@ pub fn on_off(e: &BytesStart<'_>, name: &str) -> bool {
     }
 }
 
+/// A number in a place where documents have sizes, positions and shares. One
+/// far past any of them is taken for a mistake: with infinity, or what is not a
+/// number, no position can be worked out.
+pub fn number(text: &str) -> Option<f64> {
+    let number: f64 = text.trim().parse().ok()?;
+    (number.abs() <= 1e12).then_some(number)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_nothing_can_be_done_with_are_none() {
+        assert_eq!(number(" 1.5 "), Some(1.5));
+        assert_eq!(number("-1e12"), Some(-1e12));
+        for text in ["NaN", "inf", "-inf", "1e13", "1e999", ""] {
+            assert_eq!(number(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn text_with_entities() {

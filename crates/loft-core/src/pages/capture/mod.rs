@@ -43,7 +43,7 @@ use super::automation::Agent;
 use super::cdp::Event;
 use super::{Browser, Page, lock};
 use loft_page_script::{BrowserCommand, BrowserError};
-use loft_protocol::PageId;
+use loft_protocol::{PageId, ThreadId};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -233,6 +233,9 @@ async fn network_off(
     }
 }
 
+/// In the temporary directory: every thread's captures.
+const FOLDER: &str = "agentloft-browser";
+
 /// Where the thread's captures are saved: a folder of its own in the
 /// temporary directory, the user's only.
 pub(in crate::pages) fn folder(page: &Page) -> Result<PathBuf, BrowserError> {
@@ -244,11 +247,19 @@ pub(in crate::pages) fn folder(page: &Page) -> Result<PathBuf, BrowserError> {
         ))
     };
     // Both levels the user's own (on Linux the temporary folder is shared).
-    let base = loft_config::private_temp_dir("agentloft-browser")
-        .map_err(|e| failed(&std::env::temp_dir().join("agentloft-browser"), e))?;
+    let base = loft_config::private_temp_dir(FOLDER)
+        .map_err(|e| failed(&std::env::temp_dir().join(FOLDER), e))?;
     let dir = base.join(thread.as_str());
     loft_config::private_dir(&dir).map_err(|e| failed(&dir, e))?;
     Ok(dir)
+}
+
+/// Deletes what [`folder`] holds for a thread.
+pub(crate) fn delete_all(thread: &ThreadId) {
+    let base = std::env::temp_dir().join(FOLDER);
+    if loft_config::is_own_dir(&base) {
+        let _ = std::fs::remove_dir_all(base.join(thread.as_str()));
+    }
 }
 
 /// A file name an agent gave (or `stem-<time>.ext`): a plain name, in the

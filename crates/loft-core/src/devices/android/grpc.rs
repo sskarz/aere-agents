@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A small gRPC client for the Android emulator's control service
 //! (`android.emulation.control.EmulatorController`), over plain HTTP/2 on
 //! localhost. gRPC on the wire is a POST per call whose body is a series of
@@ -15,6 +16,11 @@ use tokio::sync::watch;
 const SERVICE: &str = "/android.emulation.control.EmulatorController/";
 /// Per-stream receive window: a whole picture in flight at once.
 const WINDOW: u32 = 8 << 20;
+/// The largest message taken: a picture of the largest screen, three bytes a
+/// pixel.
+const MAX_MESSAGE: usize = 128 << 20;
+/// How long the emulator may take to answer.
+const ANSWER_TIME: Duration = Duration::from_secs(20);
 
 /// One HTTP/2 connection to an emulator. Cheap to clone; calls run side by
 /// side on it.
@@ -40,6 +46,7 @@ impl Grpc {
             .initial_window_size(WINDOW)
             .initial_connection_window_size(WINDOW * 2)
             .max_frame_size(1 << 20)
+            .max_header_list_size(64 << 10)
             .handshake::<_, Bytes>(tcp)
             .await
             .context("the emulator's control service refused HTTP/2")?;
@@ -96,12 +103,14 @@ impl Grpc {
         method: &str,
         request: &Q,
     ) -> anyhow::Result<R> {
-        let (response, mut body) = self.open(method).await?;
-        body.send_data(frame(request), true)?;
-        let mut replies = Replies::new(method, response.await?)?;
-        replies
-            .next()
-            .await?
+        let answer = async {
+            let (response, mut body) = self.open(method).await?;
+            body.send_data(frame(request), true)?;
+            Replies::new(method, response.await?)?.next().await
+        };
+        tokio::time::timeout(ANSWER_TIME, answer)
+            .await
+            .unwrap_or(Ok(None))?
             .ok_or_else(|| anyhow!("the emulator didn't answer {method}"))
     }
 
@@ -141,7 +150,19 @@ pub struct Sender {
 }
 
 impl Sender {
-    pub fn send<Q: Message>(&mut self, message: &Q) -> anyhow::Result<()> {
+    /// Once the emulator has taken what was sent before, or most of it.
+    pub async fn send<Q: Message>(&mut self, message: &Q) -> anyhow::Result<()> {
+        self.body.reserve_capacity(1);
+        let taken = async {
+            while self.body.capacity() == 0 {
+                let more = std::future::poll_fn(|cx| self.body.poll_capacity(cx)).await;
+                more.ok_or_else(|| anyhow!("the emulator closed its input"))??;
+            }
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(ANSWER_TIME, taken)
+            .await
+            .context("the emulator takes no input")??;
         self.body.send_data(frame(message), false)?;
         Ok(())
     }
@@ -174,8 +195,13 @@ pub fn unframe(buf: &mut BytesMut) -> anyhow::Result<Option<Bytes>> {
         bail!("the emulator sent a compressed message");
     }
     let len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+    if len > MAX_MESSAGE {
+        bail!("the emulator sent a message of {len} bytes");
+    }
     if buf.len() < 5 + len {
-        buf.reserve(5 + len - buf.len());
+        // At once for a picture as we ask for them; a larger one makes room
+        // as it comes.
+        buf.reserve((5 + len - buf.len()).min(WINDOW as usize));
         return Ok(None);
     }
     buf.advance(5);
@@ -230,6 +256,11 @@ impl Replies {
             }
         }
     }
+}
+
+/// Whether [`Sender::send`] gave up waiting.
+pub fn took_too_long(err: &anyhow::Error) -> bool {
+    err.is::<tokio::time::error::Elapsed>()
 }
 
 fn check_status(method: &str, headers: &http::HeaderMap) -> anyhow::Result<()> {
@@ -547,6 +578,73 @@ mod tests {
         assert_eq!(TouchEvent::decode(first).unwrap(), touch);
         assert!(unframe(&mut buf).unwrap().is_some());
         assert!(unframe(&mut buf).unwrap().is_none());
+    }
+
+    /// Input an emulator doesn't take waits with who sends it.
+    #[tokio::test]
+    async fn input_waits_for_the_emulator() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let emulator = tokio::spawn(async move {
+            let mut server = h2::server::Builder::new()
+                .initial_window_size(10)
+                .handshake::<_, Bytes>(theirs)
+                .await
+                .unwrap();
+            let (request, _answer) = server.accept().await.unwrap().unwrap();
+            let mut body = request.into_body();
+            let mut read = 0;
+            // The connection goes on while the body is read.
+            let reading = async {
+                while let Some(part) = body.data().await {
+                    let part = part.unwrap();
+                    read += part.len();
+                    body.flow_control().release_capacity(part.len()).unwrap();
+                }
+            };
+            tokio::select! {
+                () = reading => {}
+                _ = std::future::poll_fn(|cx| server.poll_closed(cx)) => {}
+            }
+            read
+        });
+        let (mut client, connection) = h2::client::handshake(ours).await.unwrap();
+        tokio::spawn(connection);
+        let request = http::Request::post("http://emulator/").body(()).unwrap();
+        let (_answer, body) = client.send_request(request, false).unwrap();
+        let mut sender = Sender { body };
+        let key = KeyboardEvent {
+            text: "x".repeat(100),
+            ..Default::default()
+        };
+        let mut waited = 0;
+        for _ in 0..20 {
+            let mut sending = Box::pin(sender.send(&key));
+            tokio::select! {
+                biased;
+                sent = &mut sending => sent.unwrap(),
+                () = std::future::ready(()) => {
+                    waited += 1;
+                    sending.await.unwrap();
+                }
+            }
+        }
+        assert!(waited > 10, "{waited}");
+        drop(sender);
+        assert_eq!(emulator.await.unwrap(), 20 * frame(&key).len());
+    }
+
+    #[test]
+    fn a_length_alone_takes_no_memory() {
+        let said = |len: u32| {
+            let mut buf = BytesMut::from(&[0u8][..]);
+            buf.put_u32(len);
+            let message = unframe(&mut buf);
+            assert!(buf.capacity() <= 2 * WINDOW as usize);
+            message
+        };
+        assert!(said(MAX_MESSAGE as u32).unwrap().is_none());
+        assert!(said(MAX_MESSAGE as u32 + 1).is_err());
+        assert!(said(u32::MAX).is_err());
     }
 
     #[test]

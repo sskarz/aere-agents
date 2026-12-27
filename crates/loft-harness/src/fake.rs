@@ -75,6 +75,7 @@ pub async fn deny_all(session: &mut SessionHandle) -> Vec<String> {
         text: "go".into(),
         images: Vec::new(),
         handoff: None,
+        name_for: None,
     });
     session.commands.send(start).expect("a running session");
     let mut titles = Vec::new();
@@ -218,7 +219,7 @@ fn start_background_agents(
     let events = ends.events.clone();
     tokio::spawn(async move {
         let emit = |event| {
-            let _ = events.send(event);
+            events.send(event);
         };
         // The agents take turns, and the later ones have more to do.
         for round in 0..names.len() + 2 {

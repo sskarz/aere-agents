@@ -209,6 +209,7 @@ async fn run(paths: Paths) -> Result<()> {
         Arc::new(loft_harness_acp::AcpHarness::opencode()),
         Arc::new(loft_harness_acp::AcpHarness::antigravity()),
         Arc::new(loft_harness_acp::AcpHarness::kiro()),
+        Arc::new(loft_harness_acp::AcpHarness::copilot()),
         Arc::new(loft_harness::fake::FakeHarness),
     ];
     if let Ok(cfg) = loft_config::Config::load(&paths) {

@@ -19,7 +19,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # Image dimensions from file headers (reply images keep their proportions).
 imagesize = "0.14"
 # Pictures of the daemon's browser pages (JPEG), decoded for GPUI.
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+base64.workspace = true
 # The web access pairing link as a QR code, for a phone's camera.
 qrcode = { version = "0.14", default-features = false }
 # Pen lines and the font of the titles.
@@ -29,6 +30,7 @@ loft-view.workspace = true
 loft-client.workspace = true
 loft-config.workspace = true
 loft-docs = { path = "../loft-docs" }
+aere-reader.workspace = true
 loft-browser = { path = "../loft-browser" }
 # The Device panel's 3D device model (panel/device_model.rs).
 loft-raster.workspace = true
