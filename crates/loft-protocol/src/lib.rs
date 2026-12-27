@@ -957,6 +957,12 @@ pub enum Request {
     RunAutomation {
         id: AutomationId,
     },
+    /// The browser agents' pages run in: which it is, and setting one up
+    /// where there is none (`Response::BrowserApp`). Only from the app on
+    /// the daemon's computer.
+    BrowserApp {
+        action: BrowserAppAction,
+    },
     /// The speech and cleanup models and their state (`Response::Voice`).
     VoiceStatus,
     /// Start downloading a model (`Response::Voice`); `VoiceStatus` then
@@ -1403,6 +1409,9 @@ pub enum Response {
     Automation {
         automation: Automation,
     },
+    BrowserApp {
+        app: BrowserApp,
+    },
     Voice {
         status: VoiceStatus,
     },
@@ -1480,6 +1489,8 @@ pub enum ErrorCode {
     /// This connection isn't allowed to do that (a browser session asking
     /// for something only the desktop app may do).
     Forbidden,
+    /// There is no browser for the pages: `Request::BrowserApp` sets one up.
+    NoBrowser,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

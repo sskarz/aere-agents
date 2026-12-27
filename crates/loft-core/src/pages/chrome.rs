@@ -1,28 +1,37 @@
 // Changed for Aere Agents.
 //! Finding a Chromium-family browser on this machine. Agentloft doesn't
-//! ship one: it runs the one that is installed, headless, with a profile of
-//! its own.
+//! ship one: it runs one that is installed, headless, with a profile of its
+//! own, or the one it set up when the person asked for that
+//! (`browser_app.rs`).
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-/// What the user is told when there is none.
-pub const MISSING: &str = "The browser needs Google Chrome, Chromium, Microsoft Edge or Brave installed on this computer.";
+/// The browser the person named in the settings, if they did.
+pub fn configured(executable: Option<&str>) -> Option<Result<PathBuf, String>> {
+    let path = executable.map(str::trim).filter(|p| !p.is_empty())?;
+    let path = loft_config::expand_tilde(path);
+    Some(if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("No browser at {}.", path.display()))
+    })
+}
 
-/// The browser to run: the configured one, else the first installed.
-pub fn find(configured: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(path) = configured.map(str::trim).filter(|p| !p.is_empty()) {
-        let path = loft_config::expand_tilde(path);
-        return if path.is_file() {
-            Ok(path)
-        } else {
-            Err(format!("No browser at {}.", path.display()))
-        };
+/// The browsers that are installed, the one to prefer first.
+pub fn installed() -> Vec<PathBuf> {
+    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for path in candidates() {
+        if !path.is_file() {
+            continue;
+        }
+        // `google-chrome` and `google-chrome-stable` are one program.
+        let real = loft_config::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !found.iter().any(|(_, known)| *known == real) {
+            found.push((path, real));
+        }
     }
-    candidates()
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| MISSING.to_owned())
+    found.into_iter().map(|(path, _)| path).collect()
 }
 
 fn candidates() -> Vec<PathBuf> {
@@ -63,10 +72,13 @@ fn candidates() -> Vec<PathBuf> {
             "chromium",
             "chromium-browser",
             "microsoft-edge",
+            "microsoft-edge-stable",
             "brave-browser",
         ];
         let path = std::env::var_os("PATH").unwrap_or_default();
-        for dir in std::env::split_paths(&path) {
+        // An app started from a menu may know fewer folders than a shell.
+        let usual = ["/usr/bin", "/usr/local/bin", "/snap/bin"].map(PathBuf::from);
+        for dir in std::env::split_paths(&path).chain(usual) {
             out.extend(names.iter().map(|name| dir.join(name)));
         }
     }
@@ -79,6 +91,8 @@ fn candidates() -> Vec<PathBuf> {
 ///   page sends another site would act there as the person (`holds.rs` asks
 ///   about documents only).
 /// - No pages loaded ahead of time.
+/// - No page may record the screen. It would wait for ever for a choice in a
+///   window nobody sees, and macOS might ask for it in the app's name.
 ///
 /// What the browser itself kept there stays.
 pub fn prepare(profile: &Path) -> std::io::Result<()> {
@@ -94,6 +108,7 @@ pub fn prepare(profile: &Path) -> std::io::Result<()> {
         ("profile", "cookie_controls_mode", json!(1)),
         ("profile", "block_third_party_cookies", json!(true)),
         ("net", "network_prediction_options", json!(2)),
+        ("hardware", "screen_capture_enabled", json!(false)),
     ] {
         if !kept.is_object() {
             kept = json!({});
@@ -141,6 +156,10 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
         // "restore pages?" after it was stopped, no notice bars.
         "--hide-crash-restore-bubble".into(),
         "--disable-infobars".into(),
+        // Chrome only ever sees a stand-in microphone and camera. It opens
+        // the microphone as soon as a page asks for it, also where it then
+        // refuses the page, and macOS asks the person in the app's name.
+        "--use-fake-device-for-media-stream".into(),
         "--disable-prompt-on-repost".into(),
         // Going back loads the page again: one kept in memory would show
         // without a request that can be held (`holds.rs`).
@@ -188,11 +207,13 @@ mod tests {
     fn a_configured_browser_must_exist() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("chrome");
-        assert!(find(Some(&exe.to_string_lossy())).is_err());
+        let named = || configured(Some(&exe.to_string_lossy()));
+        assert!(named().unwrap().is_err());
         std::fs::write(&exe, "").unwrap();
-        assert_eq!(find(Some(&exe.to_string_lossy())).unwrap(), exe);
+        assert_eq!(named().unwrap().unwrap(), exe);
         // Blank means "find one".
-        assert_eq!(find(Some("  ")).is_ok(), find(None).is_ok());
+        assert_eq!(configured(Some("  ")), None);
+        assert_eq!(configured(None), None);
     }
 
     #[test]
@@ -205,6 +226,7 @@ mod tests {
             assert_eq!(kept["profile"]["cookie_controls_mode"], 1);
             assert_eq!(kept["profile"]["block_third_party_cookies"], true);
             assert_eq!(kept["net"]["network_prediction_options"], 2);
+            assert_eq!(kept["hardware"]["screen_capture_enabled"], false);
         };
         prepare(&profile).unwrap();
         set_up(&read());
@@ -235,6 +257,8 @@ mod tests {
             assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
             assert!(!args.iter().any(|a| a.contains("remote-debugging-port")));
             assert!(args.iter().any(|a| a == "--user-data-dir=/tmp/profile"));
+            // Never this computer's own microphone.
+            assert!(args.contains(&"--use-fake-device-for-media-stream".into()));
             // Muted whole, unless tabs are muted one by one.
             assert_eq!(args.iter().any(|a| a == "--mute-audio"), !sound);
             // Pages don't say a program drives them.

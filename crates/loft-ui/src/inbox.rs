@@ -215,6 +215,7 @@ impl InboxPage {
             req.kind,
             RequestKind::Question | RequestKind::Plan | RequestKind::Secret
         ) || !req.options.contains(&DecisionKind::AllowOnce)
+            || !crate::browser_setup::may_answer(req, DecisionKind::AllowOnce)
         {
             return None;
         }

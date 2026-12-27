@@ -32,9 +32,8 @@ pub(crate) enum ThreadCmd {
     /// (dropped unanswered if the turn ends first).
     AskAgent {
         title: String,
-        reason: String,
-        /// What a yes that lasts covers, if one is among the options.
-        covers: Option<String>,
+        /// The card's `detail`: its `decision_reason`, at least.
+        detail: serde_json::Value,
         options: Vec<DecisionKind>,
         decided: Decided,
     },
@@ -542,12 +541,11 @@ impl ThreadActor {
         match cmd {
             ThreadCmd::AskAgent {
                 title,
-                reason,
-                covers,
+                detail,
                 options,
                 decided,
             } => {
-                if let Err(err) = self.ask_agent(title, reason, covers, options, decided) {
+                if let Err(err) = self.ask_agent(title, detail, options, decided) {
                     tracing::warn!(?err, "ask about an agent's action");
                 }
             }
@@ -1620,14 +1618,14 @@ impl ThreadActor {
     fn ask_agent(
         &mut self,
         title: String,
-        reason: String,
-        covers: Option<String>,
+        mut detail: serde_json::Value,
         options: Vec<DecisionKind>,
         decided: Decided,
     ) -> CoreResult<()> {
         if self.core.sites.agent_left(&self.thread.id) {
             return Ok(());
         }
+        detail["ask"] = question(&title).into();
         let key = format!("agentloft-ask-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
             id: RequestId::new(),
@@ -1636,9 +1634,7 @@ impl ThreadActor {
             item_id: None,
             kind: RequestKind::ToolApproval,
             title: format!("Agentloft: {title}"),
-            detail: serde_json::json!({
-                "ask": question(&title), "decision_reason": reason, "covers": covers,
-            }),
+            detail,
             options,
             status: RequestStatus::Open,
             decision: None,

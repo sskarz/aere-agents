@@ -12,8 +12,10 @@
 use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
-    Attachment, ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request,
-    Response, Snapshot, Thread, ThreadId, Topic,
+    Attachment,
+    DecisionKind::{AllowOnce, AllowSession},
+    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request, Response, Snapshot,
+    Thread, ThreadId, Topic,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,6 +60,12 @@ impl Core {
                 decision,
                 reply: answer,
             } => {
+                // A yes that puts a program on this computer is given there.
+                if matches!(decision, AllowOnce | AllowSession)
+                    && self.asks_for_a_browser(&thread_id, &request_id)?
+                {
+                    return Err(no("A browser can only be set up on the computer itself"));
+                }
                 let respond = |reply| ThreadCmd::Respond {
                     request_id,
                     decision,

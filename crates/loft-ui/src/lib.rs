@@ -14,6 +14,7 @@ mod board;
 mod branch_picker;
 pub mod brand;
 mod browser_paste;
+mod browser_setup;
 mod btw;
 mod command_text;
 mod completion;

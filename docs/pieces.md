@@ -143,7 +143,7 @@ On 15. Setting up agents, signing in, connecting a phone or another machine. Few
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 
-Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. Publishing anything needs Sanskar's yes, each time.
+Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB). Publishing anything needs Sanskar's yes, each time.
 
 ## Later
 

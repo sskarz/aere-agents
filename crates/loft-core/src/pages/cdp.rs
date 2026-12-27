@@ -150,6 +150,15 @@ impl Cdp {
         exe: &Path,
         args: &[String],
     ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Event>), String> {
+        Self::launch_to(exe, args, Stdio::null())
+    }
+
+    /// [`Cdp::launch`] with somewhere for what it complains about.
+    pub fn launch_to(
+        exe: &Path,
+        args: &[String],
+        complains_to: Stdio,
+    ) -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Event>), String> {
         let io = |e: std::io::Error| format!("couldn't start the browser: {e}");
         let (browser_reads, we_write) = std::io::pipe().map_err(io)?;
         let (we_read, browser_writes) = std::io::pipe().map_err(io)?;
@@ -158,7 +167,10 @@ impl Cdp {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(complains_to)
+            // Of an agent this process may have been started by.
+            .env_remove(loft_config::THREAD_ENV)
+            .env_remove(loft_config::SESSION_PASS_ENV)
             .kill_on_drop(true);
         let child = spawn_with_pipes(command, browser_reads, browser_writes).map_err(io)?;
 

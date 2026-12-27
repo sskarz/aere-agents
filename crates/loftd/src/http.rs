@@ -21,23 +21,8 @@ fn get_through(
     limit: u64,
     within: Duration,
 ) -> anyhow::Result<String> {
-    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    // Cargo.toml picks the TLS stack per platform; ureq has to be told which.
-    // With the OS stack, trust the OS's certificates: ureq's default (its
-    // own bundled roots) turns the system's off, and Windows then rejects
-    // every chain ("unable to find any user-specified roots").
-    let (provider, roots) = if cfg!(any(target_os = "macos", windows)) {
-        (TlsProvider::NativeTls, RootCerts::PlatformVerifier)
-    } else {
-        (TlsProvider::Rustls, RootCerts::WebPki)
-    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            TlsConfig::builder()
-                .provider(provider)
-                .root_certs(roots)
-                .build(),
-        )
+        .tls_config(tls())
         .proxy(proxy)
         // An encrypted address isn't sent on to one that is not.
         .https_only(!url.starts_with("http://"))
@@ -52,6 +37,24 @@ fn get_through(
         answer.body_mut().with_config().limit(limit + 1).reader(),
         limit,
     )
+}
+
+/// How an encrypted connection is made, and whom it trusts.
+pub(crate) fn tls() -> ureq::tls::TlsConfig {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    // Cargo.toml picks the TLS stack per platform; ureq has to be told which.
+    // With the OS stack, trust the OS's certificates: ureq's default (its
+    // own bundled roots) turns the system's off, and Windows then rejects
+    // every chain ("unable to find any user-specified roots").
+    let (provider, roots) = if cfg!(any(target_os = "macos", windows)) {
+        (TlsProvider::NativeTls, RootCerts::PlatformVerifier)
+    } else {
+        (TlsProvider::Rustls, RootCerts::WebPki)
+    };
+    TlsConfig::builder()
+        .provider(provider)
+        .root_certs(roots)
+        .build()
 }
 
 /// All of `from`, unless it is longer than `limit` bytes.

@@ -19,6 +19,7 @@ Without a press of a button, once there is a reason:
 | A plan's limits | The agent's maker, through the agent's own program | Settings ▸ Usage is open, or the pointer is on the gauge in a chat; an iPhone is connected, once in 4 minutes at most | Settings ▸ Agents: turn the agent off |
 | Automations | The agent's maker, through the agent's own program | At the time the person set | Turn the automation off |
 | Going on when a plan's limit is over (off unless turned on) | The agent's maker, through the agent's own program | When the limit is reset | `[threads] resume_at_reset = false`, or the chat's own switch |
+| Whether the browser Aere Agents set up has a newer version, and that version | Google: `googlechromelabs.github.io`, then `storage.googleapis.com` | Only where the person had one set up: a page opens in it, once a day at most, or an hour later if Google can't be reached | Settings ▸ Browser ▸ Keep it updated, or `[browser] keep_updated = false` |
 | Where this computer is, on the same local network (Bonjour: a mark of its key and a port, and its name while the page for it is open) | Everybody on that network, not past it | The page for other machines is open, or a device that comes without SSH was allowed | Turn sharing off there |
 | A question where the person's other machines are (Bonjour: marks of their keys) | Everybody on the same local network, not past it | The page for other machines is open, or one that is connected both ways can't be reached while the app shows them | Take them out of the list |
 | A line to each machine that is connected both ways | That machine, where it was the last time or says it is now | The app shows them, and a minute longer | Take it out of the list |
@@ -28,7 +29,7 @@ Without a press of a button, once there is a reason:
 
 ## When asked
 
-A message to an agent; an agent's update and sign-in; cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; a library that a view drawn by an agent loads from one of the code sites in `loft-view`.
+A message to an agent; an agent's update and sign-in; cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; Google's Chrome, where there is no browser and the person presses Set up browser (`googlechromelabs.github.io` says which version, `storage.googleapis.com` has the file); a library that a view drawn by an agent loads from one of the code sites in `loft-view`.
 
 ## Not ours to say
 
