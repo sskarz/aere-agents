@@ -1138,7 +1138,12 @@ async fn a_stopped_coordinators_agent_goes_on_with_nothing() {
         let lead = lead.again().await;
         is_as_it_was(&lead);
         lead.person_writes("Go on.").await;
-        until("it read both", || lead.told(&lead.chat).len() == 3).await;
+        // What came of the thread meanwhile may follow at once.
+        until("it read both", || lead.told(&lead.chat).len() >= 3).await;
+        let read: Vec<_> = (lead.told(&lead.chat).into_iter())
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(read[1..3], ["Go on.", "Which?"], "{how}");
         assert!(!lead.core().is_stopped_coordinator(&lead.chat));
     }
 }

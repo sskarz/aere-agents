@@ -1473,8 +1473,10 @@ async fn an_automation_without_a_mode_goes_on_with_no_more_rights() {
 }
 
 /// An agent whose program ends once a file is there.
+#[cfg(unix)]
 struct Ends(std::path::PathBuf);
 
+#[cfg(unix)]
 impl loft_harness::Harness for Ends {
     fn id(&self) -> HarnessId {
         HarnessId(HarnessId::FAKE.into())
