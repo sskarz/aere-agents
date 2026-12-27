@@ -270,6 +270,8 @@ fn a_rule_comes_through_a_tidy_unchanged() {
             for file in ["a.md", "b.md", INDEX] {
                 meta.sign(file, &text, &Author::person(), true, start());
             }
+            std::fs::write(staged.join("c.md"), note("Gamma", "Third", "")).unwrap();
+            meta.sign("c.md", "", &tidy_author(), true, start());
             let meta = serde_json::to_vec(&meta).unwrap();
             std::fs::write(staged.join(".aere/meta.json"), meta).unwrap();
         },
@@ -278,7 +280,9 @@ fn a_rule_comes_through_a_tidy_unchanged() {
         done(tamper(change).unwrap());
         assert_eq!(lab.text("r.md").as_ref(), Some(&text));
         assert!(lab.is_rule("r.md") && !lab.is_rule("a.md") && !lab.is_rule("b.md"));
+        assert!(!lab.notes.path().join("R.md").exists() || lab.text("R.md") == lab.text("r.md"));
     }
+    assert!(!lab.is_rule("c.md"));
     let by = |file| lab.notes.note(file).unwrap().unwrap().0.by;
     assert_eq!((by("a.md"), by("b.md")), (None, Some(coordinator())));
 
@@ -305,6 +309,16 @@ fn a_rule_comes_through_a_tidy_unchanged() {
         refused(refusal, why);
         assert_eq!(lab.index(), index);
     }
+    let refusal = tamper(&|staged| std::fs::remove_file(staged.join(INDEX)).unwrap());
+    refused(refusal, "removed the index");
+    let refusal = tamper(&|staged| {
+        for number in 0..=crate::MAX_NOTES {
+            let text = note(&format!("N{number}"), "One more", "");
+            std::fs::write(staged.join(format!("n{number}.md")), text).unwrap();
+        }
+    });
+    refused(refusal, "too many notes");
+    assert_eq!(lab.index(), index);
     assert!(lab.text("a.md").unwrap().contains("Theirs."));
 }
 
@@ -426,4 +440,70 @@ fn two_notes_that_differ_in_case_come_back_as_two() {
     tidy(&lab).undo(lab.now()).unwrap();
     let after: Vec<_> = ["A.md", "a.md"].map(|file| lab.text(file)).into();
     assert_eq!(before, after);
+}
+
+/// What the tidy's tools let it do, it can finish.
+#[test]
+fn a_tidy_can_shorten_what_was_too_long() {
+    let lab = ready();
+    let text = rule("Checks", "always check", "always check\n");
+    lab.notes.write("r.md", &text, None, lab.now()).unwrap();
+    // By hand: an index over the limit, and a note whose line names the rule.
+    let sly = note("Gamma", "Read before r.md", "");
+    lab.notes.write("c.md", &sly, None, lab.now()).unwrap();
+    let more = "- more\n".repeat(crate::MAX_INDEX_LINES + 5);
+    // The rule's own line is in the person's words.
+    let index = lab.index().replace("(r.md): What", "(r.md): Exactly what");
+    lab.write_by_hand(INDEX, index + &more);
+    let run = tidy(&lab).begin().unwrap().unwrap();
+    let notes = run.notes();
+    notes.delete("c.md", &tidy_author(), lab.now()).unwrap();
+    notes
+        .replace(
+            INDEX,
+            &"- more\n".repeat(crate::MAX_INDEX_LINES),
+            "",
+            &tidy_author(),
+            &[],
+            lab.now(),
+        )
+        .unwrap();
+    assert_eq!(done(run.finish(lab.now()).unwrap()).removed, ["Gamma"]);
+    assert!(!lab.index().contains("c.md") && lab.index().contains("(r.md): Exactly"));
+}
+
+/// The person pasted a book into a note since. Undo leaves that one alone.
+#[test]
+fn one_file_that_cant_be_read_doesnt_block_undo() {
+    let lab = ready();
+    let run = tidy(&lab).begin().unwrap().unwrap();
+    for file in ["a.md", "b.md"] {
+        run.notes().delete(file, &tidy_author(), lab.now()).unwrap();
+    }
+    done(run.finish(lab.now()).unwrap());
+    let long = "x".repeat(crate::MAX_FILE_BYTES + 1);
+    lab.write_by_hand("a.md", &long);
+    tidy(&lab).undo(lab.now()).unwrap();
+    assert!(lab.text("b.md").is_some());
+    let theirs = std::fs::read_to_string(lab.notes.path().join("a.md")).unwrap();
+    assert_eq!(theirs, long);
+}
+
+#[test]
+fn a_set_like_todays_notes_goes_without_a_trace() {
+    let lab = ready();
+    let kept = tidied(&lab, "Old.", "New.").snapshot.unwrap();
+    lab.replace("a.md", "New.", "Old.").unwrap();
+    tidy(&lab).put_back(&kept, lab.now()).unwrap();
+    assert!(tidy(&lab).snapshots().unwrap().is_empty());
+}
+
+#[test]
+fn a_tidy_thrown_away_leaves_the_earlier_sets() {
+    let lab = ready();
+    tidied(&lab, "Old.", "New.");
+    let run = tidy(&lab).begin().unwrap().unwrap();
+    std::fs::remove_file(tidy_file(&lab, "tally.json")).unwrap();
+    drop(run);
+    assert_eq!(tidy(&lab).snapshots().unwrap().len(), 1);
 }

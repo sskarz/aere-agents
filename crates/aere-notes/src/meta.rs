@@ -163,11 +163,19 @@ pub(crate) fn time_of(text: &str, format: &[BorrowedFormatItem<'_>]) -> Option<S
     system_time(PrimitiveDateTime::parse(text, format).ok()?.assume_utc())
 }
 
+fn is_made_up(at: SystemTime, now: SystemTime) -> bool {
+    at > now + Duration::from_secs(24 * 60 * 60)
+}
+
+/// For throwing away what is at the end: `kept` is newest first.
+pub(crate) fn made_up_last<T>(kept: &mut [T], now: SystemTime, at: impl Fn(&T) -> SystemTime) {
+    kept.sort_by_key(|one| is_made_up(at(one), now));
+}
+
 /// `now`, or right after the newest of `kept`, so that two in one moment stay in order. One from days ahead doesn't count: a
 /// clock was wrong, or somebody made it up.
 pub(crate) fn after(kept: impl Iterator<Item = SystemTime>, now: SystemTime) -> SystemTime {
-    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-    kept.filter(|at| *at < now + DAY)
+    kept.filter(|at| !is_made_up(*at, now))
         .map(|at| at + Duration::from_millis(1))
         .fold(now, SystemTime::max)
 }

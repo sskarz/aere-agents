@@ -121,20 +121,13 @@ fn a_program_that_holds_the_notes_is_not_waited_for_for_ever() {
 #[cfg(unix)]
 #[test]
 fn a_lock_that_was_removed_locks_nothing() {
-    use crate::file;
+    use crate::file::is_still;
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("lock");
     let old = std::fs::File::create(&path).unwrap();
-    old.lock().unwrap();
-    std::thread::scope(|scope| {
-        let waits = scope.spawn(|| {
-            file::lock(&path, Duration::from_secs(600))
-                .unwrap()
-                .unwrap()
-        });
-        std::fs::remove_file(&path).unwrap();
-        old.unlock().unwrap();
-        let _held = waits.join().unwrap();
-        assert!(file::lock(&path, Duration::ZERO).unwrap().is_none());
-    });
+    assert!(is_still(&path, &old).unwrap());
+    std::fs::remove_file(&path).unwrap();
+    assert!(!is_still(&path, &old).unwrap());
+    let new = std::fs::File::create(&path).unwrap();
+    assert!(!is_still(&path, &old).unwrap() && is_still(&path, &new).unwrap());
 }

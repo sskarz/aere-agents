@@ -151,7 +151,14 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
 fn clear(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(found) if found.is_dir() => remove_folder(path),
-        Ok(_) => remove(path),
+        // On Windows a link to a folder goes like a folder.
+        Ok(_) => remove(path).or_else(|error| {
+            if cfg!(windows) {
+                fs::remove_dir(path)
+            } else {
+                Err(error)
+            }
+        }),
         Err(_) => Ok(()),
     }
 }
@@ -162,14 +169,21 @@ pub(crate) fn remove_folder(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     step("remove", path)?;
-    // The standard library goes into each folder with a file open and some of the stack used. Ours are four deep, and one that
-    // somebody made thousands deep would end the program: what is deeper is brought up first.
-    const DEEP: usize = 8;
+    bring_up(path)?;
+    fs::remove_dir_all(path)
+}
+
+/// Afterwards no folder in `path` is more than a few deep. The standard library goes into each with a file open and some of the
+/// stack used, so one that somebody made thousands deep would end the program.
+pub(crate) fn bring_up(path: &Path) -> io::Result<()> {
+    // Few enough for the longest names: a Mac takes a path of 1,024 bytes.
+    const DEEP: usize = 2;
     let mut brought_up = 0..;
     let mut folders = vec![(path.to_owned(), 0)];
     while let Some((folder, depth)) = folders.pop() {
-        for entry in fs::read_dir(&folder)? {
-            let entry = entry?;
+        // All of them before any is moved.
+        let entries: Vec<_> = fs::read_dir(&folder)?.collect::<io::Result<_>>()?;
+        for entry in entries {
             if !entry.file_type()?.is_dir() {
                 continue;
             }
@@ -187,7 +201,7 @@ pub(crate) fn remove_folder(path: &Path) -> io::Result<()> {
             }
         }
     }
-    fs::remove_dir_all(path)
+    Ok(())
 }
 
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
@@ -283,7 +297,7 @@ pub(crate) fn lock(path: &Path, patience: Duration) -> io::Result<Option<Lock>> 
 }
 
 /// Whether `file` is what is at `path` now.
-fn is_still(path: &Path, file: &File) -> io::Result<bool> {
+pub(crate) fn is_still(path: &Path, file: &File) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -328,6 +342,8 @@ pub(crate) mod failing {
         Dead,
         /// A disk that was full for a moment.
         Fine,
+        /// One that stays full: nothing can be written, but moved and removed.
+        Full,
     }
 
     thread_local! {
@@ -373,6 +389,7 @@ pub(crate) mod failing {
         }
         match FAIL.get() {
             None => {}
+            Some((0, Then::Full)) if what == "rename" || what == "remove" => {}
             Some((0, then)) => {
                 if then == Then::Fine {
                     FAIL.set(None);

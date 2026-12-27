@@ -1,40 +1,11 @@
 //! A folder that today's Aere wrote (`tools/record-notes`).
 
-use std::{collections::BTreeMap, fs, path::Path};
-
 use super::*;
 use crate::{Outcome, Version, meta::Meta};
 
 /// The recorded folder, copied to where this test may write.
 fn recorded() -> Lab {
-    let lab = Lab::new();
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("recorded");
-    for (file, bytes) in files(&from) {
-        let to = lab.base().join(file);
-        fs::create_dir_all(to.parent().unwrap()).unwrap();
-        fs::write(to, bytes).unwrap();
-    }
-    lab
-}
-
-/// Everything in a folder.
-fn files(folder: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
-    let mut files = BTreeMap::new();
-    let mut folders = vec![folder.to_owned()];
-    while let Some(next) = folders.pop() {
-        for entry in fs::read_dir(next).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                folders.push(path);
-            } else {
-                files.insert(
-                    path.strip_prefix(folder).unwrap().to_owned(),
-                    fs::read(path).unwrap(),
-                );
-            }
-        }
-    }
-    files
+    Lab::copy_of(&Path::new(env!("CARGO_MANIFEST_DIR")).join("recorded"))
 }
 
 fn at(millis: u64) -> SystemTime {

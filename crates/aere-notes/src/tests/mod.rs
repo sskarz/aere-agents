@@ -7,7 +7,12 @@ mod rules;
 mod tidy;
 mod words;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -34,8 +39,25 @@ impl Lab {
         }
     }
 
+    /// Another one like it, for much less work on the disk than making it again.
+    fn copy(&self) -> Self {
+        let copy = Self::copy_of(&self.base());
+        copy.minutes.set(self.minutes.get());
+        copy
+    }
+
+    fn copy_of(folder: &Path) -> Self {
+        let lab = Self::new();
+        for (file, bytes) in files(folder) {
+            let to = lab.base().join(file);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::write(to, bytes).unwrap();
+        }
+        lab
+    }
+
     /// The outer folder. It isn't there before the first call.
-    fn base(&self) -> std::path::PathBuf {
+    fn base(&self) -> PathBuf {
         self.folder.path().join("Project Memory")
     }
 
@@ -68,19 +90,39 @@ impl Lab {
 
     /// As the person does in an editor.
     fn write_by_hand(&self, file: &str, text: impl AsRef<[u8]>) {
-        std::fs::create_dir_all(self.notes.path()).unwrap();
-        std::fs::write(self.notes.path().join(file), text).unwrap();
+        fs::create_dir_all(self.notes.path()).unwrap();
+        fs::write(self.notes.path().join(file), text).unwrap();
     }
 }
 
+/// Everything in a folder.
+fn files(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(next) = folders.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.insert(
+                    path.strip_prefix(folder).unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                );
+            }
+        }
+    }
+    files
+}
+
 /// Where the tidy of that project keeps its files.
-fn tidy_folder(lab: &Lab) -> std::path::PathBuf {
+fn tidy_folder(lab: &Lab) -> PathBuf {
     let owner = OWNER.to_string().to_uppercase();
     lab.base().join(".tidy").join(owner)
 }
 
 /// Tests share a machine that may be busy: they wait for each other as long as it takes.
-fn book(folder: &std::path::Path) -> Notebook {
+fn book(folder: &Path) -> Notebook {
     Notebook::new(folder).patience(Duration::from_secs(600))
 }
 

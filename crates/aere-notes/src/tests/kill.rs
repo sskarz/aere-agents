@@ -71,9 +71,9 @@ const SAVES: [(&str, Work); 5] = [
 ];
 
 /// A save when it wasn't killed, and the notes before and after it.
-fn old_and_new(save: Work) -> (State, State) {
-    let old = State::of(&ready());
-    let lab = ready();
+fn old_and_new(first: &Lab, save: Work) -> (State, State) {
+    let old = State::of(first);
+    let lab = first.copy();
     save(&lab).unwrap();
     let new = State::of(&lab);
     assert_ne!(old, new);
@@ -82,11 +82,12 @@ fn old_and_new(save: Work) -> (State, State) {
 
 #[test]
 fn a_kill_at_any_step_leaves_the_old_notes_or_the_new_ones() {
+    let first = ready();
     for (name, save) in SAVES {
-        let (old, new) = old_and_new(save);
+        let (old, new) = old_and_new(&first, save);
         let (mut olds, mut news) = (0, 0);
         for steps in 0.. {
-            let lab = ready();
+            let lab = first.copy();
             let (_, was_killed) = after(steps, Then::Dead, || save(&lab).is_ok());
             let state = State::of(&lab);
             if state == old {
@@ -112,36 +113,46 @@ fn a_kill_at_any_step_leaves_the_old_notes_or_the_new_ones() {
 /// The program that finishes it is killed too.
 #[test]
 fn a_kill_while_it_is_finished_is_no_different() {
+    let first = ready();
     for (name, save) in SAVES {
-        let (old, new) = old_and_new(save);
-        for first in 0.. {
-            let mut was_killed = false;
-            for second in 0.. {
-                let lab = ready();
-                was_killed = after(first, Then::Dead, || save(&lab).is_ok()).1;
+        let (old, new) = old_and_new(&first, save);
+        let mut half_made = 0;
+        for steps in 0.. {
+            let killed = first.copy();
+            let (_, was_killed) = after(steps, Then::Dead, || save(&killed).is_ok());
+            if !was_killed {
+                break;
+            }
+            // Otherwise there is nothing to finish.
+            if !killed.notes.path().join(".aere/pending.json").exists() {
+                continue;
+            }
+            half_made += 1;
+            for more in 0.. {
+                let lab = killed.copy();
                 let look = || lab.notes.overview().is_ok();
-                let (_, was_killed_again) = after(second, Then::Dead, look);
+                let (_, was_killed_again) = after(more, Then::Dead, look);
                 let state = State::of(&lab);
-                assert!(state == old || state == new, "{name}: {first}, {second}");
+                assert!(state == old || state == new, "{name}: {steps}, {more}");
                 if !was_killed_again {
                     break;
                 }
             }
-            if !was_killed {
-                break;
-            }
         }
+        assert!(half_made > 3, "{name}: {half_made}");
     }
 }
 
 #[test]
 fn a_save_that_fails_changed_nothing() {
-    for (name, save) in SAVES {
-        let (old, new) = old_and_new(save);
+    let first = ready();
+    let kinds = [Then::Fine, Then::Full];
+    for ((name, save), then) in SAVES.iter().flat_map(|save| kinds.map(|then| (save, then))) {
+        let (old, new) = old_and_new(&first, *save);
         let mut failures = 0;
         for steps in 0.. {
-            let lab = ready();
-            let (is_saved, has_failed) = after(steps, Then::Fine, || save(&lab).is_ok());
+            let lab = first.copy();
+            let (is_saved, has_failed) = after(steps, then, || save(&lab).is_ok());
             // The very last step only clears up.
             let expected = if is_saved { &new } else { &old };
             assert_eq!(&State::of(&lab), expected, "{name}: after {steps} steps");
@@ -179,6 +190,38 @@ fn a_locked_file_stops_only_its_own_save() {
         assert_eq!(Some(lab.index()), old.overview.index);
         rename().unwrap();
     }
+}
+
+/// It is locked when a program was killed at a save of it. The notes can still be read.
+#[test]
+fn a_locked_file_doesnt_block_what_a_kill_left() {
+    let rename = |lab: &Lab| SAVES[1].1(lab).is_ok();
+    let first = ready();
+    for file in ["a.md", INDEX] {
+        for steps in 0.. {
+            let lab = first.copy();
+            let (_, was_killed) = after(steps, Then::Dead, || rename(&lab));
+            locked(file, || lab.notes.overview().unwrap());
+            if !was_killed {
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_save_too_big_to_write_down_is_refused_before_it_begins() {
+    let lab = ready();
+    let old = State::of(&lab);
+    let long = "x".repeat(crate::folder::MAX_PENDING_BYTES);
+    let folder = &lab.notes.folder;
+    let changes = vec![Change::new("c.md", None, Some(&long))];
+    refused(
+        folder.commit(changes, folder.meta().unwrap(), lab.now()),
+        "more than Aere can save at once",
+    );
+    assert!(!lab.notes.path().join("c.md").exists());
+    assert_eq!(State::of(&lab), old);
 }
 
 /// Between the look and the save, the person saved in their editor.
@@ -229,17 +272,19 @@ fn ready_to_tidy() -> Lab {
 
 #[test]
 fn a_tidy_killed_or_failed_at_any_step_can_be_undone_or_done_again() {
-    let old = State::of(&ready_to_tidy());
-    let lab = ready_to_tidy();
+    let first = ready_to_tidy();
+    let old = State::of(&first);
+    let lab = first.copy();
     run_tidy(&lab).unwrap();
     let new = State::of(&lab);
-    for then in [Then::Dead, Then::Fine] {
+    for then in [Then::Dead, Then::Fine, Then::Full] {
         let (mut olds, mut news) = (0, 0);
         for steps in 0.. {
-            let lab = ready_to_tidy();
+            let lab = first.copy();
             let (is_done, has_failed) = after(steps, then, || run_tidy(&lab).is_ok());
             let state = State::of(&lab);
-            let kept = tidy(&lab).snapshots().unwrap().len();
+            let snapshots = tidy(&lab).snapshots().unwrap();
+            let kept = snapshots.len();
             if state == new {
                 news += 1;
                 assert_eq!(kept, 1, "{steps}");
@@ -253,6 +298,11 @@ fn a_tidy_killed_or_failed_at_any_step_can_be_undone_or_done_again() {
                 assert_eq!(tally.chats, ["x"], "it is still due");
                 if then == Then::Fine {
                     assert_eq!((kept, tally.last), (0, None), "{steps}");
+                } else if let Some(last) = tally.last {
+                    // An Undo that is offered can be done.
+                    let is_last =
+                        |kept: &crate::Snapshot| Some(&kept.name) == last.snapshot.as_ref();
+                    assert!(snapshots.iter().any(is_last), "{steps}");
                 }
                 run_tidy(&lab).unwrap();
             }
@@ -265,39 +315,47 @@ fn a_tidy_killed_or_failed_at_any_step_can_be_undone_or_done_again() {
 }
 
 #[test]
-fn an_undo_killed_at_any_step_can_be_done_again() {
-    let old = State::of(&ready_to_tidy());
-    let (mut before, mut done) = (0, 0);
-    for steps in 0.. {
-        let lab = ready_to_tidy();
-        run_tidy(&lab).unwrap();
-        let tidied = State::of(&lab);
-        let now = lab.now();
-        let (_, was_killed) = after(steps, Then::Dead, || tidy(&lab).undo(now).is_ok());
-        let state = State::of(&lab);
-        if state == tidied {
-            before += 1;
-        } else {
-            assert_eq!(state, old, "half made after {steps} steps");
+fn an_undo_killed_or_failed_at_any_step_can_be_done_again() {
+    let first = ready_to_tidy();
+    let old = State::of(&first);
+    run_tidy(&first).unwrap();
+    let tidied = State::of(&first);
+    for then in [Then::Dead, Then::Fine, Then::Full] {
+        let (mut before, mut done) = (0, 0);
+        for steps in 0.. {
+            let lab = first.copy();
+            let now = lab.now();
+            let (_, has_failed) = after(steps, then, || tidy(&lab).undo(now).is_ok());
+            let state = State::of(&lab);
+            if state == tidied {
+                before += 1;
+                if then == Then::Fine {
+                    // Nothing of a refused one stays.
+                    assert_eq!(tidy(&lab).snapshots().unwrap().len(), 1, "{steps}");
+                }
+            } else {
+                assert_eq!(state, old, "half made after {steps} steps");
+            }
+            if tidy(&lab).tally().unwrap().last.unwrap().undone {
+                done += 1;
+            } else {
+                tidy(&lab).undo(now).unwrap();
+            }
+            assert_eq!(State::of(&lab), old, "{steps}");
+            if !has_failed {
+                break;
+            }
         }
-        if tidy(&lab).tally().unwrap().last.unwrap().undone {
-            done += 1;
-        } else {
-            tidy(&lab).undo(now).unwrap();
-        }
-        assert_eq!(State::of(&lab), old, "{steps}");
-        if !was_killed {
-            break;
-        }
+        assert!(before > 3 && done > 1, "{before} before, {done} done");
     }
-    assert!(before > 3 && done > 1, "{before} before, {done} done");
 }
 
 #[test]
 fn forgetting_can_go_on_after_a_kill() {
+    let first = ready_to_tidy();
+    run_tidy(&first).unwrap();
     for steps in 0.. {
-        let lab = ready_to_tidy();
-        run_tidy(&lab).unwrap();
+        let lab = first.copy();
         let forget = || tidy(&lab).forget(true).is_ok();
         let (_, was_killed) = after(steps, Then::Dead, forget);
         assert!(forget());
@@ -317,6 +375,7 @@ fn a_save_is_on_the_disk_before_the_next_step_counts_on_it() {
     let expected = [
         // The version, what is about to change, the note, the signatures.
         &file[1..],
+        &["sync"],
         &file[1..],
         &["sync"],
         &file[1..],
@@ -325,15 +384,20 @@ fn a_save_is_on_the_disk_before_the_next_step_counts_on_it() {
         &["sync"],
         &["remove"],
     ];
-    assert_eq!(steps_of(save), expected.concat());
+    // Windows has no way to sync the names in a folder.
+    let steps = expected
+        .iter()
+        .filter(|steps| cfg!(unix) || ***steps != ["sync"]);
+    assert_eq!(steps_of(save), steps.copied().collect::<Vec<_>>().concat());
 }
 
 #[test]
 fn what_the_person_wrote_after_the_kill_stays() {
+    let first = ready();
+    let old = first.text("a.md");
     let mut seen = 0;
     for steps in 0.. {
-        let lab = ready();
-        let old = lab.text("a.md");
+        let lab = first.copy();
         let (_, was_killed) = after(steps, Then::Dead, || {
             lab.replace(
                 "a.md",
@@ -369,6 +433,7 @@ fn a_broken_or_forged_note_of_a_save_does_nothing_outside() {
         serde_json::json!({
             "changes": [{ "file": file, "was": null, "now": now }],
             "meta": { "files": {} },
+            "old_meta": { "files": {} },
         })
     };
     let many: Vec<_> = (0..=2 * crate::MAX_FILES)
@@ -382,14 +447,16 @@ fn a_broken_or_forged_note_of_a_save_does_nothing_outside() {
         change("../outside.md", "x").to_string(),
         change(outside.to_str().unwrap(), "x").to_string(),
         change("long.md", &long).to_string(),
-        serde_json::json!({ "changes": many, "meta": { "files": {} } }).to_string(),
-        serde_json::json!({ "changes": [], "meta": { "files": { "a.md": 1 } } }).to_string(),
+        serde_json::json!({ "changes": many, "meta": { "files": {} }, "old_meta": { "files": {} } }).to_string(),
+        serde_json::json!({ "changes": [], "meta": { "files": { "a.md": 1 } }, "old_meta": { "files": {} } }).to_string(),
     ] {
-        let meta = std::fs::read(lab.notes.path().join(".aere/meta.json")).unwrap();
-        lab.write_by_hand(".aere/pending.json", pending);
-        lab.notes.overview().unwrap();
-        assert!(!outside.exists());
-        lab.write_by_hand(".aere/meta.json", meta);
-        assert_eq!(State::of(&lab), old);
+        for place in [".aere/pending.json", ".aere/back.json"] {
+            let meta = std::fs::read(lab.notes.path().join(".aere/meta.json")).unwrap();
+            lab.write_by_hand(place, &pending);
+            lab.notes.overview().unwrap();
+            assert!(!outside.exists() && !lab.notes.path().join(place).exists());
+            lab.write_by_hand(".aere/meta.json", meta);
+            assert_eq!(State::of(&lab), old);
+        }
     }
 }

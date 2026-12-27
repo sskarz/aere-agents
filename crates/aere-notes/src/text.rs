@@ -236,12 +236,22 @@ pub(crate) fn is_line_of(line: &str, file: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(')'))
 }
 
-/// All lines with a link to `file`, however they are written.
+/// Whether it is a line of the index for a note, whichever.
+pub(crate) fn is_entry(line: &str) -> bool {
+    let line = line.trim_start().strip_prefix(['-', '*', '+']);
+    line.is_some_and(|line| line.trim_start().starts_with('[') && line.contains("]("))
+}
+
+/// All lines that name `file`, in a link or not.
 pub(crate) fn lines_with<'a>(index: &'a str, file: &str) -> Vec<&'a str> {
-    let link = format!("({}", file.to_lowercase());
-    let has_link = |line: &str| {
+    let file = file.to_lowercase();
+    let names = |line: &&str| {
         let line = line.to_lowercase();
-        line.replace("(<", "(").replace("(./", "(").contains(&link)
+        line.match_indices(&file).any(|(at, _)| {
+            // Not the end of a longer name.
+            let before = line[..at].chars().next_back();
+            before.is_none_or(|c| !c.is_alphanumeric() && !"-_.".contains(c))
+        })
     };
-    index.split('\n').filter(|line| has_link(line)).collect()
+    index.split('\n').filter(names).collect()
 }

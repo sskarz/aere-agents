@@ -182,6 +182,13 @@ fn a_link_is_never_followed() {
     }
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), theirs);
 
+    // In the place of a file of Aere's own it is in the way, and goes.
+    let own = lab.notes.path().join(".aere/pending.json");
+    symlink(&outside, &own).unwrap();
+    lab.notes.overview().unwrap();
+    assert!(std::fs::symlink_metadata(&own).is_err());
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), theirs);
+
     // Swapped in after the folder was listed: opening it is refused too.
     assert!(crate::file::read(&lab.notes.path().join("link.md"), 100).is_err());
 }
@@ -476,6 +483,20 @@ fn a_folder_thousands_deep_is_removed_too() {
         std::fs::rename(&deep, next.join(&inside).join("d")).unwrap();
         deep = next;
     }
+    // A name of its own that is taken.
+    lab.write_by_hand("deep-0", "");
+    crate::file::bring_up(lab.notes.path()).unwrap();
+    let mut folders = vec![(lab.notes.path().to_owned(), 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        assert!(depth <= 2, "{folder:?}");
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                folders.push((entry.path(), depth + 1));
+            }
+        }
+    }
+    assert!(lab.notes.path().join("deep-0").is_file());
     book(&lab.base()).tidy(OWNER).forget(true).unwrap();
     assert!(!lab.notes.path().exists());
 }

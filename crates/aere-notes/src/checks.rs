@@ -75,7 +75,7 @@ pub(crate) fn check_text(
     is_person: bool,
 ) -> Result<Option<Front>, Refusal> {
     let front = if is_index {
-        check_index(text)?;
+        check_index(text, was)?;
         None
     } else {
         Some(check_note(text)?)
@@ -135,8 +135,12 @@ fn check_note(text: &str) -> Result<Front, Refusal> {
     Ok(front)
 }
 
-pub(crate) fn check_index(text: &str) -> Result<(), Refusal> {
+/// One that was too long by hand may stay so while it gets shorter.
+pub(crate) fn check_index(text: &str, was: Option<&str>) -> Result<(), Refusal> {
     let (lines, bytes) = (line_count(text), text.len());
+    if was.is_some_and(|was| lines <= line_count(was) && bytes <= was.len()) {
+        return Ok(());
+    }
     if lines <= MAX_INDEX_LINES && bytes <= MAX_INDEX_BYTES {
         return Ok(());
     }
@@ -304,7 +308,7 @@ pub fn claims_rule(text: &str) -> bool {
 
 pub(crate) fn rule_refusal() -> Refusal {
     Refusal::new(format!(
-        "Only the person makes rules. A note with type: rule needs source: with the person's exact words from their chats here (one or more whole sentences or lines, as they wrote them, at least {MIN_QUOTE_CHARACTERS} characters, and no question), and the note's text must be those words (at most a label like \"Rule: \" before them); otherwise save it as an ordinary note, without type: rule."
+        "Only the person makes rules. A note with type: rule needs source: with the person's exact words from their chats here (one or more whole sentences, with the lines above them that they belong to, as they wrote them, at least {MIN_QUOTE_CHARACTERS} characters, and no question), and the note's text must be those words (at most a label like \"Rule: \" before them); otherwise save it as an ordinary note, without type: rule."
     ))
 }
 
@@ -315,44 +319,69 @@ pub(crate) fn plain_quote(text: &str) -> String {
         .replace(['\u{2019}', '\u{2018}'], "'")
         .replace(['\u{201C}', '\u{201D}'], "\"");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    text.trim_matches(|c: char| "\"' .,;:!?".contains(c))
+    text.trim_matches(|c: char| "\"' .,;:!?。！？".contains(c))
         .to_owned()
 }
 
-/// A sentence, or a line without an end, of the person's.
+/// A sentence of the person's, or a line without an end.
 struct Sentence<'a> {
     text: &'a str,
-    /// It says something else by itself: an entry of a list under "Never do these:".
+    /// It may say something else by itself: an entry of a list, or a line that goes on with the one above.
     leans_on_others: bool,
+    is_question: bool,
 }
 
+/// Where in doubt, a sentence is longer or leans on others: then a rule is refused, not bent.
 fn sentences(said: &str) -> Vec<Sentence<'_>> {
-    static END: LazyLock<Regex> = LazyLock::new(|| pattern(r#"[.!?…]+["'”’)]*\s+|[。！？]+"#));
-    static ENTRY: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\s*(?:[-*+•]|\d+[.)])\s"));
+    static END: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r#"[.!?…]+["'”’)*_]*\s+|[。！？]+["'”’」)*_]*\s*"#));
+    static ENTRY: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\s*(?:[-*+•–]|\w{1,3}[.)])\s+"));
+    static SHORT: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(r"(?i)(?:\b\w|\b(?:etc|vs|dr|mr|mrs|ms|st|no|nr|approx|incl|excl|esp|cf|ca))\.\s+$")
+    });
     let mut sentences = Vec::new();
-    let mut is_under_colon = false;
+    let mut is_under_a_line = false;
+    let mut goes_on = false;
     for line in said.lines().filter(|line| !line.trim().is_empty()) {
-        let leans_on_others = is_under_colon && ENTRY.is_match(line);
-        if !leans_on_others {
-            is_under_colon = line.trim_end().ends_with(':');
-        }
+        let entry = ENTRY.find(line);
+        let leans = if entry.is_some() {
+            is_under_a_line
+        } else {
+            is_under_a_line = true;
+            goes_on
+        };
         // The mark of an entry that stands for itself isn't part of what it says.
-        let line = match ENTRY.find(line) {
-            Some(mark) if !leans_on_others => &line[mark.end()..],
+        let line = match entry {
+            Some(mark) if !leans => &line[mark.end()..],
             _ => line,
         };
-        let ends = END.find_iter(line).map(|end| end.end());
+        let ends = END
+            .find_iter(line)
+            .map(|end| end.end())
+            .filter(|end| !SHORT.is_match(&line[..*end]));
         let mut start = 0;
         for end in ends.chain(iter::once(line.len())) {
-            let text = line[start..end].trim();
+            let (before, text) = (&line[..start], line[start..end].trim());
+            let is_first = start == 0;
             start = end;
-            if !plain_quote(text).is_empty() {
-                sentences.push(Sentence {
-                    text,
-                    leans_on_others,
-                });
+            if plain_quote(text).is_empty() {
+                continue;
             }
+            let count = |mark: char| before.matches(mark).count();
+            let is_inside =
+                count('"') % 2 == 1 || count('“') > count('”') || count('(') > count(')');
+            let after = text.trim_end_matches(|c: char| !c.is_alphanumeric());
+            sentences.push(Sentence {
+                text,
+                // A whole entry: what it is under may turn each of its sentences.
+                leans_on_others: leans && (is_first || entry.is_some()) || is_inside,
+                is_question: text[after.len()..].contains(['?', '？']),
+            });
         }
+        goes_on = !line
+            .trim_end()
+            .trim_end_matches(['"', '\'', '”', '’', '」', ')', '*', '_'])
+            .ends_with(['.', '!', '?', '…', '。', '！', '？']);
     }
     sentences
 }
@@ -368,11 +397,7 @@ pub(crate) fn is_said(quote: &str, said: &[String]) -> bool {
         (0..sentences.len()).any(|start| {
             let mut whole = String::new();
             for sentence in &sentences[start..] {
-                let is_question = sentence
-                    .text
-                    .trim_end_matches(['"', '\'', '”', '’', ')'])
-                    .ends_with(['?', '？']);
-                if is_question || whole.is_empty() && sentence.leans_on_others {
+                if sentence.is_question || whole.is_empty() && sentence.leans_on_others {
                     return false;
                 }
                 whole = format!("{whole} {}", sentence.text);

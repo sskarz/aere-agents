@@ -12,13 +12,13 @@ use crate::{
     INDEX, KEPT_HISTORIES, KEPT_VERSIONS, MAX_FILE_BYTES, MAX_FILES, Version,
     checks::{is_file_name, is_same_subject},
     file,
-    meta::{Author, Meta, VERSION, after, time_of, written},
+    meta::{Author, Meta, VERSION, after, made_up_last, time_of, written},
     refusal::Refusal,
     text::{Front, says_rule},
 };
 
 /// Room for all that agents can write, old and new, many times over.
-const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -92,18 +92,27 @@ impl Change {
     }
 }
 
-/// A save on its way, written down before its first change.
+/// A save on its way, written down before its first change, with all it takes to make it and to take it back.
 #[derive(Serialize, Deserialize)]
 struct Pending {
     changes: Vec<Change>,
     meta: Meta,
+    old_meta: Meta,
 }
 
 impl Pending {
-    fn new(mut changes: Vec<Change>, meta: Meta) -> Self {
-        // What goes first: a name may come back in another spelling.
-        changes.sort_by_key(|change| change.now.is_some());
-        Self { changes, meta }
+    /// The save of the old texts.
+    fn back(self) -> Self {
+        let back = |Change { file, was, now }| Change {
+            file,
+            was: now,
+            now: was,
+        };
+        Self {
+            changes: self.changes.into_iter().map(back).collect(),
+            meta: self.old_meta,
+            old_meta: self.meta,
+        }
     }
 
     /// `None`: nothing that this crate writes.
@@ -128,6 +137,11 @@ impl Folder {
 
     fn pending(&self) -> PathBuf {
         self.own().join("pending.json")
+    }
+
+    /// The same, when it couldn't be made and is to be taken back.
+    fn pending_back(&self) -> PathBuf {
+        self.own().join("back.json")
     }
 
     fn history(&self, file: &str) -> PathBuf {
@@ -195,11 +209,11 @@ impl Folder {
         Ok(found.map_or_else(Meta::default, |found| Meta::read(&found.bytes)))
     }
 
-    /// Whether only the person may change this note. Also one that says it is a rule and has no signature: agents can't write that
-    /// into a note, so the person did, or the signatures are lost.
+    /// Whether only the person may change this note. Also one that says it is a rule and has no record as one: agents can't write
+    /// that into a note, so the person did, or the records are lost.
     pub fn is_protected(&self, file: &str, text: &str, meta: &Meta) -> bool {
-        meta.files.get(file).is_some_and(|record| record.is_rule)
-            || meta.signed(file, text).is_none() && says_rule(text)
+        let is_index = file.eq_ignore_ascii_case(INDEX);
+        !is_index && (meta.files.get(file).is_some_and(|record| record.is_rule) || says_rule(text))
     }
 
     /// The note, by its file, that is about the same as `file` with `front`.
@@ -235,16 +249,19 @@ impl Folder {
                 self.keep_version(&change.file, was, by, now)?;
             }
         }
-        let back = changes
-            .iter()
-            .map(|change| Change {
-                file: change.file.clone(),
-                was: change.now.clone(),
-                now: change.was.clone(),
-            })
-            .collect();
-        let (pending, back) = (Pending::new(changes, meta), Pending::new(back, old));
-        self.write_down(&pending)?;
+        let pending = Pending {
+            changes,
+            meta,
+            old_meta: old,
+        };
+        let line = serde_json::to_vec(&pending).map_err(io::Error::from)?;
+        if line.len() > MAX_PENDING_BYTES {
+            return Err(Refusal::new(
+                "That changes more than Aere can save at once.",
+            ));
+        }
+        file::write(&self.own(), &self.pending(), &line)?;
+        file::remember(&self.own());
         let refusal = match self.make(&pending) {
             Ok(true) => {
                 // Still there, it would only do the same again.
@@ -256,29 +273,27 @@ impl Folder {
             ),
             Err(error) => error.into(),
         };
-        // From here it is a save of the old texts, and the next one to look finishes that when this one can't.
-        self.write_down(&back)?;
-        self.make(&back)?;
-        file::remove(&self.pending())?;
+        self.take_back(pending)?;
         Err(refusal)
     }
 
-    fn write_down(&self, pending: &Pending) -> Result<(), Refusal> {
-        let line = serde_json::to_vec(pending).map_err(io::Error::from)?;
-        if line.len() > MAX_PENDING_BYTES {
-            return Err(Refusal::new(
-                "That changes more than Aere can save at once.",
-            ));
-        }
-        file::write(&self.own(), &self.pending(), &line)?;
+    /// When this can't be done now, the next one to look does it. So it starts with a step that needs no room on the disk.
+    fn take_back(&self, pending: Pending) -> io::Result<()> {
+        file::rename(&self.pending(), &self.pending_back())?;
         file::remember(&self.own());
-        Ok(())
+        self.make(&pending.back())?;
+        file::remove(&self.pending_back())
     }
 
     /// Makes what isn't made yet. `false`: a file had neither the old text nor the new one. Whoever wrote it, theirs stays.
     fn make(&self, pending: &Pending) -> io::Result<bool> {
         let mut is_whole = true;
-        for Change { file, was, now } in &pending.changes {
+        // What goes first: "é" can be written in two ways that are one name on a Mac.
+        let (go, stay): (Vec<_>, Vec<_>) = pending
+            .changes
+            .iter()
+            .partition(|change| change.now.is_none());
+        for Change { file, was, now } in go.into_iter().chain(stay) {
             let is = self.read(file).ok();
             if is.as_ref() == Some(now) {
                 continue;
@@ -310,16 +325,25 @@ impl Folder {
         Ok(self.write_meta(meta)?)
     }
 
-    /// Finishes a save that a killed program left half made.
+    /// Finishes a save that a killed program left half made, or takes it back.
     pub fn finish_pending(&self) -> Result<(), Refusal> {
         if !file::folder_is_there(&self.0)? || !file::folder_is_there(&self.own())? {
             return Ok(());
         }
+        if let Some(found) = file::read_own(&self.pending_back(), MAX_PENDING_BYTES)? {
+            if let Some(pending) = Pending::read(&found.bytes) {
+                self.make(&pending.back())?;
+            }
+            file::remove(&self.pending_back())?;
+        }
         let Some(found) = file::read_own(&self.pending(), MAX_PENDING_BYTES)? else {
             return Ok(());
         };
-        if let Some(pending) = Pending::read(&found.bytes) {
-            self.make(&pending)?;
+        if let Some(pending) = Pending::read(&found.bytes)
+            && self.make(&pending).is_err()
+        {
+            // One file that is locked doesn't block the notes: nobody was told that this was saved.
+            return Ok(self.take_back(pending)?);
         }
         Ok(file::remove(&self.pending())?)
     }
@@ -360,8 +384,9 @@ impl Folder {
         if !file::folder_is_there(&folder)? {
             self.forget_old_histories(&all)?;
             file::make_folder(&folder)?;
+            file::remember(&all);
         }
-        let kept = versions_in(&folder)?;
+        let mut kept = versions_in(&folder)?;
         // Of a save that failed after this. Again and again, it would push the older ones out.
         if let Some(newest) = kept.first()
             && let Some(newest) = file::read(&folder.join(&newest.id), MAX_FILE_BYTES)?
@@ -370,18 +395,20 @@ impl Folder {
             return Ok(());
         }
         let at = after(kept.iter().map(|version| version.at), now);
-        let who: String = by
-            .map_or("outside Aere", |by| by.label.as_str())
-            .chars()
-            .take(60)
-            .map(|c| match c {
-                '~' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
-                c if c.is_control() => '-',
-                c => c,
-            })
-            .collect();
+        let mut who = String::new();
+        let label = by.map_or("outside Aere", |by| by.label.as_str());
+        for c in label.chars().take(60) {
+            // A file's name holds 255 bytes on most systems.
+            if who.len() + c.len_utf8() > 200 {
+                break;
+            }
+            let is_odd = c.is_control() || r#"~/\:*?"<>|"#.contains(c);
+            who.push(if is_odd { '-' } else { c });
+        }
         let name = format!("{}~{who}.md", written(at, VERSION));
         file::write(&self.own(), &folder.join(name), text.as_bytes())?;
+        file::remember(&folder);
+        made_up_last(&mut kept, now, |version| version.at);
         for old in kept.iter().skip(KEPT_VERSIONS - 1) {
             file::remove(&folder.join(&old.id))?;
         }

@@ -105,6 +105,10 @@ fn a_rule_they_make_gets_aeres_line() {
         .write(INDEX, "* [Checks](r.md): mine\n", None, lab.now())
         .unwrap();
     assert!(!write(&rule("Checks", "always check", "always check!")).index_changed);
+    lab.notes
+        .replace("r.md", "check!", "check", &Author::person(), &[], lab.now())
+        .unwrap();
+    assert_eq!(lab.index(), "* [Checks](r.md): mine\n");
 }
 
 #[test]
@@ -237,4 +241,28 @@ fn nothing_saved_yet_is_empty() {
     // Another project's are its own.
     let other = book(&lab.base()).notes(Uuid::from_u128(1));
     assert!(other.overview().unwrap().is_empty());
+}
+
+/// Agents can't write such a line, but it is the person's note.
+#[test]
+fn they_may_say_what_kind_of_note_it_is() {
+    let lab = Lab::new();
+    let text = "---\nname: Alpha\ndescription: First\ntype: my rules\n---\n";
+    lab.notes.write("a.md", text, None, lab.now()).unwrap();
+    assert!(!lab.is_rule("a.md"));
+}
+
+/// A name that Windows can't have is one here.
+#[cfg(unix)]
+#[test]
+fn a_deleted_note_comes_back_by_any_name_it_had() {
+    let lab = Lab::new();
+    let text = note("Why", "Why we do this now", "");
+    lab.write_by_hand("Why now?.md", &text);
+    lab.notes
+        .delete("Why now?.md", &thread(), lab.now())
+        .unwrap();
+    let id = lab.notes.versions("Why now?.md").unwrap()[0].id.clone();
+    lab.notes.restore("Why now?.md", &id, lab.now()).unwrap();
+    assert_eq!(lab.text("Why now?.md"), Some(text));
 }

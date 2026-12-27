@@ -9,13 +9,13 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    INDEX, KEPT_SNAPSHOTS, Notes,
+    INDEX, KEPT_SNAPSHOTS, MAX_NOTES, Notes,
     checks::{check_text, stem},
     file::{self, Lock},
     folder::{Change, Folder, Listing},
     meta::{
-        Meta, Record, SNAPSHOT, after, digest, maybe_seconds, seconds, time_of, whole_seconds,
-        written,
+        Meta, Record, SNAPSHOT, after, digest, made_up_last, maybe_seconds, seconds, time_of,
+        whole_seconds, written,
     },
     refusal::Refusal,
     text::{Front, says_rule},
@@ -368,6 +368,15 @@ impl Run {
         let meta = tidy.notes.folder.meta()?;
         let (changes, new_meta) = before.to(&after, meta.clone());
         self.check(&changes, &meta)?;
+        let count = |set: &Set| {
+            let notes = set.notes.keys();
+            notes
+                .filter(|file| !file.eq_ignore_ascii_case(INDEX))
+                .count()
+        };
+        if count(&after) > MAX_NOTES.max(count(&before)) {
+            return Err(Refusal::new("The tidy made too many notes."));
+        }
         let mut outcome = before.outcome(&changes, whole_seconds(now));
         if !changes.is_empty() {
             outcome.snapshot = tidy.keep(&before, now)?;
@@ -377,13 +386,16 @@ impl Run {
                 .change_tally(|tally| tally.last = Some(outcome.clone()))
                 .and_then(|_| tidy.notes.folder.commit(changes, new_meta, now));
             if let Err(refusal) = done {
-                let _ = tidy.change_tally(|tally| tally.last = last);
-                if let Some(kept) = &outcome.snapshot {
+                let is_forgotten = tidy.change_tally(|tally| tally.last = last).is_ok();
+                // Otherwise Undo is still offered, and has to find it.
+                if is_forgotten && let Some(kept) = &outcome.snapshot {
                     let _ = tidy.drop_snapshot(kept);
                 }
                 return Err(refusal);
             }
-            for old in tidy.list_snapshots()?.iter().skip(KEPT_SNAPSHOTS) {
+            let mut kept = tidy.list_snapshots().unwrap_or_default();
+            made_up_last(&mut kept, now, |kept| kept.at);
+            for old in kept.iter().skip(KEPT_SNAPSHOTS) {
                 // One that can't go now goes after the next tidy.
                 let _ = tidy.drop_snapshot(&old.name);
             }
@@ -401,12 +413,17 @@ impl Run {
         }
     }
 
-    /// The tools saw to all of this already. A copy that was changed past them doesn't get further than here.
+    /// The tools see to all of this too. A copy that was changed past them doesn't get further than here.
     fn check(&self, changes: &[Change], meta: &Meta) -> Result<(), Refusal> {
         let notes = &self.tidy.notes;
         for Change { file, was, now } in changes {
-            let Some(now) = now else { continue };
             let is_index = file.eq_ignore_ascii_case(INDEX);
+            let Some(now) = now else {
+                if is_index {
+                    return Err(Refusal::new("The tidy removed the index."));
+                }
+                continue;
+            };
             check_text(is_index, was.as_deref(), now, false)?;
             if is_index {
                 let was = was.as_deref().unwrap_or_default();
@@ -498,7 +515,9 @@ impl Set {
             let record = note.record.clone().map(|record| (file.clone(), record));
             meta.files.extend(record);
         }
-        folder.write_first_meta(&meta)
+        folder.write_first_meta(&meta)?;
+        file::remember(&folder.0);
+        Ok(())
     }
 
     /// Another one when a note's file, text or being a rule changes.
@@ -517,6 +536,10 @@ impl Set {
         let mut changes = Vec::new();
         let mut kept = Vec::new();
         for (file, note) in &other.notes {
+            if self.unread.contains(file) {
+                // Too long since, by the person's hand. Theirs stays.
+                continue;
+            }
             // In the spelling it has here, unless that is another note there too.
             let file = mine
                 .find(file)

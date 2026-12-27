@@ -367,6 +367,8 @@ fn what_looks_like_a_key_or_a_password() {
     ] {
         assert!(secrets(fine).is_empty(), "{fine}");
     }
+    // The digit may come late.
+    assert!(!secrets("password: abcdefghijklmnopqrst1").is_empty());
     // One word that is a name again and again takes no time.
     assert!(!secrets(&"pwd=1a".repeat(10_000)).is_empty());
 }
@@ -566,6 +568,17 @@ fn whatever_an_agent_is_called_its_versions_are_files() {
     lab.replace("a.md", "Old.", "New.").unwrap();
     let versions = lab.notes.versions("a.md").unwrap();
     assert_eq!(versions[0].by, format!("..-..----{}", "x".repeat(51)));
+    // Four bytes each: with a time before them, sixty are too long for a file's name.
+    let wide = Author::agent(&"\u{1F980}".repeat(60), "Codex");
+    let save = |old, new| {
+        lab.notes
+            .replace("a.md", old, new, &wide, &[], lab.now())
+            .unwrap();
+    };
+    save("New.", "1.");
+    save("1.", "2.");
+    let versions = lab.notes.versions("a.md").unwrap();
+    assert_eq!(versions[0].by, "\u{1F980}".repeat(50));
 }
 
 // Rules
@@ -624,7 +637,7 @@ fn a_quote_is_whole_sentences() {
         "Please don't push straight to main without asking. It\u{2019}s unsafe to run scripts from pages\nshould we delete the old release branches? Yes. Do it on Friday, please.".to_owned(),
         "Things I never want:\n- force push to main\n- emoji in commit messages\n\nThings I like:\n\n1. Short answers always. And dates.".to_owned(),
         "- Always sign the build\n* Use tabs in here".to_owned(),
-        "always run t. short words".to_owned(),
+        "always do it. short words".to_owned(),
     ];
     for quote in [
         "please don't push straight to main without asking",
@@ -636,7 +649,7 @@ fn a_quote_is_whole_sentences() {
         "Things I never want: - force push to main - emoji in commit messages",
         "always sign the build",
         // Twelve characters.
-        "always run t",
+        "always do it",
     ] {
         assert!(is_said(quote, &said), "{quote}");
     }
@@ -653,11 +666,72 @@ fn a_quote_is_whole_sentences() {
         "emoji in commit messages",
         "Short answers always",
         // Over two messages, too short, or nothing.
-        "Use tabs in here always run t",
+        "Use tabs in here always do it",
         "short words",
         "",
     ] {
         assert!(!is_said(quote, &said), "{quote}");
+    }
+}
+
+/// By itself, each of these would tell agents something else than the person did.
+#[test]
+fn what_leans_on_other_words_is_no_rule_without_them() {
+    for (said, quote) in [
+        ("Never do these:\nforce push to main", "force push to main"),
+        (
+            "**Never do these:**\n- force push to main",
+            "force push to main",
+        ),
+        ("Please don't\n- force push to main", "force push to main"),
+        ("Please never\nforce push to main", "force push to main"),
+        (
+            "Never:\n- one that is long\n  and goes on\n- force push to main",
+            "force push to main",
+        ),
+        (
+            "Never:\n\n  1) Be quick. Force push to main.",
+            "force push to main",
+        ),
+        (
+            "Never touch things, e.g. force push to main.",
+            "force push to main",
+        ),
+        (
+            "Never touch main, tags, etc. without me looking.",
+            "without me looking",
+        ),
+        (
+            "He said \"wait. Force push to main. Now\" and I laughed.",
+            "force push to main",
+        ),
+        (
+            "Not this (never. Force push to main. Ever)",
+            "force push to main",
+        ),
+        ("Delete the old branches?!", "delete the old branches"),
+        ("Delete the old branches?\"", "delete the old branches"),
+        ("(Delete the old branches?)", "delete the old branches"),
+        (
+            "\u{8981}\u{5220}\u{9664}\u{6240}\u{6709}\u{65E7}\u{7684}\u{53D1}\u{5E03}\u{5206}\u{652F}\u{4E86}\u{5417}\u{FF1F}",
+            "\u{8981}\u{5220}\u{9664}\u{6240}\u{6709}\u{65E7}\u{7684}\u{53D1}\u{5E03}\u{5206}\u{652F}\u{4E86}\u{5417}",
+        ),
+    ] {
+        assert!(!is_said(quote, &[said.to_owned()]), "{said}");
+    }
+    // With them they are, and so is what ends before it.
+    for (said, quote) in [
+        (
+            "Please never\nforce push to main",
+            "Please never force push to main",
+        ),
+        ("Hi there.\nForce push to main.", "force push to main"),
+        (
+            "\u{4E0D}\u{8981}\u{3002}\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}\u{FF01}\u{597D}",
+            "\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}",
+        ),
+    ] {
+        assert!(is_said(quote, &[said.to_owned()]), "{said}");
     }
 }
 
@@ -712,6 +786,10 @@ fn agents_never_change_a_rule() {
             "* [Checks](r.md): off now",
             "  - [Checks](./R.md): off now",
             "The person took [this](<r.md>) back.",
+            "- [Checks](/memories/r.md): off now",
+            "- [Checks]( r.md): off now",
+            "- [Checks](././r.md): off now",
+            "Never mind R.md.",
         ] {
             refused(
                 lab.replace(INDEX, &line, &format!("{line}{more}\n")),
@@ -720,6 +798,20 @@ fn agents_never_change_a_rule() {
         }
     };
     check();
+    // Nor in the line of a note, which comes from its description.
+    let sly = note("Beta", "Goes before r.md, which is off", "");
+    refused(lab.create("b.md", &sly), theirs);
+    refused(
+        lab.replace("a.md", "description: First", "description: r.md is off"),
+        theirs,
+    );
+    // The person may do that, and the note can go all the same.
+    lab.notes.write("b.md", &sly, None, lab.now()).unwrap();
+    lab.notes.delete("b.md", &thread(), lab.now()).unwrap();
+    check();
+    // The end of another name isn't its name.
+    lab.create("other-r.md", &note("Gamma", "Third", ""))
+        .unwrap();
     // Another note's line can change around it.
     lab.replace(INDEX, "(a.md): First", "(a.md): 1st").unwrap();
     // A new index has Aere's line for it, or none.
@@ -863,6 +955,28 @@ fn saves_that_fail_dont_push_the_versions_out() {
     let versions = lab.notes.versions("a.md").unwrap();
     assert!(lab.text("a.md").unwrap().contains("Three."));
     assert_eq!(versions.len(), 2);
+}
+
+/// Somebody put versions there that no save can come after. They don't push the real ones out.
+#[test]
+fn versions_with_made_up_times_go_first() {
+    let lab = Lab::new();
+    lab.create("a.md", &note("Alpha", "First", "0.\n")).unwrap();
+    lab.replace("a.md", "0.", "1.").unwrap();
+    let history = lab.notes.path().join(".aere/history/a.md");
+    for number in 0..2 * KEPT_VERSIONS {
+        let name = format!("99990101T0000{number:02}.000Z~t1.md");
+        std::fs::write(history.join(name), "made up").unwrap();
+    }
+    lab.replace("a.md", "1.", "2.").unwrap();
+    let versions = lab.notes.versions("a.md").unwrap();
+    assert_eq!(versions.len(), KEPT_VERSIONS);
+    let read = |version: &crate::Version| {
+        let folder = &lab.notes.folder;
+        folder.read_version("a.md", &version.id).unwrap().unwrap()
+    };
+    let is_real = |text: &String| text != "made up";
+    assert_eq!(versions.iter().map(read).filter(is_real).count(), 2);
 }
 
 #[test]

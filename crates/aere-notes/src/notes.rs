@@ -9,16 +9,16 @@ use crate::{
     INDEX, MAX_DESCRIPTION_CHARACTERS, MAX_FILE_NAME_CHARACTERS, MAX_FILES, MAX_NAME_CHARACTERS,
     MAX_NOTES, MAX_RULES, Tidy,
     checks::{
-        check_index, check_text, date_nudge, index_nudge, is_new_file_name, is_note_name,
-        is_only_quote, is_said, rule_refusal, stem,
+        check_index, check_text, date_nudge, index_nudge, is_file_name, is_new_file_name,
+        is_note_name, is_only_quote, is_said, rule_refusal, stem,
     },
     file::{self, Lock},
     folder::{Change, Folder, Listing, Looked},
     meta::{Author, Meta, whole_seconds},
     refusal::Refusal,
     text::{
-        Front, INDEX_HEADING, body, compose, index_line, is_line_of, line_count, lines_with,
-        one_line, plain, says_rule,
+        Front, INDEX_HEADING, body, compose, index_line, is_entry, is_line_of, line_count,
+        lines_with, one_line, plain, says_rule,
     },
 };
 
@@ -268,11 +268,15 @@ impl Notes {
         let (index_file, index) = self.index(&listing)?;
         let updated = following(index.as_deref(), name, None, &front, is_rule);
         if let Some(updated) = &updated {
-            check_index(updated).map_err(|refusal| {
+            check_index(updated, None).map_err(|refusal| {
                 Refusal::new(format!(
                     "{INDEX} is full, so the note wasn't saved. {refusal}"
                 ))
             })?;
+            if !by.is_person() {
+                let was = plain(index.as_deref().unwrap_or_default());
+                self.check_rule_lines(&listing, &save.meta, &was, updated)?;
+            }
             nudges.extend(index_nudge(updated));
             save.put(index_file, index.as_deref(), updated, false);
         }
@@ -331,7 +335,7 @@ impl Notes {
         }
         let is_index = file.eq_ignore_ascii_case(INDEX);
         let mut save = Save::new(by, self.folder.meta()?, now);
-        let was_rule = !is_index && self.folder.is_protected(&file, &was, &save.meta);
+        let was_rule = self.folder.is_protected(&file, &was, &save.meta);
         if was_rule && !by.is_person() {
             return Err(Refusal::new(format!(
                 "/memories/{file} is the person's rule: only the person changes it. Tell them what you think should change."
@@ -365,7 +369,7 @@ impl Notes {
                 &front,
                 becomes_rule,
                 &mut save,
-            );
+            )?;
         save.commit(&self.folder)?;
         Ok(Saved {
             file,
@@ -438,7 +442,7 @@ impl Notes {
         let listing = self.folder.list()?;
         let file = match listing.find(name) {
             Some(file) => file,
-            None if !is_new_file_name(name) => {
+            None if !(is_new_file_name(name) || !is_checked && is_file_name(name)) => {
                 return Err(Refusal::new(
                     "A note can't have that file name on every system.",
                 ));
@@ -477,17 +481,17 @@ impl Notes {
         };
         save.put(file, was.as_deref(), text, is_rule);
         let old = was.as_deref().and_then(Front::of);
-        let index_changed = !is_index
-            && front.is_some_and(|front| {
-                self.follow(
-                    &listing,
-                    file,
-                    old.as_ref(),
-                    &front,
-                    becomes_rule,
-                    &mut save,
-                )
-            });
+        let index_changed = match front {
+            Some(front) if !is_index => self.follow(
+                &listing,
+                file,
+                old.as_ref(),
+                &front,
+                becomes_rule,
+                &mut save,
+            )?,
+            _ => false,
+        };
         save.commit(&self.folder)?;
         Ok(Saved {
             file: file.to_owned(),
@@ -558,7 +562,7 @@ impl Notes {
     }
 
     /// Has the index follow the save of a note. `false`: nothing to change there, no room, or it can't be read. None of that
-    /// stops the save.
+    /// stops the save, but an agent's words about a rule do.
     fn follow(
         &self,
         listing: &Listing,
@@ -567,15 +571,23 @@ impl Notes {
         new: &Front,
         becomes_rule: bool,
         save: &mut Save<'_>,
-    ) -> bool {
-        if let Ok((index_file, index)) = self.index(listing)
-            && let Some(updated) = following(index.as_deref(), file, old, new, becomes_rule)
-            && check_index(&updated).is_ok()
-        {
-            save.put(index_file, index.as_deref(), &updated, false);
-            return true;
+    ) -> Result<bool, Refusal> {
+        let Ok((index_file, index)) = self.index(listing) else {
+            return Ok(false);
+        };
+        let was = plain(index.as_deref().unwrap_or_default());
+        match following(index.as_deref(), file, old, new, becomes_rule) {
+            Some(updated) if check_index(&updated, Some(&was)).is_ok() => {
+                if !save.by.is_person() {
+                    // As it was before this save: the note itself may become a rule with it.
+                    let meta = self.folder.meta()?;
+                    self.check_rule_lines(listing, &meta, &was, &updated)?;
+                }
+                save.put(index_file, index.as_deref(), &updated, false);
+                Ok(true)
+            }
+            _ => Ok(false),
         }
-        false
     }
 
     /// The text to save. Agents make a rule only of the person's own words, and Aere writes the rest of the note from them: a name
@@ -629,7 +641,8 @@ impl Notes {
         })
     }
 
-    /// An agent's edit of the index leaves each line with a link to a rule as it is, or is Aere's own line for it.
+    /// An agent's edit of the index leaves each line that names a rule as it is, or puts Aere's own line for it there. Another
+    /// note's line may go, with its note.
     pub(crate) fn check_rule_lines(
         &self,
         listing: &Listing,
@@ -639,7 +652,12 @@ impl Notes {
     ) -> Result<(), Refusal> {
         for file in listing.notes() {
             let lines = lines_with(after, file);
-            if lines == lines_with(before, file) {
+            let mut were = lines_with(before, file);
+            were.retain(|line| {
+                let is_anothers = is_entry(line) && !is_line_of(line, file);
+                !is_anothers || lines.contains(line)
+            });
+            if lines == were {
                 continue;
             }
             let Some(found) = self.folder.look(file)? else {
@@ -651,7 +669,7 @@ impl Notes {
             };
             if self.folder.is_protected(file, &text, meta) && !is_aeres() {
                 return Err(Refusal::new(format!(
-                    "That edit changes a line of the index about /memories/{file}, the person's rule: only the person changes or removes a rule."
+                    "That changes what the index says about /memories/{file}, the person's rule: only the person changes or removes a rule. Don't name its file in another line or description."
                 )));
             }
         }
