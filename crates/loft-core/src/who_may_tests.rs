@@ -107,6 +107,8 @@ impl Fixture {
         let (here, there) = (path("here"), path("there"));
         // No browser is started for what the requests ask of one.
         let mut config = loft_config::Config::default();
+        // What an agent suggests is looked at too.
+        config.threads.suggest_next = true;
         config.browser.executable = Some(
             path("home")
                 .join("no-such-browser")

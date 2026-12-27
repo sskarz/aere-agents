@@ -2529,6 +2529,7 @@ async fn a_view_the_harness_never_reported_gets_an_item() {
 async fn a_message_after_idle_compacts_first() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = loft_config::Config::default();
+    config.threads.compact_when_idle = true;
     // Any pause counts as idle; the fake agent reports 1,234 tokens.
     config.threads.compact_idle_minutes = 0;
     config.threads.compact_min_tokens = 1_000;
@@ -3301,6 +3302,8 @@ async fn a_suggested_next_message_lasts_until_the_next_turn() {
             ..Default::default()
         },
     );
+    std::fs::write(&config, "[threads]\nsuggest_next = true\n").unwrap();
+    core.handle(Request::ReloadConfig).await.unwrap();
     let thread = new_thread(&core, dir.path()).await;
     let send = |text: &str| Request::SendMessage {
         thread_id: thread.id.clone(),
@@ -3324,8 +3327,8 @@ async fn a_suggested_next_message_lasts_until_the_next_turn() {
     assert_eq!(t.suggestion, None);
     wait_for(&core, &thread.id, turn_done).await;
 
-    // Turned off: none is offered.
-    std::fs::write(&config, "[threads]\nsuggest_next = false\n").unwrap();
+    // Off, as it is unless asked for: none is offered.
+    std::fs::write(&config, "").unwrap();
     core.handle(Request::ReloadConfig).await.unwrap();
     core.handle(send("again suggest:commit it")).await.unwrap();
     wait_for(&core, &thread.id, |_, turns| {
@@ -6168,6 +6171,755 @@ async fn a_question_nobody_waits_for_ends_the_agent_and_what_it_started() {
     let end = tokio::time::timeout(limit, has_ended).await;
     end.expect("the agent or what it started still runs")
         .unwrap();
+}
+
+/// An agent the test plays itself: what each session was opened with, and
+/// the session's ends.
+struct PlayedHarness(
+    &'static str,
+    tokio::sync::mpsc::UnboundedSender<PlayedSession>,
+);
+
+struct PlayedSession {
+    cfg: loft_harness::SessionConfig,
+    ends: loft_harness::SessionEnds,
+}
+
+impl Harness for PlayedHarness {
+    fn id(&self) -> HarnessId {
+        HarnessId(self.0.into())
+    }
+
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        loft_harness::Capabilities {
+            native_fork: true,
+            ..Default::default()
+        }
+    }
+
+    fn open_session(
+        &self,
+        cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        let (handle, ends) = loft_harness::SessionHandle::pair();
+        let _ = self.1.send(PlayedSession { cfg, ends });
+        Ok(handle)
+    }
+}
+
+impl PlayedSession {
+    /// The next command, which must come soon.
+    async fn command(&mut self) -> loft_harness::SessionCommand {
+        tokio::time::timeout(Duration::from_secs(10), self.ends.commands.recv())
+            .await
+            .expect("the agent was told nothing")
+            .expect("the thread let go of the agent")
+    }
+
+    fn ready(&self, id: &str) {
+        self.ends.emit(loft_harness::HarnessEvent::SessionReady {
+            native_session_id: id.into(),
+            model: None,
+            slash_commands: vec![],
+            models: vec![],
+        });
+    }
+
+    /// Takes a message and finishes its turn, with `also` said just before
+    /// the end.
+    async fn turn(&mut self, also: Vec<loft_harness::HarnessEvent>) -> loft_harness::TurnInput {
+        let loft_harness::SessionCommand::StartTurn(input) = self.command().await else {
+            panic!("not a message")
+        };
+        self.ends.emit(loft_harness::HarnessEvent::TurnStarted);
+        for event in also {
+            self.ends.emit(event);
+        }
+        self.ends.emit(completed());
+        input
+    }
+
+    /// The thread ends the agent, having nothing for it to do.
+    async fn is_ended(&mut self) {
+        assert!(matches!(
+            self.command().await,
+            loft_harness::SessionCommand::Shutdown
+        ));
+    }
+}
+
+fn completed() -> loft_harness::HarnessEvent {
+    loft_harness::HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    }
+}
+
+struct Played {
+    core: Arc<Core>,
+    thread: Thread,
+    sessions: tokio::sync::mpsc::UnboundedReceiver<PlayedSession>,
+    _dir: tempfile::TempDir,
+}
+
+impl Played {
+    /// A thread with the played agent, ended after `rest` with nothing to do.
+    async fn new(rest: Duration, change: impl FnOnce(&mut CoreOptions)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, sessions) = tokio::sync::mpsc::unbounded_channel();
+        let mut opts = CoreOptions {
+            idle_timeout: Some(rest),
+            ..Default::default()
+        };
+        // Whatever a test turns on, no real agent of this computer starts.
+        opts.config.harness.codex.path = "/nonexistent/codex".into();
+        opts.config.harness.claude.path = "/nonexistent/claude".into();
+        change(&mut opts);
+        let core = Core::new(
+            Store::open(&dir.path().join("db.sqlite")).unwrap(),
+            vec![
+                Arc::new(PlayedHarness(HarnessId::CODEX, tx.clone())),
+                Arc::new(PlayedHarness(HarnessId::CLAUDE, tx)),
+            ],
+            opts,
+        );
+        let Response::Project { project } = core
+            .handle(Request::AddProject {
+                path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Response::Thread { thread } = core
+            .handle(Request::CreateThread {
+                project_id: project.id,
+                harness: HarnessId(HarnessId::CODEX.into()),
+                title: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        Self {
+            core,
+            thread,
+            sessions,
+            _dir: dir,
+        }
+    }
+
+    async fn send(&self, text: &str) {
+        self.core
+            .handle(Request::SendMessage {
+                thread_id: self.thread.id.clone(),
+                text: text.into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn session(&mut self) -> PlayedSession {
+        tokio::time::timeout(Duration::from_secs(10), self.sessions.recv())
+            .await
+            .expect("no agent was started")
+            .unwrap()
+    }
+
+    /// The thread's agent is asked for its status, which starts it, and
+    /// has none.
+    async fn asked_status(&mut self) -> PlayedSession {
+        let (core, id) = (self.core.clone(), self.thread.id.clone());
+        let asked = tokio::spawn(async move {
+            core.handle(Request::AgentInfo {
+                thread_id: id,
+                kind: loft_protocol::AgentInfoKind::Status,
+            })
+            .await
+        });
+        let mut session = self.session().await;
+        let loft_harness::SessionCommand::Query { reply, .. } = session.command().await else {
+            panic!("not a question")
+        };
+        let _ = reply.send(Err("nothing".into()));
+        assert!(asked.await.unwrap().is_err());
+        session
+    }
+
+    /// These agents take a new effort only when they are started again.
+    async fn set_effort(&self, effort: &str) {
+        self.core
+            .handle(Request::SetEffort {
+                thread_id: self.thread.id.clone(),
+                effort: Some(effort.into()),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn run_with(&self, harness: &str) {
+        self.core
+            .handle(Request::SetThreadHarness {
+                thread_id: self.thread.id.clone(),
+                harness: HarnessId(harness.into()),
+                model: None,
+                effort: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn now(&self) -> Thread {
+        thread_snapshot(&self.core, &self.thread.id).0
+    }
+
+    async fn until(&self, pred: impl Fn(&Thread, &[loft_protocol::Turn]) -> bool) {
+        wait_for(&self.core, &self.thread.id, pred).await;
+    }
+}
+
+/// Long enough that no test gets there.
+const NEVER: Duration = Duration::from_secs(3600);
+/// Ended as soon as there is nothing to do.
+const SOON: Duration = Duration::from_millis(1);
+/// How long to look whether something that must not happen does. It is far
+/// more than `SOON`; a computer too slow for it hides a fault, it doesn't
+/// make one up.
+const NOTHING_HAPPENS: Duration = Duration::from_millis(50);
+
+#[tokio::test]
+async fn an_agent_with_nothing_to_do_is_ended_and_comes_back_with_the_next_message() {
+    let mut p = Played::new(SOON, |_| {}).await;
+    p.send("first").await;
+    let mut first = p.session().await;
+    assert_eq!(first.cfg.resume, None);
+    first.ready("S");
+    assert_eq!(first.turn(vec![]).await.text, "first");
+    first.is_ended().await;
+    drop(first);
+    assert_eq!(p.now().status, ThreadStatus::Idle);
+
+    p.send("second").await;
+    let mut second = p.session().await;
+    assert_eq!(second.cfg.resume.as_deref(), Some("S"));
+    assert_eq!(second.turn(vec![]).await.text, "second");
+    second.is_ended().await;
+}
+
+/// What it still has to do keeps it: each time the end comes only once that
+/// is over.
+#[tokio::test]
+async fn an_agent_with_something_to_do_is_not_ended() {
+    use loft_harness::HarnessEvent;
+    let approval = || HarnessEvent::RequestOpened {
+        native_id: "ask".into(),
+        kind: loft_protocol::RequestKind::Question,
+        title: "run it".into(),
+        detail: serde_json::Value::Null,
+        options: vec![DecisionKind::AllowOnce],
+        related_item: None,
+    };
+    // How each begins and ends, and how the thread shows that it has it.
+    type Has = fn(&Thread) -> bool;
+    let cases: Vec<(HarnessEvent, HarnessEvent, Has)> = vec![
+        (
+            HarnessEvent::BackgroundTasks(vec!["npm start".into()]),
+            HarnessEvent::BackgroundTasks(vec![]),
+            |t| !t.waiting_on.is_empty(),
+        ),
+        (
+            HarnessEvent::Holds(true),
+            HarnessEvent::Holds(false),
+            |_| true,
+        ),
+        (
+            approval(),
+            HarnessEvent::RequestResolved {
+                native_id: "ask".into(),
+            },
+            |t| t.status == ThreadStatus::WaitingApproval,
+        ),
+        (
+            HarnessEvent::ItemStarted {
+                parent: None,
+                native_id: "step".into(),
+                body: ItemBody::ToolCall {
+                    tool: "Bash".into(),
+                    tool_kind: loft_protocol::ToolKind::Command,
+                    title: "make".into(),
+                    input: serde_json::Value::Null,
+                    output: None,
+                    is_error: false,
+                    images: Vec::new(),
+                },
+            },
+            HarnessEvent::ItemCompleted {
+                native_id: "step".into(),
+                body: None,
+                tool_result: None,
+                status: ItemStatus::Completed,
+            },
+            |_| true,
+        ),
+    ];
+    for (begins, ends, has) in cases {
+        let what = format!("{begins:?}");
+        let mut p = Played::new(NEVER, |o| o.idle_timeout = Some(SOON)).await;
+        p.send("go").await;
+        let mut s = p.session().await;
+        s.ready("S");
+        // It begins while the turn runs and is there when it ends; an
+        // approval that no turn asks for comes from the agent by itself, and
+        // so does the step that follows.
+        let asked = matches!(
+            begins,
+            HarnessEvent::RequestOpened { .. } | HarnessEvent::ItemStarted { .. }
+        );
+        if asked {
+            s.turn(vec![HarnessEvent::Holds(true)]).await;
+            p.until(turn_done).await;
+            s.ends.emit(begins);
+            s.ends.emit(HarnessEvent::Holds(false));
+        } else {
+            s.turn(vec![begins]).await;
+        }
+        p.until(|t, turns| turn_done(t, turns) && has(t)).await;
+        tokio::time::sleep(NOTHING_HAPPENS).await;
+        assert!(s.ends.commands.is_empty(), "ended with {what}");
+        s.ends.emit(ends);
+        s.is_ended().await;
+    }
+}
+
+async fn rename(p: &Played, title: &str) {
+    p.core
+        .handle(Request::RenameThread {
+            thread_id: p.thread.id.clone(),
+            title: title.into(),
+        })
+        .await
+        .unwrap();
+}
+
+/// Nor is one that couldn't pick the conversation up again, or any with the
+/// time set to 0.
+#[tokio::test]
+async fn an_agent_that_would_not_come_back_is_not_ended() {
+    use loft_harness::HarnessEvent;
+    let mut p = Played::new(SOON, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.ends.emit(HarnessEvent::CannotResume);
+    s.ready("S");
+    s.turn(vec![]).await;
+    p.until(turn_done).await;
+    tokio::time::sleep(NOTHING_HAPPENS).await;
+    p.send("again").await;
+    assert_eq!(s.turn(vec![]).await.text, "again");
+
+    let mut p = Played::new(SOON, |o| {
+        o.idle_timeout = None;
+        o.config.harness.codex.idle_timeout_minutes = 0;
+    })
+    .await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.turn(vec![]).await;
+    p.until(turn_done).await;
+    tokio::time::sleep(NOTHING_HAPPENS).await;
+    p.send("again").await;
+    assert_eq!(s.turn(vec![]).await.text, "again");
+}
+
+/// An agent asked something before the first message has nothing to resume.
+#[tokio::test]
+async fn a_conversation_that_never_began_is_not_resumed() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    let mut s = p.asked_status().await;
+    s.ready("S");
+    p.until(|t, _| t.native_session_id.as_deref() == Some("S"))
+        .await;
+    p.set_effort("high").await;
+    s.is_ended().await;
+    drop(s);
+    p.send("first").await;
+    assert_eq!(p.session().await.cfg.resume, None);
+}
+
+#[tokio::test]
+async fn a_thread_takes_the_agents_title_until_the_person_names_it() {
+    use loft_harness::HarnessEvent;
+    let title = |t: &str| HarnessEvent::Title(t.into());
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("fix the login, it fails on Safari").await;
+    let mut s = p.session().await;
+    let name_for = s.turn(vec![title("\"Safari login\"")]).await.name_for;
+    assert_eq!(
+        name_for.as_deref(),
+        Some("fix the login, it fails on Safari")
+    );
+    p.until(|t, turns| t.title == "Safari login" && turn_done(t, turns))
+        .await;
+    let before = p.now().updated_at_ms;
+    s.ends.emit(title("Safari and Firefox login"));
+    p.until(|t, _| t.title == "Safari and Firefox login").await;
+    assert_eq!(p.now().updated_at_ms, before, "a name isn't activity");
+    s.ends.emit(title("  "));
+    p.send("next").await;
+    assert_eq!(s.turn(vec![]).await.name_for, None, "asked once");
+    p.until(|t, turns| turns.len() == 2 && turn_done(t, turns))
+        .await;
+    assert_eq!(p.now().title, "Safari and Firefox login");
+
+    // The person's own, though it reads the same.
+    rename(&p, "Safari and Firefox login").await;
+    s.ends.emit(title("Theirs"));
+    p.send("more").await;
+    s.turn(vec![]).await;
+    p.until(|t, turns| turns.len() == 3 && turn_done(t, turns))
+        .await;
+    assert_eq!(p.now().title, "Safari and Firefox login");
+
+    // One with a name from the start, and one that an agent is asked for.
+    let mut p = Played::new(NEVER, |_| {}).await;
+    rename(&p, "Named first").await;
+    p.send("hello").await;
+    let mut s = p.session().await;
+    assert_eq!(s.turn(vec![title("Theirs")]).await.name_for, None);
+    p.until(turn_done).await;
+    assert_eq!(p.now().title, "Named first");
+
+    let mut p = Played::new(NEVER, |o| {
+        o.config.titles.generate = true;
+        // An agent that can't be asked: nothing real is started.
+        o.config.titles.agent = "fake".into();
+    })
+    .await;
+    p.send("hello").await;
+    let mut s = p.session().await;
+    assert_eq!(s.turn(vec![title("Theirs")]).await.name_for, None);
+    p.until(turn_done).await;
+    assert_eq!(p.now().title, "hello");
+}
+
+#[tokio::test]
+async fn only_codex_gets_the_standing_note_and_only_when_the_user_wants_it() {
+    for (wanted, tools, agent, said) in [
+        (false, true, HarnessId::CODEX, false),
+        (true, true, HarnessId::CODEX, true),
+        (true, false, HarnessId::CODEX, false),
+        (true, true, HarnessId::CLAUDE, false),
+    ] {
+        let mut p = Played::new(NEVER, |o| {
+            o.config.threads.codex_note = wanted;
+            o.mcp_bridge = tools.then(|| McpBridge {
+                exe: "/nonexistent/agentloftd".into(),
+                home: o.attachments_dir.join("nowhere"),
+            });
+        })
+        .await;
+        p.run_with(agent).await;
+        p.send("hello").await;
+        let note = p.session().await.cfg.standing_note;
+        // The tools refuse another project (`mcp::refuse_project`).
+        assert!(note.as_ref().is_none_or(|n| !n.contains("`project`")));
+        assert_eq!(note.is_some_and(|n| n.contains("spawn_thread")), said);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_not_ended_while_its_turn_runs() {
+    let mut p = Played::new(SOON, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.ready("S");
+    assert!(matches!(
+        s.command().await,
+        loft_harness::SessionCommand::StartTurn(_)
+    ));
+    s.ends.emit(loft_harness::HarnessEvent::TurnStarted);
+    tokio::time::sleep(NOTHING_HAPPENS).await;
+    assert!(s.ends.commands.is_empty(), "ended while its turn ran");
+    s.ends.emit(completed());
+    s.is_ended().await;
+}
+
+/// A subagent it started, and a tab it handed to the person.
+#[tokio::test]
+async fn an_agent_others_still_work_for_is_not_ended() {
+    use loft_harness::{HarnessEvent, ToolResult};
+    let mut p = Played::new(SOON, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.turn(vec![
+        HarnessEvent::ItemStarted {
+            parent: None,
+            native_id: "sub".into(),
+            body: ItemBody::ToolCall {
+                tool: "Agent".into(),
+                tool_kind: loft_protocol::ToolKind::Subagent,
+                title: "look".into(),
+                input: serde_json::Value::Null,
+                output: None,
+                is_error: false,
+                images: Vec::new(),
+            },
+        },
+        HarnessEvent::ToolOutput {
+            native_id: "sub".into(),
+            result: ToolResult {
+                output: "started".into(),
+                is_error: false,
+                images: Vec::new(),
+            },
+        },
+    ])
+    .await;
+    p.until(turn_done).await;
+    tokio::time::sleep(NOTHING_HAPPENS).await;
+    assert!(s.ends.commands.is_empty(), "ended with a subagent at work");
+
+    let handle = p.core.thread_handle(&p.thread.id).unwrap();
+    let handover = |reason: Option<&str>| {
+        let reason = reason.map(str::to_owned);
+        let _ = handle.send(ThreadCmd::Handover { reason });
+    };
+    handover(Some("sign in"));
+    p.until(|t, _| t.handover.is_some()).await;
+    s.ends.emit(HarnessEvent::ItemCompleted {
+        native_id: "sub".into(),
+        body: None,
+        tool_result: None,
+        status: ItemStatus::Completed,
+    });
+    tokio::time::sleep(NOTHING_HAPPENS).await;
+    assert!(s.ends.commands.is_empty(), "ended with a tab handed over");
+    handover(None);
+    s.is_ended().await;
+}
+
+/// What one process held doesn't keep the next; that it was lost is said.
+#[tokio::test]
+async fn a_new_process_holds_nothing() {
+    use loft_harness::HarnessEvent;
+    for held in [HarnessEvent::Holds(true), HarnessEvent::CannotResume] {
+        let lost = matches!(held, HarnessEvent::Holds(_));
+        let mut p = Played::new(SOON, |_| {}).await;
+        p.send("go").await;
+        let mut s = p.session().await;
+        s.ready("S");
+        s.turn(vec![held]).await;
+        p.until(turn_done).await;
+        p.set_effort("high").await;
+        s.is_ended().await;
+        drop(s);
+        p.send("again").await;
+        let mut s = p.session().await;
+        s.turn(vec![]).await;
+        s.is_ended().await;
+        drop(s);
+        let (_, _, items, _) = thread_snapshot(&p.core, &p.thread.id);
+        let said = items.iter().filter(
+            |i| matches!(&i.body, ItemBody::Notice { text, .. } if text.contains("process ended")),
+        );
+        assert_eq!(said.count(), usize::from(lost));
+    }
+}
+
+/// A conversation picked up again only to be asked something is still there.
+#[tokio::test]
+async fn a_conversation_only_asked_about_is_still_resumed() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.ready("S");
+    s.turn(vec![]).await;
+    p.until(turn_done).await;
+    for effort in ["high", "low"] {
+        p.set_effort(effort).await;
+        s.is_ended().await;
+        drop(s);
+        s = p.asked_status().await;
+        assert_eq!(s.cfg.resume.as_deref(), Some("S"));
+    }
+}
+
+/// Nor does an agent the thread only looked in on take the conversation of
+/// the one it goes back to.
+#[tokio::test]
+async fn another_agents_empty_conversation_leaves_the_first_ones() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.ready("S");
+    s.turn(vec![]).await;
+    p.until(turn_done).await;
+    // The one left is ended at once, and what it still says is lost.
+    p.run_with(HarnessId::CLAUDE).await;
+    s.is_ended().await;
+    s.ends.emit(loft_harness::HarnessEvent::TurnStarted);
+    drop(s);
+    for ready in [true, false] {
+        let mut other = p.asked_status().await;
+        if ready {
+            other.ready("C");
+            p.until(|t, _| t.native_session_id.as_deref() == Some("C"))
+                .await;
+        }
+        p.run_with(HarnessId::CODEX).await;
+        other.is_ended().await;
+        other.ready("late");
+        drop(other);
+        p.send("more").await;
+        let mut s = p.session().await;
+        assert_eq!(s.cfg.resume.as_deref(), Some("S"));
+        s.turn(vec![]).await;
+        p.until(turn_done).await;
+        p.run_with(HarnessId::CLAUDE).await;
+        s.is_ended().await;
+    }
+    let (_, turns, ..) = thread_snapshot(&p.core, &p.thread.id);
+    assert_eq!(turns.len(), 3);
+}
+
+/// An agent that keeps the last mode it was given is told when the picked
+/// one was taken back, also one that starts later or in a fork.
+#[tokio::test]
+async fn an_agent_hears_that_its_mode_was_taken_back() {
+    let mut p = Played::new(SOON, |_| {}).await;
+    let mut mode = Some(PermissionMode::FullAccess);
+    for (left, next) in [(false, None), (true, None), (true, mode), (false, None)] {
+        let set = Request::SetPermissionMode {
+            thread_id: p.thread.id.clone(),
+            mode,
+        };
+        p.core.handle(set).await.unwrap();
+        p.send("go").await;
+        let mut s = p.session().await;
+        assert_eq!((s.cfg.permission_mode, s.cfg.left_mode), (mode, left));
+        s.ready("S");
+        s.turn(vec![]).await;
+        s.is_ended().await;
+        mode = next;
+    }
+
+    // Taken back while another agent runs.
+    p.run_with(HarnessId::CLAUDE).await;
+    let taken_back = Request::SetPermissionMode {
+        thread_id: p.thread.id.clone(),
+        mode: None,
+    };
+    p.core.handle(taken_back).await.unwrap();
+    p.run_with(HarnessId::CODEX).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    assert_eq!((s.cfg.permission_mode, s.cfg.left_mode), (None, true));
+    s.turn(vec![]).await;
+    s.is_ended().await;
+
+    // A fork's first session may end before the agent is told.
+    let fork = Request::ForkThread {
+        thread_id: p.thread.id.clone(),
+        harness: None,
+        share_workspace: true,
+        at_turn: None,
+    };
+    let Response::Forked { thread, .. } = p.core.handle(fork).await.unwrap() else {
+        panic!()
+    };
+    p.thread = thread;
+    for from in [Some("S"), None] {
+        p.send("go").await;
+        let mut s = p.session().await;
+        assert_eq!(s.cfg.fork_from.as_deref(), from);
+        assert!(s.cfg.left_mode);
+        s.ready("F");
+        s.turn(vec![]).await;
+        s.is_ended().await;
+    }
+}
+
+/// The person's own name for a thread stays, though it is what they write
+/// first.
+#[tokio::test]
+async fn a_name_that_is_also_the_first_message_stays() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    rename(&p, "fix the login").await;
+    p.send("fix the login").await;
+    let mut s = p.session().await;
+    let title = loft_harness::HarnessEvent::Title("Theirs".into());
+    assert_eq!(s.turn(vec![title]).await.name_for, None);
+    p.until(turn_done).await;
+    assert_eq!(p.now().title, "fix the login");
+}
+
+/// The same for one whose process ended by itself before the first message.
+#[tokio::test]
+async fn a_process_that_ended_before_the_first_message_is_not_resumed() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    let s = p.asked_status().await;
+    s.ready("S");
+    p.until(|t, _| t.native_session_id.is_some()).await;
+    drop(s);
+    p.until(|t, _| t.native_session_id.is_none()).await;
+    p.send("first").await;
+    assert_eq!(p.session().await.cfg.resume, None);
+}
+
+/// A thread an agent started without a title takes one from its own agent.
+#[tokio::test]
+async fn a_spawned_thread_takes_its_agents_title() {
+    for named in [None, Some("Theirs to do")] {
+        let mut p = Played::new(NEVER, |_| {}).await;
+        let Response::Thread { thread } = p
+            .core
+            .handle(Request::SpawnThread {
+                from: p.thread.id.clone(),
+                prompt: "look into the login\nand fix it".into(),
+                title: named.map(str::to_owned),
+                harness: None,
+                model: None,
+                effort: None,
+                permission_mode: None,
+                worktree: false,
+                top_level: false,
+                chat: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        p.thread = thread;
+        let mut s = p.session().await;
+        let title = loft_harness::HarnessEvent::Title("Login".into());
+        assert_eq!(
+            s.turn(vec![title]).await.name_for.is_some(),
+            named.is_none()
+        );
+        p.until(turn_done).await;
+        assert_eq!(p.now().title, named.unwrap_or("Login"));
+    }
+}
+
+#[test]
+fn each_agent_has_its_own_idle_time() {
+    let mut config = loft_config::Config::default();
+    config.harness.codex.idle_timeout_minutes = 3;
+    config.harness.claude.idle_timeout_minutes = 0;
+    config.harness.copilot.idle_timeout_minutes = u64::MAX;
+    let time = |id: &str| {
+        crate::thread::idle_time(&config, &HarnessId(id.into())).map(|time| time.as_secs())
+    };
+    assert_eq!(time(HarnessId::CODEX), Some(180));
+    assert_eq!(time(HarnessId::CLAUDE), None);
+    assert_eq!(time(HarnessId::OPENCODE), Some(600));
+    assert_eq!(time(HarnessId::COPILOT), Some(525_600 * 60));
 }
 
 /// An agent whose side of each session is the test's.

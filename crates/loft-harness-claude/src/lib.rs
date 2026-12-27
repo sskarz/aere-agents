@@ -12,7 +12,7 @@ use loft_harness::process::{
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
-use loft_protocol::HarnessId;
+use loft_protocol::{HarnessId, PermissionMode};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -49,6 +49,18 @@ impl Harness for ClaudeHarness {
         }
     }
 
+    /// Claude Code takes every mode while it runs, but for two. Full access
+    /// (`bypassPermissions`) is refused unless it was started with it, or
+    /// with a flag that offers it to every session. And "its own default"
+    /// is whatever the user's settings say, which only a start reads.
+    fn permission_mode_requires_restart(
+        &self,
+        previous: Option<PermissionMode>,
+        next: Option<PermissionMode>,
+    ) -> bool {
+        previous != next && matches!(next, None | Some(PermissionMode::FullAccess))
+    }
+
     fn list_models(
         &self,
         env: &std::collections::HashMap<String, String>,
@@ -59,10 +71,7 @@ impl Harness for ClaudeHarness {
             None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
                 .context("`claude` not found on PATH")?,
         };
-        probe_models(&binary, env).or_else(|err| {
-            tracing::warn!("claude model probe failed, using aliases: {err:#}");
-            Ok(alias_models())
-        })
+        probe_models(&binary, env)
     }
 
     fn list_commands(
@@ -153,6 +162,19 @@ enum RunEnd {
     Eof,
 }
 
+/// A message, and the question for a name if the conversation has none.
+fn start_turn(
+    t: &mut Translator,
+    input: &loft_harness::TurnInput,
+    images: &[(String, String)],
+) -> Vec<Out> {
+    let mut outs = t.start_turn_with(&input.prompt_text(), images);
+    if let Some(said) = &input.name_for {
+        outs.extend(t.ask_name(said));
+    }
+    outs
+}
+
 async fn run(
     mut ends: SessionEnds,
     stdin: ChildStdin,
@@ -198,8 +220,7 @@ async fn run(
                 let outs = match cmd {
                     Some(SessionCommand::StartTurn(input)) => {
                         let images = read_images(&input.images).await;
-                        let text = input.prompt_text();
-                        t.start_turn_with(&text, &images)
+                        start_turn(&mut t, &input, &images)
                     }
                     Some(SessionCommand::Steer(input)) => {
                         let images = read_images(&input.images).await;
@@ -306,10 +327,6 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         "--replay-user-messages",
         "--permission-prompt-tool",
         "stdio",
-        // Full access can be picked mid-session (`set_permission_mode`
-        // to bypassPermissions is refused otherwise). It only makes the
-        // mode available; the session starts in `--permission-mode`.
-        "--allow-dangerously-skip-permissions",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -393,23 +410,6 @@ fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
     let path = cfg.env.get("PATH").map(String::as_str).unwrap_or_default();
     loft_config::which("claude", path)
         .context("`claude` not found on PATH — install Claude Code or set harness.claude.path")
-}
-
-/// The family aliases, for when the CLI can't be asked.
-fn alias_models() -> Vec<loft_protocol::ModelInfo> {
-    [
-        ("opus", "Opus", "Most capable, for complex work"),
-        ("sonnet", "Sonnet", "Fast and capable, for everyday work"),
-        ("haiku", "Haiku", "Fastest, for simple tasks"),
-    ]
-    .into_iter()
-    .map(|(id, name, description)| loft_protocol::ModelInfo {
-        id: id.into(),
-        display_name: name.into(),
-        description: Some(description.into()),
-        ..Default::default()
-    })
-    .collect()
 }
 
 /// Ask a short-lived `claude` for its model catalog: the `initialize`
@@ -610,7 +610,6 @@ mod tests {
     }
 
     use super::*;
-    use loft_protocol::PermissionMode;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -630,8 +629,51 @@ mod tests {
             extra_args: vec![],
             mcp_servers: vec![],
             allowed_tools: vec![],
+            standing_note: None,
+            left_mode: false,
             private_dir: None,
         }
+    }
+
+    #[test]
+    fn a_name_is_asked_for_only_when_one_is_wanted() {
+        let started = |name_for: Option<&str>| {
+            let input = loft_harness::TurnInput {
+                text: "[A note.]\n\nfix the login".into(),
+                images: Vec::new(),
+                handoff: None,
+                name_for: name_for.map(str::to_owned),
+            };
+            let asked: Vec<_> = start_turn(&mut Translator::new(), &input, &[])
+                .into_iter()
+                .filter_map(|out| match out {
+                    Out::Send(v) if v["type"] == "control_request" => Some(v["request"].clone()),
+                    _ => None,
+                })
+                .collect();
+            asked
+        };
+        assert!(started(None).is_empty());
+        assert_eq!(
+            started(Some("fix the login")),
+            [serde_json::json!({"subtype": "generate_session_title",
+                "description": "fix the login", "persist": true})]
+        );
+    }
+
+    #[test]
+    fn full_access_and_the_own_default_need_a_new_process() {
+        use PermissionMode::*;
+        let restart = |a, b| ClaudeHarness.permission_mode_requires_restart(a, b);
+        assert!(restart(None, Some(FullAccess)));
+        assert!(restart(Some(Auto), Some(FullAccess)));
+        assert!(restart(Some(FullAccess), None));
+        assert!(restart(Some(ReadOnly), None));
+        assert!(!restart(None, None));
+        assert!(!restart(Some(FullAccess), Some(FullAccess)));
+        assert!(!restart(Some(FullAccess), Some(AskAll)));
+        assert!(!restart(None, Some(Auto)));
+        assert!(!restart(Some(Auto), Some(ReadOnly)));
     }
 
     #[test]
@@ -681,9 +723,8 @@ mod tests {
     #[test]
     fn default_args_omit_mode_and_model() {
         let args = build_args(&cfg());
-        // Full access stays available to switch to later.
-        assert!(args.contains(&"--allow-dangerously-skip-permissions".to_owned()));
-        assert!(!args.contains(&"--dangerously-skip-permissions".to_owned()));
+        // Nothing that lets it skip its questions, whatever the wording.
+        assert!(!args.iter().any(|a| a.contains("skip-permissions")));
         assert!(args.contains(&"--session-id".to_owned()));
         assert!(!args.contains(&"--permission-mode".to_owned()));
         assert!(!args.contains(&"--model".to_owned()));

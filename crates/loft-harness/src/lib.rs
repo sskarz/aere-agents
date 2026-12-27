@@ -32,6 +32,9 @@ pub struct SessionConfig {
     pub effort: Option<String>,
     /// `None` = don't pass any mode; the harness's own default applies.
     pub permission_mode: Option<PermissionMode>,
+    /// No mode is picked, but the conversation to resume or fork ran in one:
+    /// an agent that keeps the last mode is to go back to its own.
+    pub left_mode: bool,
     /// Resume this native session.
     pub resume: Option<String>,
     /// Pre-assigned native session id for a brand-new session (Claude).
@@ -50,6 +53,10 @@ pub struct SessionConfig {
     pub mcp_servers: Vec<McpServer>,
     /// Tools the harness may use without asking (e.g. `mcp__agentloft`).
     pub allowed_tools: Vec<String>,
+    /// Said to the agent next to its own instructions for the whole
+    /// session. `None` unless the user asked for it: an agent works as it
+    /// does on its own.
+    pub standing_note: Option<String>,
     /// Aere's own private folder (`loft_config::Paths::private_dir`), which
     /// the agent has to keep out of: the one thing it is told that the person
     /// didn't pick, in the agent's own way (`docs/who-may.md`). Nothing else
@@ -103,6 +110,10 @@ pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageInput>,
     pub handoff: Option<HandoffContext>,
+    /// The conversation has no name yet, and this is what the person wrote:
+    /// an agent that names one only when its app asks (Claude Code) is
+    /// asked to.
+    pub name_for: Option<String>,
 }
 
 impl TurnInput {
@@ -213,6 +224,16 @@ pub enum HarnessEvent {
     /// Work the agent started that is still going (background shells,
     /// subagents): what each is. Empty once all have finished.
     BackgroundTasks(Vec<String>),
+    /// Whether the agent's process holds something, though no turn runs,
+    /// that ending it would lose (a job it scheduled, a goal it works
+    /// toward, a command it left running): it isn't ended for having
+    /// nothing to do.
+    Holds(bool),
+    /// The agent can't pick a conversation up again in a new process: this
+    /// one isn't ended for having nothing to do.
+    CannotResume,
+    /// The agent's own name for the conversation.
+    Title(String),
     TurnStarted,
     ItemStarted {
         native_id: String,

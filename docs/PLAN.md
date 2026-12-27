@@ -266,7 +266,7 @@ Notice{level, text}   Error{fatal, text}   SessionExited{code, signal}
 
 ### 2.4 Claude Code ([ADR-0003](adr/0003-claude-stream-json-in-rust.md))
 
-**Spawn.** One process per *active* thread. It stays alive across turns because stream-json input keeps stdin open. It is closed after an idle timeout (default 15 min) and reopened with `--resume`.
+**Spawn.** One process per *active* thread. It stays alive across turns because stream-json input keeps stdin open. It is closed after an idle timeout (default 10 min) and reopened with `--resume`.
 
 ```
 claude -p --output-format stream-json --input-format stream-json --verbose \
@@ -605,7 +605,7 @@ branch_prefix = "agentloft/"
 path = "auto"               # or absolute path
 default_model = "auto"      # auto = harness default
 default_permission_mode = "harness-default"
-idle_timeout_minutes = 15
+idle_timeout_minutes = 10   # with nothing to do; 0 = never ended
 
 [harness.codex]
 path = "auto"

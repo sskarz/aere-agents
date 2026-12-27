@@ -108,21 +108,7 @@ impl Harness for CodexHarness {
         if let Some(stderr) = child.stderr.take() {
             tail.collect(stderr, cfg.thread_label.clone());
         }
-        let mut translator = Translator::new(
-            cfg.cwd.to_string_lossy().into_owned(),
-            cfg.model.clone(),
-            cfg.permission_mode,
-            cfg.resume.clone(),
-        );
-        translator.effort = cfg.effort.clone();
-        translator.fork_from = cfg.fork_from.clone();
-        translator.fork_at = cfg.fork_at.clone();
-        translator.auto_allow_mcp = cfg
-            .mcp_servers
-            .iter()
-            .filter(|s| allowed(&cfg, s))
-            .map(|s| s.name.clone())
-            .collect();
+        let translator = translator_for(&cfg);
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         tokio::spawn(async move {
@@ -151,6 +137,28 @@ impl Harness for CodexHarness {
 enum RunEnd {
     Shutdown(Input),
     Eof,
+}
+
+/// What `cfg` says, in Codex's words.
+fn translator_for(cfg: &SessionConfig) -> Translator {
+    let mut translator = Translator::new(
+        cfg.cwd.to_string_lossy().into_owned(),
+        cfg.model.clone(),
+        cfg.permission_mode,
+        cfg.resume.clone(),
+    );
+    translator.effort = cfg.effort.clone();
+    translator.left_mode = cfg.left_mode;
+    translator.fork_from = cfg.fork_from.clone();
+    translator.fork_at = cfg.fork_at.clone();
+    translator.standing_note = cfg.standing_note.clone();
+    translator.auto_allow_mcp = cfg
+        .mcp_servers
+        .iter()
+        .filter(|s| allowed(cfg, s))
+        .map(|s| s.name.clone())
+        .collect();
+    translator
 }
 
 async fn run(
@@ -218,10 +226,7 @@ async fn run(
                         t.respond(&native_request_id, decision, reply)
                     }
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
-                    Some(SessionCommand::SetEffort(effort)) => {
-                        t.effort = effort; // applied on the next turn/start
-                        vec![]
-                    }
+                    Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
                     Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
@@ -489,6 +494,8 @@ mod tests {
                 env: vec!["OUR_PASS".into()],
             }],
             allowed_tools: vec![],
+            standing_note: None,
+            left_mode: false,
             private_dir: None,
         }
     }
@@ -516,6 +523,13 @@ mod tests {
         // One tool allowed isn't all of them.
         cfg.allowed_tools = vec!["mcp__agentloft__list_threads".into()];
         assert!(!build_args(&cfg).iter().any(|a| a == approve));
+        assert_eq!(translator_for(&cfg).standing_note, None);
+        assert!(!translator_for(&cfg).left_mode);
+        cfg.left_mode = true;
+        assert!(translator_for(&cfg).left_mode);
+        cfg.standing_note = Some("Be brief.".into());
+        let note = translator_for(&cfg).standing_note;
+        assert_eq!(note.as_deref(), Some("Be brief."));
     }
 
     /// Codex as the engine starts it, with our own tools allowed.

@@ -231,6 +231,9 @@ pub struct CoreOptions {
     /// Signals when background login-shell env capture has populated `Core`'s
     /// live env (`None` when env is already ready at construction time).
     pub env_ready: Option<tokio::sync::watch::Receiver<bool>>,
+    /// How long an agent may have nothing to do before its process is
+    /// ended, in place of `[harness.*] idle_timeout_minutes` (tests).
+    pub idle_timeout: Option<Duration>,
 }
 
 pub use agent_updates::Fetcher;
@@ -256,6 +259,7 @@ impl Default for CoreOptions {
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
             env_ready: None,
+            idle_timeout: None,
         }
     }
 }
@@ -3220,6 +3224,7 @@ pub(crate) fn harness_config(
         HarnessId::OPENCODE => config.harness.opencode.clone(),
         HarnessId::ANTIGRAVITY => config.harness.antigravity.clone(),
         HarnessId::KIRO => config.harness.kiro.clone(),
+        HarnessId::COPILOT => config.harness.copilot.clone(),
         other => {
             if let Some(custom) = config.harness.acp.iter().find(|a| a.id == other) {
                 loft_config::HarnessConfig {

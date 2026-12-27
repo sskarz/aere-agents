@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Asset source: the Lucide icons Agentloft uses, layered over gpui-kit's
 //! default component assets. Only listed icons are embedded in the binary.
 
@@ -313,13 +314,14 @@ impl AssetSource for Assets {
     }
 }
 
-/// Agent logos. Claude and OpenAI are from Simple Icons (CC0), and
+/// Agent logos. Claude, OpenAI and Copilot are from Simple Icons (CC0), and
 /// OpenCode's is our own simple glyph. The marks belong to their owners.
 fn brand_svg(path: &str) -> Option<&'static [u8]> {
     Some(match path {
         "brand/claude.svg" => include_bytes!("../assets/brand/claude.svg"),
         "brand/openai.svg" => include_bytes!("../assets/brand/openai.svg"),
         "brand/opencode.svg" => include_bytes!("../assets/brand/opencode.svg"),
+        "brand/copilot.svg" => include_bytes!("../assets/brand/copilot.svg"),
         // kirodotdev/KiroCrew, website/src/assets/kiro-ghost-mark.svg.
         "brand/kiro.svg" => include_bytes!("../assets/brand/kiro.svg"),
         _ => return None,

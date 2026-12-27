@@ -1346,6 +1346,7 @@ impl AppStore {
             (HarnessId::OPENCODE, &config.harness.opencode),
             (HarnessId::ANTIGRAVITY, &config.harness.antigravity),
             (HarnessId::KIRO, &config.harness.kiro),
+            (HarnessId::COPILOT, &config.harness.copilot),
         ] {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
@@ -1368,6 +1369,7 @@ impl AppStore {
             (HarnessId::OPENCODE, "OpenCode"),
             (HarnessId::ANTIGRAVITY, "Antigravity"),
             (HarnessId::KIRO, "Kiro"),
+            (HarnessId::COPILOT, "GitHub Copilot"),
         ] {
             if self
                 .harness_status
@@ -1417,6 +1419,7 @@ impl AppStore {
             HarnessId::OPENCODE,
             HarnessId::ANTIGRAVITY,
             HarnessId::KIRO,
+            HarnessId::COPILOT,
         ]
         .into_iter()
         .map(|h| HarnessId(h.into()))
@@ -3448,11 +3451,11 @@ impl AppStore {
     /// Compact idle threads before a message (`threads.compact_when_idle`,
     /// for every thread); the daemon reads it at the next message.
     pub fn set_compact_when_idle(&mut self, on: bool, cx: &mut Context<Self>) {
-        // On is the default.
+        // Off is the default.
         let value = if on {
-            loft_config::SettingValue::Unset
+            loft_config::SettingValue::Bool(true)
         } else {
-            loft_config::SettingValue::Bool(false)
+            loft_config::SettingValue::Unset
         };
         if let Err(err) =
             crate::host::write_setting(&self.paths, &["threads", "compact_when_idle"], value)

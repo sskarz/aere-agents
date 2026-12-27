@@ -75,6 +75,7 @@ pub async fn deny_all(session: &mut SessionHandle) -> Vec<String> {
         text: "go".into(),
         images: Vec::new(),
         handoff: None,
+        name_for: None,
     });
     session.commands.send(start).expect("a running session");
     let mut titles = Vec::new();

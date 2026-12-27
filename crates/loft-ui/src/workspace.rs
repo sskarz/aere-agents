@@ -7203,6 +7203,7 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
         HarnessId::OPENCODE => "OpenCode",
         HarnessId::ANTIGRAVITY => "Antigravity",
         HarnessId::KIRO => "Kiro",
+        HarnessId::COPILOT => "Copilot",
         HarnessId::FAKE => "Echo",
         _ => "Agent",
     }

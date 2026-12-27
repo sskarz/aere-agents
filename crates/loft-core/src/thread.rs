@@ -231,6 +231,12 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         secret_asked: HashMap::new(),
         handovers: 0,
         dirty: HashSet::new(),
+        given_title: None,
+        named: false,
+        unprompted: false,
+        holds: false,
+        cannot_resume: false,
+        rest_at: None,
     };
     tokio::spawn(actor.run(rx));
     tx
@@ -315,6 +321,23 @@ struct ThreadActor {
     handovers: usize,
     /// Streaming items whose live text hasn't been snapshotted yet.
     dirty: HashSet<ItemId>,
+    /// The title the thread got by itself (its first message's line, or the
+    /// agent's own name for it). The agent may change it as long as the
+    /// thread still has it; a name from the person stays.
+    given_title: Option<String>,
+    /// The person gave the thread its name.
+    named: bool,
+    /// The session began a conversation and was never sent a message: the
+    /// agent has nothing saved to resume it from.
+    unprompted: bool,
+    /// The session holds something that ending it would lose
+    /// (`HarnessEvent::Holds`).
+    holds: bool,
+    /// The agent can't pick the conversation up again in a new process.
+    cannot_resume: bool,
+    /// When the agent's process is ended for having had nothing to do;
+    /// `None` while it has, or is never to be.
+    rest_at: Option<tokio::time::Instant>,
 }
 
 impl ThreadActor {
@@ -327,11 +350,17 @@ impl ThreadActor {
                     Some(ThreadCmd::Shutdown { done }) => {
                         self.agent_asked.clear();
                         self.secret_asked.clear();
+                        // The thread may be going too: nothing to say in it.
+                        self.holds = false;
                         self.stop_session().await;
                         let _ = done.send(());
                         return;
                     }
                     Some(cmd) => {
+                        if matches!(cmd, ThreadCmd::AgentInfo { .. }) {
+                            // It has been of use: count from now.
+                            self.rest_at = None;
+                        }
                         if self.session.is_some()
                             && self.session_harness.as_ref() != Some(&self.thread.harness)
                             && self.turn.is_none()
@@ -390,6 +419,15 @@ impl ThreadActor {
                 // actor sleeps until a command or an event, instead of
                 // waking four times a second for as long as the daemon runs.
                 _ = flush.tick(), if !self.dirty.is_empty() => self.flush_dirty(),
+                () = reached(self.rest_at) => {
+                    // What came at the same moment goes first.
+                    let busy = !rx.is_empty()
+                        || self.session.as_ref().is_some_and(|s| !s.events.is_empty());
+                    if !busy {
+                        tracing::info!(thread = %self.thread.id, "nothing to do: ending the agent until the next message");
+                        self.stop_session().await;
+                    }
+                }
             }
             if self.restart_session && self.turn.is_none() && self.pending_start.is_none() {
                 self.restart_session = false;
@@ -398,7 +436,46 @@ impl ThreadActor {
             if std::mem::take(&mut self.send_next) {
                 self.send_next_queued();
             }
+            if !self.can_rest() {
+                self.rest_at = None;
+            } else if self.rest_at.is_none() {
+                self.rest_at = self.rest_after().map(|d| tokio::time::Instant::now() + d);
+            }
         }
+    }
+
+    /// Whether the agent has nothing to do that ending its process would
+    /// stop or lose: the next message then starts it again, with the same
+    /// conversation.
+    fn can_rest(&self) -> bool {
+        self.session.is_some()
+            && self.turn.is_none()
+            && self.pending_start.is_none()
+            && self.requests.is_empty()
+            && self.handovers == 0
+            && self.thread.waiting_on.is_empty()
+            && !self.holds
+            && !self.cannot_resume
+            && (self.subagents.is_empty() && self.items.is_empty() || {
+                let live = self.core.live();
+                // A step no turn is for: one the person said yes to since.
+                let alone = |i: &Item| {
+                    i.turn_id.is_none()
+                        && i.parent_id.is_none()
+                        && matches!(i.body, ItemBody::ToolCall { .. })
+                };
+                !self.subagents.values().any(|id| live.contains_key(id))
+                    && !(self.items.values()).any(|id| live.get(id).is_some_and(alone))
+            })
+    }
+
+    /// How long the agent may have nothing to do
+    /// (`[harness.*] idle_timeout_minutes`); `None`: for as long as it likes.
+    fn rest_after(&self) -> Option<std::time::Duration> {
+        self.core.opts().idle_timeout.or_else(|| {
+            // The agent that runs, which the thread may have left.
+            idle_time(&self.core.config(), self.session_harness.as_ref()?)
+        })
     }
 
     // -- commands -----------------------------------------------------------
@@ -502,6 +579,8 @@ impl ThreadActor {
             }
             ThreadCmd::Rename { title, reply } => {
                 self.thread.title = title;
+                self.given_title = None;
+                self.named = true;
                 self.thread.updated_at_ms = now_ms();
                 let res = self.save_thread().map(|_| Response::Thread {
                     thread: self.thread.clone(),
@@ -621,12 +700,19 @@ impl ThreadActor {
                 if restart && (self.turn.is_some() || !self.thread.waiting_on.is_empty()) {
                     let _ = reply.send(Err(ErrorBody::new(
                         ErrorCode::Conflict,
-                        "Stop the turn and any background work before switching Full Access.",
+                        "Stop the turn and any background work first: the agent has to be started again for this mode.",
                     )));
                     return;
                 }
                 let previous = self.thread.permission_mode;
                 self.thread.permission_mode = mode;
+                if previous.is_some() && mode.is_none() {
+                    self.thread
+                        .harness_sessions
+                        .entry(self.thread.harness.as_str().to_owned())
+                        .or_default()
+                        .left_mode = true;
+                }
                 let res = self.save_thread().map(|_| Response::Ok);
                 if res.is_err() {
                     self.thread.permission_mode = previous;
@@ -930,6 +1016,9 @@ impl ThreadActor {
             }
             entry.model = self.thread.model.clone();
             entry.effort = self.thread.effort.clone();
+            // The mode is the thread's: it may be taken back while another
+            // agent runs.
+            entry.left_mode |= self.thread.permission_mode.is_some();
         }
 
         let (default_model, default_mode, default_effort) =
@@ -949,6 +1038,9 @@ impl ThreadActor {
         }
         self.thread.slash_commands.clear();
         self.thread.command_info.clear();
+        // The one the thread leaves is done here: nothing it still does or
+        // says may count as the new one's.
+        self.restart_session |= self.session.is_some() && !self.session_matches_harness();
         if self.session_harness.as_ref() != Some(&self.thread.harness) {
             self.session_model = None;
         }
@@ -1287,7 +1379,11 @@ impl ThreadActor {
         };
         if ordinal == 1 && self.thread.title == "New thread" {
             self.thread.title = title_from(&text);
+            self.given_title = Some(self.thread.title.clone());
             self.generate_title(&text, &attachments);
+        } else if ordinal == 1 && !self.named && self.thread.title == title_from(&text) {
+            // An agent started this thread and gave it no title.
+            self.given_title = Some(self.thread.title.clone());
         }
         self.thread.status = ThreadStatus::Running;
         self.thread.updated_at_ms = now;
@@ -1391,6 +1487,7 @@ impl ThreadActor {
                     text,
                     images,
                     handoff: None,
+                    name_for: None,
                 }))
                 .is_ok()
         });
@@ -1832,6 +1929,10 @@ impl ThreadActor {
         note: Option<String>,
     ) {
         let handoff = self.pending_handoff_ctx.take();
+        let name_for = (self.given_title.is_some()
+            && self.turn.as_ref().is_some_and(|t| t.ordinal == 1)
+            && !self.core.config().titles.generate)
+            .then(|| text.clone());
         // The summary belongs to the fork, not its composer. Read the
         // saved item here so it survives a restart before the first send.
         // Keep including it after a failed first turn; once a turn has
@@ -1881,9 +1982,11 @@ impl ThreadActor {
                     text,
                     images,
                     handoff,
+                    name_for,
                 }))
                 .is_ok()
         });
+        self.unprompted &= !sent;
         if !sent {
             let _ = self.finish_turn(
                 TurnStatus::Failed,
@@ -2044,31 +2147,40 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
-    /// For a native fork's first session: the parent's provider session.
-    /// For a native fork's first session: the parent's session and the
-    /// turn marker to fork through (`None` = all of it).
-    fn native_fork_source(&self) -> (Option<String>, Option<String>) {
+    /// Whether `thread`'s agent ran in a mode that is no longer picked.
+    fn left_mode(&self, thread: &Thread) -> bool {
+        let session = thread.harness_sessions.get(self.thread.harness.as_str());
+        session.is_some_and(|s| s.left_mode)
+    }
+
+    /// For a native fork's first session: the parent's session, the turn
+    /// marker to fork through (`None` = all of it), and whether that session
+    /// has, or had, a mode picked for it.
+    fn native_fork_source(&self) -> (Option<String>, Option<String>, bool) {
         let Some(parent) = self.thread.parent.as_ref() else {
-            return (None, None);
+            return (None, None, false);
         };
         if self.thread.native_session_id.is_some() || parent.kind != ForkKind::Native {
-            return (None, None);
+            return (None, None, false);
         }
-        let session = self
+        let from = self
             .core
             .with_store(|s| s.thread(&parent.thread_id))
             .ok()
-            .flatten()
-            .and_then(|p| {
-                p.harness_sessions
-                    .get(self.thread.harness.as_str())
-                    .and_then(|s| s.native_session_id.clone())
-                    .or_else(|| {
-                        (p.harness == self.thread.harness)
-                            .then_some(p.native_session_id)
-                            .flatten()
-                    })
-            });
+            .flatten();
+        let has_mode = from
+            .as_ref()
+            .is_some_and(|p| p.permission_mode.is_some() || self.left_mode(p));
+        let session = from.and_then(|p| {
+            p.harness_sessions
+                .get(self.thread.harness.as_str())
+                .and_then(|s| s.native_session_id.clone())
+                .or_else(|| {
+                    (p.harness == self.thread.harness)
+                        .then_some(p.native_session_id)
+                        .flatten()
+                })
+        });
         let at = parent.turn_id.as_ref().and_then(|turn_id| {
             self.core
                 .with_store(|s| s.turns(&parent.thread_id))
@@ -2077,7 +2189,7 @@ impl ThreadActor {
                 .find(|t| &t.id == turn_id)?
                 .native_turn
         });
-        (session, at)
+        (session, at, has_mode)
     }
 
     fn ensure_session(&mut self) -> CoreResult<()> {
@@ -2096,7 +2208,22 @@ impl ThreadActor {
         let new_session_id = (self.thread.native_session_id.is_none()
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
-        let (fork_from, fork_at) = self.native_fork_source();
+        let (fork_from, fork_at, forks_mode) = self.native_fork_source();
+        let left_mode =
+            self.thread.permission_mode.is_none() && (forks_mode || self.left_mode(&self.thread));
+        if forks_mode {
+            // This session may end before the agent is told. Saved with the
+            // conversation's id.
+            let entry = self.thread.harness_sessions.entry(harness.id().0);
+            entry.or_default().left_mode = true;
+        }
+        let begins = self.thread.native_session_id.is_none();
+        // Codex keeps the notes our tools come with from its model; the
+        // user can have them said to it here. Every other agent reads them.
+        let standing_note = (self.thread.harness.as_str() == HarnessId::CODEX
+            && opts.mcp_bridge.is_some()
+            && self.core.config().threads.codex_note)
+            .then(|| CODEX_NOTE.to_owned());
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
         let cfg = SessionConfig {
@@ -2105,6 +2232,7 @@ impl ThreadActor {
             model: self.thread.model.clone(),
             effort: self.thread.effort.clone(),
             permission_mode: self.thread.permission_mode,
+            left_mode,
             resume: self.thread.native_session_id.clone(),
             new_session_id: new_session_id.clone(),
             fork_from,
@@ -2142,6 +2270,7 @@ impl ThreadActor {
             } else {
                 vec![]
             },
+            standing_note,
             private_dir: opts.paths.as_ref().map(|paths| {
                 // As the computer names it, behind any link on the way.
                 let dir = paths.private_dir();
@@ -2159,6 +2288,7 @@ impl ThreadActor {
         self.session = Some(session);
         self.session_key = key;
         self.session_harness = Some(self.thread.harness.clone());
+        self.unprompted = begins;
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
             self.thread.native_session_id = Some(id);
@@ -2169,7 +2299,7 @@ impl ThreadActor {
 
     async fn stop_session(&mut self) {
         self.flush_dirty();
-        self.session_harness = None;
+        let harness = self.session_harness.take();
         self.session_key = None;
         if let Some(session) = self.session.take() {
             let _ = session.commands.send(SessionCommand::Shutdown);
@@ -2187,9 +2317,35 @@ impl ThreadActor {
                 loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
             }
             self.background_work_gone();
+            self.forget_unprompted(harness);
         }
         if let Some(pid) = self.session_pid.take() {
             self.core.forget_process(pid);
+        }
+    }
+
+    /// A conversation that ended before its first message: the agent saved
+    /// nothing under its id, so the next session begins one instead of
+    /// asking for that. `harness` ran it; the thread may have gone back to
+    /// another one, whose conversation stays.
+    fn forget_unprompted(&mut self, harness: Option<HarnessId>) {
+        if !std::mem::take(&mut self.unprompted) {
+            return;
+        }
+        let Some(harness) = harness else {
+            return;
+        };
+        if harness == self.thread.harness {
+            self.thread.native_session_id = None;
+        }
+        if let Some(session) = self.thread.harness_sessions.get_mut(harness.as_str()) {
+            session.native_session_id = None;
+        }
+        // Not activity: keep `updated_at_ms` (sidebar order).
+        if let Err(err) = self.core.commit(vec![Event::ThreadUpdated {
+            thread: self.thread.clone(),
+        }]) {
+            tracing::warn!(?err, "forget a session without a message");
         }
     }
 
@@ -2583,6 +2739,9 @@ impl ThreadActor {
                 error,
             } => self.finish_turn(status, usage, error)?,
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
+            HarnessEvent::Holds(holds) => self.holds = holds,
+            HarnessEvent::CannotResume => self.cannot_resume = true,
+            HarnessEvent::Title(title) => self.on_agents_title(&title)?,
             HarnessEvent::PromptSuggestion(text) => self.offer_suggestion(text),
             HarnessEvent::Notice { level, text } => {
                 let item = self.new_item(
@@ -2598,6 +2757,28 @@ impl ThreadActor {
             }
         }
         Ok(())
+    }
+
+    /// The agent named the conversation: that is the thread's title, unless
+    /// the person gave it one, or has an agent asked for titles
+    /// (`[titles] generate`).
+    fn on_agents_title(&mut self, title: &str) -> CoreResult<()> {
+        if self.given_title.as_ref() != Some(&self.thread.title)
+            || self.core.config().titles.generate
+        {
+            return Ok(());
+        }
+        let Some(title) = crate::titles::clean(title).filter(|t| *t != self.thread.title) else {
+            return Ok(());
+        };
+        self.given_title = Some(title.clone());
+        self.thread.title = title;
+        // Not activity: keep `updated_at_ms` (sidebar order).
+        self.core
+            .commit(vec![Event::ThreadUpdated {
+                thread: self.thread.clone(),
+            }])
+            .map(|_| ())
     }
 
     fn on_delta(&mut self, native_id: &str, channel: DeltaChannel, text: String) {
@@ -2629,9 +2810,10 @@ impl ThreadActor {
 
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.session = None;
+        let harness = self.session_harness.take();
         self.session_key = None;
-        self.session_harness = None;
         self.background_work_gone();
+        self.forget_unprompted(harness);
         if let Some(pid) = self.session_pid.take() {
             self.core.forget_process(pid);
         }
@@ -2655,7 +2837,20 @@ impl ThreadActor {
     /// waited on any more, and subagents it left working (and their steps)
     /// are closed, since nothing more will come from them.
     fn background_work_gone(&mut self) {
+        self.cannot_resume = false;
         let mut events = Vec::new();
+        if std::mem::take(&mut self.holds) {
+            let notice = ItemBody::Notice {
+                level: loft_protocol::NoticeLevel::Warning,
+                text: "The agent's process ended, and with it what it had left running or \
+                       planned for later (a command, a scheduled job, a goal)."
+                    .into(),
+            };
+            match self.new_item(self.turn_id(), notice, ItemStatus::Completed) {
+                Ok(item) => events.push(Event::ItemUpserted { item }),
+                Err(err) => tracing::warn!(%err, "say what ended with the agent"),
+            }
+        }
         if self.turn.is_none() {
             let subagents: HashSet<&ItemId> = self.subagents.values().collect();
             for item_id in self.items.values() {
@@ -2928,7 +3123,7 @@ impl ThreadActor {
         self.suggest_after = Some(turn_id.clone());
         let (core, thread_id) = (self.core.clone(), self.thread.id.clone());
         let harness = self.thread.harness.clone();
-        let model = crate::suggestions::model(&harness, self.thread.model.as_deref());
+        let model = self.thread.model.clone();
         tokio::spawn(async move {
             let system = Some(crate::suggestions::SYSTEM);
             let text = match core
@@ -3182,6 +3377,38 @@ impl ThreadActor {
     }
 }
 
+/// What `threads.codex_note` says to Codex.
+const CODEX_NOTE: &str = "You are running inside Agentloft, which shows each \
+conversation as a thread in its sidebar. When the user asks you to spawn, start or create \
+threads (or Agentloft agents), use the `agentloft` MCP tools: `spawn_thread` for each, then \
+`wait_for_threads` for their replies. Do not use your built-in subagents for that; use them \
+only when the user asks for subagents. Spawned threads use this thread's agent, model, \
+reasoning effort and permissions unless the user names others. They run in this thread's own \
+project: another one is the user's to start something in. For a chat with no project, pass \
+`chat`.";
+
+/// How long this agent may have nothing to do before it is ended.
+pub(crate) fn idle_time(
+    config: &loft_config::Config,
+    harness: &HarnessId,
+) -> Option<std::time::Duration> {
+    minutes(crate::harness_config(config, harness).idle_timeout_minutes)
+}
+
+/// A time given in minutes; `None` for 0.
+fn minutes(n: u64) -> Option<std::time::Duration> {
+    // A year at most, so that nothing overflows.
+    (n > 0).then(|| std::time::Duration::from_secs(n.min(525_600) * 60))
+}
+
+/// At `at`; never without one.
+async fn reached(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn next_event(session: &mut Option<SessionHandle>) -> Option<HarnessEvent> {
     match session {
         Some(s) => s.events.recv().await,
@@ -3318,6 +3545,14 @@ fn masked_reply(
 #[cfg(test)]
 mod reply_tests {
     use super::*;
+
+    #[test]
+    fn a_time_in_minutes() {
+        assert_eq!(minutes(0), None);
+        assert_eq!(minutes(10).map(|d| d.as_secs()), Some(600));
+        let longest = minutes(u64::MAX).unwrap();
+        assert!(tokio::time::Instant::now().checked_add(longest).is_some());
+    }
 
     #[test]
     fn a_secret_answer_is_not_kept() {

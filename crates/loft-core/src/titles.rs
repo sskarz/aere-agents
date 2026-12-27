@@ -1,5 +1,6 @@
+// Changed for Aere Agents.
 //! Thread titles written by an agent: after the first message, a one-off
-//! call to a small model names the thread (`[titles]` in config.toml). The
+//! call to an agent names the thread (`[titles]` in config.toml). The
 //! first line of the message stands in until it answers, and stays if it
 //! can't.
 
@@ -50,7 +51,7 @@ pub(crate) fn writer(
         return None;
     }
     let model = match cfg.model.trim() {
-        "" | "auto" => (harness.as_str() == HarnessId::CLAUDE).then(|| "haiku".to_owned()),
+        "" | "auto" => None,
         m => Some(m.to_owned()),
     };
     Some((harness, model))
@@ -89,8 +90,10 @@ pub(crate) fn clean(reply: &str) -> Option<String> {
     let line = line
         .trim_start_matches(['"', '\'', '`', '*', '“', '‘', ' '])
         .trim_end_matches(['"', '\'', '`', '*', '”', '’', '.', '!', ':', ';', ',', ' ']);
-    let title = line.split_whitespace().collect::<Vec<_>>().join(" ");
-    if title.is_empty() {
+    // Nothing that can hide or turn around what stands beside it.
+    let seen: String = line.chars().filter(|c| !hidden(*c)).collect();
+    let title = seen.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.chars().all(|c| joins(c) || c.is_whitespace()) {
         return None;
     }
     if title.chars().count() <= MAX_CHARS {
@@ -100,6 +103,23 @@ pub(crate) fn clean(reply: &str) -> Option<String> {
     cut.truncate(cut.trim_end().len());
     cut.push('…');
     Some(cut)
+}
+
+/// Control characters (not white space), those that set the direction of the
+/// text around them, and those nobody sees.
+fn hidden(c: char) -> bool {
+    (c.is_control() && !c.is_whitespace())
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}'
+            | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}')
+}
+
+/// What joins the characters beside it or picks their look, and is nothing
+/// on its own.
+fn joins(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
 }
 
 #[cfg(test)]
@@ -125,6 +145,22 @@ mod tests {
             Some("Web client pairing")
         );
         assert_eq!(clean("  \n\"\"\n"), None);
+        assert_eq!(
+            clean("\u{1b}[31mFix\tthe \u{202e}login\u{2069}").as_deref(),
+            Some("[31mFix the login")
+        );
+        for nothing in [
+            "\u{202e}\u{7}",
+            "\u{200b}",
+            "\u{200d} \u{fe0f}",
+            "\u{e0041}",
+        ] {
+            assert_eq!(clean(nothing), None);
+        }
+        assert_eq!(
+            clean("Fix 👩\u{200d}💻").as_deref(),
+            Some("Fix 👩\u{200d}💻")
+        );
         let long = clean(&"word ".repeat(30)).unwrap();
         assert!(long.ends_with('…') && long.chars().count() <= MAX_CHARS);
     }
@@ -133,10 +169,10 @@ mod tests {
     fn picks_the_writer() {
         let mut cfg = loft_config::TitlesConfig::default();
         let claude = HarnessId::claude();
-        assert_eq!(
-            writer(&cfg, &claude),
-            Some((claude.clone(), Some("haiku".into())))
-        );
+        // Nobody is asked unless the user wants it.
+        assert_eq!(writer(&cfg, &claude), None);
+        cfg.generate = true;
+        assert_eq!(writer(&cfg, &claude), Some((claude.clone(), None)));
         let codex = HarnessId(HarnessId::CODEX.into());
         assert_eq!(writer(&cfg, &codex), Some((codex.clone(), None)));
         // Agents that can't answer one-off questions get no title call.
@@ -148,9 +184,6 @@ mod tests {
             writer(&cfg, &claude),
             Some((codex, Some("gpt-5-mini".into())))
         );
-
-        cfg.generate = false;
-        assert_eq!(writer(&cfg, &claude), None);
     }
 
     #[test]

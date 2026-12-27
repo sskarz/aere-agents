@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Strongly typed identifiers. App ids are UUIDv7 (time-ordered); provider
 //! ("native") ids are opaque strings owned by the harness.
 
@@ -50,7 +51,7 @@ ids_uuid!(TerminalId);
 ids_uuid!(PageId);
 ids_uuid!(AutomationId);
 
-/// Which harness drives a thread: `claude`, `codex`, `opencode`, `antigravity`, `kiro`, …
+/// Which harness drives a thread: `claude`, `codex`, `opencode`, `antigravity`, `kiro`, `copilot`, …
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HarnessId(pub String);
@@ -61,6 +62,8 @@ impl HarnessId {
     pub const OPENCODE: &'static str = "opencode";
     pub const ANTIGRAVITY: &'static str = "antigravity";
     pub const KIRO: &'static str = "kiro";
+    /// GitHub Copilot CLI.
+    pub const COPILOT: &'static str = "copilot";
     pub const FAKE: &'static str = "fake";
 
     pub fn claude() -> Self {

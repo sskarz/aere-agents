@@ -46,6 +46,12 @@ impl Events {
             }
         }
     }
+
+    /// Whether nothing waits here. The mark after a line's last event counts:
+    /// it is gone with the next look for an event.
+    pub fn is_empty(&self) -> bool {
+        self.rx.is_empty()
+    }
 }
 
 /// The adapter's end.
@@ -185,6 +191,7 @@ mod tests {
         let (sender, mut events) = with_room(100);
         assert_eq!(read_all(&sender, &mut lines).await, 1);
         drop(sender.clone());
+        assert!(!events.is_empty());
         assert!(events.recv().await.is_some());
         // Its end is seen on the way to the next event.
         tokio::select! {
@@ -192,6 +199,7 @@ mod tests {
             _ = events.recv() => panic!("there is no other"),
             () = std::future::ready(()) => {}
         }
+        assert!(events.is_empty());
         assert_eq!(read_all(&sender, &mut lines).await, 1);
         drop(sender);
         assert!(events.recv().await.is_some());
