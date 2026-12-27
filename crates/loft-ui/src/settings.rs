@@ -29,7 +29,7 @@ mod ssh;
 mod threads;
 mod usage;
 mod voice;
-mod web;
+pub(crate) mod web;
 mod worktrees;
 
 struct SettingsWindow(AnyWindowHandle, gpui_kit::WeakEntity<SettingsView>);

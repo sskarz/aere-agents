@@ -804,6 +804,19 @@ pub enum StoreEvent {
         turn_id: loft_protocol::TurnId,
         path: Option<String>,
     },
+    /// Show an artifact beside the chat.
+    OpenArtifact {
+        artifact_id: loft_protocol::ArtifactId,
+    },
+    /// A note of the project was saved or deleted.
+    NotesChanged { project_id: ProjectId },
+    /// An artifact of the project, or a comment on one, was made, changed or
+    /// deleted. `open_in`: its agent would like it open beside this chat.
+    ArtifactsChanged {
+        project_id: ProjectId,
+        artifact_id: loft_protocol::ArtifactId,
+        open_in: Option<ThreadId>,
+    },
     /// Show `url` in the side-panel browser.
     Browse { url: String },
     /// An agent is using one of `thread_id`'s browser tabs.
@@ -868,6 +881,20 @@ pub fn request_in<T: 'static>(
     cx: &mut Context<T>,
     then: impl FnOnce(&mut T, Result<Response, ErrorBody>, &mut Context<T>) + 'static,
 ) {
+    #[cfg(all(test, feature = "test-support"))]
+    {
+        crate::items::built::send(&body);
+        if let Some(engine) = store.read(cx).stand_in.clone() {
+            let result = engine(&body);
+            let held = crate::items::built::held();
+            cx.spawn(async move |this: WeakEntity<T>, cx: &mut AsyncApp| {
+                held.await;
+                let _ = this.update(cx, |this, cx| then(this, result, cx));
+            })
+            .detach();
+            return;
+        }
+    }
     let fut: std::pin::Pin<Box<dyn Future<Output = Result<Response, ErrorBody>>>> =
         match store.read(cx).client.clone() {
             Some(client) => Box::pin(client.request(body)),
@@ -1940,6 +1967,24 @@ impl AppStore {
         self.pages.insert(id, view);
     }
 
+    /// Nobody waits for what is answered to this.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn tells_the_stand_in(&self, body: &Request) {
+        crate::items::built::send(body);
+        if let Some(engine) = &self.stand_in {
+            _ = engine(body);
+        }
+    }
+
+    /// Who looks at a page.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn page_shown(
+        &self,
+        id: &loft_protocol::PageId,
+    ) -> Option<Entity<crate::panel::page::PageView>> {
+        self.pages.get(id)?.upgrade()
+    }
+
     pub fn forget_page(&mut self, id: &loft_protocol::PageId) {
         self.pages.remove(id);
         let subs: Vec<u64> = self
@@ -2132,6 +2177,21 @@ impl AppStore {
             }
             ClientEvent::Event { sub_id, event } => {
                 if Some(sub_id) == self.ws_sub {
+                    match &event.event {
+                        Event::NotesChanged { project_id } => cx.emit(StoreEvent::NotesChanged {
+                            project_id: project_id.clone(),
+                        }),
+                        Event::ArtifactsChanged {
+                            project_id,
+                            artifact_id,
+                            open_in,
+                        } => cx.emit(StoreEvent::ArtifactsChanged {
+                            project_id: project_id.clone(),
+                            artifact_id: artifact_id.clone(),
+                            open_in: open_in.clone(),
+                        }),
+                        _ => {}
+                    }
                     let before = match &event.event {
                         Event::ThreadUpdated { thread } => self
                             .workspace
@@ -3171,6 +3231,11 @@ impl AppStore {
         }
     }
 
+    /// The engine isn't there. Whoever asked it something asks again when it is back.
+    pub(crate) fn is_away(&self) -> bool {
+        !matches!(self.conn, ConnState::Connected)
+    }
+
     /// The project's page. No agent starts: its coordinator does with the first message.
     pub fn open_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         if let Some(id) = self.coordinator(&project_id).map(|t| t.id.clone()) {
@@ -3482,7 +3547,9 @@ impl AppStore {
         #[cfg(all(test, feature = "test-support"))]
         if let Some(engine) = &self.stand_in {
             let result = engine(&body);
+            let held = crate::items::built::held();
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                held.await;
                 let _ = this.update(cx, |store, cx| then(store, result, cx));
             })
             .detach();

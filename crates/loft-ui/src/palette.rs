@@ -714,7 +714,7 @@ fn build(
             IconName::PanelRight,
             Some(Box::new(TogglePanel)),
             |v, _, cx| {
-                v.toggle_panel();
+                v.toggle_panel(cx);
                 cx.notify();
             },
         ),

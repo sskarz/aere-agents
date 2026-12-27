@@ -151,6 +151,11 @@ gpui_kit::assets::icon_assets!(
         Volume2,
         VolumeX,
         Music,
+        // What a project's agents made and know.
+        AppWindow,
+        BookOpen,
+        Image,
+        Workflow,
         // Project actions (`actions.rs`): the icons guessed for them, and
         // a few more a project may name.
         FlaskConical,

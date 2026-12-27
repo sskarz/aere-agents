@@ -3,8 +3,9 @@
 //! start; beside a chat it comes when it is wanted. Each is as wide as it was left.
 
 use super::WorkspaceView;
-use gpui_kit::Context;
-use std::{cell::Cell, rc::Rc};
+use gpui_kit::{App, Context, Window};
+use loft_protocol::{ArtifactId, ThreadId};
+use std::{cell::Cell, collections::HashSet, rc::Rc};
 
 struct Side {
     open: bool,
@@ -24,6 +25,8 @@ pub(crate) struct Sides {
     unasked: bool,
     /// The window has no room for both.
     pub cramped: bool,
+    /// Chats whose panel the person closed: nothing opens it there unasked.
+    closed_in: HashSet<ThreadId>,
     /// The page that shows is of another kind than the one before.
     pub turned: bool,
 }
@@ -42,6 +45,7 @@ impl Default for Sides {
             other: side(true),
             unasked: false,
             cramped: false,
+            closed_in: HashSet::new(),
             turned: false,
         }
     }
@@ -88,11 +92,38 @@ impl WorkspaceView {
         self.sides.unasked = false;
     }
 
-    pub(crate) fn toggle_panel(&mut self) {
+    /// An agent made something it would like to show. It never takes the place of what the person has there.
+    pub(crate) fn show_artifact(
+        &mut self,
+        thread_id: &ThreadId,
+        id: &ArtifactId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.read(cx);
+        let is_shown = store.selected.as_ref() == Some(thread_id) && store.panes().len() <= 1;
+        let is_wanted = !self.sides.closed_in.contains(thread_id);
+        let has_room = !self.sides.is_out() && !self.sides.cramped;
+        if is_shown && is_wanted && has_room {
+            self.open_panel();
+            let id = id.clone();
+            self.panel.update(cx, |panel, cx| {
+                panel.open_artifact(thread_id, id, window, cx)
+            });
+        }
+    }
+
+    /// The person opens or closes it.
+    pub(crate) fn toggle_panel(&mut self, cx: &App) {
+        let here = self.store.read(cx).selected.clone();
         if self.sides.is_out() {
             self.sides.open = false;
+            self.sides.closed_in.extend(here);
         } else {
             self.open_panel();
+            if let Some(here) = here {
+                self.sides.closed_in.remove(&here);
+            }
         }
     }
 }

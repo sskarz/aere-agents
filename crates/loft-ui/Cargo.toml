@@ -32,6 +32,8 @@ aere-ink.workspace = true
 # The cards in a coordinator's chat, as the engine writes them.
 aere-inbox.workspace = true
 aere-wire.workspace = true
+# The address on a link an agent wrote, as a browser reads it.
+url.workspace = true
 uuid.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true

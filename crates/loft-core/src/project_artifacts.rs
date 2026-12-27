@@ -363,7 +363,13 @@ fn versions(all: &Artifacts, artifact: &Artifact) -> Result<Vec<ArtifactVersion>
     for one in all.versions(artifact.id)?.into_iter().rev() {
         let files = all.files(artifact.id, one.version)?.len();
         let formats = aere_artifacts::formats(artifact.kind, &one.entry, files);
+        let is_picture = formats.contains(&Format::Image);
         versions.push(ArtifactVersion {
+            picture: if is_picture {
+                Format::Image.extension(&one.entry)
+            } else {
+                String::new()
+            },
             version: one.version,
             agent: harness(&one.agent),
             by: one.made_by,
