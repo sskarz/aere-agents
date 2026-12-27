@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! iOS simulators and Android emulators on the daemon's computer
 //! (ADR-0020). The manager here keeps the list of devices, boots and stops
 //! them, and holds each running device's [`Screen`] while someone watches
@@ -779,9 +780,8 @@ async fn follow(
 /// arguments, one a line, to `<dir>/argv` and its stdin to `<dir>/stdin`.
 #[cfg(all(test, unix))]
 pub(crate) fn recording_adb(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
     let adb = dir.join("adb");
-    std::fs::write(
+    loft_config::write_program(
         &adb,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{dir}/argv'\n/bin/cat >> '{dir}/stdin'\n",
@@ -789,7 +789,6 @@ pub(crate) fn recording_adb(dir: &std::path::Path) -> std::path::PathBuf {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
     adb
 }
 

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use loft_config::Paths;
@@ -143,7 +144,11 @@ fn main() -> Result<()> {
         .enable_all()
         .thread_name("agentloftd")
         .build()?;
-    runtime.block_on(run(paths))
+    let ended = runtime.block_on(run(paths));
+    // Not `drop`: that waits for a download that may never answer. Long
+    // enough for git to finish what it is doing to the person's files.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(30));
+    ended
 }
 
 #[cfg(target_os = "macos")]

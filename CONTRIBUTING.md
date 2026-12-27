@@ -34,7 +34,7 @@ If a command you expect to be quick recompiles dependencies, something has split
 
 ## Licences
 
-- Crates named `loft-*`, `vendor/`, `xtask/` and `packaging/` came from agentloft and stay under Apache-2.0 (`LICENSE-APACHE`), our changes to them too: that way its fixes can come here and ours can go there.
+- Crates named `loft-*`, `workspace-hack`, `xtask/`, `packaging/`, `assets/`, `cloud/` and the older pages in `docs/` came from agentloft and stay under Apache-2.0 (`LICENSE-APACHE`), our changes to them too: that way its fixes can come here and ours can go there.
 - Crates named `aere-*` are ours, under GPL-3.0 (`LICENSE`). An Aere build holds both, so the whole is under GPL-3.0.
 - No code from a GPL project in a `loft-*` crate.
 - Never `git commit -s`: it would put an email address into a public commit. Commits use a GitHub noreply address.

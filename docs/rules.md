@@ -5,12 +5,12 @@ These hold for every change, written by a person or an agent.
 ## The change
 
 1. Stay in your piece's folders. Need something from another piece? A small pull request there first.
-2. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and the tests in `.github/workflows` pass on Linux, Mac and Windows.
+2. `cargo fmt --all --check` and the clippy runs and tests in `.github/workflows` pass on Linux, Mac and Windows.
 3. A test for every rule. Agents are always stand-ins in tests, never a real account.
 4. No token, key, email or private address in a log, a test, a recorded line or a commit.
 5. Text from agents, files, the network and other machines is untrusted: a limit on every length and count, every path checked, nothing run from it.
 6. Stay light: no polling, no thread per chat, nothing runs while nothing happens.
-7. `unsafe` only with a comment that says why it is sound.
+7. `unsafe` only with a comment that says why it is sound. A crate of ours that needs it has `#![deny(clippy::undocumented_unsafe_blocks)]`.
 8. A new dependency needs a reason in the pull request, a licence `deny.toml` allows, and no known holes.
 9. Code taken from another project keeps its notice, and `THIRD_PARTY_NOTICES.md` names it with the commit it came from.
 
@@ -28,6 +28,7 @@ A change is major when it adds a crate or a dependency, opens a socket or a file
 ## Tests that never flake
 
 - Wait for the thing itself, never for a length of time. A time limit is only there to end a hung test.
+- A test that starts a script it wrote writes it with `loft_config::write_program`.
 - No fixed port, no fixed path in a shared folder, no order between tests, no network.
 - Time, ids and chance are handed in, so a test can set them.
 - GitHub runs the tests of our own crates (`aere-*`) 25 times over on each of the three systems, and once more on one thread and in a release build. One failure in 25 is a failure.
@@ -37,3 +38,9 @@ A change is major when it adds a crate or a dependency, opens a socket or a file
 ## The code we build on
 
 agentloft's crates keep their names and their Apache-2.0 licence, so its fixes can be merged: `git fetch https://github.com/agentloft/agentloft main && git merge FETCH_HEAD`, read like any other change first. Change them in place where that is the smallest change, and put what is new into a crate of our own (`aere-*`).
+
+The first change to a file of agentloft's puts `Changed for Aere Agents.` in a comment on its first line (its licence asks for that).
+
+A merge from agentloft takes nothing under `.github/`, and `release.yml` stays deleted: theirs publishes.
+
+A crate of ours writes `license = "GPL-3.0-only"`, `version = "0.0.0"` and our `repository` itself; what the workspace gives is agentloft's. `check.yml` looks at the licence.

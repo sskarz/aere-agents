@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 use super::h264::{self, Splitter, Unit};
 use super::touch::{self, Fingers, Rotation, ScrollDrag, Step};
 use super::*;
@@ -465,13 +466,11 @@ async fn says_what_to_install() {
 #[cfg(unix)]
 #[tokio::test]
 async fn lists_phones_through_adb() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let adb = bin.join("adb");
-    std::fs::write(
-        &adb,
+    loft_config::write_program(&adb,
         "#!/bin/sh\n\
          if [ \"$1\" = devices ]; then\n\
            printf 'List of devices attached\\nR5CT\\tdevice usb:1 model:SM_A546B transport_id:1\\n\
@@ -483,9 +482,7 @@ async fn lists_phones_through_adb() {
            exit 0\n\
          fi\n\
          exit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ).unwrap();
     let env = HashMap::from([
         ("PATH".to_owned(), bin.display().to_string()),
         ("HOME".to_owned(), dir.path().display().to_string()),

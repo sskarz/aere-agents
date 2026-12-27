@@ -1,3 +1,4 @@
+# From agentloft, changed for Aere Agents.
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
@@ -7,6 +8,7 @@ exclude = ["vendor"]
 [workspace.package]
 version = "0.0.13"
 edition = "2024"
+# agentloft's crates. Ours (aere-*) write "GPL-3.0-only", their own version and repository (docs/rules.md).
 license = "Apache-2.0"
 repository = "https://github.com/agentloft/agentloft"
 publish = false
