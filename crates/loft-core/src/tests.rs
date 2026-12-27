@@ -3938,6 +3938,28 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
     gate.ask(bank, false).await.unwrap();
 }
 
+/// A yes for a site given while a turn runs goes when that turn ends, not
+/// only when the next one starts.
+#[tokio::test]
+async fn a_yes_for_a_site_ends_with_its_turn() {
+    let (f, thread, ends) = handed().await;
+    let gate = f.core.site_gate(&thread.id);
+    let bank = crate::sites::Site::of("https://bank.example/").unwrap();
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    yes.unwrap();
+    assert!(gate.allows(&bank));
+    ends.emit(loft_harness::HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    wait_for(&f.core, &thread.id, turn_done).await;
+    assert!(!gate.allows(&bank));
+}
+
 /// A project's browser keeps its sign-ins in a folder of its own, which
 /// goes when the project does.
 #[tokio::test]
@@ -4227,12 +4249,21 @@ async fn only_images_become_project_icons() {
 /// thread has full access.
 #[tokio::test]
 async fn only_full_access_opens_any_local_file() {
-    let f = fixture();
-    let private = f.core.opts.paths.as_ref().map(|p| p.private_dir());
+    let mut f = fixture();
+    let paths = scratch_paths(&f._dir.path().join("home"));
+    let private = paths.private_dir();
+    f.core = Core::new(
+        Store::open(&f.db).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            paths: Some(paths),
+            ..Default::default()
+        },
+    );
     let thread = new_thread(&f.core, f._dir.path()).await;
     let options = f.core.drive_options(Some(&thread));
     assert!(!options.any_local_file);
-    assert_eq!(options.private_dir, private);
+    assert_eq!(options.private_dir, Some(private));
     assert!(
         options
             .file_roots
