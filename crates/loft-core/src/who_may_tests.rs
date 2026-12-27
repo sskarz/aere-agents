@@ -645,15 +645,21 @@ async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
         .await;
         assert!(!ran(&child));
         let (_, _, _, requests) = thread_snapshot(&f.core, &child.id);
+        let answer = Request::RespondRequest {
+            thread_id: child.id.clone(),
+            request_id: requests[0].id.clone(),
+            decision,
+            reply: None,
+        };
+        // One that couldn't be written down is given again.
         f.core
-            .handle(Request::RespondRequest {
-                thread_id: child.id.clone(),
-                request_id: requests[0].id.clone(),
-                decision,
-                reply: None,
+            .with_store(|s| {
+                s.life.fails_once(0);
+                Ok(())
             })
-            .await
             .unwrap();
+        assert!(f.core.handle(answer.clone()).await.is_err());
+        f.core.handle(answer).await.unwrap();
         f.at_rest(&child).await;
         assert_eq!(ran(&child), decision == DecisionKind::AllowOnce);
         if decision == DecisionKind::AllowOnce {

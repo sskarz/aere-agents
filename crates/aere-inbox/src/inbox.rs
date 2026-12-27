@@ -370,6 +370,7 @@ impl Do {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug))]
 struct Away {
     since: Duration,
     news: VecDeque<(Id, News)>,
@@ -1676,4 +1677,91 @@ fn is_within(text: &str, characters: usize) -> bool {
     text.len() <= characters
         || text.len() <= characters.saturating_mul(12)
             && text.graphemes(true).nth(characters).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Origin;
+    use aere_wire::Question;
+
+    /// All that [`Inbox::undo`] puts back.
+    fn seen(inbox: &Inbox) -> String {
+        let kept = serde_json::to_string(&inbox.kept).unwrap();
+        let last = inbox.last_artifact.as_ref().map(|(id, _)| id);
+        let rest = (
+            (inbox.is_unsaved, inbox.is_free, inbox.is_chat_on_screen),
+            (&inbox.away, inbox.away_line, last),
+            (&inbox.forwards, &inbox.asked_at),
+        );
+        format!("{kept} {rest:?}")
+    }
+
+    #[test]
+    fn undo_puts_everything_back() {
+        let (thread, now) = (Id::new(), Duration::from_secs(1_000));
+        let plan = Id::new();
+        let artifact = |version| Event::Artifact {
+            thread,
+            card: ArtifactCard {
+                state: "updated".into(),
+                artifact: Some(plan),
+                handle: "a1".into(),
+                title: "Plan".into(),
+                kind: None,
+                version,
+                by: "t1".into(),
+                is_from_thread: true,
+                note: String::new(),
+                is_storage_full: false,
+            },
+        };
+        let mut last = 0_u8;
+        let chance = move || {
+            last += 1;
+            [last; 16]
+        };
+        let mut inbox = Inbox::new("Shop", 0, Box::new(chance));
+        let about = About {
+            number: 1,
+            title: "Plan".into(),
+            agent: "claude".into(),
+            agent_name: "Claude Code".into(),
+            origin: Origin::Coordinator,
+        };
+        inbox.hear(now, Event::ThreadStarted { thread, about });
+        for (nth, event) in [
+            Event::PersonWrote(Chat::Coordinator),
+            Event::CoordinatorFree,
+            Event::OnScreen {
+                chat: Chat::Coordinator,
+                is: true,
+            },
+            Event::PersonWrote(Chat::Thread(thread)),
+            artifact(1),
+            Event::ThreadWrote,
+            Event::Left,
+            artifact(2),
+            Event::Asked {
+                chat: Chat::Thread(thread),
+                request: Id::new(),
+                wants: Wants::Question(Question::new("Which?", vec![])),
+                holds_turn: true,
+            },
+            Event::CameBack,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (was, before) = (seen(&inbox), inbox.before());
+            // Long enough for an absence to be one.
+            let now = now + Duration::from_secs(4_000) * nth as u32;
+            inbox.hear(now, event);
+            assert_ne!(seen(&inbox), was, "{nth}");
+            let after = inbox.before();
+            inbox.undo(before);
+            assert_eq!(seen(&inbox), was, "{nth}");
+            inbox.undo(after);
+        }
+    }
 }

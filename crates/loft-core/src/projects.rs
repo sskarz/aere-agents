@@ -16,6 +16,7 @@
 //! Lock order: the state here, then the store. Nothing commits while it
 //! holds either.
 
+use crate::agent_limits;
 use crate::thread::{Outgoing, Room, ThreadCmd};
 use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
 use aere_inbox::{About, Chat, Do, Inbox, Origin, Press, Reply, Settled, Shown, TurnEnd, Typed};
@@ -272,7 +273,7 @@ impl Rest {
 fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>> {
     let turns = store.turns(coordinator)?;
     let last = turns.last().and_then(Rest::after);
-    if last.is_some() || turns.iter().all(|t| Rest::after(t) != Some(Rest::Stopped)) {
+    if turns.iter().all(|t| Rest::after(t) != Some(Rest::Stopped)) {
         return Ok(last);
     }
     // Its agent may have begun turns by itself since.
@@ -286,7 +287,11 @@ fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>
     let since = turns.iter().rev().take_while(|t| !has_message(t)).count();
     let with_it = turns.iter().rev().take(since + 1);
     let is_stopped = with_it.map(Rest::after).any(|r| r == Some(Rest::Stopped));
-    Ok(is_stopped.then_some(Rest::Stopped))
+    Ok(if is_stopped {
+        Some(Rest::Stopped)
+    } else {
+        last
+    })
 }
 
 /// A request with several questions: a card has one.
@@ -898,7 +903,12 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
             known.turn = None;
             // It would fail again, or they stopped it. The person writes. A
             // turn that its agent began by itself changes nothing about that.
-            known.rests = Rest::after(turn).or(known.rests.filter(|r| *r == Rest::Stopped));
+            let is_stopped = known.rests == Some(Rest::Stopped);
+            known.rests = if is_stopped {
+                known.rests
+            } else {
+                Rest::after(turn)
+            };
             true
         }
         Event::QueueUpdated { queue, .. } => {
@@ -1252,8 +1262,15 @@ impl State {
         for project in store.projects()? {
             self.names.insert(project.id.clone(), project.name.clone());
             let Some(threads) = threads.remove(&project.id) else {
-                let (_, done) = store.inbox(&project.id)?;
-                self.done.insert(project.id, done);
+                match store.inbox(&project.id) {
+                    Ok((_, done)) => {
+                        self.done.insert(project.id, done);
+                    }
+                    Err(err) => {
+                        tracing::error!(project = %project.id, %err, "couldn't read a project's inbox");
+                        self.unread.insert(project.id);
+                    }
+                }
                 continue;
             };
             // One that can't be read doesn't keep the others from work.
@@ -1782,6 +1799,7 @@ impl Core {
         loop {
             let step = {
                 let mut state = self.projects.state();
+                let now = state.clock.now();
                 let Some(home) = state.homes.get_mut(project) else {
                     return;
                 };
@@ -1790,10 +1808,17 @@ impl Core {
                 if home.unwritten.is_some() {
                     return;
                 }
-                match home.inbox.next() {
-                    Some(step) => step.clone(),
-                    None => return,
+                let Some(step) = home.inbox.next() else {
+                    return;
+                };
+                // One that didn't work isn't tried before its time.
+                let is_early = home.step.at.is_some_and(|at| at > now);
+                if is_early && home.step_tried == step.number {
+                    // Who called may have been counted on for it.
+                    self.projects.wake.notify_one();
+                    return;
                 }
+                step.clone()
             };
             if step.number == last {
                 tracing::error!(%project, step = step.number, "a step couldn't be written down");
@@ -2066,20 +2091,23 @@ impl Core {
             let id = &turn.thread_id;
             let (thread, items, queue) =
                 self.with_store(|s| Ok((s.thread(id)?, s.items(id)?, s.queue(id)?)))?;
-            let Some(role) = thread.and_then(|thread| thread.role) else {
-                continue;
-            };
+            let Some(thread) = thread else { continue };
+            let Some(role) = &thread.role else { continue };
+            let mode = self.mode_or_default(&thread.harness, thread.permission_mode);
+            // What the person put into the turn themselves is theirs.
+            let most = |from: &Option<MessageFrom>| turn.most.filter(|_| from.is_some());
             let queued = |text: String, attachments, from| QueuedMessage {
                 id: self.next_queued_id(),
                 text,
                 attachments,
                 queued_at_ms: now_ms(),
+                most: most(&from),
+                is_held: most(&from)
+                    .is_some_and(|most| agent_limits::rank(mode) > agent_limits::rank(most)),
                 from,
-                most: turn.most,
-                is_held: false,
             };
             let mut resumed: Vec<QueuedMessage> =
-                match self.with_store(|s| after_cut_off(s, &role, turn))? {
+                match self.with_store(|s| after_cut_off(s, role, turn))? {
                     AfterCutOff::Rests => continue,
                     AfterCutOff::Looks => vec![queued(
                         CUT_OFF.to_owned(),
@@ -2170,7 +2198,7 @@ impl Core {
 
     /// Whether what waited after turn `last` does: it may have gone on, or
     /// been stopped or put away.
-    fn still_waits(&self, id: &ThreadId, last: Option<&TurnId>) -> bool {
+    pub(crate) fn still_waits(&self, id: &ThreadId, last: Option<&TurnId>) -> bool {
         let newest = self.with_store(|s| Ok(s.turns(id)?.pop()));
         matches!(&newest, Ok(turn) if turn.as_ref().map(|t| &t.id) == last)
             && self

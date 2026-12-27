@@ -71,6 +71,7 @@ fn too_much() -> ErrorBody {
 /// How a turn ended, all but the thread as it is then.
 struct UnwrittenEnd {
     events: Vec<Event>,
+    finished: Option<Turn>,
     is_completed: bool,
 }
 
@@ -356,6 +357,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         resumed: false,
         send_next: false,
         unwritten_end: None,
+        limit_tries: 0,
         suggest_after: None,
         self_tx: tx.downgrade(),
         pending_start: None,
@@ -402,6 +404,8 @@ struct ThreadActor {
     /// A turn completed with messages queued: send the first.
     send_next: bool,
     unwritten_end: Option<UnwrittenEnd>,
+    /// How often carrying on after the limit's reset didn't work.
+    limit_tries: u32,
     /// The turn an agent was asked to suggest a next message after; any
     /// newer turn makes the answer moot.
     suggest_after: Option<TurnId>,
@@ -580,6 +584,7 @@ impl ThreadActor {
                 let _ = reply.send(self.deliver(message, room, step));
             }
             ThreadCmd::Kick { reply } => {
+                self.holds_others();
                 let is_busy = self.turn.is_some() || self.queue.is_empty();
                 let res = if is_busy {
                     Ok(Response::Ok)
@@ -906,23 +911,31 @@ impl ThreadActor {
     }
 
     fn queue_now(&self) -> Event {
-        let mut queue = self.queue.clone();
-        for message in &mut queue {
-            message.is_held = self.is_too_much(message.most);
-        }
         Event::QueueUpdated {
             thread_id: self.thread.id.clone(),
-            queue,
+            queue: self.queue.clone(),
         }
     }
 
-    /// The thread has other permissions now: say which messages that holds.
-    fn holds_others(&self) {
-        if self.queue.iter().any(|m| m.most.is_some())
-            && let Err(err) = self.save_queue()
-        {
+    /// The thread may have other permissions now: say which messages that
+    /// holds, and send what it doesn't any more.
+    fn holds_others(&mut self) {
+        let held: Vec<bool> = (self.queue.iter())
+            .map(|m| self.is_too_much(m.most))
+            .collect();
+        if held.iter().eq(self.queue.iter().map(|m| &m.is_held)) {
+            return;
+        }
+        let mut is_released = false;
+        for (message, is_held) in self.queue.iter_mut().zip(held) {
+            is_released |= message.is_held && !is_held;
+            message.is_held = is_held;
+        }
+        if let Err(err) = self.save_queue() {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "save the queue");
         }
+        let is_free = self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some());
+        self.send_next |= is_released && is_free;
     }
 
     /// No message is in line that may go.
@@ -1058,9 +1071,14 @@ impl ThreadActor {
     }
 
     /// The first that may go. One that an agent wrote before the person gave
-    /// this thread more than that agent has waits for the person.
+    /// this thread more than that agent has waits for the person, as do all
+    /// that agents wrote to a coordinator the person stopped.
     fn send_first_queued(&mut self) -> CoreResult<Response> {
-        match self.queue.iter().position(|m| !self.is_too_much(m.most)) {
+        let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
+        let is_persons = |m: &QueuedMessage| matches!(m.from, None | Some(MessageFrom::Answer));
+        let may_go =
+            |m: &QueuedMessage| !self.is_too_much(m.most) && (!is_stopped || is_persons(m));
+        match self.queue.iter().position(may_go) {
             Some(first) => self.send_from_queue(first),
             None => Ok(Response::Ok),
         }
@@ -1276,7 +1294,8 @@ impl ThreadActor {
             self.queue.pop();
             return Err(err);
         }
-        if self.turn.is_none() {
+        // Behind what the person wrote it waits for them.
+        if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
             self.core.start_later(&self.thread.id);
         }
         Ok(Response::Ok)
@@ -1324,6 +1343,12 @@ impl ThreadActor {
         if let Err(err) = self.send(on, With::default()) {
             self.resumed = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "resume after limit reset");
+            // Later and later: from a minute to an hour.
+            if self.limit_tries < 7 {
+                let wait = self.core.soon() * (30 << self.limit_tries);
+                self.limit_tries += 1;
+                self.tell_later(wait, ThreadCmd::LimitReset);
+            }
         }
     }
 
@@ -1786,9 +1811,7 @@ impl ThreadActor {
         // The agent may change the worktree; looked at again when it ends.
         self.thread.landed = false;
         self.limit_hit = None;
-        if self.thread.limit.take().is_some() {
-            self.core.limit_changed(&self.thread.id, None);
-        }
+        self.thread.limit = None;
         self.thread.suggestion = None;
         self.suggest_after = None;
         self.core.sites_turn_ended(&self.thread.id);
@@ -1805,11 +1828,12 @@ impl ThreadActor {
         events.extend(with.also);
         if let Err(err) = self.core.commit_step(events, with.step) {
             // None of it happened.
-            if before.limit.is_some() {
-                self.core.limit_changed(&self.thread.id, before.limit);
-            }
             self.thread = before;
             return Err(err);
+        }
+        if before.limit.is_some() {
+            self.core.limit_changed(&self.thread.id, None);
+            self.limit_tries = 0;
         }
         if is_new {
             self.generate_title(&text, &attachments);
@@ -1817,6 +1841,16 @@ impl ThreadActor {
         self.turn = Some(turn.clone());
         self.is_persons = is_persons;
 
+        let begun = self.begin(&turn, compact_first, (text, attachments));
+        self.or_fails(begun)
+    }
+
+    fn begin(
+        &mut self,
+        turn: &Turn,
+        compact_first: Option<String>,
+        message: (String, Vec<AttachmentRef>),
+    ) -> CoreResult<()> {
         // Compact a conversation that sat idle first; the message follows
         // once that's done.
         let prompt = match compact_first {
@@ -1831,10 +1865,10 @@ impl ThreadActor {
                 )?;
                 self.core
                     .commit(vec![Event::ItemUpserted { item: notice }])?;
-                self.after_compact = Some((text, attachments));
+                self.after_compact = Some(message);
                 ("/compact".to_owned(), Vec::new())
             }
-            None => (text, attachments),
+            None => message,
         };
         // Snapshot the work tree first; the prompt goes out once that's done
         // so the turn's diff covers exactly the agent's changes.
@@ -1842,11 +1876,11 @@ impl ThreadActor {
         // A new worktree's setup runs first, so the turn's checkpoint (and
         // diff) start after it.
         match self.core.take_pending_setup(&self.thread.id) {
-            Some(cmd) if self.setup_needs_asking(&cmd) => self.ask_setup(&turn, cmd)?,
-            Some(cmd) => self.run_setup(&turn, cmd)?,
-            None => self.capture_checkpoint(&turn, true),
+            Some(cmd) if self.setup_needs_asking(&cmd) => self.ask_setup(turn, cmd)?,
+            Some(cmd) => self.run_setup(turn, cmd)?,
+            None => self.capture_checkpoint(turn, true),
         }
-        Ok(Response::Ok)
+        Ok(())
     }
 
     /// A message into the running turn, without stopping it: it shows in
@@ -2046,7 +2080,10 @@ impl ThreadActor {
             ));
         };
         let Some(secret) = value else {
-            self.resolve_request(&native, Some(DecisionKind::Deny))?;
+            if let Err(err) = self.resolve_request(&native, Some(DecisionKind::Deny)) {
+                self.secret_asked.insert(native, (prompt, decided));
+                return Err(err);
+            }
             let _ = decided.send(Err(ErrorBody::new(
                 ErrorCode::Forbidden,
                 format!(
@@ -2056,9 +2093,14 @@ impl ThreadActor {
             )));
             return Ok(Response::Ok);
         };
-        match crate::secrets::deliver_secret(&self.core.opts().secrets_dir, &prompt, &secret) {
+        let delivered =
+            crate::secrets::deliver_secret(&self.core.opts().secrets_dir, &prompt, &secret);
+        let resolved = delivered.and_then(|meta| {
+            self.resolve_request(&native, Some(DecisionKind::AllowOnce))
+                .map(|()| meta)
+        });
+        match resolved {
             Ok(meta) => {
-                self.resolve_request_with(&native, Some(DecisionKind::AllowOnce), None)?;
                 let _ = decided.send(Ok(meta));
                 Ok(Response::Ok)
             }
@@ -2119,15 +2161,34 @@ impl ThreadActor {
     /// The person answered whether the setup command may run.
     fn answer_setup(&mut self, cmd: String, decision: DecisionKind) -> CoreResult<Response> {
         self.resolve_request_with(Self::SETUP_REQUEST, Some(decision), None)?;
+        self.setup_asked = None;
         let Some(turn) = self.turn.clone() else {
             return Ok(Response::Ok);
         };
+        let went_on = self.after_setup_asked(&turn, cmd, decision);
+        self.or_fails(went_on)
+    }
+
+    /// A turn that couldn't begin has to end, or it would run for ever.
+    fn or_fails(&mut self, begun: CoreResult<()>) -> CoreResult<Response> {
+        if let Err(err) = begun {
+            self.finish_turn(TurnStatus::Failed, None, Some(err.message))?;
+        }
+        Ok(Response::Ok)
+    }
+
+    fn after_setup_asked(
+        &mut self,
+        turn: &Turn,
+        cmd: String,
+        decision: DecisionKind,
+    ) -> CoreResult<()> {
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
                 if !self.started_by_an_agent() {
                     self.core.approve_setup(&self.thread.project_id, &cmd);
                 }
-                self.run_setup(&turn, cmd)?;
+                self.run_setup(turn, cmd)?;
             }
             DecisionKind::Deny => {
                 let notice = self.new_item(
@@ -2145,14 +2206,14 @@ impl ThreadActor {
                      command, so dependencies may be missing.]"
                         .to_owned(),
                 );
-                self.capture_checkpoint(&turn, true);
+                self.capture_checkpoint(turn, true);
             }
             DecisionKind::DenyAndStop => {
                 self.pending_start = None;
                 self.finish_turn(TurnStatus::Interrupted, None, None)?;
             }
         }
-        Ok(Response::Ok)
+        Ok(())
     }
 
     fn run_setup(&mut self, turn: &Turn, cmd: String) -> CoreResult<()> {
@@ -2492,12 +2553,10 @@ impl ThreadActor {
         {
             return self.answer_person_asked(asked, decision, answer, step);
         }
-        if self
-            .setup_asked
-            .as_ref()
-            .is_some_and(|(id, _)| *id == request_id)
-            && let Some((_, cmd)) = self.setup_asked.take()
+        if let Some((id, cmd)) = &self.setup_asked
+            && *id == request_id
         {
+            let cmd = cmd.clone();
             return self.answer_setup(cmd, decision);
         }
         let native = self
@@ -2535,20 +2594,21 @@ impl ThreadActor {
                 "secret requests must be answered with submit_secret",
             ));
         }
-        let session = self
+        let commands = self
             .session
             .as_ref()
+            .map(|session| session.commands.clone())
             .ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, "session is not running"))?;
         let plan = request.kind == RequestKind::Plan;
-        session
-            .commands
+        // Written down first: an answer the agent has can't be given again.
+        self.resolve_request_with(&native, Some(decision), answer.clone())?;
+        commands
             .send(SessionCommand::Respond {
                 native_request_id: native.clone(),
                 decision,
-                reply: answer.clone(),
+                reply: answer,
             })
             .map_err(|_| internal("harness session closed"))?;
-        self.resolve_request_with(&native, Some(decision), answer)?;
         // An approved plan ends planning: the thread leaves read-only mode
         // (edits asked about, or accepted with "approve & accept edits").
         if plan {
@@ -2866,6 +2926,7 @@ impl ThreadActor {
             // A turn the agent started itself (Codex working toward a goal):
             // track it like one we started, without a message from the user.
             HarnessEvent::TurnStarted if self.turn.is_none() && self.pending_start.is_none() => {
+                self.write_end()?;
                 let now = now_ms();
                 let ordinal = self
                     .core
@@ -3302,14 +3363,18 @@ impl ThreadActor {
         self.items = keep;
         // First, so that a store that fails can't leave the turn's yeses standing.
         self.core.sites_turn_ended(&self.thread.id);
-        events.extend(self.expire_requests()?);
-        if let Some(error) = error.clone().filter(|_| status == TurnStatus::Failed) {
-            let item = self.new_item(
-                self.turn_id(),
-                ItemBody::Error { text: error },
-                ItemStatus::Completed,
-            )?;
-            events.push(Event::ItemUpserted { item });
+        // What can't be read now doesn't keep the turn from ending.
+        let unread = |err: &ErrorBody| tracing::warn!(err = %err.message, "end a turn");
+        events.extend(
+            self.expire_requests()
+                .inspect_err(unread)
+                .unwrap_or_default(),
+        );
+        if let Some(text) = error.clone().filter(|_| status == TurnStatus::Failed) {
+            let error = ItemBody::Error { text };
+            let item = self.new_item(self.turn_id(), error, ItemStatus::Completed);
+            let item = item.inspect_err(unread).ok();
+            events.extend(item.map(|item| Event::ItemUpserted { item }));
         }
         self.pending_start = None;
         self.after_compact = None;
@@ -3319,7 +3384,7 @@ impl ThreadActor {
         let handoff_succeeded = status == TurnStatus::Completed
             || (status == TurnStatus::Interrupted && was_turn_started);
         if let Some((handoff_id, had_prior_session)) = self.active_handoff.take()
-            && let Some(mut item) = self.load_item(&handoff_id)?
+            && let Ok(Some(mut item)) = self.load_item(&handoff_id).inspect_err(unread)
             && let ItemBody::Handoff { delivery, .. } = &mut item.body
         {
             if handoff_succeeded {
@@ -3396,17 +3461,29 @@ impl ThreadActor {
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
         });
-        if let Err(err) = self.core.commit(events.clone()) {
+        // The end of an earlier one comes first.
+        let written = self.write_end();
+        if let Err(err) = written.and_then(|()| self.core.commit(events.clone())) {
             // A turn that nobody hears the end of would run for ever.
             tracing::error!(thread = %self.thread.id, err = %err.message, "a turn's end isn't written down yet");
             events.pop();
-            self.unwritten_end = Some(UnwrittenEnd {
-                events,
-                is_completed: status == TurnStatus::Completed,
+            let end = self.unwritten_end.get_or_insert_with(|| UnwrittenEnd {
+                events: Vec::new(),
+                finished: None,
+                is_completed: false,
             });
+            end.events.extend(events);
+            end.finished = finished.or(end.finished.take());
+            end.is_completed = status == TurnStatus::Completed;
             self.write_end_later();
             return Ok(());
         }
+        self.after_turn(finished, status == TurnStatus::Completed);
+        Ok(())
+    }
+
+    /// What follows a turn's end once it is written down.
+    fn after_turn(&mut self, finished: Option<Turn>, is_completed: bool) {
         crate::pull_requests::turn_ended(&self.core, &self.thread);
         crate::cleanup::turn_ended(&self.core, &self.thread);
         let finished_id = finished.as_ref().map(|t| t.id.clone());
@@ -3415,14 +3492,13 @@ impl ThreadActor {
         }
         // The run loop sends it, after a session restart that was waiting
         // for the thread to be idle.
-        self.send_next = status == TurnStatus::Completed && !self.queue.is_empty();
-        if status == TurnStatus::Completed
+        self.send_next = is_completed && !self.queue.is_empty();
+        if is_completed
             && self.queue.is_empty()
             && let Some(turn_id) = finished_id
         {
             self.ask_for_suggestion(turn_id);
         }
-        Ok(())
     }
 
     /// The end of a turn that couldn't be written down at first.
@@ -3435,19 +3511,24 @@ impl ThreadActor {
             thread: self.thread.clone(),
         });
         self.core.commit(events)?;
-        let was_completed = self.unwritten_end.take().is_some_and(|e| e.is_completed);
-        self.send_next = was_completed && !self.queue.is_empty();
+        if let Some(end) = self.unwritten_end.take() {
+            self.after_turn(end.finished, end.is_completed);
+        }
         Ok(())
     }
 
-    fn write_end_later(&self) {
-        let (tx, wait) = (self.self_tx.clone(), self.core.soon());
+    fn tell_later(&self, wait: std::time::Duration, cmd: ThreadCmd) {
+        let tx = self.self_tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             if let Some(tx) = tx.upgrade() {
-                let _ = tx.send(ThreadCmd::WriteEnd);
+                let _ = tx.send(cmd);
             }
         });
+    }
+
+    fn write_end_later(&self) {
+        self.tell_later(self.core.soon(), ThreadCmd::WriteEnd);
     }
 
     /// Offer `text` as the next message, if nothing has been sent since,

@@ -3390,11 +3390,11 @@ impl AppStore {
     /// In a project it goes into the composer instead: the person's word
     /// allows more there than the click on a button that an agent named.
     pub fn say(&mut self, thread_id: ThreadId, text: String, cx: &mut Context<Self>) {
-        let is_in_project = self.threads.get(&thread_id).is_some_and(|t| {
+        let is_plain = self.threads.get(&thread_id).is_some_and(|t| {
             let model = &t.read(cx).model;
-            model.as_ref().is_some_and(|m| m.thread.role.is_some())
+            model.as_ref().is_some_and(|m| m.thread.role.is_none())
         });
-        if is_in_project {
+        if !is_plain {
             self.give_back(thread_id, Outgoing::new(text, Vec::new()), cx);
             return;
         }

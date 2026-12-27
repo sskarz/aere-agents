@@ -500,7 +500,15 @@ impl Daemon {
                 text: text.to_owned(),
                 attachments: vec![],
             };
-            let _ = self.core.handle(send).await;
+            // News may have begun a turn just before.
+            for _ in 0..1_000 {
+                match self.core.handle(send.clone()).await {
+                    Err(err) if err.code == loft_protocol::ErrorCode::Conflict => {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    _ => return,
+                }
+            }
         }
     }
 }

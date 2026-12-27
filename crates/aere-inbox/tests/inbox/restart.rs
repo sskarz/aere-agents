@@ -478,10 +478,6 @@ fn what_was_never_written_down_was_never_heard() {
     let mut desk = begin();
     let before = desk.inbox.before();
     for event in [
-        Event::OnScreen {
-            chat: Chat::Coordinator,
-            is: true,
-        },
         Event::PersonWrote(Chat::Coordinator),
         Event::CoordinatorBusy,
         Event::CameBack,

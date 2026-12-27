@@ -172,6 +172,8 @@ pub struct Life(std::sync::Arc<std::sync::Mutex<LifeState>>);
 struct LifeState {
     writes: usize,
     ends_after: Option<usize>,
+    /// The one write that is refused.
+    fails: Option<usize>,
 }
 
 #[cfg(feature = "test-support")]
@@ -183,6 +185,18 @@ impl Life {
     pub fn is_over(&self) -> bool {
         let state = self.lock();
         state.ends_after.is_some_and(|last| state.writes >= last)
+    }
+
+    /// The next write but `skip` is refused, as on a disk that is full just
+    /// then. Those after it are taken.
+    pub fn fails_once(&self, skip: usize) {
+        let mut state = self.lock();
+        state.fails = Some(state.writes + skip);
+    }
+
+    /// Whether that has happened.
+    pub fn has_failed(&self) -> bool {
+        self.lock().fails.is_none()
     }
 
     pub fn writes(&self) -> usize {
@@ -197,6 +211,10 @@ impl Life {
 
     fn check(&self) -> Result<()> {
         anyhow::ensure!(!self.is_over(), "the daemon was killed");
+        let mut state = self.lock();
+        let writes = state.writes;
+        let fails = state.fails.take_if(|at| *at == writes).is_some();
+        anyhow::ensure!(!fails, "the disk is full");
         Ok(())
     }
 
