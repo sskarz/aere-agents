@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Child process supervision (PLAN §5.4): every child runs in its own process
 //! group so the whole tree can be signalled; stderr is kept as a bounded tail.
 
@@ -18,7 +19,8 @@ pub fn configure_group(cmd: &mut Command) {
 #[cfg(unix)]
 #[allow(unsafe_code)]
 pub fn signal_group(pid: u32, signal: i32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
+    // 0 would be the engine's own group, 1 every process of this user.
+    let Some(pid) = i32::try_from(pid).ok().filter(|pid| *pid > 1) else {
         return false;
     };
     // SAFETY: kill(2) with a negative pid targets the process group; no memory
@@ -59,8 +61,227 @@ pub const SIGTERM: i32 = 15;
 #[cfg(not(unix))]
 pub const SIGKILL: i32 = 9;
 
+/// A program started for one answer, and everything it starts. Dropped, or
+/// when the engine ends ([`end_groups`]), all of that ends too, also after
+/// the program itself is gone and only what it started still runs.
+///
+/// For a program started in a group of its own (`process_group(0)`), made
+/// from its number before anyone waits for it. What leaves the group
+/// (`setsid`) isn't found, nor on Windows what the program started in the
+/// instant before this was made.
+pub struct Group {
+    pid: u32,
+    /// `None` when Windows refused it: then as [`signal_group`] does it.
+    #[cfg(windows)]
+    job: Option<job::Job>,
+}
+
+/// The groups that would be left behind if the engine ended now. (On
+/// Windows the system ends them with us, so they aren't listed.)
+static GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+impl Group {
+    pub fn of(pid: u32) -> Self {
+        if cfg!(unix) {
+            GROUPS.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+        }
+        Self {
+            pid,
+            #[cfg(windows)]
+            job: job::Job::around(pid)
+                .inspect_err(|err| tracing::warn!(%err, "no job for a program"))
+                .ok(),
+        }
+    }
+
+    /// The program did its work: what it left running may go on.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    pub fn leave(mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.let_go();
+        }
+        self.forget();
+        std::mem::forget(self);
+    }
+
+    fn forget(&self) {
+        let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = groups.iter().position(|pid| *pid == self.pid) {
+            groups.swap_remove(at);
+        }
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.forget();
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.end();
+            return;
+        }
+        signal_group(self.pid, SIGKILL);
+    }
+}
+
+/// End every [`Group`] there is: the engine is about to exit, and what its
+/// threads still hold is never dropped then.
+pub fn end_groups() {
+    for pid in std::mem::take(&mut *GROUPS.lock().unwrap_or_else(|e| e.into_inner())) {
+        signal_group(pid, SIGKILL);
+    }
+}
+
+/// What a command prints, or `None` when it takes longer than `limit`: then
+/// it ends with all it started.
+pub async fn output_within(
+    cmd: &mut Command,
+    limit: Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    configure_group(cmd);
+    let child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let mut output = std::pin::pin!(child.wait_with_output());
+    // After `output`, so dropped before it: while the program still has its
+    // number.
+    let group = pid.map(Group::of);
+    let Ok(output) = tokio::time::timeout(limit, &mut output).await else {
+        return Ok(None);
+    };
+    if let Some(group) = group {
+        group.leave();
+    }
+    output.map(Some)
+}
+
+/// A program started to be asked something, off the async runtime: dropped,
+/// it ends with all it started.
+pub struct Asked {
+    child: std::process::Child,
+    group: Option<Group>,
+}
+
+impl Asked {
+    pub fn spawn(cmd: &mut std::process::Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(cmd, 0);
+        let child = cmd.spawn()?;
+        let group = Some(Group::of(child.id()));
+        Ok(Self { child, group })
+    }
+
+    /// See [`Group::leave`].
+    pub fn leave(&mut self) {
+        if let Some(group) = self.group.take() {
+            group.leave();
+        }
+    }
+}
+
+impl std::ops::Deref for Asked {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
+impl std::ops::DerefMut for Asked {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.child
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        drop(self.group.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Windows' job objects: a process in a job stays in it, and so does all it
+/// starts, whichever of them ends first.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod job {
+    use std::io::{Error, Result};
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    pub(super) struct Job(OwnedHandle);
+
+    fn checked(ok: i32) -> Result<()> {
+        if ok == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    impl Job {
+        pub(super) fn around(pid: u32) -> Result<Self> {
+            // SAFETY: both pointers may be null: default security, no name.
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if job.is_null() {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: a handle just made, that nothing else owns.
+            let job = Self(unsafe { OwnedHandle::from_raw_handle(job) });
+            job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+            // SAFETY: no pointers; the result is checked before it is used.
+            let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            if process.is_null() {
+                return Err(Error::last_os_error());
+            }
+            // SAFETY: a handle just opened, that nothing else owns.
+            let process = unsafe { OwnedHandle::from_raw_handle(process) };
+            // SAFETY: both handles are open for the whole call.
+            checked(unsafe {
+                AssignProcessToJobObject(job.0.as_raw_handle(), process.as_raw_handle())
+            })?;
+            Ok(job)
+        }
+
+        fn limit(&self, flags: u32) -> Result<()> {
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = flags;
+            // SAFETY: the pointer and the size are those of one value of the
+            // type this class of information takes, alive for the call.
+            checked(unsafe {
+                SetInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&limits).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            })
+        }
+
+        /// Its processes go on when this is closed.
+        pub(super) fn let_go(&self) {
+            let _ = self.limit(0);
+        }
+
+        pub(super) fn end(&self) {
+            // SAFETY: the job's handle is open as long as `self` is.
+            unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+        }
+    }
+}
+
 /// Graceful stop: the caller has already closed stdin. Wait `grace`, then
-/// SIGTERM the group, wait `term_grace`, then SIGKILL.
+/// SIGTERM the group, wait `term_grace`, then SIGKILL. An agent that stops by
+/// itself decides what it leaves running (a dev server, say).
 pub async fn stop_child(child: &mut Child, grace: Duration, term_grace: Duration) {
     if tokio::time::timeout(grace, child.wait()).await.is_ok() {
         return;
@@ -105,5 +326,123 @@ impl StderrTail {
     pub fn snapshot(&self) -> String {
         let buf = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         buf.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+
+    /// Runs a shell line, which gets its input and output from us.
+    fn shell(unix: &str, windows: &str) -> std::process::Command {
+        let mut cmd;
+        if cfg!(windows) {
+            cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", windows]);
+        } else {
+            cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", unix]);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd
+    }
+
+    /// Whether everything that had the output open ends.
+    fn ends(mut out: impl std::io::Read + Send + 'static) -> bool {
+        let (done, is_done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = out.read_to_end(&mut Vec::new());
+            let _ = done.send(());
+        });
+        is_done.recv_timeout(Duration::from_secs(60)).is_ok()
+    }
+
+    #[test]
+    fn what_a_program_started_ends_after_the_program_itself() {
+        // Not before it is told to: on Windows its job is made by then.
+        let mut child = Asked::spawn(&mut shell(
+            "read go; sleep 600 & echo started",
+            "set /p go=& start /B ping -n 600 127.0.0.1",
+        ))
+        .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\r\n").unwrap();
+        let mut out = child.stdout.take().unwrap();
+        out.read_exact(&mut [0]).unwrap();
+        // The first program is gone: only its number is left to go by.
+        child.wait().unwrap();
+        let group = child.id();
+        drop(child);
+        assert!(ends(out));
+        // Its number can be another program's from now on.
+        assert!(!GROUPS.lock().unwrap().contains(&group));
+    }
+
+    #[test]
+    fn a_program_that_did_its_work_leaves_what_it_started() {
+        // On unix what is left answers; on Windows it goes on line by line.
+        let mut child = Asked::spawn(&mut shell(
+            "read go; exec 3<&0; cat <&3 & echo started",
+            "set /p go=& start /B ping -n 20 127.0.0.1",
+        ))
+        .unwrap();
+        // Held here: waiting for the program would close it.
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"go\r\n").unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut said = [0; 8];
+        out.read_exact(&mut said).unwrap();
+        child.wait().unwrap();
+        let group = child.id();
+        child.leave();
+        drop(child);
+        assert!(!GROUPS.lock().unwrap().contains(&group));
+        if cfg!(windows) {
+            out.read_exact(&mut [0; 200]).unwrap();
+        } else {
+            assert_eq!(&said, b"started\n");
+            stdin.write_all(b"still there\n").unwrap();
+            let mut answer = [0; 12];
+            out.read_exact(&mut answer).unwrap();
+            assert_eq!(&answer, b"still there\n");
+        }
+        drop(stdin);
+        assert!(ends(out));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_takes_too_long_ends_with_all_it_started() {
+        let (mut theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Now: macOS refuses once the other end is gone.
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        // Open in the one it starts, too (as 3: a shell takes 0 from what it
+        // starts beside itself): read to its end when both are gone.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec 3<&0; sleep 600 & wait"])
+            .stdin(std::os::fd::OwnedFd::from(ours));
+        let run = tokio::spawn(async move {
+            let limit = Duration::from_millis(300);
+            output_within(&mut cmd, limit).await.unwrap().is_none()
+        });
+        assert!(run.await.unwrap(), "it ended by itself");
+        let mut rest = Vec::new();
+        theirs.read_to_end(&mut rest).expect("something still runs");
+    }
+
+    #[tokio::test]
+    async fn a_command_in_time_gives_what_it_printed() {
+        let mut cmd = Command::from(shell("echo out; exit 3", "echo out& exit 3"));
+        cmd.stdin(Stdio::null());
+        let limit = Duration::from_secs(60);
+        let out = output_within(&mut cmd, limit).await.unwrap().unwrap();
+        assert_eq!(out.stdout.trim_ascii(), b"out");
+        assert_eq!(out.status.code(), Some(3));
     }
 }

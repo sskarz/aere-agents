@@ -1,7 +1,7 @@
 // Changed for Aere Agents.
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use loft_config::Paths;
+use loft_config::{LogFile, Paths};
 use loft_harness::Harness;
 use loftd::{Daemon, DaemonOptions};
 use std::path::PathBuf;
@@ -148,6 +148,7 @@ fn main() -> Result<()> {
     // Not `drop`: that waits for a download that may never answer. Long
     // enough for git to finish what it is doing to the person's files.
     runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    loft_harness::process::end_groups();
     ended
 }
 
@@ -332,11 +333,7 @@ fn init_file_tracing(paths: &Paths, file: &str) {
     let filter =
         EnvFilter::try_from_env("AGENTLOFT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = std::fs::create_dir_all(paths.logs_dir());
-    if let Ok(f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths.logs_dir().join(file))
-    {
+    if let Ok(f) = LogFile::open(paths.logs_dir().join(file)) {
         fmt()
             .with_env_filter(filter)
             .with_ansi(false)
@@ -349,10 +346,7 @@ fn init_tracing(paths: &Paths, foreground: bool) -> Result<()> {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
     let filter =
         EnvFilter::try_from_env("AGENTLOFT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths.logs_dir().join("agentloftd.log"))?;
+    let file = LogFile::open(paths.logs_dir().join("agentloftd.log"))?;
     let file_layer = fmt::layer()
         .with_ansi(false)
         .with_writer(std::sync::Mutex::new(file));

@@ -5749,3 +5749,138 @@ async fn a_question_nobody_waits_for_ends_the_agent_and_what_it_started() {
     end.expect("the agent or what it started still runs")
         .unwrap();
 }
+
+#[tokio::test]
+async fn shutting_down_waits_once_for_all_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Store::open_in_memory().unwrap(),
+        vec![],
+        CoreOptions {
+            stop_wait: Duration::from_millis(200),
+            secrets_dir: dir.path().join("secrets"),
+            ..Default::default()
+        },
+    );
+    let mut stuck = Vec::new();
+    for _ in 0..200 {
+        let (thread, commands) = tokio::sync::mpsc::unbounded_channel();
+        lock(&core.threads).insert(ThreadId::new(), thread);
+        // Kept, or its answer would come at once: gone.
+        stuck.push(commands);
+    }
+    // One after another they would take 50 seconds.
+    tokio::time::timeout(Duration::from_secs(25), core.shutdown())
+        .await
+        .expect("waited for each");
+    for commands in &mut stuck {
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(thread::ThreadCmd::Shutdown { .. })
+        ));
+    }
+}
+
+/// An adapter that doesn't answer keeps nothing running.
+#[cfg(unix)]
+#[test]
+fn an_agent_that_does_not_stop_is_ended() {
+    use loft_harness::{HarnessEvent, SessionCommand, SessionConfig, SessionHandle};
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+    struct StuckHarness(u32);
+
+    impl Harness for StuckHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId("stuck".into())
+        }
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            Default::default()
+        }
+        fn open_session(&self, _cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+            let (mut handle, mut ends) = SessionHandle::pair();
+            handle.pid = Some(self.0);
+            tokio::spawn(async move {
+                while let Some(cmd) = ends.commands.recv().await {
+                    if matches!(cmd, SessionCommand::StartTurn(_)) {
+                        ends.emit(HarnessEvent::TurnStarted);
+                        ends.emit(HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Completed,
+                            usage: None,
+                            error: None,
+                        });
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            Ok(handle)
+        }
+    }
+
+    let mut agent = std::process::Command::new("sleep")
+        .arg("600")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = agent.id();
+    let dir = tempfile::tempdir().unwrap();
+    // As in the engine, which exits as soon as `shutdown` returns: what
+    // isn't done by then never is.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let core = Core::new(
+            Store::open_in_memory().unwrap(),
+            vec![Arc::new(StuckHarness(pid))],
+            CoreOptions {
+                stop_wait: Duration::from_secs(2),
+                secrets_dir: dir.path().join("secrets"),
+                ..Default::default()
+            },
+        );
+        let Response::Project { project } = core
+            .handle(Request::AddProject {
+                path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Response::Thread { thread } = core
+            .handle(Request::CreateThread {
+                project_id: project.id,
+                harness: HarnessId("stuck".into()),
+                title: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        core.handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "hello".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+        wait_for(&core, &thread.id, turn_done).await;
+        core.shutdown().await;
+    });
+    runtime.shutdown_background();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let ended = loop {
+        if let Some(status) = agent.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            agent.kill().unwrap();
+            agent.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let signal = ended.expect("still running").signal();
+    assert_eq!(signal, Some(loft_harness::process::SIGKILL));
+}
