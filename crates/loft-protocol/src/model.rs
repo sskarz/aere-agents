@@ -201,6 +201,10 @@ pub struct Thread {
     /// is): with no turn running, the thread is waiting on these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
+    /// Its agent has to be started again once those are done, and takes no
+    /// message before. `Request::Interrupt` ends them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starts_again: bool,
     /// The last turn was stopped by the agent's usage limit. Gone when the
     /// next turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,6 +326,7 @@ impl Thread {
             started_at_ms,
             draft,
             waiting_on,
+            starts_again,
             limit,
             low,
             ran_low,
@@ -356,6 +361,7 @@ impl Thread {
             started_at_ms: *started_at_ms,
             draft: draft.clone(),
             waiting_on: waiting_on.clone(),
+            starts_again: *starts_again,
             limit: *limit,
             low: low.clone(),
             ran_low: *ran_low,
@@ -524,7 +530,8 @@ pub struct LeftAgent {
     pub mode_open: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mode_unsure: bool,
-    /// The person has picked a mode since: that one counts.
+    /// The person has picked a mode since: that one counts, or where `limit`
+    /// is set the lower of the two.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mode_is_old: bool,
     /// The limit that stopped it.

@@ -1961,41 +1961,176 @@ async fn a_takeover_is_in_nobodys_way() {
 }
 
 /// What it left running ends with its process. It gets no message meanwhile,
-/// and is ended when that is done.
+/// and is ended when that is done, or by the person's word.
 #[tokio::test]
 async fn an_agent_that_leaves_full_access_is_ended_once_nothing_runs() {
-    let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
-    d.brings(CLAUDE);
-    d.mode(PermissionMode::FullAccess).await;
-    d.send("background").await;
-    d.until(|t, turns| !t.waiting_on.is_empty() && turns[0].status.is_terminal())
-        .await;
     let mode = |level| loft_harness::modes::Picked {
         level: Some(level),
         ..Default::default()
     };
-    let (asked, now) = (
-        mode(PermissionMode::FullAccess),
-        mode(PermissionMode::AskAll),
-    );
-    d.emit(CLAUDE, HarnessEvent::InMode { asked, now });
-    d.until(|t, _| t.permission_mode == Some(PermissionMode::AskAll))
-        .await;
-    let (thread_id, attachments) = (d.thread.clone(), vec![]);
-    let send = Request::SendMessage {
-        thread_id,
-        text: "two".into(),
-        attachments,
+    for (in_a_turn, is_stopped) in [(false, false), (true, false), (true, true)] {
+        let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+        d.brings(CLAUDE);
+        d.mode(PermissionMode::FullAccess).await;
+        let leaves = HarnessEvent::InMode {
+            asked: mode(PermissionMode::FullAccess),
+            now: mode(PermissionMode::AskAll),
+        };
+        let left = |t: &Thread| t.permission_mode == Some(PermissionMode::AskAll);
+        if in_a_turn {
+            // Before it left anything running.
+            d.send("wait for the background").await;
+            d.heard(r#"claude ("full-access"): wait for the background"#)
+                .await;
+            d.emit(CLAUDE, leaves.clone());
+            d.until(|t, _| left(t)).await;
+            if is_stopped {
+                d.enqueue("next").await;
+            }
+            d.go.notify_one();
+        } else {
+            d.send("background").await;
+        }
+        d.turns(1).await;
+        assert_eq!(d.thread().waiting_on, ["a build"]);
+        if !in_a_turn {
+            d.emit(CLAUDE, leaves);
+            d.until(|t, _| left(t)).await;
+        }
+        d.until(|t, _| t.starts_again).await;
+        let (thread_id, attachments) = (d.thread.clone(), vec![]);
+        let send = Request::SendMessage {
+            thread_id,
+            text: "two".into(),
+            attachments,
+        };
+        let refused = d.ask(send).await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        assert_eq!(d.thread().waiting_on, ["a build"]);
+        assert!(!d.log().contains(&"claude: ended".to_owned()));
+        if is_stopped {
+            d.stop().await;
+        } else {
+            d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
+        }
+        d.heard("claude: ended").await;
+        d.send("two").await;
+        d.answer(DecisionKind::AllowOnce).await;
+        if is_stopped {
+            // What was in line stayed there.
+            d.turns(3).await;
+            let sent = d.sent();
+            assert!(sent[0].ends_with(": two") && sent[1].ends_with(": next"));
+        } else {
+            d.turns(2).await;
+        }
+    }
+}
+
+/// The reset comes while its agent can't be sent anything. It goes on after,
+/// unless the person stops it or another limit has stopped it since.
+#[tokio::test]
+async fn a_reset_is_not_lost_on_an_agent_that_has_to_start_again() {
+    let mode = |level| loft_harness::modes::Picked {
+        level: Some(level),
+        ..Default::default()
     };
-    let refused = d.ask(send).await.unwrap_err();
-    assert_eq!(refused.code, ErrorCode::Conflict);
-    assert_eq!(d.thread().waiting_on, ["a build"]);
-    assert!(!d.log().contains(&"claude: ended".to_owned()));
-    d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
-    d.heard("claude: ended").await;
-    d.send("two").await;
-    d.answer(DecisionKind::AllowOnce).await;
-    d.turns(2).await;
+    for then in ["goes on", "is stopped", "has another limit"] {
+        let d = desk("ask", &[(CLAUDE, Some(1.0))], |c| {
+            c.threads.resume_at_reset = true;
+        })
+        .await;
+        d.brings(CLAUDE);
+        d.mode(PermissionMode::FullAccess).await;
+        d.send("background and a limit").await;
+        d.turns(1).await;
+        let (asked, now) = (
+            mode(PermissionMode::FullAccess),
+            mode(PermissionMode::AskAll),
+        );
+        d.emit(CLAUDE, HarnessEvent::InMode { asked, now });
+        d.until(|t, _| t.starts_again).await;
+        assert_eq!(d.core.resume_due(reset() + 60_000), None);
+        // Whoever has answered this has heard all that came before.
+        let has_heard = async || {
+            let (thread_id, model) = (d.thread.clone(), None);
+            let ask = Request::SetModel {
+                thread_id,
+                model,
+                agent: None,
+            };
+            d.ask(ask).await.unwrap();
+        };
+        has_heard().await;
+        assert!(d.thread().limit.unwrap().resume);
+        match then {
+            "is stopped" => {
+                d.stop().await;
+                d.heard("claude: ended").await;
+                has_heard().await;
+                let now = d.thread();
+                assert_eq!((now.limit, now.starts_again), (None, false));
+                d.turns(1).await;
+            }
+            "has another limit" => {
+                d.emit(CLAUDE, HarnessEvent::TurnStarted);
+                d.until(|_, turns| turns.len() == 2).await;
+                let resets_at_ms = Some(reset());
+                d.emit(
+                    CLAUDE,
+                    HarnessEvent::LimitReached(LimitHit { resets_at_ms }),
+                );
+                let ended = HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    usage: None,
+                    error: None,
+                };
+                d.emit(CLAUDE, ended);
+                d.turns(2).await;
+                d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
+                d.heard("claude: ended").await;
+                has_heard().await;
+                assert!(d.thread().limit.unwrap().resume);
+                d.turns(2).await;
+            }
+            _ => {
+                d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
+                d.answer(DecisionKind::AllowOnce).await;
+                d.turns(2).await;
+                assert!(d.sent().pop().unwrap().ends_with(CARRY_ON));
+                assert!(!d.thread().starts_again);
+            }
+        }
+    }
+}
+
+/// The new agent was picked, and hasn't been sent anything yet.
+#[tokio::test]
+async fn an_agent_stopped_before_it_starts_gives_the_chat_back() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.send("limit").await;
+    d.until(|t, _| t.low.is_some()).await;
+    // Both are in line before the thread looks at the first.
+    let (goes_on, ()) = tokio::join!(d.hand_off(Some(CODEX)), d.stop());
+    goes_on.unwrap();
+    d.is_given_back(1).await;
+}
+
+/// As when it is given back: it may go on alone at the reset.
+#[tokio::test]
+async fn going_back_to_an_agent_that_waits_allows_it_no_more_than_it_had() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.mode(PermissionMode::AskAll).await;
+    d.send("limit").await;
+    d.until(|t, _| t.low.is_some()).await;
+    d.pick(CODEX).await;
+    d.mode(PermissionMode::FullAccess).await;
+    d.pick(CLAUDE).await;
+    let now = d.thread();
+    assert!(now.limit.unwrap().resume);
+    assert_eq!(now.permission_mode, Some(PermissionMode::AskAll));
 }
 
 /// The pick was on its way as the agent changed.

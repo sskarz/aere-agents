@@ -7370,12 +7370,17 @@ async fn a_step_that_ends_after_its_turn_keeps_what_it_gave() {
         tool_result: None,
         status: ItemStatus::Completed,
     };
-    s.turn(vec![step("a"), step("b"), gone]).await;
+    let part = HarnessEvent::ItemDelta {
+        native_id: "b".into(),
+        channel: loft_protocol::DeltaChannel::Output,
+        text: "t".into(),
+    };
+    s.turn(vec![step("a"), step("b"), part, gone]).await;
     p.until(turn_done).await;
-    assert_eq!(gave(&p), [None, None]);
+    assert_eq!(gave(&p), [None, Some("t".into())]);
     s.says(vec![end("a", "one"), title("said")]);
     p.until(|t, _| t.title == "said").await;
-    assert_eq!(gave(&p), [Some("one".into()), None]);
+    assert_eq!(gave(&p), [Some("one".into()), Some("t".into())]);
     // An id used again is the new step's.
     p.send("more").await;
     s.turn(vec![step("a"), end("a", "new"), end("b", "two")])

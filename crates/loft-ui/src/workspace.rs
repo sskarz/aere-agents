@@ -4139,9 +4139,14 @@ impl WorkspaceView {
     }
 
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.store.read(cx).selected.clone()
-            && self.is_running(&id, cx)
-        {
+        let store = self.store.read(cx);
+        let Some(id) = store.selected.clone() else {
+            return;
+        };
+        let starts_again = (store.threads.get(&id))
+            .and_then(|t| t.read(cx).model.as_ref())
+            .is_some_and(|m| m.thread.starts_again);
+        if starts_again || self.is_running(&id, cx) {
             self.store.update(cx, |s, cx| s.interrupt(id, cx));
         }
     }
@@ -5173,7 +5178,7 @@ impl WorkspaceView {
         };
 
         let drop_accent = p.accent;
-        let action = if running {
+        let action = if running || model.thread.starts_again {
             let id = thread_id.clone();
             let stop = div().size(px(11.)).rounded(px(2.)).bg(p.background);
             let tip = if stop_hint.is_empty() {

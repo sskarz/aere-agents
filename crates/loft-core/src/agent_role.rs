@@ -330,7 +330,7 @@ impl Core {
                     self.ask(
                         agent,
                         format!("stop the thread {}", quoted(&title, MAX_NAME)),
-                        "The agent asked to stop another thread's running turn, one it \
+                        "The agent asked to stop what another thread is doing, one it \
                          didn't start."
                             .into(),
                     )

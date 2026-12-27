@@ -269,6 +269,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         session_pid: None,
         restart_session: false,
         restart_when_free: false,
+        reset_waits: false,
         turn: None,
         turn_started: false,
         turn_deferred_handoff: false,
@@ -349,6 +350,8 @@ struct ThreadActor {
     /// The same, once nothing it left running in the background would end
     /// with it. It gets no message before.
     restart_when_free: bool,
+    /// The limit was reset while the agent waited for that: it goes on after.
+    reset_waits: bool,
     turn: Option<Turn>,
     /// Whether the harness acknowledged `TurnStarted` for the running turn.
     turn_started: bool,
@@ -486,7 +489,7 @@ impl ThreadActor {
                                     | ThreadCmd::SendQueued { reply, .. } => {
                                         let _ = reply.send(Err(err));
                                     }
-                                    ThreadCmd::LimitReset => {}
+                                    ThreadCmd::LimitReset => self.reset_waits = true,
                                     _ => {}
                                 }
                                 continue;
@@ -546,12 +549,21 @@ impl ThreadActor {
                     }
                 }
             }
-            if self.thread.waiting_on.is_empty() {
-                self.restart_session |= std::mem::take(&mut self.restart_when_free);
-            }
-            if self.restart_session && self.turn.is_none() && self.pending_start.is_none() {
-                self.restart_session = false;
-                self.stop_session().await;
+            if self.turn.is_none() && self.pending_start.is_none() {
+                // Not before: a turn can still leave something running.
+                if self.thread.waiting_on.is_empty() {
+                    self.restart_session |= std::mem::take(&mut self.restart_when_free);
+                }
+                if std::mem::take(&mut self.restart_session) {
+                    self.stop_session().await;
+                }
+                if self.reset_waits
+                    && self.thread.waiting_on.is_empty()
+                    && let Some(tx) = self.self_tx.upgrade()
+                {
+                    self.reset_waits = false;
+                    let _ = tx.send(ThreadCmd::LimitReset);
+                }
             }
             self.look_again();
             if !self.restart_when_free && std::mem::take(&mut self.send_next) {
@@ -560,10 +572,24 @@ impl ThreadActor {
                 self.files_found = None;
             }
             self.say_if_changing();
+            self.say_if_starts_again();
             if !self.can_rest() {
                 self.rest_at = None;
             } else if self.rest_at.is_none() {
                 self.rest_at = self.rest_after().map(|d| tokio::time::Instant::now() + d);
+            }
+        }
+    }
+
+    /// Tell the windows that the thread takes no message until its agent has
+    /// started again, so that they offer to stop what it waits for.
+    fn say_if_starts_again(&mut self) {
+        let waits =
+            self.restart_when_free && self.turn.is_none() && !self.thread.waiting_on.is_empty();
+        if self.thread.starts_again != waits {
+            self.thread.starts_again = waits;
+            if let Err(err) = self.save_quietly() {
+                tracing::warn!(thread = %self.thread.id, err = %err.message, "save that an agent starts again");
             }
         }
     }
@@ -766,6 +792,15 @@ impl ThreadActor {
                     let _ = s.commands.send(SessionCommand::Interrupt);
                     Ok(Response::Ok)
                 } else if self.stop_changing() {
+                    Ok(Response::Ok)
+                } else if std::mem::take(&mut self.restart_when_free) {
+                    // What it left running may never end by itself. As after
+                    // a turn that is stopped, nothing goes on alone.
+                    self.restart_session = true;
+                    self.send_next = false;
+                    if std::mem::take(&mut self.reset_waits) {
+                        self.thread.limit = None;
+                    }
                     Ok(Response::Ok)
                 } else {
                     Err(ErrorBody::new(ErrorCode::Conflict, "no running turn"))
@@ -1124,6 +1159,10 @@ impl ThreadActor {
     /// The limit reset and the thread was to carry on: do, unless the user
     /// got there first (a turn since clears the limit).
     fn on_limit_reset(&mut self) {
+        self.reset_waits = self.restart_when_free && !self.thread.waiting_on.is_empty();
+        if self.reset_waits {
+            return;
+        }
         if self.turn.is_some() || !self.thread.limit.is_some_and(|l| l.resume) {
             return;
         }
@@ -1466,7 +1505,7 @@ impl ThreadActor {
         if self.restart_when_free && !self.thread.waiting_on.is_empty() {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
-                "Wait for background work to finish: the agent has to be started again for its mode.",
+                "Wait for background work to finish, or press Stop to end it: the agent has to be started again for its mode.",
             ));
         }
         self.turn_started = false;
@@ -2943,6 +2982,7 @@ impl ThreadActor {
             HarnessEvent::TurnStarted if self.turn.is_none() && self.pending_start.is_none() => {
                 self.look_is_moot();
                 self.carries_on = false;
+                self.reset_waits = false;
                 self.thread.left = None;
                 let now = now_ms();
                 let ordinal = self
@@ -3126,6 +3166,7 @@ impl ThreadActor {
                 self.dirty.remove(&item_id);
                 // Pictures an earlier answer (`ToolOutput`) brought stay
                 // unless this one has its own.
+                let unsaid = body.is_none();
                 let kept = match &item.body {
                     ItemBody::ToolCall { images, .. } => images.clone(),
                     _ => Vec::new(),
@@ -3148,9 +3189,9 @@ impl ThreadActor {
                     *is_error = result.is_error;
                     *images = if stored.is_empty() { kept } else { stored };
                     self.left_open.remove(&native_id);
-                } else if matches!(item.body, ItemBody::ToolCall { output: None, .. }) {
+                } else if unsaid && matches!(item.body, ItemBody::ToolCall { .. }) {
                     // What it gave can still come (Codex, whose command was
-                    // found to run no more).
+                    // found to run no more), all of what it streamed too.
                     self.leave_open(native_id, item_id);
                 }
                 item.status = status;

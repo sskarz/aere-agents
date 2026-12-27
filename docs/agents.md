@@ -41,7 +41,7 @@ An agent that keeps the last mode it was given is put back into its own when the
 
 Codex also keeps who answers its questions (`approvalsReviewer`), so that goes with every mode: Codex itself in Auto, the person in all others.
 
-Claude Code isn't started with `--allow-dangerously-skip-permissions`. It takes full access only from its start, so picking that mode starts it again with the same conversation. An agent that leaves full access and has to be started again for it gets no message meanwhile, and is ended only once nothing of it runs in the background.
+Claude Code isn't started with `--allow-dangerously-skip-permissions`. It takes full access only from its start, so picking that mode starts it again with the same conversation. An agent that leaves full access and has to be started again for it gets no message meanwhile, and is ended only once no command or subagent it is waiting for runs in the background any more, or the person stops them. A job it scheduled or a command it left running for good isn't waited for.
 
 Claude Code names a conversation only when its app asks (`generate_session_title`, what its own apps send). Aere asks once, with the first message.
 

@@ -332,6 +332,10 @@ pub(crate) fn arrived(text: &str) -> &str {
         return text;
     };
     let before = &line[..start];
+    if ends_in_a_fence(text) || before.matches('`').count() % 2 == 1 {
+        // Code, which shows whole.
+        return text;
+    }
     let before = before.strip_suffix('!').unwrap_or(before);
     // The mark of a list alone would make a heading of the line above it.
     let shown = if before.trim() == "-" {
@@ -340,6 +344,26 @@ pub(crate) fn arrived(text: &str) -> &str {
         before.len()
     };
     &text[..text.len() - line.len() + shown]
+}
+
+/// Whether `text` ends inside a block of code.
+fn ends_in_a_fence(text: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        // In a list or a quote too.
+        let line = line.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
+        let Some(mark) = line.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            continue;
+        };
+        let rest = line.trim_start_matches(mark);
+        let long = line.len() - rest.len();
+        match open {
+            None if long >= 3 && !(mark == '`' && rest.contains('`')) => open = Some((mark, long)),
+            Some((m, n)) if mark == m && long >= n && rest.trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
 }
 
 /// Where a link's address ends (its `)`), `rest` being what follows `](`.
@@ -3999,6 +4023,12 @@ mod tests {
             ("- [ ] to do", "- [ ] to do"),
             ("a [1] b", "a [1] b"),
             ("a[0", "a"),
+            ("`a[0", "`a[0"),
+            ("`a` [b", "`a` "),
+            ("```\nx = a[0", "```\nx = a[0"),
+            ("```\na\n```\n[b", "```\na\n```\n"),
+            ("- ```\n  a\n  ```\n[b", "- ```\n  a\n  ```\n"),
+            ("````\n```\na[0", "````\n```\na[0"),
             ("a] (b", "a] (b"),
             ("a](b", "a](b"),
             ("[open\nnext", "[open\nnext"),

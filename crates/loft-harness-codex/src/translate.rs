@@ -1060,7 +1060,8 @@ impl Translator {
         for (id, command) in &mut self.commands {
             let is_there = listed.contains(id.as_str());
             command.ran |= is_there;
-            if is_there || !command.ran {
+            let is_looked_for = command.passed && command.asked.is_none();
+            if is_there || !command.ran || !is_looked_for {
                 command.missed = false;
             } else if std::mem::replace(&mut command.missed, true) {
                 ended.push(id.clone());
@@ -1779,10 +1780,11 @@ impl Translator {
                 Pending::Initialize | Pending::ThreadStart | Pending::TurnStart => {
                     self.told = None;
                     self.not_opened = kind != Pending::TurnStart;
-                    // The conversation is open: most likely the profile the
-                    // turn has is gone.
+                    // Codex says so of a profile it has no longer, one the
+                    // turn was to have: "default_permissions refers to …".
                     let for_mode = kind == Pending::TurnStart
-                        && mode.is_some_and(|(_, profile)| profile.is_some());
+                        && mode.is_some_and(|(_, profile)| profile.is_some())
+                        && msg.contains("permission");
                     let mut out = Vec::new();
                     if for_mode {
                         out.push(Out::Event(HarnessEvent::NeedsMode));
@@ -3994,8 +3996,21 @@ echo two"###,
         t.on_value(&started("e", Value::Null));
         t.on_value(&json!({"method": "item/commandExecution/outputDelta",
             "params": {"threadId": "T", "itemId": "e", "delta": "x"}}));
+        for _ in 0..3 {
+            assert!(look(&mut t, lists(&[])).is_empty(), "Codex is still at it");
+        }
+        t.on_value(&item("item/started", "agentMessage", "o", Value::Null));
         assert!(look(&mut t, lists(&[])).is_empty());
         assert_eq!(look(&mut t, lists(&[])), ["e"]);
+        // Asked about once more, after it ran.
+        t.on_value(&started("f", json!("6")));
+        t.on_value(&item("item/started", "agentMessage", "p", Value::Null));
+        let question = json!({"id": 91, "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "T", "itemId": "f", "command": "x"}});
+        t.on_value(&question);
+        for _ in 0..3 {
+            assert!(look(&mut t, lists(&[])).is_empty(), "it waits for a yes");
+        }
     }
 
     #[test]
@@ -4975,12 +4990,14 @@ echo two"###,
             t.mode_id = Some("gone".into());
             t.initialize();
             let method = if fork { "thread/fork" } else { "thread/resume" };
-            let no = |id: &Value| json!({"id": id, "error": {"code": -32600, "message": "no such profile"}});
+            const GONE: &str = "failed to load configuration: default_permissions requires a `[permissions]` table";
+            const TOO_LONG: &str = "Input exceeds the maximum length of 1048576 characters.";
+            let no = |id: &Value, why| json!({"id": id, "error": {"code": -32600, "message": why}});
             let out = t.on_value(&json!({"id": 1, "result": {}}));
             let first = sent_to(&out, method)[0].clone();
             assert_eq!(first["params"]["permissions"], "gone");
             t.start_turn_with("go", &[]);
-            let out = t.on_value(&no(&first["id"]));
+            let out = t.on_value(&no(&first["id"], GONE));
             let again = sent_to(&out, method)[0].clone();
             assert!(events(&out).is_empty());
             assert_eq!(again["params"]["threadId"], "T1");
@@ -4991,11 +5008,16 @@ echo two"###,
             let out = t.on_value(&opened);
             let turn = sent_to(&out, "turn/start")[0].clone();
             assert_eq!(turn["params"]["permissions"], "gone");
-            let out = t.on_value(&no(&turn["id"]));
+            let out = t.on_value(&no(&turn["id"], GONE));
             assert!(
                 matches!(events(&out)[..], [HarnessEvent::NeedsMode, HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed, error: Some(e), .. }] if e.contains("no such profile"))
+                status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(GONE))
             );
+            // What is wrong with the message no other mode puts right.
+            let turn = sent_to(&t.start_turn_with("go", &[]), "turn/start")[0].clone();
+            let out = t.on_value(&no(&turn["id"], TOO_LONG));
+            assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(TOO_LONG)));
         }
         // Another picked while Codex says no: the same conversation in that.
         for (id, method) in [(None, "sandbox"), (Some("new"), "permissions")] {

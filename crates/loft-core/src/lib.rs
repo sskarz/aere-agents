@@ -1405,6 +1405,7 @@ impl Core {
             }
             if busy || waiting || handed {
                 thread.waiting_on.clear();
+                thread.starts_again = false;
                 thread.handover = None;
                 events.push(Event::ThreadUpdated { thread });
             }
@@ -3076,6 +3077,7 @@ impl Core {
             low: None,
             ran_low: false,
             left: None,
+            starts_again: false,
             automation_id: None,
             pull_request: None,
             landed: false,

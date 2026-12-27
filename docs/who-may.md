@@ -162,7 +162,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `send_queued` | no | yes | |
 | `resume_at_reset` | no | yes | |
 | `hand_off` | no | yes | It only answers the card: the agent, the mode and the setting stay the engine's. |
-| `interrupt` | asks unless started | yes | Stops the running turn |
+| `interrupt` | asks unless started | yes | Stops the running turn; or, where the agent only waits for its background work to start again, that work |
 | `stop_subagent` | no | yes | |
 | `respond_request` | no | yes | The person's answer to an approval or a question |
 | `list_threads` | own | no | Lists only what it may read |

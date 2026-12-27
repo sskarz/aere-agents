@@ -265,7 +265,12 @@ impl ThreadActor {
         let goes_back = back.is_some();
         let (mode, limit) = match back {
             Some(left) if !left.mode_is_old => (mode_of(left), left.limit),
-            Some(left) => (self.mode_there(&to), left.limit),
+            // It may go on by itself at the reset: never with more than it had.
+            Some(left) if left.limit.is_some() => {
+                let picked = thread_level(self.mode_there(&to).level);
+                (lower(mode_of(left), picked), left.limit)
+            }
+            Some(_) => (self.mode_there(&to), None),
             None => (self.mode_there(&to), None),
         };
         let (before, was) = (self.thread.clone(), self.picked());
@@ -354,16 +359,17 @@ impl ThreadActor {
         }
     }
 
-    /// The person stopped it before another agent went on. What is in line
-    /// stays there, as when they stop a turn.
+    /// The person stopped it before another agent went on: a limit's agent has
+    /// the chat again. What is in line stays there, as when they stop a turn.
     pub(super) fn stop_changing(&mut self) -> bool {
         let changing = self.look.decides || self.look.holds_queue || self.carries_on;
         if changing {
             self.look.holds_queue = false;
-            if std::mem::take(&mut self.carries_on) {
+            let starts = std::mem::take(&mut self.carries_on);
+            self.look_is_moot();
+            if starts && !self.give_back() {
                 self.set_stage(LeftStage::Picked);
             }
-            self.look_is_moot();
         }
         changing
     }
@@ -431,20 +437,6 @@ impl ThreadActor {
         let Some(left) = self.thread.left.clone().filter(|l| l.limit.is_some()) else {
             return false;
         };
-        let to = left.agent.clone();
-        if left.mode_is_old {
-            // It may go on by itself at the reset: never with more than it had.
-            let picked = self.mode_there(&to).level;
-            let mode = lower(mode_of(&left), thread_level(picked));
-            self.thread.left = Some(Box::new(LeftAgent {
-                permission_mode: mode.level,
-                mode_id: mode.id,
-                mode_open: mode.open,
-                mode_unsure: mode.unsure,
-                mode_is_old: false,
-                ..*left
-            }));
-        }
         let failed = self.thread.harness.clone();
         let heard_nothing = (self.thread.harness_sessions.get(failed.as_str()))
             .is_none_or(|s| s.last_seen_ordinal == 0);
@@ -452,7 +444,7 @@ impl ThreadActor {
             // Nobody knows how much of the conversation it took in.
             self.thread.native_session_id = None;
         }
-        if let Err(err) = self.pick_agent(to, None, None) {
+        if let Err(err) = self.pick_agent(left.agent, None, None) {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "give the thread back");
             return false;
         }
@@ -756,7 +748,7 @@ impl ThreadActor {
     }
 
     /// Not activity: `updated_at_ms` stays, and with it the sidebar's order.
-    fn save_quietly(&self) -> CoreResult<()> {
+    pub(super) fn save_quietly(&self) -> CoreResult<()> {
         let thread = self.thread.clone();
         self.core
             .commit(vec![loft_protocol::Event::ThreadUpdated { thread }])
