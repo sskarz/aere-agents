@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use aere_secure::{Gate, Identity, Next, Now, Pairing, clean_kind, clean_route, sign_of};
+use aere_secure::{
+    DeviceStep, Gate, Identity, Next, Now, Pairing, clean_kind, clean_route, sign_of,
+};
 use aere_wire::{About, Refusal, Request, Route};
 use loft_protocol::{DoorConnecting, DoorMachine, DoorMachineState};
 use serde::{Deserialize, Serialize};
@@ -59,6 +61,10 @@ pub(crate) enum Do {
     Welcome {
         conn: u64,
         peer: String,
+    },
+    /// The machine that is being connected proved that it is there.
+    IsAt {
+        there: SocketAddr,
     },
     /// After what was sent.
     End {
@@ -518,12 +524,13 @@ impl Others {
                 new.one = Some(one);
                 return;
             }
-            // It may be busy with this one: both pressed Connect.
+            // It is busy with this one: both pressed Connect.
             let is_busy = &State::Trouble(Trouble::Refused(Refusal::TryLater));
+            let is_busy_with_this = one.link.state() == is_busy && gate.is_asked_by_it();
             if let State::Trouble(
                 why @ (Trouble::OtherMachine | Trouble::Unreachable | Trouble::Refused(_)),
             ) = one.link.state()
-                && one.link.state() != is_busy
+                && !is_busy_with_this
                 && !one.link.is_it()
                 && gate.pairing() == &Pairing::Reaching
                 && new.passed_over.len() < MAX_PASSED_OVER
@@ -532,7 +539,11 @@ impl Others {
                 // Anybody on the network can say that it is that machine. The right one may be at another address, and nobody proves
                 // whose refusal it is.
                 new.passed_over.push(at);
-                if !new.missed.as_ref().is_some_and(is_refusal) || is_refusal(why) {
+                if new
+                    .missed
+                    .as_ref()
+                    .is_none_or(|old| weight(old) <= weight(why))
+                {
                     new.missed = Some(why.clone());
                 }
                 for act in acts {
@@ -544,7 +555,13 @@ impl Others {
             for act in acts {
                 match act {
                     Act::Dial => self.dial(&mut one, there.clone()),
-                    Act::Reached(step) => nexts.push(gate.reached(line, &step, now)),
+                    Act::Reached(step) => {
+                        let at = self.new.as_ref().and_then(|new| new.at);
+                        if let (DeviceStep::Send(_), Some(there)) = (&step, at) {
+                            self.out.push(Do::IsAt { there });
+                        }
+                        nexts.push(gate.reached(line, &step, now));
+                    }
                     Act::IsThere(is) => nexts.push(gate.is_there(line, is, now)),
                     Act::IsAt(about) => {
                         if let (Some(new), Some(route)) = (&mut self.new, about.route) {
@@ -743,9 +760,13 @@ impl Others {
     }
 }
 
-/// It says more than that something else is there.
-fn is_refusal(why: &Trouble) -> bool {
-    matches!(why, Trouble::Refused(why) if *why != Refusal::WrongProof)
+/// How much it says about the machine that was looked for. Any refusal is more than that something else is there.
+fn weight(why: &Trouble) -> u8 {
+    match why {
+        _ if is_about_version(why) => 2,
+        Trouble::Refused(why) if *why != Refusal::WrongProof => 1,
+        _ => 0,
+    }
 }
 
 fn is_about_version(why: &Trouble) -> bool {
