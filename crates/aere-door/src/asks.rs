@@ -425,8 +425,12 @@ impl Waiting {
                     }
                     // The app has no button for it either.
                     let allows = options[at].kind.starts_with("allow");
-                    if is_phone && allows && self.ask(item).tool.is_cut == Some(true) {
-                        return Err(NOT_ALL_SEEN.into());
+                    if is_phone && allows {
+                        let mut shown = self.ask(item);
+                        shown.fit();
+                        if shown.tool.is_cut == Some(true) {
+                            return Err(NOT_ALL_SEEN.into());
+                        }
                     }
                     return Ok(Some(self.respond(self.request.options[at], None)));
                 }
@@ -714,6 +718,13 @@ mod tests {
         assert_eq!(answer(&cut, allow, true, None), refused);
         assert!(answer(&cut, deny, true, None).is_ok());
         assert!(answer(&cut, allow, false, None).is_ok());
+        // Too long to be sent.
+        let long: Vec<_> = (0..999)
+            .map(|_| json!(["a", "x".repeat(1_900), true]))
+            .collect();
+        let long = json!({ "project_files": long });
+        let long = request("r", RequestKind::ToolApproval, long);
+        assert_eq!(answer(&long, allow, true, None), refused);
         // What it changes may stand only in the chat's step.
         let edit = json!({ "tool": "Edit", "input": {} });
         let edit = request("r", RequestKind::FileChangeApproval, edit);

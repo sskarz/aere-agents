@@ -73,34 +73,30 @@ pub fn folders_up(cwd: &Path) -> Vec<PathBuf> {
 /// program elsewhere; none at all in most repositories, and in submodules.
 /// An error when there may be one that can't be told.
 fn main_checkouts(root: &Path) -> Result<Vec<PathBuf>, Unclear> {
-    // Agents pass over what stands around a path, git doesn't.
     let line = |file: &Path| match read(file) {
-        Some(Ok(text)) => {
-            let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-            Ok(Some(text.to_owned()))
-        }
+        Some(Ok(text)) => Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned())),
         Some(Err(_)) => Err(Unclear),
         None => Ok(None),
     };
     let path = |from: &Path, to: &str| {
+        // Git never writes these, and each agent takes other ones off.
+        let odd = |c: char| c.is_whitespace() || "\u{feff}\u{200b}".contains(c);
+        let is_plain = !to.is_empty() && !to.contains(char::is_control);
+        let is_plain = is_plain && !to.starts_with(odd) && !to.ends_with(odd);
         let path = from.join(to);
-        let is_plain = !to.contains(char::is_control) && !is_on_another_computer(&path, root);
-        is_plain.then_some(path).ok_or(Unclear)
+        let is_near = !is_on_another_computer(&path, root);
+        (is_plain && is_near).then_some(path).ok_or(Unclear)
     };
     let Some(git) = line(&root.join(".git"))? else {
         return Ok(Vec::new());
     };
-    let Some(to) = git.strip_prefix("gitdir:") else {
+    let Some(to) = git.strip_prefix("gitdir: ") else {
         let may_be = git.to_ascii_lowercase().contains("gitdir");
         return if may_be { Err(Unclear) } else { Ok(Vec::new()) };
     };
     let real = loft_config::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let own = path(root, to.trim_start())?;
-    let own = [
-        without_dots(&own),
-        without_dots(&real.join(to.trim_start())),
-        own,
-    ];
+    let own = path(root, to)?;
+    let own = [without_dots(&own), without_dots(&real.join(to)), own];
     let mut mains = Vec::new();
     for own in &own {
         let Some(to) = line(&own.join("commondir"))? else {
@@ -109,13 +105,16 @@ fn main_checkouts(root: &Path) -> Result<Vec<PathBuf>, Unclear> {
         let shared = path(own, &to)?;
         let followed = loft_config::canonicalize(&shared).ok();
         for shared in followed.into_iter().chain([without_dots(&shared)]) {
-            let Some(main) = shared.parent() else {
-                continue;
-            };
-            // Said by its real name, so that one is there once.
-            let main = loft_config::canonicalize(main).unwrap_or_else(|_| main.to_path_buf());
-            if main != real && !mains.contains(&main) {
-                mains.push(main);
+            // One with another name, as of a bare repository, Claude Code
+            // takes for the checkout itself.
+            let itself = shared.file_name().is_none_or(|name| name != ".git");
+            let itself = itself.then_some(&*shared);
+            for main in shared.parent().into_iter().chain(itself) {
+                // By its real name, so that one is there once.
+                let main = loft_config::canonicalize(main).unwrap_or_else(|_| main.to_path_buf());
+                if main != real && !mains.contains(&main) {
+                    mains.push(main);
+                }
             }
         }
     }
@@ -145,15 +144,16 @@ fn without_dots(path: &Path) -> PathBuf {
 /// Only to look there would sign in to a computer that a file names, on
 /// Windows. The one the project itself is on is fine.
 fn is_on_another_computer(path: &Path, root: &Path) -> bool {
-    let drive = |path: &Path| match path.components().next() {
-        Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_ascii_lowercase()),
+    let computer = |path: &Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            Prefix::UNC(name, _) | Prefix::VerbatimUNC(name, _) => Some(name.to_ascii_lowercase()),
+            _ => Some(prefix.as_os_str().to_ascii_lowercase()),
+        },
         _ => None,
     };
-    let local = |prefix: Prefix<'_>| matches!(prefix, Prefix::Disk(_) | Prefix::VerbatimDisk(_));
-    match path.components().next() {
-        Some(Component::Prefix(prefix)) => !local(prefix.kind()) && drive(path) != drive(root),
-        _ => false,
-    }
+    let its = computer(path);
+    its.is_some() && its != computer(root)
 }
 
 /// `path` as the person knows it, from `cwd`.
@@ -1051,36 +1051,66 @@ mod tests {
     }
 
     #[test]
-    fn a_main_checkout_said_in_an_odd_way_is_found_too() {
+    fn a_main_checkout_said_in_an_odd_way_is_asked_about() {
         let temp = tempfile::tempdir().unwrap();
         let dir = loft_config::canonicalize(temp.path()).unwrap();
         let (main, linked) = worktree(&dir);
         let own = main.join(".git/worktrees/linked");
-        let from = || Finder::new(&linked).in_main_checkout();
-        for (before, after) in [("\n ", ""), ("\u{feff}", " \r\n\n"), ("", "\u{feff}")] {
-            let line = format!("{before}gitdir:\t{}{after}", own.display());
-            std::fs::write(linked.join(".git"), line).unwrap();
-            std::fs::write(own.join("commondir"), format!("{before}../..{after}")).unwrap();
-            assert_eq!(from(), std::slice::from_ref(&main), "{before:?} {after:?}");
+        for end in ["", "\n", "\r\n\n"] {
+            std::fs::write(
+                linked.join(".git"),
+                format!("gitdir: {}{end}", own.display()),
+            )
+            .unwrap();
+            std::fs::write(own.join("commondir"), format!("../..{end}")).unwrap();
+            let folders = Finder::new(&linked).in_main_checkout();
+            assert_eq!(folders, std::slice::from_ref(&main), "{end:?}");
         }
-        // Where it goes on somewhere we don't follow, that is said.
+        // Agents differ in what they make of anything else: that is said.
         let line = format!("gitdir: {}", own.display());
-        for (git, common) in [
+        let odd = ["\u{85}", "\u{feff}", "\u{3000}", " ", "\0", "\nx"].map(|end| {
+            let git = (format!("{line}{end}"), "../..".to_owned());
+            [git, (line.clone(), format!("../..{end}"))]
+        });
+        let more = [
             (format!("x\n{line}"), "../.."),
+            (format!("\u{feff}{line}"), "../.."),
             (line.replace("gitdir", "GitDir"), "../.."),
-            (format!("{line}\nx"), "../.."),
-            (format!("{line}\0"), "../.."),
-            (line.clone(), "..\n/.."),
-            (line.clone(), "../..\0"),
-        ] {
+            (line.replace(": ", ":"), "../.."),
+            (line.replace(": ", ":  "), "../.."),
+            (line.clone(), ""),
+            (line.clone(), "\u{feff}../.."),
+        ];
+        let more = more.map(|(git, common)| (git, common.to_owned()));
+        for (git, common) in odd.into_iter().flatten().chain(more) {
             std::fs::write(linked.join(".git"), &git).unwrap();
-            std::fs::write(own.join("commondir"), common).unwrap();
+            std::fs::write(own.join("commondir"), &common).unwrap();
             let mut finder = Finder::new(&linked);
             assert!(finder.in_main_checkout().is_empty());
             let found = finder.found();
             assert_eq!(found.len(), 1, "{git:?} {common:?}");
             assert_eq!((&*found[0].file, &found[0].whole), (".git", &None));
         }
+    }
+
+    #[test]
+    fn a_shared_folder_with_another_name_counts_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(temp.path()).unwrap();
+        let from = |shared: &Path, linked: &Path| {
+            let own = shared.join("worktrees/linked");
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::create_dir_all(linked).unwrap();
+            std::fs::write(own.join("commondir"), "../..\n").unwrap();
+            let line = format!("gitdir: {}\n", own.display());
+            std::fs::write(linked.join(".git"), line).unwrap();
+            Finder::new(linked).in_main_checkout()
+        };
+        let (bare, linked) = (dir.join("a.git"), dir.join("linked"));
+        assert_eq!(from(&bare, &linked), [dir.clone(), bare]);
+        // Inside the project.
+        let tools = linked.join("tools");
+        assert_eq!(from(&tools, &linked), std::slice::from_ref(&tools));
     }
 
     #[cfg(unix)]
@@ -1095,7 +1125,7 @@ mod tests {
         std::fs::rename(&own, &far).unwrap();
         std::os::unix::fs::symlink(&far, &own).unwrap();
         let folders = Finder::new(&linked).in_main_checkout();
-        assert_eq!(folders, [dir.clone(), main]);
+        assert_eq!(folders, [dir.clone(), dir.join("other"), main]);
     }
 
     #[cfg(windows)]
@@ -1106,8 +1136,13 @@ mod tests {
         assert!(another(r"\\far\share\x", r"C:\a"));
         assert!(another("//far/share/x", r"C:\a"));
         assert!(another(r"\\?\UNC\far\share\x", r"C:\a"));
-        assert!(another(r"\\far\share\x", r"\\near\share\a"));
-        assert!(!another(r"\\near\share\x", r"\\near\share\a"));
+        let near = r"\\near\share\a";
+        assert!(another(r"\\far\share\x", near));
+        // Git writes them the second way.
+        for same in [r"\\Near\share\x", "//near/share/x", r"\\?\UNC\near\share\x"] {
+            assert!(!another(same, near), "{same}");
+            assert!(!another(near, same), "{same}");
+        }
         assert!(!another(r"D:\x", r"C:\a"));
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(temp.path().join(".git"), "gitdir: //far.invalid/share/x").unwrap();
