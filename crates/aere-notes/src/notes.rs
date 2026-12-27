@@ -683,7 +683,7 @@ impl Notes {
         let stem = if is_name { words } else { "note" };
         free_file(listing, stem, |file| {
             // Nor is that of a deleted note: its versions would pass for the rule's.
-            let is_new = self.folder.versions(file).is_ok_and(|all| all.is_empty());
+            let is_new = self.folder.was_there(file).is_ok_and(|was| !was);
             is_new && lines_with(&index, file).is_empty()
         })
     }

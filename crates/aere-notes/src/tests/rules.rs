@@ -1082,4 +1082,16 @@ fn a_rules_file_has_all_its_words_or_none() {
     lab.notes.delete("note-2.md", &person, lab.now()).unwrap();
     assert_eq!(make("Keep the limit at -1 always"), "note-5.md");
     assert_eq!(lab.notes.gone(9).unwrap()[0].0, "note-2.md");
+    // However its name was written.
+    lab.create("Note-6.md", &note("Beta", "Second", ""))
+        .unwrap();
+    lab.notes.delete("Note-6.md", &person, lab.now()).unwrap();
+    assert_eq!(make("Never above 1.5 GB of memory"), "note-7.md");
+    assert!(
+        lab.notes
+            .gone(9)
+            .unwrap()
+            .iter()
+            .any(|(file, _)| file == "Note-6.md")
+    );
 }

@@ -626,6 +626,7 @@ impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.begin_choosing_again();
         // The first command may be what ends the wait.
         self.free_the_line();
         loop {
@@ -843,11 +844,12 @@ impl ThreadActor {
                 if by_person {
                     self.person_goes_on();
                 }
-                // One that comes by itself would fail at the limit.
-                let sent = if !by_person && self.goes_on_first() {
-                    let why = match self.thread.limit {
+                // One that comes by itself would fail at the limit, or be sent
+                // before what was cut off.
+                let sent = if !by_person && (self.goes_on_first() || self.is_changing()) {
+                    let why = match self.thread.limit.filter(|limit| limit.resume) {
                         Some(_) => "its chat waits for a usage limit to reset",
-                        None => "its chat first goes on with what was cut off",
+                        None => "another agent is about to go on in its chat",
                     };
                     Err(ErrorBody::new(ErrorCode::Conflict, why))
                 } else {
@@ -1633,9 +1635,9 @@ impl ThreadActor {
     /// another agent. Whether one was about to.
     fn nothing_goes_on(&mut self) -> CoreResult<bool> {
         let was_changing = self.stop_changing();
-        if was_changing {
-            self.core.line_stopped(&self.thread.id);
-        }
+        self.look.choosing = None;
+        // What agents wrote waits for the person now, or for the next that comes.
+        self.line_waits = false;
         if self.starts_again() {
             self.look_is_moot();
             self.send_next = false;
@@ -1650,6 +1652,9 @@ impl ThreadActor {
             }
             (self.reset_waits, self.reset_again) = (false, None);
             self.core.limit_changed(&self.thread.id, None);
+        }
+        if was_changing || was_waiting {
+            self.core.line_stopped(&self.thread.id);
         }
         Ok(was_changing || was_waiting)
     }
@@ -1910,7 +1915,7 @@ impl ThreadActor {
         self.carries_on = false;
         // What else is in line needn't wait for this one.
         self.look_is_moot();
-        self.look.choosing = false;
+        self.look.choosing = None;
         Ok(())
     }
 
@@ -2511,7 +2516,7 @@ impl ThreadActor {
         self.carries_on = false;
         self.needs_mode = false;
         self.look_is_moot();
-        self.look.choosing = false;
+        self.look.choosing = None;
         if is_new {
             self.generate_title(&text, &attachments);
         }
@@ -3986,7 +3991,7 @@ impl ThreadActor {
                     return Ok(());
                 }
                 self.look_is_moot();
-                self.look.choosing = false;
+                self.look.choosing = None;
                 self.carries_on = false;
                 self.thread.left = None;
                 let now = now_ms();

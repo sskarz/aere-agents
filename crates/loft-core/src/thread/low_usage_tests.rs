@@ -2874,6 +2874,39 @@ async fn an_agents_message_goes_when_nobody_waits_for_the_reset_any_more() {
     assert!(d.sent().pop().unwrap().ends_with("two"));
 }
 
+/// Who closes the window while they choose never says that they are done.
+#[tokio::test]
+async fn nobody_is_waited_for_for_ever_to_choose_an_agent() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    let by = d.thread();
+    d.told("two", &by).await.unwrap();
+    d.turns(2).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+}
+
+/// A picked agent that can't start leaves nothing waiting for it to go on.
+#[tokio::test]
+async fn a_picked_agent_that_cannot_start_holds_nothing() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.fails(CODEX, Some(Fails::ToStart));
+    d.pick(CODEX).await;
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.picked(CODEX).await;
+    d.until(|_, _| !d.core.is_busy()).await;
+    d.fails(CODEX, None);
+    d.core.begin_waiting(&d.thread).await.unwrap();
+    d.turns(2).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+}
+
 /// The limit has reset, but going on didn't work yet: it still comes first.
 #[tokio::test]
 async fn nothing_comes_before_a_going_on_that_is_tried_again() {
@@ -2932,6 +2965,28 @@ async fn nothing_comes_before_what_a_picked_agent_goes_on_with() {
             "{sent:?}"
         );
     }
+
+    // The engine is ended while they choose.
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let mut d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.core.shutdown().await;
+    d.restart();
+    d.sent();
+    d.core.begin_waiting(&d.thread).await.unwrap();
+    // Nor does an automation's go.
+    let scheduled = Outgoing::typed("three".into(), vec![]);
+    let sent = d.core.send_in(&d.thread, scheduled, crate::Way::Scheduled);
+    assert_eq!(sent.await.unwrap_err().code, ErrorCode::Conflict);
+    d.turns(1).await;
+    d.picked(CODEX).await;
+    d.turns(3).await;
+    let sent = d.sent();
+    assert!(sent[0].ends_with(GOES_ON) && sent[1].ends_with("two"));
 
     // A command is for the old one alone: nothing goes on, and nothing waits.
     let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
@@ -3413,6 +3468,43 @@ async fn a_stop_holds_or_fails() {
     d.stop().await;
     assert_eq!(d.thread().limit, None);
     d.turns(1).await;
+}
+
+/// It holds for what agents wrote, too: until the next that one writes, and a
+/// coordinator goes on only when the person writes.
+#[tokio::test]
+async fn a_stop_holds_for_what_waits_in_line() {
+    for is_coordinator in [false, true] {
+        let agents = [(CLAUDE, Some(1.0))];
+        let mut d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+            c.threads.resume_at_reset = true;
+        })
+        .await;
+        if is_coordinator {
+            let project = d.thread().project_id;
+            d.thread = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE)
+                .await
+                .id;
+        }
+        d.waits_to_go_on().await;
+        d.life().ends_after(usize::MAX);
+        d.sent();
+        let by = d.thread();
+        assert!(d.told("two", &by).await.unwrap());
+        d.stop().await;
+        d.core.plan_use.set_reset_time(true);
+        d.is_through().await;
+        d.is_through().await;
+        d.turns(1).await;
+        assert_eq!(d.queue(), [("two".to_owned(), false)]);
+        assert!(d.told("three", &by).await.unwrap());
+        if is_coordinator {
+            d.is_through().await;
+            d.turns(1).await;
+        } else {
+            d.turns(3).await;
+        }
+    }
 }
 
 /// What comes after a message that waits for the person needn't wait.

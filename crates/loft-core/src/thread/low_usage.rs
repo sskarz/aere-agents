@@ -42,6 +42,9 @@ use loft_store::now_ms;
 const NEAR: f64 = 80.0;
 /// How often agents take over from each other with no word from the person.
 pub(super) const MAX_IN_A_ROW: u8 = 3;
+/// So many times [`Core::soon`], five minutes, what comes by itself waits for
+/// the person to be done choosing an agent.
+const CHOOSING: u32 = 150;
 /// The longest line of [`told`].
 const MAX_LINE: usize = 240;
 
@@ -85,8 +88,9 @@ pub(super) struct Look {
     /// Look again once nothing of the old agent's is in the way.
     again: bool,
     /// The person picked an agent for a turn that was cut off, and hasn't said
-    /// yet that it goes on: they are still choosing.
-    pub(super) choosing: bool,
+    /// yet that it goes on: they are still choosing, until then at the latest.
+    /// Whoever closes the window doesn't say it.
+    pub(super) choosing: Option<tokio::time::Instant>,
     in_a_row: u8,
 }
 
@@ -300,7 +304,7 @@ impl ThreadActor {
         })?;
         self.carries_on = false;
         self.look.in_a_row = 0;
-        self.look.choosing = self.core.was_cut_off(&self.thread)?;
+        self.begin_choosing()?;
         // To one that is nearly out: they stay with it.
         let model = self.thread.model.as_deref();
         let limit = self.core.plan_use.fullest(&self.thread.harness, model);
@@ -322,7 +326,7 @@ impl ThreadActor {
     /// it goes on at once if the one before was cut off, by a limit, a
     /// mistake or a stop. Else it waits for the next message.
     fn go_on_if_cut_off(&mut self) -> CoreResult<Response> {
-        self.look.choosing = false;
+        self.look.choosing = None;
         if !self.carries_on && self.in_the_way().is_none() && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
         }
@@ -412,7 +416,30 @@ impl ThreadActor {
     /// agent that the person is choosing.
     pub(super) fn goes_on_first(&self) -> bool {
         let at_reset = self.thread.limit.is_some_and(|limit| limit.resume);
-        self.turn.is_none() && (at_reset || self.look.choosing)
+        let is_choosing =
+            (self.look.choosing).is_some_and(|until| tokio::time::Instant::now() < until);
+        self.turn.is_none() && (at_reset || is_choosing)
+    }
+
+    fn begin_choosing(&mut self) -> CoreResult<()> {
+        self.look.choosing = None;
+        if self.core.was_cut_off(&self.thread)? {
+            let most = self.core.soon() * CHOOSING;
+            self.look.choosing = Some(tokio::time::Instant::now() + most);
+            // Whatever comes, it is looked at again.
+            self.tell_later(most, ThreadCmd::WriteEnd);
+        }
+        Ok(())
+    }
+
+    /// The engine was ended while they chose.
+    pub(super) fn begin_choosing_again(&mut self) {
+        let was_picked = |left: &LeftAgent| left.stage == LeftStage::Picked;
+        if self.thread.left.as_deref().is_some_and(was_picked)
+            && let Err(err) = self.begin_choosing()
+        {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "look what was cut off");
+        }
     }
 
     /// A turn ended as `status`: see whether the agent is nearly out.
@@ -740,7 +767,10 @@ impl ThreadActor {
             if let Err(err) = told {
                 tracing::error!(thread = %self.thread.id, err = %err.message, "save a notice");
             }
-            self.give_back();
+            if !self.give_back() {
+                // It keeps the chat, and nothing waits for it to go on.
+                self.look_is_moot();
+            }
         }
     }
 

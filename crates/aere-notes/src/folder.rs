@@ -368,6 +368,19 @@ impl Folder {
         Ok(versions_in(&self.history(file))?)
     }
 
+    /// Whether earlier versions are kept of `file`, in whatever spelling.
+    pub(crate) fn was_there(&self, file: &str) -> Result<bool, Refusal> {
+        let all = self.own().join("history");
+        for folder in [&self.0, &self.own(), &all] {
+            if !file::folder_is_there(folder)? {
+                return Ok(false);
+            }
+        }
+        let file = file.to_lowercase();
+        let kept = file::list(&all)?;
+        Ok(kept.iter().any(|(name, _)| name.to_lowercase() == file))
+    }
+
     /// Of files that aren't there any more, the last version of each. The last to go comes first.
     pub fn gone(&self, most: usize) -> Result<Vec<(String, Version)>, Refusal> {
         let all = self.own().join("history");
