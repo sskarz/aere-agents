@@ -152,6 +152,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
 | `project_icon` | no | yes | |
+| `project_context` | no | yes | An agent was given what is on when it started |
+| `change_project_context` | no | limits | Folders and skills only from where projects are kept |
 | `list_notes` | no | yes | An agent has its `memory` tool |
 | `read_note` | no | yes | |
 | `save_note` | no | yes | As the person's |

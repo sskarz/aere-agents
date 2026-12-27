@@ -1191,6 +1191,17 @@ pub enum Request {
         file: String,
         version: String,
     },
+    /// What the person gave a project for its agents
+    /// (`Response::ProjectContext`).
+    ProjectContext {
+        project_id: ProjectId,
+    },
+    /// The person changes that. Agents have it from their next start on
+    /// (`Response::ProjectContext`).
+    ChangeProjectContext {
+        project_id: ProjectId,
+        change: ContextChange,
+    },
     /// What a project's agents made, the newest change first; of the "Chats"
     /// project, what those chats made (`Response::Artifacts`).
     ListArtifacts {
@@ -1651,6 +1662,9 @@ pub enum Response {
     BrowserApp {
         app: BrowserApp,
     },
+    ProjectContext {
+        context: ProjectContext,
+    },
     Notes {
         notes: NotesOverview,
     },
@@ -1892,6 +1906,10 @@ pub enum Event {
     NotesChanged {
         project_id: ProjectId,
     },
+    /// The person changed what they gave this project for its agents.
+    ProjectContextChanged {
+        project_id: ProjectId,
+    },
     /// An artifact of this project, or a comment on one, was made, changed or
     /// deleted.
     ArtifactsChanged {
@@ -1914,6 +1932,7 @@ impl Event {
             | Event::AutomationUpdated { .. }
             | Event::AutomationDeleted { .. }
             | Event::NotesChanged { .. }
+            | Event::ProjectContextChanged { .. }
             | Event::ArtifactsChanged { .. } => None,
             Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => Some(&turn.thread_id),
@@ -1940,6 +1959,7 @@ impl Event {
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
                 | Event::NotesChanged { .. }
+                | Event::ProjectContextChanged { .. }
                 | Event::ArtifactsChanged { .. }
         )
     }

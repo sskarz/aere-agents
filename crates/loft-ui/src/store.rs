@@ -810,6 +810,8 @@ pub enum StoreEvent {
     },
     /// A note of the project was saved or deleted.
     NotesChanged { project_id: ProjectId },
+    /// What the person gave the project for its agents.
+    ProjectContextChanged { project_id: ProjectId },
     /// An artifact of the project, or a comment on one, was made, changed or
     /// deleted. `open_in`: its agent would like it open beside this chat.
     ArtifactsChanged {
@@ -2177,6 +2179,11 @@ impl AppStore {
                         Event::NotesChanged { project_id } => cx.emit(StoreEvent::NotesChanged {
                             project_id: project_id.clone(),
                         }),
+                        Event::ProjectContextChanged { project_id } => {
+                            cx.emit(StoreEvent::ProjectContextChanged {
+                                project_id: project_id.clone(),
+                            })
+                        }
                         Event::ArtifactsChanged {
                             project_id,
                             artifact_id,

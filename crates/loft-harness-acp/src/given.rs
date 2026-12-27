@@ -1,0 +1,126 @@
+// Changed for Aere Agents: new here.
+//! What the person gave a project, as agents that speak ACP take it.
+//! OpenCode reads it from its inline settings; Antigravity and whoever says
+//! it works in more than one folder are told as the conversation opens.
+//! Checked with OpenCode 1.19.6 and 2.6.7.
+
+use loft_harness::Given;
+use serde_json::{Map, Value, json};
+use std::path::Path;
+
+/// Settings as JSON, which OpenCode adds to those of its files.
+pub const OPENCODE_CONFIG: &str = "OPENCODE_CONFIG_CONTENT";
+
+/// The project's words and skills, and `rules` about folders (added to those
+/// they are given), beside what `theirs` (the variable as the person has it)
+/// says. `None`: it isn't plain JSON, or says something else there than
+/// expected, so it stays as it is.
+///
+/// Written as version 1 has it, which version 2 takes too. But where theirs
+/// is as version 2 has it, so is ours.
+pub fn opencode_config(
+    given: &Given,
+    rules: impl FnOnce(&str) -> String,
+    theirs: Option<&str>,
+) -> Option<String> {
+    let theirs = theirs.map(str::trim).filter(|t| !t.is_empty());
+    let mut config: Map<String, Value> = match theirs {
+        Some(theirs) => serde_json::from_str(theirs).ok()?,
+        None => Map::new(),
+    };
+    let add = |to: &mut Map<String, Value>, key: &str, path: &Path| {
+        let list = to.entry(key).or_insert_with(|| json!([]));
+        list.as_array_mut()?.push(json!(path));
+        Some(())
+    };
+    if let Some(file) = given.instructions.as_ref().and_then(|i| i.file.as_ref()) {
+        add(&mut config, "instructions", file)?;
+    }
+    if let Some(skills) = &given.skills {
+        match config.entry("skills").or_insert_with(|| json!({})) {
+            // As version 2 writes it.
+            Value::Array(list) => list.push(json!(skills.folder)),
+            Value::Object(skill_settings) => add(skill_settings, "paths", &skills.folder)?,
+            _ => return None,
+        }
+    }
+    if let Some(list) = config.get_mut("permissions") {
+        let rules: Map<String, Value> = serde_json::from_str(&rules("")).ok()?;
+        let list = list.as_array_mut()?;
+        for (action, rules) in &rules {
+            for (resource, effect) in rules.as_object().into_iter().flatten() {
+                list.push(json!({ "action": action, "resource": resource, "effect": effect }));
+            }
+        }
+    } else {
+        let theirs = config.get("permission").map(Value::to_string);
+        let rules = serde_json::from_str(&rules(&theirs.unwrap_or_default())).ok()?;
+        config.insert("permission".into(), rules);
+    }
+    Some(Value::Object(config).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loft_harness::given::{Instructions, Skills};
+
+    fn added(theirs: Option<&str>) -> Option<Value> {
+        let given = Given {
+            instructions: Some(Instructions {
+                text: "Use tabs.".into(),
+                file: Some("/x/i.md".into()),
+            }),
+            folders: vec![],
+            skills: Some(Skills {
+                root: "/x/s".into(),
+                folder: "/x/s/.agents/skills".into(),
+            }),
+        };
+        let rules = |theirs: &str| match theirs {
+            "" => r#"{"read*":{"/a":"deny"}}"#.to_owned(),
+            theirs => format!(r#"{{"was":{theirs},"read*":{{"/a":"deny"}}}}"#),
+        };
+        let config = opencode_config(&given, rules, theirs)?;
+        Some(serde_json::from_str(&config).unwrap())
+    }
+
+    #[test]
+    fn opencode_gets_it_beside_what_the_person_has() {
+        let rule = json!({ "/a": "deny" });
+        let ours = json!({ "instructions": ["/x/i.md"],
+            "skills": { "paths": ["/x/s/.agents/skills"] }, "permission": { "read*": rule } });
+        assert_eq!(added(None), Some(ours.clone()));
+        assert_eq!(added(Some(" ")), Some(ours));
+        let theirs = r#"{ "model": "m", "instructions": ["a.md"], "skills": { "urls": ["u"], "paths": ["p"] } }"#;
+        assert_eq!(
+            added(Some(theirs)),
+            Some(json!({ "model": "m", "instructions": ["a.md", "/x/i.md"],
+                "skills": { "urls": ["u"], "paths": ["p", "/x/s/.agents/skills"] },
+                "permission": { "read*": rule } }))
+        );
+        assert_eq!(
+            added(Some(r#"{ "permission": "ask" }"#)).unwrap()["permission"],
+            json!({ "was": "ask", "read*": rule })
+        );
+        assert_eq!(
+            added(Some(r#"{ "permissions": [1] }"#)).unwrap()["permissions"],
+            json!([1, { "action": "read*", "resource": "/a", "effect": "deny" }])
+        );
+        assert_eq!(
+            added(Some(r#"{ "skills": ["p"] }"#)).unwrap()["skills"],
+            json!(["p", "/x/s/.agents/skills"])
+        );
+        // Theirs stays whole when it can't be added to.
+        for theirs in [
+            "{ // mine\n}",
+            "[]",
+            r#"{ "instructions": "a.md" }"#,
+            r#"{ "skills": true }"#,
+            r#"{ "permissions": "ask" }"#,
+            r#"{ "skills": { "paths": "p" } }"#,
+        ] {
+            assert_eq!(added(Some(theirs)), None, "{theirs}");
+        }
+    }
+}

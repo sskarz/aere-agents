@@ -1171,7 +1171,9 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
             )?;
         }
         // They are files (`aere-notes`): windows are told, nothing else.
-        Event::NotesChanged { .. } | Event::ArtifactsChanged { .. } => {}
+        Event::NotesChanged { .. }
+        | Event::ProjectContextChanged { .. }
+        | Event::ArtifactsChanged { .. } => {}
     }
     Ok(())
 }

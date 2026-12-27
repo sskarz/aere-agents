@@ -204,6 +204,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-kit"
+version = "0.0.0"
+dependencies = [
+ "loft-config",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "aere-limits"
 version = "0.0.0"
 dependencies = [
@@ -5467,6 +5479,7 @@ dependencies = [
  "aere-artifacts",
  "aere-chrome",
  "aere-inbox",
+ "aere-kit",
  "aere-limits",
  "aere-notes",
  "aere-programs",

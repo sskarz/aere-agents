@@ -11,6 +11,7 @@ mod low_usage_tests;
 
 use crate::agent_limits::{has_more, writer};
 use crate::forks::harness_display;
+use crate::project_context::Gives;
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
 use loft_harness::modes::Picked;
@@ -21,9 +22,9 @@ use loft_harness::{
 use loft_protocol::{
     AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
     HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LeftAgent,
-    LeftStage, LimitStop, MessageFrom, PermissionMode, QueuedMessage, RequestId, RequestKind,
-    RequestStatus, Response, RuntimeRequest, StartedBy, Thread, ThreadRole, ThreadStatus, Turn,
-    TurnId, TurnStatus, Writer,
+    LeftStage, LimitStop, MessageFrom, NoticeLevel, PermissionMode, QueuedMessage, RequestId,
+    RequestKind, RequestStatus, Response, RuntimeRequest, StartedBy, Thread, ThreadRole,
+    ThreadStatus, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -590,9 +591,10 @@ struct ThreadActor {
     setup_asked: Option<(RequestId, String)>,
     /// It runs: the row that says so, the command, and what ends it.
     setup_runs: Option<(ItemId, String, tokio::task::JoinSet<()>)>,
-    /// What the project's own files bring for this agent in this folder, as
-    /// it was found just now ([`Self::find_files`]).
-    files_found: Option<(HarnessId, String, Vec<Brought>)>,
+    /// What the project's own files bring for this agent in this folder, and
+    /// what the person gave the project, as it was found just now
+    /// ([`Self::find_files`]).
+    files_found: Option<(HarnessId, String, Vec<Brought>, Gives)>,
     /// What the project's own files bring for the agent, asked about before
     /// it starts: the request asking, and what was found.
     files_asked: Option<(RequestId, Vec<Brought>)>,
@@ -3743,9 +3745,11 @@ impl ThreadActor {
             return;
         };
         let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
+        let project = self.thread.project_id.clone();
         let find = move || {
             let brought = core.project_files(&*harness, Path::new(&cwd));
-            (harness.id(), cwd, brought)
+            let gives = core.given(&*harness, &project);
+            (harness.id(), cwd, brought, gives)
         };
         self.files_found = tokio::task::spawn_blocking(find).await.ok();
     }
@@ -3766,12 +3770,13 @@ impl ThreadActor {
         let full = self.thread.permission_mode == Some(PermissionMode::FullAccess);
         let id = &self.thread.harness;
         let found = self.files_found.take();
-        let found = found.filter(|(agent, cwd, _)| agent == id && *cwd == self.thread.cwd);
-        let brought = match found {
-            Some((_, _, brought)) => brought,
-            None => self
-                .core
-                .project_files(&*harness, Path::new(&self.thread.cwd)),
+        let found = found.filter(|(agent, cwd, ..)| agent == id && *cwd == self.thread.cwd);
+        let (brought, gives) = match found {
+            Some((_, _, brought, gives)) => (brought, gives),
+            None => (
+                (self.core).project_files(&*harness, Path::new(&self.thread.cwd)),
+                self.core.given(&*harness, &self.thread.project_id),
+            ),
         };
         let answered = self
             .files_answered
@@ -3876,6 +3881,7 @@ impl ThreadActor {
             },
             project_files,
             standing_note,
+            given: gives.given,
             private_dir: opts.paths.as_ref().map(|paths| {
                 // As the computer names it, behind any link on the way.
                 let dir = paths.private_dir();
@@ -3895,6 +3901,13 @@ impl ThreadActor {
         self.agent_there = Some(self.core.agent_came(&self.thread.id));
         self.session_harness = Some(self.thread.harness.clone());
         self.unprompted = begins;
+        // Each start would say it again.
+        for text in gives.notices.into_iter().filter(|_| begins) {
+            self.on_harness_event(HarnessEvent::Notice {
+                level: NoticeLevel::Warning,
+                text,
+            });
+        }
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
             self.thread.native_session_id = Some(id);

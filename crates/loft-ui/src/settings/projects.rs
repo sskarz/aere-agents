@@ -4,6 +4,7 @@
 //! removal).
 
 use super::{Field, SettingsView};
+use crate::project::given::GivenView;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -24,13 +25,15 @@ pub(super) struct ProjectsPage {
     open: Option<ProjectId>,
     /// Its name field.
     name: Option<(ProjectId, Entity<InputState>, Subscription)>,
+    /// What the person gives its agents.
+    given: Option<(ProjectId, Entity<GivenView>)>,
     /// Remove is asking "sure?".
     confirming: bool,
 }
 
 impl SettingsView {
     /// Open a project's page (the sidebar's "Project Settings…").
-    pub(super) fn open_project(&mut self, id: ProjectId) {
+    pub(crate) fn open_project(&mut self, id: ProjectId) {
         self.projects.open = Some(id);
         self.projects.confirming = false;
     }
@@ -198,6 +201,7 @@ impl SettingsView {
             });
             self.projects.name = Some((id.clone(), input, sub));
         }
+        let given = self.given(&id, window, cx);
         let name_input = self.projects.name.as_ref().map(|(_, i, _)| i.clone());
         let (pinned, threads, agents) = {
             let store = self.store.read(cx);
@@ -394,6 +398,7 @@ impl SettingsView {
                         ),
                     ),
             ))
+            .child(given)
             .child(card(
                 "New threads",
                 v_flex()
@@ -420,6 +425,23 @@ impl SettingsView {
                 )),
             ))
             .into_any_element()
+    }
+
+    fn given(
+        &mut self,
+        project: &ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<GivenView> {
+        if let Some((id, view)) = &self.projects.given
+            && id == project
+        {
+            return view.clone();
+        }
+        let store = self.store.clone();
+        let view = cx.new(|cx| GivenView::new(store, project.clone(), window, cx));
+        self.projects.given = Some((project.clone(), view.clone()));
+        view
     }
 
     /// The icon, "Choose file…", and "Reset" once one was chosen.

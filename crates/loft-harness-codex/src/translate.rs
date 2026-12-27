@@ -3,13 +3,16 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
-use loft_harness::{Asked, HandoffContext, HandoffRole, HarnessEvent, ToolResult, says_nothing};
+use loft_harness::{
+    Asked, Given, HandoffContext, HandoffRole, HarnessEvent, ToolResult, given, says_nothing,
+};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
     Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -76,6 +79,10 @@ enum Pending {
     Defaults(Option<Held>),
     /// Letting go of that thread.
     LetGo,
+    /// The project's skills, before the conversation opens.
+    GiveSkills,
+    /// The person's settings, for their own instructions.
+    OwnWords,
     /// The commands Codex left running; an older Codex can't say.
     Terminals,
     /// `/goal`: show the goal that comes back.
@@ -98,6 +105,13 @@ const GOAL_RESUMED: &str = "Goal resumed: Codex picks it back up.";
 /// A request that starts work and waits for something: its kind, method and
 /// params.
 type Held = Box<(Pending, &'static str, Value)>;
+
+#[derive(Debug)]
+enum OwnWords {
+    Read(Option<String>),
+    /// Then nothing is said in their place.
+    Unread,
+}
 
 /// The model, effort and mode (and Codex's own id for it) as picked.
 type Picks = (
@@ -214,9 +228,15 @@ pub struct Translator {
     pub fork_from: Option<String>,
     /// With `fork_from`: the last turn to keep (`lastTurnId`).
     pub fork_at: Option<String>,
-    /// Said next to Codex's own instructions (`developerInstructions`, in
-    /// place of any the user's config has). `None`: nothing is.
+    /// Said next to Codex's own instructions (`developerInstructions`), with
+    /// the project's (`given`) and those of the user's config, whose place
+    /// they take. `None`: nothing is.
     pub standing_note: Option<String>,
+    /// What the person gave the project.
+    pub given: Given,
+    gave_skills: bool,
+    /// `developer_instructions` of the user's config, once they are read.
+    own_words: Option<OwnWords>,
     /// The server answered `initialize` (other requests may go out).
     ready: bool,
     /// Status queries: the parts each wants and those that came so far, and
@@ -740,6 +760,9 @@ impl Translator {
 
     /// Put the picked model and mode into what opens a thread.
     fn choose(&self, params: &mut Value) {
+        if !self.given.folders.is_empty() {
+            params["runtimeWorkspaceRoots"] = json!(self.roots());
+        }
         if let Some(model) = &self.model {
             params["model"] = json!(model);
         }
@@ -765,6 +788,14 @@ impl Translator {
             params["approvalsReviewer"] = own_reviewer(own);
             params["sandbox"] = json!(sandbox);
         }
+    }
+
+    /// The folders it works in.
+    fn roots(&self) -> Vec<&Path> {
+        let folders = self.given.folders.iter().map(PathBuf::as_path);
+        std::iter::once(Path::new(&self.cwd))
+            .chain(folders)
+            .collect()
     }
 
     fn picks(&self) -> Picks {
@@ -905,13 +936,55 @@ impl Translator {
         vec![Out::Send(request)]
     }
 
+    /// What Codex is told before it opens the conversation: one request, and
+    /// the next once that is answered.
+    fn tell_first(&mut self) -> Option<Value> {
+        if let Some(skills) = &self.given.skills
+            && !std::mem::replace(&mut self.gave_skills, true)
+        {
+            // For this process alone, which runs one conversation.
+            let params = json!({ "extraRoots": [skills.folder] });
+            return Some(self.request(Pending::GiveSkills, "skills/extraRoots/set", params));
+        }
+        if self.own_words.is_none()
+            && (self.standing_note.is_some() || self.given.instructions.is_some())
+        {
+            let params = json!({ "cwd": self.cwd });
+            return Some(self.request(Pending::OwnWords, "config/read", params));
+        }
+        None
+    }
+
+    /// The words that take the place of the person's own, with those.
+    fn instructions(&self) -> Option<String> {
+        let Some(OwnWords::Read(own)) = &self.own_words else {
+            return None;
+        };
+        let project = self.given.instructions.as_ref().map(|i| &i.text);
+        let all = [self.standing_note.as_ref(), project, own.as_ref()];
+        let all: Vec<&str> = all.into_iter().flatten().map(String::as_str).collect();
+        Some(all.join("\n\n"))
+    }
+
+    /// Said once in a conversation, as it begins.
+    fn goes_without(&self, what: &str) -> Option<Out> {
+        let text = given::goes_without("Codex", &[what]).filter(|_| self.resume.is_none())?;
+        Some(Out::Event(HarnessEvent::Notice {
+            level: NoticeLevel::Warning,
+            text,
+        }))
+    }
+
     fn open_thread(&mut self) -> Vec<Out> {
+        if let Some(first) = self.tell_first() {
+            return vec![Out::Send(first)];
+        }
         // A conversation may go on by itself (toward a goal) once it is
         // open: Codex's own mode is known before that.
         if (self.resume.is_some() || self.fork_from.is_some()) && self.needs_defaults() {
             return self.ask_defaults(None);
         }
-        let instructions = self.standing_note.clone();
+        let instructions = self.instructions();
         let request = match (self.resume.clone(), self.fork_from.clone()) {
             (Some(id), _) => {
                 let mut params = json!({ "threadId": id });
@@ -1638,6 +1711,32 @@ impl Translator {
                 return out;
             }
             Pending::LetGo => return vec![],
+            Pending::GiveSkills => {
+                let mut out = Vec::new();
+                if v.get("error").is_some() {
+                    out.extend(self.goes_without("skills"));
+                }
+                out.extend(self.open_thread());
+                return out;
+            }
+            Pending::OwnWords => {
+                let mut out = Vec::new();
+                self.own_words = Some(match v.pointer("/result/config") {
+                    Some(config) => {
+                        let own = config["developer_instructions"].as_str();
+                        let own = own.filter(|own| !own.trim().is_empty());
+                        OwnWords::Read(own.map(str::to_owned))
+                    }
+                    None => {
+                        if self.given.instructions.is_some() {
+                            out.extend(self.goes_without("instructions"));
+                        }
+                        OwnWords::Unread
+                    }
+                });
+                out.extend(self.open_thread());
+                return out;
+            }
             Pending::Terminals => {
                 if self.pending.values().any(|p| *p == Pending::Terminals) {
                     return vec![]; // a later answer is on its way
@@ -1802,6 +1901,8 @@ impl Translator {
                 | Pending::Settings(_)
                 | Pending::Defaults(_)
                 | Pending::LetGo
+                | Pending::GiveSkills
+                | Pending::OwnWords
                 | Pending::Terminals
                 | Pending::GoalShow
                 | Pending::GoalSay(_) => vec![],
@@ -1888,6 +1989,8 @@ impl Translator {
             | Pending::Settings(_)
             | Pending::Defaults(_)
             | Pending::LetGo
+            | Pending::GiveSkills
+            | Pending::OwnWords
             | Pending::Terminals
             | Pending::GoalShow
             | Pending::GoalSay(_) => vec![],

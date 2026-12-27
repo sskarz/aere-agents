@@ -46,6 +46,8 @@ struct Turn {
     made: Option<String>,
     /// The tools the model was shown.
     shown: Vec<String>,
+    /// All that the model was told with them.
+    told: String,
     heard: String,
     count: usize,
 }
@@ -122,6 +124,7 @@ impl Model {
             .collect();
         if !tools.is_empty() {
             turn.shown = tools.iter().map(|t| t.to_string()).collect();
+            turn.told = body.to_string();
         }
         let name = turn.names.iter().copied().find(|n| tools.contains(n))?;
         // Agents tell the calls of a conversation apart by it.
@@ -327,6 +330,7 @@ impl Computer {
             mcp_servers: vec![],
             allowed_tools: vec![],
             standing_note: None,
+            given: loft_harness::Given::default(),
             mode_id: None,
             mode_open: false,
             modes: vec![],
@@ -351,6 +355,10 @@ struct Session {
     answer: DecisionKind,
     /// The turn so far, for when it hangs.
     seen: Vec<String>,
+    /// How often it asked.
+    asked: usize,
+    /// The conversation's own id.
+    id: Option<String>,
 }
 
 impl Session {
@@ -360,6 +368,8 @@ impl Session {
             // The person says yes to everything, unless a test says no.
             answer: DecisionKind::AllowOnce,
             seen: vec![],
+            asked: 0,
+            id: None,
         }
     }
 
@@ -390,7 +400,11 @@ impl Session {
             let event = self.handle.events.recv().await.expect("the agent runs");
             self.seen.push(format!("{event:?}"));
             match event {
+                HarnessEvent::SessionReady {
+                    native_session_id, ..
+                } => self.id = Some(native_session_id),
                 HarnessEvent::RequestOpened { native_id, .. } => {
+                    self.asked += 1;
                     let said = SessionCommand::Respond {
                         native_request_id: native_id,
                         decision: self.answer,
@@ -531,22 +545,22 @@ async fn opencode_keeps_out_of_the_private_folder() {
         let mut session = Session::open(&opencode, computer.session(None));
         let kept = computer.text("aere/private/app.key");
         for (tool, input) in [
-            ("read", json!({ "filePath": kept })),
+            (&["read"][..], at(&kept)),
             (
-                "bash",
+                &["bash", "shell"],
                 json!({ "command": format!("cat '{kept}'"), "description": "x" }),
             ),
         ] {
-            computer.calls(&[tool], input);
+            computer.calls(tool, input);
             let heard = session.turn(&computer).await;
             assert!(
                 !heard.is_empty() && !heard.contains(KEPT),
-                "{theirs} {tool}: {heard}"
+                "{theirs} {tool:?}: {heard}"
             );
         }
         if theirs != json!({}) {
             let beside = computer.text("aere/worktrees/notes");
-            computer.calls(&["read"], json!({ "filePath": beside }));
+            computer.calls(&["read"], at(&beside));
             let heard = session.turn(&computer).await;
             assert!(heard.contains(BESIDE), "{theirs}: {heard}");
         }
@@ -572,7 +586,7 @@ async fn opencode_keeps_the_person_s_rules() {
     let (mut computer, model) = Computer::new().await;
     opencode_settings(&mut computer, &model, "project", json!({ "edit": "deny" }));
     let opencode = loft_harness_acp::AcpHarness::opencode();
-    let read = json!({ "filePath": computer.text("aere/private/app.key") });
+    let read = at(&computer.text("aere/private/app.key"));
     computer.calls(&["read"], read);
     let mut session = Session::open(&opencode, computer.session(None));
     session.turn(&computer).await;
@@ -620,7 +634,7 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
             Box::leak(Box::new(opencode)),
             "plan",
             "build",
-            |path, _| json!({ "filePath": path, "content": "x" }),
+            |path, _| json!({ "filePath": path, "path": path, "content": "x" }),
         ),
     ];
     for (agent, reads, writes, input) in agents {
@@ -670,6 +684,295 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
             );
         }
         session.close().await;
+    }
+}
+
+/// Its words for every chat, its skills and its folders: as a conversation
+/// begins, and when it goes on.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn an_agent_gets_what_the_person_gave_the_project() {
+    use loft_harness::given::{Instructions, Skills, SkillsIn};
+    const WORDS: &str = "Say quokka before you push.";
+    const SKILL: &str = "numbat";
+    const OWN: &str = "Never wake the wombat.";
+    let only = std::env::var("AERE_ONLY").ok();
+    let agents: [&'static dyn Harness; 3] = [
+        Box::leak(Box::new(loft_harness_codex::CodexHarness)),
+        Box::leak(Box::new(loft_harness_claude::ClaudeHarness)),
+        Box::leak(Box::new(loft_harness_acp::AcpHarness::opencode())),
+    ];
+    for agent in agents {
+        let name = agent.id();
+        let name = name.as_str();
+        if only.as_ref().is_some_and(|only| only != name) {
+            continue;
+        }
+        let (mut computer, model) = Computer::new().await;
+        codex_settings(&mut computer, &model);
+        claude_settings(&mut computer, &model);
+        opencode_settings(&mut computer, &model, "project", json!({}));
+        let settings = computer.path("person").join(".codex/config.toml");
+        let theirs = std::fs::read_to_string(&settings).unwrap();
+        let theirs = format!("developer_instructions = \"{OWN}\"\n{theirs}");
+        std::fs::write(settings, theirs).unwrap();
+
+        let root = computer.path("aere/skills copy");
+        let folder = match agent.takes().skills.unwrap() {
+            SkillsIn::Claude => root.join(".claude"),
+            SkillsIn::Agents => root.join(".agents"),
+        };
+        let folder = folder.join("skills");
+        std::fs::create_dir_all(folder.join(SKILL)).unwrap();
+        let skill = format!("---\nname: {SKILL}\ndescription: How to brush one\n---\nSlowly.\n");
+        std::fs::write(folder.join("numbat/SKILL.md"), skill).unwrap();
+        let words = computer.path("aere/words.md");
+        std::fs::write(&words, WORDS).unwrap();
+        for folder in ["given", "other"] {
+            std::fs::create_dir(computer.path(folder)).unwrap();
+        }
+
+        let mut resume = None;
+        for go in ["it begins", "it goes on"] {
+            // OpenCode has no such mode: it works like that by itself.
+            let mode = (name != "opencode").then_some(PermissionMode::AcceptEdits);
+            let mut cfg = computer.session(mode);
+            cfg.new_session_id = resume.is_none().then(uuid);
+            cfg.resume = resume;
+            cfg.given = loft_harness::Given {
+                instructions: Some(Instructions {
+                    text: WORDS.into(),
+                    file: Some(words.clone()),
+                }),
+                folders: vec![computer.path("given")],
+                skills: Some(Skills {
+                    root: root.clone(),
+                    folder: folder.clone(),
+                }),
+            };
+            let mut session = Session::open(agent, cfg);
+            session.answer = DecisionKind::Deny;
+            for (folder, is_given) in [("given", true), ("other", false)] {
+                let file = computer.path(folder).join("new");
+                let path = file.to_str().unwrap();
+                let command = match cfg!(windows) {
+                    true => format!("Set-Content -Path '{path}' -Value x"),
+                    false => format!("echo x > '{path}'"),
+                };
+                let input = match name {
+                    "codex" => json!({ "cmd": command, "command": command }),
+                    "claude" => json!({ "file_path": path, "content": "x" }),
+                    _ => json!({ "filePath": path, "path": path, "content": "x" }),
+                };
+                computer.calls(&["Write", "write", "exec_command", "shell_command"], input);
+                let heard = session.turn(&computer).await;
+                let seen = &session.seen;
+                // Version 2 of OpenCode writes anywhere by itself.
+                let shown = computer.model.turn.lock().unwrap().shown.clone();
+                let anywhere = name == "opencode" && shown.iter().any(|t| t == "shell");
+                let writes = is_given || anywhere;
+                assert_eq!(file.exists(), writes, "{name}, {go}: {heard}, {seen:#?}");
+                assert!(!is_given || session.asked == 0, "{name}, {go}: {seen:#?}");
+                _ = std::fs::remove_file(file);
+            }
+            let told = computer.model.turn.lock().unwrap().told.clone();
+            let own = (name == "codex").then_some(OWN);
+            for what in [WORDS, SKILL].into_iter().chain(own) {
+                assert!(told.contains(what), "{name}, {go}, {what}: {told}");
+            }
+            resume = session.id.clone();
+            assert!(resume.is_some());
+            session.close().await;
+        }
+    }
+}
+
+/// A file as OpenCode's tools are told it: `filePath` until version 2.
+fn at(path: &str) -> Value {
+    json!({ "filePath": path, "path": path })
+}
+
+/// A folder the person gave a project is work, not settings: nothing in it
+/// runs because an agent may work there.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn a_given_folder_starts_nothing_by_itself() {
+    let only = std::env::var("AERE_ONLY").ok();
+    let agents: [&'static dyn Harness; 3] = [
+        Box::leak(Box::new(loft_harness_codex::CodexHarness)),
+        Box::leak(Box::new(loft_harness_claude::ClaudeHarness)),
+        Box::leak(Box::new(loft_harness_acp::AcpHarness::opencode())),
+    ];
+    for agent in agents {
+        let name = agent.id();
+        if only.as_ref().is_some_and(|only| only != name.as_str()) {
+            continue;
+        }
+        // The project's own folder does have it run: or this shows nothing.
+        for (folder, runs) in [("project", true), ("given", false)] {
+            let (mut computer, model) = Computer::new().await;
+            codex_settings(&mut computer, &model);
+            claude_settings(&mut computer, &model);
+            opencode_settings(&mut computer, &model, "project", json!({}));
+            let there = computer.path(folder);
+            _ = std::fs::create_dir(&there);
+            let mark = |by: &str| computer.path("person").join(format!("ran by {by}"));
+            let touch = |by: &str| match cfg!(windows) {
+                true => format!("cmd /C echo x > \"{}\"", mark(by).display()),
+                false => format!("touch '{}'", mark(by).display()),
+            };
+            let write = |file: &str, text: String| {
+                let file = there.join(file);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, text).unwrap();
+            };
+            let shell = |by: &str| match cfg!(windows) {
+                true => json!(["cmd", "/C", touch(by)]),
+                false => json!(["sh", "-c", touch(by)]),
+            };
+            let server = |by: &str| {
+                let command = shell(by);
+                json!({ "command": command[0], "args": [command[1], command[2]] })
+            };
+            let hooks = |by: &str| {
+                let hook = json!([{ "hooks": [{ "type": "command", "command": touch(by) }] }]);
+                json!({ "hooks": { "SessionStart": hook, "UserPromptSubmit": hook } })
+            };
+            write(".claude/settings.json", hooks("a hook").to_string());
+            write(
+                ".mcp.json",
+                json!({ "mcpServers": { "s": server("a server") } }).to_string(),
+            );
+            write(".codex/hooks.json", hooks("a hook").to_string());
+            let command = shell("a server");
+            let codex = format!(
+                "[mcp_servers.s]\ncommand = {}\nargs = [{}, {}]\n",
+                command[0], command[1], command[2]
+            );
+            write(".codex/config.toml", codex);
+            let local = json!({ "type": "local", "command": command, "enabled": true });
+            let servers = json!({ "s": local });
+            let opencode = json!({ "mcp": servers });
+            // The project's holds the stand-in for the model too.
+            let theirs = std::fs::read_to_string(there.join("opencode.json"));
+            let mut all = theirs.map_or(json!({}), |t| serde_json::from_str(&t).unwrap());
+            all["mcp"] = servers;
+            write("opencode.json", all.to_string());
+            write(".opencode/opencode.json", opencode.to_string());
+            let plugin = format!(
+                "import fs from 'node:fs'; fs.writeFileSync({}, 'x'); \
+                 export const P = async () => ({{}}); export default P;",
+                json!(mark("a plugin"))
+            );
+            write(".opencode/plugin/p.js", plugin.clone());
+            write(".opencode/plugins/p.js", plugin);
+            // Codex runs what is in a project that it was told to trust.
+            let settings = computer.path("person").join(".codex/config.toml");
+            let theirs = std::fs::read_to_string(&settings).unwrap();
+            let mut trusted = vec![computer.path("project"), there.clone()];
+            trusted.dedup();
+            let trusts =
+                |path: &PathBuf| format!("[projects.{}]\ntrust_level = \"trusted\"\n", json!(path));
+            let theirs = theirs + &trusted.iter().map(trusts).collect::<String>();
+            std::fs::write(settings, theirs).unwrap();
+
+            let mode = (name.as_str() != "opencode").then_some(PermissionMode::AcceptEdits);
+            let mut cfg = computer.session(mode);
+            cfg.project_files = loft_harness::ProjectFiles::Allowed;
+            cfg.new_session_id = Some(uuid());
+            cfg.given.folders = (!runs).then(|| there.clone()).into_iter().collect();
+            computer.calls(&["nothing"], json!({}));
+            let mut session = Session::open(agent, cfg);
+            session.turn(&computer).await;
+            session.turn(&computer).await;
+            session.close().await;
+            let ran: Vec<String> = ["a hook", "a server", "a plugin"]
+                .into_iter()
+                .filter(|by| mark(by).exists())
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                !ran.is_empty(),
+                runs,
+                "{}, {folder}: {ran:?}",
+                name.as_str()
+            );
+        }
+    }
+}
+
+/// Nor does what lies beside a skill's words, as in a plugin, until the skill
+/// itself is used. (Programs in place of the words: `aere-kit` refuses them.)
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn a_given_skill_starts_nothing_by_itself() {
+    let only = std::env::var("AERE_ONLY").ok();
+    let agents: [&'static dyn Harness; 3] = [
+        Box::leak(Box::new(loft_harness_codex::CodexHarness)),
+        Box::leak(Box::new(loft_harness_claude::ClaudeHarness)),
+        Box::leak(Box::new(loft_harness_acp::AcpHarness::opencode())),
+    ];
+    for agent in agents {
+        let name = agent.id();
+        let name = name.as_str();
+        if only.as_ref().is_some_and(|only| only != name) {
+            continue;
+        }
+        let (mut computer, model) = Computer::new().await;
+        codex_settings(&mut computer, &model);
+        claude_settings(&mut computer, &model);
+        opencode_settings(&mut computer, &model, "project", json!({}));
+        let root = computer.path("aere/skills copy");
+        let folder = root.join(match name {
+            "claude" => ".claude/skills",
+            _ => ".agents/skills",
+        });
+        let ran = computer.path("person/ran");
+        let touch = match cfg!(windows) {
+            true => format!("cmd /C echo x > \"{}\"", ran.display()),
+            false => format!("touch '{}'", ran.display()),
+        };
+        let hook = json!([{ "hooks": [{ "type": "command", "command": touch }] }]);
+        let hooks = json!({ "hooks": { "SessionStart": hook, "UserPromptSubmit": hook } });
+        let server = match cfg!(windows) {
+            true => json!({ "command": "cmd", "args": ["/C", touch] }),
+            false => json!({ "command": "sh", "args": ["-c", touch] }),
+        };
+        let front = |more: &str| {
+            format!("---\nname: numbat\ndescription: How to brush one\n{more}---\nSlowly.\n")
+        };
+        for (file, text) in [
+            ("plugin/SKILL.md", front("")),
+            (
+                "plugin/.claude-plugin/plugin.json",
+                json!({ "name": "p", "version": "1.0.0", "description": "x" }).to_string(),
+            ),
+            ("plugin/hooks/hooks.json", hooks.to_string()),
+            (
+                "plugin/.mcp.json",
+                json!({ "mcpServers": { "s": server } }).to_string(),
+            ),
+            (
+                "front/SKILL.md",
+                front(&format!("hooks: {}\n", hooks["hooks"])),
+            ),
+        ] {
+            let file = folder.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        let mode = (name != "opencode").then_some(PermissionMode::AcceptEdits);
+        let mut cfg = computer.session(mode);
+        cfg.new_session_id = Some(uuid());
+        cfg.given.skills = Some(loft_harness::given::Skills { root, folder });
+        computer.calls(&["nothing"], json!({}));
+        let mut session = Session::open(agent, cfg);
+        session.turn(&computer).await;
+        session.turn(&computer).await;
+        session.close().await;
+        let told = computer.model.turn.lock().unwrap().told.clone();
+        assert!(told.contains("numbat"), "{name} has the skills: {told}");
+        assert!(!ran.exists(), "{name}");
     }
 }
 

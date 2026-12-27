@@ -446,7 +446,7 @@ pub(crate) fn menu(
 }
 
 impl Render for ArtifactsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
         let place = v_flex().size_full().bg(p.background);
         if let Some(problem) = &self.problem {
@@ -498,10 +498,6 @@ impl Render for ArtifactsView {
                 rows
             },
         );
-        // It isn't known how many fit before it was drawn once.
-        if self.is_here && !self.artifacts.is_empty() && self.width.get() == 0. {
-            window.request_animation_frame();
-        }
         place.children(deleted).child(
             div().flex_1().min_h_0().px(px(20.)).pt(px(14.)).child(
                 div()
@@ -509,10 +505,11 @@ impl Render for ArtifactsView {
                     .size_full()
                     .child(
                         canvas(
-                            move |area, _, cx| {
+                            move |area, window, _| {
                                 let new = f32::from(area.size.width);
                                 if width.replace(new) != new {
-                                    cx.notify(id);
+                                    // (While this one is drawn, nobody hears of it.)
+                                    window.on_next_frame(move |_, cx| cx.notify(id));
                                 }
                             },
                             |_, _, _, _| {},

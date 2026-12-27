@@ -9,11 +9,13 @@ mod asked;
 pub mod brought;
 pub mod events;
 pub mod fake;
+pub mod given;
 pub mod modes;
 pub mod process;
 
 pub use asked::{Asked, Refused, says_nothing};
 pub use brought::{Brought, ProjectFiles};
+pub use given::{Given, Takes};
 
 use loft_protocol::{
     DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
@@ -77,6 +79,9 @@ pub struct SessionConfig {
     /// didn't pick, in the agent's own way (`docs/who-may.md`). Nothing else
     /// it may read or do changes with it.
     pub private_dir: Option<PathBuf>,
+    /// What the person gave the project for its agents, as far as this one
+    /// takes it ([`Harness::takes`]).
+    pub given: Given,
 }
 
 impl SessionConfig {
@@ -438,6 +443,10 @@ pub struct Offered {
 pub trait Harness: Send + Sync + 'static {
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> Capabilities;
+    /// What it can be told of what the person gave a project.
+    fn takes(&self) -> Takes {
+        Takes::default()
+    }
     /// Whether this change needs a new process for the same conversation.
     fn permission_mode_requires_restart(
         &self,

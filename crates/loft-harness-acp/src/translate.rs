@@ -9,7 +9,7 @@
 
 use crate::subagents::SubagentNotice;
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
-use loft_harness::{Asked, HarnessEvent, McpServer, ToolResult, says_nothing};
+use loft_harness::{Asked, Given, HarnessEvent, McpServer, ToolResult, given, says_nothing};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, ModeInfo, NoticeLevel,
     PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus,
@@ -17,6 +17,7 @@ use loft_protocol::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 /// ACP protocol version we speak.
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -273,6 +274,15 @@ pub struct Translator {
     // -- agent capabilities (from `initialize`) --
     load_session: bool,
     resume_session: bool,
+    /// It works in more folders than one.
+    takes_folders: bool,
+    /// Antigravity takes words beside its own (`systemPrompt.append`).
+    takes_words: bool,
+    /// What the person gave the project.
+    pub(crate) given: Given,
+    /// It isn't told as the session opens: the words and the skills are in
+    /// its settings (OpenCode).
+    pub(crate) is_given_in_its_settings: bool,
     pub(crate) is_antigravity: bool,
     pub(crate) is_kiro: bool,
     /// `HarnessId` of the agent.
@@ -475,10 +485,58 @@ impl Translator {
         line
     }
 
+    /// Puts what the person gave the project into what opens the session,
+    /// and says what the agent goes without: once in a conversation, as it
+    /// begins.
+    fn give(&self, params: &mut Value) -> Option<Out> {
+        let given = &self.given;
+        let mut without = Vec::new();
+        if let Some(words) = &given.instructions {
+            if self.takes_words {
+                params["_meta"]["antigravity"]["systemPrompt"] = json!({ "append": words.text });
+            } else if !self.is_given_in_its_settings {
+                without.push("instructions");
+            }
+        }
+        let mut folders: Vec<&Path> = Vec::new();
+        if !given.folders.is_empty() {
+            if self.takes_folders {
+                folders.extend(given.folders.iter().map(PathBuf::as_path));
+            } else if self.id != HarnessId::OPENCODE {
+                // (OpenCode is let into them by its permissions.)
+                without.push("folders");
+            }
+        }
+        if let Some(skills) = given
+            .skills
+            .as_ref()
+            .filter(|_| !self.is_given_in_its_settings)
+        {
+            match self.takes_folders && self.is_antigravity {
+                true => folders.push(&skills.root),
+                false => without.push("skills"),
+            }
+        }
+        if !folders.is_empty() {
+            params["additionalDirectories"] = json!(folders);
+        }
+        let text = given::goes_without(&self.agent, &without)?;
+        self.resume
+            .is_none()
+            .then(|| Self::notice(NoticeLevel::Warning, text))
+    }
+
     fn open_session(&mut self) -> Vec<Out> {
         let mut params = json!({ "cwd": self.cwd, "mcpServers": self.mcp_servers_json() });
+        let without = self.give(&mut params);
+        let mut out = self.open_session_with(params);
+        out.extend(without);
+        out
+    }
+
+    fn open_session_with(&mut self, mut params: Value) -> Vec<Out> {
         if self.is_kiro && self.mode == Some(PermissionMode::FullAccess) {
-            params["_meta"] = json!({ "kiro": { "policyPreset": ["allow-all"] } });
+            params["_meta"]["kiro"] = json!({ "policyPreset": ["allow-all"] });
         }
         match self.resume.clone() {
             Some(id) if self.load_session => {
@@ -1506,6 +1564,12 @@ impl Translator {
                 self.resume_session = caps
                     .pointer("/sessionCapabilities/resume")
                     .is_some_and(|v| !v.is_null());
+                self.takes_folders = caps
+                    .pointer("/sessionCapabilities/additionalDirectories")
+                    .is_some_and(Value::is_object);
+                self.takes_words = self.is_antigravity
+                    && caps.pointer("/_meta/antigravity/systemPrompt/append")
+                        == Some(&Value::Bool(true));
                 self.steering = result
                     .pointer("/_meta/steering/supported")
                     .and_then(Value::as_bool)

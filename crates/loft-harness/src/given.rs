@@ -1,0 +1,84 @@
+// Changed for Aere Agents: new here.
+//! What the person gave a project for its agents: words, folders and skills.
+//! Each agent is told in its own way, and nothing of ours is added to it.
+
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Given {
+    /// The person's words for every chat of the project, as they wrote them.
+    pub instructions: Option<Instructions>,
+    /// Folders the agent may work in as it may in its own.
+    pub folders: Vec<PathBuf>,
+    pub skills: Option<Skills>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Instructions {
+    pub text: String,
+    /// The same in a file, for an agent that [takes](Takes) them from one.
+    pub file: Option<PathBuf>,
+}
+
+/// A copy of the project's skills, laid out as the agent [takes](Takes) them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skills {
+    /// For an agent that looks for skills in every folder it works in.
+    pub root: PathBuf,
+    /// The folder in it that holds them.
+    pub folder: PathBuf,
+}
+
+/// How an agent takes the person's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Words {
+    Text,
+    File,
+}
+
+/// Where in a folder an agent looks for skills.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillsIn {
+    /// `.claude/skills`
+    Claude,
+    /// `.agents/skills`
+    Agents,
+}
+
+/// What of [`Given`] an agent can be told. Some say only as they start that
+/// they can't after all: then the session says so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Takes {
+    pub instructions: Option<Words>,
+    pub skills: Option<SkillsIn>,
+    pub folders: bool,
+}
+
+/// What the person reads when an agent goes without some of it.
+pub fn goes_without(agent: &str, what: &[&str]) -> Option<String> {
+    let what = match what {
+        [] => return None,
+        [one] => (*one).to_owned(),
+        [first @ .., last] => format!("{} or {last}", first.join(", ")),
+    };
+    Some(format!("{agent} can’t be given this project’s {what}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::goes_without;
+
+    #[test]
+    fn what_is_missing_is_said_in_a_sentence() {
+        let says = |what: &[&str]| goes_without("Kiro", what).unwrap_or_default();
+        assert_eq!(says(&[]), "");
+        assert_eq!(
+            says(&["skills"]),
+            "Kiro can’t be given this project’s skills."
+        );
+        assert_eq!(
+            says(&["instructions", "folders", "skills"]),
+            "Kiro can’t be given this project’s instructions, folders or skills."
+        );
+    }
+}

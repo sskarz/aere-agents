@@ -70,6 +70,8 @@ pub struct Translator {
     /// A plan was approved, so it leaves the mode for planning, and where to
     /// it is told next.
     plan_approved: bool,
+    /// Said to Claude next to its own system prompt.
+    pub(crate) instructions: Option<String>,
     /// Our `initialize`, until it is answered: with the mode it started in.
     init_query: Option<String>,
     /// Switches to a mode that aren't answered, oldest first.
@@ -242,7 +244,12 @@ impl Translator {
     pub fn initialize(&mut self) -> Value {
         let id = self.next_request_id();
         self.init_query = Some(id.clone());
-        json!({"type": "control_request", "request_id": id, "request": {"subtype": "initialize", "hooks": null}})
+        let mut request = json!({"subtype": "initialize", "hooks": null});
+        // Not in its arguments, which every account on the computer can read.
+        if let Some(text) = &self.instructions {
+            request["appendSystemPrompt"] = json!(text);
+        }
+        json!({"type": "control_request", "request_id": id, "request": request})
     }
 
     /// Ask what the session has cost so far. Sent once, before the first

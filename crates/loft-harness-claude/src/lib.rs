@@ -7,12 +7,13 @@ pub mod translate;
 
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
+use loft_harness::given::{SkillsIn, Words};
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
-    SessionConfig, SessionEnds, SessionHandle,
+    SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{HarnessId, PermissionMode};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,14 @@ impl Harness for ClaudeHarness {
             native_fork: true,
             compact: true,
             inject_history: false,
+        }
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            instructions: Some(Words::Text),
+            skills: Some(SkillsIn::Claude),
+            folders: true,
         }
     }
 
@@ -161,6 +170,7 @@ impl Harness for ClaudeHarness {
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         let mut t = Translator::new();
+        t.instructions = cfg.given.instructions.as_ref().map(|i| i.text.clone());
         t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
             let events = ends.events.clone();
@@ -412,6 +422,10 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     }
     if let Some(folder) = &cfg.private_dir {
         args.extend(["--disallowedTools".into(), keep_out_of(folder)]);
+    }
+    let skills = cfg.given.skills.iter().map(|skills| &skills.root);
+    for folder in cfg.given.folders.iter().chain(skills) {
+        args.extend(["--add-dir".into(), folder.to_string_lossy().into_owned()]);
     }
     args.extend(cfg.extra_args.iter().cloned());
     if cfg.project_files == ProjectFiles::LeftOut {
@@ -712,6 +726,7 @@ mod tests {
             allowed_tools: vec![],
             project_files: ProjectFiles::BringNothing,
             standing_note: None,
+            given: loft_harness::Given::default(),
             left_mode: false,
             private_dir: None,
         }

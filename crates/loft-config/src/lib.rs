@@ -184,6 +184,17 @@ impl Paths {
         self.private_dir().join("notes")
     }
 
+    /// What the person gave each project for its agents (private;
+    /// `crates/aere-kit`).
+    pub fn kits_dir(&self) -> PathBuf {
+        self.private_dir().join("kits")
+    }
+
+    /// Copies of projects' skills and instructions. Agents read them.
+    pub fn skills_dir(&self) -> PathBuf {
+        self.home.join("skills")
+    }
+
     /// What agents made for the person, with their comments (private;
     /// `crates/aere-artifacts`).
     pub fn artifacts_file(&self) -> PathBuf {

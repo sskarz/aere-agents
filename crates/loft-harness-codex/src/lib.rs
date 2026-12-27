@@ -8,13 +8,14 @@ pub mod translate;
 
 use anyhow::{Context as _, Result};
 use loft_harness::events::Input;
+use loft_harness::given::{SkillsIn, Words};
 use loft_harness::modes::Picked;
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
     Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
-    SessionConfig, SessionEnds, SessionHandle,
+    SessionConfig, SessionEnds, SessionHandle, Takes,
 };
 use loft_protocol::{HarnessId, PermissionMode};
 use std::path::PathBuf;
@@ -41,6 +42,14 @@ impl Harness for CodexHarness {
             native_fork: true,
             compact: true,
             inject_history: true,
+        }
+    }
+
+    fn takes(&self) -> Takes {
+        Takes {
+            instructions: Some(Words::Text),
+            skills: Some(SkillsIn::Agents),
+            folders: true,
         }
     }
 
@@ -187,6 +196,7 @@ fn translator_for(cfg: &SessionConfig) -> Translator {
     translator.fork_from = cfg.fork_from.clone();
     translator.fork_at = cfg.fork_at.clone();
     translator.standing_note = cfg.standing_note.clone();
+    translator.given = cfg.given.clone();
     translator
 }
 
@@ -607,6 +617,7 @@ mod tests {
             allowed_tools: vec![],
             project_files: ProjectFiles::BringNothing,
             standing_note: None,
+            given: loft_harness::Given::default(),
             left_mode: false,
             private_dir: None,
         }

@@ -23,6 +23,7 @@ mod pages;
 mod plan_use;
 mod ports;
 mod project_artifacts;
+mod project_context;
 mod project_files;
 mod project_notes;
 mod project_tools;
@@ -320,6 +321,8 @@ impl Default for CoreOptions {
 pub struct Core {
     store: Mutex<Store>,
     projects: projects::Projects,
+    /// Where the things are that the person gave each project.
+    places: Option<project_context::Places>,
     /// Threads that are being opened again. Held while a coordinator's open
     /// ones are counted, and one more is made.
     starting_threads: Mutex<project_tools::Opening>,
@@ -589,6 +592,7 @@ impl Core {
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
+            places: opts.paths.as_ref().map(project_context::Places::of),
             starting_threads: Mutex::default(),
             shelf: Default::default(),
             setup,
@@ -2184,6 +2188,10 @@ impl Core {
                 self.press_card(&project_id, &thread_id, &request_id, &press, false)
                     .await
             }
+            Request::ProjectContext { project_id } => self.project_context(&project_id).await,
+            Request::ChangeProjectContext { project_id, change } => {
+                self.change_project_context(&project_id, change).await
+            }
             Request::ListNotes { project_id } => self.list_notes(&project_id).await,
             Request::ReadNote { project_id, file } => self.read_note(&project_id, file).await,
             Request::SaveNote {
@@ -3177,6 +3185,9 @@ impl Core {
         if let Err(err) = self.forget_artifacts(&project, false).await {
             tracing::warn!(project = %id, err = %err.message, "its artifacts stay");
         }
+        if let Err(err) = self.forget_context(&project).await {
+            tracing::warn!(project = %id, err = %err.message, "its context stays");
+        }
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
@@ -3184,6 +3195,9 @@ impl Core {
         // that the project is gone.
         if let Err(err) = self.forget_notes(&project).await {
             tracing::warn!(project = %id, err = %err.message, "some of its notes stay");
+        }
+        if let Err(err) = self.forget_context(&project).await {
+            tracing::warn!(project = %id, err = %err.message, "some of its context stays");
         }
         if let Err(err) = self.forget_artifacts(&project, true).await {
             tracing::warn!(project = %id, err = %err.message, "some of its artifacts stay");

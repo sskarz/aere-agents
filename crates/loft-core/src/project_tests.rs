@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 mod artifacts;
+mod given;
 mod notes;
 mod rules;
 

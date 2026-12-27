@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Add Project without the system dialog: browse folders in place, with
 //! git repositories (and their branch) called out and the places your
 //! projects already live one click away.
@@ -36,6 +37,8 @@ pub struct Entry {
 
 pub struct FolderPicker {
     store: Entity<AppStore>,
+    /// It is for a project that is there: any folder will do.
+    is_plain: bool,
     dir: PathBuf,
     entries: Vec<Entry>,
     loading: bool,
@@ -71,6 +74,7 @@ impl FolderPicker {
         let start = store.read(cx).projects_base();
         let mut this = Self {
             store,
+            is_plain: false,
             dir: start.clone(),
             entries: Vec::new(),
             loading: true,
@@ -85,6 +89,18 @@ impl FolderPicker {
         };
         this.navigate(start, window, cx);
         this
+    }
+
+    /// For a folder that a project gets beside its own.
+    pub(crate) fn for_a_project(
+        store: Entity<AppStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            is_plain: true,
+            ..Self::new(store, window, cx)
+        }
     }
 
     /// Type into the filter (dev hook / tests).
@@ -387,6 +403,7 @@ impl Render for FolderPicker {
             .workspace
             .projects
             .iter()
+            .filter(|_| !self.is_plain)
             .map(|p| PathBuf::from(&p.root_path))
             .collect();
         let rows: Vec<Entry> = self.visible().into_iter().cloned().collect();
@@ -616,18 +633,20 @@ impl Render for FolderPicker {
                             .child(key("⌫", "up", &p))
                             .child(key("esc", "close", &p)),
                     )
-                    .child(
-                        div()
-                            .id("folder-system")
-                            .cursor_pointer()
-                            .hover(|d| d.text_color(p.foreground))
-                            .child("System picker…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let dir = this.dir.clone();
-                                cx.emit(FolderPickerEvent::Close);
-                                system_picker(this.store.clone(), dir, cx);
-                            })),
-                    ),
+                    .when(!self.is_plain, |d| {
+                        d.child(
+                            div()
+                                .id("folder-system")
+                                .cursor_pointer()
+                                .hover(|d| d.text_color(p.foreground))
+                                .child("System picker…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let dir = this.dir.clone();
+                                    cx.emit(FolderPickerEvent::Close);
+                                    system_picker(this.store.clone(), dir, cx);
+                                })),
+                        )
+                    }),
             )
     }
 }
