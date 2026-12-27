@@ -34,7 +34,8 @@ jobs:
           - { system: Linux, machine: ubuntu-24.04 }
           - { system: Windows, machine: windows-2022 }
     runs-on: ${{ matrix.machine }}
-    timeout-minutes: 60
+    # Windows takes nearly an hour for all the rounds.
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

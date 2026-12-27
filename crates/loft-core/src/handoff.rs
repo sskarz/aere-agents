@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Deterministic handoff digests and budgeted cross-harness context transfer.
 //!
 //! - [`digest`]: deterministic fork summary (ADR-0011) saved as inherited
@@ -600,6 +601,9 @@ mod tests {
             cwd: "/r".into(),
             model: None,
             permission_mode: None,
+            mode_id: None,
+            mode_open: false,
+            mode_unsure: false,
             effort: None,
             native_session_id: None,
             status: loft_protocol::ThreadStatus::Idle,
@@ -613,6 +617,10 @@ mod tests {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
+            left: None,
+            starts_again: false,
             automation_id: None,
             pull_request: None,
             landed: false,

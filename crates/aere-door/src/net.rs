@@ -20,6 +20,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::door::{Seat, Seats, ToLine};
+use crate::seen::Doubts;
 use crate::tailscale::{Tailscale, is_tailscale_text};
 
 /// Without a word of who it is, or without any use.
@@ -55,6 +56,7 @@ pub(crate) struct Lines {
     pub tailscale: Tailscale,
     pub is_this_machine: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
     pub strangers: Strangers,
+    pub doubts: Doubts,
 }
 
 /// The first of `ports` that is free, for all networks this machine is on.
@@ -297,6 +299,9 @@ pub(crate) async fn reach(
 
 /// The first where it answers.
 async fn dial(goal: &There, lines: &Arc<Lines>) -> Option<(TcpStream, DirectLine)> {
+    for there in &goal.passed_over {
+        lines.doubts.note(*there);
+    }
     let mut tries = JoinSet::new();
     for (address, port) in places(&goal.routes) {
         let (goal, lines) = (goal.clone(), lines.clone());
@@ -304,10 +309,15 @@ async fn dial(goal: &There, lines: &Arc<Lines>) -> Option<(TcpStream, DirectLine
             let found = tokio::net::lookup_host((address, port)).await.ok()?;
             for there in found.take(MAX_OF_NAME) {
                 // Another machine said where it is: that is never here.
-                if !goal.passed_over.contains(&there)
-                    && !(lines.is_this_machine)(there.ip().to_canonical())
-                    && let Some(found) = meet(there, &goal).await
+                if goal.passed_over.contains(&there)
+                    || (lines.is_this_machine)(there.ip().to_canonical())
                 {
+                    continue;
+                }
+                // Until it answers as it should.
+                lines.doubts.note(there);
+                if let Some(found) = meet(there, &goal).await {
+                    lines.doubts.clear(there);
                     return Some(found);
                 }
             }

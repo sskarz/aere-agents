@@ -270,6 +270,77 @@ pub struct ModelInfo {
     pub default_effort: Option<String>,
 }
 
+/// A mode an agent offers for how much it may do, as the agent itself lists
+/// it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModeInfo {
+    /// The agent's own id for it, for `SetPermissionMode`. `None`: not in
+    /// the agent's list, but something it can be started with, picked by its
+    /// `level`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// How much it lets the agent do; `None` = not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<crate::PermissionMode>,
+    /// It lets the agent do that much, and maybe more without asking: it
+    /// never stands for a level that was picked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
+}
+
+impl ModeInfo {
+    /// Its name, which always tells if it never asks.
+    pub fn shown_name(&self) -> String {
+        let name = self.name.to_lowercase();
+        let tells = matches!(&*name, "full access" | "danger full access");
+        if self.level == Some(crate::PermissionMode::FullAccess) && !tells {
+            format!("{} (full access)", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// Which of the agent's `modes` a thread is in: the one picked by its `id`,
+/// or the one for the `level` picked elsewhere.
+pub fn picked_mode<'a>(
+    modes: &'a [ModeInfo],
+    level: Option<crate::PermissionMode>,
+    id: Option<&str>,
+) -> Option<&'a ModeInfo> {
+    level?;
+    match id {
+        Some(_) => modes.iter().find(|m| m.id.as_deref() == id),
+        None => modes.iter().find(|m| m.level == level && !m.at_least),
+    }
+}
+
+/// The one of the agent's `modes` that works by itself. A thread whose mode
+/// nobody picked is in it, if there is one, also where nobody knows all that it
+/// allows: it stands for no level that was picked.
+pub fn automatic_mode(modes: &[ModeInfo]) -> Option<&ModeInfo> {
+    use crate::PermissionMode::{AcceptEdits, Auto};
+    let of = |level| modes.iter().find(|m| m.level == Some(level));
+    of(Auto).or_else(|| of(AcceptEdits))
+}
+
+/// The level and id of `thread`'s mode, to be looked up in its agent's
+/// `modes`. One nobody picked is the agent's automatic one only if it has
+/// such a mode; else the agent says what it is in once it runs.
+pub fn mode_of<'a>(
+    thread: &'a crate::Thread,
+    modes: &[ModeInfo],
+) -> (Option<crate::PermissionMode>, Option<&'a str>) {
+    let unsaid = thread.mode_open && thread.mode_id.is_none();
+    if unsaid && !modes.is_empty() && automatic_mode(modes).is_none() {
+        return (None, None);
+    }
+    (thread.permission_mode, thread.mode_id.as_deref())
+}
+
 /// Whether a harness's CLI is installed (Settings → Agents, onboarding).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HarnessStatus {

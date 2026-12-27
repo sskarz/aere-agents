@@ -9,6 +9,7 @@ mod asked;
 pub mod brought;
 pub mod events;
 pub mod fake;
+pub mod modes;
 pub mod process;
 
 pub use asked::{Asked, Refused, says_nothing};
@@ -34,6 +35,15 @@ pub struct SessionConfig {
     pub effort: Option<String>,
     /// `None` = don't pass any mode; the harness's own default applies.
     pub permission_mode: Option<PermissionMode>,
+    /// The agent's own mode to use, when one of those was picked;
+    /// `permission_mode` is then only how much it lets the agent do.
+    pub mode_id: Option<String>,
+    /// Nobody picked the mode (`modes::Picked::open`).
+    pub mode_open: bool,
+    /// The modes the agent was last heard to offer; empty if it wasn't asked.
+    pub modes: Vec<loft_protocol::ModeInfo>,
+    /// The mode the conversation to resume began in by itself, if known.
+    pub own_mode: Option<String>,
     /// No mode is picked, but the conversation to resume or fork ran in one:
     /// an agent that keeps the last mode is to go back to its own.
     pub left_mode: bool,
@@ -67,6 +77,18 @@ pub struct SessionConfig {
     /// didn't pick, in the agent's own way (`docs/who-may.md`). Nothing else
     /// it may read or do changes with it.
     pub private_dir: Option<PathBuf>,
+}
+
+impl SessionConfig {
+    /// Which mode the session is to be in.
+    pub fn picked(&self) -> modes::Picked {
+        modes::Picked {
+            level: self.permission_mode,
+            id: self.mode_id.clone(),
+            open: self.mode_open,
+            unsure: false,
+        }
+    }
 }
 
 /// A stdio MCP server to attach to an agent session.
@@ -156,6 +178,12 @@ pub enum SessionCommand {
         kind: loft_protocol::AgentInfoKind,
         reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     },
+    /// Ask how much of its plan is used, in the form `Harness::plan_limits`
+    /// answers in and as cheaply: no tokens, nothing else worked out. Agents
+    /// that don't say drop `reply`.
+    Limits {
+        reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
+    },
     Respond {
         native_request_id: String,
         decision: DecisionKind,
@@ -164,7 +192,7 @@ pub enum SessionCommand {
     },
     SetModel(Option<String>),
     SetEffort(Option<String>),
-    SetPermissionMode(Option<PermissionMode>),
+    SetPermissionMode(modes::Picked),
     Shutdown,
 }
 
@@ -223,6 +251,19 @@ pub enum HarnessEvent {
         /// `configOptions`); feeds the model picker.
         models: Vec<loft_protocol::ModelInfo>,
     },
+    /// The turn ends without its message having reached the agent.
+    Unsent,
+    /// The modes the agent offers in this session.
+    ModesAvailable(Vec<loft_protocol::ModeInfo>),
+    /// The agent works in the mode `now`, and not in the one it was `asked`
+    /// to: it has none such, or none was picked.
+    InMode {
+        asked: modes::Picked,
+        now: modes::Picked,
+    },
+    /// The mode a new conversation has by itself, before anything was asked
+    /// of it.
+    OwnMode(String),
     /// The agent's slash commands with what they do (Claude's initialize
     /// response).
     CommandsAvailable(Vec<loft_protocol::SlashCommandInfo>),
@@ -301,6 +342,10 @@ pub enum HarnessEvent {
     /// The usage limit of the user's plan is what ends this turn: sent just
     /// before the `TurnCompleted` that fails it.
     LimitReached(LimitHit),
+    /// The message didn't go out because the agent isn't in the mode that was
+    /// picked, or can't be, and the person has to pick another: sent just
+    /// before the `TurnCompleted` that fails it.
+    NeedsMode,
     TurnCompleted {
         status: TurnStatus,
         usage: Option<Usage>,
@@ -383,6 +428,13 @@ pub struct Capabilities {
     pub inject_history: bool,
 }
 
+/// What an agent says can be picked for it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Offered {
+    pub models: Vec<loft_protocol::ModelInfo>,
+    pub modes: Vec<loft_protocol::ModeInfo>,
+}
+
 pub trait Harness: Send + Sync + 'static {
     fn id(&self) -> HarnessId;
     fn capabilities(&self) -> Capabilities;
@@ -407,14 +459,14 @@ pub trait Harness: Send + Sync + 'static {
     fn leaves_out(&self, _brought: &[Brought]) -> bool {
         true
     }
-    /// Models to offer in the picker. Blocking (may start the CLI briefly);
-    /// call off the async runtime. `env` is the login environment.
+    /// Models and modes to offer in the picker. Blocking (may start the CLI
+    /// briefly); call off the async runtime. `env` is the login environment.
     fn list_models(
         &self,
         _env: &HashMap<String, String>,
         _binary: Option<PathBuf>,
-    ) -> anyhow::Result<Vec<loft_protocol::ModelInfo>> {
-        Ok(Vec::new())
+    ) -> anyhow::Result<Offered> {
+        Ok(Offered::default())
     }
     /// Slash commands and skills for `cwd`, without a session. Blocking
     /// (may start the CLI briefly). Empty = they come with the session.

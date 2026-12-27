@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Added for Aere Agents.
 //! Who may ask the daemon for what (`docs/who-may.md`), over its real
 //! socket: the person's own program, an agent, and whoever shows no good key.
@@ -284,6 +285,8 @@ async fn an_agent_cannot_answer_for_the_person() {
     let more = Request::SetPermissionMode {
         thread_id: thread.id.clone(),
         mode: Some(PermissionMode::FullAccess),
+        id: None,
+        agent: None,
     };
     assert!(forbidden(&ask(&agent, more).await));
     let setting = Request::ChangeSetting {

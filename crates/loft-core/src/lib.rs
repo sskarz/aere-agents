@@ -19,6 +19,7 @@ mod handoff;
 mod item_pages;
 mod limits;
 mod pages;
+mod plan_use;
 mod ports;
 mod project_files;
 mod prompts;
@@ -41,7 +42,7 @@ pub use automations::{describe as describe_schedule, local_text, parse_local};
 
 pub use agent_role::{AgentPass, MAX_UNREAD};
 use anyhow::Result;
-use loft_harness::Harness;
+use loft_harness::{Harness, modes};
 use loft_protocol::{
     Delta, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId, Item, ItemId, ItemStatus,
     Project, ProjectId, Request, RequestStatus, Response, Snapshot, Thread, ThreadId, ThreadStatus,
@@ -203,6 +204,9 @@ pub struct CoreOptions {
     pub flush_interval: Duration,
     /// How long an agent gets to stop by itself before it is ended.
     pub stop_wait: Duration,
+    /// How long an agent that has to be started again gets to say what came of
+    /// its background work, before it does so in a turn of its own.
+    pub word_wait: Duration,
     /// Attach the Agentloft MCP server to agent sessions.
     pub mcp_bridge: Option<McpBridge>,
     /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
@@ -253,6 +257,8 @@ impl Default for CoreOptions {
             config: loft_config::Config::default(),
             flush_interval: Duration::from_millis(250),
             stop_wait: Duration::from_secs(8),
+            // Its model has to answer first.
+            word_wait: Duration::from_secs(30),
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
@@ -302,6 +308,9 @@ pub struct Core {
         Mutex<HashMap<String, (std::time::Instant, loft_protocol::HarnessStatus)>>,
     /// `ListModels` answers per harness (probing Codex starts its CLI).
     models: Mutex<HashMap<String, Vec<loft_protocol::ModelInfo>>>,
+    /// The modes each harness offers, from the same answers and from its
+    /// sessions.
+    modes: Mutex<HashMap<String, Vec<loft_protocol::ModeInfo>>>,
     /// Harnesses whose `list_models` answered (with effort levels, which a
     /// session's own list lacks).
     models_listed: Mutex<std::collections::HashSet<String>>,
@@ -310,6 +319,8 @@ pub struct Core {
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
     plan_limits: Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
+    /// What the agents have used of their plans (`plan_use.rs`).
+    plan_use: plan_use::PlanUse,
     /// Worktree setup commands to run before a thread's first prompt.
     pending_setup: Mutex<HashMap<ThreadId, String>>,
     /// The worktree setup command the user allowed per project (by id),
@@ -545,10 +556,12 @@ impl Core {
             config: std::sync::RwLock::new(opts.config.clone()),
             env: std::sync::RwLock::new(opts.env.clone()),
             harness_status_cache: Mutex::new(HashMap::new()),
+            modes: Mutex::default(),
             models: Mutex::new(HashMap::new()),
             models_listed: Mutex::new(Default::default()),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
+            plan_use: Default::default(),
             pending_setup: Mutex::new(HashMap::new()),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
@@ -731,6 +744,29 @@ impl Core {
             ));
         }
         Ok((texts.join("\n\n"), images))
+    }
+
+    /// Start a turn. `by_person`: it isn't an automation's.
+    async fn send_message(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        text: String,
+        attachments: Vec<loft_protocol::Attachment>,
+        by_person: bool,
+    ) -> CoreResult<Response> {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
+        }
+        let _ = self.env_async().await;
+        let attachments = self.store_attachments(thread_id, attachments).await?;
+        self.ensure_workspace(thread_id, &text).await?;
+        self.thread_call(thread_id, |reply| ThreadCmd::SendMessage {
+            text,
+            attachments,
+            by_person,
+            reply,
+        })
+        .await
     }
 
     /// Validate and store uploaded images and files; the agent gets paths.
@@ -1070,6 +1106,60 @@ impl Core {
         all.insert(harness.as_str().to_owned(), models);
     }
 
+    pub(crate) fn set_modes(&self, harness: &HarnessId, modes: Vec<loft_protocol::ModeInfo>) {
+        let modes = loft_harness::modes::tidy(modes);
+        if !modes.is_empty() {
+            lock(&self.modes).insert(harness.as_str().to_owned(), modes);
+        }
+    }
+
+    /// The mode `id` of a thread's agent: of those it offers in this
+    /// conversation, if it said so, else as it was last heard to.
+    fn mode_of(&self, thread: &Thread, id: &str) -> Option<loft_protocol::ModeInfo> {
+        let own = thread.harness_sessions.get(thread.harness.as_str());
+        let modes = match own {
+            Some(own) if !own.modes.is_empty() => own.modes.clone(),
+            _ => self.modes(&thread.harness),
+        };
+        modes.into_iter().find(|m| m.id.as_deref() == Some(id))
+    }
+
+    /// The modes `harness` was last heard to offer.
+    pub(crate) fn modes(&self, harness: &HarnessId) -> Vec<loft_protocol::ModeInfo> {
+        lock(&self.modes)
+            .get(harness.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The mode `id` of a thread's agent, with how much it lets it do by the
+    /// list the agent gives, and which agent that is. Refused if it has no
+    /// such mode, or isn't the one it was picked for.
+    async fn mode_by_id(
+        &self,
+        thread: &ThreadId,
+        id: &str,
+        picked_for: Option<&HarnessId>,
+    ) -> CoreResult<(modes::Picked, HarnessId)> {
+        let thread = self
+            .with_store(|s| s.thread(thread))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
+        if picked_for.is_some_and(|agent| *agent != thread.harness) {
+            return Err(thread::another_agent());
+        }
+        if self.modes(&thread.harness).is_empty() {
+            // After a restart nothing has asked the agent yet.
+            self.list_models(&thread.harness, false).await?;
+        }
+        let mode = self.mode_of(&thread, id).ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::BadRequest,
+                "the agent has no such mode (any more)",
+            )
+        })?;
+        Ok((modes::Picked::by_id(&mode), thread.harness))
+    }
+
     /// Slash commands a live session reported for `(harness, cwd)`.
     pub(crate) fn set_commands(
         &self,
@@ -1116,6 +1206,7 @@ impl Core {
                 "this agent doesn't report plan limits",
             ));
         };
+        self.plan_use.heard(harness, &info);
         lock(&self.plan_limits).insert(
             harness.as_str().to_owned(),
             (std::time::Instant::now(), info.clone()),
@@ -1131,6 +1222,7 @@ impl Core {
         {
             return Ok(Response::Models {
                 models: models.clone(),
+                modes: self.modes(harness),
             });
         }
         let h = self.harness(harness).ok_or_else(|| {
@@ -1147,12 +1239,16 @@ impl Core {
             .await
             .map_err(internal)?
         {
-            Ok(models) => models,
+            Ok(offered) => {
+                self.set_modes(harness, offered.modes);
+                offered.models
+            }
             // What a session reported is better than nothing when loading
             // passively; an explicit refresh surfaces the error.
             Err(_) if !refresh && cached.is_some() => {
                 return Ok(Response::Models {
                     models: cached.unwrap_or_default(),
+                    modes: self.modes(harness),
                 });
             }
             Err(e) => return Err(ErrorBody::new(ErrorCode::Harness, format!("{e:#}"))),
@@ -1162,11 +1258,15 @@ impl Core {
         if models.is_empty() {
             return Ok(Response::Models {
                 models: cached.unwrap_or_default(),
+                modes: self.modes(harness),
             });
         }
         lock(&self.models).insert(harness.as_str().to_owned(), models.clone());
         lock(&self.models_listed).insert(harness.as_str().to_owned());
-        Ok(Response::Models { models })
+        Ok(Response::Models {
+            models,
+            modes: self.modes(harness),
+        })
     }
 
     /// The commands `harness` offers in `cwd` (asked without a session;
@@ -1313,15 +1413,23 @@ impl Core {
                 ThreadStatus::Running | ThreadStatus::WaitingApproval
             );
             // Background work died with the agent's process.
-            let waiting = !thread.waiting_on.is_empty();
+            let waiting = !thread.waiting_on.is_empty() || thread.starts_again;
             // A tab handed to a person closed with the browser.
             let handed = thread.handover.is_some();
             if busy {
                 thread.status = ThreadStatus::Idle;
                 thread.updated_at_ms = now;
+                // Nobody knows whether it had one after all, and worked.
+                let needs_mode = |left: &loft_protocol::LeftAgent| {
+                    left.stage == loft_protocol::LeftStage::NeedsMode
+                };
+                if thread.left.as_deref().is_some_and(needs_mode) {
+                    thread.left = None;
+                }
             }
             if busy || waiting || handed {
                 thread.waiting_on.clear();
+                thread.starts_again = false;
                 thread.handover = None;
                 events.push(Event::ThreadUpdated { thread });
             }
@@ -1592,7 +1700,7 @@ impl Core {
             .filter(|p| p.is_absolute())
             .collect();
         let any_local_file = thread.is_some_and(|t| {
-            self.mode_or_default(&t.harness, t.permission_mode)
+            agent_limits::thread_level(t.permission_mode)
                 == loft_protocol::PermissionMode::FullAccess
         });
         pages::DriveOptions {
@@ -1885,20 +1993,7 @@ impl Core {
                 thread_id,
                 text,
                 attachments,
-            } => {
-                if text.trim().is_empty() && attachments.is_empty() {
-                    return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
-                }
-                let _ = self.env_async().await;
-                let attachments = self.store_attachments(&thread_id, attachments).await?;
-                self.ensure_workspace(&thread_id, &text).await?;
-                self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
-                    text,
-                    attachments,
-                    reply,
-                })
-                .await
-            }
+            } => self.send_message(&thread_id, text, attachments, true).await,
             Request::Steer {
                 thread_id,
                 text,
@@ -1947,6 +2042,26 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendQueued { id, reply })
                     .await
             }
+            Request::HandOff { thread_id, to } => {
+                if let Some(to) = &to {
+                    let thread = self.load_thread(&thread_id)?;
+                    if thread.status == ThreadStatus::Archived {
+                        return Err(ErrorBody::new(
+                            ErrorCode::Conflict,
+                            "the thread is archived",
+                        ));
+                    }
+                    // Picked by hand, and waits for the next message: nothing
+                    // is made for it before that.
+                    if *to == thread.harness && !self.was_cut_off(&thread)? {
+                        return Ok(Response::Ok);
+                    }
+                    let _ = self.env_async().await;
+                    self.ensure_workspace(&thread_id, "").await?;
+                }
+                self.thread_call(&thread_id, |reply| ThreadCmd::HandOff { to, reply })
+                    .await
+            }
             Request::ResumeAtReset { thread_id, on } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::ResumeAtReset { on, reply })
                     .await
@@ -1983,9 +2098,32 @@ impl Core {
                 }
                 done
             }
-            Request::SetPermissionMode { thread_id, mode } => {
+            Request::SetPermissionMode {
+                thread_id,
+                mode,
+                id,
+                agent,
+            } => {
+                // How much one of the agent's own modes allows is what the
+                // agent's list says, never the caller.
+                let (picked, agent) = match &id {
+                    Some(id) => {
+                        let by_id = self.mode_by_id(&thread_id, id, agent.as_ref());
+                        let (picked, agent) = by_id.await?;
+                        (picked, Some(agent))
+                    }
+                    None => {
+                        let level = mode;
+                        let picked = modes::Picked {
+                            level,
+                            ..Default::default()
+                        };
+                        (picked, agent)
+                    }
+                };
                 self.thread_call(&thread_id, |reply| ThreadCmd::SetPermissionMode {
-                    mode,
+                    picked,
+                    agent,
                     reply,
                 })
                 .await
@@ -2327,13 +2465,29 @@ impl Core {
                 command,
                 tab,
             } => self.browser_request(thread_id, command, tab).await,
-            Request::SetModel { thread_id, model } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetModel { model, reply })
-                    .await
+            Request::SetModel {
+                thread_id,
+                model,
+                agent,
+            } => {
+                self.thread_call(&thread_id, |reply| ThreadCmd::SetModel {
+                    model,
+                    agent,
+                    reply,
+                })
+                .await
             }
-            Request::SetEffort { thread_id, effort } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetEffort { effort, reply })
-                    .await
+            Request::SetEffort {
+                thread_id,
+                effort,
+                agent,
+            } => {
+                self.thread_call(&thread_id, |reply| ThreadCmd::SetEffort {
+                    effort,
+                    agent,
+                    reply,
+                })
+                .await
             }
             Request::SetThreadHarness {
                 thread_id,
@@ -2393,6 +2547,7 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
                     text,
                     attachments,
+                    by_person: true,
                     reply,
                 })
                 .await
@@ -2937,6 +3092,9 @@ impl Core {
             cwd: project.root_path.clone(),
             model,
             permission_mode,
+            mode_id: None,
+            mode_open: mode_open(permission_mode),
+            mode_unsure: false,
             effort,
             native_session_id: None,
             status: ThreadStatus::Idle,
@@ -2950,6 +3108,10 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
+            left: None,
+            starts_again: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -2985,7 +3147,9 @@ impl Core {
                 if matches!(
                     child.status,
                     ThreadStatus::Running | ThreadStatus::WaitingApproval
-                ) {
+                ) || child.starts_again
+                    || self.plan_use.is_changing(&child.id)
+                {
                     stopped |= self
                         .thread_call(&child.id, |reply| ThreadCmd::Interrupt { reply })
                         .await
@@ -3076,7 +3240,10 @@ impl Core {
     pub fn is_busy(&self) -> bool {
         self.with_store(|s| {
             Ok(!s.running_turns()?.is_empty()
-                || s.threads()?.iter().any(|t| !t.waiting_on.is_empty()))
+                || s.threads()?
+                    .iter()
+                    .any(|t| !t.waiting_on.is_empty() || t.starts_again)
+                || self.plan_use.any_changing())
         })
         .unwrap_or(true)
     }
@@ -3566,6 +3733,12 @@ pub(crate) fn thread_defaults(
     let set = |v: &str| (v != "auto" && !v.is_empty()).then(|| v.to_owned());
     let mode = serde_json::from_value(serde_json::json!(h.default_permission_mode)).ok();
     (set(&h.default_model), mode, set(&h.default_effort))
+}
+
+/// Whether a new thread's mode, `default` from the settings, is left to the
+/// agent: automatic, or as it works by itself if it has no such mode.
+pub(crate) fn mode_open(default: Option<loft_protocol::PermissionMode>) -> bool {
+    default == Some(loft_protocol::PermissionMode::Auto)
 }
 
 /// The login environment plus the agent's own `env` from its settings.
