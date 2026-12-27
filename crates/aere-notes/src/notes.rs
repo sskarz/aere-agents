@@ -10,7 +10,7 @@ use crate::{
     MAX_NOTES, MAX_RULES, Tidy,
     checks::{
         check_index, check_text, date_nudge, index_nudge, is_file_name, is_new_file_name,
-        is_note_name, is_only_quote, is_said, rule_refusal, stem,
+        is_note_name, is_only_quote, rule_refusal, said_words, stem,
     },
     file::{self, Lock},
     folder::{Change, Folder, Listing, Looked},
@@ -255,7 +255,7 @@ impl Notes {
             save.commit(&self.folder)?;
             return Ok(saved_index(INDEX, &text, &text));
         };
-        let (text, front) = self.check_rule(&listing, &save.meta, text, front, by, said)?;
+        let (text, front) = self.check_rule(&listing, &save, name, text, front, said)?;
         self.check_subject(&listing, name, &front)?;
         if listing.notes().count() >= MAX_NOTES {
             return Err(Refusal::new(format!(
@@ -350,7 +350,7 @@ impl Notes {
             save.commit(&self.folder)?;
             return Ok(saved_index(&file, &text, &new));
         };
-        let (text, front) = self.check_rule(&listing, &save.meta, text, front, by, said)?;
+        let (text, front) = self.check_rule(&listing, &save, &file, text, front, said)?;
         let old = Front::of(&current);
         let is_renamed = old
             .as_ref()
@@ -595,27 +595,43 @@ impl Notes {
     fn check_rule(
         &self,
         listing: &Listing,
-        meta: &Meta,
+        save: &Save<'_>,
+        file: &str,
         text: String,
         front: Front,
-        by: &Author,
         said: &[String],
     ) -> Result<(String, Front), Refusal> {
-        if by.is_person() || !says_rule(&text) {
+        if save.by.is_person() || !says_rule(&text) {
             return Ok((text, front));
         }
-        if by.is_tidy() {
+        if save.by.is_tidy() {
             return Err(Refusal::new(
                 "The tidy can't make a rule: leave rules to the person.",
             ));
         }
         let quote = front.source.unwrap_or_default();
-        if !is_said(&quote, said) || !is_only_quote(&body(&text), &quote) {
+        if !is_only_quote(&body(&text), &quote) {
             return Err(rule_refusal());
         }
-        let rules = listing
-            .notes()
-            .filter(|file| meta.files.get(*file).is_some_and(|record| record.is_rule));
+        // In their spelling: "???" after it would say something else.
+        let quote = said_words(&quote, said).ok_or_else(rule_refusal)?;
+        let (_, index) = self.index(listing)?;
+        let index = plain(index.as_deref().unwrap_or_default());
+        // Nobody but the person could take that out again.
+        if lines_with(&index, file)
+            .iter()
+            .any(|line| !is_line_of(line, file))
+        {
+            return Err(Refusal::new(format!(
+                "Another line of {INDEX} names {file} already. Take that out first, or give the rule another file name."
+            )));
+        }
+        let rules = listing.notes().filter(|file| {
+            save.meta
+                .files
+                .get(*file)
+                .is_some_and(|record| record.is_rule)
+        });
         if rules.count() >= MAX_RULES {
             return Err(Refusal::new(format!(
                 "The memory already holds {MAX_RULES} rules, the most that agents can make. The person can remove some."

@@ -197,14 +197,86 @@ fn a_locked_file_stops_only_its_own_save() {
 fn a_locked_file_doesnt_block_what_a_kill_left() {
     let rename = |lab: &Lab| SAVES[1].1(lab).is_ok();
     let first = ready();
+    let (old, new) = old_and_new(&first, SAVES[1].1);
     for file in ["a.md", INDEX] {
         for steps in 0.. {
             let lab = first.copy();
             let (_, was_killed) = after(steps, Then::Dead, || rename(&lab));
-            locked(file, || lab.notes.overview().unwrap());
+            // Whichever it is then, it stays.
+            let seen = locked(file, || State::of(&lab));
+            assert!(seen == old || seen == new, "{file}, {steps}");
+            assert_eq!(State::of(&lab), seen, "{file}, {steps}");
             if !was_killed {
                 break;
             }
+        }
+    }
+}
+
+/// The disk is full right after a kill, or after a save that couldn't clear up.
+#[test]
+fn a_full_disk_doesnt_block_notes_that_are_whole() {
+    let first = ready();
+    let (old, new) = old_and_new(&first, SAVES[1].1);
+    let own = first.notes.path().join(".aere/pending.json");
+    let mut seen = 0;
+    for steps in 0.. {
+        let lab = first.copy();
+        let (_, was_killed) = after(steps, Then::Dead, || SAVES[1].1(&lab).is_ok());
+        let whole = [&old, &new].into_iter().find(|state| {
+            let texts =
+                ["a.md", "b.md"].map(|file| fs::read_to_string(lab.notes.path().join(file)).ok());
+            let index = fs::read_to_string(lab.notes.path().join(INDEX)).ok();
+            let is = |file: &str, text: &Option<String>| state.texts[state.place(file)] == *text;
+            let meta = lab.notes.folder.meta().unwrap();
+            let is_signed = meta.signed("a.md", texts[0].as_deref().unwrap()).is_some();
+            is("a.md", &texts[0])
+                && is("b.md", &texts[1])
+                && state.overview.index == index
+                && is_signed
+        });
+        let is_left = lab
+            .notes
+            .path()
+            .join(own.strip_prefix(first.notes.path()).unwrap())
+            .exists();
+        if let Some(whole) = whole
+            && is_left
+        {
+            let is_new = whole == &new;
+            let look = || lab.notes.overview().is_ok();
+            // Nothing is made yet: that is given up. All is made: it stays.
+            assert!(after(0, Then::Full, look).0, "{steps}");
+            assert_eq!(&State::of(&lab), whole, "{steps}");
+            seen += if is_new { 1 } else { 100 };
+        }
+        if !was_killed {
+            break;
+        }
+    }
+    assert!(seen > 100 && seen % 100 > 0, "{seen}");
+}
+
+/// Two names that are one file on a Mac or on Windows.
+#[test]
+fn what_goes_goes_before_what_comes() {
+    let first = ready();
+    let text = first.text("a.md").unwrap();
+    for steps in 0.. {
+        let lab = first.copy();
+        let folder = &lab.notes.folder;
+        let changes = vec![
+            Change::new("A.md", None, Some("New.")),
+            Change::new("a.md", Some(&text), None),
+        ];
+        let meta = folder.meta().unwrap();
+        let commit = || folder.commit(changes, meta, lab.now()).is_ok();
+        let (_, was_killed) = after(steps, Then::Dead, commit);
+        let names = files(lab.notes.path());
+        let is_there = |name: &str| names.contains_key(Path::new(name));
+        assert!(!(is_there("a.md") && is_there("A.md")), "{steps}");
+        if !was_killed {
+            break;
         }
     }
 }

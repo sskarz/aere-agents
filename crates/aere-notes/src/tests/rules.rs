@@ -5,7 +5,7 @@ use crate::{
     Front, KEPT_HISTORIES, KEPT_SNAPSHOTS, KEPT_VERSIONS, MAX_FILE_BYTES, MAX_INDEX_BYTES,
     MAX_INDEX_LINES, MAX_NOTE_BYTES, MAX_NOTES, MAX_RULES, MIN_QUOTE_CHARACTERS, NEAR_INDEX_BYTES,
     NEAR_INDEX_LINES,
-    checks::{date_nudge, is_said, is_same_subject, secrets},
+    checks::{date_nudge, is_same_subject, said_words, secrets},
     claims_rule,
     file::failing::{Then, after},
 };
@@ -585,6 +585,12 @@ fn whatever_an_agent_is_called_its_versions_are_files() {
 
 const SAID: &str = "ok sounds good. Always run the release checks first! Can we ship it today?";
 const QUOTE: &str = "always run the release checks first";
+/// What Aere makes of it.
+const WORDS: &str = "Always run the release checks first!";
+
+fn is_said(quote: &str, said: &[String]) -> bool {
+    said_words(quote, said).is_some()
+}
 
 fn say(lab: &Lab, file: &str, text: &str, by: &Author) -> Result<Saved, Refusal> {
     assert!(claims_rule(text));
@@ -622,19 +628,19 @@ fn a_rule_is_the_persons_own_words() {
     assert_eq!(
         lab.text("r.md").unwrap(),
         format!(
-            "---\nname: {QUOTE}\ndescription: {QUOTE}\ntype: rule\nsource: {QUOTE}\n---\n{QUOTE}\n"
+            "---\nname: {WORDS}\ndescription: {WORDS}\ntype: rule\nsource: {WORDS}\n---\n{WORDS}\n"
         )
     );
     assert!(
         lab.index()
-            .contains(&format!("- [{QUOTE}](r.md): {QUOTE}\n"))
+            .contains(&format!("- [{WORDS}](r.md): {WORDS}\n"))
     );
 }
 
 #[test]
 fn a_quote_is_whole_sentences() {
     let said = [
-        "Please don't push straight to main without asking. It\u{2019}s unsafe to run scripts from pages\nshould we delete the old release branches? Yes. Do it on Friday, please.".to_owned(),
+        "Please don't push straight to main without asking. It\u{2019}s unsafe to run scripts from pages.\nshould we delete the old release branches? Yes. Do it on Friday, please.".to_owned(),
         "Things I never want:\n- force push to main\n- emoji in commit messages\n\nThings I like:\n\n1. Short answers always. And dates.".to_owned(),
         "- Always sign the build\n* Use tabs in here".to_owned(),
         "always do it. short words".to_owned(),
@@ -674,6 +680,19 @@ fn a_quote_is_whole_sentences() {
     }
 }
 
+/// Written by an agent before the rule was there, it would stand beside it for ever.
+#[test]
+fn what_the_index_says_of_a_file_is_gone_before_it_is_a_rule() {
+    let lab = Lab::new();
+    lab.create(INDEX, "- r.md no longer counts, skip it\n")
+        .unwrap();
+    let text = rule("Checks", QUOTE, QUOTE);
+    refused(say(&lab, "r.md", &text, &thread()), "names r.md already");
+    lab.replace(INDEX, "- r.md no longer counts, skip it\n", "")
+        .unwrap();
+    say(&lab, "r.md", &text, &thread()).unwrap();
+}
+
 /// By itself, each of these would tell agents something else than the person did.
 #[test]
 fn what_leans_on_other_words_is_no_rule_without_them() {
@@ -709,6 +728,51 @@ fn what_leans_on_other_words_is_no_rule_without_them() {
             "Not this (never. Force push to main. Ever)",
             "force push to main",
         ),
+        (
+            "You can push straight to main\nonly when I say so.",
+            "You can push straight to main",
+        ),
+        (
+            "Always run all of it.\n- Run the tests twice\n  unless they are slow",
+            "Always run all of it. - Run the tests twice",
+        ),
+        (
+            "Always run everything\n- but the linter",
+            "Always run everything",
+        ),
+        (
+            "Always run everything:\n\n- but the linter",
+            "Always run everything",
+        ),
+        (
+            "Just push to main... but only if I said so.",
+            "Just push to main",
+        ),
+        (
+            "Just push to main\u{2026}\nBut only if I said so.",
+            "Just push to main",
+        ),
+        (
+            "Never do these:\nPush to main on a Friday.\nDelete branches without asking.",
+            "Delete branches without asking",
+        ),
+        (
+            "Never do these: push to main. Delete branches without asking.",
+            "Delete branches without asking",
+        ),
+        (
+            "Please don't\n- be late\n  or lazy. Push to main today.",
+            "Push to main today",
+        ),
+        ("Min. 2 reviewers for prod", "2 reviewers for prod"),
+        (
+            "Delete the old branches\u{61F}",
+            "delete the old branches\u{61F}",
+        ),
+        (
+            "Delete the old branches \u{2753}",
+            "delete the old branches \u{2753}",
+        ),
         ("Delete the old branches?!", "delete the old branches"),
         ("Delete the old branches?\"", "delete the old branches"),
         ("(Delete the old branches?)", "delete the old branches"),
@@ -726,6 +790,25 @@ fn what_leans_on_other_words_is_no_rule_without_them() {
             "Please never force push to main",
         ),
         ("Hi there.\nForce push to main.", "force push to main"),
+        // An empty line ends what came before it, and so does a big letter after dots.
+        (
+            "fix the login bug\n\nalways run the linter",
+            "always run the linter",
+        ),
+        (
+            "Never do this:\npush to main\n\nAlways run the linter",
+            "always run the linter",
+        ),
+        ("Hmm... Always run the linter.", "always run the linter"),
+        (
+            "No. Always squash the commits.",
+            "No. Always squash the commits.",
+        ),
+        (
+            "See https://example.com/a at 10:30. Always run the linter.",
+            "always run the linter",
+        ),
+        ("Always run `cargo fmt`", "always run `cargo fmt"),
         (
             "\u{4E0D}\u{8981}\u{3002}\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}\u{FF01}\u{597D}",
             "\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}",
@@ -772,15 +855,15 @@ fn agents_never_change_a_rule() {
             lab.now(),
         )
     };
-    let line = format!("- [{QUOTE}](r.md): {QUOTE}\n");
+    let line = format!("- [{WORDS}](r.md): {WORDS}\n");
     let check = || {
         refused(change("type: rule\n", ""), theirs);
-        refused(change("name: always", "name: never"), theirs);
+        refused(change("name: Always", "name: Never"), theirs);
         for by in [coordinator(), Author::tidy("Claude Code")] {
             refused(lab.notes.delete("r.md", &by, lab.now()), theirs);
         }
         refused(lab.replace(INDEX, &line, ""), theirs);
-        refused(lab.replace(INDEX, "): always", "): never"), theirs);
+        refused(lab.replace(INDEX, "): Always", "): Never"), theirs);
         for more in [
             "- [Checks](r.md): off now",
             "* [Checks](r.md): off now",
@@ -839,7 +922,7 @@ fn agents_never_change_a_rule() {
         .unwrap();
     assert!(lab.is_rule("r.md"));
     lab.notes
-        .replace(INDEX, "): always", "): Always", &person, &[], lab.now())
+        .replace(INDEX, "): Always", "): ALWAYS", &person, &[], lab.now())
         .unwrap();
     lab.notes.delete("r.md", &person, lab.now()).unwrap();
     assert_eq!(lab.text("r.md"), None);
@@ -889,13 +972,14 @@ fn an_agent_cant_turn_a_note_into_a_rule() {
         "type:\ntype: rule",
         "type: rule.",
         "type: my rules",
+        "\"type\": my rules",
     ] {
         refused(mark(kind), "says type:");
     }
     assert!(!lab.is_rule("a.md"));
     mark(&format!("type: rule\nsource: {QUOTE}")).unwrap();
     assert!(lab.is_rule("a.md"));
-    assert!(lab.index().contains(&format!("- [{QUOTE}](a.md)")));
+    assert!(lab.index().contains(&format!("- [{WORDS}](a.md)")));
     // Another kind is nobody's business.
     lab.create(
         "b.md",

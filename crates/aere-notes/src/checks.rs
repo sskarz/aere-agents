@@ -319,46 +319,76 @@ pub(crate) fn plain_quote(text: &str) -> String {
         .replace(['\u{2019}', '\u{2018}'], "'")
         .replace(['\u{201C}', '\u{201D}'], "\"");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    text.trim_matches(|c: char| "\"' .,;:!?。！？".contains(c))
+    text.trim_matches(|c: char| "\"' .,;:!?。！？*_`".contains(c))
         .to_owned()
 }
 
 /// A sentence of the person's, or a line without an end.
 struct Sentence<'a> {
     text: &'a str,
-    /// It may say something else by itself: an entry of a list, or a line that goes on with the one above.
+    /// It may say something else by itself: an entry of a list, what comes after a colon, or a line that goes on with the one above.
     leans_on_others: bool,
+    /// What comes before it isn't whole without it.
+    goes_on: bool,
     is_question: bool,
 }
 
 /// Where in doubt, a sentence is longer or leans on others: then a rule is refused, not bent.
 fn sentences(said: &str) -> Vec<Sentence<'_>> {
     static END: LazyLock<Regex> =
-        LazyLock::new(|| pattern(r#"[.!?…]+["'”’)*_]*\s+|[。！？]+["'”’」)*_]*\s*"#));
-    static ENTRY: LazyLock<Regex> = LazyLock::new(|| pattern(r"^\s*(?:[-*+•–]|\w{1,3}[.)])\s+"));
+        LazyLock::new(|| pattern(r#"[.!?…]+["'”’)*_`]*\s+|[。！？]+["'”’」)*_`]*\s*"#));
+    static ENTRY: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"^\s*(?:[-*+•–]|(?:[0-9]{1,3}|[A-Za-z]|[ivxIVX]{1,4})[.)])\s+"));
     static SHORT: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(r"(?i)(?:\b\w|\b(?:etc|vs|dr|mr|mrs|ms|st|no|nr|approx|incl|excl|esp|cf|ca))\.\s+$")
+        pattern(
+            r"(?i)(?:\b\w|\b(?:etc|vs|dr|mr|mrs|ms|st|no|nr|approx|incl|excl|esp|cf|ca|min|max))\.\s+$",
+        )
     });
+    static COLON: LazyLock<Regex> = LazyLock::new(|| pattern(r#":["'”’)*_`]*(?:\s|$)|："#));
+    const AROUND: [char; 9] = ['"', '\'', '”', '’', '」', ')', '*', '_', '`'];
+    // Not `;`, which Greek has for it too: most write it for something else.
+    const OTHER_QUESTIONS: [char; 9] = ['؟', '\u{37E}', '՞', '⸮', '❓', '❔', '⁇', '⁈', '⁉'];
     let mut sentences = Vec::new();
+    // Whether a line that isn't an entry came before, wherever.
     let mut is_under_a_line = false;
+    // The same for the entry that this line may be a part of.
+    let mut is_entry_under = false;
+    let mut is_after_entry = false;
+    // Whether the line above has no end.
     let mut goes_on = false;
-    for line in said.lines().filter(|line| !line.trim().is_empty()) {
+    // After a colon, up to an empty line. `Some(false)`: nothing came after it yet.
+    let mut colon = None;
+    for line in said.lines() {
+        if line.trim().is_empty() {
+            colon = colon.filter(|is_used| !is_used);
+            goes_on = colon.is_some();
+            is_entry_under = false;
+            continue;
+        }
         let entry = ENTRY.find(line);
-        let leans = if entry.is_some() {
-            is_under_a_line
+        let is_more = goes_on && !(entry.is_some() && is_after_entry);
+        if entry.is_some() {
+            is_entry_under = is_under_a_line;
         } else {
             is_under_a_line = true;
-            goes_on
-        };
+        }
+        is_after_entry = entry.is_some();
+        colon = colon.map(|_| true);
         // The mark of an entry that stands for itself isn't part of what it says.
         let line = match entry {
-            Some(mark) if !leans => &line[mark.end()..],
+            Some(mark) if !is_entry_under && colon.is_none() => &line[mark.end()..],
             _ => line,
+        };
+        let is_open = |text: &str| {
+            let text = text.trim_end().trim_end_matches(AROUND);
+            text.ends_with("..") || text.ends_with('…')
         };
         let ends = END
             .find_iter(line)
             .map(|end| end.end())
-            .filter(|end| !SHORT.is_match(&line[..*end]));
+            .filter(|end| !SHORT.is_match(&line[..*end]))
+            // "Push it... but only on Mondays"
+            .filter(|end| !is_open(&line[..*end]) || line[*end..].starts_with(char::is_uppercase));
         let mut start = 0;
         for end in ends.chain(iter::once(line.len())) {
             let (before, text) = (&line[..start], line[start..end].trim());
@@ -373,43 +403,59 @@ fn sentences(said: &str) -> Vec<Sentence<'_>> {
             let after = text.trim_end_matches(|c: char| !c.is_alphanumeric());
             sentences.push(Sentence {
                 text,
-                // A whole entry: what it is under may turn each of its sentences.
-                leans_on_others: leans && (is_first || entry.is_some()) || is_inside,
-                is_question: text[after.len()..].contains(['?', '？']),
+                leans_on_others: is_entry_under
+                    || colon.is_some()
+                    || is_first && is_more
+                    || is_inside,
+                goes_on: is_first && is_more,
+                is_question: text[after.len()..].contains(['?', '？'])
+                    || text.contains(OTHER_QUESTIONS),
             });
+            if COLON.is_match(text) {
+                colon = Some(true);
+            }
         }
-        goes_on = !line
-            .trim_end()
-            .trim_end_matches(['"', '\'', '”', '’', '」', ')', '*', '_'])
-            .ends_with(['.', '!', '?', '…', '。', '！', '？']);
+        let end = line.trim_end().trim_end_matches(AROUND);
+        if end.ends_with([':', '：']) {
+            colon = Some(false);
+        }
+        goes_on = is_open(end) || !end.ends_with(['.', '!', '?', '。', '！', '？']);
     }
     sentences
 }
 
-/// Whether `quote` is something the person wrote, whole: a part of a sentence may say the opposite, and a question says nothing.
-pub(crate) fn is_said(quote: &str, said: &[String]) -> bool {
+/// What the person wrote that `quote` is, in their own spelling. It has to be whole: a part of a sentence may say the opposite,
+/// and a question says nothing.
+pub(crate) fn said_words(quote: &str, said: &[String]) -> Option<String> {
     let quote = plain_quote(quote);
     if characters(&quote) < MIN_QUOTE_CHARACTERS {
-        return false;
+        return None;
     }
-    said.iter().any(|said| {
+    said.iter().find_map(|said| {
         let sentences = sentences(said);
-        (0..sentences.len()).any(|start| {
+        (0..sentences.len()).find_map(|start| {
+            if sentences[start].leans_on_others {
+                return None;
+            }
             let mut whole = String::new();
-            for sentence in &sentences[start..] {
-                if sentence.is_question || whole.is_empty() && sentence.leans_on_others {
-                    return false;
+            for (at, sentence) in sentences.iter().enumerate().skip(start) {
+                if sentence.is_question {
+                    return None;
                 }
-                whole = format!("{whole} {}", sentence.text);
+                if !whole.is_empty() {
+                    whole.push(' ');
+                }
+                whole += sentence.text;
                 let so_far = plain_quote(&whole);
                 if so_far == quote {
-                    return true;
+                    let is_whole = sentences.get(at + 1).is_none_or(|next| !next.goes_on);
+                    return is_whole.then_some(whole);
                 }
                 if !quote.starts_with(&so_far) {
-                    return false;
+                    return None;
                 }
             }
-            false
+            None
         })
     })
 }

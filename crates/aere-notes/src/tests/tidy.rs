@@ -318,6 +318,11 @@ fn a_rule_comes_through_a_tidy_unchanged() {
         }
     });
     refused(refusal, "too many notes");
+    for name in ["x](a.md) y.md", "a b.md"] {
+        let text = note("Odd", "Something else", "");
+        let refusal = tamper(&|staged| std::fs::write(staged.join(name), &text).unwrap());
+        refused(refusal, "a name that agents can't");
+    }
     assert_eq!(lab.index(), index);
     assert!(lab.text("a.md").unwrap().contains("Theirs."));
 }
@@ -469,6 +474,11 @@ fn a_tidy_can_shorten_what_was_too_long() {
         )
         .unwrap();
     assert_eq!(done(run.finish(lab.now()).unwrap()).removed, ["Gamma"]);
+    // A line of the person's that names it doesn't stop an edit of another.
+    lab.notes.write("c.md", &sly, None, lab.now()).unwrap();
+    lab.replace(INDEX, "- more\n- more\n- more\n- more\n- more\n", "")
+        .unwrap();
+    lab.notes.delete("c.md", &thread(), lab.now()).unwrap();
     assert!(!lab.index().contains("c.md") && lab.index().contains("(r.md): Exactly"));
 }
 
@@ -506,4 +516,56 @@ fn a_tidy_thrown_away_leaves_the_earlier_sets() {
     std::fs::remove_file(tidy_file(&lab, "tally.json")).unwrap();
     drop(run);
     assert_eq!(tidy(&lab).snapshots().unwrap().len(), 1);
+}
+
+/// The set that Undo needs is still there, and so is what it is for.
+#[test]
+fn a_failed_tidy_leaves_the_undo_of_the_one_before() {
+    let lab = ready();
+    let first = tidied(&lab, "Old.", "New.");
+    let run = tidy(&lab).begin().unwrap().unwrap();
+    run.notes()
+        .replace("a.md", "New.", "Newer.", &tidy_author(), &[], lab.now())
+        .unwrap();
+    let finish = || run.finish(lab.now());
+    refused(crate::file::failing::locked("a.md", finish), "locked");
+    assert_eq!(tidy(&lab).tally().unwrap().last, Some(first));
+    tidy(&lab).undo(lab.now()).unwrap();
+    assert!(lab.text("a.md").unwrap().contains("Old."));
+}
+
+#[test]
+fn the_first_notes_of_a_tidy_can_be_undone() {
+    let lab = Lab::new();
+    let run = tidy(&lab).begin().unwrap().unwrap();
+    let text = note("Alpha", "First", "");
+    run.notes()
+        .create("a.md", &text, &tidy_author(), &[], lab.now())
+        .unwrap();
+    done(run.finish(lab.now()).unwrap());
+    tidy(&lab).undo(lab.now()).unwrap();
+    assert!(lab.notes.overview().unwrap().notes.is_empty());
+    assert_eq!(lab.notes.overview().unwrap().index, None);
+}
+
+/// Killed in the middle of clearing one away, or with made up times among them.
+#[test]
+fn a_set_is_whole_or_not_there() {
+    let lab = ready();
+    let kept = tidied(&lab, "Old.", "0.").snapshot.unwrap();
+    let sets = tidy_file(&lab, "snapshots");
+    // What is left of one isn't offered, and goes with the next.
+    std::fs::create_dir_all(sets.join("gone")).unwrap();
+    std::fs::write(sets.join("gone/b.md"), "").unwrap();
+    assert_eq!(tidy(&lab).snapshots().unwrap().len(), 1);
+    for number in 0..KEPT_SNAPSHOTS + 2 {
+        std::fs::create_dir(sets.join(format!("9999-01-0{}T00_00_00.000Z", number + 1))).unwrap();
+    }
+    let last = tidied(&lab, "0.", "1.").snapshot.unwrap();
+    let left: Vec<_> = tidy(&lab).snapshots().unwrap();
+    assert_eq!(left.len(), KEPT_SNAPSHOTS);
+    for real in [&kept, &last] {
+        assert!(left.iter().any(|set| &set.name == real), "{real}");
+    }
+    assert!(!sets.join("gone").exists());
 }

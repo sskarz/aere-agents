@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     INDEX, KEPT_SNAPSHOTS, MAX_NOTES, Notes,
-    checks::{check_text, stem},
+    checks::{check_text, is_note_name, stem},
     file::{self, Lock},
     folder::{Change, Folder, Listing},
     meta::{
@@ -233,11 +233,8 @@ impl Tidy {
         Ok(snapshots)
     }
 
-    /// Keeps `set` as a snapshot. `None`: there was nothing to keep.
-    fn keep(&self, set: &Set, now: SystemTime) -> Result<Option<String>, Refusal> {
-        if set.notes.is_empty() {
-            return Ok(None);
-        }
+    /// Keeps `set` as a snapshot. Also an empty one: Undo of the first tidy needs it.
+    fn keep(&self, set: &Set, now: SystemTime) -> Result<String, Refusal> {
         self.make_folders()?;
         let folder = self.own.join("snapshots");
         file::make_folder(&folder)?;
@@ -249,11 +246,19 @@ impl Tidy {
         set.write(&new)?;
         file::rename(&new.0, &folder.join(&name))?;
         file::remember(&folder);
-        Ok(Some(name))
+        Ok(name)
     }
 
     fn drop_snapshot(&self, name: &str) -> std::io::Result<()> {
-        file::remove_folder(&self.own.join("snapshots").join(name))
+        // Under another name first: half of a set would pass for a whole one.
+        let folder = self.own.join("snapshots");
+        let gone = folder.join("gone");
+        file::remove_folder(&gone)?;
+        file::rename(&folder.join(name), &gone)?;
+        file::remember(&folder);
+        // What stays of it goes with the next one.
+        let _ = file::remove_folder(&gone);
+        Ok(())
     }
 
     /// Makes an earlier set the project's notes again. What is there now is kept as one in turn.
@@ -272,9 +277,7 @@ impl Tidy {
         if !changes.is_empty() {
             let kept = self.keep(&current, now)?;
             if let Err(refusal) = self.notes.folder.commit(changes, meta, now) {
-                if let Some(kept) = kept {
-                    let _ = self.drop_snapshot(&kept);
-                }
+                let _ = self.drop_snapshot(&kept);
                 return Err(refusal);
             }
         }
@@ -379,7 +382,7 @@ impl Run {
         }
         let mut outcome = before.outcome(&changes, whole_seconds(now));
         if !changes.is_empty() {
-            outcome.snapshot = tidy.keep(&before, now)?;
+            outcome.snapshot = Some(tidy.keep(&before, now)?);
             // Before the notes change, or a kill right after that would leave no Undo.
             let last = tidy.read_tally()?.last;
             let done = tidy
@@ -424,6 +427,11 @@ impl Run {
                 }
                 continue;
             };
+            if was.is_none() && !is_index && !is_note_name(file) {
+                return Err(Refusal::new(
+                    "The tidy gave a note a name that agents can't.",
+                ));
+            }
             check_text(is_index, was.as_deref(), now, false)?;
             if is_index {
                 let was = was.as_deref().unwrap_or_default();

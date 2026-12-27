@@ -316,7 +316,12 @@ impl Folder {
 
     fn write_meta(&self, meta: &Meta) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(meta)?;
-        file::write(&self.own(), &self.own().join("meta.json"), &bytes)
+        let path = self.own().join("meta.json");
+        // A full disk doesn't matter where nothing is to be written.
+        if file::read_own(&path, MAX_META_BYTES)?.is_some_and(|found| found.bytes == bytes) {
+            return Ok(());
+        }
+        file::write(&self.own(), &path, &bytes)
     }
 
     /// For a folder that nobody uses yet.

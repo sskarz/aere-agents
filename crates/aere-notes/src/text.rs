@@ -94,7 +94,7 @@ pub(crate) fn kinds(note: &str) -> Vec<String> {
     lines
         .take_while(|line| *line != "---")
         .filter_map(|line| line.split_once(':'))
-        .filter(|(key, _)| key.trim().eq_ignore_ascii_case("type"))
+        .filter(|(key, _)| without_quotes(key.trim()).eq_ignore_ascii_case("type"))
         .map(|(_, value)| without_quotes(value.trim()).to_lowercase())
         .collect()
 }
