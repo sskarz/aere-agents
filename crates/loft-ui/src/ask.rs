@@ -12,9 +12,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
     CardPress, DecisionKind, Item, ItemBody, ItemStatus, Question, QuestionAnswer, RequestKind,
@@ -41,7 +42,7 @@ pub(crate) fn is_record(item: &Item) -> bool {
 }
 
 /// The open form for one question or plan request.
-pub(crate) struct AskForm {
+pub struct AskForm {
     pub(crate) request: RuntimeRequest,
     store: Entity<AppStore>,
     /// Who asks.
@@ -227,6 +228,16 @@ impl AskForm {
             on_card_of: Some(project),
             ..Self::new(request, store, thread, false, window, cx)
         }
+    }
+
+    /// What was typed and not sent, and whether the keys still go there.
+    pub(crate) fn unsent(&self, window: &Window, cx: &App) -> (Option<String>, bool) {
+        let field = self.other.get(self.current);
+        let typed = field.map(|field| field.read(cx).value().to_string());
+        let typed = typed.filter(|typed| !self.sent && !typed.trim().is_empty());
+        let has_keys = self.focus.contains_focused(window, cx)
+            || field.is_some_and(|f| f.read(cx).focus_handle(cx).contains_focused(window, cx));
+        (typed, has_keys)
     }
 
     fn typed(&self, ix: usize, cx: &App) -> Option<String> {

@@ -12,7 +12,7 @@
 use anyhow::{Context as _, Result};
 use loft_protocol::{
     Automation, AutomationId, Event, EventEnvelope, Item, ItemId, Project, ProjectId,
-    RuntimeRequest, Thread, ThreadId, Turn,
+    RuntimeRequest, Thread, ThreadId, ThreadStatus, Turn,
 };
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -458,15 +458,9 @@ impl Store {
                     | Event::AutomationDeleted { .. }
             );
             apply(&tx, &event)?;
-            let seq: i64 = tx
-                .prepare_cached("UPDATE last_event SET seq = seq + 1 RETURNING seq")?
-                .query_row([], |r| r.get(0))?;
-            out.push(EventEnvelope {
-                seq: seq as u64,
-                at_ms: now_ms(),
-                event,
-            });
+            out.push(numbered(&tx, event)?);
         }
+        say_who_waits(&tx, &mut out)?;
         tx.commit()?;
         #[cfg(feature = "test-support")]
         self.life.wrote();
@@ -686,6 +680,13 @@ impl Store {
 
     pub fn thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
         self.query_one("SELECT data FROM threads WHERE id = ?1", [id.as_str()])
+    }
+
+    pub fn last_turn(&self, thread: &ThreadId) -> Result<Option<Turn>> {
+        self.query_one(
+            "SELECT data FROM turns WHERE thread_id = ?1 ORDER BY ordinal DESC LIMIT 1",
+            [thread.as_str()],
+        )
     }
 
     pub fn turns(&self, thread: &ThreadId) -> Result<Vec<Turn>> {
@@ -951,6 +952,90 @@ fn remove(path: &Path) -> std::io::Result<()> {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
         _ => Ok(()),
     }
+}
+
+fn numbered(conn: &Connection, event: Event) -> Result<EventEnvelope> {
+    let seq: i64 = conn
+        .prepare_cached("UPDATE last_event SET seq = seq + 1 RETURNING seq")?
+        .query_row([], |r| r.get(0))?;
+    Ok(EventEnvelope {
+        seq: seq as u64,
+        at_ms: now_ms(),
+        event,
+    })
+}
+
+/// Put right what the threads of these events say about waiting for the
+/// person ([`Thread::waits_for_person`]), with an event more for one that has
+/// none of its own here.
+fn say_who_waits(conn: &Connection, events: &mut Vec<EventEnvelope>) -> Result<()> {
+    let mut threads: Vec<ThreadId> = Vec::new();
+    for envelope in events.iter() {
+        if let Event::ThreadCreated { .. }
+        | Event::ThreadUpdated { .. }
+        | Event::RequestOpened { .. }
+        | Event::RequestUpdated { .. }
+        | Event::QueueUpdated { .. } = &envelope.event
+            && let Some(thread) = envelope.event.thread_id()
+            && !threads.contains(thread)
+        {
+            threads.push(thread.clone());
+        }
+    }
+    for id in threads {
+        let mut own: Vec<&mut Thread> = (events.iter_mut())
+            .filter_map(|envelope| match &mut envelope.event {
+                Event::ThreadCreated { thread } | Event::ThreadUpdated { thread }
+                    if thread.id == id =>
+                {
+                    Some(thread)
+                }
+                _ => None,
+            })
+            .collect();
+        let stored = match own.last() {
+            Some(thread) => Some((**thread).clone()),
+            None => conn
+                .prepare_cached("SELECT data FROM threads WHERE id = ?1")?
+                .query_row([id.as_str()], |r| Ok(read(r.get_ref(0)?)))
+                .optional()?
+                .flatten(),
+        };
+        // (Or deleted in the same stroke.)
+        let Some(mut thread) = stored.filter(|_| thread_exists(conn, &id).unwrap_or(false)) else {
+            continue;
+        };
+        let waits = waits_for_person(conn, &thread)?;
+        for thread in &mut own {
+            thread.waits_for_person = waits;
+        }
+        if thread.waits_for_person == waits {
+            continue;
+        }
+        let is_said = !own.is_empty();
+        thread.waits_for_person = waits;
+        let event = Event::ThreadUpdated { thread };
+        apply(conn, &event)?;
+        if !is_said {
+            events.push(numbered(conn, event)?);
+        }
+    }
+    Ok(())
+}
+
+fn waits_for_person(conn: &Connection, thread: &Thread) -> Result<bool> {
+    if thread.status == ThreadStatus::Archived || thread.is_resolved() {
+        return Ok(false);
+    }
+    if let ThreadStatus::WaitingApproval | ThreadStatus::Error = thread.status {
+        return Ok(true);
+    }
+    let sql = "SELECT EXISTS(SELECT 1 FROM requests
+                   WHERE thread_id = ?1 AND json_extract(data, '$.status') = 'open')
+               OR EXISTS(SELECT 1 FROM queues, json_each(queues.data) AS message
+                   WHERE thread_id = ?1 AND json_extract(message.value, '$.is_held'))";
+    let mut waits = conn.prepare_cached(sql)?;
+    Ok(waits.query_row([thread.id.as_str()], |r| r.get(0))?)
 }
 
 fn thread_exists(conn: &Connection, thread: &ThreadId) -> Result<bool> {
@@ -1261,6 +1346,7 @@ mod tests {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -1456,6 +1542,105 @@ mod tests {
             .commit(vec![Event::ProjectRemoved { project_id }])
             .unwrap();
         assert!(!on_disk(dir.path(), "/tmp/p"));
+    }
+
+    /// Whatever a thread is written with, it says what the store knows.
+    #[test]
+    fn a_thread_says_whether_it_waits_for_the_person() {
+        use loft_protocol::{RequestId, RequestKind, RequestStatus, StartedBy, ThreadRole};
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let mut t = thread(&p);
+        let created = Event::ThreadCreated { thread: t.clone() };
+        store
+            .commit(vec![Event::ProjectAdded { project: p }, created])
+            .unwrap();
+        let says = |store: &Store| store.thread(&t.id).unwrap().unwrap().waits_for_person;
+        let request = |status| RuntimeRequest {
+            id: RequestId("asked".into()),
+            thread_id: t.id.clone(),
+            turn_id: None,
+            item_id: None,
+            kind: RequestKind::Question,
+            title: "Oak?".into(),
+            detail: serde_json::Value::Null,
+            options: vec![],
+            status,
+            decision: None,
+            opened_at_ms: 1,
+            reply: None,
+        };
+        let queue = |is_held| Event::QueueUpdated {
+            thread_id: t.id.clone(),
+            queue: vec![QueuedMessage {
+                id: 1,
+                text: r#""is_held":true"#.into(),
+                attachments: vec![],
+                queued_at_ms: 1,
+                from: None,
+                most: None,
+                is_held,
+            }],
+        };
+        let opened = Event::RequestOpened {
+            request: request(RequestStatus::Open),
+        };
+        let closed = Event::RequestUpdated {
+            request: request(RequestStatus::Resolved),
+        };
+        // Each with an event more for whoever listens, and only for a change.
+        for (event, waits, events) in [
+            (queue(false), false, 1),
+            (opened.clone(), true, 2),
+            (queue(true), true, 1),
+            (closed.clone(), true, 1),
+            (queue(false), false, 2),
+            (opened, true, 2),
+        ] {
+            let made = store.commit(vec![event]).unwrap();
+            assert_eq!(made.len(), events);
+            if let Some(Event::ThreadUpdated { thread }) = made.get(1).map(|made| &made.event) {
+                assert_eq!(thread.waits_for_person, waits);
+            }
+            assert_eq!(says(&store), waits);
+        }
+        // Not what whoever writes the thread believes.
+        for (status, is_resolved, waits) in [
+            (ThreadStatus::Running, false, true),
+            (ThreadStatus::Idle, true, false),
+            (ThreadStatus::Archived, false, false),
+        ] {
+            t.status = status;
+            t.role = Some(ThreadRole::Thread {
+                number: 1,
+                started_by: StartedBy::Person,
+                resolved: is_resolved,
+            });
+            let made = store.commit(vec![Event::ThreadUpdated { thread: t.clone() }]);
+            let made = made.unwrap();
+            assert_eq!(made.len(), 1);
+            let Event::ThreadUpdated { thread } = &made[0].event else {
+                panic!("another event");
+            };
+            let stored = store.thread(&t.id).unwrap().unwrap();
+            assert_eq!((stored.waits_for_person, &stored), (waits, thread));
+        }
+        store.commit(vec![closed]).unwrap();
+        for (status, waits) in [
+            (ThreadStatus::Error, true),
+            (ThreadStatus::Idle, false),
+            (ThreadStatus::WaitingApproval, true),
+            (ThreadStatus::Running, false),
+        ] {
+            (t.status, t.role) = (status, None);
+            store
+                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+                .unwrap();
+            assert_eq!(
+                store.thread(&t.id).unwrap().unwrap().waits_for_person,
+                waits
+            );
+        }
     }
 
     #[test]

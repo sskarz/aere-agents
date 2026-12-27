@@ -38,6 +38,9 @@ pub struct JustCame {
     /// The last key, wherever it went, and the last turn of the wheel.
     typed: Option<Instant>,
     scrolled: Option<Instant>,
+    /// When the keys went from a form to the message box by themselves, and whether an Enter was held back since.
+    moved: Option<Instant>,
+    has_seen_enter: bool,
 }
 
 fn within(then: Option<Instant>, time: Duration, now: Instant) -> bool {
@@ -58,7 +61,30 @@ impl JustCame {
 
     /// A key was pressed in the window.
     pub(crate) fn typed(&mut self, now: Instant) {
+        // After a pause the person knows where they type.
+        if !within(self.moved, TYPING, now) && !self.is_typing(now) {
+            (self.moved, self.has_seen_enter) = (None, false);
+        }
         self.typed = Some(now);
+    }
+
+    /// The keys go somewhere else now than where the person began to type.
+    pub(crate) fn keys_moved(&mut self, now: Instant) {
+        self.moved = Some(now);
+    }
+
+    /// Whether this Enter was meant for what had the keys before. The next one isn't, if there was time to see it.
+    pub(crate) fn is_enter_of_before(&mut self, now: Instant) -> bool {
+        let Some(moved) = self.moved else {
+            return false;
+        };
+        let has_paused = !within(Some(moved), TYPING, now) && !self.is_typing(now);
+        if has_paused || (self.has_seen_enter && !within(Some(moved), ALL, now)) {
+            (self.moved, self.has_seen_enter) = (None, false);
+            return false;
+        }
+        (self.moved, self.has_seen_enter) = (Some(now), true);
+        true
     }
 
     /// Somebody may be typing: what comes now doesn't take the keys from them.
@@ -191,6 +217,33 @@ mod tests {
         assert!(cards.ignores_key(&id, time(5_600)));
         assert!(cards.is_too_soon(&id, 1, time(6_200)));
         assert!(!cards.is_too_soon(&id, 1, time(6_400)));
+    }
+
+    #[test]
+    fn an_enter_that_was_meant_for_what_had_the_keys_is_held_back_once() {
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let mut keys = JustCame::default();
+        keys.typed(time(0));
+        assert!(!keys.is_enter_of_before(time(100)));
+        keys.keys_moved(time(200));
+        // They type on, however long, and send.
+        for ms in (300..4_000).step_by(300) {
+            keys.typed(time(ms));
+        }
+        assert!(keys.is_enter_of_before(time(4_100)));
+        assert!(
+            keys.is_enter_of_before(time(4_200)),
+            "too soon to have seen it"
+        );
+        assert!(!keys.is_enter_of_before(time(5_000)));
+        assert!(!keys.is_enter_of_before(time(5_100)));
+        // After a pause it is theirs.
+        keys.keys_moved(time(10_000));
+        keys.typed(time(12_000));
+        assert!(!keys.is_enter_of_before(time(12_100)));
+        keys.keys_moved(time(20_000));
+        assert!(!keys.is_enter_of_before(time(22_000)));
     }
 
     #[test]

@@ -100,16 +100,6 @@ impl Shown<'_> {
         self.draws();
     }
 
-    fn sees(&mut self, what: &'static str) -> bool {
-        self.cx.debug_bounds(what).is_some()
-    }
-
-    fn clicks(&mut self, what: &'static str) {
-        let at = self.cx.debug_bounds(what).expect(what).center();
-        self.cx.simulate_click(at, gpui::Modifiers::default());
-        self.draws();
-    }
-
     /// The window shows Settings instead, at this page.
     fn settings(&mut self, section: Section) -> Entity<SettingsView> {
         let store = self.store.clone();

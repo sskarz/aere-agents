@@ -344,7 +344,9 @@ impl Core {
                 }
             }
             let uncommitted = match &thread.workspace {
-                ThreadWorkspace::Worktree { path, .. } if thread.status == ThreadStatus::Idle => {
+                ThreadWorkspace::Worktree { path, .. }
+                    if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Error) =>
+                {
                     !uncommitted(path).await.is_empty()
                 }
                 _ => false,

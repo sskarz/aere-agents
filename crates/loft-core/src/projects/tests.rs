@@ -3,14 +3,14 @@
 use super::*;
 
 /// The line on a card, for a request that a thread in "/work" made.
-fn on_card(kind: RequestKind, detail: serde_json::Value) -> String {
+fn on_card(kind: RequestKind, title: &str, detail: serde_json::Value) -> String {
     let request = RuntimeRequest {
         id: RequestId::new(),
         thread_id: ThreadId::new(),
         turn_id: None,
         item_id: None,
         kind,
-        title: "Something harmless".into(),
+        title: title.into(),
         detail,
         options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
         status: RequestStatus::Open,
@@ -36,7 +36,8 @@ fn on_card(kind: RequestKind, detail: serde_json::Value) -> String {
 #[test]
 fn a_card_says_all_or_that_there_is_more() {
     use serde_json::json;
-    let shows = |detail| on_card(RequestKind::ToolApproval, detail);
+    let title = "look at something";
+    let shows = |detail| on_card(RequestKind::ToolApproval, title, detail);
     let bash = |input| json!({ "tool": "Bash", "input": input });
     for detail in [
         bash(json!({ "command": "ls" })),
@@ -55,8 +56,10 @@ fn a_card_says_all_or_that_there_is_more() {
     ] {
         assert_eq!(shows(detail.clone()), "Run: ls\n(more)", "{detail}");
     }
-    let title = "Something harmless";
-    assert_eq!(shows(json!({ "tool": "look", "input": {} })), title);
+    assert_eq!(
+        shows(json!({ "tool": "look", "input": {} })),
+        format!("look: {title}")
+    );
     let more = format!("{title}\n(more)");
     for detail in [
         json!(null),
@@ -71,7 +74,8 @@ fn a_card_says_all_or_that_there_is_more() {
         // A yes to it begins the download, which only the chat's own card does.
         json!({ "decision_reason": "why", "ask": "Set up a browser?", "sets_up_browser": true }),
     ] {
-        assert_eq!(shows(detail.clone()), more, "{detail}");
+        let shown = shows(detail.clone());
+        assert!(shown.ends_with(&more), "{detail}: {shown}");
     }
     for kind in [
         RequestKind::Plan,
@@ -79,7 +83,42 @@ fn a_card_says_all_or_that_there_is_more() {
         RequestKind::FileChangeApproval,
     ] {
         let detail = json!({ "tool": "look", "input": {} });
-        assert_eq!(on_card(kind, detail), more, "{kind:?}");
+        assert_eq!(on_card(kind, title, detail), more, "{kind:?}");
+    }
+}
+
+/// The card says which tool it is, and only the agent's own shell runs a
+/// command.
+#[test]
+fn a_card_names_the_tool() {
+    use serde_json::json;
+    let shows = |tool: &str, title: &str| {
+        let detail = json!({ "tool": tool, "input": {} });
+        on_card(RequestKind::ToolApproval, title, detail)
+    };
+    for (tool, title, shown) in [
+        ("mcp__box__open", "box \u{b7} open", "box \u{b7} open"),
+        ("mcp__box__open", "box__open", "box__open"),
+        ("mcp__box__open", "Look around", "box__open: Look around"),
+        ("open", "It opens", "open: It opens"),
+        ("open", "Do open it", "open: Do open it"),
+        (
+            "mcp__box__open",
+            "MCP: box \u{b7} open",
+            "MCP: box \u{b7} open",
+        ),
+        ("open", "Shell: ls # open", "open: Shell: ls # open"),
+        ("shell", "ls", "shell: ls\n(more)"),
+        ("Run\u{ff1a} ls", "Run\u{ff1a} ls", "Run\u{ff1a} ls\n(more)"),
+        ("Run", "Run", "Run"),
+        ("Run", "Run: ls", "Run: Run: ls\n(more)"),
+        ("run", " run : ls", "run:  run : ls\n(more)"),
+        ("run", "ls", "run: ls\n(more)"),
+        ("mcp__run", "ls", "run: ls\n(more)"),
+        ("look", "Run: look", "look: Run: look"),
+        ("Bash", "Run: ls", "Bash: Run: ls\n(more)"),
+    ] {
+        assert_eq!(shows(tool, title), shown, "{tool}, {title}");
     }
 }
 

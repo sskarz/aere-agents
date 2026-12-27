@@ -37,7 +37,9 @@ fn plain_id(id: Id) -> String {
 }
 
 fn one_line(text: &str, most: usize) -> String {
-    crate::command_text::line(text, most).trim().to_owned()
+    crate::command_text::words_on_a_line(text, most)
+        .trim()
+        .to_owned()
 }
 
 /// A card that a thread waits on, or did.
@@ -50,13 +52,13 @@ pub(crate) struct Asks {
     pub answer: Option<String>,
 }
 
-/// The request that waits on this card.
-pub(crate) fn open_request(item: &Item) -> Option<RequestId> {
+/// The request this card is about, and whether it waits.
+pub(crate) fn request_of(item: &Item) -> Option<(RequestId, bool)> {
     let ItemBody::Card { card, .. } = &item.body else {
         return None;
     };
     let asks = Asks::read(card)?;
-    asks.answer.is_none().then_some(asks.request)
+    Some((asks.request, asks.answer.is_none()))
 }
 
 pub(crate) enum Wants {
@@ -202,7 +204,7 @@ fn who(store: &AppStore, thread: &ThreadId, then: &str, after: &str) -> Who {
 
 /// An agent's words as they were written, but not so many lines that the start is pushed out of sight.
 fn in_sight(text: &str) -> String {
-    let text = crate::command_text::shown(text);
+    let text = crate::command_text::words(text);
     match text.lines().count() > MOST_LINES {
         true => text.lines().collect::<Vec<_>>().join(" "),
         false => text,
@@ -228,16 +230,10 @@ pub(crate) fn ensure(
         return;
     };
     let Some(asks) = Asks::read(card) else { return };
-    let has_form = state.card_forms.contains_key(&asks.request);
-    if asks.answer.is_some() {
-        if has_form {
-            thread.update(cx, |t, _| t.card_forms.remove(&asks.request));
-        }
+    if asks.answer.is_some() || state.card_forms.contains_key(&asks.request) {
         return;
     }
-    let (false, Some(request)) = (has_form, asks.form()) else {
-        return;
-    };
+    let Some(request) = asks.form() else { return };
     let project = model.thread.project_id.clone();
     let who: SharedString = asks.who(store.read(cx)).into();
     let store = store.clone();
@@ -304,7 +300,9 @@ pub(crate) fn render(
             };
             line(who, &format!("{how}{}", text.trim()))
         }
-        _ => quiet(p).child(plain(words)).into_any_element(),
+        _ => quiet(p)
+            .child(crate::command_text::words(words))
+            .into_any_element(),
     }
 }
 
@@ -326,18 +324,16 @@ fn answered(
     p: &Palette,
 ) -> AnyElement {
     let asked = match &asks.wants {
-        Wants::Permission { tool, .. } => tool.strip_suffix(NOT_ALL).unwrap_or(tool),
-        Wants::Question(question) => question.text.as_str(),
+        Wants::Permission { tool, .. } => {
+            let tool = tool.strip_suffix(NOT_ALL).unwrap_or(tool);
+            crate::command_text::line(tool, TOOL_CHARACTERS)
+        }
+        Wants::Question(question) => one_line(&question.text, TOOL_CHARACTERS),
     };
     let name = news_name(who(there, &asks.thread, &asks.title, ":"), item, store, p);
     quiet(p)
         .child(name.flex_none().max_w(gpui_kit::relative(0.4)))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .child(one_line(asked, TOOL_CHARACTERS)),
-        )
+        .child(div().min_w_0().truncate().child(asked))
         .child(
             div()
                 .flex_none()
@@ -567,7 +563,7 @@ fn laid_out(away: &AwayLine, count: usize) -> (String, Vec<Range>, Vec<Link>) {
 
 /// On one line, with the spaces at its ends.
 fn one_line_spaced(text: &str) -> String {
-    crate::command_text::line(text, TITLE_CHARACTERS)
+    crate::command_text::words_on_a_line(text, TITLE_CHARACTERS)
 }
 
 /// The engine told the coordinator what its threads did, which the lines above say already. A press shows the words.

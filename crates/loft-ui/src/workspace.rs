@@ -717,6 +717,15 @@ impl WorkspaceView {
                     composer.update(cx, |c, cx| c.focus(window, cx));
                 }
             }
+            StoreEvent::FormGone {
+                thread_id,
+                form,
+                is_closed,
+            } => {
+                let (typed, has_keys) = form.read(cx).unsent(window, cx);
+                let typed = typed.filter(|_| *is_closed);
+                self.goes_on_in_composer(thread_id, typed, has_keys, window, cx);
+            }
             StoreEvent::PageDriven { thread_id, page } => {
                 self.page_driven(thread_id, page, window, cx)
             }
@@ -2569,6 +2578,9 @@ impl WorkspaceView {
                 window,
                 move |this, state, event, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => {
+                        if this.is_enter_of_before(cx) {
+                            return;
+                        }
                         this.submit(&thread_id, state, window, cx, false);
                     }
                     InputEvent::Change => {
@@ -2638,6 +2650,14 @@ impl WorkspaceView {
         self.draft_saves.insert(thread_id.clone(), task);
     }
 
+    /// Whether an Enter in the message box was meant for a form that was
+    /// there just before.
+    fn is_enter_of_before(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        let just_came = &self.store.read(cx).requests_just_came;
+        just_came.borrow_mut().is_enter_of_before(now)
+    }
+
     /// ⌘↩ in the composer: with nothing typed and an approval open, approve
     /// it; otherwise send what's typed into the running turn right away.
     fn steer_or_approve(
@@ -2647,6 +2667,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_enter_of_before(cx) {
+            return;
+        }
         let empty = composer.read(cx).value().trim().is_empty()
             && !self.is_dictating(thread_id)
             && self.attachments.get(thread_id).is_none_or(|a| a.is_empty())
@@ -3193,6 +3216,50 @@ impl WorkspaceView {
             c.set_selected_range(end..end, cx);
             c.focus(window, cx);
         });
+    }
+
+    /// Words typed in a form that went from under the person's hands: they
+    /// stand in the chat's composer, after what is there, and with
+    /// `has_keys` what is typed next goes there too.
+    fn goes_on_in_composer(
+        &mut self,
+        thread_id: &ThreadId,
+        typed: Option<String>,
+        has_keys: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if typed.is_none() && !has_keys {
+            return;
+        }
+        let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned() else {
+            return;
+        };
+        let composer = self.composer_for(&thread, window, cx);
+        composer.update(cx, |c, cx| {
+            if let Some(typed) = &typed {
+                let current = c.value().trim_end().to_owned();
+                let text = match current.is_empty() {
+                    true => typed.clone(),
+                    false => format!("{current}\n\n{typed}"),
+                };
+                let end = text.len();
+                c.set_value(text, window, cx);
+                c.set_selected_range(end..end, cx);
+            }
+            if has_keys {
+                c.focus(window, cx);
+            }
+        });
+        if has_keys {
+            let now = cx.background_executor().now();
+            let just_came = self.store.read(cx).requests_just_came.clone();
+            just_came.borrow_mut().keys_moved(now);
+        }
+        if typed.is_some() {
+            self.typed.insert(thread_id.clone());
+            self.queue_draft_save(thread_id, &composer, cx);
+        }
     }
 
     /// What was typed in a chat comes along when it gets another folder,
@@ -4809,9 +4876,11 @@ impl WorkspaceView {
     /// Click it for the first of them.
     fn others_waiting(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.read(cx);
-        let mut waiting = store.workspace.threads.iter().filter(|t| {
-            t.status == ThreadStatus::WaitingApproval && Some(&t.id) != store.selected.as_ref()
-        });
+        let mut waiting = store
+            .workspace
+            .threads
+            .iter()
+            .filter(|t| t.needs_person() && Some(&t.id) != store.selected.as_ref());
         let first = waiting.next()?.id.clone();
         let count = 1 + waiting.count();
         Some(
@@ -6329,7 +6398,8 @@ impl WorkspaceView {
                                         .get(&id)
                                         .and_then(|t| t.read(cx).model.as_ref())
                                         .is_some_and(|m| {
-                                            m.thread.status != loft_protocol::ThreadStatus::Idle
+                                            use loft_protocol::ThreadStatus;
+                                            !matches!(m.thread.status, ThreadStatus::Idle | ThreadStatus::Error)
                                         });
                                     let (store, id) = (store.clone(), id.clone());
                                     let popover = cx.entity().downgrade();
@@ -7375,10 +7445,8 @@ fn split_older<'a>(
     let live = |r: &Nested| {
         let t = r.thread;
         now - t.updated_at_ms < OLDER_AFTER_MS
-            || matches!(
-                t.status,
-                ThreadStatus::Running | ThreadStatus::WaitingApproval
-            )
+            || t.status == ThreadStatus::Running
+            || t.needs_person()
             || t.is_waiting()
             || !t.is_started()
             || unread.contains(&t.id)

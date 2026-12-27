@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A command as it is shown to the person before they allow it: all of it,
 //! with what can't be seen spelled out, so that what they read is what runs.
 
@@ -8,12 +9,22 @@ const MOST_BLANKS: usize = 16;
 /// `command` with invisible and direction-changing characters written as
 /// `\u{202e}`, and long runs of blanks as how many there are.
 pub(crate) fn shown(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    let mut rest = command;
+    spelled_out(command, |c, _| hidden(c))
+}
+
+/// What somebody wrote to be read, not run: like [`shown`], but emoji stay
+/// what they are.
+pub(crate) fn words(text: &str) -> String {
+    spelled_out(text, |c, before| hidden(c) && !of_an_emoji(c, before))
+}
+
+fn spelled_out(text: &str, hides: impl Fn(char, Option<char>) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
     while let Some(first) = rest.chars().next() {
         let blanks = &rest[..rest.len() - rest.trim_start_matches(blank).len()];
         if blanks.is_empty() {
-            if hidden(first) {
+            if hides(first, text[..text.len() - rest.len()].chars().next_back()) {
                 out.extend(first.escape_unicode());
             } else {
                 out.push(first);
@@ -38,7 +49,15 @@ pub(crate) fn shown(command: &str) -> String {
 
 /// `text` on one line, `most` characters of it at the most.
 pub(crate) fn line(text: &str, most: usize) -> String {
-    let shown = shown(&text.replace('\n', " "));
+    on_a_line(shown(&text.replace('\n', " ")), most)
+}
+
+/// [`words`] on one line, `most` characters of them at the most.
+pub(crate) fn words_on_a_line(text: &str, most: usize) -> String {
+    on_a_line(words(&text.replace('\n', " ")), most)
+}
+
+fn on_a_line(shown: String, most: usize) -> String {
     let mut line: String = shown.chars().take(most).collect();
     if line.len() < shown.len() {
         line.push('…');
@@ -64,6 +83,26 @@ fn hidden(c: char) -> bool {
             | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
+/// Whether `c` only says how the emoji before it is drawn, or joins the next
+/// one to it.
+pub(crate) fn of_an_emoji(c: char, before: Option<char>) -> bool {
+    let is_picture = |c: char| {
+        matches!(
+            c,
+            '#' | '*' | '0'..='9' | '\u{a9}' | '\u{ae}' | '\u{203c}' | '\u{2049}'
+        ) || matches!(c, '\u{2100}'..='\u{27ff}' | '\u{2900}'..='\u{2bff}' | '\u{3030}'..='\u{303d}')
+            || matches!(c, '\u{3297}' | '\u{3299}' | '\u{1f000}'..='\u{1faff}')
+    };
+    match (c, before) {
+        ('\u{fe0e}' | '\u{fe0f}', Some(before)) => is_picture(before),
+        // After a red heart comes its color, then what joins it to the next.
+        ('\u{200d}', Some(before)) => {
+            before == '\u{fe0f}' || before >= '\u{2600}' && is_picture(before)
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +126,21 @@ mod tests {
         assert_eq!(shown("a\u{200b}b\u{e0041}"), "a\\u{200b}b\\u{e0041}");
         assert_eq!(shown("a\rb\u{1b}[2K"), "a\\u{d}b\\u{1b}[2K");
         assert_eq!(shown("a\u{a0}b\u{2028}c"), "a\\u{a0}b\\u{2028}c");
+    }
+
+    #[test]
+    fn emoji_are_words_but_nothing_hides_behind_them() {
+        for text in ["Which one? ✔️ or ❤️‍🔥 or 👩‍💻", "1️⃣ first", "größe 日本語"]
+        {
+            assert_eq!(words(text), text);
+        }
+        assert_eq!(shown("✔\u{fe0f}"), "✔\\u{fe0f}");
+        assert_eq!(words("a\u{fe0f}b\u{200d}c"), "a\\u{fe0f}b\\u{200d}c");
+        assert_eq!(words("✔\u{fe0f}\u{fe0f}"), "✔\u{fe0f}\\u{fe0f}");
+        assert_eq!(words("a\u{202e}b"), "a\\u{202e}b");
+        assert_eq!(words_on_a_line("✔️\nb", 60), "✔️ b");
+        let far = format!("Yes?{}No", "\n".repeat(400));
+        assert_eq!(words(&far), "Yes?\n[400 blanks, 400 line breaks]\nNo");
     }
 
     #[test]

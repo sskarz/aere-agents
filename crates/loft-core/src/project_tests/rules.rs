@@ -1013,6 +1013,7 @@ async fn a_held_message_holds_nothing_else() {
     })
     .await;
     assert_eq!(lead.waiting(&theirs), ["Delete it."]);
+    assert!(lead.core().load_thread(&theirs).unwrap().waits_for_person);
 }
 
 /// Also when it was cut off while the person gave its reader more rights.
@@ -1199,11 +1200,61 @@ async fn a_coordinator_that_failed_gets_its_news_later() {
 async fn a_thread_that_fails_is_told_of() {
     let lead = Lead::new(obey).await;
     lead.person_writes("Begin.").await;
-    lead.thread("do: fail").await;
+    let thread = lead.thread("do: fail").await.id;
     until("it is told", || {
         updates(lead.core(), &lead.chat).contains(FAILS)
     })
     .await;
+    // It says so itself until it is put away.
+    let status = || lead.core().load_thread(&thread).unwrap().status;
+    assert_eq!(status(), ThreadStatus::Error);
+    for resolved in [true, false] {
+        let put = Request::SetThreadResolved {
+            thread_id: thread.clone(),
+            resolved,
+        };
+        let Response::Thread { thread } = lead.core().handle(put).await.unwrap() else {
+            panic!("no thread");
+        };
+        let is = (thread.is_resolved(), thread.waits_for_person, thread.status);
+        let rests = match resolved {
+            true => ThreadStatus::Idle,
+            false => ThreadStatus::Error,
+        };
+        assert_eq!(is, (resolved, !resolved, rests));
+    }
+    assert_eq!(status(), ThreadStatus::Error);
+}
+
+/// A thread says that a question of its agent's waits, whatever else it does.
+#[tokio::test]
+async fn a_thread_says_that_it_asks_the_person() {
+    let lead = Lead::new(rest).await;
+    let thread = lead.thread("Look.").await.id;
+    lead.rests(&thread).await;
+    let asks = |lead: &Lead| lead.core().load_thread(&thread).unwrap().waits_for_person;
+    assert!(!asks(&lead));
+    let (_key, agent) = crate::tests::agent_of(lead.core(), &thread);
+    for question in ["Oak or pine?", "Left or right?"] {
+        let ask = json!({ "question": question });
+        let asked = call(lead.core(), &agent, "ask_person", ask).await;
+        assert!(!asked.is_error, "{}", asked.text);
+        assert!(asks(&lead));
+    }
+    drop((_key, agent));
+    let lead = lead.again().await;
+    assert!(asks(&lead), "it still does after a restart");
+    let (_, _, _, requests) = thread_snapshot(lead.core(), &thread);
+    for (request, more) in requests.into_iter().zip([true, false]) {
+        let words = CardPress::Words {
+            text: "This".into(),
+        };
+        let pressed = lead.press_on(&lead.project, &thread, request.id, words);
+        assert_eq!(pressed.await, Ok(()));
+        assert_eq!(asks(&lead), more);
+        lead.rests(&thread).await;
+        assert_eq!(asks(&lead), more);
+    }
 }
 
 /// Its program doesn't start just when there is news: it is told later.

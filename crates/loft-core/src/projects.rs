@@ -405,16 +405,26 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     };
     let detail = &request.detail;
     let command = detail.pointer("/input/command").and_then(|c| c.as_str());
+    let name = detail.get("tool").and_then(|t| t.as_str());
+    let is_shell = matches!(name, Some("Bash" | "Shell"));
     // Another tool's "command" can be anything.
-    let is_shell = matches!(
-        detail.get("tool").and_then(|t| t.as_str()),
-        Some("Bash" | "Shell")
-    );
     let command = command.filter(|_| is_shell);
-    let mut tool = match command {
-        Some(command) => format!("Run: {command}"),
-        None => request.title.clone(),
+    let (title, is_call) = (&request.title, request.kind == RequestKind::ToolApproval);
+    let mut tool = match (command, name.map(|n| n.strip_prefix("mcp__").unwrap_or(n))) {
+        (Some(command), _) => format!("Run: {command}"),
+        // The title can be a description that anyone wrote.
+        (None, Some(name)) if is_call && !is_name(title, name) => format!("{name}: {title}"),
+        (None, _) => title.clone(),
     };
+    // What only looks like a command has to be looked at in the thread.
+    let is_like_command = command.is_none()
+        && (is_shell
+            || tool
+                .split_once([':', '\u{ff1a}', '\u{2236}', '\u{a789}'])
+                .is_some_and(|(before, _)| {
+                    let before = before.trim().to_lowercase();
+                    ["run", "shell", "bash"].contains(&before.as_str())
+                }));
     let is_said = |key: &str, what: &serde_json::Value| match (key, command) {
         ("command", Some(_)) => true,
         // The agent's own words about the command, which allow nothing.
@@ -439,7 +449,8 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     });
     // One that asks for a yes that lasts, and no other: that isn't on this card.
     let has_more = has_more || !request.options.contains(&DecisionKind::AllowOnce);
-    if !all_said || has_more || request.kind != RequestKind::ToolApproval {
+    let is_unclear = is_like_command || name.is_none();
+    if !all_said || has_more || is_unclear || !is_call {
         tool.push_str("\n(more)");
     }
     Wants::Permission {
@@ -447,6 +458,12 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
         kind: kind.to_owned(),
         offers_always: false,
     }
+}
+
+/// Whether a call's title is its tool's name and nothing else.
+fn is_name(title: &str, tool: &str) -> bool {
+    let title = title.strip_prefix("MCP: ").unwrap_or(title);
+    title.replace(" \u{b7} ", "__") == tool
 }
 
 fn on_the_card(question: &Question, at: usize, of: usize) -> aere_wire::Question {

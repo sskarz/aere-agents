@@ -385,11 +385,14 @@ impl ThreadActor {
 
     /// A turn is over as `status`, which nobody was told yet: nobody takes the
     /// thread for idle before [`Self::say_if_changing`] knows.
-    pub(super) fn may_change(&self, status: TurnStatus) {
+    /// Whether another agent may go on with it.
+    pub(super) fn may_change(&self, status: TurnStatus) -> bool {
         let next = status == TurnStatus::Completed && !self.queue.is_empty();
-        if next || (self.stopped_by().is_some() && self.when_low() != WhenLow::Ask) {
+        let another = self.stopped_by().is_some() && self.when_low() != WhenLow::Ask;
+        if next || another {
             self.core.plan_use.set_changing(&self.thread.id, true);
         }
+        another
     }
 
     /// The person stopped it before another agent went on: a limit's agent has

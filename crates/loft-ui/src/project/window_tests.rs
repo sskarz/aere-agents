@@ -125,7 +125,7 @@ impl Shown<'_> {
         self.cx.run_until_parked();
     }
 
-    fn sees(&mut self, what: &'static str) -> bool {
+    pub(crate) fn sees(&mut self, what: &'static str) -> bool {
         self.cx.debug_bounds(what).is_some()
     }
 
@@ -138,11 +138,17 @@ impl Shown<'_> {
         at
     }
 
-    fn clicks(&mut self, what: &'static str) {
+    pub(crate) fn clicks(&mut self, what: &'static str) {
         let at = self.hovers(what);
         let bounds = self.cx.debug_bounds(what).map(|bounds| bounds.center());
         assert_eq!(bounds, Some(at), "{what} moved under the pointer");
         self.cx.simulate_click(at, gpui::Modifiers::default());
+        self.draws();
+    }
+
+    fn leaves_the_list(&mut self) {
+        let away = gpui::point(px(5.), px(5.));
+        (self.cx).simulate_mouse_move(away, None, gpui::Modifiers::default());
         self.draws();
     }
 
@@ -405,6 +411,7 @@ fn a_thread_is_resolved_from_its_line_and_waits_behind_done(cx: &mut TestAppCont
     app.hears_of(HELPER, |t| {
         t.role = Some(serde_json::from_value(role).unwrap())
     });
+    app.leaves_the_list();
     assert!(!app.sees("project thread Fix it") && app.sees("project thread Other"));
     app.clicks("done");
     assert!(app.sees("project thread Fix it"));
@@ -639,6 +646,7 @@ fn a_long_page_with_cards_is_built_as_a_short_one(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_press_into_the_chat_beside_moves_no_panel(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
+    app.cx.simulate_resize(gpui::size(px(2000.), px(900.)));
     app.has_project(3, vec![helper(json!({}))]);
     app.gets("plain", 3);
     app.opens(COORDINATOR);
@@ -648,9 +656,302 @@ fn a_press_into_the_chat_beside_moves_no_panel(cx: &mut TestAppContext) {
     app.store
         .update(app.cx, |store, cx| store.open_pane(id("plain"), cx));
     app.draws();
-    let before = is_out(&app);
-    for name in [COORDINATOR, "plain"] {
+    for name in ["plain", COORDINATOR, "plain"] {
         app.opens(name);
-        assert_eq!(is_out(&app), before, "{name}");
+        assert!(is_out(&app), "{name}");
     }
+}
+
+/// Where the threads of the list stand.
+fn places(app: &mut Shown, names: &[&'static str]) -> Vec<Option<gpui::Bounds<gpui::Pixels>>> {
+    names.iter().map(|name| app.cx.debug_bounds(name)).collect()
+}
+
+const THREE: [&str; 3] = [
+    "project thread One",
+    "project thread Two",
+    "project thread Three",
+];
+
+fn three() -> Vec<Thread> {
+    let thread = |id: &str, title: &str, at: i64| member(id, title, json!({"updated_at_ms": at}));
+    vec![
+        thread("one", "One", 3),
+        thread("two", "Two", 2),
+        thread("three", "Three", 1),
+    ]
+}
+
+#[gpui::test]
+fn no_row_moves_under_the_pointer_whatever_happens(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, three());
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    app.hovers(THREE[1]);
+    let before = places(&mut app, &THREE);
+    app.hears_of("three", |t| t.status = ThreadStatus::WaitingApproval);
+    app.hears_of("one", |t| t.status = ThreadStatus::Running);
+    app.hears_of("two", |t| t.updated_at_ms = 9);
+    app.draws();
+    assert_eq!(places(&mut app, &THREE), before);
+    // They say so where they stand.
+    assert!(app.sees("status Waits for your answer") && app.sees("status Working"));
+    // One that is gone leaves its place, and a new one comes below.
+    app.store.update(app.cx, |store, cx| {
+        store.workspace.threads.retain(|t| t.id != id("one"));
+        let more = json!({"status": "waiting_approval", "updated_at_ms": 10});
+        let new = member("new", "New", more);
+        store.workspace.threads.insert(0, new);
+        cx.notify();
+    });
+    app.draws();
+    let now = places(&mut app, &THREE);
+    assert_eq!((now[0], &now[1..]), (None, &before[1..]));
+    let new = app.cx.debug_bounds("project thread New").unwrap();
+    assert!(new.top() > before[2].unwrap().top());
+
+    app.leaves_the_list();
+    let new = app.cx.debug_bounds("project thread New").unwrap();
+    assert!(new.top() < before[0].unwrap().top() + px(1.), "{new:?}");
+}
+
+#[gpui::test]
+fn a_double_click_resolves_one_thread(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, three());
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    app.hovers(THREE[0]);
+    let at = app.hovers("resolve One");
+    built::sent();
+    for click_count in [1, 2] {
+        let (button, modifiers) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        app.cx.simulate_event(gpui::MouseDownEvent {
+            position: at,
+            modifiers,
+            button,
+            click_count,
+            first_mouse: false,
+        });
+        app.cx.simulate_event(gpui::MouseUpEvent {
+            position: at,
+            modifiers,
+            button,
+            click_count,
+        });
+        let role = json!({"kind": "thread", "number": 1, "started_by": "person", "resolved": true});
+        app.hears_of("one", |t| {
+            t.role = Some(serde_json::from_value(role).unwrap())
+        });
+        app.draws();
+    }
+    // (By now it is resolved, and the button is still the same.)
+    let sent = built::sent();
+    let resolved: Vec<_> = (sent.iter())
+        .filter(|r| matches!(r, Request::SetThreadResolved { .. }))
+        .collect();
+    let one = Request::SetThreadResolved {
+        thread_id: id("one"),
+        resolved: true,
+    };
+    assert_eq!(resolved, [&one]);
+}
+
+#[gpui::test]
+fn the_list_is_in_order_when_it_comes_back(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, three());
+    app.gets("one", 3);
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    // The pointer is over the list as it goes from the screen.
+    app.clicks(THREE[0]);
+    assert_eq!(app.selected(), Some(id("one")));
+    assert!(!app.sees(THREE[0]));
+    let away = gpui::point(px(5.), px(5.));
+    (app.cx).simulate_mouse_move(away, None, gpui::Modifiers::default());
+    app.draws();
+    app.hears_of("three", |t| t.status = ThreadStatus::WaitingApproval);
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    let tops: Vec<_> = (places(&mut app, &THREE).into_iter())
+        .map(|b| b.unwrap().top())
+        .collect();
+    assert!(tops[2] < tops[0], "{tops:?}");
+    app.hears_of("two", |t| t.status = ThreadStatus::WaitingApproval);
+    let two = app.cx.debug_bounds(THREE[1]).unwrap().top();
+    assert!(two < tops[0], "it goes on being kept in order");
+}
+
+#[gpui::test]
+fn a_thread_with_something_that_waits_stands_where_it_is_seen(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    app.plays(1_000);
+    assert!(!app.sees("chat Fix it"));
+    app.hears_of(HELPER, |t| t.waits_for_person = true);
+    app.draws();
+    assert!(app.sees("status Waits for you"));
+    assert!(app.sees("chat Fix it"), "in the sidebar too");
+}
+
+/// The engine's word on what waits in the coordinator's chat.
+fn queues(app: &mut Shown, messages: Value) {
+    app.state(COORDINATOR).update(app.cx, |state, cx| {
+        let seq = state.model.as_ref().unwrap().seq + 1;
+        let event = loft_protocol::Event::QueueUpdated {
+            thread_id: id(COORDINATOR),
+            queue: serde_json::from_value(messages).unwrap(),
+        };
+        let envelope = EventEnvelope {
+            seq,
+            at_ms: 0,
+            event,
+        };
+        state.apply_event(&envelope, cx);
+    });
+    app.cx.run_until_parked();
+    app.draws();
+}
+
+#[gpui::test]
+fn an_agents_message_that_is_held_is_read_before_it_is_sent(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    let message = |text: &str, is_held: bool| {
+        json!([{
+            "id": 7, "text": text, "queued_at_ms": 0, "from": {"who": "thread", "number": 1},
+            "most": {"agent": "fake", "mode": "ask-all"}, "is_held": is_held,
+        }])
+    };
+    let long = "Do this.\n".repeat(40);
+    // What the coordinator adds to the person's words counts too.
+    let mut passed_on = message("Do this.", true);
+    passed_on[0]["from"] = json!({"who": "forwarded", "note": long});
+    queues(&mut app, passed_on);
+    assert!(app.sees("queued Show All") && !app.sees("queued Send"));
+    queues(&mut app, message(&long, true));
+    assert!(app.sees("queued by an agent"));
+    app.waits(1_000);
+    assert!(!app.sees("queued Send"), "not all of it is shown");
+    app.clicks("queued Show All");
+    app.waits(5_000);
+    built::sent();
+    let sends = |app: &mut Shown| {
+        app.cx.run_until_parked();
+        let sent = built::sent().into_iter();
+        sent.filter(|r| matches!(r, Request::SendQueued { id: 7, .. }))
+            .count()
+    };
+    app.clicks("queued Send");
+    assert_eq!(sends(&mut app), 1);
+
+    // A short one shows whole, and takes no press that was meant for what was there before.
+    queues(&mut app, json!([]));
+    queues(&mut app, message("Do this.", true));
+    let held = app.cx.debug_bounds("queued by an agent").unwrap();
+    app.clicks("queued Send");
+    assert_eq!(sends(&mut app), 0);
+    app.waits(5_000);
+    app.clicks("queued Send");
+    assert_eq!(sends(&mut app), 1);
+    // The person's own looks otherwise.
+    queues(
+        &mut app,
+        json!([{"id": 8, "text": "Mine", "queued_at_ms": 0}]),
+    );
+    assert!(!app.sees("queued by an agent"), "{held:?}");
+}
+
+/// Whether a message went out since it was asked last.
+fn has_sent(app: &mut Shown) -> bool {
+    app.cx.run_until_parked();
+    let is_message = |r: &Request| {
+        matches!(
+            r,
+            Request::SendMessage { .. } | Request::Steer { .. } | Request::Enqueue { .. }
+        )
+    };
+    built::sent().iter().any(is_message)
+}
+
+#[gpui::test]
+fn words_typed_on_a_card_that_is_answered_elsewhere_arent_lost(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
+    app.opens(COORDINATOR);
+    app.gets_card(question());
+    app.waits(1_000);
+    app.clicks("own words");
+    app.cx.simulate_input("The blue ");
+    app.gets_card(asked(false, Some("First")));
+    app.draws();
+    app.cx.simulate_input("one");
+    app.waits(100);
+    assert_eq!(app.message(COORDINATOR), "The blue one");
+    assert_eq!(app.presses(), []);
+    // The Enter was for the card.
+    app.cx.simulate_keystrokes("enter");
+    assert!(!has_sent(&mut app));
+    // (Only a test's key also types a line's end.)
+    assert_eq!(app.message(COORDINATOR).trim_end(), "The blue one");
+    app.waits(2_000);
+    app.cx.simulate_keystrokes("enter");
+    assert!(has_sent(&mut app));
+}
+
+#[gpui::test]
+fn a_card_answered_while_its_page_is_on_its_way_stays_answered(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    let at = |mut item: Item, changed: i64| {
+        (item.ordinal, item.updated_at_ms) = (0, changed);
+        item
+    };
+    let state = app.state(COORDINATOR);
+    state.update(app.cx, |state, _| {
+        let model = state.model.as_mut().unwrap();
+        model.older = true;
+        for (item, ordinal) in model.items.iter_mut().zip(1..) {
+            item.ordinal = ordinal;
+        }
+    });
+    app.gets_card(at(
+        permission("Run: ls", "execute", Some("Allowed once")),
+        2,
+    ));
+    state.update(app.cx, |state, cx| {
+        let page = vec![at(permission("Run: ls", "execute", None), 1)];
+        state.take_older(page, false, cx);
+        let card = &state.model.as_ref().unwrap().items[0];
+        let request = crate::project::cards::request_of(card);
+        assert_eq!(request, Some((RequestId(REQUEST.into()), false)));
+    });
+}
+
+#[gpui::test]
+fn a_form_whose_card_stands_on_an_earlier_page_stays(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({"status": "waiting_approval"}))]);
+    app.opens(COORDINATOR);
+    app.gets_card(question());
+    app.draws();
+    let state = app.state(COORDINATOR);
+    // The connection came back with the chat's last page alone.
+    let comes_back = |app: &mut Shown, older: bool| {
+        let mut said = chat(COORDINATOR, 3);
+        let Snapshot::Thread { older: is_cut, .. } = &mut said else {
+            unreachable!()
+        };
+        *is_cut = older;
+        state.update(app.cx, |state, cx| state.apply_snapshot(said, cx));
+        app.cx.run_until_parked();
+        state.read_with(app.cx, |state, _| state.card_forms.len())
+    };
+    assert_eq!(comes_back(&mut app, true), 1);
+    assert_eq!(comes_back(&mut app, false), 0);
 }
