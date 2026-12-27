@@ -143,7 +143,7 @@ impl Caller {
 }
 
 impl Core {
-    fn seat(me: &Thread) -> Seat {
+    pub(crate) fn seat(me: &Thread) -> Seat {
         Seat {
             role: match me.role {
                 Some(ThreadRole::Coordinator) => Role::Coordinator,

@@ -1358,7 +1358,7 @@ async fn a_thread_isnt_put_away_before_its_end_is_written_down() {
         lead.log(|log| log.heard.iter().any(|m| m.contains("do: stuck")))
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    until("its end was refused", || lead.daemon.life.refused() > 0).await;
     let archive = || {
         let archive = Request::ArchiveThread {
             thread_id: thread.id.clone(),
@@ -1392,13 +1392,22 @@ async fn a_setup_that_did_not_begin_isnt_left_out() {
     let lead = Lead::new(rest).await;
     lead.person_writes("Begin.").await;
     lead.rests(&lead.chat).await;
-    let is_pending = || crate::lock(&lead.core().pending_setup).contains_key(&lead.chat);
+    // Its folder counts as a worktree.
+    lead.core().stop_thread_actor(&lead.chat).await.unwrap();
+    let mut chat = lead.core().load_thread(&lead.chat).unwrap();
+    chat.workspace = loft_protocol::ThreadWorkspace::Worktree {
+        path: chat.cwd.clone(),
+        branch: "work".into(),
+        base: "main".into(),
+    };
+    lead.core().save_thread(&chat).unwrap();
+    let store = || crate::lock(&lead.core().store);
+    let is_pending = || store().setup(&lead.chat).unwrap().is_some();
     let mut failed = 0;
     for mode in [PermissionMode::AskAll, PermissionMode::FullAccess] {
         lead.mode(&lead.chat, mode).await;
         for skip in 1..4 {
-            let setup = "exit 0".to_owned();
-            lead.core().put_pending_setup(&lead.chat, setup);
+            store().set_setup(&lead.chat, Some("exit 0")).unwrap();
             lead.daemon.life.fails_once(skip);
             let send = Request::SendMessage {
                 thread_id: lead.chat.clone(),

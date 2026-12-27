@@ -250,9 +250,10 @@ impl Core {
         }
         thread.workspace = workspace;
         thread.updated_at_ms = now_ms();
-        if let Some(cmd) = setup.filter(|c| !c.trim().is_empty()) {
-            lock(&self.pending_setup).insert(id.clone(), cmd);
-        }
+        // Before the worktree is the thread's: stopped in between, it is
+        // made anew, and never used without its setup.
+        let setup = setup.filter(|c| !c.trim().is_empty());
+        self.with_store(|s| s.set_setup(id, setup.as_deref()))?;
         // An actor spawned earlier (e.g. by a model switch) has the old cwd.
         lock(&self.threads).remove(id);
         self.save_thread(&thread)

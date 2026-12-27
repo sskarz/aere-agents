@@ -157,6 +157,11 @@ const MIGRATIONS: &[&str] = &[
         -- Bytes that couldn't be read as an inbox, for whoever looks into it.
         unreadable BLOB
     );
+    -- The setup that a thread's new worktree still needs.
+    CREATE TABLE IF NOT EXISTS setups (
+        thread_id TEXT PRIMARY KEY,
+        command   TEXT NOT NULL
+    );
     "#,
 ];
 
@@ -200,6 +205,7 @@ struct LifeState {
     ends_after: Option<usize>,
     /// The one write that is refused.
     fails: Option<usize>,
+    refused: usize,
 }
 
 #[cfg(feature = "test-support")]
@@ -225,6 +231,11 @@ impl Life {
         self.lock().fails.is_none()
     }
 
+    /// How many writes were refused.
+    pub fn refused(&self) -> usize {
+        self.lock().refused
+    }
+
     pub fn writes(&self) -> usize {
         self.lock().writes
     }
@@ -236,10 +247,12 @@ impl Life {
     }
 
     fn check(&self) -> Result<()> {
-        anyhow::ensure!(!self.is_over(), "the daemon was killed");
+        let is_over = self.is_over();
         let mut state = self.lock();
         let writes = state.writes;
-        let fails = state.fails.take_if(|at| *at == writes).is_some();
+        let fails = !is_over && state.fails.take_if(|at| *at == writes).is_some();
+        state.refused += usize::from(is_over || fails);
+        anyhow::ensure!(!is_over, "the daemon was killed");
         anyhow::ensure!(!fails, "the disk is full");
         Ok(())
     }
@@ -518,6 +531,33 @@ impl Store {
         self.conn
             .execute("DELETE FROM processes WHERE pid = ?1", params![pid])?;
         Ok(())
+    }
+
+    /// What sets up a thread's new worktree, until it ran or the person
+    /// said no.
+    pub fn set_setup(&self, thread: &ThreadId, command: Option<&str>) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        match command {
+            Some(command) => self.conn.execute(
+                "INSERT INTO setups(thread_id, command) VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET command = excluded.command",
+                params![thread.as_str(), command],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM setups WHERE thread_id = ?1",
+                params![thread.as_str()],
+            )?,
+        };
+        Ok(())
+    }
+
+    pub fn setup(&self, thread: &ThreadId) -> Result<Option<String>> {
+        let command = "SELECT command FROM setups WHERE thread_id = ?1";
+        Ok(self
+            .conn
+            .query_row(command, params![thread.as_str()], |r| r.get(0))
+            .optional()?)
     }
 
     /// Keep what a view asked to remember (its latest value only).
@@ -959,6 +999,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM requests WHERE thread_id = ?1",
                 "DELETE FROM view_state WHERE thread_id = ?1",
                 "DELETE FROM queues WHERE thread_id = ?1",
+                "DELETE FROM setups WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
             ] {
                 conn.execute(sql, params![id])?;

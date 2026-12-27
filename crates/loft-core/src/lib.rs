@@ -324,8 +324,6 @@ pub struct Core {
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
     plan_limits: Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
-    /// Worktree setup commands to run before a thread's first prompt.
-    pending_setup: Mutex<HashMap<ThreadId, String>>,
     /// The worktree setup command the user allowed per project (by id),
     /// kept in `<private>/setup-approved.json`: a project's own config names
     /// it, so a cloned repository (or an agent editing that file) must not
@@ -560,7 +558,6 @@ impl Core {
             models_listed: Mutex::new(Default::default()),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
-            pending_setup: Mutex::new(HashMap::new()),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
@@ -622,14 +619,6 @@ impl Core {
 
     pub(crate) fn live(&self) -> MutexGuard<'_, HashMap<ItemId, Item>> {
         lock(&self.live)
-    }
-
-    pub(crate) fn take_pending_setup(&self, thread: &ThreadId) -> Option<String> {
-        lock(&self.pending_setup).remove(thread)
-    }
-
-    pub(crate) fn put_pending_setup(&self, thread: &ThreadId, cmd: String) {
-        lock(&self.pending_setup).insert(thread.clone(), cmd);
     }
 
     fn setup_approvals_file(&self) -> Option<PathBuf> {

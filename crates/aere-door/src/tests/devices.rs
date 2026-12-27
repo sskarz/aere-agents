@@ -638,13 +638,19 @@ async fn a_message_takes_those_along_that_waited_before_it() {
         most: None,
         is_held: false,
     };
+    let agents = |id: u64, text: &str| loft_protocol::QueuedMessage {
+        from: Some(loft_protocol::MessageFrom::Coordinator),
+        is_held: true,
+        ..waits(id, text)
+    };
     for (status, goes) in [(TurnStatus::Failed, true), (TurnStatus::Running, false)] {
         let mut room = Room::new();
         {
             let mut state = room.engine.state();
             state.is_queueing = true;
             state.turns = vec![super::fake::turn(1, status)];
-            let queue = vec![waits(7, "before"), waits(8, "Go on")];
+            // What an agent wrote stays, or it would have the person's word.
+            let queue = vec![agents(6, "Do it"), waits(7, "before"), waits(8, "Go on")];
             state.queues.push((ThreadId(CHAT.into()), queue));
         }
         let conn = room.phone().await;

@@ -14,7 +14,7 @@ use loft_protocol::{
 };
 use loft_store::{Life, Store};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -625,8 +625,19 @@ fn is_over(core: &Core, log: &Mutex<Log>, project: &ProjectId, lead: &ThreadId) 
         is_done && thread.status == ThreadStatus::Idle
     };
     let told = updates(core, lead);
-    let reported = crate::lock(log).reported.clone();
+    let (reported, sent) = {
+        let log = crate::lock(log);
+        (log.reported.clone(), log.sent.clone())
+    };
+    // One of the last may still be on its way to its thread.
+    let chats = threads.iter().map(|t| &t.id).chain([lead]);
+    let there: HashSet<_> = chats
+        .flat_map(|id| delivered(core, id))
+        .map(|(text, _)| text)
+        .collect();
+    let has_come = |(text, sure): (&String, &bool)| !sure || there.contains(text);
     threads.len() == PARTS.len()
+        && sent.iter().all(has_come)
         && threads.iter().all(done)
         && reported
             .iter()

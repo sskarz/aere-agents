@@ -1840,6 +1840,121 @@ async fn a_projects_setup_command_runs_only_once_allowed() {
     assert_eq!(thread.status, ThreadStatus::Idle);
 }
 
+/// Stopped, or cut off with the daemon, while it was asked about or ran: the
+/// setup still comes before the agent's first prompt in its new worktree.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_setup_that_was_cut_short_still_comes_first() {
+    for (runs, restarts) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("runs {runs}, restarts {restarts}");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home/private")).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "t"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        let go = dir.path().join("go");
+        let setup = format!(
+            "echo x >> began; while ! [ -e '{}' ]; do sleep 0.01; done; echo x >> ran",
+            go.display()
+        );
+        let config = format!("[worktree]\nsetup = \"{setup}\"\n");
+        std::fs::write(repo.join(".agentloft/config.toml"), config).unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "setup"]);
+        let start = || {
+            let core = Core::new(
+                Store::open(&dir.path().join("db.sqlite")).unwrap(),
+                vec![Arc::new(FakeHarness)],
+                CoreOptions {
+                    paths: Some(Paths::new(dir.path().join("home"))),
+                    flush_interval: Duration::from_millis(20),
+                    worktrees_dir: dir.path().join("worktrees"),
+                    ..Default::default()
+                },
+            );
+            core.recover().unwrap();
+            (core.spawn_projects(), core)
+        };
+        let (mut projects, mut core) = start();
+        let id = new_thread(&core, &repo).await.id;
+        let worktree = Request::SetThreadWorkspace {
+            thread_id: id.clone(),
+            worktree: true,
+            base: None,
+        };
+        core.handle(worktree).await.unwrap();
+        let send = || Request::SendMessage {
+            thread_id: id.clone(),
+            text: "go".into(),
+            attachments: vec![],
+        };
+        core.handle(send()).await.unwrap();
+        let cwd = || PathBuf::from(thread_snapshot(&core, &id).0.cwd);
+        let has = |file: &str| {
+            let text = std::fs::read_to_string(cwd().join(file)).unwrap_or_default();
+            text.lines().count()
+        };
+        let file = |file: &'static str, lines| {
+            let has = &has;
+            async move {
+                while has(file) < lines {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let hung = Duration::from_secs(60);
+        if runs {
+            answer_setup(&core, &id, DecisionKind::AllowOnce).await;
+            tokio::time::timeout(hung, file("began", 1)).await.unwrap();
+        } else {
+            setup_answer(&core, &id, DecisionKind::AllowOnce).await;
+        }
+        if restarts {
+            core.stop_thread_actor(&id).await.unwrap();
+            projects.abort();
+            (projects, core) = start();
+        } else {
+            let stop = Request::Interrupt {
+                thread_id: id.clone(),
+            };
+            core.handle(stop).await.unwrap();
+            wait_for(&core, &id, turn_done).await;
+            core.handle(send()).await.unwrap();
+        }
+        // After a restart the agent gets the same message again by itself.
+        wait_for(&core, &id, |_, turns| turns.len() == 2).await;
+        if !runs {
+            answer_setup(&core, &id, DecisionKind::AllowOnce).await;
+        }
+        std::fs::write(&go, "").unwrap();
+        wait_for(&core, &id, |_, turns| {
+            turns.len() == 2 && turns[1].status.is_terminal()
+        })
+        .await;
+        let (thread, turns, items, _) = thread_snapshot(&core, &id);
+        assert_eq!(turns[1].status, TurnStatus::Completed, "{what}");
+        let ran = std::fs::read_to_string(PathBuf::from(&thread.cwd).join("ran")).unwrap();
+        assert_eq!(
+            ran, "x\n",
+            "{what}: the first one ended when it was stopped"
+        );
+        let is_going = |i: &Item| i.status == ItemStatus::InProgress;
+        assert!(restarts || !items.iter().any(is_going), "{what}");
+
+        // Once is enough.
+        core.handle(send()).await.unwrap();
+        wait_for(&core, &id, |_, turns| {
+            turns.len() == 3 && turns[2].status.is_terminal()
+        })
+        .await;
+        let ran = std::fs::read_to_string(PathBuf::from(&thread.cwd).join("ran")).unwrap();
+        assert_eq!(ran, "x\n", "{what}");
+        projects.abort();
+    }
+}
+
 #[test]
 fn ansi_codes_are_stripped() {
     assert_eq!(
@@ -6792,9 +6907,7 @@ async fn only_codex_gets_the_standing_note_and_only_when_the_user_wants_it() {
         p.run_with(agent).await;
         p.send("hello").await;
         let note = p.session().await.cfg.standing_note;
-        // The tools refuse another project (`mcp::refuse_project`).
-        assert!(note.as_ref().is_none_or(|n| !n.contains("`project`")));
-        assert_eq!(note.is_some_and(|n| n.contains("spawn_thread")), said);
+        assert_eq!(note.is_some_and(|n| n.contains("Aere's report tool")), said);
     }
 }
 

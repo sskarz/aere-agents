@@ -465,14 +465,7 @@ impl Core {
             .join(slug_or(&project.name, "project"));
         let ref_name = format!("{}/{}/fork", loft_git::REF_PREFIX, child);
         let project_cfg = loft_config::ProjectConfig::load(&repo);
-        if let Some(cmd) = project_cfg
-            .worktree
-            .setup
-            .clone()
-            .filter(|c| !c.trim().is_empty())
-        {
-            crate::lock(&self.pending_setup).insert(child.clone(), cmd);
-        }
+        let setup = project_cfg.worktree.setup.clone();
         let workspace = blocking(move || {
             let base = base
                 .or_else(|| wt::current_branch(&repo))
@@ -503,6 +496,9 @@ impl Core {
             })
         })
         .await?;
+        if let Some(command) = setup.filter(|c| !c.trim().is_empty()) {
+            self.with_store(|s| s.set_setup(child, Some(&command)))?;
+        }
         let cwd = match &workspace {
             ThreadWorkspace::Worktree { path, .. } => path.clone(),
             _ => parent.cwd.clone(),

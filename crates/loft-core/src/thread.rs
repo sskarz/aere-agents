@@ -398,6 +398,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         subagents: HashMap::new(),
         requests: HashMap::new(),
         setup_asked: None,
+        setup_runs: None,
         files_found: None,
         files_asked: None,
         files_answered: None,
@@ -486,6 +487,8 @@ struct ThreadActor {
     /// The project's worktree setup command, asked about before it runs:
     /// the request asking, and the command.
     setup_asked: Option<(RequestId, String)>,
+    /// It runs: the row that says so, the command, and what ends it.
+    setup_runs: Option<(ItemId, String, tokio::task::JoinSet<()>)>,
     /// What the project's own files bring for this agent in this folder, as
     /// it was found just now ([`Self::find_files`]).
     files_found: Option<(HarnessId, String, Vec<Brought>)>,
@@ -596,9 +599,16 @@ impl ThreadActor {
                         if self.session.is_none() && cmd.begins_a_turn() {
                             let _ = self.core.env_async().await;
                         }
-                        if matches!(cmd, ThreadCmd::Checkpoint { before: true, .. })
-                            || cmd.begins_a_turn() && !matches!(cmd, ThreadCmd::Respond { .. })
-                        {
+                        let may_start = match &cmd {
+                            ThreadCmd::Checkpoint { before, .. } => *before,
+                            // An answer to the agent's own question is its
+                            // next message.
+                            ThreadCmd::Respond { request_id, .. } => {
+                                matches!(self.asked_person(request_id), Ok(Some(_)))
+                            }
+                            cmd => cmd.begins_a_turn(),
+                        };
+                        if may_start {
                             self.find_files().await;
                         }
                         self.on_command(cmd);
@@ -1345,6 +1355,7 @@ impl ThreadActor {
         if self.pending_start.is_some() {
             // The prompt never reached the agent; just end the turn.
             self.pending_start = None;
+            self.stop_setup();
             if self.setup_asked.take().is_some() {
                 let _ = self.resolve_request(Self::SETUP_REQUEST, Some(DecisionKind::DenyAndStop));
             }
@@ -2081,15 +2092,9 @@ impl ThreadActor {
         self.pending_start = Some(prompt);
         // A new worktree's setup runs first, so the turn's checkpoint (and
         // diff) start after it.
-        match self.core.take_pending_setup(&self.thread.id) {
-            Some(cmd) if self.setup_needs_asking(&cmd) => {
-                let asked = self.ask_setup(turn, cmd.clone());
-                self.or_sets_up_later(cmd, asked)
-            }
-            Some(cmd) => {
-                let runs = self.run_setup(turn, cmd.clone());
-                self.or_sets_up_later(cmd, runs)
-            }
+        match self.setup_to_do()? {
+            Some(cmd) if self.setup_needs_asking(&cmd) => self.ask_setup(turn, cmd),
+            Some(cmd) => self.run_setup(turn, cmd),
             None => {
                 self.capture_checkpoint(turn, true);
                 Ok(())
@@ -2097,12 +2102,48 @@ impl ThreadActor {
         }
     }
 
-    /// The setup didn't begin: it comes before the next turn.
-    fn or_sets_up_later(&self, cmd: String, begun: CoreResult<()>) -> CoreResult<()> {
-        if begun.is_err() {
-            self.core.put_pending_setup(&self.thread.id, cmd);
+    /// What still has to set up this thread's worktree. It stays to do until
+    /// it ran to its end or the person said no: stopped, or cut off with the
+    /// daemon, it comes before the next turn.
+    fn setup_to_do(&self) -> CoreResult<Option<String>> {
+        if !matches!(
+            self.thread.workspace,
+            loft_protocol::ThreadWorkspace::Worktree { .. }
+        ) {
+            return Ok(None);
         }
-        begun
+        self.core.with_store(|s| s.setup(&self.thread.id))
+    }
+
+    fn setup_is_done(&self) {
+        let done = self.core.with_store(|s| s.set_setup(&self.thread.id, None));
+        if let Err(err) = done {
+            // It comes once more.
+            tracing::warn!(err = %err.message, "the worktree's setup is done");
+        }
+    }
+
+    /// Ends the setup that runs, with all it started.
+    fn stop_setup(&mut self) {
+        let Some((item, cmd, _)) = self.setup_runs.take() else {
+            return;
+        };
+        self.setup_says(&item, false, format!("Worktree setup stopped: `{cmd}`"));
+    }
+
+    /// How the setup went, in the row that said it began.
+    fn setup_says(&self, item: &ItemId, is_well: bool, text: String) {
+        if let Ok(Some(mut item)) = self.load_item(item) {
+            item.status = ItemStatus::Completed;
+            let level = if is_well {
+                loft_protocol::NoticeLevel::Info
+            } else {
+                loft_protocol::NoticeLevel::Warning
+            };
+            item.body = ItemBody::Notice { level, text };
+            item.updated_at_ms = now_ms();
+            let _ = self.core.commit(vec![Event::ItemUpserted { item }]);
+        }
     }
 
     /// A message into the running turn, without stopping it: it shows in
@@ -2423,8 +2464,7 @@ impl ThreadActor {
                 if !self.started_by_an_agent() && !is_elsewhere {
                     self.core.approve_setup(&self.thread.project_id, &cmd);
                 }
-                let runs = self.run_setup(turn, cmd.clone());
-                self.or_sets_up_later(cmd, runs)?;
+                self.run_setup(turn, cmd)?;
             }
             DecisionKind::Deny => {
                 let notice = self.new_item(
@@ -2442,6 +2482,7 @@ impl ThreadActor {
                 );
                 self.core
                     .commit(vec![Event::ItemUpserted { item: notice }])?;
+                self.setup_is_done();
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::DenyAndStop => {
@@ -2551,7 +2592,10 @@ impl ThreadActor {
         let cwd = self.thread.cwd.clone();
         let tx = self.self_tx.clone();
         let turn_id = turn.id.clone();
-        tokio::spawn(async move {
+        // Dropped, it ends.
+        let mut runs = tokio::task::JoinSet::new();
+        let what = (item_id.clone(), cmd.clone());
+        runs.spawn(async move {
             let started = std::time::Instant::now();
             let mut run = tokio::process::Command::new(&shell);
             run.args([flag, &cmd])
@@ -2597,22 +2641,17 @@ impl ThreadActor {
                 });
             }
         });
+        self.setup_runs = Some((what.0, what.1, runs));
         Ok(())
     }
 
     fn on_setup_done(&mut self, turn_id: TurnId, item_id: ItemId, ok: bool, text: String) {
-        if let Ok(Some(mut item)) = self.load_item(&item_id) {
-            item.status = ItemStatus::Completed;
-            item.body = ItemBody::Notice {
-                level: if ok {
-                    loft_protocol::NoticeLevel::Info
-                } else {
-                    loft_protocol::NoticeLevel::Warning
-                },
-                text: text.clone(),
-            };
-            item.updated_at_ms = now_ms();
-            let _ = self.core.commit(vec![Event::ItemUpserted { item }]);
+        self.setup_says(&item_id, ok, text.clone());
+        // One that was stopped as it ended says nothing about the next.
+        let runs = self.setup_runs.as_ref();
+        if runs.is_none_or(|(item, ..)| *item == item_id) {
+            self.setup_is_done();
+            self.setup_runs = None;
         }
         // Stopped while setting up: nothing more to do.
         let Some(turn) = self.turn.clone().filter(|t| t.id == turn_id) else {
@@ -3121,7 +3160,8 @@ impl ThreadActor {
         let standing_note = (self.thread.harness.as_str() == HarnessId::CODEX
             && opts.mcp_bridge.is_some()
             && self.core.config().threads.codex_note)
-            .then(|| CODEX_NOTE.to_owned());
+            .then(|| Core::seat(&self.thread).note_for_codex(false))
+            .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
         let cfg = SessionConfig {
@@ -4243,9 +4283,9 @@ impl ThreadActor {
         if self.requests.is_empty() {
             return Ok(Vec::new());
         }
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id));
         let open = std::mem::take(&mut self.requests);
-        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
-        Ok(requests
+        Ok(requests?
             .into_iter()
             .filter(|r| r.status == RequestStatus::Open && open.contains_key(&r.id))
             .map(|mut request| {
@@ -4364,16 +4404,6 @@ impl ThreadActor {
         Ok(())
     }
 }
-
-/// What `threads.codex_note` says to Codex.
-const CODEX_NOTE: &str = "You are running inside Agentloft, which shows each \
-conversation as a thread in its sidebar. When the user asks you to spawn, start or create \
-threads (or Agentloft agents), use the `agentloft` MCP tools: `spawn_thread` for each, then \
-`wait_for_threads` for their replies. Do not use your built-in subagents for that; use them \
-only when the user asks for subagents. Spawned threads use this thread's agent, model, \
-reasoning effort and permissions unless the user names others. They run in this thread's own \
-project: another one is the user's to start something in. For a chat with no project, pass \
-`chat`.";
 
 /// How long this agent may have nothing to do before it is ended.
 pub(crate) fn idle_time(

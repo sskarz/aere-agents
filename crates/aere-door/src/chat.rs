@@ -219,6 +219,8 @@ impl LiveChat {
             ("resting", ASLEEP.to_owned())
         };
         let ask = asks.first().map(|ask| ask.ask(self.step_of(ask)));
+        // The person's. Of an agent's the app would say that they wrote it.
+        let theirs = || self.queue.iter().filter(|one| one.from.is_none());
         ChatState {
             title: title(thread),
             agent: thread.harness.to_string(),
@@ -228,8 +230,8 @@ impl LiveChat {
             line,
             turn_seconds: running.map(|turn| (now_ms - turn.started_at_ms).max(0) as f64 / 1_000.0),
             turn: running.map(|turn| turn.started_at_ms - REFERENCE_MS),
-            waiting: self.queue.iter().map(|one| one.text.clone()).collect(),
-            held: (!self.queue.is_empty()).then(|| {
+            waiting: theirs().map(|one| one.text.clone()).collect(),
+            held: theirs().next().is_some().then(|| {
                 let held = |one: &QueuedMessage| {
                     Some(Held {
                         id: i64::try_from(one.id).ok()?,
@@ -237,7 +239,7 @@ impl LiveChat {
                         files: None,
                     })
                 };
-                self.queue.iter().map(held).collect()
+                theirs().map(held).collect()
             }),
             ask,
             asks_more: asks.len().saturating_sub(1) as i64,
@@ -374,7 +376,12 @@ fn entry(item: &Item) -> Entry {
 /// Who wrote a message that the person didn't.
 fn written_by(from: &MessageFrom) -> String {
     match from {
-        MessageFrom::Forwarded { .. } => "you, passed on by the coordinator".into(),
+        // What it said with it, the person never wrote.
+        MessageFrom::Forwarded { note: Some(note) } => format!(
+            "you, passed on by the coordinator, which adds: {}",
+            one_line(note, 400)
+        ),
+        MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
         MessageFrom::Updates => Entry::THREAD_UPDATES.into(),
         MessageFrom::Answer => Entry::CARD_ANSWERS.into(),
         MessageFrom::Coordinator => "the coordinator".into(),
