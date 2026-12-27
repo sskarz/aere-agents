@@ -590,6 +590,34 @@ async fn only_so_much_waits_for_the_engine() {
     assert_eq!(room.events(conn).len(), 101 + 8);
 }
 
+/// A Stop waits for nothing, and so is counted as well.
+#[tokio::test]
+async fn only_so_many_stops_are_done_at_once() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.engine.told();
+    room.is_slow = true;
+    for n in 0..102 {
+        let stop = asked(json!({ "stop": { "id": format!("s{n}"), "chat": CHAT } }));
+        room.host
+            .heard(conn, &aere_wire::line(&stop), None, room.now);
+    }
+    room.settle().await;
+    let busy = room.events(conn);
+    let [
+        Event::Done {
+            id,
+            problem: Some(_),
+        },
+    ] = &busy[..]
+    else {
+        panic!("{busy:?}");
+    };
+    assert_eq!(id, "s101");
+    room.go_on().await;
+    assert_eq!(room.engine.told().len(), 101);
+}
+
 #[tokio::test]
 async fn what_was_asked_for_is_done_though_the_device_left() {
     let mut room = Room::new();

@@ -2822,6 +2822,25 @@ async fn an_agents_message_goes_when_nobody_waits_for_the_reset_any_more() {
     d.turns(2).await;
     assert!(d.sent().pop().unwrap().ends_with("two"));
 
+    // Nor does it wait for good behind the person's own, once that is gone.
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("wait for the limit").await;
+    d.enqueue("mine").await;
+    d.go.notify_one();
+    d.turns(1).await;
+    d.ask(d.resumes(true)).await.unwrap();
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.ask(d.resumes(false)).await.unwrap();
+    d.is_through().await;
+    d.turns(1).await;
+    let line = d.core.with_store(|s| s.queue(&d.thread)).unwrap();
+    let id = line[0].id;
+    let thread_id = d.thread.clone();
+    d.ask(Request::Dequeue { thread_id, id }).await.unwrap();
+    d.turns(2).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+
     // The going on waits for the person, who gave the thread more rights.
     let d = desk("ask", &agents, |_| {}).await;
     d.mode(PermissionMode::AskAll).await;
@@ -2852,6 +2871,78 @@ async fn an_agents_message_goes_when_nobody_waits_for_the_reset_any_more() {
     d.turns(1).await;
     assert_eq!(d.core.resume_due(reset() + 60_000), None);
     d.turns(3).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+}
+
+/// The limit has reset, but going on didn't work yet: it still comes first.
+#[tokio::test]
+async fn nothing_comes_before_a_going_on_that_is_tried_again() {
+    let agents = [(CLAUDE, Some(1.0))];
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.waits_to_go_on().await;
+    d.life().ends_after(usize::MAX);
+    d.sent();
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    let scheduled = Outgoing::typed("three".into(), vec![]);
+    let sent = d.core.send_in(&d.thread, scheduled, crate::Way::Scheduled);
+    assert_eq!(sent.await.unwrap_err().code, ErrorCode::Conflict);
+    d.is_through().await;
+    d.turns(1).await;
+    d.has_room().await;
+    d.turns(3).await;
+    let sent = d.sent();
+    assert!(
+        matches!(&sent[..], [first, second]
+            if first.ends_with(CARRY_ON) && second.ends_with("two")),
+        "{sent:?}"
+    );
+}
+
+/// The person picks another agent, and then its model: what was cut off goes on
+/// first, whatever comes by itself meanwhile.
+#[tokio::test]
+async fn nothing_comes_before_what_a_picked_agent_goes_on_with() {
+    for waits_before in [true, false] {
+        let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+        let d = desk("ask", &agents, |_| {}).await;
+        if waits_before {
+            d.waits_for_reset().await;
+        } else {
+            d.send("limit").await;
+            d.turns(1).await;
+            d.sent();
+        }
+        d.pick(CODEX).await;
+        if !waits_before {
+            let by = d.thread();
+            assert!(d.told("two", &by).await.unwrap());
+        }
+        d.is_through().await;
+        d.turns(1).await;
+        d.picked(CODEX).await;
+        d.turns(3).await;
+        let sent = d.sent();
+        assert!(
+            matches!(&sent[..], [first, second]
+                if first.ends_with(GOES_ON) && second.ends_with("two")),
+            "{sent:?}"
+        );
+    }
+
+    // A command is for the old one alone: nothing goes on, and nothing waits.
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("/compact limit").await;
+    d.turns(1).await;
+    d.ask(d.resumes(true)).await.unwrap();
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.pick(CODEX).await;
+    d.turns(2).await;
     assert!(d.sent().pop().unwrap().ends_with("two"));
 }
 

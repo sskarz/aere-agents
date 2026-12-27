@@ -33,7 +33,7 @@ use crate::work::Work;
 /// Lines of one that hasn't been let in yet.
 const MAX_EARLY_LINES: usize = 4;
 const MAX_WATCHED: usize = 8;
-/// Presses of one device that wait for the one before.
+/// Presses of one device that may wait while another is done.
 const MAX_QUEUED: usize = 100;
 /// Folders and files asked for at once on one connection.
 const MAX_LOOKS: usize = 8;

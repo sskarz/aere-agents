@@ -275,6 +275,7 @@ impl Core {
             None => None,
         };
         let at = at.filter(|t| turns.last().map(|l| &l.id) != Some(&t.id));
+        let items = handoff::without_held(&turns, items);
         let items = match &at {
             Some(at) => {
                 let kept: std::collections::HashSet<_> = turns

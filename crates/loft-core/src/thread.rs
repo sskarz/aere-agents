@@ -527,7 +527,7 @@ struct ThreadActor {
     reset_waits: bool,
     /// When that is tried again.
     reset_again: Option<tokio::time::Instant>,
-    /// What agents wrote waits in line for a limit's reset.
+    /// What agents wrote waits in line behind what goes on first.
     line_waits: bool,
     turn: Option<Turn>,
     /// Whether the harness acknowledged `TurnStarted` for the running turn.
@@ -623,6 +623,8 @@ impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // The first command may be what ends the wait.
+        self.free_the_line();
         loop {
             let word_by = self.word_by();
             tokio::select! {
@@ -839,11 +841,12 @@ impl ThreadActor {
                     self.person_goes_on();
                 }
                 // One that comes by itself would fail at the limit.
-                let sent = if !by_person && self.goes_on_at_reset() {
-                    Err(ErrorBody::new(
-                        ErrorCode::Conflict,
-                        "its chat waits for a usage limit to reset",
-                    ))
+                let sent = if !by_person && self.goes_on_first() {
+                    let why = match self.thread.limit {
+                        Some(_) => "its chat waits for a usage limit to reset",
+                        None => "its chat first goes on with what was cut off",
+                    };
+                    Err(ErrorBody::new(ErrorCode::Conflict, why))
                 } else {
                     self.send(message, With::default())
                 };
@@ -1371,8 +1374,8 @@ impl ThreadActor {
             .transpose()?;
         // What the person stopped goes on when they write.
         let is_stopped = core.is_stopped_coordinator(&self.thread.id);
-        // One would fail at the limit, and nobody would wait for its reset.
-        let rests = is_stopped || self.goes_on_at_reset();
+        // One would fail at the limit, or be sent before what was cut off.
+        let rests = is_stopped || self.goes_on_first();
         if self.turn.is_none() && self.is_clear() && !rests && !self.is_between() {
             let with = With {
                 step,
@@ -1463,8 +1466,8 @@ impl ThreadActor {
             self.hold_queue();
             return Ok(Response::Ok);
         }
-        if self.goes_on_at_reset() {
-            // After the turn that begins then.
+        if self.goes_on_first() {
+            // After the turn that does.
             return Ok(Response::Ok);
         }
         let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
@@ -1478,20 +1481,22 @@ impl ThreadActor {
         }
     }
 
-    /// What agents wrote waits for the reset. If the thread doesn't go on then
-    /// after all, and without a turn that it could follow, it goes: the person
-    /// said so or picked another agent, or the going on waits for them.
+    /// What agents wrote waits while something that was cut off goes on first.
+    /// If that doesn't go on after all, and without a turn that it could follow,
+    /// it goes: the person said so, or the going on waits for them. Never past
+    /// what the person has in line, which waits for them.
     fn free_the_line(&mut self) {
-        let is_agents =
-            self.queue.iter().all(|m| !m.is_persons()) && self.queue.iter().any(|m| !m.is_held);
-        if self.goes_on_at_reset() {
-            self.line_waits = is_agents;
-        } else if std::mem::take(&mut self.line_waits)
-            && self.turn.is_none()
-            && is_agents
+        if self.goes_on_first() {
+            self.line_waits = self.queue.iter().any(|m| !m.is_persons());
+        } else if self.turn.is_some() {
+            // Its end says what comes next.
+            self.line_waits = false;
+        } else if self.line_waits
             && !self.thread.is_resolved()
+            && self.queue.iter().all(|m| !m.is_persons())
         {
-            self.send_next = true;
+            self.line_waits = false;
+            self.send_next |= self.queue.iter().any(|m| !m.is_held);
         }
     }
 
@@ -1902,6 +1907,7 @@ impl ThreadActor {
         self.carries_on = false;
         // What else is in line needn't wait for this one.
         self.look_is_moot();
+        self.look.choosing = false;
         Ok(())
     }
 
@@ -2460,6 +2466,7 @@ impl ThreadActor {
         self.carries_on = false;
         self.needs_mode = false;
         self.look_is_moot();
+        self.look.choosing = false;
         if is_new {
             self.generate_title(&text, &attachments);
         }
@@ -3934,6 +3941,7 @@ impl ThreadActor {
                     return Ok(());
                 }
                 self.look_is_moot();
+                self.look.choosing = false;
                 self.carries_on = false;
                 self.thread.left = None;
                 let now = now_ms();
