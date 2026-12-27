@@ -71,6 +71,7 @@ serde_core = { version = "1", features = ["alloc", "rc"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 simd-adler32 = { version = "0.3" }
 slab = { version = "0.4" }
+slotmap = { version = "1" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
 stable_deref_trait = { version = "1" }
 subtle = { version = "2", features = ["const-generics"] }
@@ -92,7 +93,6 @@ zeroize = { version = "1", features = ["derive"] }
 zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "yoke"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-zune-jpeg = { version = "0.5" }
 
 [build-dependencies]
 aho-corasick = { version = "1" }

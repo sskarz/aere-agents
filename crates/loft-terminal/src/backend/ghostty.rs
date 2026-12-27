@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! [`TerminalBackend`] on Ghostty's libghostty-vt (through the `ghostty-vt`
 //! crate).
 //!
@@ -70,8 +71,9 @@ impl GhosttyBackend {
             rows: rows.max(1),
             max_scrollback: SCROLLBACK_BYTES,
         })?;
-        // Ask before letting programs touch the system clipboard? Ghostty's
-        // default is to allow OSC 52 writes; reads are never forwarded.
+        // Ghostty lets programs write the clipboard (OSC 52): here that is
+        // only an offer (`TerminalEvent::CopyOffered`). Reads are never
+        // forwarded.
         terminal.set_xtversion(Some(format!("agentloft {}", env!("CARGO_PKG_VERSION"))));
         let mut press = PressEvent::new()?;
         press

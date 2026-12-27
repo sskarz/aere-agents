@@ -13,20 +13,25 @@
 //! What an agent may then do with a request it is allowed, given its
 //! thread's permission mode, is in `agent_limits`.
 
-use crate::agent_limits::{label as mode_label, one_line, shorten};
+use crate::agent_limits::{label as mode_label, one_line, quoted, shorten};
+use crate::devices::check_install_path;
+use crate::sites::Wanted;
 use crate::{Core, CoreResult};
 use loft_protocol::{
-    Automation, AutomationId, AutomationSpec, DeviceId, ErrorBody, ErrorCode, ForkKind,
-    PermissionMode, Request, Response, Schedule, SecretString, Thread, ThreadId, thread_ref,
+    Automation, AutomationId, AutomationSpec, DeviceApp, DeviceId, DeviceInfo, DevicePlatform,
+    DeviceSetting, ErrorBody, ErrorCode, ForkKind, MAX_AGENT_FRAME_LEN, PermissionMode, Request,
+    Response, Schedule, SecretString, Thread, ThreadId, thread_ref,
 };
-use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 /// Requests one agent's programs may have running at once, all together.
 const MAX_IN_FLIGHT: usize = 64;
+/// Connections they may hold open, all together.
+const MAX_CONNECTIONS: usize = 64;
+/// Bytes of answers that may wait for them to read, all together.
+pub const MAX_UNREAD: usize = 64 * 1024 * 1024;
 /// The longest prompt or message an agent may write to another, in bytes.
 const MAX_PROMPT: usize = 256 * 1024;
 /// The longest name of an automation of an agent's, in characters: the
@@ -42,22 +47,28 @@ pub struct AgentPass {
     /// Its sender is the session's [`SessionKey`].
     session: watch::Receiver<()>,
     in_flight: Arc<Semaphore>,
+    connections: Arc<Semaphore>,
+    unread: Arc<Semaphore>,
+    unheard: Arc<Semaphore>,
     /// Held while a thread is started, so that how many run is counted
     /// before the next one.
     starting: Arc<tokio::sync::Mutex<()>>,
-    /// What the person said about their phones, held while they are asked.
-    phones: Arc<tokio::sync::Mutex<Phones>>,
-}
-
-/// The person's phones an agent asked to use.
-#[derive(Debug, Default)]
-struct Phones {
-    allowed: HashSet<DeviceId>,
-    /// When they last said no.
-    refused: HashMap<DeviceId, Instant>,
 }
 
 impl AgentPass {
+    /// For an agent of `thread`, until the sender of `session` is gone.
+    pub fn new(thread: ThreadId, session: watch::Receiver<()>) -> Self {
+        Self {
+            thread,
+            session,
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            unread: Arc::new(Semaphore::new(MAX_UNREAD)),
+            unheard: Arc::new(Semaphore::new(MAX_AGENT_FRAME_LEN)),
+            starting: Arc::default(),
+        }
+    }
+
     /// The thread this agent works for.
     pub fn thread(&self) -> &ThreadId {
         &self.thread
@@ -78,6 +89,21 @@ impl AgentPass {
     pub fn slot(&self) -> Option<OwnedSemaphorePermit> {
         self.in_flight.clone().try_acquire_owned().ok()
     }
+
+    /// A place for one more connection, if there is one.
+    pub fn connection(&self) -> Option<OwnedSemaphorePermit> {
+        self.connections.clone().try_acquire_owned().ok()
+    }
+
+    /// Room for the answers it hasn't read yet: [`MAX_UNREAD`] bytes.
+    pub fn unread(&self) -> Arc<Semaphore> {
+        self.unread.clone()
+    }
+
+    /// Room for what it is sending: [`MAX_AGENT_FRAME_LEN`] bytes.
+    pub fn unheard(&self) -> Arc<Semaphore> {
+        self.unheard.clone()
+    }
 }
 
 /// The keys of the sessions that run now. In memory only.
@@ -95,13 +121,7 @@ impl AgentKeys {
         let id = || uuid::Uuid::new_v4().simple().to_string();
         let key = SecretString::new(id() + &id());
         let (held, session) = watch::channel(());
-        let pass = AgentPass {
-            thread: thread.clone(),
-            session,
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-            starting: Arc::default(),
-            phones: Arc::default(),
-        };
+        let pass = AgentPass::new(thread.clone(), session);
         self.lock().push((key.clone(), pass));
         SessionKey {
             key,
@@ -227,15 +247,34 @@ impl Core {
             | Request::RequestSecret { thread_id, .. } => own(me, thread_id)?,
             Request::DeviceBoot { id, thread_id, .. }
             | Request::DeviceInput { id, thread_id, .. }
-            | Request::DeviceCapture { id, thread_id }
-            | Request::DeviceApp { id, thread_id, .. } => {
+            | Request::DeviceCapture { id, thread_id } => {
                 as_own(me, thread_id)?;
                 self.ask_about_phone(agent, id).await?;
             }
+            Request::DeviceApp { id, app, thread_id } => {
+                as_own(me, thread_id)?;
+                self.ask_about_phone(agent, id).await?;
+                match app {
+                    DeviceApp::Install { path } => {
+                        // Nobody is asked about one that isn't there.
+                        check_install_path(path)?;
+                        self.ask_about_apps(agent, id).await?;
+                    }
+                    DeviceApp::Uninstall { .. } => self.ask_about_apps(agent, id).await?,
+                    DeviceApp::Launch { .. }
+                    | DeviceApp::Terminate { .. }
+                    | DeviceApp::OpenUrl { .. } => {}
+                }
+            }
             // Devices are the computer's, not a thread's.
             Request::DeviceShutdown { id }
-            | Request::DeviceSet { id, .. }
             | Request::DeviceSettings { id } => self.ask_about_phone(agent, id).await?,
+            Request::DeviceSet { id, setting } => {
+                self.ask_about_phone(agent, id).await?;
+                if matches!(setting, DeviceSetting::Permission { .. }) {
+                    self.ask_about_apps(agent, id).await?;
+                }
+            }
             Request::DeviceList
             // The file it names is one of those `RequestSecret` made.
             | Request::DeleteSecret { .. }
@@ -290,7 +329,7 @@ impl Core {
                     let title = self.load_thread(thread_id)?.title;
                     self.ask(
                         agent,
-                        format!("stop the thread “{}”", one_line(&title, MAX_NAME)),
+                        format!("stop the thread {}", quoted(&title, MAX_NAME)),
                         "The agent asked to stop another thread's running turn, one it \
                          didn't start."
                             .into(),
@@ -321,9 +360,10 @@ impl Core {
             Request::ListModels { refresh, .. } => *refresh = false,
 
             // Answering for the person: approvals, questions, secrets, a tab
-            // handed to them.
+            // handed to them, a project's commands.
             Request::RespondRequest { .. }
             | Request::SubmitSecret { .. }
+            | Request::AllowCommands { .. }
             | Request::PageHandoffDone { .. } => return Err(not_an_agents("Answering a question")),
 
             // What agents may do, and with what.
@@ -493,45 +533,67 @@ impl Core {
             })
     }
 
-    /// One of the person's own phones, plugged in to this computer: asked
-    /// about once in a session for each. A simulator is a thing to try
-    /// programs on, a phone has the person's life on it.
+    /// One of the person's own phones, plugged in to this computer, has
+    /// their life on it. A simulator is a thing to try programs on.
     async fn ask_about_phone(self: &Arc<Self>, agent: &AgentPass, id: &DeviceId) -> CoreResult<()> {
         if id.phone_serial().is_none() {
             return Ok(());
         }
-        // Held while the person is asked: another request that comes
-        // meanwhile waits for the same answer instead of asking again.
-        let came = Instant::now();
-        let mut phones = agent.phones.lock().await;
-        if phones.refused.get(id).is_some_and(|at| *at > came) {
-            return Err(not_an_agents("Using this phone"));
-        }
-        if !phones.allowed.contains(id) {
-            if self.devices.info(id).is_none() {
-                self.devices.refresh().await;
+        let device = self.device_asked_about(id).await?;
+        self.ask_about_device(
+            agent,
+            Wanted::Phone(id.clone()),
+            format!("use {}", named(&device)),
+            "The agent sees and does there what you can.",
+        )
+        .await
+    }
+
+    /// What is on a device, and what it may do there.
+    async fn ask_about_apps(self: &Arc<Self>, agent: &AgentPass, id: &DeviceId) -> CoreResult<()> {
+        let device = self.device_asked_about(id).await?;
+        // Nothing the agent is held in holds what it installs there.
+        let reason = match id.platform() {
+            Some(DevicePlatform::Ios) => {
+                "An app on a simulator can read and change your files on this computer."
             }
-            let phone = self
-                .devices
-                .info(id)
-                .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))?;
-            let name = one_line(&phone.name, MAX_NAME);
-            let answer = self
-                .ask(
-                    agent,
-                    format!("use your phone “{name}”"),
-                    "The agent asked to see and use this phone, with everything that is on it. \
-                 Allowed, it may until its session ends."
-                        .into(),
-                )
-                .await;
-            if let Err(no) = answer {
-                phones.refused.insert(id.clone(), Instant::now());
-                return Err(no);
-            }
-            phones.allowed.insert(id.clone());
+            _ => "Removing an app deletes what it has stored.",
+        };
+        self.ask_about_device(
+            agent,
+            Wanted::Apps(id.clone()),
+            format!(
+                "install and remove apps on {}, and set what they may do there",
+                named(&device)
+            ),
+            reason,
+        )
+        .await
+    }
+
+    async fn ask_about_device(
+        self: &Arc<Self>,
+        agent: &AgentPass,
+        wanted: Wanted,
+        title: String,
+        reason: &str,
+    ) -> CoreResult<()> {
+        let declined = format!(
+            "The user declined: {title}. Don't try another way to do it; ask them what they want instead."
+        );
+        self.ask_for(agent.thread(), wanted, title, reason.into(), declined)
+            .await?;
+        // An answer that comes after its session ended allows it nothing.
+        if agent.is_over() { Err(over()) } else { Ok(()) }
+    }
+
+    async fn device_asked_about(&self, id: &DeviceId) -> CoreResult<DeviceInfo> {
+        if self.devices.info(id).is_none() {
+            self.devices.refresh().await;
         }
-        Ok(())
+        self.devices
+            .info(id)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))
     }
 
     /// An automation an agent wants to create (`id: None`) or change.
@@ -574,14 +636,14 @@ impl Core {
         }
         let title = match &before {
             Some(before) if before.spec.name != spec.name => format!(
-                "change the automation “{}” (now “{}”)",
-                one_line(&before.spec.name, MAX_NAME),
-                one_line(&spec.name, MAX_NAME)
+                "change the automation {} (now {})",
+                quoted(&before.spec.name, MAX_NAME),
+                quoted(&spec.name, MAX_NAME)
             ),
             before => format!(
-                "{} the automation “{}”",
+                "{} the automation {}",
                 if before.is_some() { "change" } else { "create" },
-                one_line(&spec.name, MAX_NAME)
+                quoted(&spec.name, MAX_NAME)
             ),
         };
         let goes_on = match before.clone() {
@@ -673,10 +735,10 @@ impl Core {
         what: &str,
     ) -> CoreResult<()> {
         let asked = self.agents_automation(agent.thread(), id)?;
-        let name = one_line(&asked.spec.name, MAX_NAME);
+        let name = quoted(&asked.spec.name, MAX_NAME);
         self.ask(
             agent,
-            format!("{what} the automation “{name}”"),
+            format!("{what} the automation {name}"),
             self.automation_in_words(&asked.spec, self.goes_on_in(&asked)?)?,
         )
         .await?;
@@ -686,6 +748,18 @@ impl Core {
         }
         Ok(())
     }
+}
+
+/// What a card calls a device: whether it is the person's own phone comes
+/// first, as an emulator may have the same name.
+fn named(device: &DeviceInfo) -> String {
+    let what = match device.platform {
+        _ if device.id.phone_serial().is_some() => "your phone",
+        DevicePlatform::Ios => "the simulator",
+        DevicePlatform::Android => "the emulator",
+    };
+    let os = one_line(&device.os, MAX_NAME);
+    format!("{what} {} ({os})", quoted(&device.name, MAX_NAME))
 }
 
 fn changed_meanwhile() -> ErrorBody {

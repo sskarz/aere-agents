@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Interactive demo: a `TerminalView` connected to your login shell through
 //! `portable-pty`.
 //!
@@ -137,6 +138,7 @@ impl Demo {
                 }
                 TerminalEvent::OpenUrl(url) => println!("OPEN {url}"),
                 TerminalEvent::AddToMessage(text) => println!("ADD {text}"),
+                TerminalEvent::CopyOffered(text) => println!("OFFER {text}"),
                 TerminalEvent::Bell => {}
             },
         );

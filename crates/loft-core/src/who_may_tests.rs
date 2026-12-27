@@ -4,13 +4,16 @@
 //! read (`docs/who-may.md`). The person's own program, which may make them
 //! all, is in `crates/loftd/tests/who_may.rs`.
 
+use crate::agent_role::SessionKey;
+use crate::devices::fake::{FakeBackend, FakeEvent};
+use crate::sites::Wanted;
 use crate::tests::{agent_of, answer_agent, git, new_thread, thread_snapshot, wait_for};
-use crate::{Core, CoreOptions, CoreResult, RemotePolicy};
+use crate::{AgentPass, Core, CoreOptions, CoreResult, RemotePolicy};
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{
-    Attachment, Automation, AutomationId, AutomationSpec, DecisionKind, ErrorCode, Event,
-    HarnessId, ItemBody, ModelInfo, PermissionMode, Request, RequestKind, RequestStatus, Response,
-    RuntimeRequest, Schedule, Thread, ThreadId, ThreadStatus,
+    Attachment, Automation, AutomationId, AutomationSpec, DecisionKind, DeviceApp, DeviceSetting,
+    ErrorCode, Event, HarnessId, ItemBody, ModelInfo, PermissionMode, Request, RequestKind,
+    RequestStatus, Response, RuntimeRequest, Schedule, Thread, ThreadId, ThreadStatus,
 };
 use loft_store::Store;
 use serde_json::{Value, json};
@@ -1195,10 +1198,15 @@ async fn a_chats_pages_open_only_its_own_files() {
     assert!(roots(&f.me).contains(&folder.into()));
 }
 
-/// The person's phone is asked about once in a session, a simulator never.
-#[tokio::test]
-async fn a_phone_is_asked_about_once() {
-    use crate::devices::fake::FakeBackend;
+/// A core with a phone of the person's plugged in and a simulator, and a
+/// thread's agent there.
+async fn with_devices() -> (
+    Arc<Core>,
+    Thread,
+    (SessionKey, AgentPass),
+    [Arc<FakeBackend>; 2],
+    tempfile::TempDir,
+) {
     use loft_protocol::DevicePlatform;
     let dir = tempfile::tempdir().unwrap();
     let phone = Arc::new(FakeBackend::phone("FAKE-USB", false));
@@ -1216,12 +1224,19 @@ async fn a_phone_is_asked_about_once() {
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let me = new_thread(&core, &work).await;
-    let (_key, agent) = agent_of(&core, &me.id);
-    let settings = |id| Request::DeviceSettings { id };
+    let agent = agent_of(&core, &me.id);
+    (core, me, agent, [phone, simulator], dir)
+}
+
+/// The person's phone is asked about, a simulator isn't.
+#[tokio::test]
+async fn a_phone_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
+    let (core, me, (_key, agent), [phone, simulator], _dir) = with_devices().await;
     let quick = |id| {
-        let answer = core.handle_agent(settings(id), &agent);
+        let answer = core.handle_agent(Request::DeviceSettings { id }, &agent);
         async { tokio::time::timeout(Duration::from_secs(30), answer).await }
     };
+    let cards = || thread_snapshot(&core, &me.id).3.len();
     quick(simulator.id()).await.expect("asked").unwrap();
     let say = |decision| answer_agent(&core, &me.id, decision);
     // Two at once: one question, a no as much as a yes.
@@ -1230,22 +1245,34 @@ async fn a_phone_is_asked_about_once() {
         quick(phone.id()),
         say(DecisionKind::Deny)
     );
-    for no in [one, two] {
+    // And no other in the same turn.
+    let three = quick(phone.id()).await;
+    for no in [one, two, three] {
         let no = no.expect("asked twice").unwrap_err();
         assert_eq!(no.code, ErrorCode::Forbidden);
     }
-    let (one, two, ()) = tokio::join!(
-        quick(phone.id()),
-        quick(phone.id()),
-        say(DecisionKind::AllowOnce)
-    );
-    one.unwrap().unwrap();
-    two.expect("asked twice").unwrap();
-    quick(phone.id()).await.expect("asked again").unwrap();
-    let (_, _, _, requests) = thread_snapshot(&core, &me.id);
-    assert_eq!(requests.len(), 2);
-    // Another session is asked about anew, whatever it wants of the phone.
-    let (_next, agent) = agent_of(&core, &me.id);
+    assert_eq!(cards(), 1);
+    for (decision, holds) in [
+        (DecisionKind::AllowOnce, false),
+        (DecisionKind::AllowSession, true),
+    ] {
+        core.sites_turn_ended(&me.id);
+        let before = cards();
+        let (one, two, ()) = tokio::join!(quick(phone.id()), quick(phone.id()), say(decision));
+        one.unwrap().unwrap();
+        two.expect("asked twice").unwrap();
+        quick(phone.id()).await.expect("asked again").unwrap();
+        assert_eq!(cards(), before + 1);
+        core.sites_turn_ended(&me.id);
+        let phone = Wanted::Phone(phone.id());
+        assert_eq!(core.sites.allows(&me.id, &phone), holds);
+    }
+}
+
+/// Whatever an agent wants of a phone, it is asked about first.
+#[tokio::test]
+async fn every_use_of_a_phone_is_asked_about() {
+    let (core, me, (_key, agent), [phone, _], _dir) = with_devices().await;
     let mut wanted = 0;
     for mut sample in samples("requests") {
         if sample.get("id") != Some(&json!("ios:none")) {
@@ -1254,8 +1281,107 @@ async fn a_phone_is_asked_about_once() {
         wanted += 1;
         sample["id"] = json!(phone.id());
         let req = request(&sample, &[("$THREAD", me.id.to_string())]);
-        let (no, ()) = tokio::join!(core.handle_agent(req, &agent), say(DecisionKind::Deny));
-        assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden, "{sample}");
+        let no = answer_agent(&core, &me.id, DecisionKind::Deny);
+        let (answer, ()) = tokio::join!(core.handle_agent(req, &agent), no);
+        assert_eq!(answer.unwrap_err().code, ErrorCode::Forbidden, "{sample}");
+        core.sites_turn_ended(&me.id);
     }
     assert_eq!(wanted, 7);
+    assert!(phone.log().is_empty());
+    let (_, _, _, cards) = thread_snapshot(&core, &me.id);
+    for card in cards {
+        // An emulator may have the same name.
+        assert!(card.title.contains("use your phone “"), "{}", card.title);
+    }
+}
+
+/// Apps come and go, and are allowed things, only once the person said so,
+/// on a simulator too; what else an agent does there isn't asked about.
+#[tokio::test]
+async fn an_agent_asks_before_it_changes_a_devices_apps() {
+    let (core, me, (key, agent), [_, simulator], dir) = with_devices().await;
+    core.handle(Request::DeviceBoot {
+        id: simulator.id(),
+        thread_id: None,
+        wait: true,
+    })
+    .await
+    .unwrap();
+    let built = dir.path().join("Built.app");
+    std::fs::create_dir(&built).unwrap();
+    let app = |app| Request::DeviceApp {
+        id: simulator.id(),
+        app,
+        thread_id: Some(me.id.clone()),
+    };
+    let name = || "com.example.app".to_owned();
+    let changes = [
+        app(DeviceApp::Install {
+            path: built.to_string_lossy().into_owned(),
+        }),
+        app(DeviceApp::Uninstall { app: name() }),
+        Request::DeviceSet {
+            id: simulator.id(),
+            setting: DeviceSetting::Permission {
+                app: name(),
+                permission: "photos".into(),
+                grant: true,
+            },
+        },
+    ];
+    let changed = || {
+        let done = simulator.log();
+        let of_apps = done.iter().filter(|event| {
+            matches!(
+                event,
+                FakeEvent::App(DeviceApp::Install { .. } | DeviceApp::Uninstall { .. })
+                    | FakeEvent::Set(DeviceSetting::Permission { .. })
+            )
+        });
+        of_apps.count()
+    };
+    let say = |decision| answer_agent(&core, &me.id, decision);
+    for change in &changes {
+        let ask = core.handle_agent(change.clone(), &agent);
+        let (no, ()) = tokio::join!(ask, say(DecisionKind::Deny));
+        assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden, "{change:?}");
+        core.sites_turn_ended(&me.id);
+    }
+    assert_eq!(changed(), 0);
+    let (_, _, _, cards) = thread_snapshot(&core, &me.id);
+    assert_eq!(cards.len(), 3);
+    for card in cards {
+        let title = "Agentloft: install and remove apps on the simulator “Fake Phone” (iOS 0.0), \
+                     and set what they may do there";
+        assert_eq!(card.title, title);
+    }
+    // Starting one that is there isn't asked about.
+    let launch = core.handle_agent(app(DeviceApp::Launch { app: name() }), &agent);
+    let launched = tokio::time::timeout(Duration::from_secs(30), launch).await;
+    launched.expect("asked").unwrap();
+    // One yes for all three, until the turn ends.
+    let [first, others @ ..] = &changes;
+    let ask = core.handle_agent(first.clone(), &agent);
+    let (yes, ()) = tokio::join!(ask, say(DecisionKind::AllowOnce));
+    yes.unwrap();
+    for change in others {
+        let ask = core.handle_agent(change.clone(), &agent);
+        let done = tokio::time::timeout(Duration::from_secs(30), ask).await;
+        done.expect("asked again").unwrap();
+    }
+    assert_eq!(changed(), 3);
+    // A session that ended has nothing of an answer that comes later.
+    core.sites_turn_ended(&me.id);
+    let late = async {
+        wait_for(&core, &me.id, |t, _| {
+            t.status == ThreadStatus::WaitingApproval
+        })
+        .await;
+        drop(key);
+        say(DecisionKind::AllowOnce).await;
+    };
+    let ask = core.handle_agent(first.clone(), &agent);
+    let (no, ()) = tokio::join!(ask, late);
+    no.unwrap_err();
+    assert_eq!(changed(), 3);
 }

@@ -13,18 +13,21 @@ mod subagents;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
+use loft_harness::events::Input;
+use loft_harness::process::{
+    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child, text_lines,
+};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, Offered, SessionCommand, SessionConfig, SessionEnds,
     SessionHandle,
 };
 use loft_protocol::{HarnessId, PermissionMode};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
 
@@ -217,7 +220,11 @@ fn opencode_permission(folder: &Path, cwd: &Path, theirs: &str) -> String {
     }
 }
 
+/// The most a CLI may print when it is asked for its help or its usage.
+const MAX_REPORT: u64 = 1024 * 1024;
+
 /// `<binary> --help` output (stdout + stderr), bounded by a timeout.
+#[allow(clippy::disallowed_methods)]
 fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("--help")
@@ -226,13 +233,26 @@ fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(cmd.output());
-    });
-    let output = rx.recv_timeout(Duration::from_secs(15)).ok()?.ok()?;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let mut child = Asked::spawn(&mut cmd).ok()?;
+    let read = |from: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            if let Some(from) = from {
+                let _ = from.take(MAX_REPORT).read_to_end(&mut said);
+            }
+            let _ = tx.send(said);
+        });
+        rx
+    };
+    let stdout = read(child.stdout.take().map(|out| Box::new(out) as _));
+    let stderr = read(child.stderr.take().map(|err| Box::new(err) as _));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut text = String::new();
+    for said in [stdout, stderr] {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        text.push_str(&String::from_utf8_lossy(&said.recv_timeout(left).ok()?));
+    }
     Some(text)
 }
 
@@ -255,7 +275,6 @@ impl<'a> AcpProbe<'a> {
         cwd: &Path,
         auth_hint: Option<&'a str>,
     ) -> Result<Self> {
-        use std::io::BufRead as _;
         let mut cmd = std::process::Command::new(binary);
         cmd.args(args)
             .current_dir(cwd)
@@ -269,19 +288,7 @@ impl<'a> AcpProbe<'a> {
         let stdin = child.stdin.take().context("ACP agent stdin")?;
         let stdout = child.stdout.take().context("ACP agent stdout")?;
         // Read on a thread so a stuck agent can't hang us past the deadline.
-        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
-                if let Ok(v) = serde_json::from_str(&line)
-                    && tx.send(v).is_err()
-                {
-                    break;
-                }
-            }
-        });
+        let rx = answers(stdout);
         Ok(Self {
             child,
             stdin: Some(stdin),
@@ -748,8 +755,10 @@ impl Harness for AcpHarness {
                     tracing::info!(%agent, "ACP agent stopped");
                 }
                 RunEnd::Eof => {
+                    // It may only have closed its output.
+                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
                     let status = child.wait().await.ok();
-                    let _ = events.send(HarnessEvent::Exited {
+                    events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
                         stderr_tail: tail.snapshot(),
                     });
@@ -770,7 +779,6 @@ fn probe_antigravity_usage(
     env: &HashMap<String, String>,
     auth_hint: Option<&str>,
 ) -> Result<serde_json::Value> {
-    use std::io::BufRead as _;
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
     let mut cmd = std::process::Command::new(binary);
     cmd.args(["--print", "/usage", "--output-format", "json"])
@@ -793,12 +801,9 @@ fn probe_antigravity_usage(
     }
     let (tx, rx) = std::sync::mpsc::channel::<Line>();
     let spawn_reader =
-        |stream: Box<dyn std::io::Read + Send>, is_err: bool, tx: std::sync::mpsc::Sender<Line>| {
+        |stream: Box<dyn Read + Send>, is_err: bool, tx: std::sync::mpsc::Sender<Line>| {
             std::thread::spawn(move || {
-                for line in std::io::BufReader::new(stream)
-                    .lines()
-                    .map_while(Result::ok)
-                {
+                for line in text_lines(stream.take(MAX_REPORT)) {
                     let msg = if is_err {
                         Line::Err(line)
                     } else {
@@ -891,7 +896,7 @@ type AntigravityUsageProbe = (
 );
 
 enum RunEnd {
-    Shutdown(ChildStdin),
+    Shutdown(Input),
     Eof,
 }
 
@@ -924,15 +929,16 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 async fn run(
     mut ends: SessionEnds,
     mut t: Translator,
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
     usage_probe: Option<AntigravityUsageProbe>,
     mut subagent_watcher: Option<subagents::SubagentWatcher>,
 ) -> RunEnd {
+    let stdin = Input::new(stdin);
     let events = ends.events.clone();
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = Lines::new(stdout, MAX_LINE);
     let init = t.initialize();
-    if write_json(&mut stdin, &init, &t).await.is_err() {
+    if write_json(&stdin, &init, &t).is_err() {
         return RunEnd::Eof;
     }
     let mut settle_deadline: Option<tokio::time::Instant> = None;
@@ -941,17 +947,29 @@ async fn run(
     let mut context_waiters: Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>> =
         Vec::new();
     loop {
+        let mut read = None;
         let outs = tokio::select! {
-            line = lines.next_line() => {
+            line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => return RunEnd::Eof,
+                    Ok(None) => return RunEnd::Eof,
+                    Err(err) => {
+                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
+                        return RunEnd::Eof;
+                    }
                 };
                 if line.trim().is_empty() {
                     continue;
                 }
                 tracing::trace!(target: "harness.acp", "<< {}", t.for_log(&line));
+                read = Some(line.len());
                 t.on_line(&line)
+            }
+            // While the core is behind, the agent isn't quiet, only not heard.
+            () = events.room(), if !events.has_room() => {
+                settle_deadline = None;
+                model_deadline = None;
+                vec![]
             }
             cmd = ends.commands.recv() => {
                 match cmd {
@@ -994,12 +1012,12 @@ async fn run(
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }
-            () = sleep_until_opt(settle_deadline) => {
+            () = sleep_until_opt(settle_deadline), if events.has_room() => {
                 settle_deadline = None;
                 t.finish_autonomous_turn()
             }
-            () = sleep_until_opt(model_deadline) => t.finish_model_wait(),
-            () = sleep_until_opt(subagent_deadline) => {
+            () = sleep_until_opt(model_deadline), if events.has_room() => t.finish_model_wait(),
+            () = sleep_until_opt(subagent_deadline), if events.has_room() => {
                 subagent_deadline = None;
                 subagent_watcher
                     .as_mut()
@@ -1024,18 +1042,22 @@ async fn run(
             && outs
                 .iter()
                 .any(|out| matches!(out, Out::Event(HarnessEvent::TurnCompleted { .. })));
-        if dispatch(&events, &mut stdin, &mut context_waiters, outs, &t)
-            .await
-            .is_err()
-        {
+        if dispatch(&events, &stdin, &mut context_waiters, outs, &t).is_err() {
             return RunEnd::Eof;
+        }
+        if let Some(length) = read {
+            events.end_of_line(length);
         }
         let notices = t.take_subagent_notices();
         if let Some(watcher) = subagent_watcher.as_mut() {
             for notice in notices {
                 for ev in watcher.on_notice(notice) {
-                    let _ = events.send(ev);
+                    events.send(ev);
                 }
+            }
+            match watcher.take_read() {
+                0 => {}
+                length => events.end_of_line(length),
             }
             subagent_deadline = watcher.needs_poll().then(|| {
                 subagent_deadline.unwrap_or_else(|| tokio::time::Instant::now() + SUBAGENT_POLL)
@@ -1047,9 +1069,9 @@ async fn run(
     }
 }
 
-async fn dispatch(
-    events: &tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
-    stdin: &mut ChildStdin,
+fn dispatch(
+    events: &loft_harness::events::EventSender,
+    stdin: &Input,
     context_waiters: &mut Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>,
     outs: Vec<Out>,
     t: &Translator,
@@ -1057,9 +1079,9 @@ async fn dispatch(
     for out in outs {
         match out {
             Out::Event(e) => {
-                let _ = events.send(e);
+                events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v, t).await?,
+            Out::Send(v) => write_json(stdin, &v, t)?,
             Out::QueryReply(res) => {
                 for tx in context_waiters.drain(..) {
                     let _ = tx.send(res.clone());
@@ -1070,16 +1092,11 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(
-    stdin: &mut ChildStdin,
-    v: &serde_json::Value,
-    t: &Translator,
-) -> std::io::Result<()> {
+fn write_json(stdin: &Input, v: &serde_json::Value, t: &Translator) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
     tracing::trace!(target: "harness.acp", ">> {}", t.for_log(&String::from_utf8_lossy(&line)));
     line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
+    stdin.send(line)
 }
 
 /// Attached images as `(mime, base64)` for ACP image content blocks.

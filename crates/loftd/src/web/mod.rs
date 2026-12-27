@@ -13,6 +13,7 @@ mod http;
 mod ws;
 
 use crate::conn::Hub;
+use crate::outbox::{Stalled, WRITE_TIMEOUT};
 use anyhow::{Context as _, Result};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use loft_config::{Paths, WebConfig, WebPlan};
@@ -40,13 +41,6 @@ pub(crate) const MAX_PAIR_BODY: usize = 4 * 1024;
 /// Resolves once `flag` is set (or its sender is gone).
 pub(crate) async fn raised(flag: &mut watch::Receiver<bool>) {
     let _ = flag.wait_for(|set| *set).await;
-}
-
-pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
 }
 
 /// A running listener.
@@ -626,6 +620,8 @@ async fn serve_connection(stream: tokio::net::TcpStream, tls: Option<TlsAcceptor
         let ctx = ctx.clone();
         async move { Ok::<_, std::convert::Infallible>(http::handle(request, ctx).await) }
     });
+    // Whoever stops reading what it asked for doesn't keep its place.
+    let io = Stalled::new(io, WRITE_TIMEOUT);
     let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(HEAD_TIMEOUT)

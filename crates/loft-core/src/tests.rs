@@ -214,12 +214,18 @@ async fn delete_thread_erases_it() {
         .await
         .unwrap();
     wait_for(&f.core, &thread.id, turn_done).await;
+    // What its tabs' tools saved.
+    let captures = loft_config::private_temp_dir("agentloft-browser").unwrap();
+    let captures = captures.join(thread.id.as_str());
+    std::fs::create_dir(&captures).unwrap();
+    std::fs::write(captures.join("page.png"), "").unwrap();
     f.core
         .handle(Request::DeleteThread {
             thread_id: thread.id.clone(),
         })
         .await
         .unwrap();
+    assert!(!captures.exists());
     let threads = f.core.with_store(|s| s.threads()).unwrap();
     assert!(threads.iter().all(|t| t.id != thread.id));
     let (turns, items) = f
@@ -4573,7 +4579,7 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
     use tokio::sync::Mutex;
 
     struct BgToolHarness {
-        events: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<HarnessEvent>>>>,
+        events: Arc<Mutex<Option<loft_harness::events::EventSender>>>,
     }
 
     impl Harness for BgToolHarness {
@@ -4591,8 +4597,8 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
                 while let Some(cmd) = ends.commands.recv().await {
                     match cmd {
                         SessionCommand::StartTurn(_) => {
-                            let _ = ends.events.send(HarnessEvent::TurnStarted);
-                            let _ = ends.events.send(HarnessEvent::ItemStarted {
+                            ends.events.send(HarnessEvent::TurnStarted);
+                            ends.events.send(HarnessEvent::ItemStarted {
                                 native_id: "bg1".into(),
                                 body: ItemBody::ToolCall {
                                     tool: "Shell".into(),
@@ -4605,10 +4611,10 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
                                 },
                                 parent: None,
                             });
-                            let _ = ends.events.send(HarnessEvent::BackgroundTasks(vec![
+                            ends.events.send(HarnessEvent::BackgroundTasks(vec![
                                 "sleep 4 && echo BG_DONE".into(),
                             ]));
-                            let _ = ends.events.send(HarnessEvent::TurnCompleted {
+                            ends.events.send(HarnessEvent::TurnCompleted {
                                 status: TurnStatus::Completed,
                                 usage: None,
                                 error: None,
@@ -4624,8 +4630,7 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let tx_slot: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<HarnessEvent>>>> =
-        Arc::new(Mutex::new(None));
+    let tx_slot: Arc<Mutex<Option<loft_harness::events::EventSender>>> = Arc::new(Mutex::new(None));
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(BgToolHarness {
@@ -4684,9 +4689,8 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
             images: Vec::new(),
         }),
         status: ItemStatus::Completed,
-    })
-    .unwrap();
-    tx.send(HarnessEvent::BackgroundTasks(vec![])).unwrap();
+    });
+    tx.send(HarnessEvent::BackgroundTasks(vec![]));
     wait_for(&core, &thread.id, |t, _| t.waiting_on.is_empty()).await;
 
     let (_, _, items, _) = thread_snapshot(&core, &thread.id);
@@ -4697,7 +4701,7 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
         ItemBody::ToolCall { output: Some(o), .. } if o == "BG_DONE"
     ));
 
-    tx.send(HarnessEvent::TurnStarted).unwrap();
+    tx.send(HarnessEvent::TurnStarted);
     wait_for(&core, &thread.id, |t, turns| {
         t.status == ThreadStatus::Running && turns.len() == 2
     })
@@ -4708,21 +4712,18 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
             text: "BG finished!".into(),
         },
         parent: None,
-    })
-    .unwrap();
+    });
     tx.send(HarnessEvent::ItemCompleted {
         native_id: "m2".into(),
         body: None,
         tool_result: None,
         status: ItemStatus::Completed,
-    })
-    .unwrap();
+    });
     tx.send(HarnessEvent::TurnCompleted {
         status: TurnStatus::Completed,
         usage: None,
         error: None,
-    })
-    .unwrap();
+    });
     wait_for(&core, &thread.id, |t, turns| {
         turns.len() == 2 && turn_done(t, turns)
     })
@@ -5549,6 +5550,149 @@ async fn git_file_action_stages_unstages_and_discards() {
     assert_eq!(err.code, ErrorCode::BadRequest);
 }
 
+/// A core whose files are kept in `home`, as the daemon's are.
+fn core_in(home: &std::path::Path) -> Arc<Core> {
+    let paths = Paths::new(home);
+    paths.ensure_dirs().unwrap();
+    Core::new(
+        Store::open(&home.join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            paths: Some(paths),
+            ..Default::default()
+        },
+    )
+}
+
+/// The commands `RunVerify` wants allowed; empty when it ran.
+async fn verify_asks(core: &Arc<Core>, thread: &Thread, check: Option<&str>) -> Vec<String> {
+    let answer = core
+        .handle(Request::RunVerify {
+            thread_id: thread.id.clone(),
+            check: check.map(str::to_owned),
+        })
+        .await
+        .unwrap();
+    match answer {
+        Response::VerifyAsk { checks } => {
+            assert!(!checks.is_empty(), "nothing to ask about");
+            checks.into_iter().map(|c| c.command).collect()
+        }
+        Response::VerifyResults { results } => {
+            assert!(results.iter().all(|r| r.passed), "{results:?}");
+            vec![]
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn allow(core: &Arc<Core>, project: &ProjectId, commands: &[&str]) {
+    core.handle(Request::AllowCommands {
+        project_id: project.clone(),
+        commands: commands.iter().map(|&c| c.to_owned()).collect(),
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_projects_checks_run_only_once_the_person_allowed_their_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let p = work.path();
+    std::fs::create_dir_all(p.join(".agentloft")).unwrap();
+    let config = |checks: &[(&str, &str)]| {
+        let text: String = checks
+            .iter()
+            .map(|(name, command)| format!("[[verify]]\nname = '{name}'\ncommand = '{command}'\n"))
+            .collect();
+        std::fs::write(p.join(".agentloft/config.toml"), text).unwrap();
+    };
+    let (one, two) = ("echo x>one.txt", "echo x>two.txt");
+    config(&[("One", one), ("Two", two)]);
+    let core = core_in(home.path());
+    let thread = new_thread(&core, p).await;
+    let project = thread.project_id.clone();
+
+    // Nothing runs before the answer, not even the check already allowed.
+    assert_eq!(verify_asks(&core, &thread, None).await, [one, two]);
+    allow(&core, &project, &[one]).await;
+    assert_eq!(verify_asks(&core, &thread, None).await, [two]);
+    assert!(!p.join("one.txt").exists() && !p.join("two.txt").exists());
+
+    // The allowed one alone runs.
+    assert!(verify_asks(&core, &thread, Some("One")).await.is_empty());
+    assert!(p.join("one.txt").exists() && !p.join("two.txt").exists());
+    allow(&core, &project, &[two]).await;
+    assert!(verify_asks(&core, &thread, None).await.is_empty());
+    assert!(p.join("two.txt").exists());
+
+    // Another command under the same name asks again, however close.
+    let changed = "echo x >two.txt";
+    config(&[("One", one), ("Two", changed)]);
+    assert_eq!(verify_asks(&core, &thread, None).await, [changed]);
+    config(&[("One", one), ("Two", two)]);
+
+    // Another project's yes doesn't count.
+    let other_work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(other_work.path().join(".agentloft")).unwrap();
+    std::fs::copy(
+        p.join(".agentloft/config.toml"),
+        other_work.path().join(".agentloft/config.toml"),
+    )
+    .unwrap();
+    let other = new_thread(&core, other_work.path()).await;
+    assert_eq!(verify_asks(&core, &other, None).await, [one, two]);
+
+    // The answer outlives the daemon.
+    core.shutdown().await;
+    drop(core);
+    let core = core_in(home.path());
+    assert!(verify_asks(&core, &thread, None).await.is_empty());
+    assert_eq!(verify_asks(&core, &other, None).await, [one, two]);
+    core.shutdown().await;
+    drop(core);
+
+    // A file that can't be read allows nothing.
+    std::fs::write(home.path().join("private/commands-allowed.json"), "{").unwrap();
+    let core = core_in(home.path());
+    assert_eq!(verify_asks(&core, &thread, None).await, [one, two]);
+}
+
+#[tokio::test]
+async fn an_action_says_whether_the_person_allowed_its_command() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join(".agentloft")).unwrap();
+    std::fs::write(
+        work.path().join(".agentloft/config.toml"),
+        "[[actions]]\nname = 'Dev'\ncommand = 'npm run dev'\n\
+         [[actions]]\nname = 'Test'\ncommand = 'npm test'\n",
+    )
+    .unwrap();
+    let core = core_in(home.path());
+    let project = new_thread(&core, work.path()).await.project_id;
+    let allowed = async || {
+        let request = Request::ProjectActions {
+            project_id: project.clone(),
+        };
+        let Response::Actions { actions } = core.handle(request).await.unwrap() else {
+            panic!("expected the actions");
+        };
+        actions.iter().map(|a| a.allowed).collect::<Vec<_>>()
+    };
+    assert_eq!(allowed().await, [false, false]);
+    allow(&core, &project, &["npm test"]).await;
+    assert_eq!(allowed().await, [false, true]);
+
+    let nowhere = Request::AllowCommands {
+        project_id: ProjectId::new(),
+        commands: vec!["npm test".into()],
+    };
+    let err = core.handle(nowhere).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
 #[tokio::test]
 async fn verify_checks_and_hunk_patch() {
     let f = fixture();
@@ -5588,6 +5732,13 @@ async fn verify_checks_and_hunk_patch() {
         panic!("expected VerifyChecks");
     };
     assert_eq!(checks.len(), 2);
+    f.core
+        .handle(Request::AllowCommands {
+            project_id: thread.project_id.clone(),
+            commands: checks.into_iter().map(|c| c.command).collect(),
+        })
+        .await
+        .unwrap();
 
     let Response::VerifyResults { results } = f
         .core
@@ -6326,13 +6477,23 @@ const NOTHING_HAPPENS: Duration = Duration::from_millis(50);
 
 #[tokio::test]
 async fn an_agent_with_nothing_to_do_is_ended_and_comes_back_with_the_next_message() {
-    let mut p = Played::new(SOON, |_| {}).await;
+    let mut p = Played::new(SOON, |o| {
+        o.mcp_bridge = Some(crate::McpBridge {
+            exe: "/nonexistent/agentloftd".into(),
+            home: "/nonexistent".into(),
+        });
+    })
+    .await;
     p.send("first").await;
     let mut first = p.session().await;
+    let key = first.cfg.env[crate::SESSION_PASS_ENV].clone();
+    assert!(p.core.agent_with_key(&key).is_some());
     assert_eq!(first.cfg.resume, None);
     first.ready("S");
     assert_eq!(first.turn(vec![]).await.text, "first");
     first.is_ended().await;
+    // What it left running can do nothing more in its name.
+    assert!(p.core.agent_with_key(&key).is_none());
     drop(first);
     assert_eq!(p.now().status, ThreadStatus::Idle);
 

@@ -84,6 +84,9 @@ jobs:
           -p loft-protocol -p loft-config -p loft-store -p loft-git -p loft-harness
           -p loft-harness-acp -p loft-harness-claude -p loft-harness-codex -p loft-core -p loft-client
           -p loft-docs -p loftd
+      # Chrome's scroll bars take up room here and not on a Mac.
+      - name: Pictures of pages, in the runner's Chrome
+        run: cargo test -p loft-core --lib live_screenshot -- --ignored
       # The runner's own Chrome: that a page or an agent can't act on a site
       # the person didn't allow (ADR-0017 §11).
       - name: Test the browser's questions with a real Chrome

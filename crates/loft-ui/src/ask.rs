@@ -10,7 +10,6 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
@@ -746,7 +745,7 @@ impl AskForm {
             .max_h(if expanded { tall } else { px(300.) })
             .overflow_y_scroll()
             .child(
-                crate::items::code_blocks(TextView::markdown(
+                crate::items::code_blocks(crate::text::markdown(
                     SharedString::from(format!("plan-md-{id}")),
                     plan,
                 ))
@@ -1190,7 +1189,7 @@ pub(crate) fn render_record(
             })
             .when(unfolded, |d| {
                 d.child(
-                    crate::items::code_blocks(TextView::markdown(
+                    crate::items::code_blocks(crate::text::markdown(
                         SharedString::from(format!("plan-rec-md-{}", item.id)),
                         plan,
                     ))

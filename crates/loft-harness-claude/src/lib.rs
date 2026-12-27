@@ -5,7 +5,10 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
+use loft_harness::events::Input;
+use loft_harness::process::{
+    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
+};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, Offered, SessionCommand, SessionConfig, SessionEnds,
     SessionHandle,
@@ -14,7 +17,6 @@ use loft_protocol::{HarnessId, PermissionMode};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator, start_mode};
 
@@ -154,9 +156,11 @@ impl Harness for ClaudeHarness {
                     tracing::info!("claude session stopped");
                 }
                 RunEnd::Eof => {
+                    // It may only have closed its output.
+                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
                     let status = child.wait().await.ok();
                     tracing::info!(?status, "claude session exited");
-                    let _ = events.send(HarnessEvent::Exited {
+                    events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
                         stderr_tail: tail.snapshot(),
                     });
@@ -169,7 +173,7 @@ impl Harness for ClaudeHarness {
 
 enum RunEnd {
     /// Core asked to stop; stdin is handed back so it can be closed first.
-    Shutdown(ChildStdin),
+    Shutdown(Input),
     /// The CLI closed stdout (exited or crashed).
     Eof,
 }
@@ -189,38 +193,45 @@ fn start_turn(
 
 async fn run(
     mut ends: SessionEnds,
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
     mut t: Translator,
 ) -> RunEnd {
+    let stdin = Input::new(stdin);
     let events = ends.events.clone();
     let mut waiting: std::collections::HashMap<
         String,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     > = std::collections::HashMap::new();
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = Lines::new(stdout, MAX_LINE);
 
     let init = t.initialize();
     let cost = t.ask_cost_so_far();
-    if write_json(&mut stdin, &init).await.is_err() || write_json(&mut stdin, &cost).await.is_err()
-    {
+    if write_json(&stdin, &init).is_err() || write_json(&stdin, &cost).is_err() {
         return RunEnd::Eof;
     }
 
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => return RunEnd::Eof,
+                    Ok(None) => return RunEnd::Eof,
+                    Err(err) => {
+                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
+                        return RunEnd::Eof;
+                    }
                 };
                 if line.trim().is_empty() {
                     continue;
                 }
-                if dispatch(&events, &mut stdin, &mut waiting, t.on_line(&line)).await.is_err() {
+                if dispatch(&events, &stdin, &mut waiting, t.on_line(&line)).is_err() {
                     return RunEnd::Eof;
                 }
+                events.end_of_line(line.len());
             }
+            // Not quiet: not heard, while the core is behind.
+            () = events.room(), if !events.has_room() => {}
             cmd = ends.commands.recv() => {
                 let outs = match cmd {
                     Some(SessionCommand::StartTurn(input)) => {
@@ -247,21 +258,21 @@ async fn run(
                     Some(SessionCommand::SetPermissionMode(picked)) => t.set_picked(picked),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
-                if dispatch(&events, &mut stdin, &mut waiting, outs).await.is_err() {
+                if dispatch(&events, &stdin, &mut waiting, outs).is_err() {
                     return RunEnd::Eof;
                 }
             }
             // A turn's end is waiting for an answer Claude never gave.
-            _ = tokio::time::sleep(std::time::Duration::from_secs(3)), if t.holding_result() => {
-                if dispatch(&events, &mut stdin, &mut waiting, t.release_result()).await.is_err() {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3)), if t.holding_result() && events.has_room() => {
+                if dispatch(&events, &stdin, &mut waiting, t.release_result()).is_err() {
                     return RunEnd::Eof;
                 }
             }
             // A turn held open for a message Claude was sent mid-turn: it
             // echoes one it goes on with right away (after its Stop hooks),
             // so a quiet Claude has none, and the turn is over.
-            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if t.awaiting_echo() => {
-                if dispatch(&events, &mut stdin, &mut waiting, t.give_up_echo()).await.is_err() {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if t.awaiting_echo() && events.has_room() => {
+                if dispatch(&events, &stdin, &mut waiting, t.give_up_echo()).is_err() {
                     return RunEnd::Eof;
                 }
             }
@@ -269,9 +280,9 @@ async fn run(
     }
 }
 
-async fn dispatch(
-    events: &tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
-    stdin: &mut ChildStdin,
+fn dispatch(
+    events: &loft_harness::events::EventSender,
+    stdin: &Input,
     waiting: &mut std::collections::HashMap<
         String,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
@@ -281,9 +292,9 @@ async fn dispatch(
     for out in outs {
         match out {
             Out::Event(e) => {
-                let _ = events.send(e);
+                events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v).await?,
+            Out::Send(v) => write_json(stdin, &v)?,
             Out::Reply { request_id, result } => {
                 if let Some(reply) = waiting.remove(&request_id) {
                     let _ = reply.send(result);
@@ -294,11 +305,10 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(stdin: &mut ChildStdin, v: &serde_json::Value) -> std::io::Result<()> {
+fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
+    stdin.send(line)
 }
 
 /// Attached images as `(mime, base64)` for stream-json image blocks.
@@ -554,24 +564,12 @@ fn probe_plan_limits(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
     let mut child = spawn_probe(binary, env, &cwd, &["--disable-slash-commands"])?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let result = (|| {
         let mut t = Translator::new();
         let init = t.initialize();
@@ -622,23 +620,11 @@ fn probe_initialize(
     env: &std::collections::HashMap<String, String>,
     cwd: &std::path::Path,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let mut child = spawn_probe(binary, env, cwd, &[])?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let result = (|| {
         let init = Translator::new().initialize();
         writeln!(stdin, "{init}")?;

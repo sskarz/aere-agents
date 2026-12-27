@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Live Antigravity subagent tracking from local session transcripts.
 //!
 //! `agy acp` emits `tool_call` + immediate `tool_call_update(completed)` for
@@ -80,6 +81,10 @@ struct LineTailer {
     paths: Vec<PathBuf>,
     chosen: Option<PathBuf>,
     offset: u64,
+    /// The most read at a time, and the longest entry.
+    at_once: usize,
+    /// Bytes read since [`SubagentWatcher::take_read`].
+    read: usize,
 }
 
 impl LineTailer {
@@ -88,6 +93,8 @@ impl LineTailer {
             paths,
             chosen: None,
             offset: 0,
+            at_once: 64 * 1024 * 1024,
+            read: 0,
         }
     }
 
@@ -174,10 +181,16 @@ impl LineTailer {
             return Vec::new();
         }
         let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+        let limit = self.at_once;
+        if file.take(limit as u64).read_to_end(&mut buf).is_err() || buf.is_empty() {
             return Vec::new();
         }
+        self.read += buf.len();
         let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            // Too long to be an entry: go on after it.
+            if buf.len() == limit {
+                self.offset += limit as u64;
+            }
             return Vec::new();
         };
         self.offset += (last_nl + 1) as u64;
@@ -386,6 +399,16 @@ impl SubagentWatcher {
                 .values()
                 .any(|s| s.state == SubagentState::Running)
             || (self.turn_active && !self.subagents.is_empty())
+    }
+
+    /// How much was read since the last time this was asked.
+    pub(crate) fn take_read(&mut self) -> usize {
+        let children = self.subagents.values_mut().map(|s| &mut s.tailer);
+        self.parent_tailer
+            .iter_mut()
+            .chain(children)
+            .map(|tailer| std::mem::take(&mut tailer.read))
+            .sum()
     }
 
     pub(crate) fn poll(&mut self) -> Vec<HarnessEvent> {
@@ -1028,6 +1051,21 @@ fn one_line(text: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn an_entry_that_is_too_long_is_passed_over() {
+        let dir = temp_brain("long");
+        let path = dir.join("log.jsonl");
+        let long = Value::from("x".repeat(250));
+        for entry in [&Value::from(1), &long, &Value::from(2)] {
+            append_line(&path, entry);
+        }
+        let mut tailer = LineTailer::new(vec![path.clone()]);
+        tailer.at_once = 100;
+        let read: Vec<Value> = (0..10).flat_map(|_| tailer.read_entries()).collect();
+        assert_eq!(read, [Value::from(1), Value::from(2)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn append_line(path: &Path, value: &Value) {
         if let Some(parent) = path.parent() {

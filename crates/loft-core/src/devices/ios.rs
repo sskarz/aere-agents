@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! iOS and iPadOS simulators, through Xcode (ADR-0020).
 //!
 //! Listing, booting, apps and settings go through `xcrun simctl`. A running
@@ -43,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How long a good `support()` answer is kept.
@@ -51,6 +53,8 @@ const SUPPORT_KEPT: Duration = Duration::from_secs(60);
 const BOOT_TIME: Duration = Duration::from_secs(300);
 /// How long the helper may take to attach.
 const ATTACH_TIME: Duration = Duration::from_secs(20);
+/// Requests that may wait for a simulator's helper to read them.
+const MAX_REQUESTS: usize = 1024;
 
 /// How to start the simulator helper: `agentloftd simulator` for the
 /// daemon.
@@ -1406,7 +1410,9 @@ struct IosScreen {
     screen_id: Arc<Mutex<Option<u32>>>,
     /// Accessibility frames are outlined in its pictures.
     outlining: Mutex<bool>,
-    requests: mpsc::UnboundedSender<String>,
+    requests: mpsc::Sender<String>,
+    /// The last request to begin or stop watching: only that one counts.
+    watching: watch::Sender<String>,
     waiting: Waiting,
     next_id: AtomicU64,
     stop: Mutex<Option<oneshot::Sender<()>>>,
@@ -1460,7 +1466,8 @@ impl IosScreen {
         let orientation = Arc::new(Mutex::new(None));
         let screen_id = Arc::new(Mutex::new(None));
         let waiting: Waiting = Arc::default();
-        let (requests, mut requests_rx) = mpsc::unbounded_channel::<String>();
+        let (requests, mut requests_rx) = mpsc::channel::<String>(MAX_REQUESTS);
+        let (watching, mut watched) = watch::channel(String::new());
         let (stop, mut stopped) = oneshot::channel::<()>();
         let (ready_tx, ready_rx) = oneshot::channel::<std::result::Result<(), String>>();
 
@@ -1489,6 +1496,12 @@ impl IosScreen {
                 tokio::select! {
                     line = requests_rx.recv() => {
                         let Some(line) = line else { break };
+                        if stdin.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(()) = watched.changed() => {
+                        let line = watched.borrow_and_update().clone();
                         if stdin.write_all(line.as_bytes()).await.is_err() {
                             break;
                         }
@@ -1595,6 +1608,7 @@ impl IosScreen {
             screen_id,
             outlining: Mutex::new(false),
             requests,
+            watching,
             waiting,
             next_id: AtomicU64::new(1),
             stop: Mutex::new(Some(stop)),
@@ -1620,9 +1634,12 @@ impl IosScreen {
             self.waiting.lock().unwrap().insert(id, tx);
             rx
         });
-        if self.requests.send(line).is_err() {
+        if let Err(err) = self.requests.try_send(line) {
             self.waiting.lock().unwrap().remove(&id);
-            bail!("The simulator's screen was closed.");
+            match err {
+                TrySendError::Closed(_) => bail!("The simulator's screen was closed."),
+                TrySendError::Full(_) => bail!("The simulator doesn't answer."),
+            }
         }
         let (Some(rx), Some(wait)) = (rx, answer) else {
             return Ok(Reply::Done(None));
@@ -1716,7 +1733,7 @@ impl Screen for IosScreen {
             command: Command::Watch { on },
         }) {
             line.push('\n');
-            let _ = self.requests.send(line);
+            self.watching.send_replace(line);
         }
     }
 

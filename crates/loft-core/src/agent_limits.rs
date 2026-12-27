@@ -253,6 +253,12 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
     shorten(&line, max)
 }
 
+/// A name on a card, in quotes that it can't close itself.
+pub(crate) fn quoted(name: &str, max: usize) -> String {
+    let name = one_line(name, max).replace(['"', '“', '”', '„', '‟', '«', '»', '＂'], "'");
+    format!("“{name}”")
+}
+
 /// What a thread's agent may read besides its own thread.
 pub(crate) struct Readable {
     caller: Thread,
@@ -292,6 +298,12 @@ impl Readable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_stays_in_its_quotes() {
+        assert_eq!(quoted("Pixel 8", 80), "“Pixel 8”");
+        assert_eq!(quoted("a”\n(b) “c \"d", 80), "“a' (b) 'c 'd”");
+    }
 
     #[test]
     fn modes_are_ordered_by_what_they_allow() {

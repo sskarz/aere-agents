@@ -43,6 +43,11 @@ pub fn load_config(paths: &Paths) -> anyhow::Result<Config> {
 /// Something to draw the image at `path` with, right now: the image, or
 /// (in the browser, until it has been fetched) nothing visible.
 pub fn image_or_blank(path: &Path, thread: Option<&ThreadId>) -> gpui_kit::ImageSource {
+    image(path, thread).unwrap_or_else(blank_image)
+}
+
+/// A picture with nothing to see.
+pub fn blank_image() -> gpui_kit::ImageSource {
     /// A 1×1 transparent GIF.
     const BLANK: &[u8] = &[
         0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00,
@@ -54,7 +59,7 @@ pub fn image_or_blank(path: &Path, thread: Option<&ThreadId>) -> gpui_kit::Image
             gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Gif, BLANK.to_vec()),
         );
     }
-    image(path, thread).unwrap_or_else(|| BLANK_IMAGE.with(|blank| blank.clone().into()))
+    BLANK_IMAGE.with(|blank| blank.clone().into())
 }
 
 /// Decode a JPEG into what GPUI paints (BGRA), off the main thread where
@@ -258,7 +263,7 @@ mod imp {
                 }
             });
         }
-        Some(path.to_path_buf().into())
+        Some(crate::pictures::file(path.to_path_buf()))
     }
 
     /// Width ÷ height of the image at `path`: read from disk for a local
@@ -288,7 +293,7 @@ mod imp {
                 }
             });
         }
-        crate::project_icon::image(project).map(Into::into)
+        crate::project_icon::image(project).map(crate::pictures::file)
     }
 
     /// Icons may have changed: look again.
@@ -331,14 +336,13 @@ mod imp {
         use loft_protocol::{ProjectId, Request, Response};
         use std::cell::RefCell;
         use std::collections::HashMap;
-        use std::sync::Arc;
 
         /// Images kept at once, in bytes, before the cache starts over.
         const MAX_IMAGE_BYTES: usize = 96 * 1024 * 1024;
 
         enum Picture {
             Loading,
-            Ready(Arc<gpui_kit::Image>, usize, Option<f32>),
+            Ready(crate::pictures::SafeImage, usize, Option<f32>),
             Missing,
         }
 
@@ -484,15 +488,15 @@ mod imp {
                             } else {
                                 name
                             };
-                            match image_format(&name, &file.bytes.0) {
-                                Some(format) => {
-                                    let len = file.bytes.0.len();
-                                    let ratio = blob_ratio(&file.bytes.0);
-                                    Picture::Ready(
-                                        Arc::new(gpui_kit::Image::from_bytes(format, file.bytes.0)),
-                                        len,
-                                        ratio,
-                                    )
+                            let image = image_format(&name, &file.bytes.0)
+                                .and_then(|format| {
+                                    crate::pictures::SafeImage::new(format, file.bytes.0)
+                                });
+                            match image {
+                                Some(image) => {
+                                    let len = image.bytes().len();
+                                    let ratio = blob_ratio(image.bytes());
+                                    Picture::Ready(image, len, ratio)
                                 }
                                 None => Picture::Missing,
                             }
@@ -547,7 +551,6 @@ mod imp {
     use loft_protocol::{Request, Response, UiFiles};
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
     use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -564,7 +567,7 @@ mod imp {
 
     enum Picture {
         Loading,
-        Ready(Arc<gpui_kit::Image>, usize, Option<f32>),
+        Ready(crate::pictures::SafeImage, usize, Option<f32>),
         Missing,
     }
 
@@ -909,17 +912,17 @@ mod imp {
                         } else {
                             name
                         };
-                        match image_format(&name, &file.bytes.0) {
-                            Some(format) => {
-                                let len = file.bytes.0.len();
-                                let ratio = blob_ratio(&file.bytes.0);
-                                Picture::Ready(
-                                    Arc::new(gpui_kit::Image::from_bytes(format, file.bytes.0)),
-                                    len,
-                                    ratio,
-                                )
-                            }
-                            None => Picture::Missing,
+                        let image = image_format(&name, &file.bytes.0)
+                                .and_then(|format| {
+                                    crate::pictures::SafeImage::new(format, file.bytes.0)
+                                });
+                            match image {
+                                Some(image) => {
+                                    let len = image.bytes().len();
+                                    let ratio = blob_ratio(image.bytes());
+                                    Picture::Ready(image, len, ratio)
+                                }
+                                None => Picture::Missing,
                         }
                     }
                 }
