@@ -118,17 +118,28 @@ fn is_plain_entity(declaration: &[u8]) -> bool {
     {
         return false;
     }
+    // (An animation takes a list of addresses with ";" between them, so each piece may be one, or the start or the end of one.)
+    let is_list = value.contains(&b';');
+    !value
+        .split(|byte| *byte == b';')
+        .filter(|piece| !(is_list && piece.trim_ascii().is_empty()))
+        .any(is_part_of_script)
+}
+
+/// Whether "javascript:" is in an address's text, or could come to be with other text before or after it.
+fn is_part_of_script(piece: &[u8]) -> bool {
     // (As an address is read: without line breaks, tabs and what doesn't show at its start.)
-    let read: Vec<u8> = value
+    let read: Vec<u8> = piece
         .iter()
         .filter(|byte| !b"\t\n\r".contains(byte))
         .skip_while(|byte| **byte <= b' ')
         .map(u8::to_ascii_lowercase)
         .collect();
     let script = b"javascript:";
-    !(0..script.len())
-        .map(|from| &script[from..])
-        .any(|end| end.starts_with(&read) || read.starts_with(end))
+    read.windows(script.len()).any(|here| here == script)
+        || (0..script.len())
+            .map(|from| &script[from..])
+            .any(|end| end.starts_with(&read) || read.starts_with(end))
 }
 
 /// Where the declaration that starts at `at` ends: at the first ">" that isn't inside quotation marks.
@@ -322,6 +333,8 @@ mod tests {
         assert_eq!(text(named), named, "what drawing programs write");
         for value in [
             "fill:none;stroke:#000000;",
+            "fill:none; stroke:#000000; ",
+            ";",
             "stroke:red",
             "#fff",
             "0 0 10 10",
@@ -340,6 +353,12 @@ mod tests {
             "t:",
             ":a()",
             "\t",
+            "#a;javascript:a()",
+            "#a; Java\tScript:a()",
+            "#a;java",
+            "#a;java;#b",
+            "script:a();#a",
+            "x javascript:a()",
         ] {
             let svg = format!("<!DOCTYPE svg [<!ENTITY x \"{piece}\">]><svg/>");
             assert_eq!(text(&svg), "<!DOCTYPE svg [ ]><svg/>", "{piece:?}");
