@@ -15,6 +15,22 @@
 //! The reader of a PDF stays for the next page, and one for all SVGs for the next of them, until nothing was asked for a while
 //! ([`Limits::idle`]). A reader ends when the app does, whatever it is doing. Whoever waits for an answer holds no thread, and an
 //! answer nobody waits for any more isn't worked out.
+//!
+//! # What a reader may still do
+//!
+//! The same on Linux, macOS and Windows: it is a process of the person's, and the system holds it back from nothing. What limits it is
+//! its own code.
+//!
+//! - **Files:** it is told no path. It gets the document's bytes and opens nothing but the system's fonts, for text in an SVG. Links to
+//!   files in a document or an SVG aren't followed.
+//! - **Network:** nothing in it connects.
+//! - **Memory and time:** [`Limits`]; the app ends it when its time is over. It uses one processor.
+//!
+//! So a fault that ends or stalls it costs that document. A fault that lets a document run its own code in it would still have the
+//! person's rights: a sandbox of the system's around it is not built.
+//!
+//! When it ends or takes too long, the app says in the document's place that it can't be shown, takes too long or needs too much
+//! memory. The next page, or the next SVG, gets a new reader.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
 

@@ -2569,7 +2569,7 @@ impl Render for DocPreview {
 
 #[cfg(test)]
 mod tests {
-    use super::column_name;
+    use super::{Found, add_matches, column_name};
 
     #[test]
     fn a_page_read_late_keeps_the_match_in_turn() {
