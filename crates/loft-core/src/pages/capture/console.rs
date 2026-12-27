@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Opt-in capture of a page's console messages and uncaught errors, and the
 //! browser's own reports about it (ADR-0017 §8).
 //!
@@ -339,9 +340,20 @@ pub(super) fn read(
 
 /// `console_stop`.
 pub(super) async fn stop(agent: &Agent<'_>, state: &PageCapture) -> Result<Value, BrowserError> {
-    if lock(&state.console).running.take().is_none() {
+    if !discard(state) {
         return Ok(json!({ "capturing": false }));
     }
+    quiet(agent, state).await;
+    Ok(json!({ "capturing": false, "stopped": true }))
+}
+
+/// Keep nothing more, from now on. Whether anything was kept; then the page
+/// is still to be [`quiet`]ed.
+pub(super) fn discard(state: &PageCapture) -> bool {
+    lock(&state.console).running.take().is_some()
+}
+
+pub(super) async fn quiet(agent: &Agent<'_>, state: &PageCapture) {
     let cdp = &agent.browser.cdp;
     for method in ["Runtime.disable", "Log.disable"] {
         let _ = cdp
@@ -349,7 +361,6 @@ pub(super) async fn stop(agent: &Agent<'_>, state: &PageCapture) -> Result<Value
             .await;
     }
     Unfollow::of(agent).run(state, Wanted::CONSOLE).await;
-    Ok(json!({ "capturing": false, "stopped": true }))
 }
 
 #[cfg(test)]

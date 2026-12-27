@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Start-up in the browser: fonts, the settings mirror, then the window.
 
 use gpui_kit::{App, AsyncApp};
@@ -9,27 +10,15 @@ use wasm_bindgen::prelude::*;
 
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "+web");
 
-/// The browser has no system fonts, so the client carries its own (all
-/// OFL-1.1, see `fonts/`): Inter for the interface, JetBrains Mono for
-/// code, and IBM Plex Sans because GPUI's web platform falls back to that
+/// The browser has no system fonts: beside the app's own, IBM Plex Sans
+/// (OFL-1.1, see `fonts/`), because GPUI's web platform falls back to that
 /// family by name when a font is missing.
 fn fonts() -> Vec<Cow<'static, [u8]>> {
-    macro_rules! font {
-        ($file:literal) => {
-            Cow::Borrowed(include_bytes!(concat!("../fonts/", $file)).as_slice())
-        };
-    }
-    vec![
-        font!("IBMPlexSans-Regular.ttf"),
-        font!("Inter-Regular.ttf"),
-        font!("Inter-Medium.ttf"),
-        font!("Inter-SemiBold.ttf"),
-        font!("Inter-Bold.ttf"),
-        font!("Inter-Italic.ttf"),
-        font!("JetBrainsMono-Regular.ttf"),
-        font!("JetBrainsMono-Bold.ttf"),
-        font!("JetBrainsMono-Italic.ttf"),
-    ]
+    let mut fonts = theme::fonts();
+    fonts.push(Cow::Borrowed(include_bytes!(
+        "../fonts/IBMPlexSans-Regular.ttf"
+    )));
+    fonts
 }
 
 /// Tell the page how start-up is going (it shows this until the app draws).

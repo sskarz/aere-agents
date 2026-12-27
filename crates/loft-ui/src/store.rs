@@ -12,7 +12,8 @@ use loft_client::{Client, ClientEvent};
 use loft_config::Paths;
 use loft_protocol::{
     Attachment, DecisionKind, Delta, ErrorBody, Event, HarnessId, ItemBody, ItemId, ItemStatus,
-    ProjectId, Request, RequestId, Response, Snapshot, TerminalId, ThreadId, ThreadStatus, Topic,
+    PermissionMode, ProjectId, Request, RequestId, Response, Snapshot, TerminalId, Thread,
+    ThreadId, ThreadStatus, Topic,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -185,20 +186,11 @@ mod steer_tests {
         let stats = work_stats(&items, &work, &units);
         assert_eq!(stats.steps, 6);
         assert_eq!(stats.reads, 5);
-        assert_eq!(stats.label().as_deref(), Some("6 steps · 5 reads"));
+        assert_eq!(stats.label().as_deref(), Some("Read 5 files"));
 
         let mut rows = Vec::new();
         let mut expanded = HashMap::new();
-        push_work_rows(
-            &mut rows,
-            &items,
-            &turn,
-            units,
-            true,
-            false,
-            &expanded,
-            |_| false,
-        );
+        push_work_rows(&mut rows, &items, &turn, units, true, &expanded, |_| false);
         // 3 earlier steps folded into 1 WorkRollup + 3 recent WorkSteps.
         assert_eq!(rows.len(), 4);
         let rollup_key = match &rows[0] {
@@ -256,7 +248,6 @@ mod steer_tests {
             &turn,
             units,
             true,
-            false,
             &expanded,
             |_| false,
         );
@@ -317,7 +308,6 @@ mod steer_tests {
             &turn,
             units,
             true,
-            false,
             &HashMap::new(),
             |i| i == 5,
         );
@@ -336,6 +326,115 @@ mod steer_tests {
         assert_eq!(rows.len(), 6);
     }
 
+    /// The names and new values of what a move sets.
+    fn steps(picked: &Picked, old: &Thread, new: &Thread) -> Vec<String> {
+        (picked.steps(old, new).into_iter())
+            .map(|r| match r {
+                Request::SetThreadHarness {
+                    harness,
+                    model: None,
+                    effort: None,
+                    ..
+                } => format!("agent {}", harness.as_str()),
+                Request::SetModel { model, .. } => format!("model {model:?}"),
+                Request::SetEffort { effort, .. } => format!("effort {effort:?}"),
+                Request::SetPermissionMode { mode, .. } => format!("mode {mode:?}"),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn blank(harness: HarnessId, mode: Option<PermissionMode>) -> Thread {
+        serde_json::from_value(serde_json::json!({
+            "id": ThreadId::new(), "project_id": ProjectId::new(), "title": "", "cwd": "/",
+            "harness": harness, "permission_mode": mode, "status": "idle",
+            "created_at_ms": 0, "updated_at_ms": 0,
+        }))
+        .expect("a thread")
+    }
+
+    #[test]
+    fn what_was_picked_goes_along_to_another_folder() {
+        let (claude, codex) = (HarnessId::claude(), HarnessId(HarnessId::CODEX.into()));
+        let ask = Some(PermissionMode::AskAll);
+        let (old, new) = (blank(claude.clone(), ask), blank(claude.clone(), ask));
+        let mut picked = Picked::default();
+        assert_eq!(steps(&picked, &old, &new), [""; 0]);
+        // Nothing picked: the new folder's own agent stays.
+        assert_eq!(steps(&picked, &old, &blank(codex.clone(), ask)), [""; 0]);
+
+        picked.model = Some(Some("small".into()));
+        picked.effort = Some(None);
+        picked.mode = Some(Some(PermissionMode::FullAccess));
+        let set = [
+            "model Some(\"small\")",
+            "effort None",
+            "mode Some(FullAccess)",
+        ];
+        assert_eq!(steps(&picked, &old, &new), set);
+        // A model is one of its agent's, so that comes first.
+        let there = blank(codex.clone(), Some(PermissionMode::FullAccess));
+        let mut all = vec!["agent claude".to_owned()];
+        all.extend(set.map(String::from));
+        assert_eq!(steps(&picked, &old, &there), all);
+
+        // Another agent: what was picked for the first doesn't come back.
+        picked.switch_agent(codex);
+        assert_eq!(
+            steps(&picked, &old, &new),
+            ["agent codex", "mode Some(AskAll)"]
+        );
+    }
+
+    #[test]
+    fn a_thread_left_for_another_folder_is_no_new_chat() {
+        let mut thread = blank(HarnessId::claude(), None);
+        let (none, left) = (HashSet::new(), HashSet::from([thread.id.clone()]));
+        assert!(is_blank(&thread, &none) && !is_blank(&thread, &left));
+        thread.draft = Some("words".into());
+        assert!(!is_blank(&thread, &none));
+        (thread.draft, thread.started_at_ms) = (None, Some(1));
+        assert!(!is_blank(&thread, &none));
+    }
+
+    #[test]
+    fn a_folder_gives_an_agent_no_more_than_the_chat_showed() {
+        let with = |mode| blank(HarnessId::claude(), mode);
+        let none = Picked::default();
+        let (read, full) = (PermissionMode::ReadOnly, PermissionMode::FullAccess);
+        assert_eq!(
+            steps(&none, &with(Some(read)), &with(Some(full))),
+            ["mode Some(ReadOnly)"]
+        );
+        assert_eq!(steps(&none, &with(None), &with(Some(full))), ["mode None"]);
+        assert_eq!(steps(&none, &with(Some(full)), &with(Some(read))), [""; 0]);
+    }
+
+    #[test]
+    fn a_turns_work_is_told_in_three_things() {
+        let said = |stats: WorkStats| stats.label();
+        assert_eq!(said(WorkStats::default()), None);
+        let one = WorkStats {
+            steps: 9,
+            commands: 1,
+            ..Default::default()
+        };
+        assert_eq!(said(one).as_deref(), Some("Ran 1 command"));
+        let much = WorkStats {
+            steps: 9,
+            edits: 2,
+            reads: 6,
+            commands: 4,
+            searches: 3,
+            other: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            said(much).as_deref(),
+            Some("Edited 2 files, read 6 files, ran 4 commands")
+        );
+    }
+
     #[test]
     fn finished_turn_does_not_add_rollup_when_opened() {
         let turn = TurnId::new();
@@ -350,7 +449,6 @@ mod steer_tests {
             &items,
             &turn,
             units,
-            false,
             false,
             &HashMap::new(),
             |_| false,
@@ -515,7 +613,7 @@ mod steer_tests {
 
     #[test]
     fn removing_trailing_rows_while_scrolled_up_never_leaves_anchor_past_end() {
-        let old = vec![Row::Item(0), Row::Item(1), Row::Pending];
+        let old = vec![Row::Item(0), Row::Item(1), Row::Waiting];
         let new = vec![Row::Item(0), Row::Item(1)];
         let plan = plan_row_sync(&old, &new, false, 2, None, || None);
         assert_eq!(plan.splices, vec![(2..3, 0)]);
@@ -617,7 +715,97 @@ pub enum ConnState {
     Disconnected(String),
 }
 
+/// The agent and settings a person chose for a chat that hasn't begun.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Picked {
+    pub harness: Option<HarnessId>,
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<String>>,
+    pub mode: Option<Option<PermissionMode>>,
+}
+
+impl Picked {
+    /// Another agent was picked: it comes with settings of its own.
+    fn switch_agent(&mut self, harness: HarnessId) {
+        *self = Self {
+            harness: Some(harness),
+            ..Default::default()
+        };
+    }
+
+    /// What `new` needs to take over from `old`, one after the other (the
+    /// agent sets the rest anew). What wasn't picked is as the new folder
+    /// has it, but the agent may do no more there than the chat showed.
+    fn steps(&self, old: &Thread, new: &Thread) -> Vec<Request> {
+        let id = || new.id.clone();
+        let mut out = Vec::new();
+        // What was picked is for the agent it was picked with.
+        let harness = self.harness.as_ref().unwrap_or(&old.harness);
+        let another = *self != Self::default() && *harness != new.harness;
+        if another {
+            out.push(Request::SetThreadHarness {
+                thread_id: id(),
+                harness: harness.clone(),
+                model: None,
+                effort: None,
+            });
+        }
+        out.extend(self.model.clone().map(|model| Request::SetModel {
+            thread_id: id(),
+            model,
+        }));
+        out.extend(self.effort.clone().map(|effort| Request::SetEffort {
+            thread_id: id(),
+            effort,
+        }));
+        let (shown, there) = (old.permission_mode, new.permission_mode);
+        let mode = self.mode.unwrap_or(if freedom(shown) < freedom(there) {
+            shown
+        } else {
+            there
+        });
+        if another || mode != there {
+            out.push(Request::SetPermissionMode {
+                thread_id: id(),
+                mode,
+            });
+        }
+        out
+    }
+}
+
+/// Whether a new chat may use `t` rather than another one: nothing is in it.
+/// One that was set aside has settings that were picked for something else.
+fn is_blank(t: &Thread, set_aside: &HashSet<ThreadId>) -> bool {
+    t.status != ThreadStatus::Archived
+        && t.parent.is_none()
+        && !t.is_started()
+        && t.draft_text().is_none()
+        && !set_aside.contains(&t.id)
+}
+
+/// How much a mode lets an agent do without asking, in order. Unset is
+/// asking.
+fn freedom(mode: Option<PermissionMode>) -> u8 {
+    match mode {
+        Some(PermissionMode::ReadOnly) => 0,
+        None | Some(PermissionMode::AskAll) => 1,
+        Some(PermissionMode::AcceptEdits) => 2,
+        Some(PermissionMode::Auto) => 3,
+        Some(PermissionMode::FullAccess) => 4,
+    }
+}
+
 pub struct AppStore {
+    /// What was picked under the box of a chat with no message yet.
+    pub picked: HashMap<ThreadId, Picked>,
+    /// A chat was given another folder: what is typed in the first goes to
+    /// the second, which took its place.
+    pub moved: Option<(ThreadId, ThreadId)>,
+    /// Blank threads left for another folder, or made for a move that didn't
+    /// happen. No new chat uses them: they may have settings nobody picked
+    /// for it.
+    set_aside: HashSet<ThreadId>,
     runtime: crate::host::Runtime,
     paths: Paths,
     /// The SSH host whose Agentloft this window shows; `None` for this
@@ -647,9 +835,9 @@ pub struct AppStore {
     /// it measures itself).
     pub max_cols: usize,
     pub max_rows: usize,
-    /// Projects folded in the sidebar (shared by every window, kept across
+    /// Projects whose threads show in the sidebar (shared by every window, kept across
     /// launches).
-    pub collapsed: std::collections::HashSet<ProjectId>,
+    pub unfolded_projects: std::collections::HashSet<ProjectId>,
     /// Threads whose forks / spawned threads are folded in the sidebar.
     pub folded_threads: std::collections::HashSet<ThreadId>,
     /// Projects pinned to the top (sidebar and pickers), in pin order.
@@ -672,6 +860,8 @@ pub struct AppStore {
     pub automations_open: bool,
     /// The requests whose card was drawn in view in the last frame.
     pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
+    /// The requests whose card was in view with its top at some time.
+    pub request_tops_seen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -769,7 +959,8 @@ impl AppStore {
         remote: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let collapsed = load_collapsed(&paths);
+        let unfolded_projects = load_list::<ProjectId>(&paths, "unfolded_projects");
+        let set_aside = load_list::<ThreadId>(&paths, "set_aside");
         let folded_threads = load_folded_threads(&paths);
         let pinned_projects = load_list::<ProjectId>(&paths, "pinned_projects");
         let pinned_threads = load_list::<ThreadId>(&paths, "pinned_threads");
@@ -791,7 +982,7 @@ impl AppStore {
             layout: Vec::new(),
             max_cols: 4,
             max_rows: 2,
-            collapsed,
+            unfolded_projects: unfolded_projects.into_iter().collect(),
             folded_threads,
             pinned_projects,
             pinned_threads,
@@ -800,8 +991,12 @@ impl AppStore {
             selection_revision: 0,
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
+            picked: HashMap::new(),
+            moved: None,
+            set_aside: set_aside.into_iter().collect(),
             automations_open: false,
             requests_on_screen: Default::default(),
+            request_tops_seen: Default::default(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -1249,6 +1444,19 @@ impl AppStore {
                     if installed && !store.disabled_agents.contains(harness.as_str()) {
                         store.ensure_models(harness, cx);
                     }
+                    cx.notify();
+                } else if let Err(err) = result
+                    && !store.harness_status.contains_key(&harness)
+                {
+                    let status = loft_protocol::HarnessStatus {
+                        installed: false,
+                        path: None,
+                        version: None,
+                        error: Some(err.message),
+                        update: None,
+                        auth: None,
+                    };
+                    store.harness_status.insert(harness.clone(), status);
                     cx.notify();
                 }
             });
@@ -1924,6 +2132,10 @@ impl AppStore {
 
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
+        // Somewhere else than where it was going: it stays where it is.
+        if let Some((_, to)) = self.moved.take_if(|(_, to)| *to != id) {
+            self.set_aside.insert(to);
+        }
         self.automations_open = false;
         self.inbox_open = false;
         self.board_open = false;
@@ -1988,17 +2200,12 @@ impl AppStore {
     }
 
     /// Fold or unfold projects in the sidebar (and remember it).
-    pub fn set_collapsed(
-        &mut self,
-        projects: &[ProjectId],
-        collapsed: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_folded(&mut self, projects: &[ProjectId], folded: bool, cx: &mut Context<Self>) {
         for p in projects {
-            if collapsed {
-                self.collapsed.insert(p.clone());
+            if folded {
+                self.unfolded_projects.remove(p);
             } else {
-                self.collapsed.remove(p);
+                self.unfolded_projects.insert(p.clone());
             }
         }
         self.save_sidebar();
@@ -2068,18 +2275,22 @@ impl AppStore {
     }
 
     fn save_sidebar(&self) {
-        let projects: Vec<&str> = self.collapsed.iter().map(|p| p.as_str()).collect();
+        let unfolded: Vec<&str> = self.unfolded_projects.iter().map(|p| p.as_str()).collect();
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
+        let set_aside: Vec<&str> = (self.set_aside.iter())
+            .filter(|id| self.is_unstarted(id))
+            .map(|id| id.as_str())
+            .collect();
         let inbox_read: HashMap<&str, i64> = self
             .inbox_read
             .iter()
             .map(|(id, &at)| (id.as_str(), at))
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&serde_json::json!({
-            "collapsed": projects, "folded_threads": threads, "pinned_projects": pinned,
-            "pinned_threads": pinned_threads, "inbox_read": inbox_read,
+            "unfolded_projects": unfolded, "folded_threads": threads, "pinned_projects": pinned,
+            "pinned_threads": pinned_threads, "inbox_read": inbox_read, "set_aside": set_aside,
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
         }
@@ -2291,10 +2502,16 @@ impl AppStore {
 
     /// Create or clone a project (`CreateProject` / `CloneProject`), then
     /// open a new thread in it.
-    pub fn make_project(&mut self, request: Request, cx: &mut Context<Self>) {
+    /// The new thread there takes over from the chat `from`.
+    pub fn make_project(
+        &mut self,
+        request: Request,
+        from: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
         self.request(request, cx, |store, resp, cx| {
             if let Response::Project { project } = resp {
-                store.new_thread(project.id, cx);
+                store.new_thread(project.id, from, cx);
             }
         });
     }
@@ -2469,7 +2686,7 @@ impl AppStore {
     /// Remove a project from Agentloft (its threads too; files stay).
     pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         self.pinned_projects.retain(|p| *p != project_id);
-        self.collapsed.remove(&project_id);
+        self.unfolded_projects.remove(&project_id);
         self.save_sidebar();
         self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
     }
@@ -2492,7 +2709,8 @@ impl AppStore {
     }
 
     /// A chat: a thread without a project (an unsent one is reused).
-    pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+    /// What is typed in the chat `from` goes along.
+    pub fn new_chat(&mut self, from: Option<ThreadId>, cx: &mut Context<Self>) {
         let chats: Vec<ProjectId> = self
             .workspace
             .projects
@@ -2500,18 +2718,16 @@ impl AppStore {
             .filter(|p| self.is_chats(p))
             .map(|p| p.id.clone())
             .collect();
+        let from = from.filter(|from| self.is_unstarted(from));
         let blank = self
             .workspace
             .threads
             .iter()
-            .find(|t| {
-                chats.contains(&t.project_id)
-                    && t.status != ThreadStatus::Archived
-                    && !t.is_started()
-                    && t.draft_text().is_none()
-            })
+            .find(|t| chats.contains(&t.project_id) && is_blank(t, &self.set_aside))
             .map(|t| t.id.clone());
-        if let Some(id) = blank {
+        // What was begun elsewhere gets a fresh one: this may be set up
+        // already.
+        if let Some(id) = blank.filter(|_| from.is_none()) {
             self.select_thread(id, cx);
             return;
         }
@@ -2526,8 +2742,13 @@ impl AppStore {
                 if let Response::Thread { thread } = resp
                     && store.selection_revision == revision
                 {
-                    store.next_in_new_pane = new_pane;
-                    store.select_thread(thread.id, cx);
+                    match from {
+                        Some(from) => store.take_over(from, thread, new_pane, cx),
+                        None => {
+                            store.next_in_new_pane = new_pane;
+                            store.select_thread(thread.id, cx);
+                        }
+                    }
                 }
             },
         );
@@ -2536,20 +2757,23 @@ impl AppStore {
     /// Open a new thread in `project_id`. It isn't really started until the
     /// first message, so an untouched one (no messages, no draft) is reused
     /// rather than piling up empty threads.
-    pub fn new_thread(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+    /// What is typed in the chat `from` goes along.
+    pub fn new_thread(
+        &mut self,
+        project_id: ProjectId,
+        from: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
+        let from = from.filter(|from| self.is_unstarted(from));
         let blank = self
             .workspace
             .threads
             .iter()
-            .find(|t| {
-                t.project_id == project_id
-                    && t.status != ThreadStatus::Archived
-                    && t.parent.is_none()
-                    && !t.is_started()
-                    && t.draft_text().is_none()
-            })
+            .find(|t| t.project_id == project_id && is_blank(t, &self.set_aside))
             .map(|t| t.id.clone());
-        if let Some(id) = blank {
+        // What was begun elsewhere gets a fresh one: this may be set up
+        // already.
+        if let Some(id) = blank.filter(|_| from.is_none()) {
             self.select_thread(id, cx);
             return;
         }
@@ -2566,11 +2790,81 @@ impl AppStore {
                 if let Response::Thread { thread } = resp
                     && store.selection_revision == revision
                 {
-                    store.next_in_new_pane = new_pane;
-                    store.select_thread(thread.id, cx);
+                    match from {
+                        Some(from) => store.take_over(from, thread, new_pane, cx),
+                        None => {
+                            store.next_in_new_pane = new_pane;
+                            store.select_thread(thread.id, cx);
+                        }
+                    }
                 }
             },
         );
+    }
+
+    fn is_unstarted(&self, id: &ThreadId) -> bool {
+        self.workspace.thread(id).is_some_and(|t| !t.is_started())
+    }
+
+    /// The blank thread `to` is for what was begun in the chat `from`. It
+    /// shows once it is set up the same; if that fails, all stays as it was.
+    fn take_over(&mut self, from: ThreadId, to: Thread, new_pane: bool, cx: &mut Context<Self>) {
+        let Some(old) = self.workspace.thread(&from) else {
+            return;
+        };
+        let steps = match self.picked.get(&from) {
+            Some(picked) => picked.steps(old, &to),
+            None => Picked::default().steps(old, &to),
+        };
+        let revision = self.selection_revision;
+        self.set_aside.insert(to.id.clone());
+        self.one_by_one(steps.into_iter(), cx, move |store, cx| {
+            if store.selection_revision != revision || !store.is_unstarted(&from) {
+                return;
+            }
+            store.set_aside.remove(&to.id);
+            store.next_in_new_pane = new_pane;
+            store.moved = Some((from, to.id.clone()));
+            store.select_thread(to.id, cx);
+        });
+    }
+
+    /// What was begun in `from` is in `to` now.
+    pub fn moved_over(&mut self, from: ThreadId, to: &ThreadId, cx: &mut Context<Self>) {
+        if let Some(picked) = self.picked.remove(&from) {
+            self.picked.insert(to.clone(), picked);
+        }
+        let thread = self.workspace.thread(&from);
+        if thread.is_some_and(|t| t.draft_text().is_some()) {
+            self.set_draft(from.clone(), String::new(), cx);
+        }
+        self.set_aside.insert(from);
+        self.save_sidebar();
+    }
+
+    /// Each once the one before is done; `then`, if none failed.
+    fn one_by_one(
+        &mut self,
+        mut steps: std::vec::IntoIter<Request>,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        match steps.next() {
+            None => then(self, cx),
+            Some(step) => self.request(step, cx, move |store, _, cx| {
+                store.one_by_one(steps, cx, then)
+            }),
+        }
+    }
+
+    /// Remember a choice made in a chat that hasn't begun.
+    fn pick(&mut self, thread_id: &ThreadId, pick: impl FnOnce(&mut Picked)) {
+        let thread = self.workspace.thread(thread_id);
+        if thread.is_some_and(|t| !t.is_started()) {
+            pick(self.picked.entry(thread_id.clone()).or_default());
+        } else {
+            self.picked.remove(thread_id);
+        }
     }
 
     /// Switch a thread to another harness (before its first message, or
@@ -2588,6 +2882,11 @@ impl AppStore {
             .is_some_and(|m| !m.turns.is_empty());
         if !started {
             self.default_harness = harness.clone();
+        }
+        let picked = self.picked.get(&thread_id).and_then(|p| p.harness.as_ref());
+        let now = picked.or_else(|| self.workspace.thread(&thread_id).map(|t| &t.harness));
+        if now != Some(&harness) {
+            self.pick(&thread_id, |p| p.switch_agent(harness.clone()));
         }
         self.request(
             Request::SetThreadHarness {
@@ -3141,6 +3440,7 @@ impl AppStore {
         mode: Option<loft_protocol::PermissionMode>,
         cx: &mut Context<Self>,
     ) {
+        self.pick(&thread_id, |p| p.mode = Some(mode));
         self.request(
             Request::SetPermissionMode { thread_id, mode },
             cx,
@@ -3174,6 +3474,7 @@ impl AppStore {
         model: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.pick(&thread_id, |p| p.model = Some(model.clone()));
         self.request(Request::SetModel { thread_id, model }, cx, |_, _, _| {});
     }
 
@@ -3183,6 +3484,7 @@ impl AppStore {
         effort: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.pick(&thread_id, |p| p.effort = Some(effort.clone()));
         self.request(Request::SetEffort { thread_id, effort }, cx, |_, _, _| {});
     }
 
@@ -3293,18 +3595,6 @@ fn sidebar_file(paths: &Paths) -> std::path::PathBuf {
     paths.home.join("ui-sidebar.json")
 }
 
-/// The projects folded in the sidebar last time.
-fn load_collapsed(paths: &Paths) -> std::collections::HashSet<ProjectId> {
-    crate::host::read(&sidebar_file(paths))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("collapsed").cloned())
-        .and_then(|v| serde_json::from_value::<Vec<ProjectId>>(v).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
-}
-
 fn load_list<T: serde::de::DeserializeOwned>(paths: &Paths, key: &str) -> Vec<T> {
     crate::host::read(&sidebar_file(paths))
         .ok()
@@ -3347,7 +3637,7 @@ pub enum DropZone {
     Center,
 }
 
-/// Compact counts for a turn's work header ("12 steps · 28 reads · 14 cmds").
+/// What a turn's work came to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkStats {
     pub steps: usize,
@@ -3362,31 +3652,27 @@ pub struct WorkStats {
 }
 
 impl WorkStats {
-    /// Compact label for the right side of a turn's work header.
+    /// "Read 6 files, ran 4 commands": the most telling three.
     pub fn label(&self) -> Option<String> {
-        if self.steps == 0 {
-            return None;
-        }
-        let mut parts = Vec::new();
-        parts.push(format!(
-            "{} {}",
-            self.steps,
-            if self.steps == 1 { "step" } else { "steps" }
-        ));
         let kinds = [
-            (self.edits, "edit", "edits"),
-            (self.reads, "read", "reads"),
-            (self.commands, "cmd", "cmds"),
-            (self.searches, "search", "searches"),
-            (self.agents, "agent", "agents"),
-            (self.fetches, "page", "pages"),
-            (self.mcp, "MCP", "MCP"),
-            (self.other, "tool", "tools"),
+            (self.edits, "edited", "file", "files"),
+            (self.reads, "read", "file", "files"),
+            (self.commands, "ran", "command", "commands"),
+            (self.searches, "ran", "search", "searches"),
+            (self.agents, "ran", "agent", "agents"),
+            (self.fetches, "read", "page", "pages"),
+            (self.mcp, "used", "tool", "tools"),
+            (self.other, "used", "tool", "tools"),
         ];
-        for (n, one, many) in kinds.into_iter().filter(|(n, _, _)| *n > 0).take(3) {
-            parts.push(format!("{n} {}", if n == 1 { one } else { many }));
-        }
-        Some(parts.join(" · "))
+        let said: Vec<String> = kinds
+            .into_iter()
+            .filter(|(n, ..)| *n > 0)
+            .take(3)
+            .map(|(n, verb, one, many)| format!("{verb} {n} {}", if n == 1 { one } else { many }))
+            .collect();
+        let text = said.join(", ");
+        let first = text.chars().next()?.to_uppercase();
+        Some(first.chain(text.chars().skip(1)).collect())
     }
 }
 
@@ -3422,8 +3708,6 @@ pub enum Row {
         first: bool,
         last: bool,
     },
-    /// The agent is between steps (or hasn't answered yet).
-    Pending,
     /// No turn running, but background work the agent started is.
     Waiting,
     /// A report asked for with `/context` or `/usage` (index into `cards`).
@@ -3486,8 +3770,7 @@ impl Row {
                 (ra.is_some() && ra == rb)
                     || (ra.is_none() && rb.is_none() && !ta.is_empty() && ta.first() == tb.first())
             }
-            (Row::Pending, Row::Pending)
-            | (Row::Waiting, Row::Waiting)
+            (Row::Waiting, Row::Waiting)
             | (Row::Limit, Row::Limit)
             | (Row::Worktree, Row::Worktree) => true,
             (Row::Card(a), Row::Card(b)) => a == b,
@@ -3614,10 +3897,6 @@ fn plan_row_sync(
     }
 }
 
-/// How long a running turn must sit with nothing in progress before the
-/// timeline says "Thinking…".
-const PENDING_AFTER: Duration = Duration::from_millis(700);
-
 /// One open thread: its mirrored model plus view-side state (display rows,
 /// scroll list, markdown documents, expansion state).
 pub struct ThreadState {
@@ -3636,9 +3915,6 @@ pub struct ThreadState {
     pub cards: Vec<InfoCard>,
     /// Repaints while a turn runs (its elapsed time).
     ticker: Option<gpui_kit::Task<()>>,
-    /// When an item last changed: "Thinking…" waits for a quiet moment so
-    /// it doesn't blink between back-to-back tool calls.
-    last_activity: Option<web_time::Instant>,
     /// A message to scroll to once the thread has loaded (a search hit).
     reveal: Option<ItemId>,
     /// Threads this one's agent started that are still running: their
@@ -3694,7 +3970,6 @@ impl ThreadState {
             views: HashMap::new(),
             expanded: HashMap::new(),
             ticker: None,
-            last_activity: None,
             cards: Vec::new(),
             reveal: None,
             live_spawned: Default::default(),
@@ -3950,7 +4225,6 @@ impl ThreadState {
             } => *reasoning == Some(ix) || tools.contains(&ix),
             Row::WorkRollup { tools, .. } => tools.contains(&ix),
             Row::Work { .. }
-            | Row::Pending
             | Row::Waiting
             | Row::TurnFooter { .. }
             | Row::Card(_)
@@ -4023,24 +4297,6 @@ impl ThreadState {
                 .collect();
             // A finished turn that only drew views has nothing to unfold.
             let only_views = done && work.iter().all(|&i| crate::view::is_view(&items[i]));
-            let mut turn_open = true;
-            let mut will_pend = false;
-            if !done {
-                // Between steps: say so, instead of looking stuck.
-                // An agent working in the background isn't a step the
-                // thread's own agent is on.
-                let busy = work.iter().any(|&i| {
-                    items[i].status == ItemStatus::InProgress
-                        && !crate::items::in_background(&items[i])
-                }) || model.open_requests().next().is_some();
-                // Only once things have gone quiet: the gap between one tool
-                // call ending and the next starting would flash it.
-                let settled = work.is_empty()
-                    || self
-                        .last_activity
-                        .is_none_or(|t| t.elapsed() >= PENDING_AFTER);
-                will_pend = !busy && settled;
-            }
             if only_views {
                 push_runs(&mut rows, items, &work);
             } else if !done || !work.is_empty() {
@@ -4050,14 +4306,21 @@ impl ThreadState {
                     ItemId(format!("work-live:{}", turn.id.0))
                 };
                 let open = self.expanded.get(&key).copied().unwrap_or(!done);
-                turn_open = open;
                 let units = build_work_units(items, &work);
                 let stats = work_stats(items, &work, &units);
-                rows.push(Row::Work {
+                let line = Row::Work {
                     turn_ix,
                     open,
                     stats,
-                });
+                };
+                // Over what was done; under what is being done, where the
+                // eye is, and not while it waits for an answer.
+                let mut live = None;
+                if done {
+                    rows.push(line);
+                } else if !waits_itself(model) {
+                    live = Some(line);
+                }
                 if open {
                     push_work_rows(
                         &mut rows,
@@ -4065,7 +4328,6 @@ impl ThreadState {
                         &turn.id,
                         units,
                         !done,
-                        will_pend,
                         &self.expanded,
                         |i| has_open_approval(model, &items[i]),
                     );
@@ -4076,11 +4338,9 @@ impl ThreadState {
                     });
                     push_runs(&mut rows, items, &shown);
                 }
+                rows.extend(live);
             }
             if !done {
-                if turn_open && will_pend {
-                    rows.push(Row::Pending);
-                }
                 continue;
             }
             let visible: Vec<usize> = rest[..answer_at]
@@ -4553,7 +4813,6 @@ impl ThreadState {
         let joined = model.queue.len() > queued;
         let changed = match &env.event {
             Event::ItemUpserted { item } => {
-                self.last_activity = Some(web_time::Instant::now());
                 if self.markdown.contains_key(&item.id) || item.status == ItemStatus::InProgress {
                     self.sync_markdown(&item.id, &item.body, cx);
                 }
@@ -4987,6 +5246,15 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
         && !crate::view::is_view(item)
 }
 
+/// The agent waits for an answer; a helper of its own doing so leaves it
+/// at work.
+fn waits_itself(model: &ThreadModel) -> bool {
+    model.open_requests().any(|r| {
+        let item = (r.item_id.as_ref()).and_then(|id| model.items.iter().find(|i| i.id == *id));
+        item.is_none_or(|i| i.parent_id.is_none())
+    })
+}
+
 fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
     model
         .open_requests_of(&item.id)
@@ -5080,7 +5348,6 @@ fn push_work_rows(
     turn_id: &loft_protocol::TurnId,
     units: Vec<WorkUnit>,
     running: bool,
-    pending: bool,
     expanded: &HashMap<ItemId, bool>,
     open_approval: impl Fn(usize) -> bool,
 ) {
@@ -5091,14 +5358,6 @@ fn push_work_rows(
                 .any(|&i| items[i].status == ItemStatus::InProgress)
     };
     let step_has_approval = |tools: &[usize]| -> bool { tools.iter().any(|&i| open_approval(i)) };
-
-    let any_in_progress = units.iter().any(|u| match u {
-        WorkUnit::Step { reasoning, tools } => step_in_progress(*reasoning, tools),
-        WorkUnit::Other(_) => false,
-    });
-    let last_step_ix = units
-        .iter()
-        .rposition(|u| matches!(u, WorkUnit::Step { .. }));
 
     let total_steps = units
         .iter()
@@ -5123,10 +5382,8 @@ fn push_work_rows(
         0
     };
 
-    let make_step = |unit_ix: usize, reasoning: Option<usize>, tools: Vec<usize>| -> Row {
-        let active = running
-            && (step_in_progress(reasoning, &tools)
-                || (!any_in_progress && !pending && last_step_ix == Some(unit_ix)));
+    let make_step = |reasoning: Option<usize>, tools: Vec<usize>| -> Row {
+        let active = running && step_in_progress(reasoning, &tools);
         Row::WorkStep {
             reasoning,
             tools,
@@ -5137,23 +5394,23 @@ fn push_work_rows(
     };
 
     let mut work_rows: Vec<Row> = Vec::with_capacity(units.len());
-    let mut folded_run: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+    let mut folded_run: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
 
-    let flush_run = |run: &mut Vec<(usize, Option<usize>, Vec<usize>)>, out: &mut Vec<Row>| {
+    let flush_run = |run: &mut Vec<(Option<usize>, Vec<usize>)>, out: &mut Vec<Row>| {
         if run.is_empty() {
             return;
         }
         if run.len() >= MIN_ROLLUP_STEPS {
             let first_item = run[0]
-                .1
-                .or_else(|| run[0].2.first().copied())
+                .0
+                .or_else(|| run[0].1.first().copied())
                 .map(|i| items[i].id.0.as_str())
                 .unwrap_or("0");
             let key = ItemId(format!("rollup:{}:{first_item}", turn_id.0));
             let is_open = expanded.get(&key).copied().unwrap_or(false);
             let rollup_tools: Vec<usize> = run
                 .iter()
-                .flat_map(|(_, _, tools)| tools.iter().copied())
+                .flat_map(|(_, tools)| tools.iter().copied())
                 .collect();
             out.push(Row::WorkRollup {
                 key,
@@ -5162,15 +5419,15 @@ fn push_work_rows(
                 expanded: is_open,
             });
             if is_open {
-                for (ix, reasoning, tools) in run.drain(..) {
-                    out.push(make_step(ix, reasoning, tools));
+                for (reasoning, tools) in run.drain(..) {
+                    out.push(make_step(reasoning, tools));
                 }
             } else {
                 run.clear();
             }
         } else {
-            for (ix, reasoning, tools) in run.drain(..) {
-                out.push(make_step(ix, reasoning, tools));
+            for (reasoning, tools) in run.drain(..) {
+                out.push(make_step(reasoning, tools));
             }
         }
     };
@@ -5182,11 +5439,11 @@ fn push_work_rows(
                     && !step_in_progress(reasoning, &tools)
                     && !step_has_approval(&tools) =>
             {
-                folded_run.push((unit_ix, reasoning, tools));
+                folded_run.push((reasoning, tools));
             }
             WorkUnit::Step { reasoning, tools } => {
                 flush_run(&mut folded_run, &mut work_rows);
-                work_rows.push(make_step(unit_ix, reasoning, tools));
+                work_rows.push(make_step(reasoning, tools));
             }
             WorkUnit::Other(row) => {
                 flush_run(&mut folded_run, &mut work_rows);

@@ -153,6 +153,67 @@ impl AcpHarness {
         }
         args
     }
+
+    /// What keeps the agent out of Aere's private folder, for its
+    /// environment. Only OpenCode has a setting for it.
+    fn keep_out(&self, cfg: &SessionConfig) -> Option<(&'static str, String)> {
+        let folder = cfg.private_dir.as_ref()?;
+        if self.id != HarnessId::OPENCODE {
+            return None;
+        }
+        let theirs = cfg.env.get(OPENCODE_PERMISSION);
+        Some((
+            OPENCODE_PERMISSION,
+            opencode_permission(folder, &cfg.cwd, theirs.map_or("", |t| t.trim())),
+        ))
+    }
+}
+
+/// Permissions as JSON, which OpenCode adds to those of its settings files.
+const OPENCODE_PERMISSION: &str = "OPENCODE_PERMISSION";
+
+/// The rule that keeps OpenCode out of `folder`, after what the person has in
+/// that variable themselves: the last rule that fits is the one that counts.
+/// OpenCode asks about a folder outside the project as `external_directory`;
+/// the `*` keeps this a rule beside theirs of that name, not in its place.
+///
+/// Where the project holds the folder (a person's home folder can be one),
+/// OpenCode asks about each file instead, by its path from the project's top
+/// or from the disk's.
+fn opencode_permission(folder: &Path, cwd: &Path, theirs: &str) -> String {
+    let deny = |paths: Vec<String>| -> serde_json::Value {
+        paths
+            .into_iter()
+            .map(|p| (p, serde_json::json!("deny")))
+            .collect()
+    };
+    let all = |path: &Path| path.join("*").to_string_lossy().into_owned();
+    let mut rule = serde_json::json!({
+        "external_directory*": deny(vec![folder.to_string_lossy().into_owned(), all(folder)])
+    });
+    let cwd = loft_config::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
+    let project = cwd.ancestors().find(|top| top.join(".git").exists());
+    if folder.starts_with(project.unwrap_or(&cwd)) {
+        let inside: Vec<String> = cwd
+            .ancestors()
+            .filter_map(|top| Some(all(folder.strip_prefix(top).ok()?)))
+            .collect();
+        rule["read*"] = deny(inside.clone());
+        rule["edit*"] = deny(inside);
+    }
+    let rule = rule.to_string();
+    let rest = rule.trim_start_matches('{');
+    match serde_json::from_str(theirs) {
+        // Not read and written again: the order of its rules counts too.
+        Ok(serde_json::Value::Object(rules)) if !rules.is_empty() => {
+            let open = theirs.strip_suffix('}').unwrap_or(theirs);
+            format!("{open},{rest}")
+        }
+        Ok(serde_json::Value::String(all)) => {
+            format!("{{\"*\":{},{rest}", serde_json::Value::from(all))
+        }
+        _ => rule,
+    }
 }
 
 /// `<binary> --help` output (stdout + stderr), bounded by a timeout.
@@ -617,6 +678,7 @@ impl Harness for AcpHarness {
             .current_dir(&cfg.cwd)
             .env_clear()
             .envs(cfg.env.iter())
+            .envs(self.keep_out(&cfg))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1049,7 +1111,67 @@ mod tests {
             allowed_tools: vec![],
             standing_note: None,
             left_mode: false,
+            private_dir: None,
         }
+    }
+
+    #[test]
+    #[cfg(unix)] // for its paths
+    fn opencode_is_kept_out_of_the_private_folder() {
+        let folder = "/home/me/.aere/private";
+        let mut c = cfg(vec![]);
+        let oc = AcpHarness::opencode();
+        assert_eq!(oc.keep_out(&c), None);
+        c.private_dir = Some(folder.into());
+        c.cwd = "/work".into();
+        let ours = r#""external_directory*":{"/home/me/.aere/private":"deny","/home/me/.aere/private/*":"deny"}}"#;
+        // Theirs stay as they are, in their order, ahead of ours.
+        for (theirs, start) in [
+            (None, "{"),
+            (Some(""), "{"),
+            (Some("{}"), "{"),
+            (Some("not json"), "{"),
+            (Some(r#""allow""#), r#"{"*":"allow","#),
+            (
+                Some(r#" {"bash":{"git *":"allow","*":"ask"}} "#),
+                r#"{"bash":{"git *":"allow","*":"ask"},"#,
+            ),
+        ] {
+            c.env = Arc::new(
+                theirs
+                    .map(|t| (OPENCODE_PERMISSION.to_owned(), t.to_owned()))
+                    .into_iter()
+                    .collect(),
+            );
+            let (name, value) = oc.keep_out(&c).unwrap();
+            assert_eq!(name, "OPENCODE_PERMISSION");
+            assert_eq!(value, format!("{start}{ours}"));
+            serde_json::from_str::<serde_json::Value>(&value).unwrap();
+        }
+        // Beside it nothing is said about files, only in a project that holds
+        // it.
+        c.env = Arc::new(HashMap::new());
+        c.cwd = "/home/me/work".into();
+        let (_, value) = oc.keep_out(&c).unwrap();
+        assert_eq!(value, format!("{{{ours}"));
+        c.cwd = "/home/me".into();
+        let (_, value) = oc.keep_out(&c).unwrap();
+        let rules: serde_json::Value = serde_json::from_str(&value).unwrap();
+        for tool in ["read*", "edit*"] {
+            assert_eq!(rules[tool][".aere/private/*"], "deny", "{value}");
+            assert_eq!(rules[tool]["me/.aere/private/*"], "deny", "{value}");
+        }
+        // The project's top may be above the folder it is started in.
+        let top = tempfile::tempdir().unwrap();
+        let top = loft_config::canonicalize(top.path()).unwrap();
+        for folder in [".git", "work", "home/private"] {
+            std::fs::create_dir_all(top.join(folder)).unwrap();
+        }
+        c.private_dir = Some(top.join("home/private"));
+        c.cwd = top.join("work");
+        let (_, value) = oc.keep_out(&c).unwrap();
+        assert!(value.contains(r#""home/private/*":"deny""#), "{value}");
+        assert_eq!(AcpHarness::antigravity().keep_out(&c), None);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! JavaScript dialogs (`alert`, `confirm`, `prompt`) on a page an agent is
 //! driving: held open for the agent to read and answer (`dialog`), instead
 //! of being answered for the page at once as on any other page.
@@ -157,10 +158,13 @@ pub(super) async fn opened(rx: &mut watch::Receiver<Option<Dialog>>) -> Dialog {
 impl Browser {
     /// `Page.javascriptDialogOpening`: held for the page's agent, else
     /// answered for the page.
-    pub(super) async fn on_dialog(self: &Arc<Self>, page: &Arc<Page>, params: &Value) {
+    pub(super) fn on_dialog(self: &Arc<Self>, page: &Arc<Page>, params: &Value) {
         let kind = params["type"].as_str().unwrap_or("alert").to_owned();
         let driver = self.drivers.of(self, &page.id);
-        if kind != "beforeunload" && page.view.is_none() && driver.dialogs.driven() {
+        // On a site the agent may not use, a dialog is the person's.
+        let url = lock(&page.state).info.url.clone();
+        let agents = driver.dialogs.driven() && !driver.tab.hold.is_off_limits(&url);
+        if kind != "beforeunload" && page.view.is_none() && agents {
             let seq = driver.dialogs.seq.fetch_add(1, Ordering::Relaxed) + 1;
             let dialog = Dialog {
                 kind,
@@ -185,14 +189,14 @@ impl Browser {
             return;
         }
         let accept = Dialog::default_answer(&kind);
-        let _ = self
-            .cdp
-            .send(
-                "Page.handleJavaScriptDialog",
-                json!({ "accept": accept }),
-                Some(&page.session),
-            )
-            .await;
+        let (browser, page) = (self.clone(), page.clone());
+        tokio::spawn(async move {
+            let answer = json!({ "accept": accept });
+            let _ = browser
+                .cdp
+                .send("Page.handleJavaScriptDialog", answer, Some(&page.session))
+                .await;
+        });
     }
 
     /// `Page.javascriptDialogClosed`: whatever answered it, it isn't held.

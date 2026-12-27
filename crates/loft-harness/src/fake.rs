@@ -452,7 +452,8 @@ async fn run_turn(
         let (kind, detail, options) = match ask {
             Ask::Approval => (
                 RequestKind::ToolApproval,
-                serde_json::json!({ "command": "touch fake.txt" }),
+                // As the real agents' requests are.
+                serde_json::json!({ "tool": "Bash", "input": input }),
                 vec![
                     DecisionKind::AllowOnce,
                     DecisionKind::AllowSession,

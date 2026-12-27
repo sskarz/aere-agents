@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The WebSocket a browser session talks over: the same `ClientMsg` /
 //! `ServerMsg` JSON as the Unix socket, one message per WebSocket message.
 //! A browser whose hello offers [`DEFLATE`] gets large messages compressed
@@ -169,6 +170,7 @@ where
     let serving = tokio::spawn(conn::run(
         tokio_stream_from(frames_rx),
         out_tx,
+        None,
         hub.clone(),
         peer,
     ));

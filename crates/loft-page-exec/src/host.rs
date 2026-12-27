@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The async side of a run: runs the commands and sleeps the engine asks
 //! for, keeps the clock, the console and the pictures, and writes the
 //! report.
@@ -195,6 +196,8 @@ impl<'a> Host<'a, '_> {
         // Handoffs and demonstrations in flight: the clock stops for people.
         let mut people = 0usize;
         let mut paused_at = Instant::now();
+        // The cards they were shown before this run.
+        let mut waited = self.tabs.waited();
         loop {
             let clock = tokio::time::sleep_until(deadline);
             tokio::select! {
@@ -245,6 +248,14 @@ impl<'a> Host<'a, '_> {
                     let _ = self.to_engine.send(ToEngine::Settled { id, result });
                 }
                 () = clock, if people == 0 => {
+                    // Not up yet if they were being asked something. (Never
+                    // looked at again at once: a card may still be there.)
+                    let now = self.tabs.waited();
+                    if now > waited {
+                        deadline += (now - waited).max(Duration::from_millis(100));
+                        waited = now;
+                        continue;
+                    }
                     return Err(self.stop().await);
                 }
             }

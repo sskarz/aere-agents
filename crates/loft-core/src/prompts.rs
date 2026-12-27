@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Reusable prompt library: Markdown files stored in
 //! `<project>/.agentloft/prompts/<id>.md` (Project scope) and
 //! `<home>/prompts/<id>.md` (User scope), with optional frontmatter:
@@ -139,9 +140,9 @@ impl Core {
             PromptScope::User => {
                 let base = self
                     .opts()
-                    .config_file
+                    .paths
                     .as_ref()
-                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .map(|p| p.home.clone())
                     .or_else(|| self.opts().chats_dir.parent().map(Path::to_path_buf))
                     .unwrap_or_else(|| self.opts().chats_dir.clone());
                 Ok(base.join("prompts"))

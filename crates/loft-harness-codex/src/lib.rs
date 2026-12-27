@@ -511,6 +511,7 @@ mod tests {
             allowed_tools: vec![],
             standing_note: None,
             left_mode: false,
+            private_dir: None,
         }
     }
 

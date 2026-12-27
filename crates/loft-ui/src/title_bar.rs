@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The drawn title bars on Windows.
 //!
 //! Windows open with a transparent title bar so that, on macOS, the traffic
@@ -22,6 +23,13 @@ pub(crate) const DRAWS_CONTROLS: bool = cfg!(target_os = "windows");
 
 /// Width of each window button, as Windows draws its own.
 const BUTTON_WIDTH: f32 = 46.;
+
+/// What the three of them take, where we draw them.
+pub(crate) const CONTROLS_WIDTH: f32 = if DRAWS_CONTROLS {
+    3. * BUTTON_WIDTH
+} else {
+    0.
+};
 
 pub(crate) trait MovesWindow: InteractiveElement + Sized {
     /// Pressing this strip moves the window, as a title bar does.

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Command palette (⌘K): jump to any thread across projects, or run an
 //! action — app-wide or on the current thread — with its shortcut shown.
 
@@ -98,6 +99,8 @@ pub fn open_with(
         }
         let all = Rc::new(all);
         let mut command = Command::new(&state)
+            // As round as the dialog: a corner isn't cut off for it.
+            .rounded(gpui_kit::component::ActiveTheme::theme(cx).radius_lg)
             .placeholder("Search threads, messages, settings and commands…")
             .bordered(false)
             .max_h(px(460.))
@@ -633,13 +636,13 @@ fn build(
             "New thread",
             IconName::SquarePen,
             Some(Box::new(NewThread)),
-            |v, _, cx| v.new_thread(None, cx),
+            |v, _, cx| v.new_thread(None, None, cx),
         ),
         entry(
             "New chat (no project)",
             IconName::MessageSquarePlus,
             Some(Box::new(NewChat)),
-            |v, _, cx| v.store.update(cx, |s, cx| s.new_chat(cx)),
+            |v, _, cx| v.store.update(cx, |s, cx| s.new_chat(None, cx)),
         ),
         entry(
             "New pane",
@@ -759,7 +762,7 @@ fn build(
                 format!("New thread in {}", p.name),
                 IconName::FolderOpen,
                 None,
-                move |v, _, cx| v.new_thread(Some(id.clone()), cx),
+                move |v, _, cx| v.new_thread(Some(id.clone()), None, cx),
             );
             e.item = e.item.keywords(["project".to_owned(), p.root_path.clone()]);
             e
