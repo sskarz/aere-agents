@@ -771,8 +771,8 @@ fn thread_row(
         _ = view.update(cx, |view, cx| view.start_rename(id, window, cx));
     };
     let trailing = match thread.status {
-        _ if thread.needs_person() => Some(ink::needs_you(p)),
         ThreadStatus::Error => Some(failed(p)),
+        _ if thread.needs_person() => Some(ink::needs_you(p)),
         _ if at_work(thread) => Some(working(p)),
         // Finished while you were elsewhere.
         _ if unread => Some(fresh(p)),

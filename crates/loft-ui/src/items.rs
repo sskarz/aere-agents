@@ -3349,8 +3349,8 @@ fn spawned_card(
                     ("Needs you in the browser", p.warning, false)
                 }
                 ThreadStatus::WaitingApproval => ("Needs your approval", p.warning, false),
-                _ if t.needs_person() => ("Waits for you", p.warning, false),
                 ThreadStatus::Error => ("Failed", p.danger, false),
+                _ if t.needs_person() => ("Waits for you", p.warning, false),
                 _ => ("Done", p.success, false),
             };
             let mut subtitle = crate::workspace::harness_name(&t.harness).to_owned();

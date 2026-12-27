@@ -1229,8 +1229,8 @@ impl Render for DetailsCard {
             let (dot, note) = match thread.status {
                 ThreadStatus::Running => (p.accent, None),
                 ThreadStatus::WaitingApproval => (p.warning, Some("Approve")),
-                _ if thread.needs_person() => (p.warning, Some("Waits for you")),
                 ThreadStatus::Error => (p.danger, Some("Failed")),
+                _ if thread.needs_person() => (p.warning, Some("Waits for you")),
                 _ if thread.is_waiting() => (p.accent, Some("Waiting")),
                 _ => (p.success, None),
             };

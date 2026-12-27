@@ -387,7 +387,6 @@ mod tests {
             landed: false,
             suggestion: None,
             handover: None,
-            waits_for_person: false,
             harness_sessions: Default::default(),
             role: None,
         };

@@ -285,7 +285,7 @@ impl Render for BoardPage {
                     let running = thread.status == ThreadStatus::Running || thread.is_waiting();
                     let status_note = if thread.status == ThreadStatus::WaitingApproval {
                         Some(("Approval needed", p.warning))
-                    } else if thread.needs_person() {
+                    } else if thread.needs_person() && thread.status != ThreadStatus::Error {
                         Some(("Waits for you", p.warning))
                     } else if thread.limit.is_some() {
                         Some(("Usage limit", p.warning))
@@ -497,7 +497,6 @@ pub(crate) mod tests {
             landed: false,
             suggestion: None,
             handover: None,
-            waits_for_person: false,
             harness_sessions: Default::default(),
             role: None,
         }

@@ -806,9 +806,9 @@ impl AutomationsPage {
     fn render_run(&self, t: &Thread, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let (dot, status) = match t.status {
             ThreadStatus::Running => (p.accent, "Running"),
+            ThreadStatus::Error => (p.danger, "Failed"),
             _ if t.needs_person() => (p.warning, "Waiting for you"),
             ThreadStatus::WaitingApproval => (p.warning, "Waiting for you"),
-            ThreadStatus::Error => (p.danger, "Failed"),
             ThreadStatus::Archived => (p.faint_foreground, "Archived"),
             ThreadStatus::Idle if t.is_waiting() => (p.accent, "Running"),
             ThreadStatus::Idle => (p.success, "Done"),

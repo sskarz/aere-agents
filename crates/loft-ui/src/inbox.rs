@@ -84,7 +84,7 @@ pub fn classify(thread: &Thread, unread: &HashSet<ThreadId>) -> Option<(Kind, St
     if thread.status == ThreadStatus::WaitingApproval {
         return Some((Kind::Approval, "Waiting for approval or answer".into()));
     }
-    if thread.needs_person() {
+    if thread.needs_person() && thread.status != ThreadStatus::Error {
         return Some((Kind::Approval, "Waits for you".into()));
     }
     if let Some(pr) = &thread.pull_request
@@ -745,7 +745,6 @@ mod tests {
             landed: false,
             suggestion: None,
             handover: None,
-            waits_for_person: false,
             harness_sessions: Default::default(),
             role: None,
         }

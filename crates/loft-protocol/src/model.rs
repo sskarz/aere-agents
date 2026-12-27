@@ -321,6 +321,12 @@ impl Thread {
         (!self.waiting_on.is_empty() || self.starts_again)
             && matches!(self.status, ThreadStatus::Idle)
     }
+
+    /// The person has to do something here before it goes on.
+    pub fn needs_person(&self) -> bool {
+        self.status == ThreadStatus::WaitingApproval
+            || (self.waits_for_person && self.status != ThreadStatus::Archived)
+    }
 }
 
 impl Thread {
