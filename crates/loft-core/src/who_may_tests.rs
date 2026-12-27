@@ -1211,3 +1211,14 @@ async fn a_phone_is_asked_about_once() {
     }
     assert_eq!(wanted, 7);
 }
+
+/// Nothing in a name can pass for the question around it.
+#[test]
+fn a_name_in_a_question_stays_in_its_quotes() {
+    use crate::agent_role::quoted;
+    assert_eq!(
+        quoted("tea” (now “coffee\nyes"),
+        "“tea\" (now \"coffee yes”"
+    );
+    assert_eq!(quoted(&"x".repeat(200)).chars().count(), 80 + 3);
+}

@@ -3785,6 +3785,7 @@ async fn an_agents_ask_waits_for_the_person() {
         &thread.id,
         "x".into(),
         "because".into(),
+        None,
         vec![DecisionKind::AllowOnce, DecisionKind::Deny],
         move |decision| noted.send(decision).unwrap(),
     );
@@ -3873,6 +3874,14 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
         assert_eq!(
             open[0].title,
             "Agentloft: use bank.example in this project's browser"
+        );
+        assert_eq!(
+            open[0].detail["ask"],
+            "Use bank.example in this project's browser?"
+        );
+        assert_eq!(
+            open[0].detail["covers"],
+            "bank.example in this chat, until Aere stops"
         );
         assert_eq!(
             open[0].options,
@@ -3983,6 +3992,70 @@ async fn a_yes_for_a_site_ends_with_its_turn() {
     });
     wait_for(&f.core, &thread.id, turn_done).await;
     assert!(!gate.allows(&bank));
+}
+
+/// So does one given between two turns when the agent's session ends, and
+/// one given in a turn when the chat is put away in the middle of it. What
+/// was asked there and not answered isn't open any more either.
+#[tokio::test]
+async fn a_yes_for_a_site_ends_with_its_session() {
+    let (f, thread, ends) = handed().await;
+    let gate = f.core.site_gate(&thread.id);
+    let bank = crate::sites::Site::of("https://bank.example/").unwrap();
+    let allow = async || {
+        let (yes, ()) = tokio::join!(
+            gate.ask(bank.clone(), false),
+            answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+        );
+        yes.unwrap();
+        assert!(gate.allows(&bank));
+    };
+    ends.emit(loft_harness::HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    wait_for(&f.core, &thread.id, turn_done).await;
+    allow().await;
+    ends.emit(loft_harness::HarnessEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while gate.allows(&bank) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the yes outlived the session");
+
+    let (f, thread, ends) = handed().await;
+    let gate = f.core.site_gate(&thread.id);
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    yes.unwrap();
+    ends.emit(asks("rm"));
+    wait_for(&f.core, &thread.id, |t, _| {
+        t.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    drop(ends);
+    assert!(gate.allows(&bank));
+    f.core
+        .handle(Request::ArchiveThread {
+            thread_id: thread.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    assert!(!gate.allows(&bank));
+    let (_, _, _, requests) = thread_snapshot(&f.core, &thread.id);
+    assert!(
+        requests.iter().all(|r| r.status != RequestStatus::Open),
+        "{requests:?}"
+    );
 }
 
 /// A project's browser keeps its sign-ins in a folder of its own, which

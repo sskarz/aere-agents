@@ -3296,13 +3296,24 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     let shell = ["Bash", "Shell"].contains(&tool);
     let command = req.detail.pointer("/input/command");
     let runs = shell || (command.is_some_and(|c| c.is_string()) && !tool.starts_with("mcp__"));
+    // The agent's words keep to their line: a break in them could pass for
+    // another line of the card.
+    let line = |text: &str, max| shortened(&text.replace('\n', " ⏎ "), max);
+    // The engine's own question. An agent's always has the call with it.
+    let own = text("ask").filter(|_| {
+        !["tool", "input"]
+            .iter()
+            .any(|k| req.detail.get(k).is_some())
+    });
     let headline = match req.kind {
         RequestKind::Question => format!("{agent} has a question"),
         RequestKind::Plan => format!("{agent} has a plan"),
         RequestKind::Secret => format!("{agent} requests a secret"),
         _ if runs => "Run this command?".to_owned(),
         RequestKind::FileChangeApproval => "Edit this file?".to_owned(),
-        RequestKind::ToolApproval => "Use this tool?".to_owned(),
+        RequestKind::ToolApproval => {
+            own.map_or_else(|| "Use this tool?".to_owned(), |ask| line(ask, 200))
+        }
     };
     let asks = matches!(
         req.kind,
@@ -3314,10 +3325,7 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     let again = first.is_some_and(|first| {
         shell && req.title.split_once(": ").map(|(_, t)| single_line(t, 160)) == Some(first)
     });
-    // The agent's words keep to their line: a break in them could pass for
-    // another line of the card.
-    let line = |text: &str, max| shortened(&text.replace('\n', " ⏎ "), max);
-    let title = (!again).then(|| line(&req.title, 300));
+    let title = (!again && own.is_none()).then(|| line(&req.title, 300));
     let mut notes = Vec::new();
     if asks {
         // Under what name the agent asks, when that isn't the call.
@@ -3466,6 +3474,8 @@ pub(crate) fn approval_card(
                         .child(crate::brand::agent_logo(harness.as_str(), px(17.), p))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(asked.headline),
                         ),
@@ -4265,6 +4275,27 @@ mod tests {
             decision_words(&req, DecisionKind::AllowSession),
             DecisionKind::AllowSession.label()
         );
+        // The engine's own question is the headline, for as long as it is.
+        let mut own = asks(
+            RequestKind::ToolApproval,
+            "Agentloft: use a.example",
+            json!({"ask": "Use a.example?\nYes\u{202e}", "decision_reason": "why",
+                   "covers": "a.example"}),
+        );
+        own.options.push(DecisionKind::AllowSession);
+        let lines = asked_lines(&own, "/w", "Codex");
+        assert_eq!(lines.headline, "Use a.example? ⏎ Yes\\u{202e}");
+        assert_eq!((lines.title, lines.body), (None, None));
+        let notes = ["why", "“Allow for session” covers a.example"];
+        assert_eq!(lines.notes, notes);
+        // An agent's never is.
+        for call in ["tool", "input"] {
+            own.detail[call] = serde_json::Value::Null;
+            let lines = asked_lines(&own, "/w", "Codex");
+            assert_eq!(lines.headline, "Use this tool?");
+            assert_eq!(lines.title.unwrap(), "Agentloft: use a.example");
+            own.detail.as_object_mut().unwrap().remove(call);
+        }
         // Only a title.
         req.detail = json!({"tool": "Shell", "input": {}});
         let lines = asked_lines(&req, "/w", "Codex");

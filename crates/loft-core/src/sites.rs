@@ -416,6 +416,7 @@ impl Core {
                                 format!("use {name} in this project's browser")
                             },
                             "The agent sees and does there what you can.".to_owned(),
+                            Some(format!("{name} in this chat, until Aere stops")),
                             vec![
                                 DecisionKind::AllowOnce,
                                 DecisionKind::AllowSession,

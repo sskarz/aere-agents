@@ -145,6 +145,13 @@ impl Drop for SessionKey {
     }
 }
 
+/// A name in a question to the person: it may be an agent's words, and ends
+/// the quotes it stands in nowhere but at its end.
+pub(crate) fn quoted(name: &str) -> String {
+    let name = one_line(name, MAX_NAME).replace(['“', '”'], "\"");
+    format!("“{name}”")
+}
+
 fn not_an_agents(what: &str) -> ErrorBody {
     ErrorBody::new(
         ErrorCode::Forbidden,
@@ -297,7 +304,7 @@ impl Core {
                     let title = self.load_thread(thread_id)?.title;
                     self.ask(
                         agent,
-                        format!("stop the thread “{}”", one_line(&title, MAX_NAME)),
+                        format!("stop the thread {}", quoted(&title)),
                         "The agent asked to stop another thread's running turn, one it \
                          didn't start."
                             .into(),
@@ -522,11 +529,10 @@ impl Core {
                 .devices
                 .info(id)
                 .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))?;
-            let name = one_line(&phone.name, MAX_NAME);
             let answer = self
                 .ask(
                     agent,
-                    format!("use your phone “{name}”"),
+                    format!("use your phone {}", quoted(&phone.name)),
                     "The agent asked to see and use this phone, with everything that is on it. \
                  Allowed, it may until its session ends."
                         .into(),
@@ -581,14 +587,14 @@ impl Core {
         }
         let title = match &before {
             Some(before) if before.spec.name != spec.name => format!(
-                "change the automation “{}” (now “{}”)",
-                one_line(&before.spec.name, MAX_NAME),
-                one_line(&spec.name, MAX_NAME)
+                "change the automation {} (now {})",
+                quoted(&before.spec.name),
+                quoted(&spec.name)
             ),
             before => format!(
-                "{} the automation “{}”",
+                "{} the automation {}",
                 if before.is_some() { "change" } else { "create" },
-                one_line(&spec.name, MAX_NAME)
+                quoted(&spec.name)
             ),
         };
         let goes_on = match before.clone() {
@@ -680,10 +686,9 @@ impl Core {
         what: &str,
     ) -> CoreResult<()> {
         let asked = self.agents_automation(agent.thread(), id)?;
-        let name = one_line(&asked.spec.name, MAX_NAME);
         self.ask(
             agent,
-            format!("{what} the automation “{name}”"),
+            format!("{what} the automation {}", quoted(&asked.spec.name)),
             self.automation_in_words(&asked.spec, self.goes_on_in(&asked)?)?,
         )
         .await?;

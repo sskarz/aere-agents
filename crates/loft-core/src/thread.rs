@@ -31,6 +31,8 @@ pub(crate) enum ThreadCmd {
     AskAgent {
         title: String,
         reason: String,
+        /// What a yes that lasts covers, if one is among the options.
+        covers: Option<String>,
         options: Vec<DecisionKind>,
         decided: Decided,
     },
@@ -321,6 +323,13 @@ struct ThreadActor {
     dirty: HashSet<ItemId>,
 }
 
+/// "use this" as a question of its own: "Use this?".
+fn question(what: &str) -> String {
+    let mut chars = what.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars).chain(['?']).collect()
+}
+
 impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
@@ -330,8 +339,16 @@ impl ThreadActor {
                 cmd = rx.recv() => match cmd {
                     Some(ThreadCmd::Shutdown { done }) => {
                         self.agent_asked.clear();
+                        self.core.sites_turn_ended(&self.thread.id);
                         self.secret_asked.clear();
                         self.stop_session().await;
+                        // What was asked in a turn that nothing ends now.
+                        if let Err(err) = self
+                            .expire_requests()
+                            .and_then(|expired| self.core.commit(expired))
+                        {
+                            tracing::error!(?err, "failed to expire what was asked");
+                        }
                         let _ = done.send(());
                         return;
                     }
@@ -412,10 +429,11 @@ impl ThreadActor {
             ThreadCmd::AskAgent {
                 title,
                 reason,
+                covers,
                 options,
                 decided,
             } => {
-                if let Err(err) = self.ask_agent(title, reason, options, decided) {
+                if let Err(err) = self.ask_agent(title, reason, covers, options, decided) {
                     tracing::warn!(?err, "ask about an agent's action");
                 }
             }
@@ -1438,6 +1456,7 @@ impl ThreadActor {
         &mut self,
         title: String,
         reason: String,
+        covers: Option<String>,
         options: Vec<DecisionKind>,
         decided: Decided,
     ) -> CoreResult<()> {
@@ -1449,7 +1468,9 @@ impl ThreadActor {
             item_id: None,
             kind: RequestKind::ToolApproval,
             title: format!("Agentloft: {title}"),
-            detail: serde_json::json!({ "decision_reason": reason }),
+            detail: serde_json::json!({
+                "ask": question(&title), "decision_reason": reason, "covers": covers,
+            }),
             options,
             status: RequestStatus::Open,
             decision: None,
@@ -2663,6 +2684,8 @@ impl ThreadActor {
     /// waited on any more, and subagents it left working (and their steps)
     /// are closed, since nothing more will come from them.
     fn background_work_gone(&mut self) {
+        // Nor does a yes for the turn outlive who it was given to.
+        self.core.sites_turn_ended(&self.thread.id);
         let mut events = Vec::new();
         if self.turn.is_none() {
             let subagents: HashSet<&ItemId> = self.subagents.values().collect();

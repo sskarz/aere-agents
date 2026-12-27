@@ -162,7 +162,7 @@ impl Core {
         }
         let options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
         match self
-            .ask_agent_for(from, title.clone(), reason, options, |_| ())
+            .ask_agent_for(from, title.clone(), reason, None, options, |_| ())
             .await?
         {
             Some(DecisionKind::AllowOnce | DecisionKind::AllowSession) => Ok(()),
@@ -173,7 +173,8 @@ impl Core {
     }
 
     /// Put the card of [`Core::ask_agent`] up, whatever the thread's mode,
-    /// with these `options`. What the person chose; `None` if the turn
+    /// with these `options`; `covers`: what a yes that lasts is for. What the
+    /// person chose; `None` if the turn
     /// ended before they did. `note` hears the choice first, while the
     /// thread waits: what it writes down is there before the turn can end.
     pub(crate) async fn ask_agent_for(
@@ -181,6 +182,7 @@ impl Core {
         from: &ThreadId,
         title: String,
         reason: String,
+        covers: Option<String>,
         options: Vec<DecisionKind>,
         note: impl FnOnce(DecisionKind) + Send + 'static,
     ) -> CoreResult<Option<DecisionKind>> {
@@ -189,6 +191,7 @@ impl Core {
             .send(crate::thread::ThreadCmd::AskAgent {
                 title,
                 reason,
+                covers,
                 options,
                 decided: Box::new(move |decision| {
                     note(decision);
