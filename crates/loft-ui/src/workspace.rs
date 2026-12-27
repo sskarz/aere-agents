@@ -167,6 +167,8 @@ pub struct WorkspaceView {
     finding: Option<find::Find>,
     /// Dictation into a composer, while it records or is transcribed.
     dictation: Option<dictation::Dictation>,
+    /// The last chat that moved to another folder, and where it is now.
+    went: Option<(ThreadId, ThreadId)>,
     /// The dictation key (a lone modifier) is down: since when, and
     /// whether another key went down with it (a combination, not a press).
     side_press: Option<(web_time::Instant, bool)>,
@@ -449,6 +451,7 @@ impl WorkspaceView {
             composers: HashMap::new(),
             finding: None,
             dictation: None,
+            went: None,
             side_press: None,
             _side_keys: dictation::watch_side_keys(window, cx),
             typed: Default::default(),
@@ -3119,7 +3122,21 @@ impl WorkspaceView {
                 self.queue_draft_save(to, &composer, cx);
             }
         }
-        self.store.update(cx, |s, cx| s.drop_emptied(from, cx));
+        if let Some(d) = self.dictation.as_mut().filter(|d| d.thread_id == from) {
+            d.thread_id = to.clone();
+        }
+        self.went = Some((from.clone(), to.clone()));
+        self.store.update(cx, |s, cx| s.moved_over(from, to, cx));
+    }
+
+    /// Where files picked in the chat `id` belong once they are read: it may
+    /// have moved meanwhile.
+    fn place_of(&self, id: ThreadId, cx: &App) -> ThreadId {
+        let here = self.store.read(cx).selected.as_ref() == Some(&id);
+        match &self.went {
+            Some((from, to)) if *from == id && !here => to.clone(),
+            _ => id,
+        }
     }
 
     /// Messages the daemon didn't take go back where they were typed.
@@ -3713,6 +3730,7 @@ impl WorkspaceView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !result.attached.is_empty() {
+                    let thread_id = this.place_of(thread_id, cx);
                     this.add_images(&thread_id, result.attached, cx);
                 }
                 if let Some(msg) = crate::attachments::skipped_message(&result.skipped) {
@@ -3730,6 +3748,7 @@ impl WorkspaceView {
                 let result = crate::attachments::pick_images_web().await;
                 let _ = this.update(cx, |this, cx| {
                     if !result.attached.is_empty() {
+                        let thread_id = this.place_of(thread_id, cx);
                         this.add_images(&thread_id, result.attached, cx);
                     }
                     if let Some(msg) = crate::attachments::skipped_message(&result.skipped) {
@@ -4957,7 +4976,7 @@ impl WorkspaceView {
                                 px(12.),
                                 p,
                             ))
-                            .child(format!("Subagent “{title}” asks"))
+                            .child(crate::items::subagent_asks(&title))
                     }))
                     .child(crate::items::approval_card(
                         req,

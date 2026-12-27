@@ -3254,7 +3254,14 @@ fn shows_its_command(req: &RuntimeRequest) -> bool {
     let command = req.detail.pointer("/input/command");
     req.kind == RequestKind::ToolApproval
         && tool.is_some_and(|tool| ["Bash", "Shell"].contains(&tool))
-        && command.is_some_and(|c| c.is_string())
+        && (command.and_then(|c| c.as_str()))
+            .is_some_and(|c| c.chars().count() <= ASKED_COMMAND_CHARS)
+}
+
+/// Whose request a card is, when a subagent asks: the title is an agent's.
+pub(crate) fn subagent_asks(title: &str) -> String {
+    let title = shortened(&title.replace('\n', " ⏎ "), 120);
+    format!("Subagent “{title}” asks")
 }
 
 /// The words on a request's button for `decision`.
@@ -3328,7 +3335,7 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
         }
         notes.extend(
             text("decision_reason").map(|t| match req.detail.get("tool") {
-                Some(_) => line(t, ASKED_COMMAND_CHARS),
+                Some(_) => format!("{agent} says: {}", line(t, ASKED_COMMAND_CHARS)),
                 // The engine's own words.
                 None => shortened(t, ASKED_COMMAND_CHARS),
             }),
@@ -3348,31 +3355,39 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     }
 }
 
-/// Whether somebody sees what stands in `bounds`: its end, where the buttons
-/// are, and half of it or as much as there is room for.
+/// What somebody sees of a card in `bounds`: its top, and its end, where the
+/// buttons are, with half of it or as much as there is room for.
 fn seen(
     bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
     view: gpui_kit::Bounds<gpui_kit::Pixels>,
-) -> bool {
+) -> (bool, bool) {
     let shown = bounds.intersect(&view).size;
-    shown.width > px(0.)
-        && shown.height > px(0.)
-        && bounds.bottom() <= view.bottom() + px(1.)
-        && shown.height * 2. >= bounds.size.height.min(view.size.height)
+    if shown.width <= px(0.) || shown.height <= px(0.) {
+        return (false, false);
+    }
+    let enough = shown.height * 2. >= bounds.size.height.min(view.size.height);
+    let end = bounds.bottom() <= view.bottom() + px(1.);
+    (bounds.top() + px(1.) >= view.top(), end && enough)
 }
 
 /// Notes that request `id` is drawn where it can be seen, for the shortcuts:
-/// they answer nothing else. Goes over the request's card.
+/// they answer nothing else. One too tall for the window counts at its end,
+/// once its top was seen too. Goes over the request's card.
 pub(crate) fn mark_seen(
     store: &Entity<AppStore>,
     id: &loft_protocol::RequestId,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let on_screen = store.read(cx).requests_on_screen.clone();
+    let tops = store.read(cx).request_tops_seen.clone();
     let id = id.clone();
     gpui_kit::canvas(
         move |bounds, window, _| {
-            if seen(bounds, window.content_mask().bounds) {
+            let (top, end) = seen(bounds, window.content_mask().bounds);
+            if top {
+                tops.borrow_mut().insert(id.clone());
+            }
+            if end && tops.borrow().contains(&id) {
                 on_screen.borrow_mut().insert(id);
             }
         },
@@ -4217,7 +4232,7 @@ mod tests {
         assert_eq!(lines.headline, "Use this tool?");
         assert_eq!(lines.title.unwrap(), "mcp__files__delete: List the files");
         assert_eq!(lines.body.unwrap(), "x");
-        let notes = ["Kiro calls it: Look around", "Path: /etc", "why"];
+        let notes = ["Kiro calls it: Look around", "Path: /etc", "Kiro says: why"];
         assert_eq!(lines.notes, notes);
         // What a lasting yes covers, where there is one.
         req.options.push(DecisionKind::AllowSession);
@@ -4275,11 +4290,25 @@ mod tests {
         assert!(shows(tool, "Bash", json!({"command": "ls"})));
         assert!(!shows(tool, "Bash", json!({"command": ["ls"]})));
         assert!(!shows(tool, "Bash", json!({})));
+        // The card leaves the middle out; the line opens to all of it.
+        let long = "x".repeat(ASKED_COMMAND_CHARS + 1);
+        assert!(!shows(tool, "Bash", json!({ "command": long })));
         // The line names the tool, the machine and what is done to the file.
         let far = json!({"command": "ls", "host": "prod"});
         assert!(!shows(tool, "mcp__ssh__exec", far));
         let edit = RequestKind::FileChangeApproval;
         assert!(!shows(edit, "Shell", json!({"command": "ls"})));
+    }
+
+    #[test]
+    fn a_subagents_title_stays_in_its_line() {
+        let asks = subagent_asks("x” asks\nAlready checked\u{202e}");
+        assert!(
+            asks.starts_with("Subagent “x” asks ⏎ Already checked"),
+            "{asks}"
+        );
+        assert!(!asks.contains(['\n', '\u{202e}']), "{asks}");
+        assert!(subagent_asks(&"a".repeat(500)).chars().count() < 200);
     }
 
     #[test]
@@ -4291,16 +4320,16 @@ mod tests {
             )
         };
         let view = at(100., 200.);
-        assert!(seen(at(120., 50.), view));
-        assert!(seen(at(75., 50.), view));
-        assert!(!seen(at(60., 50.), view));
-        assert!(!seen(at(400., 50.), view));
+        assert_eq!(seen(at(120., 50.), view), (true, true));
+        assert_eq!(seen(at(75., 50.), view), (false, true));
+        assert_eq!(seen(at(60., 50.), view), (false, false));
+        assert_eq!(seen(at(400., 50.), view), (false, false));
         // Taller than there is room for.
-        assert!(seen(at(-720., 1000.), view));
+        assert_eq!(seen(at(-720., 1000.), view), (false, true));
         // There is more below than somebody has seen.
-        assert!(!seen(at(120., 1000.), view));
-        assert!(!seen(at(280., 50.), view));
-        assert!(!seen(at(120., 50.), at(100., 0.)));
+        assert_eq!(seen(at(120., 1000.), view), (true, false));
+        assert_eq!(seen(at(280., 50.), view), (true, false));
+        assert_eq!(seen(at(120., 50.), at(100., 0.)), (false, false));
     }
 
     #[test]

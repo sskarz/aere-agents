@@ -387,6 +387,18 @@ mod steer_tests {
     }
 
     #[test]
+    fn a_thread_left_for_another_folder_is_no_new_chat() {
+        let mut thread = blank(HarnessId::claude(), None);
+        let (none, left) = (HashSet::new(), HashSet::from([thread.id.clone()]));
+        assert!(is_blank(&thread, &none, false) && is_blank(&thread, &left, true));
+        assert!(!is_blank(&thread, &left, false) && !is_blank(&thread, &none, true));
+        thread.draft = Some("words".into());
+        assert!(!is_blank(&thread, &none, false) && !is_blank(&thread, &left, true));
+        (thread.draft, thread.started_at_ms) = (None, Some(1));
+        assert!(!is_blank(&thread, &none, false) && !is_blank(&thread, &left, true));
+    }
+
+    #[test]
     fn a_folder_gives_an_agent_no_more_than_the_chat_showed() {
         let with = |mode| blank(HarnessId::claude(), mode);
         let none = Picked::default();
@@ -763,6 +775,17 @@ impl Picked {
     }
 }
 
+/// Whether a new chat may use `t` rather than another one: nothing is in it.
+/// One that was set aside is only for a chat that moves there, and that
+/// never gets one the person may have set up.
+fn is_blank(t: &Thread, set_aside: &HashSet<ThreadId>, moving: bool) -> bool {
+    t.status != ThreadStatus::Archived
+        && t.parent.is_none()
+        && !t.is_started()
+        && t.draft_text().is_none()
+        && set_aside.contains(&t.id) == moving
+}
+
 /// How much a mode lets an agent do without asking, in order. Unset is
 /// asking.
 fn freedom(mode: Option<PermissionMode>) -> u8 {
@@ -781,6 +804,10 @@ pub struct AppStore {
     /// A chat was given another folder: what is typed in the first goes to
     /// the second, which took its place.
     pub moved: Option<(ThreadId, ThreadId)>,
+    /// Blank threads left for another folder, or made for a move that didn't
+    /// happen. Only a move uses them again: they may have settings nobody
+    /// picked for a new thread.
+    set_aside: HashSet<ThreadId>,
     runtime: crate::host::Runtime,
     paths: Paths,
     /// The SSH host whose Agentloft this window shows; `None` for this
@@ -835,6 +862,8 @@ pub struct AppStore {
     pub automations_open: bool,
     /// The requests whose card was drawn in view in the last frame.
     pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
+    /// The requests whose card was in view with its top at some time.
+    pub request_tops_seen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -965,8 +994,10 @@ impl AppStore {
             default_harness: HarnessId::claude(),
             picked: HashMap::new(),
             moved: None,
+            set_aside: HashSet::new(),
             automations_open: false,
             requests_on_screen: Default::default(),
+            request_tops_seen: Default::default(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -1411,6 +1442,19 @@ impl AppStore {
                     if installed && !store.disabled_agents.contains(harness.as_str()) {
                         store.ensure_models(harness, cx);
                     }
+                    cx.notify();
+                } else if let Err(err) = result
+                    && !store.harness_status.contains_key(&harness)
+                {
+                    let status = loft_protocol::HarnessStatus {
+                        installed: false,
+                        path: None,
+                        version: None,
+                        error: Some(err.message),
+                        update: None,
+                        auth: None,
+                    };
+                    store.harness_status.insert(harness.clone(), status);
                     cx.notify();
                 }
             });
@@ -2087,7 +2131,9 @@ impl AppStore {
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
         // Somewhere else than where it was going: it stays where it is.
-        self.moved.take_if(|(_, to)| *to != id);
+        if let Some((_, to)) = self.moved.take_if(|(_, to)| *to != id) {
+            self.set_aside.insert(to);
+        }
         self.automations_open = false;
         self.inbox_open = false;
         self.board_open = false;
@@ -2666,22 +2712,20 @@ impl AppStore {
             .filter(|p| self.is_chats(p))
             .map(|p| p.id.clone())
             .collect();
+        // What was begun elsewhere never goes into one that may be set up by
+        // the person, and a new one is never one that was left.
+        let from = from.filter(|from| self.is_unstarted(from));
         let blank = self
             .workspace
             .threads
             .iter()
-            .find(|t| {
-                chats.contains(&t.project_id)
-                    && t.status != ThreadStatus::Archived
-                    && !t.is_started()
-                    && t.draft_text().is_none()
-            })
-            .map(|t| t.id.clone());
-        // For what was begun elsewhere, a fresh one: this may have its own
-        // settings, or something in it.
-        let from = from.filter(|from| self.is_unstarted(from));
-        if let Some(id) = blank.filter(|_| from.is_none()) {
-            self.select_thread(id, cx);
+            .find(|t| chats.contains(&t.project_id) && is_blank(t, &self.set_aside, from.is_some()))
+            .cloned();
+        if let Some(blank) = blank {
+            match from {
+                Some(from) => self.take_over(from, blank, false, cx),
+                None => self.select_thread(blank.id, cx),
+            }
             return;
         }
         let revision = self.selection_revision;
@@ -2695,10 +2739,12 @@ impl AppStore {
                 if let Response::Thread { thread } = resp
                     && store.selection_revision == revision
                 {
-                    store.next_in_new_pane = new_pane;
                     match from {
-                        Some(from) => store.take_over(from, thread, cx),
-                        None => store.select_thread(thread.id, cx),
+                        Some(from) => store.take_over(from, thread, new_pane, cx),
+                        None => {
+                            store.next_in_new_pane = new_pane;
+                            store.select_thread(thread.id, cx);
+                        }
                     }
                 }
             },
@@ -2715,23 +2761,20 @@ impl AppStore {
         from: Option<ThreadId>,
         cx: &mut Context<Self>,
     ) {
+        // What was begun elsewhere never goes into one that may be set up by
+        // the person, and a new one is never one that was left.
+        let from = from.filter(|from| self.is_unstarted(from));
         let blank = self
             .workspace
             .threads
             .iter()
-            .find(|t| {
-                t.project_id == project_id
-                    && t.status != ThreadStatus::Archived
-                    && t.parent.is_none()
-                    && !t.is_started()
-                    && t.draft_text().is_none()
-            })
-            .map(|t| t.id.clone());
-        // For what was begun elsewhere, a fresh one: this may have its own
-        // settings, or something in it.
-        let from = from.filter(|from| self.is_unstarted(from));
-        if let Some(id) = blank.filter(|_| from.is_none()) {
-            self.select_thread(id, cx);
+            .find(|t| t.project_id == project_id && is_blank(t, &self.set_aside, from.is_some()))
+            .cloned();
+        if let Some(blank) = blank {
+            match from {
+                Some(from) => self.take_over(from, blank, false, cx),
+                None => self.select_thread(blank.id, cx),
+            }
             return;
         }
         let revision = self.selection_revision;
@@ -2747,10 +2790,12 @@ impl AppStore {
                 if let Response::Thread { thread } = resp
                     && store.selection_revision == revision
                 {
-                    store.next_in_new_pane = new_pane;
                     match from {
-                        Some(from) => store.take_over(from, thread, cx),
-                        None => store.select_thread(thread.id, cx),
+                        Some(from) => store.take_over(from, thread, new_pane, cx),
+                        None => {
+                            store.next_in_new_pane = new_pane;
+                            store.select_thread(thread.id, cx);
+                        }
                     }
                 }
             },
@@ -2761,9 +2806,9 @@ impl AppStore {
         self.workspace.thread(id).is_some_and(|t| !t.is_started())
     }
 
-    /// The fresh thread `to` is for what was begun in the chat `from`. It
+    /// The blank thread `to` is for what was begun in the chat `from`. It
     /// shows once it is set up the same; if that fails, all stays as it was.
-    fn take_over(&mut self, from: ThreadId, to: Thread, cx: &mut Context<Self>) {
+    fn take_over(&mut self, from: ThreadId, to: Thread, new_pane: bool, cx: &mut Context<Self>) {
         let Some(old) = self.workspace.thread(&from) else {
             return;
         };
@@ -2772,16 +2817,38 @@ impl AppStore {
             None => Picked::default().steps(old, &to),
         };
         let revision = self.selection_revision;
+        self.set_aside.insert(to.id.clone());
         self.one_by_one(steps.into_iter(), cx, move |store, cx| {
             if store.selection_revision != revision || !store.is_unstarted(&from) {
                 return;
             }
-            if let Some(picked) = store.picked.remove(&from) {
-                store.picked.insert(to.id.clone(), picked);
-            }
+            store.set_aside.remove(&to.id);
+            store.next_in_new_pane = new_pane;
             store.moved = Some((from, to.id.clone()));
             store.select_thread(to.id, cx);
         });
+    }
+
+    /// What was begun in `from` is in `to` now.
+    pub fn moved_over(&mut self, from: ThreadId, to: &ThreadId, cx: &mut Context<Self>) {
+        if let Some(picked) = self.picked.remove(&from) {
+            self.picked.insert(to.clone(), picked);
+        }
+        let thread = self.workspace.thread(&from);
+        if thread.is_some_and(|t| t.draft_text().is_some()) {
+            self.set_draft(from.clone(), String::new(), cx);
+        }
+        self.set_aside.insert(from);
+        cx.notify();
+    }
+
+    /// Whether `thread` is a blank one that nobody is in: left for another
+    /// folder, or never reached.
+    pub fn is_left(&self, thread: &Thread) -> bool {
+        self.set_aside.contains(&thread.id)
+            && self.selected.as_ref() != Some(&thread.id)
+            && !thread.is_started()
+            && thread.draft_text().is_none()
     }
 
     /// Each once the one before is done; `then`, if none failed.
@@ -2797,18 +2864,6 @@ impl AppStore {
                 store.one_by_one(steps, cx, then)
             }),
         }
-    }
-
-    /// The chat `id` was emptied into another one: it goes, without a word.
-    pub fn drop_emptied(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        let body = Request::DeleteThread {
-            thread_id: id.clone(),
-        };
-        self.request_result(body, cx, move |store, result, cx| {
-            if result.is_ok() {
-                store.forget_thread(&id, cx);
-            }
-        });
     }
 
     /// Remember a choice made in a chat that hasn't begun.
@@ -2837,7 +2892,8 @@ impl AppStore {
         if !started {
             self.default_harness = harness.clone();
         }
-        let now = self.workspace.thread(&thread_id).map(|t| &t.harness);
+        let picked = self.picked.get(&thread_id).and_then(|p| p.harness.as_ref());
+        let now = picked.or_else(|| self.workspace.thread(&thread_id).map(|t| &t.harness));
         if now != Some(&harness) {
             self.pick(&thread_id, |p| p.switch_agent(harness.clone()));
         }
