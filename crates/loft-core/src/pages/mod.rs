@@ -1,9 +1,12 @@
+// Changed for Aere Agents.
 //! The daemon's own browser (ADR-0017): pages it loads in a headless Chrome
 //! on this machine and streams to whoever is looking.
 //!
-//! - One browser process, started with the first page and stopped a while
-//!   after the last one closes. It has a profile of its own under the
-//!   Agentloft home, and is driven over a private pipe ([`cdp`]).
+//! - One browser process for each project whose pages are open, started with
+//!   the first one and stopped a while after the last one closes. It has a
+//!   profile of its own under the Agentloft home, so what one project's
+//!   pages are signed in to no other's are, and is driven over a private
+//!   pipe ([`cdp`]).
 //! - One page per thread. While someone watches, Chrome's screencast sends
 //!   JPEG pictures of it; the newest is kept and announced on the bus, and
 //!   each viewer takes it when it is ready for one. Nobody watching, no
@@ -17,6 +20,7 @@ mod capture;
 mod cdp;
 mod chrome;
 mod demonstrate;
+mod holds;
 mod keys;
 mod origins;
 mod sound;
@@ -31,7 +35,7 @@ mod input;
 mod interact;
 mod uploads;
 
-pub use agents::{HandoffOutcome, Handover, normalize_origins, valid_name};
+pub use agents::{HandoffOutcome, Handover, normalize_origins, seen_url, valid_name};
 pub use automation::{AGENT_PAGE_SIZE, DriveOptions, is_file_url};
 pub use views::{StateKeeper, ViewRequest};
 
@@ -48,8 +52,8 @@ use loft_protocol::{
     PageNav, ThreadId,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -91,6 +95,11 @@ impl Pictures {
 const HERE_QUALITY: u32 = 85;
 /// A page that has held still this long gets one sharp picture.
 const STILL_AFTER: Duration = Duration::from_millis(250);
+/// How often, and after how long, deleting a profile is tried again.
+const PROFILE_TRIES: u32 = 50;
+/// How long a browser that was asked to close may take.
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+const PROFILE_AGAIN: Duration = Duration::from_millis(100);
 /// How often a watched page's title is looked at: Chrome announces a title
 /// around navigations, not when a page changes it.
 const TITLE_EVERY: Duration = Duration::from_millis(1500);
@@ -142,7 +151,8 @@ pub struct Pages {
     /// Held while a browser starts or a page opens, so neither happens
     /// twice at once.
     opening: tokio::sync::Mutex<()>,
-    browser: Mutex<Option<Arc<Browser>>>,
+    /// By the folder of its profile.
+    browsers: Mutex<HashMap<PathBuf, Arc<Browser>>>,
 }
 
 struct Browser {
@@ -151,8 +161,20 @@ struct Browser {
     pages: Mutex<HashMap<PageId, Arc<Page>>>,
     /// DevTools session → page.
     sessions: Mutex<HashMap<String, PageId>>,
-    /// Windows a page opened, until their address is known: target → opener.
-    popups: Mutex<HashMap<String, PageId>>,
+    /// Windows a page opened, until their address is known, by target.
+    popups: Mutex<HashMap<String, holds::Popup>>,
+    /// Every tab and window the browser has, by target: one that is neither
+    /// a page here nor a page's popup is nobody's (`holds.rs`).
+    windows: Mutex<HashSet<String>>,
+    /// Windows pages opened that are being closed (`holds.rs`).
+    closing: Mutex<HashSet<String>>,
+    /// Where tabs were sent and aren't yet: target → site (`holds.rs`).
+    headings: Mutex<HashMap<String, holds::Heading>>,
+    /// Documents that wait for the person's answer, by target.
+    waiting: Mutex<HashMap<String, holds::Waiting>>,
+    /// Every window that was closed here.
+    #[cfg(test)]
+    closed: Mutex<HashSet<String>>,
     dead: AtomicBool,
     /// When the last page closed (for the idle stop).
     emptied: Mutex<Instant>,
@@ -176,6 +198,8 @@ struct Browser {
     /// Held while an agent's paste uses the browser's clipboard (its own,
     /// not this computer's): one paste at a time (`input.rs`).
     clipboard: tokio::sync::Mutex<()>,
+    /// Whose text is on it.
+    copied: Mutex<holds::Clipboard>,
 }
 
 struct Page {
@@ -258,6 +282,10 @@ struct State {
     pointer_at: Option<(f32, f32)>,
     /// Whether that is being looked up now.
     pointer_checking: bool,
+    /// Something changed since its history was last asked for, and whether
+    /// a task is asking (`catch_up`).
+    behind: bool,
+    catching_up: bool,
 }
 
 impl State {
@@ -408,16 +436,99 @@ fn check_url(url: &str) -> Result<String, ErrorBody> {
 }
 
 impl Pages {
-    fn current(&self) -> Option<Arc<Browser>> {
-        lock(&self.browser)
-            .clone()
+    /// The browsers that run now.
+    fn running(&self) -> Vec<Arc<Browser>> {
+        lock(&self.browsers)
+            .values()
             .filter(|b| !b.dead.load(Ordering::Relaxed))
+            .cloned()
+            .collect()
+    }
+
+    /// The browser the thread's tabs are in, if it has any.
+    fn of_thread(&self, thread: &ThreadId) -> Option<Arc<Browser>> {
+        self.running()
+            .into_iter()
+            .find(|b| b.current_tab(thread).is_some())
     }
 
     fn page(&self, id: &PageId) -> Result<(Arc<Browser>, Arc<Page>), ErrorBody> {
-        let browser = self.current().ok_or_else(gone)?;
-        let page = lock(&browser.pages).get(id).cloned().ok_or_else(gone)?;
-        Ok((browser, page))
+        self.running()
+            .into_iter()
+            .find_map(|browser| {
+                let page = lock(&browser.pages).get(id).cloned()?;
+                Some((browser, page))
+            })
+            .ok_or_else(gone)
+    }
+
+    /// The browser with this profile, started if it doesn't run. With
+    /// `opening` held.
+    async fn browser(
+        &self,
+        executable: Option<&str>,
+        profile: &Path,
+        bus: broadcast::Sender<BusMsg>,
+    ) -> Result<Arc<Browser>, ErrorBody> {
+        let running = {
+            let mut browsers = lock(&self.browsers);
+            browsers.retain(|_, b| !b.dead.load(Ordering::Relaxed));
+            browsers.get(profile).cloned()
+        };
+        if let Some(browser) = running {
+            return Ok(browser);
+        }
+        // Each is a program of its own: one kept only in case its project
+        // opens another page soon makes room.
+        for idle in self.running() {
+            if lock(&idle.pages).is_empty() {
+                idle.close(CLOSE_TIMEOUT).await;
+                idle.stop("The browser was idle.");
+            }
+        }
+        let browser = Browser::start(executable, profile, bus).await?;
+        lock(&self.browsers).insert(profile.to_owned(), browser.clone());
+        Ok(browser)
+    }
+
+    /// How many tabs are open, whichever project's.
+    fn open_tabs(&self) -> usize {
+        let count = |browser: &Arc<Browser>| {
+            let pages = lock(&browser.pages);
+            pages.values().filter(|p| p.view.is_none()).count()
+        };
+        self.running().iter().map(count).sum()
+    }
+
+    /// An agent of `thread` may use less than before.
+    pub(crate) fn end_captures(&self, thread: &ThreadId, gate: &dyn crate::sites::Gate) {
+        if let Some(browser) = self.of_thread(thread) {
+            browser.end_captures(thread, gate);
+        }
+    }
+
+    /// Stop the browser with this profile, and delete all it kept.
+    pub async fn remove_profile(&self, profile: &Path) {
+        let _one_at_a_time = self.opening.lock().await;
+        let browser = lock(&self.browsers).remove(profile);
+        if let Some(browser) = browser {
+            browser.cdp.kill_and_wait().await;
+            browser.stop("The project was removed.");
+        }
+        // The browser's helpers end a moment after it, and may write there
+        // until then.
+        for tries_left in (0..PROFILE_TRIES).rev() {
+            match tokio::fs::remove_dir_all(profile).await {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    if tries_left == 0 {
+                        tracing::warn!(%err, "couldn't delete a removed project's browser profile");
+                    }
+                }
+                _ if !profile.exists() => return,
+                _ => {}
+            }
+            tokio::time::sleep(PROFILE_AGAIN).await;
+        }
     }
 
     /// One of the thread's tabs (see [`Which`]), opening it (and the
@@ -445,14 +556,7 @@ impl Pages {
         };
         let start = url.as_deref().map(check_url).transpose()?;
         let _one_at_a_time = self.opening.lock().await;
-        let browser = match self.current() {
-            Some(browser) => browser,
-            None => {
-                let browser = Browser::start(executable, profile, bus).await?;
-                *lock(&self.browser) = Some(browser.clone());
-                browser
-            }
-        };
+        let browser = self.browser(executable, profile, bus).await?;
         let existing = match which {
             Which::Tab(id) => browser.tab(&thread, &id),
             Which::Current => browser.current_tab(&thread),
@@ -465,11 +569,7 @@ impl Pages {
             }
             return Ok(lock(&page.state).info.clone());
         }
-        let tabs = lock(&browser.pages)
-            .values()
-            .filter(|p| p.view.is_none())
-            .count();
-        if tabs >= MAX_PAGES {
+        if self.open_tabs() >= MAX_PAGES {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "Too many browser tabs are open. Close one first.",
@@ -499,19 +599,8 @@ impl Pages {
         let url = automation::check_file_url(file_url)?;
         let (width, height, scale) = fit(width, height, scale);
         let _one_at_a_time = self.opening.lock().await;
-        let browser = match self.current() {
-            Some(browser) => browser,
-            None => {
-                let browser = Browser::start(executable, profile, bus).await?;
-                *lock(&self.browser) = Some(browser.clone());
-                browser
-            }
-        };
-        let pages = lock(&browser.pages)
-            .values()
-            .filter(|p| p.view.is_none())
-            .count();
-        if pages >= MAX_PAGES {
+        let browser = self.browser(executable, profile, bus).await?;
+        if self.open_tabs() >= MAX_PAGES {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "Too many browser tabs are open. Close one first.",
@@ -531,7 +620,10 @@ impl Pages {
     /// Queue what a viewer did. Never waits: the page's own task replays
     /// input in order.
     pub fn input(&self, id: &PageId, input: PageInput) -> Result<(), ErrorBody> {
-        let (_, page) = self.page(id)?;
+        let (browser, page) = self.page(id)?;
+        if acts(&input) {
+            browser.used_by_person(&page);
+        }
         page.input.send(input).map_err(|_| gone())
     }
 
@@ -579,7 +671,7 @@ impl Pages {
 
     /// The thread's browser tabs, oldest first.
     pub fn tabs(&self, thread: &ThreadId) -> Vec<PageInfo> {
-        self.current()
+        self.of_thread(thread)
             .map(|browser| browser.tabs_of(thread))
             .unwrap_or_default()
     }
@@ -673,21 +765,45 @@ impl Pages {
         browser.watching(&page, joined).await;
     }
 
-    /// Stop the browser (the daemon is going down). It is asked to close
-    /// first, so its profile is left tidy, and killed if it doesn't.
+    /// Stop the browsers (the daemon is going down). They are asked to close
+    /// first, so their profiles are left tidy, and killed if they don't.
     pub async fn shutdown(&self) {
-        let Some(browser) = lock(&self.browser).take() else {
-            return;
-        };
-        if !browser.dead.load(Ordering::Relaxed) {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(1500),
-                browser.cdp.send("Browser.close", json!({}), None),
-            )
-            .await;
+        let browsers = std::mem::take(&mut *lock(&self.browsers));
+        let asked = Instant::now();
+        for browser in browsers.values() {
+            if !browser.dead.load(Ordering::Relaxed) {
+                browser
+                    .close(CLOSE_TIMEOUT.saturating_sub(asked.elapsed()))
+                    .await;
+            }
         }
-        browser.stop("Agentloft stopped.");
+        for browser in browsers.values() {
+            browser.stop("Agentloft stopped.");
+        }
     }
+}
+
+/// Whether a viewer's input does something in the page (moving over it or
+/// scrolling it doesn't).
+fn acts(input: &PageInput) -> bool {
+    match input {
+        PageInput::Mouse { action, .. } => *action != PageMouse::Move,
+        PageInput::Wheel { .. } => false,
+        _ => true,
+    }
+}
+
+/// A folder's name for `id`, whatever is in it: two ids never share one,
+/// also where the disk doesn't tell capital letters apart.
+pub fn folder_name(id: &str) -> String {
+    let mut name = String::with_capacity(id.len());
+    for byte in id.bytes() {
+        match byte {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' => name.push(char::from(byte)),
+            other => name.push_str(&format!("_{other:02x}")),
+        }
+    }
+    name
 }
 
 /// Which of a thread's tabs [`Pages::open`] opens.
@@ -762,13 +878,16 @@ impl Browser {
     ) -> Result<Arc<Self>, ErrorBody> {
         let exe = chrome::find(executable)
             .map_err(|reason| ErrorBody::new(ErrorCode::Unsupported, reason))?;
-        std::fs::create_dir_all(profile).map_err(|e| internal(format!("browser profile: {e}")))?;
+        // Set up before the browser reads it; without it there is no browser.
+        let not_ready = |e: std::io::Error| internal(format!("browser profile: {e}"));
+        std::fs::create_dir_all(profile).map_err(not_ready)?;
         #[cfg(unix)]
         {
             // Cookies and logins live here: the user's eyes only.
             use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700));
         }
+        chrome::prepare(profile).map_err(not_ready)?;
         let (cdp, events, sound) = Self::launch(&exe, profile).await?;
         let browser = Arc::new(Self {
             cdp,
@@ -776,6 +895,12 @@ impl Browser {
             pages: Mutex::default(),
             sessions: Mutex::default(),
             popups: Mutex::default(),
+            windows: Mutex::default(),
+            closing: Mutex::default(),
+            headings: Mutex::default(),
+            waiting: Mutex::default(),
+            #[cfg(test)]
+            closed: Mutex::default(),
             dead: AtomicBool::new(false),
             emptied: Mutex::new(Instant::now()),
             view_context: Mutex::default(),
@@ -786,21 +911,20 @@ impl Browser {
             captures: capture::Captures::default(),
             sound,
             clipboard: tokio::sync::Mutex::new(()),
+            copied: Mutex::default(),
         });
         tokio::spawn(browser.clone().run(events));
-        // Hear about titles, and about windows pages open.
-        browser
-            .cdp
-            .send(
-                "Target.setDiscoverTargets",
-                json!({ "discover": true }),
-                None,
-            )
-            .await
-            .map_err(|e| {
+        // Hear about titles, and about windows pages open; and nothing loads
+        // unasked (`holds.rs`), or there is no browser.
+        for (method, params) in [
+            ("Target.setDiscoverTargets", json!({ "discover": true })),
+            ("Fetch.enable", holds::patterns()),
+        ] {
+            browser.cdp.send(method, params, None).await.map_err(|e| {
                 browser.stop("The browser didn't start.");
                 internal(format!("the browser didn't start: {e}"))
             })?;
+        }
         // Nothing lands on this machine's disk because a page said so.
         let _ = browser
             .cdp
@@ -856,6 +980,12 @@ impl Browser {
         }
     }
 
+    /// Ask it to close, which writes down what its sites have stored.
+    async fn close(&self, longest: Duration) {
+        let closing = self.cdp.send("Browser.close", json!({}), None);
+        let _ = tokio::time::timeout(longest, closing).await;
+    }
+
     /// Kill the process and tell every viewer.
     fn stop(&self, reason: &str) {
         if self.dead.swap(true, Ordering::Relaxed) {
@@ -864,6 +994,11 @@ impl Browser {
         self.cdp.kill();
         lock(&self.sessions).clear();
         lock(&self.popups).clear();
+        lock(&self.closing).clear();
+        lock(&self.headings).clear();
+        for (_, waiting) in lock(&self.waiting).drain() {
+            waiting.abort();
+        }
         lock(&self.current).clear();
         let mut threads = std::collections::HashSet::new();
         let pages: Vec<(PageId, Arc<Page>)> = lock(&self.pages).drain().collect();
@@ -891,6 +1026,13 @@ impl Browser {
         };
         // Its own session, and a view's frames' (`views::on_view_frame`).
         lock(&self.sessions).retain(|_, of| of != id);
+        self.gone(&page.target);
+        // Its page can't send the windows it opened anywhere now; one that
+        // isn't a tab yet still counts as its (`agents::adopt_popup`).
+        let opening = lock(&self.popups).values().any(|p| p.opener == *id);
+        if !opening && let Some(driver) = self.drivers.get(id) {
+            driver.tab.hold.is_agents(false);
+        }
         self.captures.forget_frames(id);
         // An agent waiting for a person there hears it closed.
         self.end_handover(&page, HandoffOutcome::Closed);
@@ -1100,6 +1242,8 @@ impl Browser {
                 cast: Pictures::Sent,
                 pointer_at: None,
                 pointer_checking: false,
+                behind: false,
+                catching_up: false,
             }),
             preview,
             view: None,
@@ -1157,13 +1301,16 @@ impl Browser {
                     s,
                 )
                 .await?;
-            if let Some(url) = start.filter(|u| u != "about:blank") {
-                if preview {
-                    self.allow_file(&page, &url).await?;
+            if preview {
+                if let Some(url) = &start {
+                    self.allow_file(&page, url).await?;
                 }
-                self.cdp
-                    .send("Page.navigate", json!({ "url": url }), s)
-                    .await?;
+            } else {
+                self.watch_documents(&page).await?;
+            }
+            if let Some(url) = start.filter(|u| u != "about:blank") {
+                let to = json!({ "url": url });
+                self.cdp.send_promptly("Page.navigate", to, s).await?;
             }
             Ok::<(), String>(())
         };
@@ -1204,7 +1351,24 @@ impl Browser {
         Ok(info)
     }
 
+    /// The person did something in the tab: what it loads now is theirs.
+    fn used_by_person(&self, page: &Page) {
+        self.drivers.of(self, &page.id).tab.hold.used_by_person();
+        lock(&self.copied).used_by_person();
+    }
+
+    /// Send the tab to an address the person gave.
+    async fn go_for_person(&self, page: &Page, url: &str) -> Result<Value, String> {
+        let driver = self.drivers.of(self, &page.id);
+        driver.tab.hold.sent_by_person(Some(url));
+        let (to, s) = (json!({ "url": url }), Some(page.session.as_str()));
+        let reply = self.cdp.send_promptly("Page.navigate", to, s).await;
+        driver.tab.hold.sent_by_person(None);
+        reply
+    }
+
     async fn navigate(self: &Arc<Self>, page: &Arc<Page>, nav: PageNav) -> Result<(), ErrorBody> {
+        self.used_by_person(page);
         let s = Some(page.session.as_str());
         let turn = {
             let mut state = lock(&page.state);
@@ -1220,9 +1384,7 @@ impl Browser {
             }
             PageNav::Url { url } => {
                 let url = check_url(&url)?;
-                self.cdp
-                    .send("Page.navigate", json!({ "url": url }), s)
-                    .await
+                self.go_for_person(page, &url).await
             }
             PageNav::Reload => self.cdp.send("Page.reload", json!({}), s).await,
             PageNav::HardReload => {
@@ -1268,10 +1430,7 @@ impl Browser {
     async fn preview(self: Arc<Self>, page: Arc<Page>, url: String, turn: u64) {
         let began = Instant::now();
         loop {
-            let reply = self
-                .cdp
-                .send("Page.navigate", json!({ "url": url }), Some(&page.session))
-                .await;
+            let reply = self.go_for_person(&page, &url).await;
             let refused = reply.as_ref().is_ok_and(|r| {
                 r["errorText"].as_str().is_some_and(|e| {
                     e.contains("CONNECTION_REFUSED")
@@ -1541,6 +1700,9 @@ impl Browser {
     }
 
     async fn on_browser_event(self: &Arc<Self>, event: Event) {
+        if event.method == "Fetch.requestPaused" {
+            return self.on_held(&event.params);
+        }
         let info = &event.params["targetInfo"];
         let target = info["targetId"]
             .as_str()
@@ -1568,14 +1730,23 @@ impl Browser {
                 if info["type"] != "page" {
                     return;
                 }
+                lock(&self.windows).insert(target.clone());
                 let known = lock(&self.popups).get(&target).cloned();
                 let opener = match info["openerId"].as_str().and_then(by_target) {
                     Some(opener) => Some(opener),
                     None => known
                         .as_ref()
-                        .and_then(|id| lock(&self.pages).get(id).cloned()),
+                        .and_then(|popup| lock(&self.pages).get(&popup.opener).cloned()),
                 };
                 let Some(opener) = opener else {
+                    // Nobody's, so nobody could be asked where it goes: its
+                    // opener is gone, or the browser doesn't say who it is
+                    // (a link opened with a key held). The tabs made here
+                    // start out empty, and are pages a moment later.
+                    let empty = matches!(info["url"].as_str(), None | Some("" | "about:blank"));
+                    if known.is_none() && (info["openerId"].is_string() || !empty) {
+                        self.close_window(target);
+                    }
                     return;
                 };
                 // A window a tab's page opened (a popup, a `target=_blank`
@@ -1589,19 +1760,19 @@ impl Browser {
                         .filter(|p| p.view.is_none())
                         .count();
                     if tabs >= MAX_PAGES {
-                        let _ = self
-                            .cdp
-                            .send("Target.closeTarget", json!({ "targetId": target }), None)
-                            .await;
+                        self.close_window(target);
                         return;
                     }
-                    lock(&self.popups).insert(target.clone(), opener.id.clone());
-                    tokio::spawn(self.clone().adopt_popup(target, opener));
+                    let driver = self.drivers.of(self, &opener.id);
+                    let popup = holds::Popup::new(opener.id.clone(), Some(driver.clone()));
+                    lock(&self.popups).insert(target.clone(), popup);
+                    tokio::spawn(self.clone().adopt_popup(target, opener, driver));
                     return;
                 }
                 // A view's: it has no tab here, so the link opens for the
                 // viewer once its address is known.
-                lock(&self.popups).insert(target.clone(), opener.id.clone());
+                let popup = holds::Popup::new(opener.id.clone(), None);
+                lock(&self.popups).insert(target.clone(), popup);
                 let url = info["url"].as_str().unwrap_or_default();
                 if check_url(url).is_ok() && url != "about:blank" {
                     lock(&self.popups).remove(&target);
@@ -1620,14 +1791,24 @@ impl Browser {
                 }
             }
             "Target.targetDestroyed" | "Target.targetCrashed" => {
+                let crashed = event.method.ends_with("Crashed");
+                let was_window = lock(&self.windows).contains(&target);
                 lock(&self.popups).remove(&target);
-                if let Some(page) = by_target(&target) {
-                    let reason = if event.method.ends_with("Crashed") {
+                self.gone(&target);
+                let page = by_target(&target);
+                let shown = page.is_some();
+                if let Some(page) = page {
+                    let reason = if crashed {
                         "The page crashed."
                     } else {
                         "The tab was closed."
                     };
                     self.forget(&page.id, reason);
+                }
+                // A crashed page is still there, and whoever opened it can
+                // send it on.
+                if crashed && (was_window || shown) {
+                    self.close_window(target);
                 }
             }
             _ => {}
@@ -1641,7 +1822,6 @@ impl Browser {
         self.observe_for_agents(&page, &event);
         self.observe_for_capture(&page, &event);
         let params = &event.params;
-        let session = Some(page.session.as_str());
         let changed = match event.method.as_str() {
             "Page.screencastFrame" => {
                 self.on_picture(&page, params);
@@ -1661,7 +1841,11 @@ impl Browser {
                     let mut state = lock(&page.state);
                     state.main_frame = frame["id"].as_str().map(str::to_owned);
                     state.info.url = shown_url(&url);
+                    if let Some(handoff) = &mut state.info.agent.handoff {
+                        handoff.origin = agents::origin_of(&url);
+                    }
                 }
+                self.arrived(&page, &url);
                 if page.is_tab() {
                     // Tabs and handoff (C): a person showing the agent
                     // something; where an agent may send the tab.
@@ -1691,11 +1875,12 @@ impl Browser {
             "Page.javascriptDialogOpening" => {
                 // Held for an agent driving the page, else answered for it
                 // (`dialogs.rs`).
-                self.on_dialog(&page, params).await;
+                self.on_dialog(&page, params);
                 false
             }
             "Inspector.targetCrashed" => {
                 self.forget(&page.id, "The page crashed.");
+                self.close_window(page.target.clone());
                 return;
             }
             _ => false,
@@ -1703,28 +1888,57 @@ impl Browser {
         if !changed {
             return;
         }
-        // Where back and forward lead now.
-        if let Ok(history) = self
-            .cdp
-            .send("Page.getNavigationHistory", json!({}), session)
-            .await
-        {
-            let current = history["currentIndex"].as_u64().unwrap_or(0);
-            let entries = history["entries"].as_array().map_or(0, Vec::len) as u64;
-            let mut state = lock(&page.state);
-            state.info.can_go_back = current > first_real_entry(&history);
-            state.info.can_go_forward = current + 1 < entries;
-        }
-        let _ = self.bus.send(BusMsg::PageState {
-            id: page.id.clone(),
-        });
+        self.catch_up(&page);
         if event.method == "Page.frameStoppedLoading" {
-            self.refresh_title(&page).await;
-            // A page held by a dialog runs no script until it is answered.
-            if !self.dialog_held(&page.id) {
-                self.check_fields(&page).await;
+            let (browser, page) = (self.clone(), page);
+            tokio::spawn(async move {
+                browser.refresh_title(&page).await;
+                // A page held by a dialog runs no script until it is
+                // answered.
+                if !browser.dialog_held(&page.id) {
+                    browser.check_fields(&page).await;
+                }
+            });
+        }
+    }
+
+    /// Look where back and forward lead now, and tell the page's viewers
+    /// what it shows. On a task of its own: a page that is slow to answer
+    /// may not hold up what the browser says of the others.
+    fn catch_up(self: &Arc<Self>, page: &Arc<Page>) {
+        {
+            let mut state = lock(&page.state);
+            state.behind = true;
+            if std::mem::replace(&mut state.catching_up, true) {
+                return;
             }
         }
+        let (browser, page) = (self.clone(), page.clone());
+        tokio::spawn(async move {
+            loop {
+                {
+                    let mut state = lock(&page.state);
+                    if !std::mem::take(&mut state.behind) {
+                        state.catching_up = false;
+                        return;
+                    }
+                }
+                let history = browser
+                    .cdp
+                    .send("Page.getNavigationHistory", json!({}), Some(&page.session))
+                    .await;
+                if let Ok(history) = history {
+                    let current = history["currentIndex"].as_u64().unwrap_or(0);
+                    let entries = history["entries"].as_array().map_or(0, Vec::len) as u64;
+                    let mut state = lock(&page.state);
+                    state.info.can_go_back = current > first_real_entry(&history);
+                    state.info.can_go_forward = current + 1 < entries;
+                }
+                let _ = browser.bus.send(BusMsg::PageState {
+                    id: page.id.clone(),
+                });
+            }
+        });
     }
 
     fn set_title(&self, page: &Page, title: &str) {
@@ -2133,6 +2347,18 @@ mod tests {
     use super::*;
     use loft_protocol::page_modifiers::{META, SHIFT};
 
+    #[test]
+    fn no_two_ids_share_a_folder() {
+        assert_eq!(folder_name("prj-01ab"), "prj-01ab");
+        let ids = ["a", "A", "_41", "a/b", "a_2fb", "..", "", "ä", "a\\b"];
+        let names: HashSet<_> = ids.iter().map(|id| folder_name(id)).collect();
+        assert_eq!(names.len(), ids.len());
+        for name in names {
+            let plain = |c: char| matches!(c, 'a'..='z' | '0'..='9' | '-' | '_');
+            assert!(name.chars().all(plain), "{name}");
+        }
+    }
+
     /// The whole path against a real browser: a page opens, is pictured,
     /// and takes input. Needs Chrome (or Chromium, Edge, Brave) installed:
     /// `cargo test -p loft-core pages::tests::live -- --ignored`.
@@ -2183,7 +2409,7 @@ mod tests {
                 300,
                 1.0,
                 None,
-                dir.path(),
+                &dir.path().join("profile"),
                 broadcast::channel(1).0,
             )
             .await
@@ -2373,7 +2599,7 @@ mod tests {
         let first = open(Which::Current).await;
         let second = open(Which::New).await;
         assert!(
-            pages.current().unwrap().sound.is_some(),
+            pages.running()[0].sound.is_some(),
             "the sound extension loaded"
         );
         let muted = |id: &PageId| {
@@ -2756,6 +2982,8 @@ mod tests {
             cast: Pictures::Sent,
             pointer_at: None,
             pointer_checking: false,
+            behind: false,
+            catching_up: false,
         }
     }
 

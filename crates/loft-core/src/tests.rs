@@ -3783,6 +3783,173 @@ async fn an_agents_ask_waits_for_the_person() {
     assert_eq!(stopped.unwrap_err().code, ErrorCode::Forbidden);
 }
 
+/// An agent's browser asks about a site once, and the answer holds for as
+/// long as the card said.
+#[tokio::test]
+async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let other = new_thread(&f.core, f._dir.path()).await;
+    // What the thread's browser commands have to pass.
+    let gate = f.core.drive_options(Some(&thread)).gate.unwrap();
+    let site = |url: &str| crate::sites::Site::of(url).unwrap();
+    let bank = site("https://bank.example/login");
+    let turn = async |text: &str| {
+        f.core
+            .handle(Request::SendMessage {
+                thread_id: thread.id.clone(),
+                text: text.into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+        wait_for(&f.core, &thread.id, turn_done).await;
+    };
+
+    // Two commands at once: one card, which says what a yes allows.
+    let look = async {
+        wait_for(&f.core, &thread.id, |t, _| {
+            t.status == ThreadStatus::WaitingApproval
+        })
+        .await;
+        let (_, _, _, requests) = thread_snapshot(&f.core, &thread.id);
+        let open: Vec<_> = requests
+            .iter()
+            .filter(|r| r.status == RequestStatus::Open)
+            .collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            open[0].title,
+            "Agentloft: use bank.example in this project's browser"
+        );
+        assert_eq!(
+            open[0].options,
+            [
+                DecisionKind::AllowOnce,
+                DecisionKind::AllowSession,
+                DecisionKind::Deny
+            ]
+        );
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce).await;
+    };
+    let (first, second, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        gate.ask(bank.clone(), false),
+        look
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(gate.allows(&site("https://bank.example/account")));
+    assert!(!gate.allows(&site("https://shop.example")));
+    assert!(!f.core.site_gate(&other.id).allows(&bank));
+
+    // Until the turn ends.
+    turn("one").await;
+    assert!(!gate.allows(&bank));
+
+    // Also when the answer comes between two turns.
+    let (late, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    late.unwrap();
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "slow a b c d e f g h".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &thread.id, |t, _| {
+        t.status == ThreadStatus::Running
+    })
+    .await;
+    assert!(!gate.allows(&bank));
+    f.core
+        .handle(Request::Interrupt {
+            thread_id: thread.id.clone(),
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &thread.id, turn_done).await;
+
+    // A no isn't asked about again in the same turn.
+    let (no, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::Deny)
+    );
+    let said = no.unwrap_err();
+    assert!(said.contains("bank.example"), "{said}");
+    gate.ask(bank.clone(), false).await.unwrap_err();
+    assert_eq!(
+        thread_snapshot(&f.core, &thread.id).0.status,
+        ThreadStatus::Idle
+    );
+
+    // For the session: past the turn's end, until the cookies are cleared.
+    turn("two").await;
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowSession)
+    );
+    yes.unwrap();
+    turn("three").await;
+    assert!(gate.allows(&bank));
+    f.core.forget_sites();
+    assert!(!gate.allows(&bank));
+
+    // An agent that may do anything on this computer isn't asked.
+    f.core
+        .handle(Request::SetPermissionMode {
+            thread_id: thread.id.clone(),
+            mode: Some(PermissionMode::FullAccess),
+        })
+        .await
+        .unwrap();
+    assert!(gate.allows(&bank));
+    gate.ask(bank, false).await.unwrap();
+}
+
+/// A project's browser keeps its sign-ins in a folder of its own, which
+/// goes when the project does.
+#[tokio::test]
+async fn each_project_has_a_browser_profile_that_goes_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            config_file: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        },
+    );
+    let (a, again, b) = (
+        new_thread(&core, &one).await,
+        new_thread(&core, &one).await,
+        new_thread(&core, &two).await,
+    );
+    let profile = |t: &Thread| core.browser_setup(&t.id).unwrap().0;
+    assert_eq!(profile(&a), profile(&again));
+    assert_ne!(profile(&a), profile(&b));
+    let (first, second) = (profile(&a), profile(&b));
+    for kept in [&first, &second] {
+        assert!(kept.starts_with(dir.path().join("browser").join("projects")));
+        std::fs::create_dir_all(kept.join("Default")).unwrap();
+        std::fs::write(kept.join("Default").join("Cookies"), "x").unwrap();
+    }
+    core.handle(Request::RemoveProject {
+        project_id: a.project_id.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(!first.exists());
+    assert!(second.join("Default").join("Cookies").exists());
+}
+
 /// Out-of-band secret delivery: prompts even in FullAccess, writes directly to
 /// disk, never leaks the secret into tool responses, event broadcasts, thread
 /// snapshots, transcripts, or the SQLite database file.

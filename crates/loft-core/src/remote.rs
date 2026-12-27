@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What a remote session (a browser signed in to web access) may ask for
 //! (ADR-0016).
 //!
@@ -528,7 +529,7 @@ impl Core {
             tokio::task::spawn_blocking(move || core.preview_file_url(&root, &rel_path, confined))
                 .await
                 .map_err(internal)??;
-        let (profile, executable) = self.browser_setup()?;
+        let (profile, executable) = self.browser_setup(&thread_id)?;
         self.pages
             .open_preview(
                 thread_id,

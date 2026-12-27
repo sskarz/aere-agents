@@ -22,6 +22,7 @@ mod remote;
 mod scripts;
 mod secrets;
 mod settings;
+mod sites;
 mod suggestions;
 mod terminals;
 mod thread;
@@ -259,6 +260,8 @@ pub struct Core {
     terminals: terminals::Terminals,
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
+    /// The sites the person let agents use there (ADR-0017 §11).
+    sites: sites::Sites,
     /// Simulators and emulators (ADR-0020).
     devices: Arc<devices::Devices>,
     /// Serializes worktree creation (two first messages racing).
@@ -499,6 +502,7 @@ impl Core {
             live: Mutex::new(HashMap::new()),
             terminals: terminals::Terminals::default(),
             pages: pages::Pages::default(),
+            sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
@@ -1491,22 +1495,35 @@ impl Core {
         });
     }
 
-    /// Where the daemon's browser keeps its profile, and which browser.
-    fn browser_setup(&self) -> CoreResult<(PathBuf, Option<String>)> {
-        let profile = self
-            .opts()
-            .config_file
-            .as_ref()
-            .and_then(|f| f.parent())
-            .map(|home| home.join("browser").join("profile"))
-            .ok_or_else(|| {
-                ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
-            })?;
+    /// Where the daemon's browser keeps the profile of `thread`'s project
+    /// (what one project's pages are signed in to, no other's are), and
+    /// which browser. A thread that isn't one of ours (a file looked at
+    /// outside any) shares a profile with nothing in it.
+    fn browser_setup(&self, thread: &ThreadId) -> CoreResult<(PathBuf, Option<String>)> {
+        let project = self.with_store(|s| s.thread(thread))?.map(|t| t.project_id);
+        let profile = match &project {
+            Some(project) => self.browser_profile(project),
+            None => self.browser_home().map(|home| home.join("files")),
+        }
+        .ok_or_else(|| {
+            ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
+        })?;
         Ok((profile, self.config().browser.executable))
     }
 
+    fn browser_home(&self) -> Option<PathBuf> {
+        let home = self.opts().config_file.as_ref()?.parent()?;
+        Some(home.join("browser"))
+    }
+
+    /// The folder of a project's browser profile.
+    fn browser_profile(&self, project: &ProjectId) -> Option<PathBuf> {
+        let name = pages::folder_name(project.as_str());
+        Some(self.browser_home()?.join("projects").join(name))
+    }
+
     /// How an agent's browser commands run for `thread`.
-    fn drive_options(&self, thread: Option<&Thread>) -> pages::DriveOptions {
+    fn drive_options(self: &Arc<Self>, thread: Option<&Thread>) -> pages::DriveOptions {
         let config = self.config();
         // Its workspace: where it works (a worktree, say), and its
         // project's folder.
@@ -1531,6 +1548,7 @@ impl Core {
             // temporary folder); local pages from the workspace.
             file_roots,
             any_local_file,
+            gate: thread.map(|t| self.site_gate(&t.id)),
         }
     }
 
@@ -1616,7 +1634,7 @@ impl Core {
                 }
             })
         };
-        let (profile, executable) = self.browser_setup()?;
+        let (profile, executable) = self.browser_setup(thread)?;
         self.pages
             .open_view(
                 pages::ViewRequest {
@@ -2107,7 +2125,7 @@ impl Core {
                 // The thread has to be one of ours.
                 self.with_store(|s| s.thread(&thread_id))?
                     .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such thread"))?;
-                let (profile, executable) = self.browser_setup()?;
+                let (profile, executable) = self.browser_setup(&thread_id)?;
                 let page = self
                     .pages
                     .open(
@@ -2268,6 +2286,9 @@ impl Core {
             }
             Request::PageClearData { id, cookies, cache } => {
                 self.pages.clear_data(&id, cookies, cache).await?;
+                if cookies {
+                    self.forget_sites();
+                }
                 Ok(Response::Ok)
             }
             Request::PageCapture { id } => Ok(Response::Picture {
@@ -2729,6 +2750,10 @@ impl Core {
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
+        // And what its browser was signed in to.
+        if let Some(profile) = self.browser_profile(id) {
+            self.pages.remove_profile(&profile).await;
+        }
         Ok(Response::Ok)
     }
 

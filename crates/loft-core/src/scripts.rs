@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Agents' browser scripts (`browser_execute`, ADR-0017 §10): JavaScript
 //! run by `loft-page-exec` in the daemon, whose every step is a browser
 //! command on one of the thread's tabs, as the plain `browser_*` tools'
@@ -112,11 +113,16 @@ impl Tabs for ThreadTabs {
     }
 
     fn info(&self, tab: &str) -> Option<TabInfo> {
-        let info = self.core.pages.info(&self.page(tab).ok()?)?;
+        let gate = self.core.site_gate(&self.thread);
+        let info = self.core.pages.seen(&self.page(tab).ok()?, &*gate)?;
         Some(TabInfo {
             url: info.url,
             title: info.title,
         })
+    }
+
+    fn waited(&self) -> Duration {
+        self.core.site_gate(&self.thread).waited()
     }
 }
 

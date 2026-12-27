@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Per-thread worktrees (ADR-0008, PLAN §5.2): chosen before the first
 //! message, created when it is sent (branch named after it), squash-merged
 //! back into the base branch, removed on archive or once its work is in the
@@ -596,6 +597,7 @@ impl Core {
         self.commit(vec![Event::ThreadDeleted {
             thread_id: id.clone(),
         }])?;
+        self.sites_thread_deleted(id);
         Ok(Response::Ok)
     }
 

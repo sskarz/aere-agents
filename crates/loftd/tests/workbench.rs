@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Workbench features end to end over the real socket: scoped files,
 //! checkpoints + diffs, daemon-owned terminals, and the agent → MCP bridge →
 //! daemon → browser path (ADR-0017).
@@ -1732,8 +1733,9 @@ async fn live_a_script_drives_the_daemons_browser() {
             });
         }
     });
-    let env = setup().await;
+    let mut env = setup().await;
     let thread = fake_thread(&env).await;
+    env.client.subscribe(Topic::Thread(thread.id.clone()));
     let mut bridge = Bridge::start(&env.paths, &thread.id).await;
 
     let script = format!(
@@ -1755,9 +1757,16 @@ async fn live_a_script_drives_the_daemons_browser() {
         return {{ outline: outline.includes('# Sign up'), typed, trusted, items, visible, strict, heading: await page.textContent('h1'), shot: await page.screenshot() }}
         "#
     );
-    let first = bridge
-        .tool("browser_execute", serde_json::json!({ "script": script }))
-        .await;
+    // The person is asked before the script's first site opens, once: the
+    // run after it isn't.
+    let (first, asked) = tokio::join!(
+        bridge.tool("browser_execute", serde_json::json!({ "script": script })),
+        answer_agent_ask(&env.client, &mut env.rx, DecisionKind::AllowSession),
+    );
+    assert_eq!(
+        asked.title,
+        format!("Agentloft: use {base} in this project's browser")
+    );
     assert_eq!(first["isError"], false, "{first}");
     let text = first["content"][0]["text"].as_str().unwrap();
     let tab = text
@@ -1855,6 +1864,14 @@ async fn live_a_script_types_and_pastes_into_an_editor() {
     });
     let env = setup().await;
     let thread = fake_thread(&env).await;
+    // An agent that may do anything here isn't asked about the site.
+    env.client
+        .request(Request::SetPermissionMode {
+            thread_id: thread.id.clone(),
+            mode: Some(PermissionMode::FullAccess),
+        })
+        .await
+        .unwrap();
     let mut bridge = Bridge::start(&env.paths, &thread.id).await;
 
     let script = format!(

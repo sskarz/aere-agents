@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A DevTools-protocol connection to a browser we started, over a pair of
 //! pipes (`--remote-debugging-pipe`): JSON messages, each ended by a NUL.
 //! Nothing listens on a port, so only this process can drive the browser.
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
 
@@ -94,6 +95,7 @@ pub struct Cdp {
     pending: Arc<Mutex<Pending>>,
     next: AtomicU64,
     child: Mutex<Option<tokio::process::Child>>,
+    questions: Mutex<Questions>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -165,9 +167,25 @@ impl Cdp {
                 pending,
                 next: AtomicU64::new(1),
                 child: Mutex::new(Some(child)),
+                questions: Mutex::default(),
             }),
             events_rx,
         ))
+    }
+
+    /// While the guard lives the browser holds something back for a person's
+    /// answer. It keeps commands to that page back too, and says so of none,
+    /// so no command runs out of time meanwhile ([`Cdp::send_promptly`]
+    /// does).
+    pub fn questioning(self: &Arc<Self>) -> Questioning {
+        lock(&self.questions).open += 1;
+        Questioning(self.clone())
+    }
+
+    /// Whether a question is up, or was within `ago`.
+    fn questioned(&self, ago: Duration) -> bool {
+        let questions = lock(&self.questions);
+        questions.open > 0 || questions.answered.is_some_and(|at| at.elapsed() < ago)
     }
 
     /// Send a command and wait for its result.
@@ -190,6 +208,31 @@ impl Cdp {
         session: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.send_until(method, params, session, timeout, true)
+            .await
+    }
+
+    /// [`Cdp::send`] with something others wait for in hand: a question to
+    /// the person, about whichever page, gives it no more time.
+    pub async fn send_promptly(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<Value, String> {
+        self.send_until(method, params, session, COMMAND_TIMEOUT, false)
+            .await
+    }
+
+    /// `patient`: the time a question to the person is up doesn't count.
+    async fn send_until(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        timeout: Duration,
+        patient: bool,
+    ) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session {
@@ -197,7 +240,7 @@ impl Cdp {
         }
         let mut bytes = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
         bytes.push(0);
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
         let written = {
             let mut writer = self.writer.lock().await;
@@ -210,12 +253,15 @@ impl Cdp {
             lock(&self.pending).remove(&id);
             return Err("the browser stopped".into());
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("the browser stopped".into()),
-            Err(_) => {
-                lock(&self.pending).remove(&id);
-                Err(format!("the browser didn't answer `{method}`"))
+        loop {
+            match tokio::time::timeout(timeout, &mut rx).await {
+                Ok(Ok(result)) => return result,
+                Ok(Err(_)) => return Err("the browser stopped".into()),
+                Err(_) if patient && !timeout.is_zero() && self.questioned(timeout) => {}
+                Err(_) => {
+                    lock(&self.pending).remove(&id);
+                    return Err(format!("the browser didn't answer `{method}`"));
+                }
             }
         }
     }
@@ -239,6 +285,25 @@ impl Cdp {
                 let _ = child.wait().await;
             });
         }
+    }
+}
+
+/// The questions [`Cdp::questioning`] counts.
+#[derive(Default)]
+struct Questions {
+    open: usize,
+    /// When the last one was answered.
+    answered: Option<Instant>,
+}
+
+/// See [`Cdp::questioning`].
+pub struct Questioning(Arc<Cdp>);
+
+impl Drop for Questioning {
+    fn drop(&mut self) {
+        let mut questions = lock(&self.0.questions);
+        questions.open -= 1;
+        questions.answered = Some(Instant::now());
     }
 }
 
@@ -299,5 +364,25 @@ mod tests {
         assert_eq!(event.method, "Page.frameNavigated");
         assert_eq!(event.session.as_deref(), Some("s1"));
         assert!(parse(b"not json").is_none());
+    }
+
+    /// A browser that never answers, as while the person is asked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_does_not_run_out_of_time_while_a_question_is_up() {
+        let (cdp, _events) = Cdp::launch(Path::new("sleep"), &["120".into()]).unwrap();
+        let limit = Duration::from_millis(50);
+        let question = cdp.questioning();
+        let mut sent = Box::pin(cdp.send_within("Page.navigate", json!({}), None, limit));
+        assert!(tokio::time::timeout(4 * limit, &mut sent).await.is_err());
+        // One that others wait for does, whatever the question is about.
+        let promptly = cdp.send_until("Page.navigate", json!({}), None, limit, false);
+        promptly.await.unwrap_err();
+        drop(question);
+        assert_eq!(
+            sent.await.unwrap_err(),
+            "the browser didn't answer `Page.navigate`"
+        );
+        cdp.kill_and_wait().await;
     }
 }
