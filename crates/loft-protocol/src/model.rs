@@ -983,7 +983,16 @@ pub struct RuntimeRequest {
     pub reply: Option<RequestReply>,
 }
 
+/// In the `detail` of a request the daemon makes: a yes sets up a browser.
+/// Agents' own requests have nothing of theirs at this level.
+pub const SETS_UP_BROWSER: &str = "sets_up_browser";
+
 impl RuntimeRequest {
+    /// Whether a yes to it sets up a browser.
+    pub fn sets_up_a_browser(&self) -> bool {
+        self.detail.get(SETS_UP_BROWSER).is_some()
+    }
+
     /// A question request's questions (`detail.questions`).
     pub fn questions(&self) -> Vec<Question> {
         self.detail

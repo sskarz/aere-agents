@@ -8,6 +8,8 @@ use aere_wire::{About, DeviceKind, Ending, Event, Greeting, Numbered, Refusal, R
 
 /// A line has to be there by then, and the greeting done.
 const REACH_TIME: Duration = Duration::from_secs(40);
+/// One that is being connected says at once who it is, if it is there.
+const GREETING_TIME: Duration = Duration::from_secs(10);
 /// Where something was asked and nothing at all comes back, the line is dead.
 const ANSWER_TIME: Duration = Duration::from_secs(20);
 /// Between two tries, where somebody says that it is there.
@@ -133,6 +135,8 @@ pub(crate) struct Link {
     is_new: bool,
     state: State,
     handshake: Option<DeviceHandshake>,
+    /// It proved that it is the one that is looked for.
+    is_it: bool,
     /// Their names, as it last said.
     projects: Option<Vec<String>>,
     is_checking: bool,
@@ -169,6 +173,7 @@ impl Link {
             sign,
             state: State::Off,
             handshake: None,
+            is_it: false,
             projects: None,
             is_checking: false,
             tries: 0,
@@ -193,6 +198,11 @@ impl Link {
     /// It has to be connected again. Until it is, or lets this one in after all.
     pub fn needs_person(&self) -> bool {
         self.needs_person
+    }
+
+    /// Whether the right machine is there, whatever else is wrong.
+    pub fn is_it(&self) -> bool {
+        self.is_it
     }
 
     pub fn take_out(&mut self) -> Vec<Act> {
@@ -273,9 +283,13 @@ impl Link {
     }
 
     /// The line is there. `binding`: which one it is; `None` over SSH.
-    pub fn opened(&mut self, binding: Option<String>) {
+    pub fn opened(&mut self, binding: Option<String>, now: Instant) {
         if self.state != State::Reaching {
             return;
+        }
+        if self.is_new {
+            // Another address may be the right one.
+            self.patience = Some(now + GREETING_TIME);
         }
         let handshake = DeviceHandshake::new(
             self.identity.clone(),
@@ -350,6 +364,7 @@ impl Link {
         let step = handshake.receive(&greeting);
         match &step {
             DeviceStep::Send(greeting) => {
+                self.is_it = true;
                 self.out.push(Act::Send(aere_wire::line(greeting)));
             }
             DeviceStep::ShowCode(code) => {

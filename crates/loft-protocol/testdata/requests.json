@@ -136,6 +136,7 @@
     {"op": "web_rotate_token"},
     {"op": "web_revoke_session", "id": "none"},
     {"op": "web_revoke_all_sessions"},
+    {"op": "browser_app", "action": "status"},
     {"op": "door_share", "on": false},
     {"op": "door_answer", "allow": false, "code": "none"},
     {"op": "door_remove", "id": "none"},

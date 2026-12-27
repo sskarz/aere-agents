@@ -871,6 +871,10 @@ impl SettingsView {
                     if this.section == Section::Web {
                         this.refresh_web(cx);
                     }
+                    if this.section == Section::Browser {
+                        // Another one may be named now.
+                        this.browser.asked = false;
+                    }
                     // Costs are added up again with the prices now chosen.
                     if this.section == Section::Usage {
                         this.refresh_usage_report(cx);
@@ -1233,6 +1237,7 @@ impl Render for SettingsView {
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.section = section;
+                                this.browser.asked = false;
                                 this.mobile_nav_open = false;
                                 this.scroll.set_offset(point(px(0.), px(0.)));
                                 cx.notify();
@@ -1450,6 +1455,7 @@ impl Render for SettingsView {
                     .child(section.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.section = section;
+                        this.browser.asked = false;
                         this.scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     })),

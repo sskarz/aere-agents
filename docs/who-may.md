@@ -71,7 +71,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `send_queued` | |
 | `dequeue` | |
 | `interrupt` | |
-| `respond_request` | A phone: allows once, never for good. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
+| `respond_request` | A phone: allows once, never for good. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | |
 | `set_effort` | |
@@ -181,7 +181,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `resume_at_reset` | no | yes | |
 | `interrupt` | no | yes | Stops the running turn |
 | `stop_subagent` | no | yes | |
-| `respond_request` | no | yes | The person's answer to an approval or a question |
+| `respond_request` | no | yes | The person's answer to an approval or a question. Elsewhere: no yes to setting up a browser |
 | `list_threads` | no | no | agentloft's own, as above |
 | `read_thread` | project | no | |
 | `thread_outcome` | own | no | What it runs with |
@@ -274,6 +274,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_capture` | no | browser | |
 | `page_annotate` | no | browser | |
 | `page_unpin` | no | browser | |
+| `browser_app` | no | no | Which browser the pages run in; downloading one, and deleting it |
 | `page_handoff_done` | no | browser | The person is done with a tab an agent handed them |
 | `show_view` | own | no | |
 | `view_open` | no | yes | |
@@ -297,10 +298,10 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `web_rotate_token` | no | no | |
 | `web_revoke_session` | no | no | |
 | `web_revoke_all_sessions` | no | no | |
-| `door_share` | no | no | Whether devices that were allowed may come in |
-| `door_answer` | no | no | The person's answer to a new one |
+| `door_share` | no | no | Whether devices that were allowed may come in. Turned off, this computer still opens the machines it is connected to |
+| `door_answer` | no | no | The person's answer to a new one. A yes turns sharing on, also for those of before; for another machine once its person said yes too |
 | `door_remove` | no | no | |
-| `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes |
+| `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes. That turns sharing on, also for those of before |
 | `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |

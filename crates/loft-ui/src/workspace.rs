@@ -316,6 +316,8 @@ pub struct WorkspaceView {
     /// The conversation's width as last laid out (the turn map needs a margin).
     /// Each pane's conversation width (the turn map needs a margin).
     timeline_widths: HashMap<ThreadId, std::rc::Rc<std::cell::Cell<f32>>>,
+    /// The width of the chat drawn last.
+    last_column: f32,
     /// The pane area's size, measured: how many panes fit.
     pane_room: std::rc::Rc<std::cell::Cell<(f32, f32)>>,
     /// While drawing a pane: whether it is the focused one (popovers and
@@ -454,6 +456,11 @@ impl WorkspaceView {
                 cx.notify()
             }),
             cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
+            cx.observe_keystrokes(|this, _, _, cx| {
+                let now = cx.background_executor().now();
+                let just_came = this.store.read(cx).requests_just_came.clone();
+                just_came.borrow_mut().typed(now);
+            }),
         ];
         Self {
             focus: cx.focus_handle(),
@@ -524,6 +531,7 @@ impl WorkspaceView {
             details_open: false,
             peek: None,
             timeline_widths: Default::default(),
+            last_column: 0.,
             pane_room: Default::default(),
             rendering_focused: true,
             sidebar_slide: Slide::default(),
@@ -3350,7 +3358,18 @@ impl WorkspaceView {
                 None => {
                     let store = self.store.clone();
                     let id = req.id.clone();
-                    let f = cx.new(|cx| crate::ask::AskForm::new(req, store, agent, window, cx));
+                    let composer = self.composers.get(&req.thread_id);
+                    let has_words = composer.is_some_and(|composer| {
+                        let composer = composer.read(cx);
+                        let focus = gpui_kit::Focusable::focus_handle(composer, cx);
+                        focus.is_focused(window) && !composer.value().is_empty()
+                    });
+                    let just_came = store.read(cx).requests_just_came.clone();
+                    let now = cx.background_executor().now();
+                    let takes_keys = !has_words && !just_came.borrow().is_typing(now);
+                    let f = cx.new(|cx| {
+                        crate::ask::AskForm::new(req, store, agent, takes_keys, window, cx)
+                    });
                     self.ask_forms.insert(id, f.clone());
                     f
                 }
@@ -3383,7 +3402,7 @@ impl WorkspaceView {
         };
         let just_came = self.store.read(cx).requests_just_came.clone();
         let now = cx.background_executor().now();
-        if just_came.borrow().is_too_soon(&req.id, 1, now) {
+        if just_came.borrow_mut().ignores_key(&req.id, now) {
             return;
         }
         // Questions and plans answer through their form (the answers, the
@@ -3769,6 +3788,12 @@ impl WorkspaceView {
             });
         }
         cx.notify();
+    }
+
+    /// What is in a chat's message box.
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn written(&self, thread: &ThreadId, cx: &App) -> String {
+        self.composers[thread].read(cx).value().to_string()
     }
 
     /// Files were dropped on a chat.
@@ -5112,8 +5137,17 @@ impl WorkspaceView {
         let following = scroller_state.read(cx).is_following_tail();
         let narrow = theme::is_narrow(window);
         // Room for all of its words under the message (0: not drawn yet).
-        let column = tl_width.get();
-        let roomy = column == 0. || column >= 620.;
+        // (Then as wide as the last chat was, so that nothing jumps when it is.)
+        let column = match tl_width.get() {
+            0. => self.last_column,
+            width => width,
+        };
+        self.last_column = column;
+        let roomy = if column == 0. {
+            !narrow
+        } else {
+            column >= 620.
+        };
         let cue = self.rendering_focused.then(|| {
             let there = self.store.read(cx).conn == crate::store::ConnState::Connected;
             let typed = composer.read(cx).value().chars().count();

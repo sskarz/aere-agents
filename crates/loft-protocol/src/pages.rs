@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The daemon's own browser (ADR-0017): tabs it runs in a headless Chrome
 //! and streams to whoever is looking. A viewer subscribes to
 //! [`crate::Topic::Page`], gets pictures of the page ([`PageFrame`]) and its
@@ -333,4 +334,73 @@ pub enum PageInput {
     },
     /// Text that arrives whole: a paste, or what an input method committed.
     Text { text: String },
+}
+
+/// What `Request::BrowserApp` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserAppAction {
+    /// Only tell how things stand.
+    Status,
+    /// Download Google's Chrome into the daemon's own folder. The answer
+    /// comes at once; `Status` then shows how far it is.
+    SetUp,
+    /// Stop that.
+    Cancel,
+    /// Delete the downloaded Chrome.
+    Remove,
+}
+
+/// The browser agents' pages run in.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrowserApp {
+    /// The program, if there is one that works.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// What is wrong with the one the settings name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// The Chrome that was downloaded, whether or not it is `program`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<BrowserCopy>,
+    #[serde(default)]
+    pub setup: BrowserSetup,
+    /// Why no Chrome can be downloaded here, if so: one has to be installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// A Chrome that was downloaded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserCopy {
+    pub version: String,
+    /// The host it came from.
+    pub from: String,
+    /// Whether it is the program that runs.
+    pub used: bool,
+}
+
+/// How far setting up a browser is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BrowserSetup {
+    #[default]
+    Idle,
+    /// `total` is 0 until it is known.
+    Downloading {
+        done: u64,
+        total: u64,
+    },
+    Unpacking,
+    /// Started once, to see that it runs.
+    Starting,
+    Failed {
+        reason: String,
+    },
+}
+
+impl BrowserSetup {
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle | Self::Failed { .. })
+    }
 }

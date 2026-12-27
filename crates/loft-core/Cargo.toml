@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# A Chrome of our own where there is none (browser_app.rs).
+aere-chrome.workspace = true
 # Projects (projects.rs): what a coordinator hears, and its agents' tools.
 aere-inbox.workspace = true
 aere-tools.workspace = true
@@ -35,6 +37,8 @@ toml_edit.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+# The throwaway profile a new browser is tried with (pages/mod.rs).
+tempfile.workspace = true
 # Agents' keys are compared in constant time (agent_role.rs).
 subtle = "2"
 # What the person allowed of a project's files (project_files.rs).
@@ -52,6 +56,11 @@ http = "1"
 bytes.workspace = true
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 
+[dev-dependencies]
+loft-store = { workspace = true, features = ["test-support"] }
+# The zip file a browser comes in (browser_app_tests.rs).
+zip.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 # The headless browser's DevTools pipes, on its fds 3 and 4 (pages/cdp.rs).
 command-fds = { version = "0.3.3", features = ["tokio"] }
@@ -62,10 +71,6 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
-
-[dev-dependencies]
-loft-store = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 
 # One build of each dependency whatever the cargo command (.config/hakari.toml).
 [target.'cfg(target_os = "macos")'.dependencies]

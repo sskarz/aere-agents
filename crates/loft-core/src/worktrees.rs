@@ -637,6 +637,7 @@ impl Core {
         }])?;
         self.clear_cards_about(&thread.project_id, id);
         self.sites_thread_deleted(id);
+        self.browser_thread_deleted(id);
         Ok(Response::Ok)
     }
 

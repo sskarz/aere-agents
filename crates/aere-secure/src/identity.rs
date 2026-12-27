@@ -66,8 +66,10 @@ pub fn sign_of(id: &str) -> String {
     short_hash(&format!("aere-direct sign {id}"))
 }
 
-pub fn is_sign(text: &str) -> bool {
-    text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+/// A mark that somebody else wrote, as [`sign_of`] writes it. `None`: it is none.
+pub fn clean_sign(text: &str) -> Option<String> {
+    let is_one = text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    is_one.then(|| text.to_ascii_lowercase())
 }
 
 /// Eight bytes of the hash, in hexadecimal.

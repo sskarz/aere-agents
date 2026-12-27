@@ -7,6 +7,7 @@ pub mod bridge;
 mod conn;
 pub mod device_cli;
 pub mod door;
+mod google;
 mod http;
 mod inbox;
 pub mod mcp;
@@ -42,7 +43,8 @@ pub struct DaemonOptions {
     pub harnesses: Vec<Arc<dyn Harness>>,
     pub capture_login_env: bool,
     /// Ask npm and Homebrew for the agents' latest releases, and models.dev
-    /// for prices, when an app shows them (off in tests).
+    /// for prices, when an app shows them; and Google for a browser when the
+    /// person sets one up (off in tests).
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
     pub mcp_bridge: Option<loft_core::McpBridge>,
@@ -54,6 +56,15 @@ pub struct DaemonOptions {
     /// Simulators and emulators (ADR-0020). `None`: this computer's (or
     /// fakes with `AGENTLOFT_FAKE_DEVICES=1`); tests give none or fakes.
     pub device_backends: Option<Vec<Arc<dyn loft_core::devices::Backend>>>,
+}
+
+/// This computer's browsers, and the way to Google for one where there is
+/// none.
+pub fn browser_parts() -> loft_core::BrowserParts {
+    loft_core::BrowserParts {
+        source: Some(Arc::new(google::Google::new())),
+        ..Default::default()
+    }
 }
 
 /// A running daemon. Dropping it does not stop it; call [`Daemon::shutdown`].
@@ -129,6 +140,11 @@ impl Daemon {
                     std::sync::Arc::new(|url: &str| http::get_text(url, 1 << 20))
                         as loft_core::Fetcher
                 }),
+                browser: if opts.check_agent_updates {
+                    browser_parts()
+                } else {
+                    Default::default()
+                },
                 fetch_prices: opts.check_agent_updates.then(|| {
                     let paths = paths.clone();
                     Arc::new(move |url: &str| prices::fetch_and_save(&paths, url))

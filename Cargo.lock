@@ -133,6 +133,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-chrome"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "workspace-hack",
+ "zip",
+]
+
+[[package]]
 name = "aere-cue"
 version = "0.0.0"
 dependencies = [
@@ -5419,6 +5429,7 @@ dependencies = [
 name = "loft-core"
 version = "0.0.13"
 dependencies = [
+ "aere-chrome",
  "aere-inbox",
  "aere-tools",
  "aere-wire",
@@ -5458,6 +5469,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "workspace-hack",
+ "zip",
 ]
 
 [[package]]
@@ -5756,6 +5768,7 @@ dependencies = [
 name = "loftd"
 version = "0.0.13"
 dependencies = [
+ "aere-chrome",
  "aere-door",
  "aere-secure",
  "aere-wire",
@@ -12362,6 +12375,7 @@ dependencies = [
  "zerotrie",
  "zerovec",
  "zip",
+ "zlib-rs",
 ]
 
 [[package]]

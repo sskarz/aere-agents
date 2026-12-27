@@ -443,6 +443,7 @@ impl Core {
             | Request::InspectWorkspaceContext { .. }
             | Request::ProjectIcon { .. }
             | Request::ProjectActions { .. }
+            | Request::BrowserApp { .. }
             | Request::VoiceStatus
             | Request::VoiceDownload { .. }
             | Request::VoiceCancelDownload { .. }

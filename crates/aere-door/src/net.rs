@@ -265,6 +265,8 @@ pub(crate) struct There {
     pub host: Option<String>,
     /// The person pressed Connect just now.
     pub is_to_connect: bool,
+    /// Something else answered there.
+    pub passed_over: Vec<SocketAddr>,
 }
 
 /// This machine opens that one: `seat` hears what it says. Dropped, there is no line to it.
@@ -287,7 +289,8 @@ pub(crate) async fn reach(
     }
     let binding = line.binding().map(str::to_owned);
     if let Some(binding) = binding.filter(|_| line.begin_use()) {
-        seat.opened(binding).await;
+        let at = socket.peer_addr().ok();
+        seat.opened(binding, at).await;
         talk(socket, line, None, None, Some(seat), lines, is_over).await;
     }
 }
@@ -301,7 +304,8 @@ async fn dial(goal: &There, lines: &Arc<Lines>) -> Option<(TcpStream, DirectLine
             let found = tokio::net::lookup_host((address, port)).await.ok()?;
             for there in found.take(MAX_OF_NAME) {
                 // Another machine said where it is: that is never here.
-                if !(lines.is_this_machine)(there.ip().to_canonical())
+                if !goal.passed_over.contains(&there)
+                    && !(lines.is_this_machine)(there.ip().to_canonical())
                     && let Some(found) = meet(there, &goal).await
                 {
                     return Some(found);
@@ -681,6 +685,7 @@ mod tests {
                 sign: sign_of(wanted.id()),
                 host: Some(wanted.id().to_owned()),
                 is_to_connect: false,
+                passed_over: Vec::new(),
             };
             let answer = async {
                 let (socket, _) = listener.accept().await.expect("it comes");
@@ -705,7 +710,7 @@ mod tests {
     /// However slowly, as long as it takes something.
     #[tokio::test]
     async fn a_line_waits_for_whoever_still_reads() {
-        let time = Duration::from_secs(1);
+        let time = Duration::from_millis(200);
         let (mut here, mut there) = tokio::io::duplex(1);
         let read = async {
             for _ in 0..60 {
@@ -713,7 +718,9 @@ mod tests {
                 there.read_u8().await.expect("some of it");
             }
         };
-        let (sent, ()) = tokio::join!(send_within(time, &mut here, &[b'x'; 60]), read);
+        // Whoever reads goes first, each time: on a machine that stood still both times are over at once.
+        let send = send_within(time, &mut here, &[b'x'; 60]);
+        let ((), sent) = futures::future::join(read, send).await;
         assert!(sent.is_ok());
         let stuck = send_within(time / 40, &mut here, b"xx").await;
         assert_eq!(stuck.expect_err("full").kind(), io::ErrorKind::TimedOut);

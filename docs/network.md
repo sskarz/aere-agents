@@ -19,6 +19,7 @@ Without a press of a button, once there is a reason:
 | A plan's limits | The agent's maker, through the agent's own program | Settings ▸ Usage is open, or the pointer is on the gauge in a chat; an iPhone is connected, once in 4 minutes at most | Settings ▸ Agents: turn the agent off |
 | Automations | The agent's maker, through the agent's own program | At the time the person set | Turn the automation off |
 | Going on when a plan's limit is over (off unless turned on) | The agent's maker, through the agent's own program | When the limit is reset | `[threads] resume_at_reset = false`, or the chat's own switch |
+| Whether the browser Aere Agents set up has a newer version, and that version | Google: `googlechromelabs.github.io`, then `storage.googleapis.com` | Only where the person had one set up: a page opens in it, once a day at most, or an hour later if Google can't be reached | Settings ▸ Browser ▸ Keep it updated, or `[browser] keep_updated = false` |
 | Where this computer is, on the same local network (Bonjour: a mark of its key and a port, and its name while the page for it is open) | Everybody on that network, not past it | The page for other machines is open, or a device that comes without SSH was allowed | Turn sharing off there |
 | A question where the person's other machines are (Bonjour: marks of their keys) | Everybody on the same local network, not past it | The page for other machines is open, or one that is connected both ways can't be reached while the app shows them | Take them out of the list |
 | A line to each machine that is connected both ways | That machine, where it was the last time or says it is now | The app shows them, and a minute longer | Take it out of the list |
@@ -28,7 +29,7 @@ Without a press of a button, once there is a reason:
 
 ## When asked
 
-A message to an agent; an agent's update and sign-in; cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; a library that a view drawn by an agent loads from one of the code sites in `loft-view`.
+A message to an agent; an agent's update and sign-in; cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; Google's Chrome, where there is no browser and the person presses Set up browser (`googlechromelabs.github.io` says which version, `storage.googleapis.com` has the file); a library that a view drawn by an agent loads from one of the code sites in `loft-view`.
 
 ## Not ours to say
 
@@ -44,7 +45,9 @@ Settings of agentloft's website and tunnel (`website`, `tunnel`, `cloudflared_cl
 
 An iPhone or another machine of the person's connects to this computer (`crates/aere-door`). For them it opens one port, 47370 or one of the three after it, on every network this computer is in, only while the page for it is open or once such a device was allowed. The line is encrypted, nobody gets in without the person's yes on this computer, and nothing passes a server of anybody's. Over SSH it needs no port of its own.
 
-The person can also connect another machine from here. Then both people see the same six digits, both say yes, and each opens the other one. This computer goes only to a machine that the person picked or allowed, and says nothing of itself before that machine has shown that it is the one: once it is known, with its key. Where that machine is, it says itself or the local network does: only numbers and Tailscale's own names count, so that nothing else is looked up, and never this computer.
+The person can also connect another machine from here. Then both people see the same six digits, both say yes, and each opens the other one. This computer goes only to a machine that the person picked or allowed. One that it knows has to prove with its key that it is the one before it hears anything of this computer. On a first connection there is no key yet to prove it with: whoever answers at one of that machine's addresses and says that it is the one hears this computer's name and public key first. Then it has to show its own key, and if that isn't the one the person picked it gets no digits and no question, and the next address is tried, eight at most. Turning sharing off keeps others out. It doesn't end the lines that this computer opens to other machines: removing the machine does.
+
+Where that machine is, it says itself or the local network does. Only numbers and Tailscale's own names count, so that nothing else is looked up, and never this computer. Of what is said on a local network only addresses of that same network and Tailscale's count, and only the four ports of Aere's.
 
 While it listens it also says on the local networks, though not over Tailscale, that it is there (Bonjour, `src/notices.rs`): once when that changes, and when somebody asks. Of what others say there it keeps only where the person's other machines are, and while the page is open those that could be connected: 64 at most, for two minutes. Once a minute it looks whether this computer is on another network; that asks nobody.
 

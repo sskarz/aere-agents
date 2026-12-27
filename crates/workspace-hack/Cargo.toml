@@ -95,6 +95,7 @@ zeroize = { version = "1", features = ["derive"] }
 zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "yoke"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 
 [build-dependencies]
 aho-corasick = { version = "1" }
@@ -130,6 +131,7 @@ toml_edit = { version = "0.25" }
 toml_writer = { version = "1" }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 winnow = { version = "0.7" }
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 
 [target.aarch64-apple-darwin.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }

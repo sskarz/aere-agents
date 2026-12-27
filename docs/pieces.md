@@ -139,11 +139,11 @@ The Context tab shows tools and skills as pictures (picked 2026-12-26): the inst
 
 ### 17. First start and settings: `crates/loft-ui`
 
-On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words.
+On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 
-Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. Publishing anything needs Sanskar's yes, each time.
+Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB). Publishing anything needs Sanskar's yes, each time.
 
 ## Later
 

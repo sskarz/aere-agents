@@ -858,11 +858,13 @@ pub enum Request {
     /// Sign every browser out (the pairing link keeps working).
     WebRevokeAllSessions,
     // -- the door for the person's iPhone and other machines ----------------
-    /// Let the devices that were allowed come in, or send them all away.
+    /// Let the devices that were allowed come in, or send them all away. That is about coming in: the machines that this one opens
+    /// ([`DoorDevice::machine`]) stay open to it until they are removed.
     DoorShare {
         on: bool,
     },
-    /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw.
+    /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw. Allow turns sharing on,
+    /// for another machine once its person said yes too ([`DoorStatus::let_in_by_a_yes`]).
     DoorAnswer {
         allow: bool,
         code: String,
@@ -871,7 +873,8 @@ pub enum Request {
     DoorRemove {
         id: String,
     },
-    /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page.
+    /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page. Once both people said
+    /// yes, sharing is on ([`DoorStatus::let_in_by_a_yes`]).
     DoorConnect {
         to: String,
     },
@@ -955,6 +958,12 @@ pub enum Request {
     /// thread).
     RunAutomation {
         id: AutomationId,
+    },
+    /// The browser agents' pages run in: which it is, and setting one up
+    /// where there is none (`Response::BrowserApp`). Only from the app on
+    /// the daemon's computer.
+    BrowserApp {
+        action: BrowserAppAction,
     },
     /// The speech and cleanup models and their state (`Response::Voice`).
     VoiceStatus,
@@ -1454,6 +1463,9 @@ pub enum Response {
     Automation {
         automation: Automation,
     },
+    BrowserApp {
+        app: BrowserApp,
+    },
     Voice {
         status: VoiceStatus,
     },
@@ -1531,6 +1543,8 @@ pub enum ErrorCode {
     /// This connection isn't allowed to do that (a browser session asking
     /// for something only the desktop app may do).
     Forbidden,
+    /// There is no browser for the pages: `Request::BrowserApp` sets one up.
+    NoBrowser,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -566,6 +566,9 @@ pub struct BrowserConfig {
     /// typing, gliding scrolls): a little slower, and less likely to be
     /// taken for a bot. Unset: on.
     pub human_input: Option<bool>,
+    /// The Chrome that was downloaded for agents' pages is kept up to date
+    /// (looked up once a day while it is used). Unset: on.
+    pub keep_updated: Option<bool>,
 }
 
 /// A search engine the address bar can use.
@@ -659,6 +662,12 @@ impl BrowserConfig {
     /// Whether agents' input is human-like (`human_input`, on by default).
     pub fn human_input(&self) -> bool {
         self.human_input.unwrap_or(true)
+    }
+
+    /// Whether the downloaded Chrome is kept up to date (`keep_updated`,
+    /// on by default).
+    pub fn keep_updated(&self) -> bool {
+        self.keep_updated.unwrap_or(true)
     }
 
     /// The address a new tab opens, if one is set.

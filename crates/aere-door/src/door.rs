@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -116,10 +116,11 @@ pub(crate) enum Msg {
     Closed {
         conn: u64,
     },
-    /// There is a line to the machine that `conn` is for. `binding`: `None` over SSH.
+    /// There is a line to the machine that `conn` is for. `binding` and `at`: `None` over SSH.
     Opened {
         conn: u64,
         binding: Option<String>,
+        at: Option<SocketAddr>,
     },
     /// All before this was acted on.
     Settled {
@@ -418,9 +419,9 @@ impl Seat {
         self.to.send(Msg::IsNow { conn, is }).await.ok();
     }
 
-    pub(crate) async fn opened(&self, binding: String) {
+    pub(crate) async fn opened(&self, binding: String, at: Option<SocketAddr>) {
         let (conn, binding) = (self.conn, Some(binding));
-        self.to.send(Msg::Opened { conn, binding }).await.ok();
+        self.to.send(Msg::Opened { conn, binding, at }).await.ok();
     }
 
     /// Whatever [`Self::hear`] leads to is there now.
@@ -719,8 +720,9 @@ impl Running {
             Msg::Line { conn, line, .. } if self.others.has(conn) => {
                 self.others.heard(conn, &line, &mut self.host.gate, now);
             }
-            Msg::Opened { conn, binding } => {
-                self.others.opened(conn, binding, &mut self.host.gate, now);
+            Msg::Opened { conn, binding, at } => {
+                let gate = &mut self.host.gate;
+                self.others.opened(conn, binding, at, gate, now);
             }
             Msg::Settled { done } => {
                 self.act();

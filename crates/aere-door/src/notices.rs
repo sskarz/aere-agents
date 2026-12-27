@@ -52,8 +52,18 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    fn has(&self, address: Ipv4Addr) -> bool {
-        address.to_bits() & self.mask.to_bits() == self.address.to_bits() & self.mask.to_bits()
+    pub fn has(&self, address: IpAddr) -> bool {
+        match address {
+            IpAddr::V4(it) => {
+                let mask = self.mask.to_bits();
+                it.to_bits() & mask == self.address.to_bits() & mask
+            }
+            // The first half says which network it is.
+            IpAddr::V6(it) => {
+                let network = |it: &Ipv6Addr| it.to_bits() >> 64;
+                self.others.iter().any(|own| network(own) == network(&it))
+            }
+        }
     }
 }
 
@@ -302,9 +312,6 @@ impl Answered {
         from: IpAddr,
         now: Instant,
     ) -> Option<&'a Place> {
-        let IpAddr::V4(from) = from else {
-            return None;
-        };
         let place = notice.places.iter().find(|place| place.has(from))?;
         self.0.retain(|_, at| now < *at + PAUSE);
         if self.0.contains_key(&place.address) || !notice.is_asked_for(packet) {
@@ -386,10 +393,9 @@ async fn run(
                 if let Some(place) = answered.takes(&notice, packet, from, now) {
                     line.say(&notice, std::slice::from_ref(place), LIFETIME).await;
                 }
-                if let IpAddr::V4(from) = from
-                    && notice.places.iter().any(|place| place.has(from))
-                {
-                    sightings.take(packet, from, &search, now);
+                let place = notice.places.iter().find(|place| place.has(from));
+                if let (Some(place), IpAddr::V4(from)) = (place, from) {
+                    sightings.take(packet, place, from, &search, now);
                 }
             }
         }

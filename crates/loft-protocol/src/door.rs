@@ -28,6 +28,14 @@ pub struct DoorStatus {
     pub connecting: Option<DoorConnecting>,
 }
 
+impl DoorStatus {
+    /// A yes to a new machine turns sharing on, and with it these come in again that were allowed before. The page says so next to Connect
+    /// and Allow, before they are pressed.
+    pub fn let_in_by_a_yes(&self) -> &[DoorDevice] {
+        if self.is_sharing { &[] } else { &self.devices }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DoorDevice {
     /// Its public key.
@@ -99,4 +107,29 @@ pub struct DoorAsking {
     /// It has the person's own login on this computer already. That may be a program that got hold of it.
     #[serde(default)]
     pub is_over_ssh: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_yes_with_sharing_off_lets_in_those_of_before() {
+        let phone = DoorDevice {
+            id: "a key".into(),
+            name: "Phone".into(),
+            is_phone: true,
+            allowed_at: 0,
+            last_seen: 0,
+            is_here: false,
+            machine: None,
+        };
+        let mut status = DoorStatus {
+            devices: vec![phone.clone()],
+            ..DoorStatus::default()
+        };
+        assert_eq!(status.let_in_by_a_yes(), [phone]);
+        status.is_sharing = true;
+        assert!(status.let_in_by_a_yes().is_empty());
+    }
 }

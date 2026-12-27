@@ -894,6 +894,8 @@ pub struct AppStore {
     /// A chat was given another folder: what is typed in the first goes to
     /// the second, which took its place.
     pub moved: Option<(ThreadId, ThreadId)>,
+    /// The daemon's browser, and setting one up.
+    pub browser_setup: crate::browser_setup::BrowserState,
     /// Blank threads left for another folder, or made for a move that didn't
     /// happen. No new chat uses them: they may have settings nobody picked
     /// for it.
@@ -1116,6 +1118,7 @@ impl AppStore {
             default_harness: HarnessId::claude(),
             picked: HashMap::new(),
             moved: None,
+            browser_setup: Default::default(),
             set_aside: set_aside.into_iter().collect(),
             automations_open: false,
             requests_on_screen: Default::default(),
@@ -1276,6 +1279,7 @@ impl AppStore {
             self.ask_where_things_are_there(&client, cx);
         }
         self.client = Some(client);
+        self.browser_after_reconnect(cx);
         self.models_loading.clear();
         // Let the workspace and selected thread paint first before kicking off
         // CLI probes and model queries (each spawns agent subprocesses).
@@ -3083,7 +3087,7 @@ impl AppStore {
     }
 
     /// Like [`Self::request`], but the callback also gets errors.
-    fn request_result(
+    pub(crate) fn request_result(
         &mut self,
         body: Request,
         cx: &mut Context<Self>,
@@ -3722,6 +3726,14 @@ impl AppStore {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&thread_id, "answer");
         self.requests_just_came.borrow_mut().start_over();
+        let sets_up_a_browser = decision == DecisionKind::AllowOnce
+            && self.threads.get(&thread_id).is_some_and(|state| {
+                let model = state.read(cx).model.as_ref();
+                model.is_some_and(|model| {
+                    let mut requests = model.requests.iter();
+                    requests.any(|r| r.id == request_id && r.sets_up_a_browser())
+                })
+            });
         let allowed = matches!(
             decision,
             DecisionKind::AllowOnce | DecisionKind::AllowSession
@@ -3734,11 +3746,14 @@ impl AppStore {
                 reply,
             },
             cx,
-            move |s, _, _| {
+            move |store, _, cx| {
+                if sets_up_a_browser {
+                    store.browser_allowed(cx);
+                }
                 if allowed {
                     // It may have been for the project's own commands: the
                     // daemon is asked again, which keeps them.
-                    s.commands.retain(|_, listed| listed.is_none());
+                    store.commands.retain(|_, listed| listed.is_none());
                 }
             },
         );
@@ -3755,6 +3770,8 @@ impl AppStore {
         cx: &mut Context<Self>,
         on_result: impl FnOnce(Result<(), String>, &mut AsyncApp) + 'static,
     ) {
+        #[cfg(all(test, feature = "test-support"))]
+        crate::items::built::one(&thread_id, "answer");
         let Some(client) = self.client.clone() else {
             return;
         };

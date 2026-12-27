@@ -59,7 +59,8 @@ impl Pair {
                         self.dials += 1;
                         if self.is_near {
                             self.conn = Some(self.room.open(directly()));
-                            self.link.opened(Some("a line".into()));
+                            let now = self.room.now.steady;
+                            self.link.opened(Some("a line".into()), now);
                         } else {
                             self.link.ended(self.room.now.steady);
                         }
@@ -228,15 +229,20 @@ async fn one_that_was_picked_has_to_be_the_one() {
 fn a_line_that_stays_silent_is_given_up() {
     let now = Instant::now();
     let identity = Arc::new(Identity::new());
-    let mut link = Link::connecting(identity, "Laptop", None);
-    link.connect(now);
-    link.opened(Some("a line".into()));
-    link.tick(now + Duration::from_secs(39));
-    assert_eq!(*link.state(), State::Reaching);
-    link.tick(now + Duration::from_secs(40));
-    assert_eq!(*link.state(), State::Trouble(Trouble::Unreachable));
-    assert!(link.take_out().contains(&Act::HangUp));
-    assert_eq!(link.deadline(), None, "the person tries it again");
+    let key = Identity::new().id().to_owned();
+    let new = Link::connecting(identity.clone(), "Laptop", None);
+    let known = Link::new(identity, "Laptop", key);
+    for (mut link, patience) in [(new, 10), (known, 40)] {
+        link.connect(now);
+        link.opened(Some("a line".into()), now);
+        link.tick(now + Duration::from_secs(patience - 1));
+        assert_eq!(*link.state(), State::Reaching);
+        link.tick(now + Duration::from_secs(patience));
+        assert_eq!(*link.state(), State::Trouble(Trouble::Unreachable));
+        assert!(link.take_out().contains(&Act::HangUp));
+        let is_tried_again = link.deadline().is_some();
+        assert_eq!(is_tried_again, patience == 40, "else the person does it");
+    }
 }
 
 #[tokio::test]
