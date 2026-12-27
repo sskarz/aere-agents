@@ -104,6 +104,55 @@ async fn next(rx: &mut UnboundedReceiver<ClientEvent>) -> ClientEvent {
         .expect("closed")
 }
 
+/// Signing in, the page is there a moment after the press: a window that asked
+/// once hears of it, and of its end.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_window_hears_how_far_an_agent_is_as_it_changes() {
+    let mut env = setup().await;
+    let claude = env.repo.with_file_name("claude");
+    let script = "#!/bin/sh\necho https://claude.example/\nread -r code\n";
+    loft_config::write_program(&claude, script).unwrap();
+    let config = format!("[harness.claude]\npath = {claude:?}\n");
+    std::fs::write(env.paths.config_file(), config).unwrap();
+    env.client.request(Request::ReloadConfig).await.unwrap();
+    let agents = env.client.subscribe(Topic::AgentSetup);
+    let harness = HarnessId(HarnessId::CLAUDE.into());
+    let asks = |action| Request::SetUpAgent {
+        harness: harness.clone(),
+        action,
+    };
+    let mut hears = async |is_it: &dyn Fn(&[AgentSetup]) -> bool| {
+        let comes = async {
+            loop {
+                if let ClientEvent::Snapshot { sub_id, snapshot } = env.rx.recv().await.unwrap()
+                    && sub_id == agents
+                    && let Snapshot::AgentSetup { agents } = snapshot
+                    && is_it(&agents)
+                {
+                    return;
+                }
+            }
+        };
+        let in_time = tokio::time::timeout(Duration::from_secs(60), comes);
+        in_time.await.expect("in time")
+    };
+    hears(&|all| all.is_empty()).await;
+    let from_elsewhere = false;
+    let sign_in = AgentAction::SignIn { from_elsewhere };
+    env.client.request(asks(sign_in)).await.unwrap();
+    hears(&|all| {
+        matches!(all, [AgentSetup { step: AgentStep::SigningIn { page: Some(page), .. }, .. }]
+            if page == "https://claude.example/")
+    })
+    .await;
+    let code = SecretString::new("any");
+    let code = AgentAction::Code { code };
+    env.client.request(asks(code)).await.unwrap();
+    hears(&|all| all.is_empty()).await;
+    env.daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn files_are_listed_and_read_within_the_project_only() {
     let env = setup().await;

@@ -118,37 +118,29 @@ impl SettingsView {
             })
             .into_any_element();
 
-        let mut page = v_flex().child(self.toggle_row(
-            "Generate titles",
-            "After your first message, an agent is asked to name the thread in a few words. Off: the agent's own title, or the first line of the message.",
-            Switch::new("titles-generate")
-                .checked(generate)
-                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    // Off is the default.
-                    let value = if *on {
-                        SettingValue::Bool(true)
-                    } else {
-                        SettingValue::Unset
-                    };
-                    this.write(&["titles", "generate"], value, true, cx);
-                }))
-                .into_any_element(),
-            p,
-        ));
+        let mut page = v_flex().child(
+            self.toggle_row(
+                "Generate titles",
+                "",
+                Switch::new("titles-generate")
+                    .checked(generate)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        // Off is the default.
+                        let value = if *on {
+                            SettingValue::Bool(true)
+                        } else {
+                            SettingValue::Unset
+                        };
+                        this.write(&["titles", "generate"], value, true, cx);
+                    }))
+                    .into_any_element(),
+                p,
+            ),
+        );
         if generate {
             page = page
-                .child(self.setting_row(
-                    "Title agent",
-                    "Which agent writes titles. Same as the thread: the agent the thread runs on.",
-                    picker,
-                    p,
-                ))
-                .child(self.setting_row(
-                    "Title model",
-                    "Leave empty for the agent's default.",
-                    self.text_field(Field::TitleModel),
-                    p,
-                ))
+                .child(self.setting_row("Title agent", "", picker, p))
+                .child(self.setting_row("Title model", "", self.text_field(Field::TitleModel), p))
                 .child(self.setting_row(
                     "Title instructions",
                     "Added to the request, e.g. \"Write titles in English\" or \"Use lowercase\".",
@@ -157,84 +149,74 @@ impl SettingsView {
                 ));
         }
         page = page
-            .child(heading(
-                "Next message",
-                "After each turn, the empty composer shows what you will likely send next. Tab puts it in, to send or edit.",
-                p,
-            ))
-            .child(self.toggle_row(
-                "Suggest the next message",
-                "The thread's agent is asked once after each turn, on the thread's model. It counts toward your plan.",
-                Switch::new("threads-suggest-next")
-                    .cursor_pointer()
-                    .checked(self.config.threads.suggest_next)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        // Off is the default.
-                        let value = if *on {
-                            SettingValue::Bool(true)
-                        } else {
-                            SettingValue::Unset
-                        };
-                        this.write(&["threads", "suggest_next"], value, true, cx);
-                    }))
-                    .into_any_element(),
-                p,
-            ))
-            .child(heading(
-                "Chats outside projects",
-                "What you want remembered is kept on this computer, for every agent you chat with.",
-                p,
-            ))
-            .child(self.toggle_row(
-                "Remember across chats",
-                "Off: a new chat doesn't know what you told an earlier one. What was remembered stays.",
-                Switch::new("threads-remember-chats")
-                    .cursor_pointer()
-                    .checked(self.config.threads.remember_chats)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        // On is the default.
-                        let value = if *on {
-                            SettingValue::Unset
-                        } else {
-                            SettingValue::Bool(false)
-                        };
-                        this.write(&["threads", "remember_chats"], value, true, cx);
-                    }))
-                    .into_any_element(),
-                p,
-            ))
-            .child(heading(
-                "Usage limits",
-                "A thread whose agent runs out of its plan's usage stops and says when the limit resets.",
-                p,
-            ))
+            .child(heading("Next message", "", p))
+            .child(
+                self.toggle_row(
+                    "Suggest the next message",
+                    "Counts toward your plan.",
+                    Switch::new("threads-suggest-next")
+                        .cursor_pointer()
+                        .checked(self.config.threads.suggest_next)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            // Off is the default.
+                            let value = if *on {
+                                SettingValue::Bool(true)
+                            } else {
+                                SettingValue::Unset
+                            };
+                            this.write(&["threads", "suggest_next"], value, true, cx);
+                        }))
+                        .into_any_element(),
+                    p,
+                ),
+            )
+            .child(heading("Chats outside projects", "", p))
+            .child(
+                self.toggle_row(
+                    "Remember across chats",
+                    "",
+                    Switch::new("threads-remember-chats")
+                        .cursor_pointer()
+                        .checked(self.config.threads.remember_chats)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            // On is the default.
+                            let value = if *on {
+                                SettingValue::Unset
+                            } else {
+                                SettingValue::Bool(false)
+                            };
+                            this.write(&["threads", "remember_chats"], value, true, cx);
+                        }))
+                        .into_any_element(),
+                    p,
+                ),
+            )
+            .child(heading("Usage limits", "", p))
             .child(self.when_low_row(p, cx))
-            .child(self.toggle_row(
-                "Carry on when the limit resets",
-                "Limited threads go on by themselves a minute after the reset, then send what was queued. Off: each thread offers it on its own.",
-                Switch::new("threads-resume-at-reset")
-                    .cursor_pointer()
-                    .checked(self.config.threads.resume_at_reset)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        // Off is the default.
-                        let value = if *on {
-                            SettingValue::Bool(true)
-                        } else {
-                            SettingValue::Unset
-                        };
-                        this.write(&["threads", "resume_at_reset"], value, true, cx);
-                    }))
-                    .into_any_element(),
-                p,
-            ));
-        page = page.child(heading(
-            "Archive",
-            "Archived threads leave the sidebar and wait under Archived, where you can bring them back.",
-            p,
-        ));
+            .child(
+                self.toggle_row(
+                    "Carry on when the limit resets",
+                    "",
+                    Switch::new("threads-resume-at-reset")
+                        .cursor_pointer()
+                        .checked(self.config.threads.resume_at_reset)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            // Off is the default.
+                            let value = if *on {
+                                SettingValue::Bool(true)
+                            } else {
+                                SettingValue::Unset
+                            };
+                            this.write(&["threads", "resume_at_reset"], value, true, cx);
+                        }))
+                        .into_any_element(),
+                    p,
+                ),
+            );
+        page = page.child(heading("Archive", "", p));
         page = page.child(self.setting_row(
             "Delete archived threads",
-            "Deletes a thread for good this long after it was archived: its conversation, worktree, checkpoints and attachments. Its branch is kept.",
+            "For good, with its worktree and attachments. Its branch is kept.",
             self.archive_picker(cx),
             p,
         ));
@@ -243,7 +225,7 @@ impl SettingsView {
         if self.archive_custom || !preset {
             page = page.child(self.setting_row(
                 "Days",
-                "How many days after archiving, up to 3650. Press Enter to save; empty or 0 is never.",
+                "0 is never.",
                 self.text_field(Field::ArchiveDays),
                 p,
             ));

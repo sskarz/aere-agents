@@ -349,6 +349,8 @@ mod tests {
             Topic::Devices,
             Topic::Door,
             Topic::DoorPage,
+            Topic::DoorAsks,
+            Topic::AgentSetup,
         ] {
             assert_eq!(code(f.core.device_look(&topic)), ErrorCode::Forbidden);
         }

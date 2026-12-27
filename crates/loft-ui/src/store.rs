@@ -846,6 +846,9 @@ pub enum StoreEvent {
     CommandsUpdated,
     /// Open a terminal and run a command (e.g. 1-click agent CLI login).
     RunCommand(String),
+    /// A computer of the person's own wants to come in, and no page for that
+    /// is open.
+    MachineAsks,
 }
 
 impl gpui_kit::EventEmitter<StoreEvent> for AppStore {}
@@ -1039,6 +1042,8 @@ pub struct AppStore {
     pub moved: Option<(ThreadId, ThreadId)>,
     /// The daemon's browser, and setting one up.
     pub browser_setup: crate::browser_setup::BrowserState,
+    pub(crate) agent_setups: crate::agent_setup::Setups,
+    pub(crate) machines: crate::settings::machines::Machines,
     /// Blank threads left for another folder, or made for a move that didn't
     /// happen. No new chat uses them: they may have settings nobody picked
     /// for it.
@@ -1126,6 +1131,9 @@ pub struct AppStore {
     models_req_gen: u64,
     /// Installed CLIs (`ProbeHarness`).
     pub harness_status: HashMap<HarnessId, loft_protocol::HarnessStatus>,
+    /// Answers in the engine's place.
+    #[cfg(all(test, feature = "test-support"))]
+    stand_in: Option<StandIn>,
     /// Agents whose CLI is being updated now (`UpdateHarness`).
     pub updating_harnesses: std::collections::HashSet<HarnessId>,
     /// Worktrees and branches no active thread works in (Settings ▸
@@ -1261,6 +1269,8 @@ impl AppStore {
             choosing: HashMap::new(),
             moved: None,
             browser_setup: Default::default(),
+            agent_setups: Default::default(),
+            machines: Default::default(),
             set_aside: set_aside.into_iter().collect(),
             automations_open: false,
             requests_on_screen: Default::default(),
@@ -1279,6 +1289,8 @@ impl AppStore {
             models_loading: HashMap::new(),
             models_req_gen: 0,
             harness_status: HashMap::new(),
+            #[cfg(all(test, feature = "test-support"))]
+            stand_in: None,
             updating_harnesses: Default::default(),
             worktree_leftovers: None,
             branches: HashMap::new(),
@@ -1423,6 +1435,8 @@ impl AppStore {
         }
         self.client = Some(client);
         self.browser_after_reconnect(cx);
+        self.follow_agent_setups();
+        self.follow_machines();
         self.models_loading.clear();
         // Let the workspace and selected thread paint first before kicking off
         // CLI probes and model queries (each spawns agent subprocesses).
@@ -1699,36 +1713,44 @@ impl AppStore {
             }
         }
         for harness in all {
-            let body = Request::ProbeHarness {
-                harness: harness.clone(),
-            };
-            self.request_result(body, cx, move |store, result, cx| {
-                if let Ok(Response::HarnessStatus { status }) = result {
-                    let installed = status.installed;
-                    store.harness_status.insert(harness.clone(), status);
-                    store.notice_update(&harness, cx);
-                    // Only query models for installed, enabled agents (avoids
-                    // spawning ACP servers for missing or disabled CLIs).
-                    if installed && !store.disabled_agents.contains(harness.as_str()) {
-                        store.ensure_models(harness, cx);
-                    }
-                    cx.notify();
-                } else if let Err(err) = result
-                    && !store.harness_status.contains_key(&harness)
-                {
-                    let status = loft_protocol::HarnessStatus {
-                        installed: false,
-                        path: None,
-                        version: None,
-                        error: Some(err.message),
-                        update: None,
-                        auth: None,
-                    };
-                    store.harness_status.insert(harness.clone(), status);
-                    cx.notify();
-                }
-            });
+            self.probe_harness(harness, cx);
         }
+    }
+
+    /// Look at one agent again: whether it is there, and signed in to.
+    pub(crate) fn probe_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
+        let body = Request::ProbeHarness {
+            harness: harness.clone(),
+        };
+        self.request_result(body, cx, move |store, result, cx| {
+            if let Ok(Response::HarnessStatus { status }) = result {
+                let installed = status.installed;
+                store.harness_status.insert(harness.clone(), status);
+                store.notice_update(&harness, cx);
+                store.agent_looked_at(&harness, cx);
+                // Only query models for installed, enabled agents (avoids
+                // spawning ACP servers for missing or disabled CLIs).
+                if installed && !store.disabled_agents.contains(harness.as_str()) {
+                    store.ensure_models(harness, cx);
+                }
+                cx.notify();
+            } else if let Err(err) = result
+                && !store.harness_status.contains_key(&harness)
+            {
+                let status = loft_protocol::HarnessStatus {
+                    installed: false,
+                    path: None,
+                    version: None,
+                    error: Some(err.message),
+                    update: None,
+                    auth: None,
+                    is_ours: false,
+                    can_be_set_up: false,
+                };
+                store.harness_status.insert(harness.clone(), status);
+                cx.notify();
+            }
+        });
     }
 
     /// Ensure saved prompts for `project_id` are cached for inline `/` completion.
@@ -1765,9 +1787,18 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Ask the active workspace window to run a shell command in a terminal
-    /// (used by 1-click agent login in Settings ▸ Agents).
-    pub fn run_login_command(&mut self, command: String, cx: &mut Context<Self>) {
+    /// Sign in to `harness` with its own command, in the terminal of the
+    /// open chat. (Those that can do without: `AgentAction::SignIn`.)
+    pub fn run_login_command(
+        &mut self,
+        harness: HarnessId,
+        command: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected.is_none() {
+            self.default_harness = harness;
+            self.new_chat(None, cx);
+        }
         cx.emit(StoreEvent::RunCommand(command));
     }
 
@@ -1803,7 +1834,8 @@ impl AppStore {
         cx.emit(StoreEvent::AgentUpdate {
             harness: harness.clone(),
             version: update.version,
-            can_update: update.command.is_some(),
+            can_update: update.command.is_some()
+                || (self.harness_status.get(harness)).is_some_and(|status| status.is_ours),
         });
     }
 
@@ -1938,6 +1970,11 @@ impl AppStore {
         self.pages.get(self.page_subs.get(&sub_id)?).cloned()
     }
 
+    /// The list of chats is in.
+    pub(crate) fn has_workspace(&self) -> bool {
+        self.ws_ready
+    }
+
     /// Whether this client may use the daemon's browser (a browser session
     /// only when the daemon allows it: `[web] allow_browser`, ADR-0017).
     pub fn pages_allowed(&self) -> bool {
@@ -1997,7 +2034,11 @@ impl AppStore {
     fn on_client_event(&mut self, event: ClientEvent, cx: &mut Context<Self>) {
         match event {
             ClientEvent::Snapshot { sub_id, snapshot } => {
-                if let Snapshot::Terminal {
+                if let Snapshot::AgentSetup { agents } = snapshot {
+                    self.on_agent_setups(sub_id, agents, cx);
+                } else if let Snapshot::Door { status } = snapshot {
+                    self.on_machines(sub_id, status, cx);
+                } else if let Snapshot::Terminal {
                     terminal, replay, ..
                 } = &snapshot
                 {
@@ -2747,6 +2788,14 @@ impl AppStore {
         then: impl FnOnce(&mut Self, Response, &mut Context<Self>) + 'static,
     ) {
         #[cfg(all(test, feature = "test-support"))]
+        if self.stand_in.is_some() {
+            return self.request_result(body, cx, |store, result, cx| {
+                if let Ok(answer) = result {
+                    then(store, answer, cx);
+                }
+            });
+        }
+        #[cfg(all(test, feature = "test-support"))]
         crate::items::built::send(&body);
         // Not connected: the "reconnecting" banner already says so.
         let Some(client) = self.client.clone() else {
@@ -3394,18 +3443,28 @@ impl AppStore {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, Result<Response, ErrorBody>, &mut Context<Self>) + 'static,
     ) {
+        let client = self.client.clone();
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::send(&body);
-        let fut: std::pin::Pin<Box<dyn Future<Output = Result<Response, ErrorBody>>>> =
-            match self.client.clone() {
-                Some(client) => Box::pin(client.request(body)),
-                None => Box::pin(async {
-                    Err(ErrorBody::new(
-                        loft_protocol::ErrorCode::Internal,
-                        "not connected to agentloftd",
-                    ))
-                }),
-            };
+        #[cfg(all(test, feature = "test-support"))]
+        if let Some(engine) = &self.stand_in {
+            let result = engine(&body);
+            cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let _ = this.update(cx, |store, cx| then(store, result, cx));
+            })
+            .detach();
+            return;
+        }
+        let fut: std::pin::Pin<Box<dyn Future<Output = Result<Response, ErrorBody>>>> = match client
+        {
+            Some(client) => Box::pin(client.request(body)),
+            None => Box::pin(async {
+                Err(ErrorBody::new(
+                    loft_protocol::ErrorCode::Internal,
+                    "not connected to agentloftd",
+                ))
+            }),
+        };
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = fut.await;
             let _ = this.update(cx, |store, cx| then(store, result, cx));
@@ -6114,6 +6173,9 @@ pub(crate) fn push_runs(rows: &mut Vec<Row>, items: &[loft_protocol::Item], ixs:
         }
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+type StandIn = std::rc::Rc<dyn Fn(&Request) -> Result<Response, ErrorBody>>;
 
 #[cfg(all(test, feature = "test-support"))]
 #[path = "window_tests.rs"]

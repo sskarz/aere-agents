@@ -704,3 +704,6 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
         .read_with(app.cx, |store, _| store.selected.clone());
     assert_eq!(shown, Some(id("helper")));
 }
+
+#[path = "setting_up_tests.rs"]
+mod setting_up;

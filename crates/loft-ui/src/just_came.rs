@@ -9,6 +9,8 @@ use gpui_kit::{
     Pixels, Point, ScrollEvent, Styled as _, canvas,
 };
 use loft_protocol::RequestId;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 use web_time::Instant;
 
@@ -118,7 +120,14 @@ pub(crate) fn guard(
     id: &RequestId,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let cards = store.read(cx).requests_just_came.clone();
+    guard_among(store.read(cx).requests_just_came.clone(), id)
+}
+
+/// The same, where the window has cards of its own.
+pub(crate) fn guard_among(
+    cards: Rc<RefCell<JustCame>>,
+    id: &RequestId,
+) -> impl IntoElement + use<> {
     let (drawn, id) = (cards.clone(), id.clone());
     let pressed = id.clone();
     canvas(

@@ -107,6 +107,11 @@ struct With {
 }
 
 pub(crate) enum ThreadCmd {
+    /// If `agent`'s process has nothing to do, end it now.
+    Rest {
+        agent: HarnessId,
+        done: oneshot::Sender<()>,
+    },
     /// Try again to write down that a turn ended.
     WriteEnd,
     /// The agent asks to do something that deletes or lasts beyond its
@@ -658,6 +663,12 @@ impl ThreadActor {
                         }
                         let _ = done.send(());
                         return;
+                    }
+                    Some(ThreadCmd::Rest { agent, done }) => {
+                        if self.can_rest() && self.session_harness.as_ref() == Some(&agent) {
+                            self.stop_session().await;
+                        }
+                        let _ = done.send(());
                     }
                     Some(cmd) => {
                         if matches!(cmd, ThreadCmd::AgentInfo { .. }) {
@@ -1280,7 +1291,9 @@ impl ThreadActor {
             ThreadCmd::Settle { reply } => {
                 let _ = reply.send(self.write_end().map(|()| Response::Ok));
             }
-            ThreadCmd::Shutdown { .. } => unreachable!("handled in run loop"),
+            ThreadCmd::Shutdown { .. } | ThreadCmd::Rest { .. } => {
+                unreachable!("handled in run loop")
+            }
         }
     }
 

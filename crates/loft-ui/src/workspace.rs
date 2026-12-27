@@ -202,6 +202,11 @@ pub struct WorkspaceView {
     tucked: Option<bool>,
     /// A chat was asked for because none was open.
     welcomed: bool,
+    /// Until the first chat is there.
+    first_start: Option<Entity<crate::first_start::FirstStart>>,
+    /// To be run in the terminal of this chat once it is open; without one, of
+    /// the new chat that is being made for it.
+    pub(crate) runs_when_open: Option<(Option<ThreadId>, String)>,
     /// The empty chat whose box got the keys when it came up.
     ready_to_type: Option<ThreadId>,
     /// The sidebar lists archived threads too.
@@ -486,6 +491,8 @@ impl WorkspaceView {
             query: String::new(),
             search_open: false,
             welcomed: false,
+            first_start: None,
+            runs_when_open: None,
             ready_to_type: None,
             tucked: None,
             show_archived: false,
@@ -616,6 +623,10 @@ impl WorkspaceView {
                     .update(cx, |panel, cx| panel.open_agent(&t, i, window, cx));
             }
             StoreEvent::Notify { message, error } => {
+                if *error {
+                    // (The chat for it couldn't be made.)
+                    self.runs_when_open = None;
+                }
                 use gpui_kit::component::WindowExt as _;
                 use gpui_kit::component::notification::Notification;
                 let note = Notification::new().message(message.clone());
@@ -756,25 +767,66 @@ impl WorkspaceView {
                     }
                 }
             }
-            StoreEvent::RunCommand(command) => {
-                if let Some(tid) = self.store.read(cx).selected.clone() {
-                    let cmd = command.clone();
-                    self.panel
-                        .update(cx, |p, cx| p.run_action(&tid, "Sign in", cmd, window, cx));
-                } else {
-                    use gpui_kit::component::WindowExt as _;
-                    use gpui_kit::component::notification::{Notification, NotificationType};
-                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(command.clone()));
-                    window.push_notification(
-                        Notification::new()
-                            .message(format!("Copied login command: {command}"))
-                            .with_type(NotificationType::Info),
-                        cx,
-                    );
+            StoreEvent::MachineAsks => {
+                use gpui_kit::component::WindowExt as _;
+                use gpui_kit::component::button::{Button, ButtonVariants as _};
+                use gpui_kit::component::notification::Notification;
+                struct MachineToast;
+                // The one before was answered, or gave up.
+                window.remove_notification::<MachineToast>(cx);
+                // (On its page it can be answered at once.)
+                let is_shown = crate::settings::shows(crate::settings::Section::Machines, cx);
+                if let Some(asking) = self.store.read(cx).machines.asks.clone()
+                    && !is_shown
+                {
+                    let store = self.store.clone();
+                    let note = Notification::new()
+                        .id::<MachineToast>()
+                        .title(format!("{} wants to connect", asking.name))
+                        .action(move |_, _, cx| {
+                            let store = store.clone();
+                            let note = cx.entity().downgrade();
+                            Button::new("machine-asks")
+                                .small()
+                                .primary()
+                                .label("Show")
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    let page = Some(crate::settings::Section::Machines);
+                                    crate::settings::open(store.clone(), page, cx);
+                                    let _ = note.update(cx, |n, cx| n.dismiss(window, cx));
+                                })
+                        });
+                    window.push_notification(note, cx);
                 }
+            }
+            StoreEvent::RunCommand(command) => {
+                let open = self.store.read(cx).selected.clone();
+                self.runs_when_open = Some((open, command.clone()));
+                self.run_when_open(window, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Run what waits for a chat, if that chat is open. In another than it was
+    /// meant for nobody expects it.
+    fn run_when_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        let Some(open) = store.selected_thread().map(|thread| thread.read(cx)) else {
+            return;
+        };
+        let Some(model) = &open.model else {
+            return;
+        };
+        let (id, is_new) = (open.id.clone(), model.turns.is_empty());
+        if let Some((meant, command)) = self.runs_when_open.take()
+            && meant.map_or(is_new, |meant| meant == id)
+        {
+            self.panel.update(cx, |p, cx| {
+                p.run_action(&id, "Sign in", command, window, cx)
+            });
+        }
     }
 
     fn apply_dev_tab(
@@ -6404,23 +6456,24 @@ impl WorkspaceView {
 
     /// No chat open: a new one starts by itself, unless there is no agent
     /// to talk to yet.
-    fn render_welcome(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.first_start.is_none() && crate::first_start::is_due(self.store.read(cx)) {
+            let (store, cue) = (self.store.clone(), self.cue.clone());
+            let page = cx.new(|cx| crate::first_start::FirstStart::new(&store, cue, cx));
+            self.first_start = Some(page);
+        }
+        // It stays until the first chat is there.
+        if let Some(page) = &self.first_start {
+            return v_flex().flex_1().child(page.clone()).into_any_element();
+        }
         let store = self.store.read(cx);
-        let ready = matches!(store.conn, ConnState::Connected) && store.selected.is_none();
-        let known = |id: &str| store.harness_status.get(&HarnessId(id.into()));
-        let installed = |id: &str| known(id).is_some_and(|s| s.installed);
-        let any = (store.available_harnesses_all().iter()).any(|(id, _)| installed(id));
-        let missing: Vec<_> = [
-            (HarnessId::CLAUDE, "npm i -g @anthropic-ai/claude-code"),
-            (HarnessId::CODEX, "npm i -g @openai/codex"),
-        ]
-        .into_iter()
-        .filter(|(id, _)| known(id).is_some_and(|s| !s.installed))
-        .collect();
+        let ready = matches!(store.conn, ConnState::Connected)
+            && store.has_workspace()
+            && store.selected.is_none();
         let first = first_agent(
             &store.default_harness,
             &store.available_harnesses_all(),
-            |id| known(id).map(|s| s.installed),
+            |id| (store.harness_status.get(&HarnessId(id.into()))).map(|s| s.installed),
         );
         if ready
             && !self.welcomed
@@ -6435,43 +6488,7 @@ impl WorkspaceView {
                 })
             });
         }
-        v_flex()
-            .flex_1()
-            .px_4()
-            .items_center()
-            .justify_center()
-            .gap_6()
-            .when(ready && !any && !missing.is_empty(), |d| {
-                d.child(hero("Which agent is yours?", true, p))
-                    .child(
-                        v_flex()
-                            .gap_3()
-                            .children(missing.into_iter().map(|(id, install)| {
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(crate::brand::agent_logo(id, px(18.), p))
-                                    .child(
-                                        div()
-                                            .w(px(100.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(harness_name(&HarnessId(id.into()))),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(px(6.))
-                                            .bg(p.muted)
-                                            .font_family(p.mono.clone())
-                                            .text_size(p.mono_size)
-                                            .child(crate::settings::selectable(install)),
-                                    )
-                            })),
-                    )
-            })
-            .into_any_element()
+        v_flex().flex_1().into_any_element()
     }
 }
 
@@ -6602,6 +6619,9 @@ impl Render for WorkspaceView {
         {
             self.apply_dev_tab(&dev, thread, window, cx);
         }
+        if self.runs_when_open.is_some() {
+            cx.defer_in(window, |this, window, cx| this.run_when_open(window, cx));
+        }
         let disconnected = matches!(self.store.read(cx).conn, ConnState::Disconnected(_));
         // A window on another computer says which, and why it can't reach
         // it (SSH's reason, put in words).
@@ -6662,9 +6682,10 @@ impl Render for WorkspaceView {
             }
             Some(thread) => {
                 self.welcomed = false;
+                self.first_start = None;
                 self.render_panes(thread, &p, window, cx)
             }
-            None => self.render_welcome(&p, cx),
+            None => self.render_welcome(cx),
         };
         let body = self.with_details_dock(body, window, cx);
         // A phone: the sidebar is the whole screen, sliding the conversation

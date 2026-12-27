@@ -15,8 +15,8 @@ fn scratch_paths(dir: &std::path::Path) -> Paths {
     paths
 }
 
-struct Fixture {
-    core: Arc<Core>,
+pub(crate) struct Fixture {
+    pub(crate) core: Arc<Core>,
     _dir: tempfile::TempDir,
     db: PathBuf,
 }
@@ -8229,7 +8229,7 @@ impl Harness for HandedHarness {
 }
 
 /// A thread in a turn, and the agent's side of it.
-async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
+pub(crate) async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
     let (f, thread, ends, _) = handed_on().await;
     (f, thread, ends)
 }

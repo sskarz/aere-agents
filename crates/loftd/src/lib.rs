@@ -7,7 +7,7 @@ pub mod bridge;
 mod conn;
 pub mod device_cli;
 pub mod door;
-mod google;
+mod downloads;
 mod http;
 mod inbox;
 pub mod mcp;
@@ -62,7 +62,15 @@ pub struct DaemonOptions {
 /// none.
 pub fn browser_parts() -> loft_core::BrowserParts {
     loft_core::BrowserParts {
-        source: Some(Arc::new(google::Google::new())),
+        source: Some(Arc::new(downloads::Downloads::of_google())),
+        ..Default::default()
+    }
+}
+
+/// The way to agents that aren't installed.
+pub fn agent_parts() -> loft_core::AgentParts {
+    loft_core::AgentParts {
+        source: Some(Arc::new(downloads::Downloads::of_npm())),
         ..Default::default()
     }
 }
@@ -144,6 +152,11 @@ impl Daemon {
                 }),
                 browser: if opts.check_agent_updates {
                     browser_parts()
+                } else {
+                    Default::default()
+                },
+                agents: if opts.check_agent_updates {
+                    agent_parts()
                 } else {
                     Default::default()
                 },

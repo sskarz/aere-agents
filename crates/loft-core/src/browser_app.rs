@@ -1,3 +1,4 @@
+// Changed for Aere Agents: new here.
 //! Setting up a browser for agents' pages where there is none: Google's own
 //! Chrome, downloaded into `<home>/private/chrome` (`aere-chrome`), kept up
 //! to date while it is used, and deleted again when the person says so.
@@ -113,6 +114,11 @@ impl Stop {
     /// Until that is so. For one who waits.
     pub async fn told(&self) {
         self.told.notified().await;
+    }
+
+    /// For what looks at it now and then.
+    pub(crate) fn flag(&self) -> &AtomicBool {
+        &self.now
     }
 
     pub(crate) fn stop(&self) {

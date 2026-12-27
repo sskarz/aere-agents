@@ -5,6 +5,7 @@
 
 mod agent_limits;
 mod agent_role;
+mod agent_setup;
 mod agent_updates;
 mod allowed_commands;
 mod automations;
@@ -32,6 +33,7 @@ mod remote;
 mod scripts;
 mod secrets;
 mod settings;
+mod sign_in;
 mod sites;
 mod suggestions;
 mod terminals;
@@ -57,6 +59,7 @@ pub use projects::{AppHere, ChatSeen, Notice};
 pub use remote::RemotePolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use thread::{Outgoing, ThreadCmd, ThreadHandle};
@@ -254,6 +257,8 @@ pub struct CoreOptions {
     pub fetch_prices: Option<PriceFetcher>,
     /// The browsers of this computer, and the way to one where there is none.
     pub browser: BrowserParts,
+    /// The way to agents that aren't installed.
+    pub agents: AgentParts,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -273,6 +278,7 @@ pub struct CoreOptions {
     pub idle_timeout: Option<Duration>,
 }
 
+pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 pub use pages::Installed;
@@ -300,6 +306,7 @@ impl Default for CoreOptions {
             fetch: None,
             fetch_prices: None,
             browser: BrowserParts::default(),
+            agents: AgentParts::default(),
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
@@ -319,6 +326,8 @@ pub struct Core {
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
+    /// How often [`Self::forget_agent`] was called.
+    forgotten: std::sync::atomic::AtomicU64,
     /// In-progress items being streamed, overlaid on snapshots.
     live: Mutex<HashMap<ItemId, Item>>,
     terminals: terminals::Terminals,
@@ -327,6 +336,8 @@ pub struct Core {
     /// What agents made for the person.
     shelf: project_artifacts::Shelf,
     setup: Arc<browser_app::Setup>,
+    /// Agents that are being set up or signed in to.
+    setups: agent_setup::Setups,
     /// The sites the person let agents use there (ADR-0017 §11).
     sites: sites::Sites,
     /// Simulators and emulators (ADR-0020).
@@ -572,6 +583,8 @@ impl Core {
         });
         let chrome = opts.paths.as_ref().map(|p| p.private_dir().join("chrome"));
         let setup = Arc::new(browser_app::Setup::new(&opts.browser, chrome));
+        let agents = opts.paths.as_ref().map(|p| p.agents_dir());
+        let setups = agent_setup::Setups::new(&opts.agents, agents, opts.env.clone());
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
@@ -586,6 +599,7 @@ impl Core {
             bus,
             harnesses: harnesses.into_iter().map(|h| (h.id().0, h)).collect(),
             threads: Mutex::new(HashMap::new()),
+            forgotten: Default::default(),
             live: Mutex::new(HashMap::new()),
             terminals: terminals::Terminals::default(),
             pages: pages::Pages::new(programs),
@@ -593,7 +607,8 @@ impl Core {
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
             config: std::sync::RwLock::new(opts.config.clone()),
-            env: std::sync::RwLock::new(opts.env.clone()),
+            env: std::sync::RwLock::new(setups.with_own()),
+            setups,
             harness_status_cache: Mutex::new(HashMap::new()),
             modes: Mutex::default(),
             models: Mutex::new(HashMap::new()),
@@ -1024,12 +1039,15 @@ impl Core {
                 status: status.clone(),
             });
         }
+        let forgotten = self.forgotten.load(Ordering::Relaxed);
         let path = self.harness_bin(harness);
         let hcfg = harness_config(&self.config(), harness);
         let env = agent_env(&base_env, &hcfg);
         let fetch = self.opts.fetch.clone();
         let latest = self.latest_releases.clone();
         let id = harness.as_str().to_owned();
+        let can_be_set_up = hcfg.path == "auto" && self.setups.can_set_up(harness);
+        let is_ours = path.as_ref().is_ok_and(|path| self.setups.holds(path));
         let status = tokio::task::spawn_blocking(move || {
             let path = match path {
                 Ok(path) => path,
@@ -1041,15 +1059,15 @@ impl Core {
                         error: Some(format!("`{bin}` was not found on your login shell's PATH")),
                         update: None,
                         auth: None,
+                        is_ours: false,
+                        can_be_set_up,
                     };
                 }
             };
-            let out = std::process::Command::new(&path)
-                .arg("--version")
-                .env_clear()
-                .envs(env.iter())
-                .stdin(std::process::Stdio::null())
-                .output();
+            let mut asks = std::process::Command::new(&path);
+            asks.arg("--version").env_clear().envs(env.iter());
+            in_no_project(&mut asks, &env);
+            let out = asks.stdin(std::process::Stdio::null()).output();
             let (version, error) = match out {
                 Ok(o) if o.status.success() => (
                     String::from_utf8_lossy(&o.stdout)
@@ -1068,16 +1086,25 @@ impl Core {
                 .as_deref()
                 .zip(fetch)
                 .and_then(|(installed, fetch)| {
-                    let install = agent_updates::locate(&id, &path, &env)?;
+                    let install = match is_ours {
+                        true => agent_updates::own(&id)?,
+                        false => agent_updates::locate(&id, &path, &env)?,
+                    };
                     let newest = latest.get(&install.source, &fetch)?;
-                    agent_updates::is_newer(&newest, installed).then(|| {
-                        loft_protocol::HarnessUpdate {
-                            version: newest,
-                            command: install.command_line(),
-                        }
+                    // Ours are what npm has, also when that took one back.
+                    let is_due = match is_ours {
+                        true => agent_updates::is_another(&newest, installed),
+                        false => agent_updates::is_newer(&newest, installed),
+                    };
+                    is_due.then(|| loft_protocol::HarnessUpdate {
+                        version: newest,
+                        command: install.command_line(),
                     })
                 });
-            let auth = probe_harness_auth(&id, &path, &env);
+            let mut auth = probe_harness_auth(&id, &path, &env);
+            if let Some(auth) = &mut auth {
+                auth.in_app = sign_in::Way::of(&HarnessId(id), false).is_some();
+            }
             loft_protocol::HarnessStatus {
                 installed: true,
                 path: Some(path.to_string_lossy().into_owned()),
@@ -1085,25 +1112,38 @@ impl Core {
                 error,
                 update,
                 auth,
+                is_ours,
+                can_be_set_up: false,
             }
         })
         .await
         .map_err(internal)?;
-        lock(&self.harness_status_cache).insert(
-            harness.as_str().to_owned(),
-            (std::time::Instant::now(), status.clone()),
-        );
+        // What was found before the agent changed is no longer true.
+        let mut known = lock(&self.harness_status_cache);
+        if self.forgotten.load(Ordering::Relaxed) == forgotten {
+            let now = std::time::Instant::now();
+            known.insert(harness.as_str().to_owned(), (now, status.clone()));
+        }
+        drop(known);
         Ok(Response::HarnessStatus { status })
     }
 
     /// Install the harness CLI's latest release with the package manager it
     /// came from, then probe it again.
-    async fn update_harness(&self, harness: &HarnessId) -> CoreResult<Response> {
+    async fn update_harness(self: &Arc<Self>, harness: &HarnessId) -> CoreResult<Response> {
         let failed = |msg: String| ErrorBody::new(ErrorCode::Internal, msg);
         let env = self.env_async().await;
         let path = self
             .harness_bin(harness)
             .map_err(|bin| failed(format!("`{bin}` isn't installed")))?;
+        if self.setups.holds(&path) {
+            let stop = self.download_agent(harness)?;
+            return match self.agent_stood(harness, &stop).await? {
+                true => self.probe_harness(harness).await,
+                // The person took it back.
+                false => Ok(Response::Ok),
+            };
+        }
         let install = agent_updates::locate(harness.as_str(), &path, &env).ok_or_else(|| {
             failed("Agentloft can't tell how this agent was installed; update it the way you installed it.".into())
         })?;
@@ -1163,11 +1203,17 @@ impl Core {
                 install.command_line().unwrap_or_default()
             )));
         }
-        // A newer CLI may offer different models.
+        self.forget_agent(harness);
+        self.probe_harness(harness).await
+    }
+
+    /// Its program or its account changed, and either may offer other models.
+    pub(crate) fn forget_agent(&self, harness: &HarnessId) {
         lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
-        lock(&self.harness_status_cache).remove(harness.as_str());
-        self.probe_harness(harness).await
+        let mut known = lock(&self.harness_status_cache);
+        self.forgotten.fetch_add(1, Ordering::Relaxed);
+        known.remove(harness.as_str());
     }
 
     /// Models a live session reported (ACP agents list theirs at start).
@@ -1432,6 +1478,7 @@ impl Core {
     /// Atomically replace the live login environment (called when background
     /// login-shell capture finishes after instant daemon boot).
     pub fn update_env(&self, new_env: Arc<HashMap<String, String>>) {
+        let new_env = self.setups.login(new_env);
         let path_changed = {
             let mut guard = self.env.write().unwrap_or_else(|e| e.into_inner());
             let changed = guard.get("PATH") != new_env.get("PATH");
@@ -1573,11 +1620,16 @@ impl Core {
                 replay: replay.into(),
             });
         }
-        if matches!(topic, Topic::Door | Topic::DoorPage) {
+        if matches!(topic, Topic::Door | Topic::DoorPage | Topic::DoorAsks) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
                 "the door for other machines is the daemon's",
             ));
+        }
+        if let Topic::AgentSetup = topic {
+            return Ok(Snapshot::AgentSetup {
+                agents: self.agent_setups().borrow().clone(),
+            });
         }
         if matches!(topic, Topic::Devices | Topic::Device(_)) {
             return Err(ErrorBody::new(
@@ -1626,7 +1678,9 @@ impl Core {
                 | Topic::Devices
                 | Topic::Device(_)
                 | Topic::Door
-                | Topic::DoorPage => None,
+                | Topic::DoorPage
+                | Topic::DoorAsks
+                | Topic::AgentSetup => None,
                 Topic::Thread(id) => match s.thread(id)? {
                     None => None,
                     Some(thread) => {
@@ -2708,6 +2762,7 @@ impl Core {
             Request::ListCommands { harness, cwd } => self.list_commands(&harness, cwd).await,
             Request::ProbeHarness { harness } => self.probe_harness(&harness).await,
             Request::UpdateHarness { harness } => self.update_harness(&harness).await,
+            Request::SetUpAgent { harness, action } => self.set_up_agent(&harness, action).await,
             Request::FindFiles { root, query, limit } => {
                 let dir = self.root_dir(&root)?;
                 let files = self.file_index(dir).await?;
@@ -3435,6 +3490,7 @@ impl Core {
     pub async fn shutdown(&self) {
         self.terminals.shutdown();
         self.setup.cancel();
+        let mut signing_in = self.setups.shutdown();
         self.pages.shutdown().await;
         self.settle_artifacts().await;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);
@@ -3453,6 +3509,7 @@ impl Core {
             for w in waits {
                 let _ = w.await;
             }
+            while signing_in.join_next().await.is_some() {}
         })
         .await;
     }
@@ -3466,7 +3523,8 @@ impl Core {
                 || s.threads()?
                     .iter()
                     .any(|t| !t.waiting_on.is_empty() || t.starts_again)
-                || self.plan_use.any_changing())
+                || self.plan_use.any_changing()
+                || self.setups.is_busy())
         })
         .unwrap_or(true)
     }
@@ -3791,6 +3849,19 @@ pub(crate) fn harness_config(
     }
 }
 
+/// An agent that is only asked something runs in the person's home folder:
+/// where it runs it reads a project's settings, and the engine may have been
+/// started in a project.
+pub(crate) fn in_no_project(
+    cmd: &mut std::process::Command,
+    env: &std::collections::HashMap<String, String>,
+) {
+    let home = env.get("HOME").or_else(|| env.get("USERPROFILE"));
+    if let Some(home) = home.filter(|home| std::path::Path::new(home).is_dir()) {
+        cmd.current_dir(home);
+    }
+}
+
 /// Run a fast, non-interactive CLI status command with a short timeout.
 fn quick_cli_output(
     binary: &std::path::Path,
@@ -3804,6 +3875,7 @@ fn quick_cli_output(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    in_no_project(&mut cmd, env);
     let mut child = cmd.spawn().ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
@@ -3843,6 +3915,7 @@ fn probe_harness_auth(
                     account: Some("API key / token".into()),
                     login_command: Some("claude auth login".into()),
                     hint: None,
+                    in_app: false,
                 });
             }
             // Fast local check (~0.1ms) before spawning `claude auth status` (~400ms).
@@ -3864,6 +3937,7 @@ fn probe_harness_auth(
                     account: email,
                     login_command: Some("claude auth login".into()),
                     hint: None,
+                    in_app: false,
                 });
             }
             if let Some(out) = quick_cli_output(binary, &["auth", "status"], env)
@@ -3882,6 +3956,7 @@ fn probe_harness_auth(
                         account,
                         login_command: Some("claude auth login".into()),
                         hint: (!logged_in).then(|| "Run `claude auth login` to sign in.".into()),
+                        in_app: false,
                     });
                 }
             }
@@ -3890,6 +3965,7 @@ fn probe_harness_auth(
                 account: None,
                 login_command: Some("claude auth login".into()),
                 hint: Some("Run `claude auth login` to sign in.".into()),
+                in_app: false,
             })
         }
         HarnessId::CODEX => {
@@ -3899,12 +3975,30 @@ fn probe_harness_auth(
                     account: Some("OPENAI_API_KEY".into()),
                     login_command: Some("codex login".into()),
                     hint: None,
+                    in_app: false,
                 });
             }
             let codex_home = env
                 .get("CODEX_HOME")
                 .map(PathBuf::from)
                 .or_else(|| home.as_ref().map(|h| h.join(".codex")));
+            // With a provider of the person's own there is nothing to sign in to.
+            let config = codex_home.as_ref().map(|d| d.join("config.toml"));
+            let has_own = config
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .and_then(|t| t.parse::<toml::Table>().ok())
+                .is_some_and(|t| {
+                    let name = t.get("model_provider").and_then(|p| p.as_str());
+                    let Some(name) = name.filter(|name| *name != "openai") else {
+                        return false;
+                    };
+                    // (One in front of OpenAI takes OpenAI's sign-in.)
+                    let its = |key| t.get("model_providers")?.get(name)?.get(key);
+                    !its("requires_openai_auth").is_some_and(|b| b.as_bool() == Some(true))
+                });
+            if has_own {
+                return None;
+            }
             let auth_file = codex_home.map(|d| d.join("auth.json"));
             let signed_in = auth_file
                 .as_ref()
@@ -3915,12 +4009,18 @@ fn probe_harness_auth(
                         .and_then(|s| s.as_str())
                         .is_some_and(|s| !s.is_empty())
                         || v.get("tokens").is_some_and(|t| !t.is_null())
+                })
+                // It may keep its sign-in in the system's keychain.
+                || quick_cli_output(binary, &["login", "status"], env).is_some_and(|out| {
+                    let says = |text: &[u8]| String::from_utf8_lossy(text).contains("Logged in");
+                    out.status.success() && (says(&out.stdout) || says(&out.stderr))
                 });
             Some(loft_protocol::HarnessAuth {
                 signed_in,
                 account: signed_in.then(|| "ChatGPT / Codex account".into()),
                 login_command: Some("codex login".into()),
                 hint: (!signed_in).then(|| "Run `codex login` to sign in.".into()),
+                in_app: false,
             })
         }
         HarnessId::KIRO => {
@@ -3935,6 +4035,7 @@ fn probe_harness_auth(
                     account,
                     login_command: Some("kiro-cli login".into()),
                     hint: (!signed_in).then(|| "Run `kiro-cli login` to sign in.".into()),
+                    in_app: false,
                 });
             }
             Some(loft_protocol::HarnessAuth {
@@ -3942,6 +4043,7 @@ fn probe_harness_auth(
                 account: None,
                 login_command: Some("kiro-cli login".into()),
                 hint: Some("Run `kiro-cli login` to sign in.".into()),
+                in_app: false,
             })
         }
         HarnessId::ANTIGRAVITY => {
@@ -3955,6 +4057,7 @@ fn probe_harness_auth(
                 account: has_creds.then(|| "Google Antigravity".into()),
                 login_command: Some("agy acp --login".into()),
                 hint: (!has_creds).then(|| "Run `agy acp --login` to sign in.".into()),
+                in_app: false,
             })
         }
         HarnessId::OPENCODE => {
@@ -3978,10 +4081,81 @@ fn probe_harness_auth(
                 login_command: Some("opencode auth login".into()),
                 hint: (!signed_in)
                     .then(|| "Run `opencode auth login` to configure providers.".into()),
+                in_app: false,
+            })
+        }
+        HarnessId::COPILOT => {
+            // With a provider of the person's own there is nothing to sign in to.
+            if has_env("COPILOT_PROVIDER_BASE_URL") {
+                return None;
+            }
+            let has_token = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
+                .into_iter()
+                .any(has_env);
+            // Its token is in the system's keychain; whose it is stands here.
+            let account = env
+                .get("COPILOT_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.as_ref().map(|h| h.join(".copilot")))
+                .and_then(|d| std::fs::read_to_string(d.join("config.json")).ok())
+                .and_then(|t| copilot_account(&t))
+                // Without one of its own it takes the one of GitHub's `gh`.
+                .or_else(|| {
+                    let hosts = gh_folder(env, home.as_deref())?.join("hosts.yml");
+                    gh_account(&std::fs::read_to_string(hosts).ok()?)
+                });
+            let signed_in = has_token || account.is_some();
+            Some(loft_protocol::HarnessAuth {
+                signed_in,
+                account: account.or_else(|| has_token.then(|| "GitHub token".into())),
+                login_command: Some("copilot login".into()),
+                hint: (!signed_in).then(|| "Run `copilot login` to sign in.".into()),
+                in_app: false,
             })
         }
         _ => None,
     }
+}
+
+/// Whose account Copilot's `config.json` says it uses. (`loggedInUsers` in
+/// its `api.schema.json`; the file begins with comments.)
+fn copilot_account(config: &str) -> Option<String> {
+    let lines = config.lines();
+    let json: String = lines
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
+    let config: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let user = config.get("loggedInUsers")?.as_array()?.first()?;
+    let login = user.get("login").and_then(|l| l.as_str());
+    Some(login.unwrap_or("GitHub").to_owned())
+}
+
+/// Where GitHub's `gh` keeps its settings.
+fn gh_folder(
+    env: &std::collections::HashMap<String, String>,
+    home: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    let set = |key| env.get(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    set("GH_CONFIG_DIR")
+        .or_else(|| Some(set("XDG_CONFIG_HOME")?.join("gh")))
+        .or_else(|| match cfg!(windows) {
+            true => Some(
+                set("AppData")
+                    .or_else(|| set("APPDATA"))?
+                    .join("GitHub CLI"),
+            ),
+            false => Some(home?.join(".config/gh")),
+        })
+}
+
+/// Who is signed in to github.com, as the `hosts.yml` of `gh` says it.
+fn gh_account(hosts: &str) -> Option<String> {
+    let its = hosts.lines().skip_while(|line| *line != "github.com:");
+    let user = its
+        .skip(1)
+        .take_while(|line| line.starts_with(char::is_whitespace))
+        .find_map(|line| line.trim().strip_prefix("user:"))?;
+    Some(user.trim().to_owned()).filter(|user| !user.is_empty())
 }
 
 /// Whether `icon` is already one Agentloft keeps (in `<home>/icons`), so it
@@ -4098,6 +4272,8 @@ fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
+#[cfg(all(test, unix))]
+mod agent_setup_tests;
 #[cfg(test)]
 mod browser_app_tests;
 #[cfg(test)]

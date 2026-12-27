@@ -1,6 +1,8 @@
-//! Settings → Other computers: Agentloft on another computer over SSH.
+// Changed for Aere Agents.
+//! Settings → Your machines, over SSH: a window on another computer.
 //! Connect to one (typed, connected to before, or from `~/.ssh/config`),
 //! forget one, and see whether other computers can connect to this one.
+//! Out of the way until somebody asks for it.
 //!
 //! Desktop only: a window on another computer is the desktop app's.
 
@@ -15,7 +17,9 @@ use gpui_kit::{
 };
 
 #[derive(Default)]
-pub(super) struct ComputersPage {
+pub(super) struct SshPage {
+    /// Somebody asked for it.
+    is_open: bool,
     /// The host field, and its subscription.
     input: Option<(Entity<InputState>, Subscription)>,
     /// What's wrong with what was typed.
@@ -68,23 +72,14 @@ Set-Service sshd -StartupType Automatic; Start-Service sshd";
 /// This system's SSH server: its name, and how to turn it on.
 fn ssh_server() -> (&'static str, &'static str) {
     if cfg!(target_os = "macos") {
-        (
-            "Remote Login",
-            "Off: turn on Remote Login in System Settings ▸ General ▸ Sharing to let other \
-             computers connect.",
-        )
+        ("Remote Login", "Off")
     } else if cfg!(windows) {
         (
             "OpenSSH Server",
-            "Off: copy the setup command and run it in PowerShell as administrator. It installs \
-             Windows' SSH server and starts it.",
+            "Off: run the setup command in PowerShell as administrator.",
         )
     } else {
-        (
-            "SSH server",
-            "Off: install and start your system's OpenSSH server (sshd) to let other computers \
-             connect.",
-        )
+        ("SSH server", "Off: install and start OpenSSH (sshd).")
     }
 }
 
@@ -92,7 +87,7 @@ impl SettingsView {
     fn connect_to(&mut self, host: String, cx: &mut Context<Self>) {
         let host = host.trim().to_owned();
         if !loft_client::valid_destination(&host) {
-            self.computers.error = Some(if host.is_empty() {
+            self.ssh.error = Some(if host.is_empty() {
                 "Type a host first.".into()
             } else {
                 format!("“{host}” isn't an SSH host: use an alias, host or user@host.")
@@ -100,35 +95,63 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        self.computers.error = None;
+        self.ssh.error = None;
         cx.notify();
         cx.defer(move |cx| {
             crate::windows::open_remote(host, cx);
         });
     }
 
-    pub(super) fn computers_page(
+    /// The person's machines, and under them what goes over SSH.
+    pub(super) fn machines_page(
         &mut self,
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.computers.asked {
-            self.computers.asked = true;
+        if self.machines.is_none() {
+            let store = self.store.clone();
+            let page = cx.new(|cx| super::machines::MachinesView::new(&store, cx));
+            self.machines = Some(page);
+        }
+        let ssh = if self.ssh.is_open {
+            // (It may be long: many computers.)
+            self.ssh_page(p, window, cx)
+        } else {
+            let open = Button::new("ssh-open")
+                .small()
+                .ghost()
+                .cursor_pointer()
+                .label("Over SSH…")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ssh.is_open = true;
+                    cx.notify();
+                }));
+            h_flex().pt_1().ml(px(-8.)).child(open).into_any_element()
+        };
+        v_flex()
+            .children(self.machines.clone())
+            .child(ssh)
+            .into_any_element()
+    }
+
+    fn ssh_page(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.ssh.asked {
+            self.ssh.asked = true;
             cx.spawn(async move |this, cx| {
                 let (listening, reach) = cx
                     .background_executor()
                     .spawn(async { look_at_this_computer() })
                     .await;
                 let _ = this.update(cx, |this, cx| {
-                    this.computers.remote_login = Some(listening);
-                    this.computers.reach_me = reach;
+                    this.ssh.remote_login = Some(listening);
+                    this.ssh.reach_me = reach;
                     cx.notify();
                 });
             })
             .detach();
         }
-        if self.computers.input.is_none() {
+        if self.ssh.input.is_none() {
             let input =
                 cx.new(|cx| InputState::new(window, cx).placeholder("user@host or an alias"));
             let sub = cx.subscribe_in(&input, window, |this, state, event, _, cx| {
@@ -137,21 +160,19 @@ impl SettingsView {
                     this.connect_to(host, cx);
                 }
             });
-            self.computers.input = Some((input, sub));
+            self.ssh.input = Some((input, sub));
         }
         let input = self
-            .computers
+            .ssh
             .input
             .as_ref()
             .map(|(i, _)| i.clone())
             .expect("made above");
 
-        let mut page = v_flex().child(super::web::heading(
-            "Connect to another computer",
-            "Opens a window on the Agentloft of another computer, over SSH. It signs in with your \
-             SSH keys and ~/.ssh/config, and opens nothing to the network on either computer.",
-            p,
-        ));
+        let mut page =
+            v_flex()
+                .w_full()
+                .child(super::web::heading("Open a window over SSH", "", p));
         let typed = input.clone();
         page = page.child(
             h_flex()
@@ -170,7 +191,7 @@ impl SettingsView {
                         })),
                 ),
         );
-        if let Some(error) = &self.computers.error {
+        if let Some(error) = &self.ssh.error {
             page = page.child(
                 div()
                     .pt_2()
@@ -201,9 +222,9 @@ impl SettingsView {
 
         // This computer, for the other side.
         let (server, how) = ssh_server();
-        let login = match self.computers.remote_login {
+        let login = match self.ssh.remote_login {
             None => "Looking…",
-            Some(true) => "On: other computers can sign in to this one over SSH.",
+            Some(true) => "On",
             Some(false) => how,
         };
         let set_up = if cfg!(target_os = "macos") {
@@ -216,7 +237,7 @@ impl SettingsView {
                     cx.open_url("x-apple.systempreferences:com.apple.Sharing-Settings.extension")
                 })
                 .into_any_element()
-        } else if cfg!(windows) && self.computers.remote_login == Some(false) {
+        } else if cfg!(windows) && self.ssh.remote_login == Some(false) {
             Button::new("computers-ssh-setup")
                 .small()
                 .outline()
@@ -230,19 +251,13 @@ impl SettingsView {
             div().into_any_element()
         };
         page = page
-            .child(super::web::heading(
-                "Connecting to this computer",
-                "Another computer needs SSH access to this one, and Agentloft installed here \
-                 (this version or later). Keep Agentloft open here so agents can use your \
-                 sign-ins.",
-                p,
-            ))
+            .child(super::web::heading("This computer", "", p))
             .child(row(server, login, set_up, p));
-        if let Some(reach) = self.computers.reach_me.clone() {
+        if let Some(reach) = self.ssh.reach_me.clone() {
             let copy = reach.clone();
             page = page.child(row(
                 "Address",
-                &format!("On the other computer, connect to {reach}"),
+                &reach,
                 Button::new("computers-copy-address")
                     .small()
                     .ghost()
