@@ -36,7 +36,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - At most eight threads it started run at once, those it writes to again among them.
 - A phone of the person's plugged in to this computer is asked about, below full access. A yes holds for the session.
 - What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most.
-- The browser it drives doesn't reach the engine's own web page at its port or names. When web access is turned on or changed, that browser starts again and its tabs close.
+- The browser it drives doesn't reach the engine's own web page at its port or names, unless a proxy set for the whole computer takes it there; it would still have to pair. When web access is turned on or changed, that browser starts again and its tabs close.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 

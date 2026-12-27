@@ -91,6 +91,9 @@ struct StoredSession {
     created_ms: i64,
     last_seen_ms: i64,
     expires_ms: i64,
+    /// It came in by the website agentloft had, which isn't here.
+    #[serde(default, rename = "ticket", skip_serializing)]
+    by_website: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -263,7 +266,7 @@ impl Auth {
         {
             stored.sort_by_key(|s| (s.last_seen_ms, s.created_ms));
             for s in stored {
-                if s.expires_ms <= now {
+                if s.expires_ms <= now || s.by_website {
                     continue;
                 }
                 if let Some(hash) = unhex(&s.hash) {
@@ -507,6 +510,7 @@ impl Auth {
                 created_ms: s.created_ms,
                 last_seen_ms: s.last_seen_ms,
                 expires_ms: s.expires_ms,
+                by_website: false,
             })
             .collect();
         let result = serde_json::to_vec_pretty(&stored)
@@ -789,6 +793,21 @@ mod tests {
             PairError::Invalid
         );
         assert!(auth.pair(&new, addr(1), "", TTL).is_ok());
+    }
+
+    #[test]
+    fn a_browser_that_came_by_the_website_is_signed_out() {
+        let (dir, auth) = auth();
+        let (secret, _) = auth.pair(&auth.token().unwrap(), addr(1), "", TTL).unwrap();
+        let file = dir.path().join("web/sessions.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for (ticket, stays) in [(false, true), (true, false)] {
+            stored[0]["ticket"] = ticket.into();
+            std::fs::write(&file, stored.to_string()).unwrap();
+            let again = Auth::new(dir.path().join("web"));
+            assert_eq!(again.authenticate(&secret).is_some(), stays);
+        }
     }
 
     #[test]

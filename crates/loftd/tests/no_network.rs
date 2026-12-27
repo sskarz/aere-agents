@@ -94,7 +94,12 @@ impl Engine {
                 write_program(&bin.join(program), &stand_in).unwrap();
             }
             let shell = dir.path().join("shell");
-            write_program(&shell, "#!/bin/sh\nexec /usr/bin/env -0\n").unwrap();
+            let is_told = format!(
+                "#!/bin/sh\n[ -z \"$AGENTLOFT_SESSION_PASS$AGENTLOFT_THREAD_ID\" ] || \
+                 echo 'a session of an agent' >> '{}'\nexec /usr/bin/env -0\n",
+                calls.display()
+            );
+            write_program(&shell, &is_told).unwrap();
             command.env("SHELL", shell);
         }
         command.env("PATH", &bin);
@@ -102,6 +107,9 @@ impl Engine {
             command.env(home, &person);
         }
         command
+            // As if a program of an agent's started it: that is not handed on.
+            .env("AGENTLOFT_SESSION_PASS", "an agent's")
+            .env("AGENTLOFT_THREAD_ID", "an agent's")
             .env("AGENTLOFT_FAKE_DEVICES", "1")
             .arg("--home")
             .arg(&paths.home)
