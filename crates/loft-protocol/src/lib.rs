@@ -857,11 +857,13 @@ pub enum Request {
     /// Sign every browser out (the pairing link keeps working).
     WebRevokeAllSessions,
     // -- the door for the person's iPhone and other machines ----------------
-    /// Let the devices that were allowed come in, or send them all away.
+    /// Let the devices that were allowed come in, or send them all away. That is about coming in: the machines that this one opens
+    /// ([`DoorDevice::machine`]) stay open to it until they are removed.
     DoorShare {
         on: bool,
     },
-    /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw.
+    /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw. Allow turns sharing on,
+    /// for another machine once its person said yes too ([`DoorStatus::let_in_by_a_yes`]).
     DoorAnswer {
         allow: bool,
         code: String,
@@ -870,7 +872,8 @@ pub enum Request {
     DoorRemove {
         id: String,
     },
-    /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page.
+    /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page. Once both people said
+    /// yes, sharing is on ([`DoorStatus::let_in_by_a_yes`]).
     DoorConnect {
         to: String,
     },

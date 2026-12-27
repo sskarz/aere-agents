@@ -279,10 +279,10 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `web_rotate_token` | no | no | |
 | `web_revoke_session` | no | no | |
 | `web_revoke_all_sessions` | no | no | |
-| `door_share` | no | no | Whether devices that were allowed may come in |
-| `door_answer` | no | no | The person's answer to a new one |
+| `door_share` | no | no | Whether devices that were allowed may come in. Turned off, this computer still opens the machines it is connected to |
+| `door_answer` | no | no | The person's answer to a new one. A yes turns sharing on, also for those of before; for another machine once its person said yes too |
 | `door_remove` | no | no | |
-| `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes |
+| `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes. That turns sharing on, also for those of before |
 | `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |

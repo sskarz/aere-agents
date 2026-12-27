@@ -62,7 +62,7 @@ pub use gate::{
     MAX_UNASKED_NOES, Next, Now, Pairing, REACHING_TIME, Step, TRIES_TIME, Way,
 };
 pub use handshake::{DeviceHandshake, DeviceStep};
-pub use identity::{Identity, is_presence, is_sign, sign_of};
+pub use identity::{Identity, clean_sign, is_presence, sign_of};
 pub use keys::{KeyProblem, KeyStore};
 pub use line::{Channel, Frame, FrameKind, Problem, SecureLine, Side};
 pub use links::{Invite, LINK_LIFETIME, LinkProblem, SetupLink, clean_kind, clean_route};

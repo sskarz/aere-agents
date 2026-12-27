@@ -1,12 +1,13 @@
 //! Two machines that are connected with each other. Both are ours, without a socket or a clock.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use aere_secure::{Gate, Identity, Pairing, Way, sign_of};
-use aere_wire::{About, Route};
+use aere_wire::{About, Greeting, Refusal, Route};
 use loft_protocol::{DoorConnecting, DoorMachineState};
 
 use super::fake::project;
@@ -27,6 +28,16 @@ struct Two {
     made: usize,
     /// Whether a new line gets there.
     is_near: bool,
+    /// Who else says that it is that machine, and is tried before it.
+    liars: Vec<Lie>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Lie {
+    HasAnotherKey,
+    ProvesNothing,
+    SaysNothing,
+    HangsUp,
 }
 
 fn others(identity: &Arc<Identity>, name: &str) -> Others {
@@ -61,6 +72,7 @@ impl Two {
             lines: HashMap::new(),
             made: 0,
             is_near: true,
+            liars: Vec::new(),
         };
         for at in 0..2 {
             two.move_to(at, &route(&format!("192.0.2.{at}")));
@@ -138,7 +150,16 @@ impl Two {
         match act {
             Do::Dial { conn, there: goal } => {
                 let now = self.all[at].room.now;
-                if self.is_near && goal.sign == sign_of(&self.id(there)) {
+                let address = |n: usize| SocketAddr::from(([198, 51, 100, n as u8], 47_370));
+                let tried = goal.passed_over.len();
+                let before: Vec<_> = (0..tried).map(address).collect();
+                assert_eq!(goal.passed_over, before);
+                if let Some(lie) = self.liars.get(tried).copied() {
+                    self.lie(at, conn, address(tried), lie).await;
+                } else if tried > self.liars.len() {
+                    let one = &mut self.all[at];
+                    one.others.closed(conn, &mut one.room.host.gate, now);
+                } else if self.is_near && goal.sign == sign_of(&self.id(there)) {
                     self.made += 1;
                     let binding = format!("line {}", self.made);
                     let way = Way::Direct {
@@ -150,7 +171,8 @@ impl Two {
                     self.lines.insert((at, conn), theirs);
                     let one = &mut self.all[at];
                     let gate = &mut one.room.host.gate;
-                    one.others.opened(conn, Some(binding), gate, now);
+                    let to = Some(address(tried));
+                    one.others.opened(conn, Some(binding), to, gate, now);
                 } else {
                     let one = &mut self.all[at];
                     one.others.closed(conn, &mut one.room.host.gate, now);
@@ -176,6 +198,42 @@ impl Two {
             }
             Do::Welcome { peer, .. } => assert_eq!(peer, self.id(there)),
             Do::Save | Do::Changed => {}
+        }
+    }
+
+    async fn lie(&mut self, at: usize, conn: u64, address: SocketAddr, lie: Lie) {
+        let one = &mut self.all[at];
+        let (gate, now) = (&mut one.room.host.gate, one.room.now);
+        let binding = "a liar's line".to_owned();
+        one.others
+            .opened(conn, Some(binding.clone()), Some(address), gate, now);
+        let out = one.others.take_out();
+        let hello = out.iter().find_map(|act| match act {
+            Do::Send { conn: to, line } if *to == conn => Some(line),
+            _ => None,
+        });
+        let hello = hello.expect("it greets");
+        match lie {
+            Lie::HasAnotherKey => {
+                let mut other = Room::new();
+                other.host.gate.set_looking(true);
+                let theirs = other.open(Way::Direct {
+                    binding,
+                    is_to_connect: true,
+                    own_machine: None,
+                });
+                other.line(theirs, hello).await;
+                for line in other.lines(theirs) {
+                    one.others.heard(conn, &line, gate, now);
+                }
+            }
+            Lie::ProvesNothing => {
+                let why = Refusal::WrongProof;
+                let line = aere_wire::line(&Greeting::Refused { why });
+                one.others.heard(conn, &line, gate, now);
+            }
+            Lie::SaysNothing => {}
+            Lie::HangsUp => one.others.closed(conn, gate, now),
         }
     }
 
@@ -334,6 +392,95 @@ async fn both_people_say_yes_and_each_opens_the_other() {
         two.wait(1).await;
         two.are_connected();
     }
+}
+
+/// Anybody on the network can say that it is the machine that was picked, and be faster.
+#[tokio::test]
+async fn whoever_says_it_is_that_machine_doesnt_keep_it_away() {
+    use Lie::{HangsUp, HasAnotherKey, ProvesNothing, SaysNothing};
+    for lie in [HasAnotherKey, ProvesNothing, SaysNothing, HangsUp] {
+        let mut two = Two::new().await;
+        two.liars = vec![lie, HasAnotherKey];
+        two.press_connect(0);
+        two.settle().await;
+        two.wait(10).await;
+        let connecting = two.connecting(0).expect("it goes on");
+        assert_eq!(connecting.problem, None, "{lie:?}");
+        assert!(connecting.code.is_some() && two.is_asked(1), "{lie:?}");
+        // From now on each proves which one it is.
+        two.liars.clear();
+        two.answer_there(1, true).await;
+        two.answer_here(0, true).await;
+        two.wait(1).await;
+        two.are_connected();
+    }
+    // It isn't there: then the person hears what was wrong.
+    let texts = [
+        (HasAnotherKey, "Another machine answers"),
+        (ProvesNothing, "It couldn\u{2019}t prove"),
+        (SaysNothing, "It isn\u{2019}t reachable."),
+        (HangsUp, "It isn\u{2019}t reachable."),
+    ];
+    for (lie, text) in texts {
+        let mut two = Two::new().await;
+        two.liars = vec![lie];
+        two.is_near = false;
+        two.press_connect(0);
+        two.settle().await;
+        two.wait(10).await;
+        let problem = two.problem(0).expect("it is over");
+        assert!(problem.starts_with(text), "{lie:?}: {problem}");
+        two.is_as_before();
+    }
+}
+
+#[tokio::test]
+async fn what_the_person_hears_is_about_the_right_machine() {
+    // It was found, and then the line broke.
+    let mut two = Two::new().await;
+    two.liars = vec![Lie::HasAnotherKey];
+    two.press_connect(0);
+    two.settle().await;
+    assert!(two.connecting(0).is_some_and(|one| one.code.is_some()));
+    two.break_lines();
+    assert_eq!(two.problem(0).as_deref(), Some("The connection was lost."));
+
+    // It never was, for as long as somebody waits.
+    let mut two = Two::new().await;
+    two.liars = vec![Lie::SaysNothing; 20];
+    two.press_connect(0);
+    two.settle().await;
+    for _ in 0..6 {
+        assert_eq!(two.problem(0), None);
+        two.wait(10).await;
+    }
+    let problem = two.problem(0).expect("it is over");
+    assert!(
+        problem.starts_with("It isn\u{2019}t reachable."),
+        "{problem}"
+    );
+    two.is_as_before();
+
+    // Nor among very many.
+    let mut two = Two::new().await;
+    two.liars = vec![Lie::HasAnotherKey; 20];
+    two.press_connect(0);
+    two.settle().await;
+    let problem = two.problem(0).expect("it is over");
+    assert!(problem.starts_with("Another machine"), "{problem}");
+    two.is_as_before();
+}
+
+/// Its no counts at once: it isn't asked again at each of its addresses.
+#[tokio::test]
+async fn a_machine_that_refuses_is_asked_once() {
+    let mut two = Two::new().await;
+    two.all[1].room.host.gate.set_looking(false);
+    two.press_connect(0);
+    two.settle().await;
+    let problem = two.problem(0).expect("it is over");
+    assert!(problem.starts_with("It doesn\u{2019}t know"), "{problem}");
+    assert_eq!(two.made, 1);
 }
 
 #[tokio::test]

@@ -1,18 +1,19 @@
 //! Where other machines say they are on the networks of this one, as far as somebody here wants to know. Anybody there can say anything:
-//! only so much is kept, and a machine that is reached with it has to prove which one it is.
+//! only so much is kept, only of places where Aere may be, so that nobody has this machine knock elsewhere, and a machine that is reached
+//! with it has to prove which one it is.
 
 use std::collections::{BTreeSet, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-use aere_secure::{clean_kind, clean_name, is_sign};
-use aere_wire::{MAX_ADDRESSES, Route};
+use aere_secure::{clean_kind, clean_name, clean_sign};
+use aere_wire::{MAX_ADDRESSES, PORTS, Route};
 use simple_dns::rdata::{PTR, RData};
 use simple_dns::{CLASS, Name, Packet, QTYPE, Question, ResourceRecord, TYPE};
 use tokio::time::Instant;
 
 use crate::nearby::is_worth;
-use crate::notices::SERVICE;
+use crate::notices::{Place, SERVICE};
 use crate::tailscale::is_tailscale;
 
 /// Kept that long at most, whatever they say: they are asked again before.
@@ -20,6 +21,8 @@ const LIFETIME: Duration = Duration::from_secs(120);
 const MAX_SEEN: usize = 64;
 /// From one address.
 const MAX_OF_ONE: usize = 4;
+/// Addresses from which one mark is heard: a machine may be on several networks, and others may say that they are it.
+const MAX_OF_SIGN: usize = 4;
 /// In one packet.
 const MAX_RECORDS: usize = 64;
 const MAX_LOOKED_FOR: usize = 16;
@@ -77,6 +80,7 @@ struct Sighting {
 pub(crate) struct Sightings(Vec<Sighting>);
 
 impl Sightings {
+    /// One mark may be there more than once: nobody can take another one's words back, nor put their own in their place.
     pub fn all(&self) -> Vec<Seen> {
         self.0.iter().map(|one| one.seen.clone()).collect()
     }
@@ -92,8 +96,15 @@ impl Sightings {
         });
     }
 
-    /// `from`: where the packet came from, on a network of this machine.
-    pub fn take(&mut self, packet: &[u8], from: Ipv4Addr, search: &Search, now: Instant) {
+    /// `from`: where the packet came from, on the network `place` of this machine.
+    pub fn take(
+        &mut self,
+        packet: &[u8],
+        place: &Place,
+        from: Ipv4Addr,
+        search: &Search,
+        now: Instant,
+    ) {
         let is_answer = packet.get(2).is_some_and(|flags| flags & 0x80 != 0);
         let is_ours = |part: &[u8]| part.eq_ignore_ascii_case(b"_aere-direct");
         if search.is_for_nothing() || !is_answer || !packet.windows(12).any(is_ours) {
@@ -111,7 +122,8 @@ impl Sightings {
                 _ => None,
             };
             if let Some(gone) = gone {
-                self.0.retain(|one| one.seen.sign != gone);
+                self.0
+                    .retain(|one| one.from != from || one.seen.sign != gone);
             }
         }
         for record in &records {
@@ -123,9 +135,10 @@ impl Sightings {
                 continue;
             }
             let about = said_about(&records, &record.name);
-            let mut known = self.0.iter_mut().find(|one| one.seen.sign == sign);
+            let mut all = self.0.iter_mut();
+            let mut known = all.find(|one| one.from == from && one.seen.sign == sign);
             let there = match &record.rdata {
-                RData::SRV(there) if there.port >= 1024 => there,
+                RData::SRV(there) if PORTS.contains(&there.port) => there,
                 // Its page was opened or closed.
                 RData::TXT(_) => {
                     if let Some((known, about)) = known.zip(about) {
@@ -135,8 +148,9 @@ impl Sightings {
                 }
                 _ => continue,
             };
+            let own = on_it(&records, &there.target, place);
             let route = Route {
-                addresses: addresses(&records, &there.target, from, about.as_ref()),
+                addresses: addresses(own, from, about.as_ref()),
                 port: there.port,
             };
             let about = match about {
@@ -151,15 +165,19 @@ impl Sightings {
             };
             if let Some(known) = known {
                 *known = new;
-            } else if self.has_room(from, is_looked_for, search) {
+            } else if self.has_room(&new, is_looked_for, search) {
                 self.0.push(new);
             }
         }
     }
 
     /// Whoever says a lot doesn't take the place of one that is known here.
-    fn has_room(&mut self, from: Ipv4Addr, is_looked_for: bool, search: &Search) -> bool {
-        let of_it = self.0.iter().filter(|one| one.from == from).count();
+    fn has_room(&mut self, new: &Sighting, is_looked_for: bool, search: &Search) -> bool {
+        let of_sign = self.0.iter().filter(|one| one.seen.sign == new.seen.sign);
+        if of_sign.count() >= MAX_OF_SIGN {
+            return false;
+        }
+        let of_it = self.0.iter().filter(|one| one.from == new.from).count();
         if !is_looked_for {
             return of_it < MAX_OF_ONE && self.0.len() < MAX_SEEN;
         }
@@ -174,8 +192,7 @@ impl Sightings {
 
 fn sign_in(name: &Name<'_>) -> Option<String> {
     let name = name.to_string().to_ascii_lowercase();
-    let sign = name.strip_suffix(SERVICE)?.strip_suffix('.')?;
-    is_sign(sign).then(|| sign.to_owned())
+    clean_sign(name.strip_suffix(SERVICE)?.strip_suffix('.')?)
 }
 
 struct Said {
@@ -204,21 +221,18 @@ fn said_about(records: &[&ResourceRecord<'_>], name: &Name<'_>) -> Option<Said> 
     })
 }
 
-fn addresses(
-    records: &[&ResourceRecord<'_>],
-    host: &Name<'_>,
-    from: Ipv4Addr,
-    about: Option<&Said>,
-) -> Vec<String> {
+/// The addresses of `host` on the network where it was heard.
+fn on_it(records: &[&ResourceRecord<'_>], host: &Name<'_>, place: &Place) -> Vec<IpAddr> {
     let own = records.iter().filter(|one| one.name == *host);
-    let mut own: Vec<IpAddr> = own
-        .filter_map(|one| match &one.rdata {
-            RData::A(it) => Some(Ipv4Addr::from(it.address).into()),
-            RData::AAAA(it) => Some(std::net::Ipv6Addr::from(it.address).into()),
-            _ => None,
-        })
-        .filter(|it| is_worth(*it))
-        .collect();
+    let own = own.filter_map(|one| match &one.rdata {
+        RData::A(it) => Some(Ipv4Addr::from(it.address).into()),
+        RData::AAAA(it) => Some(Ipv6Addr::from(it.address).into()),
+        _ => None,
+    });
+    own.filter(|it| is_worth(*it) && place.has(*it)).collect()
+}
+
+fn addresses(mut own: Vec<IpAddr>, from: Ipv4Addr, about: Option<&Said>) -> Vec<String> {
     if own.is_empty() {
         own.push(from.into());
     }
@@ -243,6 +257,14 @@ mod tests {
 
     const SIGN: &str = "0123456789abcdef";
     const FROM: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
+
+    fn place() -> Place {
+        Place {
+            address: Ipv4Addr::new(192, 0, 2, 1),
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            others: vec!["2001:db8:0:1::1".parse().expect("an address")],
+        }
+    }
 
     struct Says {
         sign: String,
@@ -327,7 +349,7 @@ mod tests {
 
     fn sees(says: &Says, search: &Search) -> Vec<Seen> {
         let mut sightings = Sightings::default();
-        sightings.take(&says.packet(), FROM, search, Instant::now());
+        sightings.take(&says.packet(), &place(), FROM, search, Instant::now());
         sightings.all()
     }
 
@@ -359,6 +381,36 @@ mod tests {
     }
 
     #[test]
+    fn nobody_has_this_machine_knock_elsewhere() {
+        let ips = |all: &[&str]| -> Vec<IpAddr> {
+            all.iter()
+                .map(|it| it.parse().expect("an address"))
+                .collect()
+        };
+        let mut says = Says::new();
+        let near = ["192.0.2.8", "2001:db8:0:1:2::3"];
+        let far = [
+            "203.0.113.9",
+            "2001:db8:0:2::1",
+            "100.64.0.8",
+            "::ffff:203.0.113.9",
+        ];
+        says.addresses = [ips(&far), ips(&near)].concat();
+        let seen = sees(&says, &for_all());
+        let taken = [near[0], near[1], "100.64.0.7"];
+        assert_eq!(seen[0].route.addresses, taken);
+        // Nothing of that is there: it is where it spoke from.
+        says.addresses = ips(&far);
+        let seen = sees(&says, &for_all());
+        assert_eq!(seen[0].route.addresses, ["192.0.2.7", "100.64.0.7"]);
+        // Nor any other program.
+        for port in [22, 5_432, 47_369, 47_374] {
+            says.port = port;
+            assert!(sees(&says, &for_all()).is_empty(), "{port}");
+        }
+    }
+
+    #[test]
     fn nothing_is_kept_that_nobody_looks_for() {
         let says = Says::new();
         assert!(sees(&says, &Search::default()).is_empty());
@@ -372,7 +424,7 @@ mod tests {
         let packet = says.packet();
         let mut sightings = Sightings::default();
         for end in 0..packet.len() {
-            sightings.take(&packet[..end], FROM, &for_all(), Instant::now());
+            sightings.take(&packet[..end], &place(), FROM, &for_all(), Instant::now());
         }
         assert!(sightings.all().is_empty(), "cut short");
     }
@@ -383,23 +435,23 @@ mod tests {
         let search = for_all();
         let mut says = Says::new();
         says.text = Some(Vec::new());
-        sightings.take(&says.packet(), FROM, &search, now);
+        sightings.take(&says.packet(), &place(), FROM, &search, now);
         assert_eq!(sightings.all()[0].about, None);
         says.text = Says::new().text;
         let port = std::mem::take(&mut says.port);
-        sightings.take(&says.packet(), FROM, &search, now);
+        sightings.take(&says.packet(), &place(), FROM, &search, now);
         let about = Some(("Mac mini".to_owned(), "macMini".to_owned()));
         assert_eq!(sightings.all()[0].about, about);
         // Said again without it, that stays.
         (says.port, says.text) = (port, None);
-        sightings.take(&says.packet(), FROM, &search, now);
+        sightings.take(&says.packet(), &place(), FROM, &search, now);
         assert_eq!(sightings.all()[0].about, about);
         let mut another = Says::new();
         another.sign = "fedcba9876543210".into();
-        sightings.take(&another.packet(), FROM, &search, now);
+        sightings.take(&another.packet(), &place(), FROM, &search, now);
         assert_eq!(sightings.all().len(), 2);
         says.lifetime = 0;
-        sightings.take(&says.packet(), FROM, &search, now);
+        sightings.take(&says.packet(), &place(), FROM, &search, now);
         let left = sightings.all();
         assert_eq!((left.len(), &left[0].sign), (1, &another.sign));
     }
@@ -409,7 +461,7 @@ mod tests {
         let (mut sightings, now) = (Sightings::default(), Instant::now());
         let mut says = Says::new();
         says.lifetime = u32::MAX;
-        sightings.take(&says.packet(), FROM, &for_all(), now);
+        sightings.take(&says.packet(), &place(), FROM, &for_all(), now);
         assert_eq!(sightings.deadline(), Some(now + LIFETIME));
         sightings.let_go(&for_all(), now + LIFETIME / 2);
         assert_eq!(sightings.all().len(), 1);
@@ -417,7 +469,7 @@ mod tests {
         assert_eq!(sightings.all().len(), 1);
         sightings.let_go(&for_all(), now + LIFETIME);
         assert!(sightings.all().is_empty());
-        sightings.take(&says.packet(), FROM, &for_all(), now);
+        sightings.take(&says.packet(), &place(), FROM, &for_all(), now);
         sightings.let_go(&Search::default(), now);
         assert!(sightings.all().is_empty());
     }
@@ -432,14 +484,39 @@ mod tests {
                 let mut says = Says::new();
                 says.sign = format!("{:016x}", machine * 100 + one);
                 let from = Ipv4Addr::from_bits(FROM.to_bits() + machine as u32 + 1);
-                sightings.take(&says.packet(), from, &search, now);
+                sightings.take(&says.packet(), &place(), from, &search, now);
             }
             let kept = MAX_SEEN.min((machine + 1) * MAX_OF_ONE);
             assert_eq!(sightings.all().len(), kept);
         }
-        sightings.take(&Says::new().packet(), FROM, &search, now);
+        sightings.take(&Says::new().packet(), &place(), FROM, &search, now);
         assert_eq!(sightings.all().len(), MAX_SEEN);
         assert!(sightings.all().iter().any(|one| one.sign == SIGN));
+    }
+
+    #[test]
+    fn nobody_takes_back_or_replaces_what_another_one_said() {
+        let liar = |n: usize| Ipv4Addr::from_bits(FROM.to_bits() + n as u32);
+        for search in [for_all(), for_one(SIGN)] {
+            let (mut sightings, now) = (Sightings::default(), Instant::now());
+            sightings.take(&Says::new().packet(), &place(), FROM, &search, now);
+            let real = sightings.all();
+            let mut lies = Says::new();
+            lies.addresses.clear();
+            sightings.take(&lies.packet(), &place(), liar(1), &search, now);
+            let all = sightings.all();
+            assert_eq!((all.len(), &all[..1]), (2, &real[..]));
+            assert_eq!(all[1].route.addresses[0], liar(1).to_string());
+            lies.lifetime = 0;
+            sightings.take(&lies.packet(), &place(), liar(1), &search, now);
+            assert_eq!(sightings.all(), real, "only its own is gone");
+            lies.lifetime = 120;
+            for n in 1..=MAX_OF_SIGN {
+                sightings.take(&lies.packet(), &place(), liar(n), &search, now);
+            }
+            let all = sightings.all();
+            assert_eq!((all.len(), &all[..1]), (MAX_OF_SIGN, &real[..]));
+        }
     }
 
     #[test]

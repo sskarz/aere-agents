@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aere_secure::{
-    DeviceHandshake, DeviceStep, DirectLine, Heard, Invite, Said, Side, is_presence,
+    DeviceHandshake, DeviceStep, DirectLine, Heard, Identity, Invite, Said, Side, is_presence,
 };
 use aere_wire::{
     DeviceKind, DirectWord, Ending, Event, Greeting, Numbered, Refusal, Request as Asked, Route,
@@ -117,6 +117,10 @@ impl Line {
             }
         };
         tokio::time::timeout(LONG, hear).await.expect("in time")
+    }
+
+    async fn hear_that(&mut self, is_it: impl Fn(&Heard) -> bool) {
+        while !is_it(&self.hear().await.expect("it goes on")) {}
     }
 
     async fn word(&mut self, word: DirectWord) -> DirectWord {
@@ -709,6 +713,51 @@ async fn another_machine_at_the_address_hears_nothing() {
     until(&door, |status| problem(status).is_some()).await;
     door.confirm(false, String::new()).await;
     until(&door, |status| status.connecting.is_none()).await;
+}
+
+/// It says that it is the one, and can't prove it: it is asked once, and the person hears of it.
+#[tokio::test]
+async fn one_that_says_it_is_another_machine_is_passed_over() {
+    let place = Place::new();
+    let door = place.door();
+    let _page = door.look();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+    let listener = listener.expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    let route = Route {
+        addresses: vec!["127.0.0.1".into()],
+        port,
+    };
+    let sign = "0123456789abcdef".to_owned();
+    let invite = Invite::new("Workshop".into(), "linux".into(), sign, route);
+    assert!(door.connect(invite.text()).await);
+    let accepted = tokio::time::timeout(LONG, listener.accept()).await;
+    let (socket, _) = accepted.expect("in time").expect("it comes");
+    let mut line = Line {
+        socket,
+        line: DirectLine::new(Side::Listens),
+    };
+    line.hear_that(|heard| matches!(heard, Heard::Word(DirectWord::AreYou { .. })))
+        .await;
+    let liar = Identity::new();
+    let proof = line.line.binding().map(|binding| liar.presence(binding));
+    line.line.say(&DirectWord::ItsMe { proof });
+    line.hear_that(|heard| matches!(heard, Heard::Theirs(Said::Line(_))))
+        .await;
+    let refused = Greeting::Refused {
+        why: Refusal::WrongProof,
+    };
+    line.line.answer(&aere_wire::line(&refused));
+    line.send().await;
+    let problem = |status: &DoorStatus| status.connecting.as_ref()?.problem.clone();
+    let status = until(&door, |status| problem(status).is_some()).await;
+    let problem = problem(&status).expect("why");
+    assert!(problem.starts_with("It couldn\u{2019}t prove"), "{problem}");
+    // The next one that comes is this one.
+    let own = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+    let own = own.expect("a line").local_addr().expect("an address");
+    let accepted = tokio::time::timeout(LONG, listener.accept()).await;
+    assert_eq!(accepted.expect("in time").expect("a line").1, own);
 }
 
 /// Whatever another machine says of where it is, this computer never connects to a program of its own.

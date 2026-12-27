@@ -240,9 +240,10 @@ fn ssh_is_started_only_with_what_is_safe() {
 
 #[test]
 fn a_mark_is_sixteen_hexadecimal_digits() {
-    use aere_secure::is_sign;
-    for good in ["0123456789abcdef", "0123456789ABCDEF"] {
-        assert!(is_sign(good));
+    use aere_secure::clean_sign;
+    let sign = "0123456789abcdef";
+    for good in [sign, "0123456789ABCDEF"] {
+        assert_eq!(clean_sign(good).as_deref(), Some(sign));
     }
     for bad in [
         "",
@@ -251,8 +252,15 @@ fn a_mark_is_sixteen_hexadecimal_digits() {
         "0123456789abcdeg",
         "0123456789abcdé",
     ] {
-        assert!(!is_sign(bad), "{bad}");
+        assert_eq!(clean_sign(bad), None, "{bad}");
     }
+    let route = Route {
+        addresses: vec!["192.0.2.7".into()],
+        port: 47_370,
+    };
+    let invite = Invite::new("Mini".into(), "macMini".into(), sign.to_uppercase(), route);
+    let read = Invite::read(&invite.text()).expect("an invite");
+    assert!(read.is_ok_and(|invite| invite.sign == sign));
 }
 
 /// With the neutral point as key and as half of the signature the sum is right for every message.

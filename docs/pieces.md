@@ -139,7 +139,7 @@ The Context tab shows tools and skills as pictures (picked 2026-12-26): the inst
 
 ### 17. First start and settings: `crates/loft-ui`
 
-On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words.
+On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 
