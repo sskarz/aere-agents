@@ -57,7 +57,6 @@ These have nothing of ours beside them:
 
 `crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory`, `read_chat` and the artifacts. `project_notes.rs` does the `memory` calls, and what the person asks of the notes. `project_artifacts.rs` does the same for artifacts, and `pages/artifact.rs` shows them.
 
-- **Not there yet:** `propose_threads`, `update_status`, `earlier_chat` and the skills. They are left out of the list, and the agent is told so.
 - An agent asks for its tools once, when its session starts. The list doesn't change after that (`listChanged: false`): one that changes makes an agent read its whole conversation again.
 - What an agent of a project is told begins with the project's part, because agents show only the start of it.
 - A thread's first message is written down in the same stroke as the thread, a card in the chat in the same stroke as the number of the step that shows it. What is written down is done, and done once.
@@ -74,12 +73,16 @@ These have nothing of ours beside them:
 - A page that hangs is closed and opened anew when somebody next asks for it. One that keeps leaving is closed.
 - Comments whose message never got to the chat, or that the person took back, are unsent comments again. Once it is in the chat it stays sent, also when the daemon ends: it may still be given to the agent. (Taken out of the line after that restart, it stays sent too.)
 - A click in an artifact never leaves it: a link is told to the app, which asks the person.
+- A plan is a card in the coordinator's chat. Start makes the thread, gives it its task and marks the step on the card in one stroke. A thread that then can't begin is taken away again, and its step can be pressed once more. Such a thread is held to the coordinator's mode, the lesser of now and when it wrote the plan, and is one of its six, but doesn't count for how many it starts without the person. Three plans at most wait for the person: until they press Start, or write. The desktop app doesn't draw the card yet: that is piece 16's.
+- `update_status` is `Thread::doing`. It takes one line every ten seconds, doesn't move the thread up in the list, and is gone with the next turn. The iPhone sees it while the thread works.
+- `earlier_chat` is offered when another agent had the chat before, or the chat was made from one of another agent's. It reads what this agent wasn't there for: in the chat itself, then in those it was made from, ten at most, all in the same project, and nothing from before the person's last `/clear`. The newest 2,000 messages are shown, 4 MB at most. It is read for one agent at a time, without what went into the steps and came out.
+- The skills are put into each agent's own folder for them before it starts, by the daemon of the installed app alone (`CoreOptions::skills_home`): never by a development build or one with a home of its own. Only a file with the same skill's name at its top is written over, and no link is followed out of the person's home folder. An agent whose skills aren't there is told so at the top of its part. That goes for Claude Code, Copilot and OpenCode too if the person moved their settings folder (`CLAUDE_CONFIG_DIR`, `COPILOT_HOME`, `XDG_CONFIG_HOME`).
 - While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
 
-## For whoever adds the rest
+## For whoever changes something
 
 - `Seat::instructions` takes the browser part's words from outside: they are the browser piece's.
 - A new agent in `Agent::ALL` changes the lists, so record them again, or say in the test why they differ.
-- On a Mac, install the skills' `text(true)`. The browser app writes the same files, and each would undo the other's.
+- On a Mac the browser app writes the same skill files. Change them in both apps at once, or each undoes the other's.
 - Why a note is refused is in `aere-notes`' words: pass them on as a `Refusal`. A save needs what the person typed in the project's chats only when `aere_notes::claims_rule` says so of its text. Pass each message whole, as an entry of its own, and leave out any with something pasted in it: what is left of one could mean the opposite.
 - `aere-projects` names `~/.aere/copies` as the place of threads' copies. Keep the folder there or change the skill in both apps.

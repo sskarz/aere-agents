@@ -755,6 +755,21 @@ impl Store {
         )
     }
 
+    /// What was said in `thread` and which steps were taken, without what
+    /// went into those and came out: that can be very much.
+    pub fn told_items(&self, thread: &ThreadId) -> Result<Vec<Item>> {
+        self.query_data(
+            "SELECT CASE json_extract(data, '$.body.kind') WHEN 'tool_call'
+                    THEN json_set(json_remove(data, '$.body.images'),
+                                  '$.body.input', NULL, '$.body.output', NULL)
+                    ELSE data END
+             FROM items
+             WHERE thread_id = ?1 AND json_extract(data, '$.parent_id') IS NULL
+             ORDER BY ordinal",
+            [thread.as_str()],
+        )
+    }
+
     pub fn subagent_items(&self, thread: &ThreadId, parent: &ItemId) -> Result<Vec<Item>> {
         self.query_data(
             "SELECT data FROM items
@@ -1232,6 +1247,52 @@ mod tests {
     }
 
     #[test]
+    fn steps_are_told_without_what_came_out_of_them() {
+        let mut store = Store::open_in_memory().unwrap();
+        let project = project();
+        let thread = thread(&project);
+        let id = ItemId::new();
+        let item = |ordinal: u64, id: &ItemId, parent: Option<&ItemId>, body: ItemBody| {
+            let item = serde_json::json!({
+                "id": id, "thread_id": thread.id, "turn_id": null, "ordinal": ordinal,
+                "status": "completed", "updated_at_ms": 1, "parent_id": parent, "body": body,
+            });
+            let item = serde_json::from_value(item).unwrap();
+            Event::ItemUpserted { item }
+        };
+        let step = |input: serde_json::Value, output: Option<&str>| ItemBody::ToolCall {
+            tool: "Bash".into(),
+            tool_kind: ToolKind::Command,
+            title: "ls".into(),
+            input,
+            output: output.map(str::to_owned),
+            is_error: false,
+            images: Vec::new(),
+        };
+        let said = ItemBody::AssistantMessage { text: "Hi".into() };
+        let events = vec![
+            Event::ProjectAdded {
+                project: project.clone(),
+            },
+            Event::ThreadCreated {
+                thread: thread.clone(),
+            },
+            item(1, &ItemId::new(), None, said.clone()),
+            item(
+                2,
+                &id,
+                None,
+                step(serde_json::json!({ "a": 1 }), Some("much")),
+            ),
+            item(3, &ItemId::new(), Some(&id), said.clone()),
+        ];
+        store.commit(events).unwrap();
+        let told = store.told_items(&thread.id).unwrap();
+        let told: Vec<_> = told.into_iter().map(|item| item.body).collect();
+        assert_eq!(told, [said, step(serde_json::Value::Null, None)]);
+    }
+
+    #[test]
     fn the_persons_words_are_theirs_alone_and_whole() {
         let mut store = Store::open_in_memory().unwrap();
         let (p, mut other) = (project(), project());
@@ -1379,6 +1440,7 @@ mod tests {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         }
     }
 

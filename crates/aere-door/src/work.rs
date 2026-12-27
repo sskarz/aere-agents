@@ -245,6 +245,14 @@ impl Work {
         // The coordinator's chat is the project's own: it is never one to look through.
         let is_unseen = self.is_unseen(&thread.id) && !thread.is_coordinator();
         let said = self.words.get(&thread.id).cloned();
+        let doing = |otherwise: &str| {
+            let its_own = thread
+                .doing
+                .as_ref()
+                .map(|doing| one_line(&doing.text, MAX_WORDS));
+            let its_own = its_own.filter(|line| !line.is_empty());
+            ("working", its_own.unwrap_or_else(|| otherwise.to_owned()))
+        };
         let (group, line) = if let Some(ask) = ask {
             ("needsYou", format!("Needs you \u{00B7} {}", ask.words()))
         } else if self.is_resolved(thread) {
@@ -256,9 +264,9 @@ impl Work {
                     ("needsYou", "Its plan\u{2019}s limit is reached".into())
                 }
                 ThreadStatus::Error => ("needsYou", "It stopped with a problem".into()),
-                ThreadStatus::Running => ("working", "Working\u{2026}".into()),
+                ThreadStatus::Running => doing("Working\u{2026}"),
                 ThreadStatus::Idle if thread.is_waiting() => {
-                    ("working", "Working in the background\u{2026}".into())
+                    doing("Working in the background\u{2026}")
                 }
                 ThreadStatus::Idle | ThreadStatus::Archived => {
                     let group = if is_unseen { "review" } else { "idle" };

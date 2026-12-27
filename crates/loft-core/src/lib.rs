@@ -244,6 +244,9 @@ pub struct CoreOptions {
     /// What agents and the person write down for later chats. `None`: there
     /// are no notes.
     pub notes_dir: Option<PathBuf>,
+    /// The person's home folder, where their agents read skills. `None`: Aere
+    /// puts none there.
+    pub skills_home: Option<PathBuf>,
     /// What agents make for the person. `None`: nothing can be made.
     pub artifacts_file: Option<PathBuf>,
     /// How long a deleted one can be had back.
@@ -301,6 +304,7 @@ impl Default for CoreOptions {
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
             notes_dir: None,
+            skills_home: None,
             artifacts_file: None,
             artifact_undo: Duration::from_secs(30),
             paths: None,
@@ -337,6 +341,8 @@ pub struct Core {
     pages: pages::Pages,
     /// What agents made for the person.
     shelf: project_artifacts::Shelf,
+    /// Held while what was said before is read for an agent.
+    earlier: tokio::sync::Mutex<()>,
     setup: Arc<browser_app::Setup>,
     /// Agents that are being set up or signed in to.
     setups: agent_setup::Setups,
@@ -592,6 +598,7 @@ impl Core {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             starting_threads: Mutex::default(),
             shelf: Default::default(),
+            earlier: Default::default(),
             setup,
             agent_keys: Default::default(),
             devices,
@@ -2215,6 +2222,11 @@ impl Core {
                 self.press_card(&project_id, &thread_id, &request_id, &press, false)
                     .await
             }
+            Request::StartPlanned {
+                project_id,
+                card,
+                step,
+            } => self.start_planned(&project_id, &card, step).await,
             Request::ListNotes { project_id } => self.list_notes(&project_id).await,
             Request::ReadNote { project_id, file } => self.read_note(&project_id, file).await,
             Request::SaveNote {
@@ -3480,6 +3492,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         })
     }
 

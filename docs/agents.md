@@ -6,6 +6,7 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 
 - The person's own environment, the way their login shell sets it up, and the folder of the thread.
 - Aere's tools, as one MCP server named `agentloft`. The notes that say when to use them come with the server, not with the prompt.
+- Aere's skills (`aere-projects`, `aere-artifacts`, `aere-memory`), as files in the agent's own folder for skills, if the app is the installed one. An agent finds them there like the person's own, in its terminal too, and reads one when it needs it.
 - The model and the effort the person picked. Nothing is sent for one they didn't pick.
 - The mode, see below.
 - What the person wrote. Aere adds words of its own only when something changed under the agent that it can't know: files were put back, the worktree is a new one or its setup failed or was refused, the conversation comes from another agent. "Continue where you left off." it says in two cases: after a usage limit, if the person asked for that (`threads.resume_at_reset`), and to an agent that takes over from one that was cut off.

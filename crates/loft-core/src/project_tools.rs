@@ -11,17 +11,18 @@ use crate::agent_limits::{one_line, thread_level, writer};
 use crate::projects::{sender, wire};
 use crate::thread::{Outgoing, Room, ThreadCmd};
 use crate::worktrees::blocking;
-use crate::{AgentPass, Core, CoreResult, internal, lock};
+use crate::{AgentPass, Core, CoreResult, harness_config, internal, lock};
 use aere_inbox::{NotForwarded, Reported, Separation, Unsent, separation};
 use aere_tools::answer::Said;
+use aere_tools::answer::artifacts as artifact_words;
 use aere_tools::answer::threads::{self as words, OtherProject, Problem};
 use aere_tools::{
-    Agent, Answer, Call, Command, Forward, Name, Nonce, PersonQuestion, Place, Refusal, Role, Seat,
+    Agent, Answer, Call, Command, Forward, Nonce, PersonQuestion, Place, Refusal, Role, Seat,
     Sharer, Start, To, Workplace, limits,
 };
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, HarnessId, ItemBody, MessageFrom, Project, ProjectId, Question,
-    QuestionOption, QueuedMessage, RequestStatus, Response, StartedBy, Thread, ThreadId,
+    ErrorBody, ErrorCode, Event, HarnessId, Item, ItemBody, MessageFrom, Project, ProjectId,
+    Question, QuestionOption, QueuedMessage, RequestStatus, Response, StartedBy, Thread, ThreadId,
     ThreadRole, ThreadStatus, ThreadWorkspace, Turn, TurnStatus, thread_ref,
 };
 use loft_store::now_ms;
@@ -30,32 +31,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Those that are done here. The others come with the plans.
-const READY: [Name; 15] = [
-    Name::ListThreads,
-    Name::ReadThread,
-    Name::StartThread,
-    Name::MessageThread,
-    Name::ReadReports,
-    Name::ResolveThread,
-    Name::AskCoordinator,
-    Name::Report,
-    Name::AskPerson,
-    Name::Memory,
-    Name::CreateArtifact,
-    Name::UpdateArtifact,
-    Name::EditArtifact,
-    Name::ListArtifacts,
-    Name::ReadArtifact,
-];
-const NOT_READY: &str =
-    "(No propose_threads, aere-projects or aere-artifacts skill in this version yet.)";
-const NO_CHAT_SKILLS: &str = "(No aere-memory or aere-artifacts skill in this version yet.)";
+mod earlier;
+mod plan;
+mod skills;
+
 /// Rows of `list_threads`.
 const LISTED: usize = 40;
 
 /// How [`Core::room_for`] refuses.
 const FULL: ErrorCode = ErrorCode::Unsupported;
+/// For the person, who pressed Start.
+const PLAN_FULL: &str = "The coordinator has as many threads open as it may. Resolve one first.";
 
 /// Resolved threads that are being opened again.
 pub(crate) type Opening = HashSet<ThreadId>;
@@ -97,6 +83,17 @@ fn plain(text: &str) -> String {
 
 fn number(thread: &Thread) -> aere_tools::ThreadId {
     aere_tools::ThreadId(thread.number().unwrap_or_default())
+}
+
+/// The coordinator started it, or proposed it.
+fn is_coordinators(thread: &Thread) -> bool {
+    matches!(
+        thread.role,
+        Some(ThreadRole::Thread {
+            started_by: StartedBy::Coordinator | StartedBy::Plan,
+            ..
+        })
+    )
 }
 
 fn is_open(thread: &Thread) -> bool {
@@ -164,6 +161,24 @@ impl Caller {
     }
 }
 
+/// What was said and done in a chat with agent `by`.
+fn said(items: Vec<Item>, by: Agent) -> impl Iterator<Item = Said> {
+    let said = items.into_iter().filter(|item| item.parent_id.is_none());
+    said.filter_map(move |item| match item.body {
+        ItemBody::UserMessage { text, from, .. } => Some(Said::To {
+            from: sender(from.as_ref()),
+            text,
+        }),
+        ItemBody::AssistantMessage { text } if !text.trim().is_empty() => {
+            Some(Said::By { agent: by, text })
+        }
+        ItemBody::ToolCall { title, .. } => Some(Said::Did(title)),
+        ItemBody::Notice { text, .. } | ItemBody::Error { text } => Some(Said::Notice(text)),
+        ItemBody::Card { words, .. } if !words.is_empty() => Some(Said::Did(words)),
+        _ => None,
+    })
+}
+
 impl Core {
     pub(crate) fn seat(&self, me: &Thread) -> Seat {
         let in_chats = || {
@@ -178,7 +193,7 @@ impl Core {
             },
             asks_by_itself: me.harness.as_str() == HarnessId::CLAUDE,
             remembers: self.config().threads.remember_chats && me.role.is_none() && in_chats(),
-            carries_on: false,
+            carries_on: self.carries_on(me),
         }
     }
 
@@ -198,20 +213,28 @@ impl Core {
     pub(crate) async fn agent_tools(&self, me: &ThreadId) -> CoreResult<Response> {
         let me = self.load_thread(me)?;
         let seat = self.seat(&me);
-        let mut tools = seat.tools();
-        tools.retain(|tool| READY.iter().any(|one| one.as_str() == tool.name));
         let instructions = if seat.role == Role::Chat {
             let has_notes = seat.remembers && self.has_chat_notes().await;
-            let told = seat.instructions("", None, has_notes);
-            format!("{told}\n\n{NO_CHAT_SKILLS}")
+            seat.instructions("", None, has_notes)
         } else {
             let place = self.caller(&me.id)?.place(&me);
-            let told = seat.instructions("", Some(&place), false);
+            seat.instructions("", Some(&place), false)
+        };
+        let env = self.env_async().await;
+        let env = crate::agent_env(&env, &harness_config(&self.config(), &me.harness));
+        let missing: Vec<_> = (self.give_skills(&me, &env).into_iter())
+            .map(aere_tools::skill::Skill::name)
+            .collect();
+        let instructions = match missing.as_slice() {
+            [] => instructions,
             // First: some agents get only the beginning.
-            format!("{NOT_READY}\n\n{told}")
+            missing => format!(
+                "(No {} skill here.)\n\n{instructions}",
+                missing.join(" or ")
+            ),
         };
         Ok(Response::Json {
-            value: serde_json::json!({ "tools": tools, "instructions": instructions }),
+            value: serde_json::json!({ "tools": seat.tools(), "instructions": instructions }),
         })
     }
 
@@ -236,6 +259,7 @@ impl Core {
                         | Call::Memory(Command::View(_))
                         | Call::ListArtifacts { .. }
                         | Call::ReadArtifact { .. }
+                        | Call::EarlierChat { .. }
                 );
                 if !only_reads {
                     if self.is_stopped_coordinator(agent.thread()) {
@@ -282,10 +306,13 @@ impl Core {
                     .await
             }
             Call::AskPerson(question) => self.ask_the_person(&caller, question).await,
-            other => Err(Refusal(format!(
-                "{} isn't in this version of Aere yet. Go on without it.",
-                other.name().as_str()
-            ))),
+            Call::ProposeThreads(planned) => self.propose(&caller, planned).await,
+            Call::UpdateStatus { text } => self.say_doing(&caller, &text).await,
+            Call::EarlierChat {
+                words,
+                before,
+                message,
+            } => self.earlier_chat(caller.me, &words, before, message).await,
         }
     }
 
@@ -366,6 +393,10 @@ impl Core {
                         ..
                     }) => words::StartedBy::Coordinator,
                     Some(ThreadRole::Thread {
+                        started_by: StartedBy::Plan,
+                        ..
+                    }) => words::StartedBy::Plan,
+                    Some(ThreadRole::Thread {
                         started_by: StartedBy::Automation,
                         ..
                     }) => words::StartedBy::Automation,
@@ -401,20 +432,7 @@ impl Core {
             }
         }
         let by = agent(&thread.harness);
-        let said = items.into_iter().filter(|item| item.parent_id.is_none());
-        let said = said.filter_map(|item| match item.body {
-            ItemBody::UserMessage { text, from, .. } => Some(Said::To {
-                from: sender(from.as_ref()),
-                text,
-            }),
-            ItemBody::AssistantMessage { text } if !text.trim().is_empty() => {
-                Some(Said::By { agent: by, text })
-            }
-            ItemBody::ToolCall { title, .. } => Some(Said::Did(title)),
-            ItemBody::Notice { text, .. } | ItemBody::Error { text } => Some(Said::Notice(text)),
-            _ => None,
-        });
-        let said: Vec<Said> = said.collect();
+        let said: Vec<Said> = said(items, by).collect();
         let about = words::Thread {
             thread: id,
             agent: by,
@@ -451,9 +469,13 @@ impl Core {
 
     // MARK: Starting
 
+    fn is_set_up(&self, harness: &HarnessId) -> bool {
+        self.harness(harness).is_some() && self.harness_bin(harness).is_ok()
+    }
+
     async fn start_for_agent(self: &Arc<Self>, caller: Caller, start: Start) -> Done {
         let harness = HarnessId(start.agent.name().to_owned());
-        if self.harness(&harness).is_none() || self.harness_bin(&harness).is_err() {
+        if !self.is_set_up(&harness) {
             return Err(Problem::AgentNotSetUp(start.agent).into());
         }
         let project = &caller.project.id;
@@ -496,23 +518,13 @@ impl Core {
             blocking(move || Ok(loft_git::has_commits(&root))).await
         };
         let has_commits = has_commits.unwrap_or(false);
-        let set = match thread.workspace {
-            ThreadWorkspace::Local => Separation::Folder,
-            _ => Separation::OwnCopy,
-        };
-        let asked = start.workplace.map(|place| match place {
-            Workplace::OwnCopy => Separation::OwnCopy,
-            Workplace::ProjectFolder => Separation::Folder,
-        });
-        let is_apart = separation(set, asked, aere_inbox::StartedBy::Agent) == Separation::OwnCopy;
-        thread.workspace = if is_apart && has_commits {
-            ThreadWorkspace::NewWorktree { base: None }
-        } else {
-            ThreadWorkspace::Local
-        };
+        let is_apart = place_apart(&mut thread, start.workplace, has_commits);
         self.hold_to(&mut thread, &caller.me);
 
-        self.create_with_message(&mut thread, message)?;
+        self.create_with_message(&mut thread, message, StartedBy::Coordinator, |_| {
+            Ok(Vec::new())
+        })
+        .map_err(trouble)?;
         if let Some(id) = wire(thread.id.as_str()).filter(|_| forwarded) {
             self.was_forwarded(project, id);
         }
@@ -573,16 +585,9 @@ impl Core {
     /// automations are theirs.
     fn is_full(&self, project: &ProjectId, opening: &Opening) -> CoreResult<bool> {
         let threads = self.with_store(|s| s.threads_of(project))?;
-        let of_coordinator = threads.iter().filter(|t| {
-            (is_open(t) || opening.contains(&t.id))
-                && matches!(
-                    t.role,
-                    Some(ThreadRole::Thread {
-                        started_by: StartedBy::Coordinator,
-                        ..
-                    })
-                )
-        });
+        let of_coordinator = threads
+            .iter()
+            .filter(|t| (is_open(t) || opening.contains(&t.id)) && is_coordinators(t));
         Ok(of_coordinator.count() >= limits::THREADS)
     }
 
@@ -590,14 +595,7 @@ impl Core {
     /// done, or didn't work.
     pub(crate) fn room_for(self: &Arc<Self>, thread: &Thread) -> CoreResult<Reserved> {
         let mut opening = lock(&self.starting_threads);
-        let is_counted = matches!(
-            thread.role,
-            Some(ThreadRole::Thread {
-                started_by: StartedBy::Coordinator,
-                resolved: true,
-                ..
-            })
-        );
+        let is_counted = is_coordinators(thread) && thread.is_resolved();
         if is_counted && self.is_full(&thread.project_id, &opening)? {
             return Err(ErrorBody::new(FULL, "enough threads are open"));
         }
@@ -609,20 +607,31 @@ impl Core {
     }
 
     /// The thread and its first message are written down in one stroke.
-    fn create_with_message(&self, thread: &mut Thread, message: Outgoing) -> Result<(), Refusal> {
+    /// `also`: what goes with it, about the thread that has its number.
+    fn create_with_message(
+        &self,
+        thread: &mut Thread,
+        message: Outgoing,
+        by: StartedBy,
+        also: impl FnOnce(&Thread) -> CoreResult<Vec<Event>>,
+    ) -> CoreResult<()> {
+        let refused = |why: Problem| ErrorBody::new(ErrorCode::Conflict, Refusal::from(why).0);
         // How many there are is counted before the next one comes.
         let starting = lock(&self.starting_threads);
         let project = self.project(&thread.project_id);
-        let project = project.map_err(|_| Problem::ProjectGone)?;
-        if self.is_full(&project.id, &starting).map_err(trouble)? {
-            return Err(Problem::ThreadsFull.into());
+        let project = project.map_err(|_| refused(Problem::ProjectGone))?;
+        if self.is_full(&project.id, &starting)? {
+            return Err(match by {
+                StartedBy::Plan => ErrorBody::new(FULL, PLAN_FULL),
+                _ => refused(Problem::ThreadsFull),
+            });
         }
-        if !self.may_start(&project.id) {
-            return Err(Problem::StartedTooMany.into());
+        // (What the person starts isn't counted.)
+        if by == StartedBy::Coordinator && !self.may_start(&project.id) {
+            return Err(refused(Problem::StartedTooMany));
         }
-        thread.role = self
-            .role_in(&project, StartedBy::Coordinator)
-            .map_err(trouble)?;
+        thread.role = self.role_in(&project, by)?;
+        let also = also(thread)?;
         let created = Event::ThreadCreated {
             thread: thread.clone(),
         };
@@ -638,8 +647,8 @@ impl Core {
                 is_held: false,
             }],
         };
-        self.commit(vec![created, queued]).map_err(trouble)?;
-        Ok(())
+        let events = [created, queued].into_iter().chain(also).collect();
+        self.commit(events).map(|_| ())
     }
 
     // MARK: Writing to each other
@@ -933,6 +942,18 @@ impl Core {
         }
     }
 
+    async fn say_doing(self: &Arc<Self>, caller: &Caller, text: &str) -> Done {
+        let text = one_line(&plain(text), limits::STATUS);
+        let said = self.thread_call(&caller.me.id, |reply| ThreadCmd::SayDoing { text, reply });
+        let Response::Json { value } = said.await.map_err(trouble)? else {
+            return Ok(artifact_words::status_set());
+        };
+        Ok(match value.as_u64() {
+            Some(wait) => artifact_words::status_kept(wait),
+            None => artifact_words::status_set(),
+        })
+    }
+
     async fn ask_the_person(self: &Arc<Self>, caller: &Caller, asked: PersonQuestion) -> Done {
         let option = |label: String| QuestionOption {
             label,
@@ -957,6 +978,26 @@ impl Core {
             Err(err) => Err(trouble(err)),
         }
     }
+}
+
+/// Where a thread that an agent asked for works: apart, if its project has
+/// that so or the agent `asked` for it, and there is something to copy.
+fn place_apart(thread: &mut Thread, asked: Option<Workplace>, has_commits: bool) -> bool {
+    let set = match thread.workspace {
+        ThreadWorkspace::Local => Separation::Folder,
+        _ => Separation::OwnCopy,
+    };
+    let asked = asked.map(|place| match place {
+        Workplace::OwnCopy => Separation::OwnCopy,
+        Workplace::ProjectFolder => Separation::Folder,
+    });
+    let is_apart = separation(set, asked, aere_inbox::StartedBy::Agent) == Separation::OwnCopy;
+    thread.workspace = if is_apart && has_commits {
+        ThreadWorkspace::NewWorktree { base: None }
+    } else {
+        ThreadWorkspace::Local
+    };
+    is_apart
 }
 
 /// The names of files that nobody committed; none if git can't say.

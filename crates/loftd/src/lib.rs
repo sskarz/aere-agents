@@ -43,7 +43,8 @@ pub struct DaemonOptions {
     pub capture_login_env: bool,
     /// Ask npm and Homebrew for the agents' latest releases, when an app
     /// shows them, and Google for a browser when the person sets one up (off
-    /// in tests).
+    /// in tests). Also puts Aere's skills into the agents' folders, if this is
+    /// the installed app.
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
     pub mcp_bridge: Option<loft_core::McpBridge>,
@@ -72,6 +73,21 @@ pub fn agent_parts() -> loft_core::AgentParts {
         source: Some(Arc::new(downloads::Downloads::of_npm())),
         ..Default::default()
     }
+}
+
+/// Whether the daemon with its files in `ours` is the one of the app that the
+/// person installed. No other writes into their agents' folders.
+fn is_installed(ours: &std::path::Path, home: &std::path::Path, is_dev: bool) -> bool {
+    !is_dev && ours == home.join(".agentloft")
+}
+
+#[test]
+fn only_the_installed_app_puts_skills_there() {
+    let home = std::path::Path::new("home");
+    assert!(is_installed(&home.join(".agentloft"), home, false));
+    assert!(!is_installed(&home.join(".agentloft"), home, true));
+    assert!(!is_installed(&home.join(".agentloft-dev"), home, false));
+    assert!(!is_installed(std::path::Path::new("else"), home, false));
 }
 
 /// A running daemon. Dropping it does not stop it; call [`Daemon::shutdown`].
@@ -135,6 +151,11 @@ impl Daemon {
                 projects_dir: paths.projects_dir(),
                 notes_dir: Some(paths.notes_dir()),
                 artifacts_file: Some(paths.artifacts_file()),
+                skills_home: opts
+                    .check_agent_updates
+                    .then(std::env::home_dir)
+                    .flatten()
+                    .filter(|home| is_installed(&paths.home, home, loft_config::is_dev_build())),
                 paths: Some(paths.clone()),
                 attachments_dir: paths.attachments_dir(),
                 secrets_dir: paths.secrets_dir(),

@@ -231,6 +231,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: None,
+            doing: None,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -426,6 +427,7 @@ impl Core {
             handover: None,
             harness_sessions: Default::default(),
             role: self.role_in(&self.project(&parent.project_id)?, StartedBy::Person)?,
+            doing: None,
         };
         let mut events = vec![Event::ThreadCreated {
             thread: thread.clone(),

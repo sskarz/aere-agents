@@ -255,6 +255,17 @@ pub struct Thread {
     /// Its part in its project. `None`: a chat outside projects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<ThreadRole>,
+    /// What the agent of a project's thread last said it is at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<Doing>,
+}
+
+/// `Thread::doing`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Doing {
+    /// One line, in the agent's words.
+    pub text: String,
+    pub since_ms: i64,
 }
 
 /// A chat's part in its project.
@@ -280,6 +291,8 @@ pub enum ThreadRole {
 #[serde(rename_all = "snake_case")]
 pub enum StartedBy {
     Person,
+    /// The person, from the coordinator's plan (`Request::StartPlanned`).
+    Plan,
     Coordinator,
     /// An automation that an agent saved. (The person's own start theirs.)
     Automation,
@@ -400,6 +413,7 @@ impl Thread {
             handover,
             harness_sessions,
             role,
+            doing,
         } = self;
         Thread {
             id: id.clone(),
@@ -437,6 +451,7 @@ impl Thread {
             handover: handover.clone(),
             harness_sessions: harness_sessions.clone(),
             role: *role,
+            doing: doing.clone(),
         }
     }
 }

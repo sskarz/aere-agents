@@ -23,6 +23,7 @@ use std::time::Duration;
 
 mod artifacts;
 mod notes;
+mod plans;
 mod rules;
 
 /// Longer than anything takes that works. Only a broken test waits so long.
@@ -122,6 +123,9 @@ struct Log {
     is_broken: bool,
     /// How often one of them didn't.
     failed_starts: usize,
+    /// Looked for whenever an agent starts, and whether it was there.
+    looks_for: Vec<PathBuf>,
+    found: Vec<bool>,
     /// What the person decided, by what the agent asked.
     decided: HashMap<String, DecisionKind>,
 }
@@ -264,6 +268,8 @@ impl Harness for StandIn {
             let mut log = crate::lock(&self.log);
             log.failed_starts += usize::from(log.is_broken);
             anyhow::ensure!(!log.is_broken, "no such program");
+            let found = log.looks_for.iter().all(|file| file.is_file());
+            log.found.push(found);
         }
         let (handle, ends) = SessionHandle::pair();
         let core = self.core.get().and_then(Weak::upgrade).unwrap();
@@ -376,6 +382,8 @@ struct Machine {
     undo: Duration,
     /// Aere's own folder, for tests that have one.
     paths: Option<loft_config::Paths>,
+    /// Where the agents read skills, for tests that have some.
+    skills_home: Option<PathBuf>,
 }
 
 impl Machine {
@@ -391,6 +399,7 @@ impl Machine {
             scripts: [(LEAD, lead), (HAND, hand)],
             undo: HUNG,
             paths: None,
+            skills_home: None,
         }
     }
 
@@ -447,6 +456,7 @@ impl Machine {
             artifacts_file: Some(self.path("private/artifacts.db")),
             artifact_undo: self.undo,
             paths: self.paths.clone(),
+            skills_home: self.skills_home.clone(),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
             inbox_speed: SPEED,

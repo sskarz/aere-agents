@@ -9,12 +9,12 @@ use std::time::Duration;
 
 use aere_secure::Now;
 use aere_wire::{
-    Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP,
+    Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP, START_ALL,
 };
 use loft_protocol::{
-    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ModeInfo, ModelInfo, PermissionMode,
-    ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
-    ThreadStatus, Topic, TurnStatus,
+    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ItemId, ModeInfo, ModelInfo,
+    PermissionMode, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread,
+    ThreadId, ThreadStatus, Topic, TurnStatus,
 };
 
 use crate::agents::{self, Agent, MODE, OWN};
@@ -235,8 +235,29 @@ pub(crate) async fn press_card(
         CardKind::Permission { .. } | CardKind::Question { .. } => {
             return Some(NOT_WAITING.into());
         }
-        // The engine makes no plans to press.
-        CardKind::Plan { .. } => return Some(CANT_DO.into()),
+        CardKind::Plan { .. } => {
+            let step = match action.as_deref() {
+                Some(START_ALL) => Some(None),
+                action => {
+                    let at = action.and_then(|action| action.strip_prefix("start."));
+                    at.and_then(|at| at.parse().ok()).map(Some)
+                }
+            };
+            let Some(step) = step.filter(|_| chat.is_coordinator()) else {
+                return Some(CANT_DO.into());
+            };
+            let request = Request::StartPlanned {
+                project_id: chat.project_id,
+                card: ItemId(engine_id(id)),
+                step,
+            };
+            let error = engine.ask(request).await.err()?;
+            return Some(match error.code {
+                // The project has enough threads.
+                ErrorCode::Unsupported => one_line(&error.message, 300),
+                _ => why(&error, CANT_DO),
+            });
+        }
         // The others are only looked at.
         _ => return None,
     };

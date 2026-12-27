@@ -56,7 +56,7 @@ impl Mate {
             .await
     }
 
-    async fn tools(&self) -> Value {
+    pub(super) async fn tools(&self) -> Value {
         match self
             .core
             .handle_agent(Request::AgentTools, &self.agent)

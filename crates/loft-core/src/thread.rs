@@ -165,6 +165,17 @@ pub(crate) enum ThreadCmd {
         card: aere_wire::ArtifactCard,
         reply: Reply,
     },
+    /// The agent proposes threads: a card with them.
+    PlanCard {
+        plan: projects::Plan,
+        reply: Reply,
+    },
+    /// The agent says what it is at (`Response::Json`: `null`, or in how many
+    /// seconds it may say so again).
+    SayDoing {
+        text: String,
+        reply: Reply,
+    },
     /// The agent is about to do something with a project's tool.
     Acts {
         reply: Reply,
@@ -979,6 +990,12 @@ impl ThreadActor {
             }
             ThreadCmd::ArtifactCard { card, reply } => {
                 let _ = reply.send(self.artifact_card(card));
+            }
+            ThreadCmd::PlanCard { plan, reply } => {
+                let _ = reply.send(self.plan_card(&plan));
+            }
+            ThreadCmd::SayDoing { text, reply } => {
+                let _ = reply.send(self.say_doing(text));
             }
             ThreadCmd::Acts { reply } => {
                 let _ = reply.send(self.write_down_that_it_acts());
@@ -1908,6 +1925,57 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
+    /// (`Conflict`: enough of them wait for the person's Start.)
+    fn plan_card(&mut self, plan: &projects::Plan) -> CoreResult<Response> {
+        let mut waiting = 0;
+        self.core.with_store(|s| {
+            s.find_item_newest_first(&self.thread.id, |item| match &item.body {
+                // The person wrote since.
+                ItemBody::UserMessage { from: None, .. } => Some(()),
+                body => {
+                    let waits =
+                        |plan: projects::Plan| plan.steps.iter().any(|s| s.started.is_none());
+                    waiting += usize::from(projects::plan_on(body).is_some_and(waits));
+                    (waiting >= projects::MAX_PLANS).then_some(())
+                }
+            })
+        })?;
+        if waiting >= projects::MAX_PLANS {
+            return Err(ErrorBody::new(ErrorCode::Conflict, "enough plans wait"));
+        }
+        let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+        let nothing = ItemBody::Card {
+            card: serde_json::Value::Null,
+            words: String::new(),
+        };
+        let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
+        item.body = projects::plan_body(&item.id, plan)?;
+        self.core.commit(vec![Event::ItemUpserted { item }])?;
+        Ok(Response::Ok)
+    }
+
+    fn say_doing(&mut self, text: String) -> CoreResult<Response> {
+        let now = now_ms();
+        let last = self.thread.doing.as_ref().map(|last| last.since_ms);
+        let wait = last.and_then(|last| wait_to_say(last, now));
+        if wait.is_none() {
+            let mut thread = self.thread.clone();
+            thread.doing = Some(loft_protocol::Doing {
+                text,
+                since_ms: now,
+            });
+            // Not activity: keep `updated_at_ms` (sidebar order).
+            let changed = Event::ThreadUpdated {
+                thread: thread.clone(),
+            };
+            self.core.commit(vec![changed])?;
+            self.thread = thread;
+        }
+        Ok(Response::Json {
+            value: serde_json::json!(wait),
+        })
+    }
+
     /// What a tool does may be there before the step that says so.
     fn write_down_that_it_acts(&mut self) -> CoreResult<Response> {
         if let Some(turn) = self.turn.as_ref().filter(|turn| !turn.acted) {
@@ -2718,6 +2786,7 @@ impl ThreadActor {
         let left = self.thread.left.take();
         self.thread.left = left.filter(|left| carries_on || needs_mode(left));
         self.thread.ran_low = false;
+        self.thread.doing = None;
         if self.thread.limit.take().is_some() {
             self.thread.low = None;
         }
@@ -2946,7 +3015,7 @@ impl ThreadActor {
         let by_agent = matches!(
             self.thread.role,
             Some(ThreadRole::Thread {
-                started_by: StartedBy::Coordinator | StartedBy::Automation,
+                started_by: StartedBy::Coordinator | StartedBy::Plan | StartedBy::Automation,
                 ..
             })
         );
@@ -3929,6 +3998,10 @@ impl ThreadActor {
             .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
+        if key.is_some() {
+            let env = crate::agent_env(&base_env, &hcfg);
+            self.core.give_skills(&self.thread, &env);
+        }
         let cfg = SessionConfig {
             thread_label: self.thread.id.to_string(),
             cwd: self.thread.cwd.clone().into(),
@@ -4257,6 +4330,7 @@ impl ThreadActor {
                     harness: Some(self.thread.harness.clone()),
                 };
                 self.thread.status = ThreadStatus::Running;
+                self.thread.doing = None;
                 self.thread.updated_at_ms = now;
                 self.core.sites_turn_ended(&self.thread.id);
                 self.core.commit(vec![
@@ -5352,6 +5426,16 @@ impl ThreadActor {
     }
 }
 
+/// In how many seconds an agent may say again what it is at, which it did at
+/// `last`.
+fn wait_to_say(last: i64, now: i64) -> Option<u64> {
+    let every = aere_tools::limits::STATUS_EVERY * 1_000;
+    // (A clock that was put back holds nobody up.)
+    let since = u64::try_from(now - last).unwrap_or(every);
+    let left = every.checked_sub(since).filter(|left| *left > 0)?;
+    Some(left.div_ceil(1_000))
+}
+
 /// How long this agent may have nothing to do before it is ended.
 pub(crate) fn idle_time(
     config: &loft_config::Config,
@@ -5527,6 +5611,22 @@ mod reply_tests {
         assert_eq!(minutes(10).map(|d| d.as_secs()), Some(600));
         let longest = minutes(u64::MAX).unwrap();
         assert!(tokio::time::Instant::now().checked_add(longest).is_some());
+    }
+
+    #[test]
+    fn a_thread_says_what_it_is_at_only_so_often() {
+        for (since, wait) in [
+            (0, Some(10)),
+            (1, Some(10)),
+            (9_000, Some(1)),
+            (9_999, Some(1)),
+            (10_000, None),
+            (99_000, None),
+            // The clock was put back.
+            (-1, None),
+        ] {
+            assert_eq!(wait_to_say(1_000_000, 1_000_000 + since), wait, "{since}");
+        }
     }
 
     #[test]

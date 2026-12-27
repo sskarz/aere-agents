@@ -1291,10 +1291,27 @@ impl Core {
         let (id, kind) = (artifact.id, artifact.kind);
         let payload = self.for_person(move |all| all.payload(id, version)).await?;
         let can = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
-        if !can.into_iter().any(|can| format_of(can) == format) {
+        let as_what = can.into_iter().find(|can| format_of(*can) == format);
+        let as_what = as_what
+            .ok_or_else(|| ErrorBody::new(ErrorCode::BadRequest, "It can't be saved as that."))?;
+        // The name may be an agent's, and by its end a program opens it.
+        let ending = as_what.extension(payload.entry());
+        let ends = to.extension().and_then(|end| end.to_str());
+        let same = |end: &str| match end.to_ascii_lowercase().as_str() {
+            "jpeg" => "jpg".to_owned(),
+            end => end.to_owned(),
+        };
+        // (On a Mac a folder with an ending is opened like a file.)
+        if ending.is_empty() && ends.is_some_and(|end| end.starts_with(char::is_alphabetic)) {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
-                "It can't be saved as that.",
+                "A folder's name can't end like a file's.",
+            ));
+        }
+        if !ending.is_empty() && ends.map(same) != Some(same(&ending)) {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("Its name has to end in “.{ending}”."),
             ));
         }
         let drawing = match format {
