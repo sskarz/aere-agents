@@ -21,6 +21,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+mod notes;
 mod rules;
 
 /// Longer than anything takes that works. Only a broken test waits so long.
@@ -435,6 +436,7 @@ impl Machine {
             attachments_dir: self.path("attachments"),
             secrets_dir: self.path("secrets"),
             worktrees_dir: self.path("worktrees"),
+            notes_dir: Some(self.path("notes")),
             flush_interval: Duration::from_millis(5),
             stop_wait: Duration::from_millis(100),
             inbox_speed: SPEED,
@@ -1050,7 +1052,7 @@ async fn a_project_has_one_coordinator() {
     assert!(opened.iter().all(|id| *id == opened[0]), "{opened:?}");
 }
 
-async fn until(what: &str, is: impl Fn() -> bool) {
+pub(crate) async fn until(what: &str, is: impl Fn() -> bool) {
     let wait = async {
         while !is() {
             tokio::time::sleep(Duration::from_millis(5)).await;

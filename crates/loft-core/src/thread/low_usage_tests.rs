@@ -3510,3 +3510,74 @@ async fn a_held_message_stops_no_coordinator() {
     assert!(!d.told("three", &full).await.unwrap());
     d.turns(2).await;
 }
+
+/// Nobody else would know that it has to be sent.
+#[tokio::test]
+async fn the_person_is_told_of_a_held_message() {
+    let mut d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    drop(d.core.spawn_projects());
+    let (thread, project) = (d.thread.clone(), d.thread().project_id);
+    let coordinator = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE).await;
+    d.thread = coordinator.id.clone();
+    d.send("Begin.").await;
+    d.turns(1).await;
+    d.thread = thread;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    d.brings(CLAUDE);
+    d.told("two", &by).await.unwrap();
+    d.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+        .await;
+    d.mode(PermissionMode::FullAccess).await;
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(1).await;
+    crate::project_tests::until("there is a card", || {
+        let items = d.core.with_store(|s| s.items(&coordinator.id)).unwrap();
+        items.iter().any(|item| {
+            matches!(&item.body, ItemBody::Card { words, .. } if words.contains("Waits for you"))
+        })
+    })
+    .await;
+}
+
+/// The new coordinator may do less than its threads, and only the person can
+/// change that.
+#[tokio::test]
+async fn the_person_is_told_which_threads_a_new_coordinator_cant_write_to() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let mut d = desk("ask", &agents, |_| {}).await;
+    let (own, project) = (d.thread(), d.thread().project_id);
+    assert_eq!((own.permission_mode, own.number()), (None, Some(1)));
+    let create = Request::CreateThread {
+        project_id: project.clone(),
+        harness: HarnessId(CLAUDE.into()),
+        title: None,
+    };
+    let Response::Thread { thread: other } = d.ask(create).await.unwrap() else {
+        panic!("no thread");
+    };
+    d.thread = other.id;
+    d.mode(PermissionMode::ReadOnly).await;
+    d.thread = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE)
+        .await
+        .id;
+    d.send("Begin.").await;
+    d.turns(1).await;
+    let warned = |d: &Desk| {
+        let items = thread_snapshot(&d.core, &d.thread).2;
+        let notices = items.into_iter().filter_map(|item| match item.body {
+            ItemBody::Notice { text, .. } if text.contains("can't write to") => Some(text),
+            _ => None,
+        });
+        notices.collect::<Vec<_>>()
+    };
+    assert_eq!(warned(&d), Vec::<String>::new());
+    d.pick(CODEX).await;
+    let told = warned(&d);
+    assert!(
+        told.len() == 1 && told[0].starts_with("Codex can't write to t1:"),
+        "{told:?}"
+    );
+    d.pick(CLAUDE).await;
+    assert_eq!(warned(&d).len(), 1);
+}

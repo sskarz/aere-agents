@@ -5442,6 +5442,7 @@ dependencies = [
  "aere-chrome",
  "aere-inbox",
  "aere-limits",
+ "aere-notes",
  "aere-tools",
  "aere-wire",
  "anyhow",

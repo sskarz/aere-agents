@@ -1152,6 +1152,37 @@ pub enum Request {
         thread_id: ThreadId,
         resolved: bool,
     },
+    /// What a project's agents and the person wrote down for later ones; of
+    /// the "Chats" project, what those chats remember (`Response::Notes`).
+    ListNotes {
+        project_id: ProjectId,
+    },
+    /// One note, or the index, `MEMORY.md` (`Response::Note`).
+    ReadNote {
+        project_id: ProjectId,
+        file: String,
+    },
+    /// The person saves a note: a new one, or `over` the one they were
+    /// shown. `Conflict` if it says something else by now; one that was
+    /// deleted meanwhile is there again. For the index
+    /// only the draft's `body` counts (`Response::Note`).
+    SaveNote {
+        project_id: ProjectId,
+        draft: NoteDraft,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        over: Option<NoteSeen>,
+    },
+    /// What it said can be put back (`Response::Notes`).
+    DeleteNote {
+        project_id: ProjectId,
+        file: String,
+    },
+    /// An earlier version, of a deleted note too (`Response::Note`).
+    RestoreNote {
+        project_id: ProjectId,
+        file: String,
+        version: String,
+    },
     /// What this agent can call, and what it is told of its part
     /// (`Response::Json`: `tools` and `instructions`, as MCP has them).
     AgentTools,
@@ -1495,6 +1526,18 @@ pub enum Response {
     BrowserApp {
         app: BrowserApp,
     },
+    Notes {
+        notes: NotesOverview,
+    },
+    Note {
+        note: NoteInfo,
+        /// The whole file, to be shown to `SaveNote` again.
+        text: String,
+        /// Without what stands above it (name, description).
+        body: String,
+        /// Newest first.
+        versions: Vec<NoteVersion>,
+    },
     Voice {
         status: VoiceStatus,
     },
@@ -1698,6 +1741,11 @@ pub enum Event {
     AutomationDeleted {
         automation_id: AutomationId,
     },
+    /// Somebody saved or deleted a note of this project. Whoever shows them
+    /// asks again.
+    NotesChanged {
+        project_id: ProjectId,
+    },
 }
 
 impl Event {
@@ -1708,7 +1756,8 @@ impl Event {
             | Event::ProjectUpdated { .. }
             | Event::ProjectRemoved { .. }
             | Event::AutomationUpdated { .. }
-            | Event::AutomationDeleted { .. } => None,
+            | Event::AutomationDeleted { .. }
+            | Event::NotesChanged { .. } => None,
             Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => Some(&turn.thread_id),
             Event::ItemUpserted { item } => Some(&item.thread_id),
@@ -1733,6 +1782,7 @@ impl Event {
                 | Event::ThreadDeleted { .. }
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
+                | Event::NotesChanged { .. }
         )
     }
 }

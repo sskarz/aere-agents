@@ -229,7 +229,7 @@ impl MemoryFile {
         self.0 == Self::INDEX
     }
 
-    fn named(name: &str) -> Option<Self> {
+    pub fn named(name: &str) -> Option<Self> {
         if name.eq_ignore_ascii_case(Self::INDEX) {
             return Some(Self(Self::INDEX.to_owned()));
         }

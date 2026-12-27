@@ -329,7 +329,7 @@ fn run_tidy(lab: &Lab) -> Result<(), Refusal> {
     let notes = run.notes();
     notes.delete("b.md", &by, lab.now())?;
     notes.create("c.md", &note("Gamma", "Third", ""), &by, &[], lab.now())?;
-    notes.replace("a.md", "One.", "1.", &by, &[], lab.now())?;
+    notes.replace("a.md", "One.", "1.", &by, lab.now())?;
     assert!(matches!(run.finish(lab.now())?, Finish::Done(_)));
     Ok(())
 }

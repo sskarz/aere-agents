@@ -112,7 +112,8 @@ pub fn body(note: &str) -> String {
     }
 }
 
-/// A note with this name and description. Other lines of `old`'s front matter stay, such as the words a rule rests on.
+/// A note with this name and description. Other lines of `old`'s front matter stay, such as the words a rule rests on. Not in one
+/// that becomes a rule: whoever makes it one was shown its name, its description and its text.
 pub fn compose(
     name: &str,
     description: &str,
@@ -129,7 +130,7 @@ pub fn compose(
     if is_rule {
         note += "type: rule\n";
     }
-    let old = old.map(plain);
+    let old = old.filter(|old| !is_rule || says_rule(old)).map(plain);
     if let Some((front, _)) = old.as_deref().and_then(parts) {
         for line in front {
             let key = line

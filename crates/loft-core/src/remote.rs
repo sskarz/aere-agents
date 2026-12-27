@@ -647,6 +647,11 @@ impl Core {
             | Request::RenameProject { .. }
             | Request::SetProjectDefaults { .. }
             | Request::RemoveProject { .. }
+            | Request::ListNotes { .. }
+            | Request::ReadNote { .. }
+            | Request::SaveNote { .. }
+            | Request::DeleteNote { .. }
+            | Request::RestoreNote { .. }
             | Request::GitHubLogin
             // Reads scoped to a project or thread folder by `FsRoot`.
             | Request::ListDir { .. }

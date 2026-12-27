@@ -1109,6 +1109,7 @@ fn in_thread(
                 TurnStatus::Failed => {
                     TurnEnd::Failed(turn.error.clone().unwrap_or_else(|| "It failed.".into()))
                 }
+                TurnStatus::Interrupted if was_held(turn) => TurnEnd::Held,
                 TurnStatus::Interrupted => TurnEnd::Stopped,
                 _ if known.declined_plan => TurnEnd::PlanDeclined,
                 _ => TurnEnd::Finished,

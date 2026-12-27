@@ -126,6 +126,7 @@ impl Daemon {
                 worktrees_dir: paths.worktrees_dir(),
                 chats_dir: paths.chats_dir(),
                 projects_dir: paths.projects_dir(),
+                notes_dir: Some(paths.notes_dir()),
                 paths: Some(paths.clone()),
                 attachments_dir: paths.attachments_dir(),
                 secrets_dir: paths.secrets_dir(),

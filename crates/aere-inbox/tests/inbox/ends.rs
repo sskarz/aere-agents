@@ -36,6 +36,10 @@ fn a_turn_that_ends_without_a_report_gets_a_card() {
         (TurnEnd::Finished, "Finished: Last words"),
         (TurnEnd::Failed("No network".into()), "Failed: No network"),
         (TurnEnd::PlanDeclined, "Plan declined: Last words"),
+        (
+            TurnEnd::Held,
+            "Waits for you: (Its message waits in its chat until the person sends it.)",
+        ),
     ];
     for (how, card) in ends {
         let mut desk = Desk::with_threads(1);

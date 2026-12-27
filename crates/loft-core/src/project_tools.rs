@@ -16,22 +16,23 @@ use aere_inbox::{NotForwarded, Reported, Separation, Unsent, separation};
 use aere_tools::answer::Said;
 use aere_tools::answer::threads::{self as words, OtherProject, Problem};
 use aere_tools::{
-    Agent, Answer, Call, Forward, Name, Nonce, PersonQuestion, Place, Refusal, Role, Seat, Sharer,
-    Start, To, Workplace, limits,
+    Agent, Answer, Call, Command, Forward, Name, Nonce, PersonQuestion, Place, Refusal, Role, Seat,
+    Sharer, Start, To, Workplace, limits,
 };
 use loft_protocol::{
     ErrorBody, ErrorCode, Event, HarnessId, ItemBody, MessageFrom, Project, ProjectId, Question,
     QuestionOption, QueuedMessage, RequestStatus, Response, StartedBy, Thread, ThreadId,
-    ThreadRole, ThreadStatus, ThreadWorkspace, TurnStatus, thread_ref,
+    ThreadRole, ThreadStatus, ThreadWorkspace, Turn, TurnStatus, thread_ref,
 };
 use loft_store::now_ms;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use uuid::Uuid;
 
-/// Those that are done here. The others come with the notes, the artifacts
-/// and the plans.
-const READY: [Name; 9] = [
+/// Those that are done here. The others come with the artifacts and the
+/// plans.
+const READY: [Name; 10] = [
     Name::ListThreads,
     Name::ReadThread,
     Name::StartThread,
@@ -41,19 +42,36 @@ const READY: [Name; 9] = [
     Name::AskCoordinator,
     Name::Report,
     Name::AskPerson,
+    Name::Memory,
 ];
 const NOT_READY: &str =
-    "(No memory tool, artifacts, propose_threads or aere-projects skill in this version yet.)";
+    "(No artifacts, propose_threads or aere-projects skill in this version yet.)";
+const NO_CHAT_SKILL: &str = "(No artifacts or aere-memory skill in this version yet.)";
 /// Rows of `list_threads`.
 const LISTED: usize = 40;
 
 /// How [`Core::room_for`] refuses.
 const FULL: ErrorCode = ErrorCode::Unsupported;
 
-/// Done, or why not: both are answers for the agent.
-type Done = Result<Answer, Refusal>;
+/// Resolved threads that are being opened again.
+pub(crate) type Opening = HashSet<ThreadId>;
 
-fn nonce() -> Nonce {
+/// The place of one of them, until it is open or stays as it was.
+pub(crate) struct Reserved {
+    core: Arc<Core>,
+    thread: ThreadId,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        lock(&self.core.starting_threads).remove(&self.thread);
+    }
+}
+
+/// Done, or why not: both are answers for the agent.
+pub(crate) type Done = Result<Answer, Refusal>;
+
+pub(crate) fn nonce() -> Nonce {
     // A v4 id is random but for six bits, none of them in the last bytes.
     let (a, b) = (Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes());
     let mut bytes = [0; 8];
@@ -62,7 +80,7 @@ fn nonce() -> Nonce {
     Nonce(bytes)
 }
 
-fn agent(harness: &HarnessId) -> Agent {
+pub(crate) fn agent(harness: &HarnessId) -> Agent {
     let mut all = Agent::ALL.into_iter();
     all.find(|agent| agent.name() == harness.as_str())
         .unwrap_or(Agent::Other)
@@ -143,7 +161,11 @@ impl Caller {
 }
 
 impl Core {
-    pub(crate) fn seat(me: &Thread) -> Seat {
+    pub(crate) fn seat(&self, me: &Thread) -> Seat {
+        let in_chats = || {
+            let project = self.project(&me.project_id);
+            project.is_ok_and(|project| self.is_chats(&project))
+        };
         Seat {
             role: match me.role {
                 Some(ThreadRole::Coordinator) => Role::Coordinator,
@@ -151,7 +173,7 @@ impl Core {
                 None => Role::Chat,
             },
             asks_by_itself: me.harness.as_str() == HarnessId::CLAUDE,
-            remembers: false,
+            remembers: self.config().threads.remember_chats && me.role.is_none() && in_chats(),
             carries_on: false,
         }
     }
@@ -159,8 +181,8 @@ impl Core {
     fn caller(&self, me: &ThreadId) -> CoreResult<Caller> {
         let me = self.load_thread(me)?;
         let project = self.project(&me.project_id)?;
-        let mut threads = self.with_store(|s| s.threads())?;
-        threads.retain(|t| t.project_id == project.id && t.number().is_some());
+        let mut threads = self.with_store(|s| s.threads_of(&project.id))?;
+        threads.retain(|t| t.number().is_some());
         Ok(Caller {
             me,
             project,
@@ -169,19 +191,24 @@ impl Core {
     }
 
     /// The tools of this agent's chat, and what it is told of its part.
-    pub(crate) fn agent_tools(&self, me: &ThreadId) -> CoreResult<Response> {
+    pub(crate) async fn agent_tools(&self, me: &ThreadId) -> CoreResult<Response> {
         let me = self.load_thread(me)?;
-        let seat = Self::seat(&me);
-        let (tools, instructions) = if seat.role == Role::Chat {
-            (Vec::new(), String::new())
+        let seat = self.seat(&me);
+        let mut tools = seat.tools();
+        tools.retain(|tool| READY.iter().any(|one| one.as_str() == tool.name));
+        let instructions = if seat.role == Role::Chat {
+            let has_notes = seat.remembers && self.has_chat_notes().await;
+            let told = seat.instructions("", None, has_notes);
+            if seat.remembers {
+                format!("{told}\n\n{NO_CHAT_SKILL}")
+            } else {
+                told
+            }
         } else {
-            let caller = self.caller(&me.id)?;
-            let place = caller.place(&me);
-            let mut tools = seat.tools();
-            tools.retain(|tool| READY.iter().any(|one| one.as_str() == tool.name));
+            let place = self.caller(&me.id)?.place(&me);
             let told = seat.instructions("", Some(&place), false);
             // First: some agents get only the beginning.
-            (tools, format!("{NOT_READY}\n\n{told}"))
+            format!("{NOT_READY}\n\n{told}")
         };
         Ok(Response::Json {
             value: serde_json::json!({ "tools": tools, "instructions": instructions }),
@@ -199,11 +226,14 @@ impl Core {
             let value = serde_json::to_value(answer).map_err(internal)?;
             Ok(Response::Json { value })
         };
-        let answer = match aere_tools::read(Self::seat(&caller.me), name, arguments) {
+        let answer = match aere_tools::read(self.seat(&caller.me), name, arguments) {
             Ok(call) => {
                 let only_reads = matches!(
                     call,
-                    Call::ListThreads | Call::ReadThread { .. } | Call::ReadReports { .. }
+                    Call::ListThreads
+                        | Call::ReadThread { .. }
+                        | Call::ReadReports { .. }
+                        | Call::Memory(Command::View(_))
                 );
                 if !only_reads {
                     if self.is_stopped_coordinator(agent.thread()) {
@@ -237,6 +267,10 @@ impl Core {
             Call::ReopenThread(thread) => self.reopen_for_agent(&caller, thread).await,
             Call::AskCoordinator { question } => self.ask_coordinator(&caller, question).await,
             Call::Report { text, done } => self.report(&caller, &text, done).await,
+            Call::Memory(command) => {
+                self.memory_for_agent(&caller.me, &caller.project, command)
+                    .await
+            }
             Call::AskPerson(question) => self.ask_the_person(&caller, question).await,
             other => Err(Refusal(format!(
                 "{} isn't in this version of Aere yet. Go on without it.",
@@ -247,38 +281,42 @@ impl Core {
 
     // MARK: Looking
 
-    /// "Working", "Needs you · Run npm test?"
-    fn state_of(&self, thread: &Thread) -> CoreResult<(String, bool)> {
-        let (requests, turns) =
-            self.with_store(|s| Ok((s.requests(&thread.id)?, s.turns(&thread.id)?)))?;
+    /// "Working", "Needs you · Run npm test?", whether it asks the person,
+    /// and the turns that says it from.
+    fn state_of(&self, thread: &Thread) -> CoreResult<(String, bool, Vec<Turn>)> {
+        let (requests, turns, queue) = self.with_store(|s| {
+            let id = &thread.id;
+            Ok((s.requests(id)?, s.turns(id)?, s.queue(id)?))
+        })?;
         let open = requests.iter().find(|r| r.status == RequestStatus::Open);
         if let Some(open) = open {
-            return Ok((format!("Needs you · {}", open.title), true));
+            return Ok((format!("Needs you · {}", open.title), true, turns));
         }
         let last = turns.last();
-        Ok((
-            match thread.status {
-                ThreadStatus::Running | ThreadStatus::WaitingApproval => "Working".to_owned(),
-                _ if !thread.waiting_on.is_empty() => {
-                    "Waiting for what it left running in the background".to_owned()
+        let state = match thread.status {
+            ThreadStatus::Running | ThreadStatus::WaitingApproval => "Working".to_owned(),
+            _ if !thread.waiting_on.is_empty() => {
+                "Waiting for what it left running in the background".to_owned()
+            }
+            _ => match last.map(|turn| (turn.status, turn.error.as_deref())) {
+                None => "Not started".to_owned(),
+                Some((TurnStatus::Failed, why)) => {
+                    format!("Failed · {}", why.unwrap_or("it didn't say why"))
                 }
-                _ => match last.map(|turn| (turn.status, turn.error.as_deref())) {
-                    None => "Not started".to_owned(),
-                    Some((TurnStatus::Failed, why)) => {
-                        format!("Failed · {}", why.unwrap_or("it didn't say why"))
-                    }
-                    Some((TurnStatus::Interrupted, Some(crate::projects::RESTARTED))) => {
-                        "Cut off · Aere restarted while it worked".to_owned()
-                    }
-                    Some((TurnStatus::Interrupted, Some(crate::projects::HELD))) => {
-                        "Not begun · the message waits for the person".to_owned()
-                    }
-                    Some((TurnStatus::Interrupted, _)) => "Stopped".to_owned(),
-                    Some(_) => "Resting".to_owned(),
-                },
+                Some((TurnStatus::Interrupted, Some(crate::projects::RESTARTED))) => {
+                    "Cut off · Aere restarted while it worked".to_owned()
+                }
+                Some((TurnStatus::Interrupted, Some(crate::projects::HELD))) => {
+                    "Not begun · the message waits for the person".to_owned()
+                }
+                Some((TurnStatus::Interrupted, _)) => "Stopped".to_owned(),
+                Some(_) if queue.iter().any(|m| m.is_held) => {
+                    "Resting · a message waits for the person to send it".to_owned()
+                }
+                Some(_) => "Resting".to_owned(),
             },
-            false,
-        ))
+        };
+        Ok((state, false, turns))
     }
 
     async fn list_for_agent(&self, caller: &Caller) -> Done {
@@ -287,7 +325,7 @@ impl Core {
         let mut open: Vec<&Thread> = caller.threads.iter().filter(|t| is_open(t)).collect();
         open.sort_by_key(|t| t.number());
         for thread in open.iter().skip(open.len().saturating_sub(LISTED)) {
-            let turns = self.with_store(|s| s.turns(&thread.id)).map_err(trouble)?;
+            let (state, _, turns) = self.state_of(thread).map_err(trouble)?;
             let changes = turns.iter().rev().flat_map(|t| t.changes.iter().flatten());
             let mut changed: Vec<String> = Vec::new();
             for file in changes {
@@ -305,7 +343,7 @@ impl Core {
                 thread: number(thread),
                 agent: agent(&thread.harness),
                 title: thread.title.clone(),
-                state: self.state_of(thread).map_err(trouble)?.0,
+                state,
                 place: Some(caller.place(thread)),
                 uncommitted,
                 changed,
@@ -338,7 +376,7 @@ impl Core {
 
     fn read_for_agent(&self, caller: &Caller, id: aere_tools::ThreadId, last: usize) -> Done {
         let thread = caller.thread(id)?;
-        let (state, asks_person) = self.state_of(thread).map_err(trouble)?;
+        let (state, asks_person, _) = self.state_of(thread).map_err(trouble)?;
         let (mut items, queue) = self
             .with_store(|s| Ok((s.items(&thread.id)?, s.queue(&thread.id)?)))
             .map_err(trouble)?;
@@ -518,13 +556,13 @@ impl Core {
         }
     }
 
-    /// Whether a project's coordinator has as many threads open as it may.
-    /// Those of the person and of automations are theirs.
-    fn is_full(&self, project: &ProjectId) -> CoreResult<bool> {
-        let threads = self.with_store(|s| s.threads())?;
+    /// Whether a project's coordinator has as many threads open as it may,
+    /// with those that are being opened. Those of the person and of
+    /// automations are theirs.
+    fn is_full(&self, project: &ProjectId, opening: &Opening) -> CoreResult<bool> {
+        let threads = self.with_store(|s| s.threads_of(project))?;
         let of_coordinator = threads.iter().filter(|t| {
-            t.project_id == *project
-                && is_open(t)
+            (is_open(t) || opening.contains(&t.id))
                 && matches!(
                     t.role,
                     Some(ThreadRole::Thread {
@@ -536,10 +574,10 @@ impl Core {
         Ok(of_coordinator.count() >= limits::THREADS)
     }
 
-    /// Before an agent opens `thread` again. No other one opens or starts
-    /// while this is held.
-    pub(crate) fn room_for(&self, thread: &Thread) -> CoreResult<MutexGuard<'_, ()>> {
-        let starting = lock(&self.starting_threads);
+    /// Before an agent opens `thread` again: its place is kept until that is
+    /// done, or didn't work.
+    pub(crate) fn room_for(self: &Arc<Self>, thread: &Thread) -> CoreResult<Reserved> {
+        let mut opening = lock(&self.starting_threads);
         let is_counted = matches!(
             thread.role,
             Some(ThreadRole::Thread {
@@ -548,19 +586,23 @@ impl Core {
                 ..
             })
         );
-        if is_counted && self.is_full(&thread.project_id)? {
+        if is_counted && self.is_full(&thread.project_id, &opening)? {
             return Err(ErrorBody::new(FULL, "enough threads are open"));
         }
-        Ok(starting)
+        opening.insert(thread.id.clone());
+        Ok(Reserved {
+            core: self.clone(),
+            thread: thread.id.clone(),
+        })
     }
 
     /// The thread and its first message are written down in one stroke.
     fn create_with_message(&self, thread: &mut Thread, message: Outgoing) -> Result<(), Refusal> {
         // How many there are is counted before the next one comes.
-        let _starting = lock(&self.starting_threads);
+        let starting = lock(&self.starting_threads);
         let project = self.project(&thread.project_id);
         let project = project.map_err(|_| Problem::ProjectGone)?;
-        if self.is_full(&project.id).map_err(trouble)? {
+        if self.is_full(&project.id, &starting).map_err(trouble)? {
             return Err(Problem::ThreadsFull.into());
         }
         if !self.may_start(&project.id) {
@@ -834,7 +876,7 @@ impl Core {
             Ok(_) => Ok(words::resolved(id, ran)),
             Err(err) if err.code == ErrorCode::Conflict => Err(Problem::AtWork {
                 thread: id,
-                waits_for_person: self.state_of(thread).is_ok_and(|(_, asks)| asks),
+                waits_for_person: self.state_of(thread).is_ok_and(|(_, asks, _)| asks),
             }
             .into()),
             Err(_) => Err(Problem::CantResolve(id).into()),
