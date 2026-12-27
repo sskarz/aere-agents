@@ -74,10 +74,13 @@ impl Core {
                 let Some(c) = core.upgrade() else { return };
                 let next = c.resume_due(now_ms());
                 drop(c);
-                let wait = next
-                    .map(|at| Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64))
-                    .unwrap_or(MAX_WAIT)
-                    .min(MAX_WAIT);
+                let Some(at) = next else {
+                    // Nothing to look at until some thread waits for a reset.
+                    wake.notified().await;
+                    continue;
+                };
+                let wait = Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64);
+                let wait = wait.min(MAX_WAIT);
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
                     () = wake.notified() => {}

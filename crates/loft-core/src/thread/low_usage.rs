@@ -260,7 +260,7 @@ impl ThreadActor {
     ) -> CoreResult<Response> {
         if to == self.thread.harness {
             let mode = self.picked();
-            return self.set_harness(to, model, effort, mode);
+            return self.set_harness(to, model, effort, mode, |_| ());
         }
         // A fork has a conversation before its first turn.
         let begun = self.thread.parent.is_some()
@@ -270,7 +270,7 @@ impl ThreadActor {
                 .is_empty();
         if !begun {
             let mode = self.mode_to_begin(&to);
-            return self.set_harness(to, model, effort, mode);
+            return self.set_harness(to, model, effort, mode, |_| ());
         }
         let back = self.thread.left.as_ref().filter(|left| left.agent == to);
         let goes_back = back.is_some();
@@ -285,22 +285,18 @@ impl ThreadActor {
             None => (self.mode_there(&to), None),
         };
         let (before, was) = (self.thread.clone(), self.picked());
-        self.set_harness(to, model, effort, mode)?;
-        if goes_back {
-            // What is changed from here on counts the next time.
-            self.thread.left = None;
-        } else {
-            self.has_left(&before, was);
-        }
+        self.set_harness(to, model, effort, mode, |this| {
+            if goes_back {
+                // What is changed from here on counts the next time.
+                this.thread.left = None;
+            } else {
+                this.has_left(&before, was);
+            }
+            this.thread.limit = limit;
+            this.stay_at_limit(this.thread.is_resolved());
+        })?;
         self.carries_on = false;
         self.look.in_a_row = 0;
-        self.thread.limit = limit;
-        self.stay_at_limit(self.thread.is_resolved());
-        let limit = self.thread.limit;
-        self.save_quietly()?;
-        if limit.is_some() {
-            self.core.limit_changed(&self.thread.id, limit);
-        }
         // To one that is nearly out: they stay with it.
         let model = self.thread.model.as_deref();
         let limit = self.core.plan_use.fullest(&self.thread.harness, model);
@@ -404,6 +400,12 @@ impl ThreadActor {
     /// the thread keeps it until it has gone on.
     fn stopped_by(&self) -> Option<LimitStop> {
         self.thread.limit.filter(|_| !self.reset_waits)
+    }
+
+    /// A limit stopped the agent, and the thread goes on by itself once that
+    /// has reset.
+    pub(super) fn goes_on_at_reset(&self) -> bool {
+        self.turn.is_none() && self.stopped_by().is_some_and(|limit| limit.resume)
     }
 
     /// A turn ended as `status`: see whether the agent is nearly out.
@@ -686,11 +688,9 @@ impl ThreadActor {
         let from = before.harness.clone();
         let mode = self.mode_there(to);
         let level = label(thread_level(mode.level));
-        if let Err(err) = self.set_harness(to.clone(), None, None, mode) {
-            self.thread = before;
-            return Err(err);
-        }
-        self.has_left(&before, was);
+        self.set_harness(to.clone(), None, None, mode, |this| {
+            this.has_left(&before, was);
+        })?;
         self.look.in_a_row += u8::from(by_itself);
         self.restart_session = true;
         tracing::info!(thread = %self.thread.id, %from, %to, mode = level, by_itself, "another agent goes on");

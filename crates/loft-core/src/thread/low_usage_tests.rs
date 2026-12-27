@@ -2772,6 +2772,49 @@ async fn nothing_goes_on_in_a_resolved_thread() {
     let now = d.thread();
     assert!(now.is_resolved() && now.waiting_on.is_empty(), "{now:?}");
     d.turns(1).await;
+
+    // It was just done when it was stopped, and more waits in line.
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    d.send("wait").await;
+    d.until(|_, _| lock(&d.log).iter().any(|l| l.ends_with(": wait")))
+        .await;
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.resolve(true).await.unwrap();
+    d.go.notify_one();
+    d.turns(1).await;
+    d.is_through().await;
+    assert!(d.thread().is_resolved());
+    d.turns(1).await;
+}
+
+/// What an agent writes meanwhile neither fails at the same limit nor makes
+/// the thread forget that it goes on.
+#[tokio::test]
+async fn an_agents_message_waits_for_the_reset_too() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    d.send("limit").await;
+    d.turns(1).await;
+    let resume = Request::ResumeAtReset {
+        thread_id: d.thread.clone(),
+        on: true,
+    };
+    d.ask(resume).await.unwrap();
+    d.sent();
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    // Nor is it sent when the engine starts what waits.
+    d.core.start_later(&d.thread);
+    d.is_through().await;
+    d.turns(1).await;
+    assert!(d.thread().limit.unwrap().resume);
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.turns(3).await;
+    let sent = d.sent();
+    assert!(
+        sent.len() == 2 && sent[0].ends_with(CARRY_ON) && sent[1].ends_with("two"),
+        "{sent:?}"
+    );
 }
 
 impl Desk {
@@ -2780,8 +2823,9 @@ impl Desk {
     }
 
     /// Codex was to go on and couldn't, and the disk was full just then: how
-    /// its turn ended isn't written down yet.
-    async fn ends_unwritten(&self) {
+    /// its turn ended isn't written down yet. `then` is the last thing the
+    /// agent said.
+    async fn ends_unwritten(&self, then: Option<HarnessEvent>) {
         self.fails(CODEX, Some(Fails::Opening));
         self.send("limit").await;
         self.heard(&format!(r#"codex ("ask-all", told): {GOES_ON}"#))
@@ -2793,6 +2837,9 @@ impl Desk {
             error: Some("nobody is signed in".into()),
         };
         self.emit(CODEX, ended);
+        if let Some(then) = then {
+            self.emit(CODEX, then);
+        }
         self.until(|_, _| self.life().refused() > 0).await;
         self.fails(CODEX, None);
         self.sent();
@@ -2807,12 +2854,13 @@ async fn what_comes_before_an_end_is_written_goes_to_the_right_agent() {
     let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
     for what in ["a message", "one in line", "a turn of its own"] {
         let d = desk("most_left", &agents, |_| {}).await;
-        d.ends_unwritten().await;
+        let is_its_own = what == "a turn of its own";
+        d.ends_unwritten(is_its_own.then_some(HarnessEvent::TurnStarted))
+            .await;
         match what {
             "a message" => d.send("two").await,
             "one in line" => d.enqueue("two").await,
             _ => {
-                d.emit(CODEX, HarnessEvent::TurnStarted);
                 d.is_through().await;
                 d.turns(2).await;
                 d.send("two").await;
@@ -2908,8 +2956,10 @@ async fn a_reset_is_tried_again() {
     d.life().ends_after(usize::MAX);
     d.stop().await;
     d.until(|t, _| t.limit.is_none() && !t.starts_again).await;
+    // The time of the next try comes, and nothing is left to try.
+    d.core.plan_use.set_reset_time(true);
     d.is_through().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    d.is_through().await;
     d.turns(1).await;
 }
 
@@ -3164,7 +3214,7 @@ async fn a_pick_that_fails_leaves_the_reset() {
         } else {
             d.hand_off(Some(CODEX)).await
         };
-        assert!(asked.is_err());
+        assert_eq!(asked.unwrap_err().code, ErrorCode::Internal);
         d.sent();
         d.has_room().await;
         d.turns(2).await;

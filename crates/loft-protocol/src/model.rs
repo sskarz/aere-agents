@@ -671,6 +671,14 @@ pub struct QueuedMessage {
     pub is_held: bool,
 }
 
+impl QueuedMessage {
+    /// The person wrote it. One without a sender may still go on with an
+    /// agent's work.
+    pub fn is_persons(&self) -> bool {
+        self.from.is_none() && self.most.is_none()
+    }
+}
+
 /// An agent that wrote to another, and the mode it was in then
 /// (`Thread::permission_mode`, `Thread::mode_id`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

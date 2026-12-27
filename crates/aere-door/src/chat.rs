@@ -231,7 +231,7 @@ impl LiveChat {
         };
         let ask = asks.first().map(|ask| ask.ask(self.step_of(ask)));
         // The person's. Of an agent's the app would say that they wrote it.
-        let theirs = || self.queue.iter().filter(|one| one.from.is_none());
+        let theirs = || self.queue.iter().filter(|one| one.is_persons());
         ChatState {
             title: title(thread),
             agent: thread.harness.to_string(),

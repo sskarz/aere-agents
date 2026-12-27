@@ -3157,7 +3157,16 @@ async fn what_an_agent_left_in_line_is_not_a_devices_to_send() {
         most: None,
         is_held: false,
     };
-    let queue = vec![waits(1, Some(MessageFrom::Coordinator)), waits(2, None)];
+    // In a plain chat, what goes on with an agent's work names nobody.
+    let goes_on = QueuedMessage {
+        most: Some(crate::agent_limits::writer(&thread)),
+        ..waits(3, None)
+    };
+    let queue = vec![
+        waits(1, Some(MessageFrom::Coordinator)),
+        waits(2, None),
+        goes_on,
+    ];
     let thread_id = thread.id.clone();
     let queued = Event::QueueUpdated { thread_id, queue };
     f.core.commit(vec![queued]).unwrap();
@@ -3169,14 +3178,14 @@ async fn what_an_agent_left_in_line_is_not_a_devices_to_send() {
         thread_id: thread.id.clone(),
         id,
     };
-    for request in [send(1), remove(1)] {
+    for request in [send(1), remove(1), send(3), remove(3)] {
         let no = f.core.handle_device(request, f._dir.path()).await;
         assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden);
     }
     let theirs = f.core.handle_device(remove(2), f._dir.path()).await;
     theirs.unwrap();
     let left: Vec<u64> = queue_of(&f.core, &thread.id).iter().map(|m| m.id).collect();
-    assert_eq!(left, [1]);
+    assert_eq!(left, [1, 3]);
 }
 
 #[tokio::test]

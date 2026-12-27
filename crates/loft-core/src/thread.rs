@@ -1358,7 +1358,9 @@ impl ThreadActor {
             .transpose()?;
         // What the person stopped goes on when they write.
         let is_stopped = core.is_stopped_coordinator(&self.thread.id);
-        if self.turn.is_none() && self.is_clear() && !is_stopped && !self.is_between() {
+        // One would fail at the limit, and nobody would wait for its reset.
+        let rests = is_stopped || self.goes_on_at_reset();
+        if self.turn.is_none() && self.is_clear() && !rests && !self.is_between() {
             let with = With {
                 step,
                 ..With::default()
@@ -1380,7 +1382,7 @@ impl ThreadActor {
         }
         // What agents wrote waited for a turn that ended badly: this one
         // starts it again. (What the person wrote waits for the person.)
-        if self.turn.is_none() && !is_stopped && self.queue.iter().all(|m| m.from.is_some()) {
+        if self.turn.is_none() && !rests && self.queue.iter().all(|m| m.from.is_some()) {
             self.send_next_queued();
             return waits(!self.is_clear());
         }
@@ -1446,6 +1448,10 @@ impl ThreadActor {
             // Then it does, by itself.
             self.send_next = true;
             self.hold_queue();
+            return Ok(Response::Ok);
+        }
+        if self.goes_on_at_reset() {
+            // After the turn that begins then.
             return Ok(Response::Ok);
         }
         let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
@@ -1869,13 +1875,15 @@ impl ThreadActor {
 
     /// Switch the thread's active harness. Allowed before the first message
     /// and between turns on a started thread; context is handed off once the
-    /// next message runs on the new harness, in `mode`.
+    /// next message runs on the new harness, in `mode`. What `also` changes in
+    /// the thread is written down in the same stroke.
     fn set_harness(
         &mut self,
         harness: HarnessId,
         model: Option<String>,
         effort: Option<String>,
         mode: Picked,
+        also: impl FnOnce(&mut Self),
     ) -> CoreResult<Response> {
         if self.core.harness(&harness).is_none() {
             return Err(ErrorBody::new(
@@ -1975,6 +1983,7 @@ impl ThreadActor {
         self.thread.low = None;
         self.thread.ran_low = false;
         let was_stopped = self.thread.limit.take().is_some();
+        also(self);
         self.thread.updated_at_ms = now_ms();
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
@@ -1993,8 +2002,9 @@ impl ThreadActor {
             self.session_model = None;
         }
         self.core.sites_new_agent(&self.thread.id);
-        if was_stopped {
-            self.core.limit_changed(&self.thread.id, None);
+        let limit = self.thread.limit;
+        if was_stopped || limit.is_some() {
+            self.core.limit_changed(&self.thread.id, limit);
         }
         self.holds_others();
         Ok(Response::Thread {
@@ -4610,7 +4620,9 @@ impl ThreadActor {
         // The run loop sends it, after a session restart that was waiting
         // for the thread to be idle.
         let is_completed = status == TurnStatus::Completed;
-        self.send_next = (is_completed || is_held) && !self.queue.is_empty();
+        // One that was put away meanwhile stays so.
+        let goes_on = (is_completed || is_held) && !self.thread.is_resolved();
+        self.send_next = goes_on && !self.queue.is_empty();
         self.turn_ended(status);
         if is_completed
             && self.queue.is_empty()

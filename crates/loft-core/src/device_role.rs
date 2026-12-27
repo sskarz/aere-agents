@@ -93,7 +93,7 @@ impl Core {
                 if self
                     .with_store(|s| s.queue(thread_id))?
                     .iter()
-                    .any(|one| one.id == id && one.from.is_some()) =>
+                    .any(|one| one.id == id && !one.is_persons()) =>
             {
                 return Err(no("An agent wrote that message"));
             }

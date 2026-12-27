@@ -693,6 +693,13 @@ async fn a_card_that_cant_be_pressed_does_nothing() {
         let problem = room.press(conn, &yes).await.expect("a problem");
         assert!(problem.contains(why), "{problem}");
     }
+    // One of several questions, which the thread itself doesn't know by that name.
+    room.engine.state().requests = Vec::new();
+    let no = ErrorBody::new(ErrorCode::Conflict, "a secret place");
+    room.engine.state().refuses = Some(("PressCard", no));
+    let yes = press(14, COORDINATOR, button("allowOnce"));
+    let problem = room.press(conn, &yes).await.expect("a problem");
+    assert!(problem.contains("answer it there"), "{problem}");
     room.engine.told();
 
     // The same card in a thread's own chat is no coordinator's.
@@ -756,13 +763,18 @@ async fn threads_are_resolved_and_the_coordinator_stays() {
 
     // What to do about it depends on why it can't be.
     use ThreadStatus::{Error, Running};
-    for (status, why) in [
-        (Running, "still working"),
-        (Idle, "message still waits there"),
-        (Error, "message still waits there"),
+    for (status, in_line, why) in [
+        (Running, 1, "still working"),
+        (Idle, 1, "message still waits there"),
+        (Error, 1, "message still waits there"),
+        // It is being looked up which agent goes on.
+        (Idle, 0, "still working"),
     ] {
         let mut room = with_coordinator();
         room.engine.state().threads[0] = one(false, status);
+        let waits = json!({ "id": 7, "text": "Then paint it", "queued_at_ms": 1 });
+        let queue = vec![serde_json::from_value(waits).expect("a message"); in_line];
+        room.engine.state().queues = vec![(ThreadId(CHAT.into()), queue)];
         let conn = room.phone().await;
         let at_work = ErrorBody::new(ErrorCode::Conflict, "the thread is still at work");
         room.engine.state().refuses = Some(("SetThreadResolved", at_work));

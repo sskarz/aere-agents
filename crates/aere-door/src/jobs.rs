@@ -176,7 +176,13 @@ pub(crate) async fn resolve(engine: Arc<dyn Engine>, thread: Thread, resolved: b
             Err(error) if error.code == ErrorCode::Conflict => {
                 let is_idle = thread.status == ThreadStatus::Idle && !thread.is_waiting();
                 let is_idle = is_idle || thread.status == ThreadStatus::Error;
-                return Some(if is_idle { MESSAGE_WAITS } else { AT_WORK }.into());
+                // Else it is being looked up which agent goes on.
+                let has_message = match engine.look(Topic::Thread(thread.id.clone())).await {
+                    Ok(Snapshot::Thread { queue, .. }) => queue.iter().any(|one| one.is_persons()),
+                    _ => true,
+                };
+                let waits = is_idle && has_message;
+                return Some(if waits { MESSAGE_WAITS } else { AT_WORK }.into());
             }
             Err(error) => return Some(why(&error, CANT_DO)),
             Ok(_) => {}
@@ -194,12 +200,10 @@ pub(crate) async fn press_card(
     action: Option<String>,
     words: Vec<String>,
 ) -> Problem {
+    let id = card;
     let card = match known {
         Some(card) => Some(card),
-        None => match engine.look(Topic::Thread(chat.id.clone())).await {
-            Ok(Snapshot::Thread { items, .. }) => chat::card(items.iter().rev(), card),
-            _ => None,
-        },
+        None => card_in(&*engine, &chat.id, id).await,
     };
     let Some(card) = card else {
         return Some(GONE.into());
@@ -249,14 +253,34 @@ pub(crate) async fn press_card(
     };
     let error = engine.ask(request).await.err()?;
     // Somebody was faster, or it can't be answered on its card.
-    let is_answered = error.code == ErrorCode::Conflict
-        && match engine.look(Topic::Thread(thread_id)).await {
-            Ok(Snapshot::Thread { requests, .. }) => !requests
-                .iter()
-                .any(|one| one.id == request_id && one.status == RequestStatus::Open),
-            _ => true,
+    let is_answered = error.code == ErrorCode::Conflict && {
+        let asked = match engine.look(Topic::Thread(thread_id)).await {
+            Ok(Snapshot::Thread { requests, .. }) => {
+                requests.into_iter().find(|one| one.id == request_id)
+            }
+            _ => None,
         };
+        match asked {
+            Some(asked) => asked.status != RequestStatus::Open,
+            // One of several that were asked at once is only on its card.
+            None => !card_in(&*engine, &chat.id, id).await.is_some_and(waits),
+        }
+    };
     Some(if is_answered { NOT_WAITING } else { otherwise }.into())
+}
+
+async fn card_in(engine: &dyn Engine, chat: &ThreadId, card: Id) -> Option<Card> {
+    match engine.look(Topic::Thread(chat.clone())).await {
+        Ok(Snapshot::Thread { items, .. }) => chat::card(items.iter().rev(), card),
+        _ => None,
+    }
+}
+
+fn waits(card: Card) -> bool {
+    matches!(
+        card.kind,
+        CardKind::Permission { answer: None, .. } | CardKind::Question { answer: None, .. }
+    )
 }
 
 fn answer_on_card(
@@ -295,7 +319,7 @@ async fn go_on(engine: &dyn Engine, thread_id: ThreadId) {
         return;
     };
     let is_busy = turns.iter().any(|turn| turn.status == TurnStatus::Running);
-    let first = queue.iter().find(|one| one.from.is_none());
+    let first = queue.iter().find(|one| one.is_persons());
     if let Some(first) = first.filter(|_| !is_busy) {
         let id = first.id;
         engine.ask(Request::SendQueued { thread_id, id }).await.ok();
