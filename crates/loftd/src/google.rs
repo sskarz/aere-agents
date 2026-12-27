@@ -255,12 +255,10 @@ mod tests {
             let said = here().file(&address, 0).err().unwrap();
             assert_eq!(said, format!("Google answered {says}"));
         }
-        // A port that is taken, where nobody listens.
-        let taken = tokio::net::TcpSocket::new_v4().unwrap();
-        taken.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let address = format!("http://{}/", taken.local_addr().unwrap());
+        // Nobody listens on the first port. One that is only taken won't do: a Mac
+        // leaves who knocks there without an answer, where Linux refuses.
         assert_eq!(
-            here().text(&address).unwrap_err(),
+            here().text("http://127.0.0.1:1/").unwrap_err(),
             "Google can't be reached"
         );
     }
