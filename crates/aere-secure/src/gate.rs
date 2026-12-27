@@ -16,8 +16,9 @@ pub const ANSWER_TIME: Duration = Duration::from_secs(300);
 pub const GREETING_TIME: Duration = Duration::from_secs(20);
 /// This many greetings that would end in a question may begin within [`TRIES_TIME`].
 pub const MAX_TRIES: usize = 5;
-/// So many of them may be on direct lines from machines that nobody knows. The rest is left for the person's own and for SSH: a stranger
-/// on the same network can't keep those out.
+/// So many of them may be on direct lines from machines that nobody knows. The rest is left for the person's own, which
+/// Tailscale names, and for SSH: a stranger on the same network can't keep those out. A new machine without either has to wait then, up to
+/// [`TRIES_TIME`]: say so to the person.
 pub const MAX_STRANGER_TRIES: usize = 3;
 pub const TRIES_TIME: Duration = Duration::from_secs(300);
 /// Questions that came up without the page and got no yes. After these the page has to be open.
@@ -179,9 +180,11 @@ pub enum Next {
     /// Ping it, and say within a few seconds with [`Gate::is_there`] whether it answered: it may have fallen asleep since its person said
     /// yes.
     CheckItIsThere,
-    /// Save [`Gate::devices`], then say [`aere_wire::Request::Mutual`]. Each opens the other's projects now.
+    /// Save [`Gate::devices`], then say [`aere_wire::Request::Mutual`]. Each opens the other's projects now. `asked`: a guest that waited
+    /// for an answer about the same machine. Refuse it with [`Refusal::TryLater`]: it can come in now.
     Done {
         host: String,
+        asked: Option<u64>,
     },
     /// Say [`aere_wire::Request::ForgetMe`], then close it: that person said yes already.
     ForgetMe(Option<Refusal>),
@@ -606,7 +609,7 @@ impl Gate {
         if let Some(left) = self.unconfirmed.take_if(|one| one.guest == guest)
             && !left.was_known
         {
-            self.remove(&left.device);
+            self.take_out(&left.device);
         }
     }
 
@@ -638,8 +641,17 @@ impl Gate {
         }
     }
 
-    /// The person removed it. End its connections.
+    /// The person removed it. End its connections, also the one to it that is being made.
     pub fn remove(&mut self, device: &str) {
+        self.take_out(device);
+        let connecting = &self.connecting;
+        let is_it = connecting.sign == Some(sign_of(device));
+        if is_it || matches!(&connecting.host, Some((host, _)) if host == device) {
+            self.connecting = Connecting::default();
+        }
+    }
+
+    fn take_out(&mut self, device: &str) {
         self.devices.retain(|known| known.id != device);
         self.to_ask_again.remove(device);
         self.unconfirmed.take_if(|one| one.device == device);
@@ -813,8 +825,12 @@ impl Gate {
         self.is_sharing = true;
         // What it asked here before is answered with this.
         self.unconfirmed.take_if(|one| one.device == host);
+        let asked = self.asking.take_if(|asking| asking.device == host);
         self.allow(host.clone(), name, DeviceKind::Mac, true, false, now);
-        Next::Done { host }
+        Next::Done {
+            host,
+            asked: asked.map(|asked| asked.guest),
+        }
     }
 
     /// The line with this number broke.

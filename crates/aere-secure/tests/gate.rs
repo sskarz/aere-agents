@@ -819,7 +819,7 @@ fn both_people_say_yes_and_both_machines_open_each_other() {
         let host = two.mini.id().to_owned();
         assert_eq!(
             two.mac.gate.is_there(two.line, true, at(6)),
-            Next::Done { host }
+            Next::Done { host, asked: None }
         );
         two.mini.gate.is_mutual(two.guest, at(0));
         assert_eq!(*two.mac.gate.pairing(), Pairing::Idle);
@@ -1853,8 +1853,11 @@ fn whoever_says_a_known_key_needs_the_page_where_it_is_asked_about() {
     connected(&mut mini, &mac, at(0));
     mini.gate.ask_again(mac.id());
     mini.gate.set_looking(false);
-    let refused = visit(&mut mini.gate, &mac, direct(&binding()), at(1));
-    assert_eq!(refused, Err(Refusal::NotLooking));
+    let line = binding();
+    let mut guest = mini.gate.guest(direct(&line)).unwrap();
+    let device = DeviceHandshake::new(mac, "x", DeviceKind::Mac, None, Some(line));
+    let step = mini.gate.hear(&mut guest, &device.hello(), None, at(1));
+    assert_eq!(step, Step::Refuse(Refusal::NotLooking));
 }
 
 #[test]
@@ -1878,4 +1881,46 @@ fn names_of_machines_are_shown_clean() {
         matches!(&step, Step::Send(Greeting::Challenge { name, .. }) if name == "Studio"),
         "{step:?}"
     );
+}
+
+/// Removed here while it is being connected: its answer doesn't bring it back.
+#[test]
+fn a_machine_that_was_removed_meanwhile_stays_out() {
+    // Known already, and the ping is on its way.
+    let (mut mac, mini) = (Machine::new(), Machine::new());
+    connected(&mut mac, &mini.identity, at(0));
+    let (line, _) = mac.gate.connect(None, at(0));
+    let (host, name, app) = (mini.id().into(), "Mini".into(), "1".into());
+    let step = DeviceStep::Welcome { host, name, app };
+    assert_eq!(mac.gate.reached(line, &step, at(1)), Next::CheckItIsThere);
+    mac.gate.remove(someone().id());
+    assert_eq!(*mac.gate.pairing(), Pairing::Finishing, "somebody else");
+    mac.gate.remove(mini.id());
+    assert_eq!(mac.gate.is_there(line, true, at(2)), Next::Leave(None));
+    assert!(mac.gate.devices().is_empty());
+    // The person here said yes, and the other one hasn't yet.
+    let mut two = asks(Machine::new(), Machine::new());
+    two.mac.gate.say_yes(&two.code, at(1));
+    two.mac.gate.remove(two.mini.id());
+    let next = two.mac.gate.reached(two.line, &two.welcome, at(2));
+    assert_eq!(next, Next::Leave(None));
+}
+
+/// Its old question over SSH is still up when it is connected from here.
+#[test]
+fn a_machine_that_was_connected_isnt_asked_about_any_more() {
+    let mut two = asks(Machine::sharing(true), Machine::new());
+    let mini = two.mini.identity.clone();
+    let asked = visit(&mut two.mac.gate, &mini, Way::Ssh, at(1));
+    assert_eq!(asked, Ok(ASK));
+    let asking = two.mac.gate.asking().unwrap().clone();
+    two.mac.gate.say_yes(&two.code, at(2));
+    two.mac.gate.reached(two.line, &two.welcome, at(2));
+    let done = Next::Done {
+        host: mini.id().into(),
+        asked: Some(asking.guest),
+    };
+    assert_eq!(two.mac.gate.is_there(two.line, true, at(3)), done);
+    assert_eq!(two.mac.gate.answer(false, &asking.code, at(4)), None);
+    assert!(two.mac.gate.is_still_allowed(mini.id()));
 }
