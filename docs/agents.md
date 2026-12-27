@@ -32,7 +32,7 @@ An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (1
 - something runs in the background: commands, subagents;
 - it holds something that would end with it: a job it scheduled, a goal it works toward, a command it left running (`HarnessEvent::Holds`).
 
-Changing the agent, or a setting it takes only from its start, ends it at once all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again.
+Changing the agent, or a setting it takes only from its start, ends it at once all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again. Only a site allowed for its browser stays allowed: that is kept with the thread, until the engine stops (ADR-0017 §11).
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
 

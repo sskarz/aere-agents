@@ -456,9 +456,16 @@ impl ThreadActor {
             && self.thread.waiting_on.is_empty()
             && !self.holds
             && !self.cannot_resume
-            && (self.subagents.is_empty() || {
+            && (self.subagents.is_empty() && self.items.is_empty() || {
                 let live = self.core.live();
+                // A step no turn is for: one the person said yes to since.
+                let alone = |i: &Item| {
+                    i.turn_id.is_none()
+                        && i.parent_id.is_none()
+                        && matches!(i.body, ItemBody::ToolCall { .. })
+                };
                 !self.subagents.values().any(|id| live.contains_key(id))
+                    && !(self.items.values()).any(|id| live.get(id).is_some_and(alone))
             })
     }
 
@@ -3376,9 +3383,9 @@ conversation as a thread in its sidebar. When the user asks you to spawn, start 
 threads (or Agentloft agents), use the `agentloft` MCP tools: `spawn_thread` for each, then \
 `wait_for_threads` for their replies. Do not use your built-in subagents for that; use them \
 only when the user asks for subagents. Spawned threads use this thread's agent, model, \
-reasoning effort and permissions unless the user names others. To start a thread in another \
-project, pass its name as `project` to `spawn_thread` (never edit Agentloft itself to do it); \
-for a chat with no project, pass `chat`.";
+reasoning effort and permissions unless the user names others. They run in this thread's own \
+project: another one is the user's to start something in. For a chat with no project, pass \
+`chat`.";
 
 /// How long this agent may have nothing to do before it is ended.
 pub(crate) fn idle_time(

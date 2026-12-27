@@ -2259,9 +2259,9 @@ impl Translator {
             .and_then(|id| self.background_tools.get(id))
             .cloned();
         let has_place = background.is_some()
-            || tool_id
-                .as_ref()
-                .is_some_and(|id| self.retired_tools.contains(id));
+            || tool_id.as_ref().is_some_and(|id| {
+                self.retired_tools.contains(id) || self.left_running.contains(id)
+            });
         let mut tool = background
             .or_else(|| self.tools.remove(tool_id.as_ref()?))
             .unwrap_or_default();
@@ -4371,6 +4371,15 @@ mod tests {
         );
         // It is closed in the thread already: no second row for it.
         assert!(left_running(&mut t, "in_progress").is_empty());
+        // Nor when it asks for something.
+        let ask =
+            json!({"toolCallId": "t1", "kind": "execute", "rawInput": {"command": "npm start"}});
+        let out = t.on_line(&permission(9, ask));
+        let (name, title, ..) = card(&out);
+        assert_eq!(title, "Shell: npm start");
+        let row = |e: &&HarnessEvent| matches!(e, HarnessEvent::ItemStarted { .. });
+        assert!(!events(&out).iter().any(row), "{out:?}");
+        t.respond(&name, DecisionKind::AllowOnce);
         // One of the two is over, then the other, each in its way.
         assert!(left_running(&mut t, "failed").is_empty());
         let out = t.on_line(&update(json!({"sessionUpdate": "tool_call_update",

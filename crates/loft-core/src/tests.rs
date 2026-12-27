@@ -6293,6 +6293,28 @@ async fn an_agent_with_something_to_do_is_not_ended() {
             },
             |t| t.status == ThreadStatus::WaitingApproval,
         ),
+        (
+            HarnessEvent::ItemStarted {
+                parent: None,
+                native_id: "step".into(),
+                body: ItemBody::ToolCall {
+                    tool: "Bash".into(),
+                    tool_kind: loft_protocol::ToolKind::Command,
+                    title: "make".into(),
+                    input: serde_json::Value::Null,
+                    output: None,
+                    is_error: false,
+                    images: Vec::new(),
+                },
+            },
+            HarnessEvent::ItemCompleted {
+                native_id: "step".into(),
+                body: None,
+                tool_result: None,
+                status: ItemStatus::Completed,
+            },
+            |_| true,
+        ),
     ];
     for (begins, ends, has) in cases {
         let what = format!("{begins:?}");
@@ -6301,8 +6323,12 @@ async fn an_agent_with_something_to_do_is_not_ended() {
         let mut s = p.session().await;
         s.ready("S");
         // It begins while the turn runs and is there when it ends; an
-        // approval that no turn asks for comes from the agent by itself.
-        let asked = matches!(begins, HarnessEvent::RequestOpened { .. });
+        // approval that no turn asks for comes from the agent by itself, and
+        // so does the step that follows.
+        let asked = matches!(
+            begins,
+            HarnessEvent::RequestOpened { .. } | HarnessEvent::ItemStarted { .. }
+        );
         if asked {
             s.turn(vec![HarnessEvent::Holds(true)]).await;
             p.until(turn_done).await;
@@ -6449,6 +6475,8 @@ async fn only_codex_gets_the_standing_note_and_only_when_the_user_wants_it() {
         p.run_with(agent).await;
         p.send("hello").await;
         let note = p.session().await.cfg.standing_note;
+        // The tools refuse another project (`mcp::refuse_project`).
+        assert!(note.as_ref().is_none_or(|n| !n.contains("`project`")));
         assert_eq!(note.is_some_and(|n| n.contains("spawn_thread")), said);
     }
 }
