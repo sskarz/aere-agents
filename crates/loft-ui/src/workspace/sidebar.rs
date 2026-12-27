@@ -197,9 +197,7 @@ impl WorkspaceView {
         let heading = |text: &'static str| h_flex().child(ink::title(17.).child(text));
 
         // Whoever waits for an answer comes first, and stands nowhere else.
-        let (waiting, rest): (Vec<_>, Vec<_>) = live
-            .into_iter()
-            .partition(|t| t.status == ThreadStatus::WaitingApproval);
+        let (waiting, rest): (Vec<_>, Vec<_>) = live.into_iter().partition(|t| t.needs_person());
         if !waiting.is_empty() {
             let rows = nest_forks(waiting, &Default::default());
             let rows = rows
@@ -773,7 +771,7 @@ fn thread_row(
         _ = view.update(cx, |view, cx| view.start_rename(id, window, cx));
     };
     let trailing = match thread.status {
-        ThreadStatus::WaitingApproval => Some(ink::needs_you(p)),
+        _ if thread.needs_person() => Some(ink::needs_you(p)),
         ThreadStatus::Error => Some(failed(p)),
         _ if at_work(thread) => Some(working(p)),
         // Finished while you were elsewhere.

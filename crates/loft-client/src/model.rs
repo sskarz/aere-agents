@@ -110,6 +110,8 @@ pub struct ThreadModel {
     /// The turns before those the snapshot carried: each one's message and
     /// the start of its reply. See [`Self::not_loaded`].
     pub outline: Vec<loft_protocol::TurnOutline>,
+    /// Items of earlier pages that changed before their page came.
+    pub early: std::collections::HashMap<loft_protocol::ItemId, Item>,
 }
 
 impl ThreadModel {
@@ -135,6 +137,7 @@ impl ThreadModel {
                     queue,
                     older,
                     outline,
+                    early: Default::default(),
                 })
             }
             _ => None,
@@ -220,12 +223,28 @@ impl ThreadModel {
             // It comes with its page. Here it would say that all after it is here too.
             None if self.older
                 && item.parent_id.is_none()
-                && first.is_some_and(|at| item.ordinal < at) => {}
+                && first.is_some_and(|at| item.ordinal < at) =>
+            {
+                self.early.insert(item.id.clone(), item);
+            }
             None => {
                 let pos = self.items.partition_point(|i| i.ordinal <= item.ordinal);
                 self.items.insert(pos, item);
             }
         }
+    }
+
+    /// A page of earlier items, as they are by now: what changed while the
+    /// page was on its way is newer than what it brings.
+    pub fn brought_up_to_date(&mut self, mut page: Vec<Item>) -> Vec<Item> {
+        for item in &mut page {
+            if let Some(newer) = self.early.remove(&item.id)
+                && newer.updated_at_ms >= item.updated_at_ms
+            {
+                *item = newer;
+            }
+        }
+        page
     }
 
     /// Take in items fetched apart from the snapshot (earlier turns, a
@@ -368,6 +387,7 @@ mod tests {
             landed: false,
             suggestion: None,
             handover: None,
+            waits_for_person: false,
             harness_sessions: Default::default(),
             role: None,
         };
@@ -436,6 +456,17 @@ mod tests {
         hears(&mut m, "below", 11);
         let ids = |m: &ThreadModel| m.items.iter().map(|i| i.ordinal).collect::<Vec<_>>();
         assert_eq!(ids(&m), [10, 11]);
+        // The page was read before it changed, or after.
+        for (read_at, stays) in [(40, 50), (50, 50), (60, 60)] {
+            let mut item = m.items[0].clone();
+            (item.id, item.ordinal) = (loft_protocol::ItemId("card".into()), 7);
+            item.updated_at_ms = 50;
+            m.upsert_item(item.clone());
+            item.updated_at_ms = read_at;
+            let page = m.brought_up_to_date(vec![item]);
+            assert_eq!(page[0].updated_at_ms, stays);
+            assert_eq!(m.early.len(), 1);
+        }
         // Nothing is missing any more.
         m.older = false;
         hears(&mut m, "above", 5);

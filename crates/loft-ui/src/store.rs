@@ -835,6 +835,12 @@ pub enum StoreEvent {
     Progress { message: Option<String> },
     /// A newly opened thread is ready for the user's next message.
     FocusComposer { thread_id: ThreadId },
+    /// A question on a card in this chat was answered somewhere else, while
+    /// the person may have been typing in its form.
+    AnsweredElsewhere {
+        thread_id: ThreadId,
+        form: Entity<crate::ask::AskForm>,
+    },
     /// Archiving needs confirmation (e.g. the worktree is dirty).
     ConfirmArchive { thread_id: ThreadId, reason: String },
     /// Put queued message `id` back in the composer to edit it.
@@ -2296,7 +2302,7 @@ impl AppStore {
             .workspace
             .threads
             .iter()
-            .filter(|t| t.status == loft_protocol::ThreadStatus::WaitingApproval)
+            .filter(|t| t.needs_person())
             .count();
         crate::attention::set_badge(waiting);
     }
@@ -4618,9 +4624,10 @@ impl ThreadState {
 
     /// Earlier turns came: they go in above, where the reader is stays put.
     fn take_older(&mut self, items: Vec<loft_protocol::Item>, older: bool, cx: &mut Context<Self>) {
-        if self.model.is_none() {
+        let Some(model) = self.model.as_mut() else {
             return;
-        }
+        };
+        let items = model.brought_up_to_date(items);
         let top = self.scroller.read(cx).logical_scroll_top().item_ix;
         let bookmark = self.scroll_bookmark(top);
         // Cards belong to no turn, so a page may begin in the middle of one, whose rows then change too.
@@ -4638,7 +4645,7 @@ impl ThreadState {
             self.sync_view(item, cx);
         }
         if items.iter().any(is_card) {
-            self.cards_changed();
+            self.cards_changed(cx);
         }
         self.drawn_messages.borrow_mut().clear();
         self.visible_messages.borrow_mut().clear();
@@ -4696,16 +4703,26 @@ impl ThreadState {
         }
     }
 
-    /// The forms of questions that no card asks any more go.
-    fn cards_changed(&mut self) {
+    /// The forms of questions that no card asks any more go. One whose card stands on a page that isn't here stays.
+    fn cards_changed(&mut self, cx: &mut Context<Self>) {
         self.card_changes += 1;
         let (Some(model), false) = (self.model.as_ref(), self.card_forms.is_empty()) else {
             return;
         };
-        let open: std::collections::HashSet<RequestId> = (model.items.iter())
-            .filter_map(crate::project::cards::open_request)
+        let known = model.items.iter().chain(model.early.values());
+        let asked: HashMap<RequestId, bool> = known
+            .filter_map(crate::project::cards::request_of)
             .collect();
-        self.card_forms.retain(|request, _| open.contains(request));
+        let is_open = |request: &RequestId| asked.get(request).copied().unwrap_or(model.older);
+        let closed = self.card_forms.extract_if(|request, _| !is_open(request));
+        let closed: Vec<_> = closed.map(|(_, form)| form).collect();
+        for form in closed {
+            let (store, thread_id) = (self.store.clone(), self.id.clone());
+            cx.defer(move |cx| {
+                let event = StoreEvent::AnsweredElsewhere { thread_id, form };
+                _ = store.update(cx, |_, cx| cx.emit(event));
+            });
+        }
     }
 
     /// A subagent's whole run came (for its tab).
@@ -4795,6 +4812,10 @@ impl ThreadState {
     }
 
     fn row_of_item(&self, id: &ItemId) -> Option<usize> {
+        if let Some(queued) = id.0.strip_prefix(crate::items::QUEUED) {
+            let queued = queued.parse().ok()?;
+            return self.rows.iter().position(|r| *r == Row::Queued(queued));
+        }
         let model = self.model.as_ref()?;
         // Group and fold keys are an item's id, prefixed.
         let id =
@@ -5362,7 +5383,7 @@ impl ThreadState {
         self.views
             .retain(|id, _| model.items.iter().any(|i| &i.id == id));
         self.model = Some(model);
-        self.cards_changed();
+        self.cards_changed(cx);
         let old = self.rebuild_rows();
         self.ensure_ticker(cx);
         self.fetch_turn_diffs(cx);
@@ -5439,7 +5460,7 @@ impl ThreadState {
                 }
                 self.sync_view(item, cx);
                 if is_card(item) {
-                    self.cards_changed();
+                    self.cards_changed(cx);
                 }
                 Some(item.id.clone())
             }
@@ -5449,6 +5470,15 @@ impl ThreadState {
             _ => None,
         };
         self.sync_rows(changed.as_ref(), cx);
+        // One that waits for the person now says so, and is higher.
+        if let (Event::QueueUpdated { .. }, Some(first)) = (
+            &env.event,
+            self.rows.iter().position(|r| matches!(r, Row::Queued(_))),
+        ) {
+            let queued = first..self.rows.len();
+            self.scroller
+                .update(cx, |s, cx| s.remeasure_items(queued, cx));
+        }
         if joined {
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
         }

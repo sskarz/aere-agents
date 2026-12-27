@@ -389,6 +389,7 @@ mod tests {
             queue: Vec::new(),
             older: false,
             outline: Vec::new(),
+            early: Default::default(),
         }
     }
 

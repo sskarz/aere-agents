@@ -49,10 +49,7 @@ pub fn column_for(thread: &Thread) -> Option<Column> {
     if thread.status == ThreadStatus::Archived {
         return None;
     }
-    if thread.status == ThreadStatus::WaitingApproval
-        || thread.status == ThreadStatus::Error
-        || thread.limit.is_some()
-    {
+    if thread.needs_person() || thread.status == ThreadStatus::Error || thread.limit.is_some() {
         return Some(Column::NeedsInput);
     }
     if thread.status == ThreadStatus::Running || thread.is_waiting() {
@@ -288,6 +285,8 @@ impl Render for BoardPage {
                     let running = thread.status == ThreadStatus::Running || thread.is_waiting();
                     let status_note = if thread.status == ThreadStatus::WaitingApproval {
                         Some(("Approval needed", p.warning))
+                    } else if thread.needs_person() {
+                        Some(("Waits for you", p.warning))
                     } else if thread.limit.is_some() {
                         Some(("Usage limit", p.warning))
                     } else if thread.status == ThreadStatus::Error {
@@ -498,6 +497,7 @@ pub(crate) mod tests {
             landed: false,
             suggestion: None,
             handover: None,
+            waits_for_person: false,
             harness_sessions: Default::default(),
             role: None,
         }

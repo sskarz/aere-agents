@@ -18,7 +18,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex, v_virtual_list};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EntityId, FontWeight, InteractiveElement as _,
     IntoElement, ParentElement as _, Pixels, Render, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px, size,
 };
 use loft_protocol::{ItemBody, ProjectId, PullRequest, Thread, ThreadId, ThreadStatus};
@@ -51,7 +51,7 @@ impl Group {
         let has_open_pull_request = (thread.pull_request.as_ref()).is_some_and(|pr| pr.is_open());
         match thread.status {
             ThreadStatus::Archived => Self::Done,
-            ThreadStatus::WaitingApproval => Self::NeedsYou,
+            _ if thread.needs_person() => Self::NeedsYou,
             // A tool of its agent asks, which goes on meanwhile.
             _ if word.is_some_and(|word| word.wants.is_some()) => Self::NeedsYou,
             ThreadStatus::Running => Self::Working,
@@ -86,7 +86,7 @@ struct Word {
 }
 
 /// A thread's row.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Line {
     id: ThreadId,
     title: String,
@@ -100,19 +100,21 @@ struct Line {
     pull_request: Option<PullRequest>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Row {
     Heading(Group),
     Thread(Box<Line>),
     /// So many are done. Press it for them.
     Done(usize),
+    /// A thread stood here that is gone, and the pointer is still over the list.
+    Gone,
 }
 
 impl Row {
     fn height(&self) -> f32 {
         match self {
             Self::Heading(_) => HEADING_HEIGHT,
-            Self::Thread(_) => THREAD_HEIGHT,
+            Self::Thread(_) | Self::Gone => THREAD_HEIGHT,
             Self::Done(_) => DONE_HEIGHT,
         }
     }
@@ -120,7 +122,10 @@ impl Row {
 
 fn first_line(text: &str) -> Option<String> {
     let line = crate::items::first_line(text)?;
-    Some(crate::command_text::line(&line, STATUS_CHARACTERS))
+    Some(crate::command_text::words_on_a_line(
+        &line,
+        STATUS_CHARACTERS,
+    ))
 }
 
 /// The second line of a row.
@@ -133,17 +138,20 @@ fn status(thread: &Thread, group: Group, word: Option<&Word>) -> String {
         (Group::NeedsYou, ThreadStatus::Error) => "Stopped with an error".into(),
         (Group::NeedsYou, _) => match (&thread.handover, word.and_then(|word| word.wants)) {
             (Some(what), _) => {
-                let what = crate::command_text::line(what, STATUS_CHARACTERS);
+                let what = crate::command_text::words_on_a_line(what, STATUS_CHARACTERS);
                 format!("Needs you in the browser: {what}")
             }
             (None, Some(wants)) => wants.into(),
-            (None, None) => "Waits for your answer".into(),
+            (None, None) if thread.status == ThreadStatus::WaitingApproval => {
+                "Waits for your answer".into()
+            }
+            (None, None) => "Waits for you".into(),
         },
         (Group::Working, ThreadStatus::Running) => "Working".into(),
         (Group::Working, _) if thread.limit.is_some() => "Goes on when its limit resets".into(),
         (Group::Working, _) => match thread.waiting_on.first() {
             Some(what) => {
-                let what = crate::command_text::line(what, STATUS_CHARACTERS);
+                let what = crate::command_text::words_on_a_line(what, STATUS_CHARACTERS);
                 format!("Waiting for {what}")
             }
             None => "Working".into(),
@@ -154,47 +162,52 @@ fn status(thread: &Thread, group: Group, word: Option<&Word>) -> String {
     }
 }
 
-/// The project's threads as the list has them, those in `held` in that order.
-fn rows<'a>(
-    threads: impl Iterator<Item = &'a Thread>,
-    unread: &HashSet<ThreadId>,
-    words: &HashMap<ThreadId, Word>,
+/// What the list is made from.
+struct Read<'a> {
+    threads: Vec<(Group, &'a Thread)>,
+    unread: &'a HashSet<ThreadId>,
+    words: &'a HashMap<ThreadId, Word>,
     shows_done: bool,
-    held: Option<&HashMap<ThreadId, usize>>,
-) -> Vec<Row> {
-    let mut lines: Vec<(Group, &Thread)> = threads
-        .filter(|t| !t.is_coordinator())
-        // One that nobody ever wrote to or in is no thread yet.
-        .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
-        .map(|t| {
-            let group = Group::of(t, unread.contains(&t.id), words.get(&t.id));
-            (group, t)
-        })
-        .collect();
-    // The newest first, and among the idle ones what was only begun.
-    lines.sort_by_key(|(group, t)| {
-        let place = held.map(|held| held.get(&t.id).copied().unwrap_or(usize::MAX));
-        let newest = std::cmp::Reverse(t.updated_at_ms);
-        (*group, t.is_started(), place, newest)
-    });
-    let is_done = |group: Group| group == Group::Done;
-    let done = lines.iter().filter(|(group, _)| is_done(*group)).count();
-    // Alone, they aren't kept behind a line.
-    let shows_done = shows_done || done == lines.len();
-    let mut rows = Vec::with_capacity(lines.len() + Group::SHOWN.len());
-    let mut last = None;
-    for (group, thread) in lines {
-        if last != Some(group) {
-            last = Some(group);
-            rows.push(if is_done(group) {
-                Row::Done(done)
-            } else {
-                Row::Heading(group)
-            });
+}
+
+impl<'a> Read<'a> {
+    fn new(
+        threads: impl Iterator<Item = &'a Thread>,
+        unread: &'a HashSet<ThreadId>,
+        words: &'a HashMap<ThreadId, Word>,
+        shows_done: bool,
+    ) -> Self {
+        let mut threads: Vec<(Group, &Thread)> = threads
+            .filter(|t| !t.is_coordinator())
+            // One that nobody ever wrote to or in is no thread yet.
+            .filter(|t| t.is_started() || t.parent.is_some() || t.draft_text().is_some())
+            .map(|t| {
+                let group = Group::of(t, unread.contains(&t.id), words.get(&t.id));
+                (group, t)
+            })
+            .collect();
+        // The newest first, and among the idle ones what was only begun.
+        threads.sort_by_key(|(group, t)| {
+            let newest = std::cmp::Reverse(t.updated_at_ms);
+            (*group, t.is_started(), newest)
+        });
+        Self {
+            threads,
+            unread,
+            words,
+            shows_done,
         }
-        if is_done(group) && !shows_done {
-            break;
-        }
+    }
+
+    fn done(&self) -> usize {
+        let done = self
+            .threads
+            .iter()
+            .filter(|(group, _)| *group == Group::Done);
+        done.count()
+    }
+
+    fn line(&self, group: Group, thread: &Thread) -> Row {
         // An unsent draft names a new thread until it has a real title.
         let title = match thread.draft_text() {
             Some(draft) if !thread.is_started() && thread.title == "New thread" => {
@@ -202,19 +215,72 @@ fn rows<'a>(
             }
             _ => thread.title.as_str(),
         };
-        rows.push(Row::Thread(Box::new(Line {
+        Row::Thread(Box::new(Line {
             id: thread.id.clone(),
-            title: crate::command_text::line(title.trim(), TITLE_CHARACTERS),
+            title: crate::command_text::words_on_a_line(title.trim(), TITLE_CHARACTERS),
             harness: thread.harness.as_str().to_owned(),
             group,
-            status: status(thread, group, words.get(&thread.id)),
+            status: status(thread, group, self.words.get(&thread.id)),
             is_draft: group == Group::Idle && !thread.is_started(),
             failed: thread.status == ThreadStatus::Error,
-            unread: unread.contains(&thread.id),
+            unread: self.unread.contains(&thread.id),
             pull_request: thread.pull_request.clone(),
-        })));
+        }))
     }
-    rows
+
+    fn rows(&self) -> Vec<Row> {
+        self.under_headings(&self.threads)
+    }
+
+    fn under_headings(&self, threads: &[(Group, &Thread)]) -> Vec<Row> {
+        let is_done = |group: Group| group == Group::Done;
+        let done = threads.iter().filter(|(group, _)| is_done(*group)).count();
+        // Alone, they aren't kept behind a line.
+        let shows_done = self.shows_done || done == threads.len();
+        let mut rows = Vec::with_capacity(threads.len() + Group::SHOWN.len());
+        let mut last = None;
+        for (group, thread) in threads {
+            if last != Some(*group) {
+                last = Some(*group);
+                rows.push(match is_done(*group) {
+                    true => Row::Done(done),
+                    false => Row::Heading(*group),
+                });
+            }
+            if is_done(*group) && !shows_done {
+                break;
+            }
+            rows.push(self.line(*group, thread));
+        }
+        rows
+    }
+
+    /// While the pointer is over the list, all of `before` stays where it stands, or a press would get the wrong thread: only words and marks
+    /// change. What is new comes below.
+    fn held(&self, before: &[Row]) -> Vec<Row> {
+        let mut left: HashMap<&ThreadId, (Group, &Thread)> = self
+            .threads
+            .iter()
+            .map(|(g, t)| (&t.id, (*g, *t)))
+            .collect();
+        let mut rows = Vec::with_capacity(before.len());
+        for row in before {
+            rows.push(match row {
+                Row::Thread(line) => match left.remove(&line.id) {
+                    Some((group, thread)) => self.line(group, thread),
+                    None => Row::Gone,
+                },
+                Row::Done(_) => Row::Done(self.done()),
+                Row::Heading(_) | Row::Gone => row.clone(),
+            });
+        }
+        let new: Vec<_> = (self.threads.iter())
+            .filter(|(group, t)| *group != Group::Done && left.contains_key(&t.id))
+            .copied()
+            .collect();
+        rows.extend(self.under_headings(&new));
+        rows
+    }
 }
 
 /// The cards in the coordinator's chat, the latest of each thread counting.
@@ -263,8 +329,8 @@ pub(crate) struct ThreadsView {
     /// The coordinator's chat, how often its cards had changed when `words` were read, and the watch on it.
     chat: Option<(EntityId, usize, Subscription)>,
     shows_done: bool,
-    /// The pointer is over the list: no thread passes another meanwhile, or a press would get the wrong one.
-    is_held: bool,
+    /// Whether the pointer is over the list. It is there while the list is drawn: gone from the screen, the list hears nothing of the pointer.
+    pointer: WeakEntity<bool>,
     /// The thread that gets another name, and its field.
     renaming: Option<(ThreadId, Entity<InputState>, Subscription)>,
     /// The one whose ··· menu is open.
@@ -283,7 +349,7 @@ impl ThreadsView {
             words: HashMap::new(),
             chat: None,
             shows_done: false,
-            is_held: false,
+            pointer: WeakEntity::new_invalid(),
             renaming: None,
             menu: None,
             _store: watch,
@@ -327,22 +393,18 @@ impl ThreadsView {
     }
 
     fn list(&mut self, cx: &mut Context<Self>) {
-        let held = self.is_held.then(|| {
-            let ids = self.rows.iter().filter_map(|row| match row {
-                Row::Thread(line) => Some(line.id.clone()),
-                _ => None,
-            });
-            ids.enumerate().map(|(ix, id)| (id, ix)).collect()
-        });
+        let is_held = self.pointer.upgrade().is_some_and(|p| *p.read(cx));
+        self.list_again(is_held && !self.rows.is_empty(), cx);
+    }
+
+    fn list_again(&mut self, is_held: bool, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         let threads = (store.workspace.threads.iter()).filter(|t| t.project_id == self.project);
-        let rows = rows(
-            threads,
-            &store.unread,
-            &self.words,
-            self.shows_done,
-            held.as_ref(),
-        );
+        let read = Read::new(threads, &store.unread, &self.words, self.shows_done);
+        let rows = match is_held {
+            true => read.held(&self.rows),
+            false => read.rows(),
+        };
         if rows != self.rows {
             self.sizes = Rc::new(rows.iter().map(|r| size(px(0.), px(r.height()))).collect());
             self.rows = rows;
@@ -388,6 +450,7 @@ impl ThreadsView {
 
     fn row(&self, ix: usize, touch: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         match &self.rows[ix] {
+            Row::Gone => div().into_any_element(),
             Row::Heading(group) => h_flex()
                 .size_full()
                 .px(px(9.))
@@ -397,6 +460,7 @@ impl ThreadsView {
                 .child(crate::ink::title(17.).child(group.heading()))
                 .into_any_element(),
             Row::Done(count) => {
+                let is_open = matches!(self.rows.get(ix + 1), Some(Row::Thread(line)) if line.group == Group::Done);
                 let line = h_flex()
                     .id("done")
                     .h(px(34.))
@@ -410,10 +474,11 @@ impl ThreadsView {
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     .child(format!("{count} done"))
-                    .child(crate::items::chevron(ix + 1 < self.rows.len()))
+                    .child(crate::items::chevron(is_open))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.shows_done = !this.shows_done;
-                        this.list(cx);
+                        // Asked for, so everything may take its place.
+                        this.list_again(false, cx);
                     }));
                 #[cfg(all(test, feature = "test-support"))]
                 let line = line.debug_selector(|| "done".into());
@@ -583,8 +648,12 @@ impl ThreadsView {
             .ghost()
             .xsmall()
             .tooltip(tip)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| {
                 cx.stop_propagation();
+                // The second press of a double-click would take it back.
+                if e.click_count() > 1 {
+                    return;
+                }
                 let id = id.clone();
                 this.store.update(cx, |s, cx| s.set_done(id, !is_done, cx));
             }));
@@ -635,15 +704,21 @@ impl ThreadsView {
 }
 
 impl Render for ThreadsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::of(cx);
+        // It lives as long as the list is drawn frame after frame.
+        let pointer = window.use_keyed_state("pointer", cx, |_, _| false);
+        if pointer.downgrade() != self.pointer {
+            self.pointer = pointer.downgrade();
+            self.list_again(false, cx);
+        }
         let list = div()
             .id("project-threads-list")
             .size_full()
             .px(px(11.))
             .bg(p.background)
             .on_hover(cx.listener(|this, is_over: &bool, _, cx| {
-                this.is_held = *is_over;
+                _ = this.pointer.update(cx, |pointer, _| *pointer = *is_over);
                 this.list(cx);
             }));
         if self.rows.is_empty() {
@@ -690,6 +765,7 @@ mod tests {
             Row::Heading(group) => format!("# {}", group.heading()),
             Row::Thread(line) => format!("{}: {}", line.id, line.status),
             Row::Done(count) => format!("{count} done"),
+            Row::Gone => "gone".into(),
         });
         words.collect()
     }
@@ -720,7 +796,8 @@ mod tests {
                 said: None,
             },
         )]);
-        let list = |shows_done| said(&rows(threads.iter(), &unread, &words, shows_done, None));
+        let list =
+            |shows_done| said(&Read::new(threads.iter(), &unread, &words, shows_done).rows());
         let folded = [
             "# Needs you",
             "broke: Stopped with an error",
@@ -742,13 +819,8 @@ mod tests {
     #[test]
     fn done_threads_show_when_there_are_no_others() {
         let threads = [thread("a", done())];
-        let list = rows(
-            threads.iter(),
-            &HashSet::new(),
-            &HashMap::new(),
-            false,
-            None,
-        );
+        let (unread, words) = Default::default();
+        let list = Read::new(threads.iter(), &unread, &words, false).rows();
         assert_eq!(said(&list), ["1 done", "a: "]);
     }
 
@@ -787,38 +859,48 @@ mod tests {
     }
 
     #[test]
-    fn no_thread_passes_another_under_the_pointer() {
-        let threads = [
-            thread("a", json!({"updated_at_ms": 1})),
-            thread("b", json!({"updated_at_ms": 2})),
-            thread("new", json!({"updated_at_ms": 3})),
-        ];
-        let held = ["a", "b"].map(|id| ThreadId::from(id.to_owned()));
-        let held: HashMap<_, _> = held.into_iter().zip(0..).collect();
-        let list = |held| {
-            said(&rows(
-                threads.iter(),
-                &HashSet::new(),
-                &HashMap::new(),
-                false,
-                held,
-            ))
+    fn a_done_thread_stays_where_the_pointer_is_and_unfolding_shows_the_others() {
+        let (unread, words) = Default::default();
+        let list = |threads: &[Thread], shows_done, before: Option<&[Row]>| {
+            let read = Read::new(threads.iter(), &unread, &words, shows_done);
+            before.map_or_else(|| read.rows(), |before| read.held(before))
         };
-        assert_eq!(list(None), ["# Idle", "new: ", "b: ", "a: "]);
-        assert_eq!(list(Some(&held)), ["# Idle", "a: ", "b: ", "new: "]);
+        let mut threads = [
+            thread("a", json!({"updated_at_ms": 2})),
+            thread("b", json!({"updated_at_ms": 1})),
+            thread("z", done()),
+        ];
+        let before = list(&threads, false, None);
+        assert_eq!(said(&before), ["# Idle", "a: ", "b: ", "1 done"]);
+        threads[0] = thread("a", done());
+        let held = list(&threads, false, Some(&before));
+        assert_eq!(said(&held), ["# Idle", "a: ", "b: ", "2 done"]);
+        let Row::Thread(line) = &held[1] else {
+            panic!("a thread")
+        };
+        assert_eq!(line.group, Group::Done);
+        let shown = list(&threads, true, None);
+        assert_eq!(said(&shown), ["# Idle", "b: ", "2 done", "a: ", "z: "]);
+        assert_eq!(list(&threads, true, Some(&shown)), shown);
+    }
+
+    #[test]
+    fn emoji_in_a_name_are_what_they_are() {
+        let threads = [thread("a", json!({"title": "✔️ Check"}))];
+        let (unread, words) = Default::default();
+        let list = Read::new(threads.iter(), &unread, &words, false).rows();
+        let Row::Thread(line) = &list[1] else {
+            panic!("a thread")
+        };
+        assert_eq!(line.title, "✔️ Check");
     }
 
     #[test]
     fn an_agents_words_stay_on_their_line() {
         let more = json!({"title": "A\u{202e}\nb", "waiting_on": ["one\ntwo"]});
         let threads = [thread("a", more)];
-        let list = rows(
-            threads.iter(),
-            &HashSet::new(),
-            &HashMap::new(),
-            false,
-            None,
-        );
+        let (unread, words) = Default::default();
+        let list = Read::new(threads.iter(), &unread, &words, false).rows();
         let Row::Thread(line) = &list[1] else {
             panic!("a thread");
         };

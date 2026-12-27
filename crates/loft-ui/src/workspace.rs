@@ -706,6 +706,10 @@ impl WorkspaceView {
                     composer.update(cx, |c, cx| c.focus(window, cx));
                 }
             }
+            StoreEvent::AnsweredElsewhere { thread_id, form } => {
+                let (typed, has_keys) = form.read(cx).unsent(window, cx);
+                self.goes_on_in_composer(thread_id, typed, has_keys, window, cx);
+            }
             StoreEvent::PageDriven { thread_id, page } => {
                 self.page_driven(thread_id, page, window, cx)
             }
@@ -3143,6 +3147,45 @@ impl WorkspaceView {
         });
     }
 
+    /// Words typed in a form that went from under the person's hands: they
+    /// stand in the chat's composer, after what is there, and with
+    /// `has_keys` what is typed next goes there too.
+    fn goes_on_in_composer(
+        &mut self,
+        thread_id: &ThreadId,
+        typed: Option<String>,
+        has_keys: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if typed.is_none() && !has_keys {
+            return;
+        }
+        let Some(thread) = self.store.read(cx).threads.get(thread_id).cloned() else {
+            return;
+        };
+        let composer = self.composer_for(&thread, window, cx);
+        composer.update(cx, |c, cx| {
+            if let Some(typed) = &typed {
+                let current = c.value().trim_end().to_owned();
+                let text = match current.is_empty() {
+                    true => typed.clone(),
+                    false => format!("{current}\n\n{typed}"),
+                };
+                let end = text.len();
+                c.set_value(text, window, cx);
+                c.set_selected_range(end..end, cx);
+            }
+            if has_keys {
+                c.focus(window, cx);
+            }
+        });
+        if typed.is_some() {
+            self.typed.insert(thread_id.clone());
+            self.queue_draft_save(thread_id, &composer, cx);
+        }
+    }
+
     /// What was typed in a chat comes along when it gets another folder,
     /// ahead of what is there.
     fn take_moved(&mut self, to: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
@@ -4757,9 +4800,11 @@ impl WorkspaceView {
     /// Click it for the first of them.
     fn others_waiting(&self, p: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let store = self.store.read(cx);
-        let mut waiting = store.workspace.threads.iter().filter(|t| {
-            t.status == ThreadStatus::WaitingApproval && Some(&t.id) != store.selected.as_ref()
-        });
+        let mut waiting = store
+            .workspace
+            .threads
+            .iter()
+            .filter(|t| t.needs_person() && Some(&t.id) != store.selected.as_ref());
         let first = waiting.next()?.id.clone();
         let count = 1 + waiting.count();
         Some(
@@ -7355,10 +7400,8 @@ fn split_older<'a>(
     let live = |r: &Nested| {
         let t = r.thread;
         now - t.updated_at_ms < OLDER_AFTER_MS
-            || matches!(
-                t.status,
-                ThreadStatus::Running | ThreadStatus::WaitingApproval
-            )
+            || t.status == ThreadStatus::Running
+            || t.needs_person()
             || t.is_waiting()
             || !t.is_started()
             || unread.contains(&t.id)
