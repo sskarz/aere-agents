@@ -1292,7 +1292,10 @@ impl Inbox {
     /// A thread has nothing more to do by itself. When it didn't report, and nobody saw it, that gets a card and a note: nothing a
     /// thread does goes unseen.
     fn thread_is_done(&mut self, now: Duration, id: Id, how: TurnEnd, left: Left, is_quiet: bool) {
-        let is_asking = self.is_asking(id);
+        // What its reviewer held back keeps no turn, and it goes on without: it can be done all the same.
+        let holds = |ask: &Ask| ask.holds_turn || matches!(ask.wants, Wants::Question(_));
+        let mut asks = self.kept.asks.iter();
+        let is_asking = asks.any(|ask| ask.chat == Chat::Thread(id) && holds(ask));
         let is_away = self.away.is_some();
         let Some(thread) = self.kept.threads.get_mut(&id) else {
             return;

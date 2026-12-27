@@ -794,6 +794,21 @@ mod tests {
         });
         session.commands.send(start).unwrap();
         was_told(&log, &[r#""permissions":"another""#]).await;
+        // What the person allowed goes ahead of the message that follows.
+        let yes = serde_json::json!({ "threadId": "T", "event": { "id": "R" } });
+        let start = SessionCommand::StartTurn(loft_harness::TurnInput {
+            text: "go ahead".into(),
+            images: Vec::new(),
+            handoff: None,
+            name_for: None,
+        });
+        session
+            .commands
+            .send(SessionCommand::AllowHeld(yes))
+            .unwrap();
+        session.commands.send(start).unwrap();
+        let order = [r#""thread/approveGuardianDeniedAction""#, r#""go ahead""#];
+        was_told(&log, &order).await;
         let _ = session.commands.send(SessionCommand::Shutdown);
         std::fs::remove_dir_all(dir).unwrap();
     }

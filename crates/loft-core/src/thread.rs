@@ -106,6 +106,8 @@ struct With {
     step: Option<StepDone>,
     /// The message was in the queue, and isn't any more.
     left_queue: bool,
+    /// When it was written, if not now.
+    written_at_ms: Option<i64>,
     also: Vec<Event>,
 }
 
@@ -465,6 +467,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         given_title: None,
         named: false,
         unprompted: false,
+        goes_ahead: false,
         holds: false,
         cannot_resume: false,
         rest_at: None,
@@ -608,6 +611,9 @@ struct ThreadActor {
     /// The session began a conversation and was never sent a message: the
     /// agent has nothing saved to resume it from.
     unprompted: bool,
+    /// The prompt on its way tells the agent that the person allowed what its
+    /// reviewer held back.
+    goes_ahead: bool,
     /// The session holds something that ending it would lose
     /// (`HarnessEvent::Holds`).
     holds: bool,
@@ -921,8 +927,14 @@ impl ThreadActor {
                 let _ = reply.send(self.ask_person(question));
             }
             ThreadCmd::Dequeue { id, reply } => {
-                self.queue.retain(|m| m.id != id);
-                let _ = reply.send(self.save_queue().map(|_| Response::Ok));
+                let is_yes = |m: &QueuedMessage| m.id == id && m.from == Some(MessageFrom::Allowed);
+                let done = if self.queue.iter().any(is_yes) {
+                    self.take_back_yes()
+                } else {
+                    self.queue.retain(|m| m.id != id);
+                    self.save_queue()
+                };
+                let _ = reply.send(done.map(|_| Response::Ok));
             }
             ThreadCmd::MoveQueued { id, to, reply } => {
                 let res = if move_in_line(&mut self.queue, id, to) {
@@ -1453,6 +1465,7 @@ impl ThreadActor {
         } else {
             let with = With {
                 left_queue: true,
+                written_at_ms: Some(message.queued_at_ms),
                 ..With::default()
             };
             self.send(message.clone().into(), with)
@@ -1575,17 +1588,20 @@ impl ThreadActor {
             self.resolves_after = true;
             self.interrupt()?;
         } else if resolved != self.thread.is_resolved() {
+            let mut events = Vec::new();
+            if resolved {
+                self.take_back_yes()?;
+                events = self.drop_held(None)?;
+            }
             let before = self.thread.clone();
             self.set_resolved(resolved);
             // Nor does it go on at the reset.
             self.stay_at_limit(resolved);
             self.thread.updated_at_ms = now_ms();
-            let saved = self.core.commit_step(
-                vec![Event::ThreadUpdated {
-                    thread: self.thread.clone(),
-                }],
-                step,
-            );
+            events.push(Event::ThreadUpdated {
+                thread: self.thread.clone(),
+            });
+            let saved = self.core.commit_step(events, step);
             if let Err(err) = saved {
                 self.thread = before;
                 return Err(err);
@@ -1608,6 +1624,7 @@ impl ThreadActor {
     }
 
     fn interrupt(&mut self) -> CoreResult<Response> {
+        self.take_back_yes()?;
         if self.pending_start.is_some() {
             // The prompt never reached the agent; just end the turn.
             self.pending_start = None;
@@ -1787,8 +1804,8 @@ impl ThreadActor {
         if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
             let with = With {
                 step: step.clone(),
-                left_queue: false,
                 also: vec![answered.clone()],
+                ..With::default()
             };
             match self.send(message.clone(), with) {
                 Err(_) if self.turn.is_none() => {}
@@ -1998,7 +2015,8 @@ impl ThreadActor {
         let started = !turns.is_empty();
         let before = self.thread.clone();
         let old_harness = self.thread.harness.clone();
-        let mut events = self.drop_held()?;
+        self.take_back_yes()?;
+        let mut events = self.drop_held(None)?;
 
         if started {
             // Stamp legacy turns that predate `Turn::harness` so handoff
@@ -2346,11 +2364,18 @@ impl ThreadActor {
             ));
         }
         // They go on without what the agent's reviewer held back.
-        let dropped = if is_persons {
-            self.drop_held()?
-        } else {
-            Vec::new()
-        };
+        let mut dropped = Vec::new();
+        if is_persons && !carries_on {
+            let written_at_ms = with.written_at_ms.unwrap_or_else(now_ms);
+            dropped = self.drop_held(Some(written_at_ms))?;
+            // Its message went with a turn that never began.
+            if !self.yes_waits() {
+                dropped.extend(self.forget_yes()?);
+            }
+        }
+        // The message that carries on stands for the one before.
+        self.goes_ahead =
+            message.from == Some(MessageFrom::Allowed) || carries_on && !self.yes_waits();
         self.turn_started = false;
         self.turn_deferred_handoff =
             is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
@@ -2676,6 +2701,12 @@ impl ThreadActor {
             ));
         }
         let (text, attachments) = (message.prompt(), message.attachments.clone());
+        let is_yes = message.from == Some(MessageFrom::Allowed);
+        let dropped = if message.from.is_none() {
+            self.drop_held(Some(now_ms()))?
+        } else {
+            Vec::new()
+        };
         let item = self.new_item(
             Some(turn.id.clone()),
             ItemBody::UserMessage {
@@ -2695,13 +2726,18 @@ impl ThreadActor {
         if left_queue {
             events.push(self.queue_now());
         }
+        events.extend(dropped);
         self.core.commit(events)?;
         if let Some((prompt, images)) = self.after_compact.as_mut().or(self.pending_start.as_mut())
         {
             prompt.push_str("\n\n");
             prompt.push_str(&text);
             images.extend(attachments);
+            self.goes_ahead |= is_yes;
             return Ok(Response::Ok);
+        }
+        if is_yes {
+            self.say_allowed()?;
         }
         let (text, images) = crate::agent_input(text, attachments);
         let sent = self.session.as_ref().is_some_and(|s| {
@@ -3342,7 +3378,11 @@ impl ThreadActor {
             }
         };
         let (text, images) = crate::agent_input(text, attachments);
-        if let Err(err) = self.say_allowed() {
+        // Not ahead of a compaction, which would leave nothing of it.
+        if self.goes_ahead
+            && self.after_compact.is_none()
+            && let Err(err) = self.say_allowed()
+        {
             let _ = self.finish_turn(TurnStatus::Failed, None, Some(err.message));
             return;
         }
@@ -4718,6 +4758,7 @@ impl ThreadActor {
             self.stay_at_limit(true);
             self.core.limit_changed(&self.thread.id, None);
             self.restart_session = true;
+            events.extend(self.drop_held(None).unwrap_or_default());
         }
         self.may_change(status);
         if std::mem::take(&mut self.goes_back) {

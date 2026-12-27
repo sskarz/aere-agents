@@ -121,6 +121,21 @@ fn he_is_out_of_ink_until_the_limit_resets() {
     }
 }
 
+/// The agent goes on without what its reviewer held back.
+#[test]
+fn he_works_on_beside_a_step_held_back() {
+    let with = |status, held: bool| {
+        let mut model = chat(&[status], &[], &[("open", None)]);
+        if held {
+            model.requests[0].detail = json!({ loft_protocol::HELD: {} });
+        }
+        job(&model)
+    };
+    assert_eq!(with("running", false), Job::Ask);
+    assert!(matches!(with("running", true), Job::Work { .. }));
+    assert_eq!(with("completed", true), Job::Ask);
+}
+
 #[test]
 fn the_last_answer_is_a_yes_or_a_no() {
     let answer =

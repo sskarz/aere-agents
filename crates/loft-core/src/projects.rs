@@ -414,6 +414,9 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     );
     let command = command.filter(|_| is_shell);
     let mut tool = match command {
+        // Why its reviewer refused it stands in the thread, so that is where
+        // it can be allowed.
+        Some(command) if request.is_held() => format!("Held back: {command}"),
         Some(command) => format!("Run: {command}"),
         None => request.title.clone(),
     };
@@ -432,10 +435,8 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     // What a yes that lasts would cover: this one doesn't last. And an agent
     // may say why it wants to run a command.
     let is_beside = |key: &str| {
-        matches!(
-            key,
-            "tool" | "input" | "covers" | "always" | loft_protocol::HELD
-        ) || key == "decision_reason" && command.is_some()
+        matches!(key, "tool" | "input" | "covers" | "always")
+            || key == "decision_reason" && command.is_some()
     };
     let has_more = detail.as_object().is_none_or(|all| {
         all.iter()
@@ -2155,7 +2156,10 @@ impl Core {
         // the thread's folder may have been put away since.
         let requests = self.with_store(|s| s.requests(thread))?;
         let mut open = requests.iter().filter(|r| r.status == RequestStatus::Open);
-        if open.any(|r| r.id == request_id && r.holds_no_turn())
+        let begins = |r: &RuntimeRequest| {
+            r.holds_no_turn() && !(r.is_held() && decision == DecisionKind::Deny)
+        };
+        if open.any(|r| r.id == request_id && begins(r))
             && let Err(err) = self.ensure_workspace(thread, "").await
         {
             // Then the answer waits in its queue.

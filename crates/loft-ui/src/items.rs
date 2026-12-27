@@ -1669,7 +1669,7 @@ fn render_work_step(
         .map(|request| {
             approval_card(
                 request,
-                model.only_open_request().is_some(),
+                model.is_only_request(&request.id),
                 store,
                 p,
                 cwd,
@@ -2352,7 +2352,7 @@ pub(crate) fn render_tool_group(
     for request in open_requests {
         col = col.child(approval_card(
             request,
-            model.only_open_request().is_some(),
+            model.is_only_request(&request.id),
             store,
             p,
             cwd,
@@ -3522,6 +3522,10 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
                 None => shortened(t, ASKED_COMMAND_CHARS),
             }),
         );
+        if req.is_held() {
+            let button = decision_words(req, DecisionKind::AllowOnce);
+            notes.extend(text("covers").map(|t| format!("“{button}” covers {}", line(t, 300))));
+        }
         if req.options.contains(&DecisionKind::AllowSession) {
             notes.extend(text("covers").map(|t| {
                 let button = decision_words(req, DecisionKind::AllowSession);

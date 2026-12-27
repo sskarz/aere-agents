@@ -5089,7 +5089,7 @@ impl WorkspaceView {
                     }))
                     .child(crate::items::approval_card(
                         req,
-                        model.only_open_request().is_some(),
+                        model.is_only_request(&req.id),
                         &self.store,
                         p,
                         &model.thread.cwd,
@@ -5680,22 +5680,31 @@ impl WorkspaceView {
                                                             }),
                                                         )
                                                     })
-                                                    .child(self.model_picker_button(
-                                                        &thread_id,
-                                                        &harness,
-                                                        model_name,
-                                                        effort_name,
-                                                        roomy,
-                                                        p,
-                                                        window,
-                                                        cx,
-                                                    ))
-                                                    .child(self.mode_button(
-                                                        &thread_id,
-                                                        current_mode,
-                                                        p,
-                                                        cx,
-                                                    ))
+                                                    .children({
+                                                        let model = self.model_picker_button(
+                                                            &thread_id,
+                                                            &harness,
+                                                            model_name,
+                                                            effort_name,
+                                                            roomy,
+                                                            p,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        let mode = self.mode_button(
+                                                            &thread_id,
+                                                            current_mode,
+                                                            roomy,
+                                                            p,
+                                                            cx,
+                                                        );
+                                                        // What gives way is the last.
+                                                        if roomy {
+                                                            [model, mode]
+                                                        } else {
+                                                            [mode, model]
+                                                        }
+                                                    })
                                                     .children(self.context_button(
                                                         &thread_id, &harness, p, cx,
                                                     )),
@@ -6187,6 +6196,7 @@ impl WorkspaceView {
             Option<loft_protocol::PermissionMode>,
             SharedString,
         ),
+        roomy: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -6206,7 +6216,9 @@ impl WorkspaceView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(color)
                     .child(Icon::new(icon).small())
-                    .child(name),
+                    .when(roomy, |d| {
+                        d.child(div().max_w(px(180.)).truncate().child(name))
+                    }),
             );
         let (store, id) = (self.store.clone(), thread_id.clone());
         Popover::new("mode-menu-popover")

@@ -43,22 +43,23 @@ An agent that keeps the last mode it was given is put back into its own when the
 
 Codex also keeps who answers its questions (`approvalsReviewer`), so that goes with every mode: Codex itself in Auto, the person in all others.
 
-## What Codex's reviewer refuses
-
-In Auto, what Codex wants to do outside its sandbox goes to its own reviewer (`approvalsReviewer: auto_review`). There is no such reviewer without the sandbox: Codex asks only for what the sandbox would stop. What the reviewer refuses (`item/autoApprovalReview/completed`, `denied`) Codex goes on without, a subagent's too. Aere shows it over the message box: "Codex held this back", what it was, the reviewer's reason, and Allow once (`HarnessEvent::HeldBack`, `loft-core/src/thread/held.rs`).
-
-- The card holds no turn. It outlives the turn and a restart. The person's next message ends it, and so does another agent for the chat. Five at most; the same step refused again stays one card.
-- A yes is what `/approve` in Codex's terminal is: the review goes back to Codex (`thread/approveGuardianDeniedAction`) ahead of a message that says to go on, since the first starts no turn. It is said once, and only in the conversation it is about. Codex's reviewer still looks at the step when it is tried again, and knows of the yes.
-- A no is only kept: Codex already goes on without.
-- What can't be shown whole (a change or a tool's input nobody saw, a review too long to keep) is said in the chat, and can't be allowed there.
-
-Tried with Codex 0.180.0.
-
 Claude Code isn't started with `--allow-dangerously-skip-permissions`. It takes full access only from its start, so picking that mode starts it again with the same conversation. An agent that leaves full access may have to be started again for it (nobody was asked about the project's files it started with). It gets no message until then (`Thread::starts_again`), and is ended once the turn is over, the commands and subagents that ran in the background by then are done, and it has said in a turn of its own what came of them, for which it has 30 seconds to begin. What it starts meanwhile isn't waited for, nor a job it scheduled or a command it left running for good. A turn of its own takes no message either: what the person writes there waits in line. Stop ends such a turn, or, where none runs, the agent at once. What ended with it, or what it may not have told the end of, the thread says, and so does the next message to the agent (`loft-core/src/thread/starts_again.rs`).
 
 Claude Code names a conversation only when its app asks (`generate_session_title`, what its own apps send). Aere asks once, with the first message.
 
 A model or mode picked before a Codex goal or review goes to Codex first (`thread/settings/update`): those start turns that carry neither. Codex keeps the last mode it was given, so when the person takes a picked one back, Aere asks Codex for its own (`thread/start` with `ephemeral`, a thread nobody uses) and gives it that.
+
+## What Codex's reviewer refuses
+
+In Auto, what Codex wants to do outside its sandbox goes to its own reviewer (`approvalsReviewer: auto_review`). There is no such reviewer without the sandbox: Codex asks only for what the sandbox would stop. What the reviewer refuses (`item/autoApprovalReview/completed`, `denied`) Codex goes on without, a subagent's too. Aere shows it over the message box: "Codex held this back", what it was, the reviewer's reason, and Allow once (`HarnessEvent::HeldBack`, `loft-core/src/thread/held.rs`).
+
+- The card holds no turn. It outlives the turn and a restart. A message the person writes after it came ends it, and so does another agent for the chat. Five at most; the very same step refused again stays one card.
+- A yes is what `/approve` in Codex's terminal is: the review goes back to Codex (`thread/approveGuardianDeniedAction`) ahead of a message that says to go on, since the first starts no turn. It goes with that message and no other, is said once, and only in the conversation it is about. While a turn runs the message waits in line, one for all that was allowed meanwhile. Taken out of the line, or with Stop or another agent, the yes is taken back.
+- To Codex a yes is a note in the conversation, no lock: its reviewer looks at the step when it is tried again, and knows of the yes. The note names the command, the address or the permissions, but of a change only the files and of a tool only its name. The card says so there.
+- A no is only kept: Codex already goes on without.
+- What can't be shown whole (a change or a tool's input nobody saw, a change cut because it is long, more than 64 KB in all) is said in the chat, and can't be allowed there.
+
+Tried with Codex 0.180.0.
 
 ## When an agent is ended
 

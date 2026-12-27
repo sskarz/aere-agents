@@ -14,9 +14,10 @@ use serde_json::Value;
 /// The most that wait for the person; the oldest makes room.
 pub(super) const MAX_HELD: usize = 5;
 /// The message that follows a yes. In Aere's words only: Codex's reviewer goes
-/// by what the person says, so nothing of the agent's stands in it. What is
-/// allowed says the review itself.
-pub(super) const GO_AHEAD: &str = "I allow what was held back, this once. Go ahead.";
+/// by what the person says, so nothing of the agent's stands in it, and it is
+/// no leave for anything that the approval before it doesn't name.
+pub(super) const GO_AHEAD: &str = "Go ahead with what you were just told I allow, this once. \
+     Nothing else that was refused is allowed.";
 
 impl ThreadActor {
     /// A card for a step the reviewer refused. Tried again and refused again,
@@ -31,11 +32,20 @@ impl ThreadActor {
         let Some(all) = detail.as_object_mut() else {
             return Ok(());
         };
-        let input = all.get("input").cloned();
+        // Anything else about it makes it another step, with a card of its
+        // own: what the person is reading never changes.
+        let what = |detail: &serde_json::Map<String, Value>| {
+            let mut what = detail.clone();
+            what.remove(HELD);
+            what.remove("decision_reason");
+            what
+        };
+        let this = what(all);
         all.insert(HELD.to_owned(), approval);
         let mut open = self.open_held()?;
-        let is_same =
-            |r: &&mut RuntimeRequest| r.title == title && r.detail.get("input") == input.as_ref();
+        let is_same = |r: &&mut RuntimeRequest| {
+            r.title == title && r.detail.as_object().map(what).as_ref() == Some(&this)
+        };
         if let Some(same) = open.iter_mut().find(is_same) {
             let mut request = same.clone();
             request.detail = detail;
@@ -69,9 +79,53 @@ impl ThreadActor {
         Ok(requests)
     }
 
-    /// The person went on without them, or with another agent.
-    pub(super) fn drop_held(&self) -> CoreResult<Vec<Event>> {
-        Ok(expired(self.open_held()?.into_iter()))
+    /// The person went on without those that had come by `written_at_ms`, when
+    /// they wrote; without any, with another agent or a thread put away.
+    pub(super) fn drop_held(&self, written_at_ms: Option<i64>) -> CoreResult<Vec<Event>> {
+        let mut open = self.open_held()?;
+        open.retain(|r| written_at_ms.is_none_or(|at| r.opened_at_ms <= at));
+        Ok(expired(open.into_iter()))
+    }
+
+    /// Those the person said yes to and the agent hasn't heard of.
+    fn unsaid(&self) -> CoreResult<Vec<RuntimeRequest>> {
+        let mut requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        requests.retain(|r| {
+            r.status == RequestStatus::Resolved
+                && r.decision == Some(DecisionKind::AllowOnce)
+                && r.detail.get(HELD).is_some_and(Value::is_object)
+        });
+        Ok(requests)
+    }
+
+    /// The person's yes is taken back, with its message: they stopped, took
+    /// that message out of the line, or went to another agent.
+    pub(super) fn take_back_yes(&mut self) -> CoreResult<()> {
+        let mut events = self.forget_yes()?;
+        let before = self.queue.clone();
+        self.queue.retain(|m| m.from != Some(MessageFrom::Allowed));
+        if self.queue.len() < before.len() {
+            events.push(self.queue_now());
+        }
+        if !events.is_empty()
+            && let Err(err) = self.core.commit(events)
+        {
+            self.queue = before;
+            return Err(err);
+        }
+        self.goes_ahead = false;
+        Ok(())
+    }
+
+    /// What the agent can't be told any more, with nothing left to tell it.
+    pub(super) fn forget_yes(&self) -> CoreResult<Vec<Event>> {
+        Ok(said(self.unsaid()?).collect())
+    }
+
+    /// The message that tells of a yes waits in line.
+    pub(super) fn yes_waits(&self) -> bool {
+        let mut line = self.queue.iter();
+        line.any(|m| m.from == Some(MessageFrom::Allowed))
     }
 
     /// A no is only kept: the agent already went on without it.
@@ -95,6 +149,12 @@ impl ThreadActor {
             self.core.commit_step(vec![answered], step)?;
             return Ok(Response::Ok);
         }
+        // A message that is on its way speaks for this yes too.
+        if self.turn.is_some() && self.goes_ahead || self.yes_waits() {
+            let answered = Event::RequestUpdated { request };
+            self.core.commit_step(vec![answered], step)?;
+            return Ok(Response::Ok);
+        }
         let message = Outgoing {
             text: GO_AHEAD.into(),
             attachments: Vec::new(),
@@ -104,26 +164,17 @@ impl ThreadActor {
         self.answer_goes_out(request, message, step)
     }
 
-    /// Say to the agent what the person allowed since its last message. Each
-    /// is said once: written down before it goes.
+    /// Say to the agent what the person allowed, ahead of the message that
+    /// goes with it and of no other. Each is said once: written down before it
+    /// goes.
     pub(super) fn say_allowed(&mut self) -> CoreResult<()> {
-        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
-        let mut approvals = Vec::new();
-        let mut events = Vec::new();
-        for mut request in requests {
-            let is_yes = request.status == RequestStatus::Resolved
-                && request.decision == Some(DecisionKind::AllowOnce);
-            if let Some(held) = request.detail.get_mut(HELD).filter(|held| held.is_object())
-                && is_yes
-            {
-                approvals.push(std::mem::replace(held, Value::Bool(true)));
-                events.push(Event::RequestUpdated { request });
-            }
-        }
-        if events.is_empty() {
+        self.goes_ahead = false;
+        let unsaid = self.unsaid()?;
+        if unsaid.is_empty() {
             return Ok(());
         }
-        self.core.commit(events)?;
+        let approvals: Vec<Value> = unsaid.iter().map(|r| r.detail[HELD].clone()).collect();
+        self.core.commit(said(unsaid).collect())?;
         if let Some(session) = &self.session {
             for approval in approvals {
                 let _ = session.commands.send(SessionCommand::AllowHeld(approval));
@@ -131,6 +182,14 @@ impl ThreadActor {
         }
         Ok(())
     }
+}
+
+/// What the agent needs of them isn't kept, so it can't be said again.
+fn said(requests: Vec<RuntimeRequest>) -> impl Iterator<Item = Event> {
+    requests.into_iter().map(|mut request| {
+        request.detail[HELD] = Value::Bool(true);
+        Event::RequestUpdated { request }
+    })
 }
 
 fn expired(requests: impl Iterator<Item = RuntimeRequest>) -> Vec<Event> {

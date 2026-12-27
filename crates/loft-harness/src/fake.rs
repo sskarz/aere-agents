@@ -25,8 +25,8 @@
 //! - contains `look:<path>`: views the image at `<path>` (to the end of the
 //!   word) and answers with no picture, the way Codex's `view_image` does;
 //! - contains `held:<word>`: its reviewer holds back the command `<word>`,
-//!   and it goes on without; once that is allowed, the next reply ends with
-//!   `(allowed: …)`;
+//!   and it goes on without; once that is allowed, the reply to the message
+//!   that follows ends with `(allowed: …)`;
 //! - contains `fail`: completes the turn as failed;
 //! - contains `limit`: fails the turn the way a used-up plan does.
 //!   `limit:<seconds>` says the limit resets that many seconds from now
@@ -620,6 +620,7 @@ async fn run_turn(
     let words: Vec<&str> = reply.split_inclusive(' ').collect();
     // Messages sent into the turn, answered before it ends.
     let mut steered: Vec<String> = Vec::new();
+    let mut allowed = Vec::new();
     for word in words {
         tokio::select! {
             _ = tokio::time::sleep(chunk_delay) => {}
@@ -639,7 +640,14 @@ async fn run_turn(
                     return true;
                 }
                 Some(SessionCommand::Shutdown) | None => return false,
-                Some(SessionCommand::Steer(input)) => steered.push(input.text),
+                Some(SessionCommand::AllowHeld(approval)) => allowed.push(approval),
+                Some(SessionCommand::Steer(input)) => {
+                    let mut text = input.text;
+                    for approval in allowed.drain(..) {
+                        text = format!("{text} (allowed: {approval})");
+                    }
+                    steered.push(text);
+                }
                 Some(_) => {}
             }
         }

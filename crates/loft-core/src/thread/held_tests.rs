@@ -7,8 +7,8 @@ use crate::{Core, CoreOptions};
 use loft_harness::fake::FakeHarness;
 use loft_harness::{Capabilities, Harness, SessionConfig, SessionHandle};
 use loft_protocol::{
-    DecisionKind, HELD, HarnessId, ItemBody, MessageFrom, Request, RequestId, RequestStatus,
-    RuntimeRequest, ThreadId, ThreadStatus, TurnStatus,
+    DecisionKind, HELD, HarnessId, ItemBody, MessageFrom, QueuedMessage, Request, RequestId,
+    RequestStatus, RuntimeRequest, Snapshot, ThreadId, ThreadStatus, Topic, TurnStatus,
 };
 use loft_store::Store;
 use std::path::Path;
@@ -97,6 +97,51 @@ impl Room {
             reply: None,
         };
         self.core.handle(answer).await.is_ok()
+    }
+
+    async fn allow(&self, at: usize) {
+        let held = &self.requests()[at];
+        assert!(self.answer(&held.id, DecisionKind::AllowOnce).await);
+    }
+
+    async fn ask(&self, request: Request) {
+        self.core.handle(request).await.unwrap();
+    }
+
+    fn line(&self) -> Vec<QueuedMessage> {
+        let topic = Topic::Thread(self.id.clone());
+        match self.core.snapshot(&topic).unwrap() {
+            Snapshot::Thread { queue, .. } => queue,
+            _ => panic!("not a thread"),
+        }
+    }
+
+    /// A turn runs, slowly, and its steps `held` were held back.
+    async fn at_work(&self, held: &str) {
+        let text = format!("slow {held} one two three four five six seven eight");
+        let message = Request::SendMessage {
+            thread_id: self.id.clone(),
+            text,
+            attachments: vec![],
+        };
+        self.ask(message).await;
+        let count = held.split_whitespace().count();
+        wait_for(&self.core, &self.id, |_, _| self.open().len() == count).await;
+    }
+
+    /// What the agent said that it was told is allowed, in all.
+    fn heard(&self) -> String {
+        let said = self.talk().into_iter().map(|(_, text)| text);
+        said.filter(|text| text.contains("(allowed: ")).collect()
+    }
+
+    /// The agent wasn't told of a yes, and won't be.
+    async fn heard_nothing(&self) {
+        assert_eq!(self.line(), []);
+        self.say("and now").await;
+        assert_eq!(self.heard(), "");
+        let kept = self.requests();
+        assert!(kept.iter().all(|r| r.detail[HELD] == true), "{kept:?}");
     }
 
     /// What was written to the agent, by whom, and what it said.
@@ -214,4 +259,120 @@ async fn another_agent_is_not_asked_about_it() {
     };
     room.core.handle(switch).await.unwrap();
     assert!(room.open().is_empty());
+}
+
+#[tokio::test]
+async fn a_yes_is_for_its_own_card() {
+    let room = Room::new().await;
+    room.say("held:push held:wipe").await;
+    room.allow(0).await;
+    room.done(2).await;
+    let heard = room.heard();
+    assert!(heard.contains(r#""command":"push""#), "{heard}");
+    assert!(!heard.contains("wipe"), "{heard}");
+    // The other is still the person's to answer.
+    let open = room.open();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].title, "Shell: wipe");
+}
+
+#[tokio::test]
+async fn a_yes_in_a_running_turn_waits_for_its_end() {
+    let room = Room::new().await;
+    room.at_work("held:push held:pull").await;
+    room.allow(0).await;
+    room.allow(1).await;
+    // One message speaks for both.
+    let line = room.line();
+    assert_eq!(line.len(), 1, "{line:?}");
+    assert_eq!(line[0].from, Some(MessageFrom::Allowed));
+    room.done(2).await;
+    let heard = room.heard();
+    assert!(heard.contains("push") && heard.contains("pull"), "{heard}");
+}
+
+#[tokio::test]
+async fn a_yes_can_go_into_the_running_turn() {
+    let room = Room::new().await;
+    room.at_work("held:push").await;
+    room.allow(0).await;
+    let now = Request::SendQueued {
+        thread_id: room.id.clone(),
+        id: room.line()[0].id,
+    };
+    room.ask(now).await;
+    room.done(1).await;
+    let heard = room.heard();
+    assert!(
+        heard.starts_with("heard: ") && heard.contains("push"),
+        "{heard}"
+    );
+}
+
+/// Another message is no leave for what the person allowed.
+#[tokio::test]
+async fn a_yes_goes_only_with_its_own_message() {
+    let room = Room::new().await;
+    room.at_work("held:push").await;
+    room.allow(0).await;
+    let steer = Request::Steer {
+        thread_id: room.id.clone(),
+        text: "wait".into(),
+        attachments: vec![],
+    };
+    room.ask(steer).await;
+    room.done(2).await;
+    let talk = room.talk();
+    let told = |what: &str| talk.iter().find(|(_, text)| text.contains(what)).unwrap();
+    assert_eq!(told("heard: wait").1, "heard: wait");
+    assert!(room.heard().contains("push"));
+}
+
+#[tokio::test]
+async fn a_yes_can_be_taken_out_of_the_line() {
+    let room = Room::new().await;
+    room.at_work("held:push").await;
+    room.allow(0).await;
+    let out = Request::Dequeue {
+        thread_id: room.id.clone(),
+        id: room.line()[0].id,
+    };
+    room.ask(out).await;
+    room.done(1).await;
+    room.heard_nothing().await;
+}
+
+#[tokio::test]
+async fn stop_takes_a_yes_back() {
+    let room = Room::new().await;
+    room.at_work("held:push").await;
+    room.allow(0).await;
+    let stop = Request::Interrupt {
+        thread_id: room.id.clone(),
+    };
+    room.ask(stop).await;
+    room.done(1).await;
+    room.heard_nothing().await;
+}
+
+/// The card came after they had written: they haven't seen it yet.
+#[tokio::test]
+async fn a_message_written_before_leaves_the_card() {
+    let room = Room::new().await;
+    let slow = Request::SendMessage {
+        thread_id: room.id.clone(),
+        text: "slow one two three".into(),
+        attachments: vec![],
+    };
+    room.ask(slow).await;
+    for text in ["held:push", "and then"] {
+        let next = Request::Enqueue {
+            thread_id: room.id.clone(),
+            text: text.into(),
+            attachments: vec![],
+        };
+        room.ask(next).await;
+    }
+    room.done(3).await;
+    assert_eq!(room.open().len(), 1);
 }

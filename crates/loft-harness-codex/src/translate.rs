@@ -3,7 +3,7 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
-use crate::held::{Step, held, is_refusal};
+use crate::held::{MAX_REVIEW, Step, held, is_refusal};
 use loft_harness::{Asked, HandoffContext, HandoffRole, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
@@ -204,8 +204,9 @@ pub struct Translator {
     /// The file changes under way, by thread and item: a request about one
     /// names only the item.
     changes: HashMap<(String, String), Vec<Value>>,
-    /// What the MCP tools under way were sent, in the same way.
-    arguments: HashMap<(String, String), Value>,
+    /// What the MCP tools under way were sent, and the commands under way, in
+    /// the same way.
+    sent: HashMap<(String, String), Value>,
     /// Refusals of Codex's reviewer that the person allowed: said ahead of
     /// the next message, in this conversation only.
     allowed: Vec<Value>,
@@ -1363,11 +1364,13 @@ impl Translator {
                 .iter()
                 .map(|path| json!({ "type": "localImage", "path": path })),
         );
-        vec![Out::Send(self.request(
+        let mut outs = self.say_allowed(&thread);
+        outs.push(Out::Send(self.request(
             Pending::Steer(text.to_owned(), images.to_vec()),
             "turn/steer",
             json!({ "threadId": thread, "expectedTurnId": turn, "input": input }),
-        ))]
+        )));
+        outs
     }
 
     /// Whether the running turn may do more than the mode picked since.
@@ -1949,25 +1952,28 @@ impl Translator {
                 _ => {}
             }
         }
-        if p.pointer("/item/type").and_then(Value::as_str) == Some("mcpToolCall") {
+        let sent = match p.pointer("/item/type").and_then(Value::as_str) {
+            Some("mcpToolCall") => p.pointer("/item/arguments"),
+            Some("commandExecution") => p.pointer("/item/command"),
+            _ => None,
+        };
+        if let Some(sent) = sent {
             let item = (str_at(p, "/threadId"), str_at(p, "/item/id"));
-            match (method, p.pointer("/item/arguments")) {
-                ("item/started", Some(arguments)) => {
-                    if self.arguments.len() >= 1000 {
-                        self.arguments.clear();
-                    }
-                    self.arguments.insert(item, arguments.clone());
+            // One too long for a card isn't offered there.
+            if method == "item/started" && sent.to_string().len() <= MAX_REVIEW {
+                if self.sent.len() >= 1000 {
+                    self.sent.clear();
                 }
-                ("item/completed", _) => {
-                    self.arguments.remove(&item);
-                }
-                _ => {}
+                self.sent.insert(item, sent.clone());
+            } else if method == "item/completed" {
+                self.sent.remove(&item);
             }
         }
         if method == "turn/completed" {
             let ended = str_at(p, "/threadId");
             self.changes.retain(|(thread, _), _| *thread != ended);
-            self.arguments.retain(|(thread, _), _| *thread != ended);
+            // A command can outlast it, and more be typed into it.
+            (self.sent).retain(|(thread, _), sent| *thread != ended || sent.is_string());
         }
         // Its reviewer's word on a step, a subagent's too.
         if method == "item/autoApprovalReview/completed" {
@@ -2217,7 +2223,7 @@ impl Translator {
         let item = (str_at(p, "/threadId"), str_at(p, "/targetItemId"));
         let step = Step {
             changes: self.changes.get(&item).map(Vec::as_slice),
-            arguments: self.arguments.get(&item),
+            sent: self.sent.get(&item),
         };
         let held = held(p, &step, thread).unwrap_or(HarnessEvent::Notice {
             level: NoticeLevel::Warning,
@@ -2332,7 +2338,7 @@ impl Translator {
                 let mut detail =
                     json!({ "tool": "Edit", "input": input, "decision_reason": reason });
                 if !changes.is_empty() {
-                    detail["diff"] = json!(changes_text(&changes));
+                    detail["diff"] = json!(changes_text(&changes).text);
                 }
                 (
                     ApprovalKind::Decision,
@@ -2462,7 +2468,12 @@ pub(crate) fn str_at(v: &Value, pointer: &str) -> String {
 }
 
 /// What a file change does, file by file; long ones cut, which is said.
-pub(crate) fn changes_text(changes: &[Value]) -> String {
+pub(crate) struct ChangesText {
+    pub text: String,
+    pub is_cut: bool,
+}
+
+pub(crate) fn changes_text(changes: &[Value]) -> ChangesText {
     const MAX: usize = 20_000;
     let mut out = String::new();
     for c in changes {
@@ -2474,11 +2485,15 @@ pub(crate) fn changes_text(changes: &[Value]) -> String {
         out.push_str(&format!("\n{}\n", str_at(c, "/diff").trim_end()));
     }
     let all = out.chars().count();
-    if all > MAX {
+    let is_cut = all > MAX;
+    if is_cut {
         out = out.chars().take(MAX).collect();
         out.push_str(&format!("\n… ({} more characters)", all - MAX));
     }
-    out.trim_end().to_owned()
+    ChangesText {
+        text: out.trim_end().to_owned(),
+        is_cut,
+    }
 }
 
 fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
@@ -3823,7 +3838,11 @@ mod tests {
         t.on_line(&item("item/completed", json!([one])));
         assert!(t.changes.is_empty());
         let long = json!({"path": "a", "kind": {"type": "add"}, "diff": "é".repeat(20_000)});
-        assert!(changes_text(&[long]).ends_with("\n… (7 more characters)"));
+        assert!(
+            changes_text(&[long])
+                .text
+                .ends_with("\n… (7 more characters)")
+        );
     }
 
     fn changes_file(thread: &str, id: &str) -> String {
@@ -4473,6 +4492,12 @@ echo two"###,
         // Once is once.
         let next = sent(t.start_turn("and now?"));
         assert!(next.iter().all(|v| v["method"] != allow));
+        // Into the running turn, too.
+        t.turn_id = Some("U2".into());
+        t.allow_held(json!({ "threadId": "T1", "event": {} }));
+        let into = sent(t.steer_with("go ahead", &[]));
+        let methods: Vec<_> = into.iter().map(|v| v["method"].as_str()).collect();
+        assert_eq!(methods, [Some(allow), Some("turn/steer")]);
 
         let refused = json!({ "id": first[0]["id"], "error": { "message": "no" } });
         let out = t.on_line(&refused.to_string());
@@ -4532,11 +4557,17 @@ echo two"###,
         };
         assert_eq!(*kind, RequestKind::FileChangeApproval);
         assert!(detail["diff"].as_str().unwrap().contains("+127.0.0.1 here"));
-        let out = t.on_line(&review("T1", "I2", "denied", tool).to_string());
+        let out = t.on_line(&review("T1", "I2", "denied", tool.clone()).to_string());
         let [Out::Event(HarnessEvent::HeldBack { detail, .. })] = &out[..] else {
             panic!("{out:?}")
         };
         assert_eq!(detail["input"], json!({ "to": "Ann" }));
+        // A helper's steps have names of their own: these aren't its.
+        for (item, action) in [("I1", &patch), ("I2", &tool)] {
+            let out = t.on_line(&review("helper", item, "denied", action.clone()).to_string());
+            let is_notice = matches!(&out[..], [Out::Event(HarnessEvent::Notice { .. })]);
+            assert!(is_notice, "{out:?}");
+        }
         // What nobody knows the changes of is said, not offered.
         let out = t.on_line(&review("T1", "I9", "denied", patch).to_string());
         assert!(
@@ -4580,6 +4611,9 @@ echo two"###,
             ]
         );
         assert!(modes(&Value::Null).is_empty());
+        let full = modes(&json!({"data": [{"id": ":danger-full-access", "allowed": true}]}));
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].level, Some(PermissionMode::FullAccess));
         // Picked by their level: the sandbox and approvals say those.
         for mode in usual_modes() {
             assert!(mode.id.is_none() && mode.level.is_some() && !mode.name.is_empty());
@@ -4594,16 +4628,24 @@ echo two"###,
             };
             v.clone()
         };
-        for (level, id, approval, who) in [
-            (PermissionMode::ReadOnly, ":read-only", "on-request", "user"),
+        for (level, id, profile, approval, who) in [
+            (
+                PermissionMode::ReadOnly,
+                ":read-only",
+                ":read-only",
+                "on-request",
+                "user",
+            ),
             (
                 PermissionMode::Auto,
+                ":workspace",
                 ":workspace",
                 "on-request",
                 "auto_review",
             ),
             (
                 PermissionMode::FullAccess,
+                ":danger-full-access",
                 ":danger-full-access",
                 "never",
                 "user",
@@ -4612,11 +4654,18 @@ echo two"###,
             (
                 PermissionMode::AcceptEdits,
                 ASK_FOR_APPROVAL,
+                ":workspace",
                 "on-request",
                 "user",
             ),
             // One nobody knows: the person is asked.
-            (PermissionMode::ReadOnly, "mine", "on-request", "user"),
+            (
+                PermissionMode::ReadOnly,
+                "mine",
+                "mine",
+                "on-request",
+                "user",
+            ),
         ] {
             let mut t = Translator::new("/w".into(), None, None, None);
             t.set_mode(Some(level), Some(id.into()));
@@ -4629,8 +4678,7 @@ echo two"###,
                 (&open["params"], "sandbox"),
                 (&turn["params"], "sandboxPolicy"),
             ] {
-                assert_eq!(params["permissions"], profile(id));
-                assert_ne!(params["permissions"], ASK_FOR_APPROVAL);
+                assert_eq!(params["permissions"], profile);
                 assert_eq!(params["approvalPolicy"], approval);
                 assert_eq!(params["approvalsReviewer"], who);
                 assert!(params.get(sandbox).is_none(), "{params}");

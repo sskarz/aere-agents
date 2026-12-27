@@ -79,21 +79,30 @@ impl Row {
     }
 }
 
-/// `on`: the mode that is on. `usual`: what new chats are set to start in.
-fn rows(modes: &[ModeInfo], on: Option<&ModeInfo>, usual: Option<PermissionMode>) -> Vec<Row> {
-    let usual = match usual {
+/// `(level, id)`: the mode that is on, which the agent may not have any more.
+/// `usual`: what new chats are set to start in.
+fn rows(
+    modes: &[ModeInfo],
+    (level, id): (Option<PermissionMode>, Option<&str>),
+    usual: Option<PermissionMode>,
+) -> Vec<Row> {
+    let on = picked_mode(modes, level, id);
+    let starts_in = match usual {
         // Nothing else was picked: the agent's own for working by itself.
         Some(PermissionMode::Auto) => automatic_mode(modes),
         level => picked_mode(modes, level, None),
     };
-    std::iter::once(None)
-        .chain(modes.iter().map(Some))
-        .map(|mode| Row {
-            is_on: mode == on,
-            is_usual: mode == usual,
-            mode: mode.cloned(),
-        })
-        .collect()
+    let own = Row {
+        mode: None,
+        is_on: level.is_none(),
+        is_usual: usual.is_none(),
+    };
+    let row = |mode: &ModeInfo| Row {
+        mode: Some(mode.clone()),
+        is_on: on == Some(mode),
+        is_usual: starts_in == Some(mode),
+    };
+    std::iter::once(own).chain(modes.iter().map(row)).collect()
 }
 
 type OnPick = Rc<dyn Fn(Option<&ModeInfo>, &mut Window, &mut App)>;
@@ -196,10 +205,11 @@ pub fn menu(
     };
     let modes = read.modes_of(&thread).to_vec();
     let agent = thread.harness.clone();
-    let (level, id) = mode_of(&thread, &modes);
-    let on = picked_mode(&modes, level, id);
+    // An agent the person added has no such setting, and another computer's
+    // are set there.
     let usual = read.usual_modes.get(agent.as_str()).copied();
-    let rows = rows(&modes, on, usual.flatten());
+    let usual = usual.filter(|_| !read.is_elsewhere());
+    let rows = rows(&modes, mode_of(&thread, &modes), usual.flatten());
     let on_pick: OnPick = {
         let (store, thread_id, agent) = (store.clone(), thread_id.clone(), agent.clone());
         Rc::new(move |mode, _, cx| {
@@ -210,7 +220,6 @@ pub fn menu(
             });
         })
     };
-    // An agent the person added has no such setting.
     let on_usual = usual.is_some().then(|| -> OnUsual {
         let (store, agent) = (store.clone(), agent.clone());
         Rc::new(move |level, _, cx| {
@@ -232,7 +241,13 @@ pub fn menu(
                 .text_color(p.muted_foreground)
                 .child(format!("What {name} may do")),
         )
-        .child(draw(rows, &modes, &on_pick, on_usual.as_ref(), &p))
+        .child(
+            div()
+                .id("mode-list")
+                .max_h(window.viewport_size().height * 0.6)
+                .overflow_y_scroll()
+                .child(draw(rows, &modes, &on_pick, on_usual.as_ref(), &p)),
+        )
         .into_any_element()
 }
 
@@ -258,7 +273,7 @@ pub fn usual(
             })
             .collect()
     });
-    let rows: Vec<Row> = rows(&modes, None, set)
+    let rows: Vec<Row> = rows(&modes, (None, None), set)
         .into_iter()
         .filter(|row| row.as_usual(&modes).is_some())
         .map(|row| Row {
@@ -315,18 +330,53 @@ mod tests {
     fn the_mode_new_chats_start_in_is_marked() {
         use PermissionMode::*;
         let modes = codex();
-        let all = rows(&modes, Some(&modes[1]), Some(Auto));
+        let all = rows(&modes, (Some(AcceptEdits), None), Some(Auto));
         assert_eq!(all.len(), 6);
         assert_eq!(usual_of(&all), [Some("Auto")]);
         let on: Vec<bool> = all.iter().map(|r| r.is_on).collect();
         assert_eq!(on, [false, false, true, false, false, false]);
         // An agent without an Auto starts in the next best.
-        let less = rows(&modes[..2], None, Some(Auto));
+        let less = rows(&modes[..2], (None, None), Some(Auto));
         assert_eq!(usual_of(&less), [Some("Ask for approval")]);
         // Set to what the agent does by itself.
-        let own = rows(&modes, None, None);
+        let own = rows(&modes, (None, None), None);
         assert_eq!(usual_of(&own), [None]);
         assert!(own[0].is_on);
+    }
+
+    #[test]
+    fn a_mode_the_agent_has_no_more_marks_no_other() {
+        use PermissionMode::*;
+        let modes = codex();
+        let gone = (Some(Auto), Some("gone"));
+        assert!(rows(&modes, gone, Some(Auto)).iter().all(|r| !r.is_on));
+        // Nor does a usual one that this agent doesn't have.
+        let all = rows(&modes, gone, Some(AskAll));
+        assert!(usual_of(&all).is_empty());
+        // The person's own, picked by its name.
+        let mine = rows(&modes, (Some(FullAccess), Some("mine")), None);
+        let on: Vec<_> = mine.iter().filter(|r| r.is_on).collect();
+        assert_eq!(on.len(), 1);
+        assert_eq!(on[0].mode.as_ref().map(|m| &*m.name), Some("Mine"));
+    }
+
+    /// It may do more than its level says.
+    #[test]
+    fn a_mode_of_unsure_reach_says_so_and_cannot_be_the_usual_one() {
+        let sure = mode("Auto", Some(PermissionMode::Auto));
+        let unsure = ModeInfo {
+            at_least: true,
+            ..sure.clone()
+        };
+        assert_eq!(line(&sure), "Works by itself, checks what is risky");
+        assert_eq!(line(&unsure), "How much it allows isn't known");
+        assert_eq!(icon(Some(&unsure)).path(), icon_of_unknown());
+        let all = rows(std::slice::from_ref(&unsure), (None, None), None);
+        assert_eq!(all[1].as_usual(&[unsure]), None);
+    }
+
+    fn icon_of_unknown() -> SharedString {
+        IconName::CircleQuestionMark.path()
     }
 
     #[test]
@@ -334,7 +384,7 @@ mod tests {
         use PermissionMode::*;
         let mut modes = codex();
         modes.push(mode("Auto too", Some(Auto)));
-        let all = rows(&modes, None, Some(Auto));
+        let all = rows(&modes, (None, None), Some(Auto));
         let can: Vec<_> = all.iter().map(|r| r.as_usual(&modes)).collect();
         assert_eq!(
             can,

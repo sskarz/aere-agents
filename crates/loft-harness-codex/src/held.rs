@@ -11,14 +11,15 @@ use loft_harness::HarnessEvent;
 use loft_protocol::RequestKind;
 use serde_json::{Map, Value, json};
 
-/// The longest review that is kept for an answer.
-const MAX_REVIEW: usize = 64 * 1024;
+/// The longest review that is kept for an answer, with what it is about.
+pub(crate) const MAX_REVIEW: usize = 64 * 1024;
 
 /// What the steps under way are about: a review only names them.
 pub(crate) struct Step<'a> {
     pub changes: Option<&'a [Value]>,
-    /// What an MCP tool would be sent.
-    pub arguments: Option<&'a Value>,
+    /// What an MCP tool would be sent, or the command that something would be
+    /// typed into.
+    pub sent: Option<&'a Value>,
 }
 
 /// Whether a finished review refused what it was about.
@@ -43,27 +44,44 @@ pub(crate) fn held(p: &Value, step: &Step, thread: &str) -> Option<HarnessEvent>
     };
     let mut kind = RequestKind::ToolApproval;
     let mut diff = None;
+    // What of the step Codex isn't told with the yes: its approval names
+    // only the files, or the tool.
+    let mut covers = None;
     let (title, tool, input) = match text("type")? {
         "command" => shell(text("command").map(|_| whole_command(action))?),
         "execve" => {
-            let words = action.get("argv").and_then(Value::as_array);
-            // The first word is the name it was called by, which can be another.
-            let rest = words.into_iter().flatten().skip(1);
-            let rest: Option<Vec<&str>> = rest.map(Value::as_str).collect();
-            let all = [text("program")?].into_iter().chain(rest?);
+            let words = action.get("argv").and_then(Value::as_array)?;
+            let words: Option<Vec<&str>> = words.iter().map(Value::as_str).collect();
+            let (words, program) = (words?, text("program")?);
+            let (called, rest) = words.split_first()?;
+            let file = |path: &str| path.rsplit('/').next().map(str::to_owned);
+            // Some programs do what the name they are called by says.
+            let name: &[&str] = if file(called) == file(program) {
+                &[]
+            } else {
+                &["exec", "-a", called]
+            };
+            let all = name.iter().chain([&program]).chain(rest).copied();
             shell(shlex::try_join(all).ok()?)
         }
         "writeStdin" => (
             "Type into a running command".to_owned(),
             "write_stdin".to_owned(),
-            json!({ "text": text("stdin")? }),
+            json!({ "text": text("stdin")?, "into": step.sent?.as_str()?, "cwd": text("cwd") }),
         ),
         "applyPatch" => {
             let changes = step.changes?;
             let files = action.get("files").and_then(Value::as_array)?;
             let files: Option<Vec<&str>> = files.iter().map(Value::as_str).collect();
             kind = RequestKind::FileChangeApproval;
-            diff = Some(changes_text(changes));
+            // Only what is shown: all the files, and all of what changes.
+            let is_shown = |file: &&str| changes.iter().any(|c| str_at(c, "/path") == **file);
+            let text = changes_text(changes);
+            if text.is_cut || !files.as_ref()?.iter().all(is_shown) {
+                return None;
+            }
+            diff = Some(text.text);
+            covers = Some("any change to these files");
             let (title, input) = match files?.as_slice() {
                 [] => return None,
                 [one] => ((*one).to_owned(), json!({ "file_path": one })),
@@ -86,10 +104,11 @@ pub(crate) fn held(p: &Value, step: &Step, thread: &str) -> Option<HarnessEvent>
         }
         "mcpToolCall" => {
             let (server, name) = (text("server")?, text("toolName")?);
+            covers = Some("this tool, whatever is sent to it");
             (
                 format!("MCP: {} · {name}", text("connectorName").unwrap_or(server)),
                 format!("mcp__{server}__{name}"),
-                step.arguments?.clone(),
+                step.sent?.clone(),
             )
         }
         "requestPermissions" => {
@@ -103,9 +122,6 @@ pub(crate) fn held(p: &Value, step: &Step, thread: &str) -> Option<HarnessEvent>
         _ => return None,
     };
     let event = review(p, action)?;
-    if event.to_string().len() > MAX_REVIEW {
-        return None;
-    }
     let mut detail = json!({ "tool": tool, "input": input });
     let why = str_at(p, "/review/rationale");
     if !why.trim().is_empty() {
@@ -113,6 +129,13 @@ pub(crate) fn held(p: &Value, step: &Step, thread: &str) -> Option<HarnessEvent>
     }
     if let Some(diff) = diff {
         detail["diff"] = json!(diff);
+    }
+    if let Some(covers) = covers {
+        detail["covers"] = json!(covers);
+    }
+    // Refusals don't hold Codex up: many could come.
+    if title.len() + detail.to_string().len() + event.to_string().len() > MAX_REVIEW {
+        return None;
     }
     Some(HarnessEvent::HeldBack {
         kind,
@@ -236,7 +259,7 @@ mod tests {
 
     const NOTHING: Step = Step {
         changes: None,
-        arguments: None,
+        sent: None,
     };
 
     #[test]
@@ -278,10 +301,7 @@ mod tests {
     fn each_kind_of_action_says_what_a_yes_allows() {
         let changes = [json!({ "path": "/etc/hosts", "kind": { "type": "update" }, "diff": "+x" })];
         let arguments = json!({ "to": "Ann" });
-        let step = Step {
-            changes: Some(&changes),
-            arguments: Some(&arguments),
-        };
+        let running = json!("python3");
         for (action, title, input) in [
             (
                 json!({ "type": "execve", "source": "shell", "program": "/bin/rm",
@@ -289,11 +309,18 @@ mod tests {
                 "Shell: /bin/rm 'a b'",
                 json!({ "command": "/bin/rm 'a b'", "cwd": "/repo" }),
             ),
+            // One program does what each of its names says.
+            (
+                json!({ "type": "execve", "source": "shell", "program": "/bin/busybox",
+                        "argv": ["rm", "-rf", "x"], "cwd": "/repo" }),
+                "Shell: exec -a rm /bin/busybox -rf x",
+                json!({ "command": "exec -a rm /bin/busybox -rf x", "cwd": "/repo" }),
+            ),
             (
                 json!({ "type": "writeStdin", "approvalId": "a", "processId": "1",
                         "stdin": "yes\n", "cwd": "/repo" }),
                 "Type into a running command",
-                json!({ "text": "yes\n" }),
+                json!({ "text": "yes\n", "into": "python3", "cwd": "/repo" }),
             ),
             (
                 json!({ "type": "applyPatch", "cwd": "/repo", "files": ["/etc/hosts"] }),
@@ -317,7 +344,12 @@ mod tests {
                 json!({ "network": { "enabled": true } }),
             ),
         ] {
+            let is_typed = action["type"] == "writeStdin";
             let p = refused(action);
+            let step = Step {
+                changes: Some(&changes),
+                sent: Some(if is_typed { &running } else { &arguments }),
+            };
             let Some(HarnessEvent::HeldBack {
                 title: said,
                 detail,
@@ -328,15 +360,28 @@ mod tests {
             };
             assert_eq!(said, title);
             assert_eq!(detail["input"], input, "{title}");
+            // Codex's word for a yes to these names no more than that.
+            let covers = detail.get("covers").and_then(Value::as_str);
+            let expected = match title {
+                "Edit: /etc/hosts" => Some("any change to these files"),
+                "MCP: mail · send" => Some("this tool, whatever is sent to it"),
+                _ => None,
+            };
+            assert_eq!(covers, expected, "{title}");
         }
     }
 
     /// Codex-cli 0.180.0 took each of these and says no to any other spelling.
     #[test]
     fn what_codex_spells_differently_goes_back_its_way() {
+        let running = json!("python3");
+        let step = Step {
+            changes: None,
+            sent: Some(&running),
+        };
         let back = |action| {
             let Some(HarnessEvent::HeldBack { approval, .. }) =
-                held(&refused(action), &NOTHING, "main")
+                held(&refused(action), &step, "main")
             else {
                 panic!("not shown");
             };
@@ -379,6 +424,10 @@ mod tests {
             json!({ "type": "command", "command": " " }),
             json!({ "type": "command", "command": "x".repeat(MAX_REVIEW) }),
             json!({ "type": "execve", "program": "/bin/rm", "argv": ["rm", 1] }),
+            json!({ "type": "execve", "program": "/bin/rm", "argv": [] }),
+            json!({ "type": "execve", "program": "/bin/rm" }),
+            json!({ "type": "writeStdin", "approvalId": "a", "processId": "1",
+                    "stdin": "yes\n", "cwd": "/repo" }),
             json!({ "type": "applyPatch", "files": ["/etc/hosts"] }),
             json!({ "type": "mcpToolCall", "server": "mail", "toolName": "send" }),
             json!({ "type": "requestPermissions" }),
@@ -389,5 +438,25 @@ mod tests {
                 "{action}"
             );
         }
+    }
+
+    #[test]
+    fn a_change_is_offered_only_with_all_of_it_shown() {
+        let change = |path: &str, diff: &str| json!({ "path": path, "kind": { "type": "update" }, "diff": diff });
+        let is_offered = |files: Value, changes: &[Value]| {
+            let step = Step {
+                changes: Some(changes),
+                sent: None,
+            };
+            let action = json!({ "type": "applyPatch", "cwd": "/repo", "files": files });
+            held(&refused(action), &step, "main").is_some()
+        };
+        let (a, b) = (change("/repo/a", "+x"), change("/repo/b", "+y"));
+        let both = json!(["/repo/a", "/repo/b"]);
+        assert!(is_offered(both.clone(), &[a.clone(), b]));
+        assert!(!is_offered(both, std::slice::from_ref(&a)));
+        assert!(!is_offered(json!([]), &[a]));
+        let long = change("/repo/a", &"+x\n".repeat(10_000));
+        assert!(!is_offered(json!(["/repo/a"]), &[long]));
     }
 }
