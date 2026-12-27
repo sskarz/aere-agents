@@ -66,13 +66,18 @@ pub(crate) fn listen(ports: &[u16]) -> io::Result<TcpListener> {
     Err(problem)
 }
 
-/// A Mac gives out a port for IPv6 that another program has for IPv4, and that one would get the calls.
+/// A Mac and Windows give out a port for IPv6 that another program has for IPv4, and that one would get the calls.
 fn is_taken(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    if cfg!(windows) {
+        // It is given back at once. A call to a free port takes Windows seconds to turn down.
+        return std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err();
+    }
     let there = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let wait = Duration::from_millis(200);
-    cfg!(target_os = "macos")
-        && port != 0
-        && std::net::TcpStream::connect_timeout(&there, wait).is_ok()
+    cfg!(target_os = "macos") && std::net::TcpStream::connect_timeout(&there, wait).is_ok()
 }
 
 fn bind(address: SocketAddr) -> io::Result<TcpListener> {
