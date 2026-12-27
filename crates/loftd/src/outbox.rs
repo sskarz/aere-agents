@@ -26,6 +26,10 @@ const SHORT: usize = 1024;
 /// A write that gets no byte further for this long: the client isn't
 /// reading.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most that is written at once. A Windows pipe takes any write whole and
+/// then says nothing until all of it was read: in pieces, a slow reader is
+/// seen to read, and a message counts as waiting for as long as it does.
+pub(crate) const PIECE: usize = 64 * 1024;
 
 /// The client is gone.
 #[derive(Debug)]
@@ -278,7 +282,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Stalled<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let write = Pin::new(&mut self.inner).poll_write(cx, buf);
+        let piece = &buf[..buf.len().min(PIECE)];
+        let write = Pin::new(&mut self.inner).poll_write(cx, piece);
         self.watch(cx, write)
     }
 
@@ -420,6 +425,17 @@ mod tests {
         let (sent, ()) = tokio::join!(sent, read);
         sent.unwrap();
         assert!(ours.since.is_none());
+    }
+
+    /// Whatever would take a write whole, like a Windows pipe, gets it in
+    /// pieces.
+    #[tokio::test]
+    async fn a_large_message_is_written_in_pieces() {
+        let (mut client, ours) = tokio::io::duplex(3 * PIECE);
+        let mut ours = Stalled::new(ours, HUNG);
+        let sent = ours.write(&[0; 2 * PIECE]).await.unwrap();
+        assert_eq!(sent, PIECE);
+        client.read_exact(&mut vec![0; PIECE]).await.unwrap();
     }
 
     /// Only a hung test waits for it.

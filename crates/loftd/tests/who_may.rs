@@ -507,8 +507,9 @@ async fn an_agent_that_reads_nothing_holds_up_nobody() {
         let ping = say(json!({ "type": "request", "id": asked, "body": { "op": "ping" } }));
         // Only one that isn't heard any more takes this long.
         match tokio::time::timeout(Duration::from_secs(2), deaf.send(ping)).await {
-            Ok(sent) => sent.unwrap(),
-            Err(_) => break,
+            Ok(Ok(())) => {}
+            // On a busy computer it may be hung up on before that.
+            Ok(Err(_)) | Err(_) => break,
         }
         asked += 1;
         assert!(asked < 1_000_000, "it is still heard");
@@ -522,7 +523,14 @@ async fn an_agent_that_reads_nothing_holds_up_nobody() {
         Ok(answer) => assert_eq!(answer, Response::Pong),
         Err(full) => assert_eq!(full.code, ErrorCode::Conflict),
     }
-    drop(deaf);
+    // In the end it is hung up on, though it never says that it left.
+    let hung_up = async {
+        let ping = json!({ "type": "request", "id": asked, "body": { "op": "ping" } });
+        while deaf.send(say(ping.clone())).await.is_ok() {}
+    };
+    tokio::time::timeout(3 * HUNG, hung_up)
+        .await
+        .expect("it is still connected");
     env.daemon.shutdown().await;
 }
 

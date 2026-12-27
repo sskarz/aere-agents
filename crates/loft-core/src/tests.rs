@@ -6394,13 +6394,23 @@ const NOTHING_HAPPENS: Duration = Duration::from_millis(50);
 
 #[tokio::test]
 async fn an_agent_with_nothing_to_do_is_ended_and_comes_back_with_the_next_message() {
-    let mut p = Played::new(SOON, |_| {}).await;
+    let mut p = Played::new(SOON, |o| {
+        o.mcp_bridge = Some(crate::McpBridge {
+            exe: "/nonexistent/agentloftd".into(),
+            home: "/nonexistent".into(),
+        });
+    })
+    .await;
     p.send("first").await;
     let mut first = p.session().await;
+    let key = first.cfg.env[crate::SESSION_PASS_ENV].clone();
+    assert!(p.core.agent_with_key(&key).is_some());
     assert_eq!(first.cfg.resume, None);
     first.ready("S");
     assert_eq!(first.turn(vec![]).await.text, "first");
     first.is_ended().await;
+    // What it left running can do nothing more in its name.
+    assert!(p.core.agent_with_key(&key).is_none());
     drop(first);
     assert_eq!(p.now().status, ThreadStatus::Idle);
 

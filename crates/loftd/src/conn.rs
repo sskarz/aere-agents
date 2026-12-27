@@ -9,9 +9,9 @@
 //! to `Core::handle_agent`. Without a good one nothing else is read.
 
 use crate::inbox::{self, Inbox};
-use crate::outbox::{Outbox, Queue, Stalled, WRITE_TIMEOUT};
+use crate::outbox::{Outbox, PIECE, Queue, Stalled, WRITE_TIMEOUT};
 use bytes::Bytes;
-use futures::{SinkExt as _, Stream, StreamExt as _};
+use futures::{Stream, StreamExt as _};
 use loft_client::key::MAX_KEY_FRAME_LEN;
 use loft_client::local::ServerStream;
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
@@ -22,12 +22,12 @@ use loft_protocol::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, broadcast, watch};
-use tokio_util::codec::{FramedWrite, LengthDelimitedCodec};
 
 /// What every connection needs from the daemon.
 #[derive(Clone)]
@@ -131,19 +131,28 @@ fn outbox_of(agent: Option<&AgentPass>) -> (Outbox, Queue) {
 }
 
 /// Write what waits until there is no more, or it can't be written.
-async fn write_all(mut waiting: Queue, to: impl AsyncWrite + Unpin) {
-    let codec = LengthDelimitedCodec::builder()
-        .max_frame_length(MAX_FRAME_LEN)
-        .new_codec();
-    let mut to = FramedWrite::new(to, codec);
-    while let Some(mut msg) = waiting.next().await {
-        let bytes = Bytes::from(std::mem::take(&mut msg.bytes));
+async fn write_all(mut waiting: Queue, mut to: impl AsyncWrite + Unpin) {
+    while let Some(msg) = waiting.next().await {
         // `msg` keeps its place in the queue until this is written.
-        if let Err(err) = to.send(bytes).await {
+        if let Err(err) = write_message(&msg.bytes, &mut to).await {
             tracing::warn!(%err, "couldn't write to a client; closing its connection");
             return;
         }
     }
+}
+
+/// A length of four bytes, then `message`.
+async fn write_message(message: &[u8], to: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+    let length = u32::try_from(message.len()).map_err(io::Error::other)?;
+    let length = length.to_be_bytes();
+    if message.len() < PIECE {
+        // Most are short: one write, not two.
+        to.write_all(&[&length[..], message].concat()).await?;
+    } else {
+        to.write_all(&length).await?;
+        to.write_all(message).await?;
+    }
+    to.flush().await
 }
 
 /// Whose key this first message shows. Nothing of it is logged.
@@ -163,10 +172,8 @@ async fn refuse(mut stream: Stalled<ServerStream>, why: &str) {
     let Ok(no) = serde_json::to_vec(&no) else {
         return;
     };
-    let message = [&(no.len() as u32).to_be_bytes()[..], &no].concat();
     let _ = tokio::time::timeout(KEY_TIME, async {
-        stream.write_all(&message).await?;
-        stream.flush().await?;
+        write_message(&no, &mut stream).await?;
         // Until it hangs up: on Windows what it hasn't read yet goes with
         // our end of the pipe.
         tokio::io::copy(&mut stream, &mut tokio::io::sink()).await
