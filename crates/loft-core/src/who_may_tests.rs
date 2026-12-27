@@ -219,6 +219,7 @@ impl Fixture {
                 thread_id: self.me.id.clone(),
                 mode: Some(mode),
                 id: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -677,6 +678,7 @@ async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
             thread_id: me.id.clone(),
             mode: (decision == DecisionKind::Deny).then_some(PermissionMode::Auto),
             id: None,
+            agent: None,
         };
         f.core.handle(unset).await.unwrap();
         let mut req = spawn(&me);
@@ -760,6 +762,7 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
                     thread_id: after.id.clone(),
                     mode,
                     id: id.map(str::to_owned),
+                    agent: None,
                 })
                 .await
                 .unwrap();
@@ -781,6 +784,7 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
                     thread_id: after.id.clone(),
                     mode,
                     id: id.map(str::to_owned),
+                    agent: None,
                 })
                 .await
                 .unwrap();
@@ -909,6 +913,7 @@ async fn another_agent_is_told_its_mode() {
         thread_id: f.me.id.clone(),
         mode: None,
         id: None,
+        agent: None,
     };
     f.core.handle(unset).await.unwrap();
     let same = thread_in(f.core.handle_agent(spawn(&f.me), &agent).await);

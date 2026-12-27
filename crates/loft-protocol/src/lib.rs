@@ -326,6 +326,10 @@ pub enum Request {
         mode: Option<PermissionMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
+        /// Whose mode was picked. Refused if the thread has another agent by
+        /// then: that one may do more in a mode of the same name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<HarnessId>,
     },
     /// Switch the model (`None` = the harness default). Applies from the
     /// next turn (Claude switches live).

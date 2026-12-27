@@ -62,7 +62,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | |
 | `set_effort` | |
-| `set_permission_mode` | A phone: only modes known to ask, or as the agent is by itself where new chats begin so. A new chat of a phone asks first where the default is full access |
+| `set_permission_mode` | It says whose mode was picked, and is refused if the thread has another agent by then. A phone: only modes of Claude Code and Codex known to ask, or as the agent is by itself where new chats begin so. A new chat of a phone asks first where the default is full access |
 | `set_thread_workspace` | For a new chat |
 | `rename_thread` | |
 | `archive_thread` | |

@@ -934,6 +934,7 @@ impl Picked {
                 thread_id: id(),
                 mode,
                 id: name,
+                agent: Some(if another { harness } else { &new.harness }.clone()),
             });
         }
         out
@@ -3784,6 +3785,7 @@ impl AppStore {
         thread_id: ThreadId,
         mode: Option<loft_protocol::PermissionMode>,
         id: Option<String>,
+        agent: HarnessId,
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.mode = Some((mode, id.clone())));
@@ -3791,6 +3793,7 @@ impl AppStore {
             thread_id: thread_id.clone(),
             mode,
             id,
+            agent: Some(agent),
         };
         self.choose(thread_id, set, cx);
     }

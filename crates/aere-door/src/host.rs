@@ -1697,7 +1697,10 @@ impl Host {
                     return Begun::no(GONE);
                 };
                 let offered = match self.agents.get(thread.harness.as_str()) {
-                    Some(agent) => agent.options(Some(thread), engine.usual_mode(&thread.harness)),
+                    Some(agent) => {
+                        let usual = engine.usual_mode(&thread.harness);
+                        agent.options(&thread.harness, Some(thread), usual)
+                    }
                     None => Vec::new(),
                 };
                 let offers = |one: &&aere_wire::PickOption| one.id == option;
@@ -1711,7 +1714,7 @@ impl Host {
                     return Begun::no(ONLY_ON_THE_HOST);
                 }
                 let failed = format!("{} couldn\u{2019}t be changed right now.", offered.name);
-                match agents::set(&thread.id, &option, &value) {
+                match agents::set(thread, &option, &value) {
                     Some(request) => Begun::job(async move {
                         let took = engine.ask(request).await;
                         took.err().map(|_| failed)

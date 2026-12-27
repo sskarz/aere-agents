@@ -191,7 +191,7 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
         (agent.models, agent.modes) = offers(&*engine, start.agent.clone()).await;
     }
     let usual = engine.usual_mode(&start.agent);
-    let offered = agent.options(None, usual);
+    let offered = agent.options(&start.agent, None, usual);
     if let Some(problem) = agents::problem(&start.picks, &offered, &start.agent, start.is_phone) {
         return Some(problem);
     }
@@ -236,12 +236,12 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
             let is_so = **value == OWN && option.value == OWN;
             !is_so && choices.any(|choice| choice.value == **value)
         });
-        requests.extend(picked.and_then(|value| agents::set(&thread.id, &option.id, value)));
+        requests.extend(picked.and_then(|value| agents::set(&thread, &option.id, value)));
     }
     let never_asks = usual == Some(PermissionMode::FullAccess);
     if start.is_phone && never_asks && !start.picks.contains_key(MODE) {
         let ask_first = agents::level_value(PermissionMode::AskAll);
-        requests.extend(agents::set(&thread.id, MODE, &ask_first));
+        requests.extend(agents::set(&thread, MODE, &ask_first));
     }
     let mut problem = None;
     for request in requests {

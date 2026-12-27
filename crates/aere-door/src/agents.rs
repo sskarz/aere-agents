@@ -9,7 +9,7 @@ use aere_wire::{
 };
 use loft_protocol::{
     HarnessId, HarnessStatus, ModeInfo, ModelInfo, PermissionMode, Request, SlashCommandInfo,
-    Thread, ThreadId, automatic_mode, mode_of, picked_mode,
+    Thread, automatic_mode, mode_of, picked_mode,
 };
 use serde_json::Value;
 
@@ -49,6 +49,7 @@ impl Agent {
     /// `thread`: what stands picked in that chat. `None`: for the next new one. `usual`: what new ones begin with ([`crate::Engine`]).
     pub fn options(
         &self,
+        kind: &HarnessId,
         thread: Option<&Thread>,
         usual: Option<PermissionMode>,
     ) -> Vec<PickOption> {
@@ -85,13 +86,18 @@ impl Agent {
             keep_current(&mut choices, &value);
             options.push(pick(THINKING, "Thinking", value, choices));
         }
-        options.push(self.mode(thread, usual));
+        options.push(self.mode(kind, thread, usual));
         options
     }
 
-    /// What the agent has by itself, and the modes it says it has. A phone gets a chat into those that are known to ask, and into
-    /// what new chats begin with.
-    fn mode(&self, thread: Option<&Thread>, usual: Option<PermissionMode>) -> PickOption {
+    /// What the agent has by itself, and the modes it says it has. A phone gets a chat into those that are known to ask, of an agent
+    /// that was seen to, and into what new chats begin with.
+    fn mode(
+        &self,
+        kind: &HarnessId,
+        thread: Option<&Thread>,
+        usual: Option<PermissionMode>,
+    ) -> PickOption {
         let of_chat = thread
             .and_then(|thread| thread.harness_sessions.get(thread.harness.as_str()))
             .map(|session| &session.modes)
@@ -131,14 +137,15 @@ impl Agent {
                 .take(PickOption::MAX_CHOICES)
                 .map(|mode| OptionChoice {
                     line: mode.description.as_deref().and_then(short),
-                    only_there: (!is_sure_to_ask(mode)).then_some(true),
+                    only_there: (!(kind.is_seen_to_ask() && is_sure_to_ask(mode))).then_some(true),
                     ..choice(&mode_value(mode), &mode.shown_name())
                 }),
         );
         // What it is on is never the one that isn't in the list.
         if !choices.iter().any(|choice| choice.value == value) {
             let level = level.filter(|_| id.is_none());
-            let asks = level.is_some_and(|level| level < PermissionMode::FullAccess);
+            let asks = kind.is_seen_to_ask()
+                && level.is_some_and(|level| level < PermissionMode::FullAccess);
             let name = level.map(level_name).unwrap_or(&value);
             choices.push(OptionChoice {
                 only_there: (!asks).then_some(true),
@@ -167,7 +174,7 @@ impl Agent {
         Options {
             agent: kind.to_string(),
             chat: thread.map(|(_, id)| id),
-            options: self.options(thread.map(|(thread, _)| thread), usual),
+            options: self.options(kind, thread.map(|(thread, _)| thread), usual),
             is_coming: self.is_coming.then_some(true),
         }
     }
@@ -314,8 +321,8 @@ pub(crate) fn problem(
 }
 
 /// `None`: nothing the engine could be told.
-pub(crate) fn set(thread_id: &ThreadId, option: &str, value: &str) -> Option<Request> {
-    let thread_id = thread_id.clone();
+pub(crate) fn set(thread: &Thread, option: &str, value: &str) -> Option<Request> {
+    let thread_id = thread.id.clone();
     let picked = (value != USUAL).then(|| value.to_owned());
     match option {
         MODEL => Some(Request::SetModel {
@@ -337,6 +344,8 @@ pub(crate) fn set(thread_id: &ThreadId, option: &str, value: &str) -> Option<Req
                 thread_id,
                 mode,
                 id,
+                // The one whose modes were looked at.
+                agent: Some(thread.harness.clone()),
             })
         }
         _ => None,
@@ -480,17 +489,23 @@ mod tests {
             mode("plan", Some(ReadOnly), false),
         ];
         let mut thread = crate::tests::fake::thread("t", "p");
-        let shown = |modes: &[ModeInfo], thread: Option<&Thread>, usual| {
+        let shown_of = |kind: &str, modes: &[ModeInfo], thread: Option<&Thread>, usual| {
             let agent = Agent {
                 modes: modes.to_vec(),
                 ..Agent::default()
             };
-            let mode = agent.options(thread, usual).pop().expect("the modes");
+            let mode = agent
+                .options(&HarnessId(kind.into()), thread, usual)
+                .pop()
+                .expect("the modes");
             let choices = mode.choices.iter().map(|choice| {
                 let only = if choice.only_there.is_some() { "!" } else { "" };
                 format!("{only}{}={}", choice.value, choice.name)
             });
             (mode.value, choices.collect::<Vec<_>>().join(" "))
+        };
+        let shown = |modes: &[ModeInfo], thread: Option<&Thread>, usual| {
+            shown_of(HarnessId::CLAUDE, modes, thread, usual)
         };
         let is = |value: &str, choices: &str| (value.to_owned(), choices.to_owned());
         let all = "default=DEFAULT auto=AUTO";
@@ -530,6 +545,21 @@ mod tests {
             (&Vec::new(), Some(Auto), is("aere.own", "aere.own=Default")),
         ] {
             assert_eq!(shown(modes, None, usual), want);
+        }
+        // The same names, but nobody has seen whether these ask.
+        for kind in [HarnessId::ANTIGRAVITY, HarnessId::COPILOT] {
+            let none = "!default=DEFAULT !auto=AUTO";
+            assert_eq!(
+                shown_of(kind, &claude, None, Some(ReadOnly)),
+                is(
+                    "aere.read-only",
+                    &format!("!aere.own=Default {none} !aere.read-only=Plan")
+                )
+            );
+            assert_eq!(
+                shown_of(kind, &claude, None, None),
+                is("aere.own", &format!("aere.own=Default {none}"))
+            );
         }
         // Its list isn't known: going back to what the person's settings for it say may be more than new chats begin with.
         thread.permission_mode = Some(ReadOnly);

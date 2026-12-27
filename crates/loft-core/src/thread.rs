@@ -131,6 +131,8 @@ pub(crate) enum ThreadCmd {
     },
     SetPermissionMode {
         picked: Picked,
+        /// Whose it is, where that matters.
+        agent: Option<HarnessId>,
         reply: Reply,
     },
     SetModel {
@@ -804,7 +806,16 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.respond(request_id, decision, answer, is_elsewhere));
             }
-            ThreadCmd::SetPermissionMode { picked, reply } => {
+            ThreadCmd::SetPermissionMode {
+                picked,
+                agent,
+                reply,
+            } => {
+                // It got another while the first one's list was looked up.
+                if agent.is_some_and(|agent| agent != self.thread.harness) {
+                    let _ = reply.send(Err(another_agent()));
+                    return;
+                }
                 let mode = picked.level;
                 let matches = self.session_matches_harness();
                 let restart = matches
@@ -3100,10 +3111,13 @@ impl ThreadActor {
             HarnessEvent::InMode { asked, now } => {
                 // Unless the person picked another since.
                 if self.session_matches_harness() && self.picked().same_as(&asked) {
+                    let full = now.level == Some(PermissionMode::FullAccess);
                     self.set_picked(now);
                     self.save_thread()?;
                     // It may allow less than the picked one.
                     self.core.sites_narrowed(&self.thread.id);
+                    // Nobody was asked about what the session started with.
+                    self.restart_session |= self.files_by_mode && !full;
                 }
             }
             HarnessEvent::OwnMode(id) if !self.session_matches_harness() => drop(id),
@@ -3802,6 +3816,14 @@ pub(crate) fn idle_time(
 }
 
 /// A time given in minutes; `None` for 0.
+/// A mode was picked for one the thread no longer has.
+pub(crate) fn another_agent() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Conflict,
+        "The chat has another agent now. Pick the mode again.",
+    )
+}
+
 fn minutes(n: u64) -> Option<std::time::Duration> {
     // A year at most, so that nothing overflows.
     (n > 0).then(|| std::time::Duration::from_secs(n.min(525_600) * 60))

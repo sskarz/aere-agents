@@ -326,6 +326,7 @@ impl Desk {
             thread_id: self.thread.clone(),
             mode: Some(mode),
             id: None,
+            agent: None,
         })
         .await
         .unwrap();
@@ -688,6 +689,7 @@ async fn the_name_of_a_mode_is_only_for_the_agent_that_has_it() {
         thread_id: d.thread.clone(),
         mode: None,
         id: Some("manual".into()),
+        agent: None,
     };
     d.ask(manual).await.unwrap();
     d.send("one").await;

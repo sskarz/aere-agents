@@ -317,6 +317,7 @@ mod tests {
                 thread_id: thread.id.clone(),
                 mode: mode.into(),
                 id: None,
+                agent: None,
             };
             self.core.handle(set).await.unwrap();
         }
@@ -705,6 +706,7 @@ mod tests {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::AskAll),
             id: None,
+            agent: None,
         };
         let answer = bench.core.handle(ask_all).await;
         let (now, _, _, _) = thread_snapshot(&bench.core, &thread.id);

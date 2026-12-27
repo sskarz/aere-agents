@@ -106,12 +106,19 @@ fn percent(p: f64) -> u8 {
 }
 
 impl Core {
+    /// How much `to` may do where it goes on for `thread`'s agent, in the same
+    /// thread or a fork.
+    pub(crate) fn level_there(&self, thread: &Thread, to: &HarnessId) -> PermissionMode {
+        let own = thread_level(self.defaults_for(thread, to).1);
+        mode_there(thread_level(thread.permission_mode), own)
+    }
+
     /// Whether `harness` surely keeps to `mode`: it offers one that allows no
     /// more, and is one of the two that were seen to ask then. Of the others'
     /// modes only the names are known.
     fn keeps_to(&self, harness: &HarnessId, mode: PermissionMode) -> bool {
-        let seen = matches!(harness.as_str(), HarnessId::CLAUDE | HarnessId::CODEX);
-        mode == PermissionMode::FullAccess || seen && fitting(&self.modes(harness), mode).is_some()
+        mode == PermissionMode::FullAccess
+            || harness.is_seen_to_ask() && fitting(&self.modes(harness), mode).is_some()
     }
 
     /// Whether another agent than `thread`'s was cut off in its last turn. A
@@ -548,9 +555,8 @@ impl ThreadActor {
     /// other agent's means nothing to this one, whose own is looked up when it
     /// starts, among those it then says it has.
     fn mode_there(&self, to: &HarnessId) -> Picked {
-        let own = thread_level(self.core.defaults_for(&self.thread, to).1);
         Picked {
-            level: Some(mode_there(thread_level(self.thread.permission_mode), own)),
+            level: Some(self.core.level_there(&self.thread, to)),
             ..Default::default()
         }
     }

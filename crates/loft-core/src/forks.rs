@@ -356,13 +356,14 @@ impl Core {
             self.fork_workspace(&parent, &id, start).await?
         };
         let now = now_ms();
-        // Another agent goes on in its own mode for the same level, or in its
-        // automatic one if nobody picked any.
-        let (permission_mode, mode_open) = if same || !parent.mode_open {
-            (parent.permission_mode, parent.mode_open)
+        // The model and the mode are of the parent's agent now, which needn't
+        // be the one of the turn it forks from. Another one gets no more than
+        // that has, as when it goes on in the same thread.
+        let same = harness == parent.harness;
+        let permission_mode = if same {
+            parent.permission_mode
         } else {
-            let default = crate::thread_defaults(&self.config(), &harness).1;
-            (default, crate::mode_open(default))
+            Some(self.level_there(&parent, &harness))
         };
         let thread = Thread {
             id,
@@ -373,7 +374,7 @@ impl Core {
             model: same.then(|| parent.model.clone()).flatten(),
             permission_mode,
             mode_id: same.then(|| parent.mode_id.clone()).flatten(),
-            mode_open,
+            mode_open: same && parent.mode_open,
             mode_unsure: same && parent.mode_unsure,
             effort: same.then(|| parent.effort.clone()).flatten(),
             native_session_id: None,

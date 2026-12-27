@@ -1116,11 +1116,20 @@ impl Core {
     }
 
     /// The mode `id` of a thread's agent, with how much it lets it do by the
-    /// list the agent gives. Refused if the agent has no such mode.
-    async fn mode_by_id(&self, thread: &ThreadId, id: &str) -> CoreResult<modes::Picked> {
+    /// list the agent gives, and which agent that is. Refused if it has no
+    /// such mode, or isn't the one it was picked for.
+    async fn mode_by_id(
+        &self,
+        thread: &ThreadId,
+        id: &str,
+        picked_for: Option<&HarnessId>,
+    ) -> CoreResult<(modes::Picked, HarnessId)> {
         let thread = self
             .with_store(|s| s.thread(thread))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
+        if picked_for.is_some_and(|agent| *agent != thread.harness) {
+            return Err(thread::another_agent());
+        }
         if self.modes(&thread.harness).is_empty() {
             // After a restart nothing has asked the agent yet.
             self.list_models(&thread.harness, false).await?;
@@ -1131,7 +1140,7 @@ impl Core {
                 "the agent has no such mode (any more)",
             )
         })?;
-        Ok(modes::Picked::by_id(&mode))
+        Ok((modes::Picked::by_id(&mode), thread.harness))
     }
 
     /// Slash commands a live session reported for `(harness, cwd)`.
@@ -2061,18 +2070,28 @@ impl Core {
                 thread_id,
                 mode,
                 id,
+                agent,
             } => {
                 // How much one of the agent's own modes allows is what the
                 // agent's list says, never the caller.
-                let picked = match &id {
-                    Some(id) => self.mode_by_id(&thread_id, id).await?,
-                    None => modes::Picked {
-                        level: mode,
-                        ..Default::default()
-                    },
+                let (picked, agent) = match &id {
+                    Some(id) => {
+                        let by_id = self.mode_by_id(&thread_id, id, agent.as_ref());
+                        let (picked, agent) = by_id.await?;
+                        (picked, Some(agent))
+                    }
+                    None => {
+                        let level = mode;
+                        let picked = modes::Picked {
+                            level,
+                            ..Default::default()
+                        };
+                        (picked, agent)
+                    }
                 };
                 self.thread_call(&thread_id, |reply| ThreadCmd::SetPermissionMode {
                     picked,
+                    agent,
                     reply,
                 })
                 .await

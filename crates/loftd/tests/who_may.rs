@@ -286,6 +286,7 @@ async fn an_agent_cannot_answer_for_the_person() {
         thread_id: thread.id.clone(),
         mode: Some(PermissionMode::FullAccess),
         id: None,
+        agent: None,
     };
     assert!(forbidden(&ask(&agent, more).await));
     let setting = Request::ChangeSetting {

@@ -660,6 +660,7 @@ impl ModelPicker {
             }
             let tip = SharedString::from(tip);
             let (level, id) = (mode.level.filter(|_| !mode.at_least), mode.id.clone());
+            let agent = snap.harness.clone();
             strip = strip.child(
                 div()
                     .id(("picker-mode", ix))
@@ -695,9 +696,10 @@ impl ModelPicker {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let t = this.thread_id.clone();
-                        let id = id.clone();
-                        this.store
-                            .update(cx, |s, cx| s.set_permission_mode(t, level, id, cx));
+                        let (id, agent) = (id.clone(), agent.clone());
+                        this.store.update(cx, |s, cx| {
+                            s.set_permission_mode(t, level, id, agent, cx);
+                        });
                     })),
             );
         }

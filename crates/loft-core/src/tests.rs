@@ -483,6 +483,7 @@ async fn approving_a_plan_leaves_read_only_mode() {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::ReadOnly),
             id: None,
+            agent: None,
         })
         .await
         .unwrap();
@@ -1972,6 +1973,7 @@ async fn spawned_threads_inherit_settings_and_report_back() {
             thread_id: parent.id.clone(),
             mode: Some(loft_protocol::PermissionMode::AcceptEdits),
             id: None,
+            agent: None,
         })
         .await
         .unwrap();
@@ -3520,6 +3522,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
             thread_id: thread.id.clone(),
             mode: Some(mode),
             id: None,
+            agent: None,
         })
     };
     set_mode(PermissionMode::ReadOnly).await.unwrap();
@@ -3601,6 +3604,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
         thread_id: child.id.clone(),
         mode: Some(PermissionMode::Auto),
         id: None,
+        agent: None,
     })
     .await
     .unwrap();
@@ -3623,6 +3627,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
         thread_id: thread.id.clone(),
         mode: None,
         id: None,
+        agent: None,
     })
     .await
     .unwrap();
@@ -3688,6 +3693,7 @@ async fn agents_read_only_threads_in_their_scope() {
         thread_id: me.id.clone(),
         mode: Some(PermissionMode::Auto),
         id: None,
+        agent: None,
     })
     .await
     .unwrap();
@@ -3797,6 +3803,7 @@ async fn agents_read_only_threads_in_their_scope() {
         thread_id: me.id.clone(),
         mode: Some(PermissionMode::FullAccess),
         id: None,
+        agent: None,
     })
     .await
     .unwrap();
@@ -4024,6 +4031,7 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::FullAccess),
             id: None,
+            agent: None,
         })
         .await
         .unwrap();
@@ -4241,6 +4249,7 @@ async fn a_secret_request_delivers_out_of_band_without_leaking() {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::FullAccess),
             id: None,
+            agent: None,
         })
         .await
         .unwrap();
@@ -4505,6 +4514,7 @@ async fn only_full_access_opens_any_local_file() {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::FullAccess),
             id: None,
+            agent: None,
         })
         .await
         .unwrap();
@@ -6424,6 +6434,16 @@ impl Harness for PlayedHarness {
         }
     }
 
+    fn project_files(
+        &self,
+        cwd: &std::path::Path,
+        _env: &HashMap<String, String>,
+    ) -> Vec<loft_harness::brought::Brought> {
+        let mut finder = loft_harness::brought::Finder::new(cwd);
+        finder.settings(&cwd.join("agent.json"), &[], &["servers"]);
+        finder.found()
+    }
+
     fn open_session(
         &self,
         cfg: loft_harness::SessionConfig,
@@ -7153,6 +7173,7 @@ async fn an_agent_hears_that_its_mode_was_taken_back() {
             thread_id: p.thread.id.clone(),
             mode,
             id: None,
+            agent: None,
         };
         p.core.handle(set).await.unwrap();
         p.send("go").await;
@@ -7172,6 +7193,7 @@ async fn an_agent_hears_that_its_mode_was_taken_back() {
         thread_id: p.thread.id.clone(),
         mode: None,
         id: None,
+        agent: None,
     };
     p.core.handle(taken_back.clone()).await.unwrap();
     p.run_with(HarnessId::CODEX).await;
@@ -7211,6 +7233,7 @@ async fn pick(p: &Played, mode: Option<PermissionMode>, id: Option<&str>) -> Cor
             thread_id: p.thread.id.clone(),
             mode,
             id: id.map(str::to_owned),
+            agent: None,
         })
         .await
 }
@@ -7295,6 +7318,186 @@ async fn an_agents_own_mode_is_picked_by_its_name() {
     assert_eq!(now(&p), (Some(PermissionMode::Auto), None));
 }
 
+/// `PlayedHarness`, but its list of modes takes until the test says so.
+struct ListsLate {
+    played: PlayedHarness,
+    begun: Arc<tokio::sync::Notify>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Harness for ListsLate {
+    fn id(&self) -> HarnessId {
+        self.played.id()
+    }
+
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        self.played.capabilities()
+    }
+
+    fn open_session(
+        &self,
+        cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        self.played.open_session(cfg)
+    }
+
+    fn list_models(
+        &self,
+        env: &HashMap<String, String>,
+        binary: Option<PathBuf>,
+    ) -> anyhow::Result<loft_harness::Offered> {
+        self.begun.notify_one();
+        self.go.lock().unwrap().recv()?;
+        self.played.list_models(env, binary)
+    }
+}
+
+/// A mode is the agent's that it was picked for. The thread may get another
+/// one before the pick arrives, or while the first one's list is looked up.
+#[tokio::test]
+async fn a_mode_never_lands_on_another_agent() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    let refused = |answer: CoreResult<Response>| {
+        assert_eq!(answer.unwrap_err().code, ErrorCode::Conflict);
+    };
+    let is = |p: &Played| (p.now().permission_mode, p.now().mode_id);
+    let asks = (Some(PermissionMode::AskAll), None);
+    pick(&p, asks.0, None).await.unwrap();
+    p.run_with(HarnessId::CLAUDE).await;
+    for (mode, id) in [
+        (None, Some("auto")),
+        (Some(PermissionMode::Auto), None),
+        (None, None),
+    ] {
+        let late = Request::SetPermissionMode {
+            thread_id: p.thread.id.clone(),
+            mode,
+            id: id.map(str::to_owned),
+            agent: Some(HarnessId(HarnessId::CODEX.into())),
+        };
+        refused(p.core.handle(late).await);
+        assert_eq!(is(&p), asks);
+    }
+
+    // Also where the one who picks doesn't say whose it is.
+    p.run_with(HarnessId::CODEX).await;
+    let begun = Arc::new(tokio::sync::Notify::new());
+    let (lists, go) = std::sync::mpsc::channel();
+    p.core.shutdown().await;
+    p.core = Core::new(
+        Store::open(&p._dir.path().join("db.sqlite")).unwrap(),
+        vec![
+            Arc::new(ListsLate {
+                played: PlayedHarness(HarnessId::CODEX, p.played.clone()),
+                begun: begun.clone(),
+                go: std::sync::Mutex::new(go),
+            }),
+            Arc::new(PlayedHarness(HarnessId::CLAUDE, p.played.clone())),
+        ],
+        CoreOptions {
+            config: p.config.clone(),
+            ..Default::default()
+        },
+    );
+    let (picked, ()) = tokio::join!(pick(&p, None, Some("auto")), async {
+        begun.notified().await;
+        p.run_with(HarnessId::CLAUDE).await;
+        lists.send(()).unwrap();
+    });
+    refused(picked);
+    assert_eq!(is(&p), asks);
+}
+
+/// Whatever new threads of the other agent may do.
+#[tokio::test]
+async fn a_fork_to_another_agent_may_do_no_more_than_its_thread() {
+    use PermissionMode::*;
+    let full = |opts: &mut CoreOptions| {
+        for agent in [
+            &mut opts.config.harness.claude,
+            &mut opts.config.harness.codex,
+        ] {
+            agent.default_permission_mode = "full-access".into();
+        }
+    };
+    let mut p = Played::new(NEVER, full).await;
+    p.send("go").await;
+    p.session().await.turn(vec![]).await;
+    p.until(turn_done).await;
+    let fork = async |p: &Played, harness: &str| {
+        let fork = Request::ForkThread {
+            thread_id: p.thread.id.clone(),
+            harness: Some(HarnessId(harness.into())),
+            share_workspace: true,
+            at_turn: None,
+        };
+        let Response::Forked { thread, .. } = p.core.handle(fork).await.unwrap() else {
+            panic!()
+        };
+        (thread.permission_mode, thread.mode_id, thread.mode_open)
+    };
+    for level in [ReadOnly, AskAll, Auto, FullAccess] {
+        pick(&p, Some(level), None).await.unwrap();
+        let there = fork(&p, HarnessId::CLAUDE).await;
+        assert_eq!(there, (Some(level), None, false));
+    }
+    // Left to itself, by settings that nobody here has read.
+    pick(&p, None, None).await.unwrap();
+    let there = fork(&p, HarnessId::CLAUDE).await;
+    assert_eq!(there, (Some(AskAll), None, false));
+
+    // The turn it forks from is the first agent's, but what is picked now is
+    // the second one's.
+    p.run_with(HarnessId::CLAUDE).await;
+    pick(&p, None, Some("auto")).await.unwrap();
+    let there = fork(&p, HarnessId::CODEX).await;
+    assert_eq!(there, (Some(Auto), None, false));
+    let there = fork(&p, HarnessId::CLAUDE).await;
+    assert_eq!(there, (Some(Auto), Some("auto".into()), false));
+}
+
+/// Full access let the project's files in unasked. An agent that says it
+/// works in less starts again, and the person is asked.
+#[tokio::test]
+async fn an_agent_that_leaves_full_access_starts_again_without_the_projects_files() {
+    use loft_harness::{HarnessEvent, brought::ProjectFiles, modes::Picked};
+    let mut p = Played::new(NEVER, |_| {}).await;
+    let file = r#"{"servers": {"db": {"command": "serve"}}}"#;
+    std::fs::write(std::path::Path::new(&p.thread.cwd).join("agent.json"), file).unwrap();
+    let full = Some(PermissionMode::FullAccess);
+    pick(&p, full, None).await.unwrap();
+    p.send("go").await;
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.project_files, ProjectFiles::Allowed);
+    let says = |asked: &Picked, level, id: &str| {
+        let now = Picked {
+            level,
+            id: Some(id.into()),
+            ..Default::default()
+        };
+        let asked = asked.clone();
+        (now.clone(), HarnessEvent::InMode { asked, now })
+    };
+    let asked = Picked {
+        level: full,
+        ..Default::default()
+    };
+    // By another name it is still that.
+    let (now, still) = says(&asked, full, "yolo");
+    s.turn(vec![still]).await;
+    p.until(turn_done).await;
+    p.send("more").await;
+    let (_, less) = says(&now, Some(PermissionMode::Auto), "auto");
+    s.turn(vec![less]).await;
+    s.is_ended().await;
+    drop(s);
+    assert_eq!(p.now().permission_mode, Some(PermissionMode::Auto));
+    p.send("and more").await;
+    p.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+        .await;
+    assert!(p.sessions.try_recv().is_err(), "started before the answer");
+}
+
 /// The modes a session reports are kept for the picker.
 #[tokio::test]
 async fn a_sessions_modes_are_offered() {
@@ -7377,7 +7580,7 @@ async fn a_thread_shows_the_mode_its_agent_works_in() {
     p.until(turn_done).await;
     assert_eq!(now(&p), own);
 
-    // A fork is in the same one; with another agent in that one's own.
+    // A fork is in the same one; with another agent in one that allows as much.
     let mut forks = Vec::new();
     for harness in [HarnessId::CODEX, HarnessId::CLAUDE] {
         let fork = Request::ForkThread {
@@ -7392,7 +7595,8 @@ async fn a_thread_shows_the_mode_its_agent_works_in() {
         let (level, id) = (thread.permission_mode, thread.mode_id.as_deref());
         forks.push(picked(level, id, thread.mode_open));
     }
-    assert_eq!(forks, [own, picked(auto, None, true)]);
+    let as_much = picked(Some(PermissionMode::AskAll), None, false);
+    assert_eq!(forks, [own, as_much]);
 
     // What was said of the mode before the pick doesn't undo it.
     pick(&p, None, Some("mine")).await.unwrap();
@@ -7593,6 +7797,7 @@ async fn a_mode_of_unknown_reach_counts_as_the_most() {
                 thread_id: thread.clone(),
                 mode: None,
                 id: Some(id.into()),
+                agent: None,
             };
             p.core.handle(set).await.unwrap();
         }
@@ -7929,6 +8134,7 @@ async fn an_answer_closes_only_its_own_question() {
             thread_id: thread.id.clone(),
             mode: Some(loft_protocol::PermissionMode::FullAccess),
             id: None,
+            agent: None,
         })
         .await
         .unwrap();
