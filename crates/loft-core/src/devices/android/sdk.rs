@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Where the Android SDK and its virtual devices are, read from files only:
 //! the SDK folder (`ANDROID_HOME`, else the platform's default), the AVDs'
 //! `.ini` files, and the "discovery" files a running emulator writes about
@@ -134,7 +135,7 @@ impl Sdk {
                 else {
                     continue;
                 };
-                if let Ok(text) = std::fs::read_to_string(&file)
+                if let Some(text) = description(&file)
                     && let Some(running) = Running::parse(pid, &text)
                 {
                     found.push(running);
@@ -178,11 +179,27 @@ fn running_dirs(env: &HashMap<String, String>, home: &Path) -> Vec<PathBuf> {
         if let Some(xdg) = var(env, "XDG_RUNTIME_DIR") {
             dirs.push(Path::new(xdg).join("avd/running"));
         }
+        // Anyone can make this one: it counts only if it is ours.
         let user = var(env, "USER").unwrap_or_default();
-        dirs.push(PathBuf::from(format!("/tmp/android-{user}/avd/running")));
+        let shared = PathBuf::from(format!("/tmp/android-{user}"));
+        if !user.contains('/') && loft_config::is_own_dir(&shared) {
+            dirs.push(shared.join("avd/running"));
+        }
     }
     dirs.dedup();
     dirs
+}
+
+/// What a running emulator wrote about itself: a short, ordinary file.
+fn description(file: &Path) -> Option<String> {
+    use std::io::Read as _;
+    if !std::fs::symlink_metadata(file).ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    let file = std::fs::File::open(file).ok()?;
+    file.take(64 << 10).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 /// `key=value` lines; later keys win, comments and blanks skipped.
@@ -477,6 +494,30 @@ mod tests {
         .unwrap();
         assert_eq!(studio.token, None);
         assert!(Running::parse(2, "port.serial=5554\n").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_short_ordinary_files_describe_an_emulator() {
+        let dir = tempfile::tempdir().unwrap();
+        let running = dir.path().join("avd/running");
+        std::fs::create_dir_all(&running).unwrap();
+        let file = |pid: u32| running.join(format!("pid_{pid}.ini"));
+        std::fs::write(file(5), "avd.name=Pixel\n").unwrap();
+        std::os::unix::fs::symlink(file(5), file(6)).unwrap();
+        // One that would never end.
+        std::os::unix::fs::symlink("/dev/zero", file(7)).unwrap();
+        std::fs::create_dir(file(8)).unwrap();
+        std::fs::write(
+            file(9),
+            format!("a=b\n{}avd.name=Far\n", "#\n".repeat(50_000)),
+        )
+        .unwrap();
+        let runtime = dir.path().display().to_string();
+        let mut sdk = Sdk::find(&HashMap::from([("XDG_RUNTIME_DIR".to_owned(), runtime)]));
+        sdk.running_dirs = vec![running];
+        let found: Vec<u32> = sdk.running().iter().map(|r| r.pid).collect();
+        assert_eq!(found, [5]);
     }
 
     #[test]

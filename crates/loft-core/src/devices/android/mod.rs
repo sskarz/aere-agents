@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Android emulators (ADR-0020), through the SDK's own tools: the AVDs are
 //! read from their files, an emulator is started headless with its gRPC
 //! control service on (`-grpc-use-token`), and a running one is driven
@@ -15,7 +16,7 @@ mod input;
 mod sdk;
 mod settings;
 
-use super::{Backend, BoxFut, Picture, Screen};
+use super::{Backend, BoxFut, Picture, Screen, limits};
 use anyhow::{Context as _, anyhow, bail};
 use grpc::Grpc;
 use input::{Finger, ScrollDrag, Turn};
@@ -94,7 +95,8 @@ impl Adb {
     ) -> anyhow::Result<String> {
         let mut cmd = self.command(serial)?;
         cmd.args(args);
-        let out = tokio::time::timeout(timeout, cmd.output())
+        let run = async { limits::output(cmd.spawn()?).await };
+        let out = tokio::time::timeout(timeout, run)
             .await
             .map_err(|_| {
                 anyhow!(
@@ -618,7 +620,9 @@ impl Backend for AndroidBackend {
                         )
                         .await?;
                     let (w, h, turn) = image.dims();
-                    let (w, h) = Turn::from_skin(turn).size(w, h);
+                    let (w, h) = limits::size(w, h)
+                        .map(|(w, h)| Turn::from_skin(turn).size(w, h))
+                        .ok_or_else(|| anyhow!("the emulator didn't say its screen's size"))?;
                     (w, h, avd.as_ref().map_or(0, |a| a.density))
                 }
             };
@@ -1296,11 +1300,8 @@ async fn stream_pictures(
                     .format
                     .as_ref()
                     .and_then(|f| f.folded_display.as_ref())
-                    .filter(|f| f.width > 0 && f.height > 0);
-                *lock(&shared.screen) = match folded {
-                    Some(f) => (f.width, f.height),
-                    None => (shared.width, shared.height),
-                };
+                    .and_then(|f| limits::size(f.width, f.height));
+                *lock(&shared.screen) = folded.unwrap_or((shared.width, shared.height));
             }
             let picture = if width == 0 || height == 0 {
                 // The display is off (the power button): a dark screen of
@@ -1313,7 +1314,9 @@ async fn stream_pictures(
                     width: last.0,
                     height: last.1,
                 }
-            } else if image.image.len() == (width * height * 3) as usize {
+            } else if limits::size(width, height)
+                .is_some_and(|(w, h)| image.image.len() == (w * h * 3) as usize)
+            {
                 last = (width, height);
                 Raw {
                     rgb: image.image,

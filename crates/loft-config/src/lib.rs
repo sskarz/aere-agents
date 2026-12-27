@@ -205,11 +205,27 @@ pub fn write_program(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()>
     written.unwrap_or(Ok(()))
 }
 
+/// Whether `dir` is there, a real folder and this user's.
+#[cfg(unix)]
+pub fn is_own_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid has no preconditions and can't fail.
+    #[allow(unsafe_code)]
+    let me = unsafe { libc::geteuid() };
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == me)
+}
+
+/// Where files have no such owner, their folder's rights count.
+#[cfg(not(unix))]
+pub fn is_own_dir(dir: &Path) -> bool {
+    dir.is_dir()
+}
+
 /// [`private_temp_dir`] for any folder whose parent is safe.
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -219,10 +235,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
         let meta = std::fs::symlink_metadata(dir)?;
-        // SAFETY: geteuid has no preconditions and can't fail.
-        #[allow(unsafe_code)]
-        let me = unsafe { libc::geteuid() };
-        if !meta.is_dir() || meta.uid() != me {
+        if !is_own_dir(dir) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
@@ -231,7 +244,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
                 ),
             ));
         }
-        if meta.mode() & 0o077 != 0 {
+        if meta.permissions().mode() & 0o077 != 0 {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
         Ok(())

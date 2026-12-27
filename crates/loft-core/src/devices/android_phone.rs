@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Physical Android phones (ADR-0020), plugged in with USB debugging on or
 //! paired for wireless debugging, driven through `adb` alone: nothing is
 //! installed on the phone.
@@ -21,9 +22,10 @@ mod touch;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 
-use super::{Backend, BoxFut, Picture, Screen};
+use super::{Backend, BoxFut, Picture, Screen, limits};
 use adb::{About, Adb, Listed};
 use anyhow::{Context as _, anyhow, bail};
+use futures::StreamExt as _;
 use loft_protocol::{
     DeviceApp, DeviceButton, DeviceId, DeviceInfo, DeviceInput, DeviceOrientation, DevicePlatform,
     DeviceSetting, DeviceSettings, DeviceState, DeviceTextSize, TouchPhase, page_modifiers,
@@ -32,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt};
 use tokio::sync::watch;
 use touch::{Fingers, Rotation, SCROLL_SLOT, ScrollDrag, Step};
 
@@ -945,8 +947,8 @@ async fn start_uinput(
         loop {
             if let Ok(Some(status)) = child.try_wait() {
                 let mut err = String::new();
-                if let Some(mut stderr) = child.stderr.take() {
-                    let _ = tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut err).await;
+                if let Some(stderr) = child.stderr.take() {
+                    let _ = stderr.take(8 << 10).read_to_string(&mut err).await;
                 }
                 last = anyhow!("uinput stopped ({status}): {}", err.trim());
                 break;
@@ -1190,8 +1192,9 @@ async fn follow_rotation(adb: Adb, serial: String, rotation: watch::Sender<Rotat
             cmd.args(["shell", SCRIPT]).stderr(Stdio::null());
             let mut child = cmd.spawn()?;
             let out = child.stdout.take().ok_or_else(|| anyhow!("no output"))?;
-            let mut lines = tokio::io::BufReader::new(out).lines();
-            while let Some(line) = lines.next_line().await? {
+            let mut lines = limits::lines(out);
+            while let Some(line) = lines.next().await {
+                let line = line?;
                 if let Some(r) = line
                     .trim()
                     .chars()

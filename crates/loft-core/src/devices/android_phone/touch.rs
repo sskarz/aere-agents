@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Touches for a phone, as a touch screen of our own: Android's `uinput`
 //! shell command (part of the system since Android 11, there for its own
 //! tests) makes a virtual input device from a description and replays the
@@ -10,6 +11,7 @@
 //! to adb's shell by SELinux on production (`user`) builds; `/dev/uinput`
 //! isn't, since the shell is in its group for these commands.
 
+use crate::devices::limits::pixel;
 use serde_json::{Value, json};
 
 // Linux input event types and codes (linux/input-event-codes.h).
@@ -146,10 +148,7 @@ impl Fingers {
     }
 
     fn pixel(&self, nx: f32, ny: f32) -> (i32, i32) {
-        let px = |f: f32, n: u32| {
-            ((f * n as f32).round() as i32).clamp(0, n.saturating_sub(1).max(1) as i32)
-        };
-        (px(nx, self.width), px(ny, self.height))
+        (pixel(nx, self.width), pixel(ny, self.height))
     }
 
     /// One frame of the touch screen: each `(slot, Some(point))` puts that

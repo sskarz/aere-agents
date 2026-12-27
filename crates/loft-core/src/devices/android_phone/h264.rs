@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Cutting `screenrecord`'s H.264 (an Annex B byte stream: NAL units after
 //! `00 00 01` start codes) into what a decoder takes: the parameter sets,
 //! and one access unit (a whole picture's slices) at a time.
@@ -9,6 +10,13 @@
 //! still come in two parts with a pause between, the second part shows it:
 //! [`Splitter::take_broken`] says so, and the caller starts afresh from a
 //! new keyframe.
+
+/// The most one picture takes, in bytes: many times what `screenrecord`
+/// makes at our bit rate.
+const MAX_PICTURE: usize = 8 << 20;
+/// The most slices of a picture, and bytes of a parameter set.
+const MAX_SLICES: usize = 1024;
+const MAX_PARAMS: usize = 64 << 10;
 
 /// What the decoder gets, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,8 +67,9 @@ fn trim_zeros(mut nal: &[u8]) -> &[u8] {
 }
 
 impl Splitter {
-    /// Bytes of the stream; returns the units now complete.
-    pub fn push(&mut self, data: &[u8]) -> Vec<Unit> {
+    /// Bytes of the stream; returns the units now complete. An error once
+    /// more came for one picture than a phone's screen can need.
+    pub fn push(&mut self, data: &[u8]) -> anyhow::Result<Vec<Unit>> {
         let mut out = Vec::new();
         if self.flushed_tail {
             let mut seen = self.buf.clone();
@@ -93,7 +102,18 @@ impl Splitter {
             self.start = self.start.map(|s| s - cut);
             self.scanned -= cut;
         }
-        out
+        let picture: usize = self.au.iter().map(Vec::len).sum();
+        let too_large = self.buf.len() + picture > MAX_PICTURE
+            || self.au.len() > MAX_SLICES
+            || [&self.sps, &self.pps]
+                .into_iter()
+                .flatten()
+                .any(|set| set.len() > MAX_PARAMS);
+        anyhow::ensure!(
+            !too_large,
+            "the phone's video has a picture that is too large"
+        );
+        Ok(out)
     }
 
     /// What is waiting for the flush belongs to a keyframe (large, so
