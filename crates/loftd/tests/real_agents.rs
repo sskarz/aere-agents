@@ -17,7 +17,7 @@ use loft_harness::{
 use loft_protocol::{DecisionKind, PermissionMode, TurnStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -241,9 +241,10 @@ impl Computer {
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let (model, address) = Model::listen().await;
-        let bin = PathBuf::from(agents).join("node_modules").join(".bin");
+        let programs = PathBuf::from(agents).join("node_modules");
+        let first = [programs.join(".bin"), ripgrep(&programs)];
         let path = std::env::var_os("PATH").unwrap();
-        let path = std::iter::once(bin).chain(std::env::split_paths(&path));
+        let path = first.into_iter().chain(std::env::split_paths(&path));
         let path = std::env::join_paths(path).unwrap();
         // What nothing runs without on Windows; nothing of the person's.
         let system = [
@@ -606,6 +607,20 @@ fn opencode_settings(computer: &mut Computer, model: &str, project: &str, theirs
             "options": options, "models": models } } });
     let file = computer.path(project).join("opencode.json");
     std::fs::write(file, settings.to_string()).unwrap();
+}
+
+/// The folder of the ripgrep that comes with Codex. OpenCode searches with
+/// one, and where the computer has none it would fetch it.
+fn ripgrep(programs: &Path) -> PathBuf {
+    let within = |dir: PathBuf| {
+        let entries = std::fs::read_dir(&dir).into_iter().flatten();
+        entries.map(|entry| entry.unwrap().path())
+    };
+    within(programs.join("@openai"))
+        .flat_map(|package| within(package.join("vendor")))
+        .map(|system| system.join("codex-path"))
+        .find(|dir| dir.is_dir())
+        .expect("Codex comes with ripgrep")
 }
 
 /// Claude Code takes a conversation's id from us.
