@@ -76,7 +76,7 @@ smallvec = { version = "1", default-features = false, features = ["const_new", "
 stable_deref_trait = { version = "1" }
 subtle = { version = "2", features = ["const-generics"] }
 thiserror = { version = "2" }
-time = { version = "0.3", default-features = false, features = ["std"] }
+time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing"] }
 tinystr = { version = "0.8", default-features = false, features = ["alloc", "zerovec"] }
 toml_datetime = { version = "1", features = ["serde"] }
 toml_edit = { version = "0.25" }
@@ -153,7 +153,6 @@ rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "
 rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", default-features = false, features = ["serde"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
-time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 ureq = { version = "3", default-features = false, features = ["gzip", "native-tls"] }
@@ -203,7 +202,6 @@ rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "
 rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", default-features = false, features = ["serde"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
-time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["codec", "io"] }
 ureq = { version = "3", default-features = false, features = ["gzip", "native-tls"] }

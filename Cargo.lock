@@ -145,6 +145,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-notes"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "time",
+ "unicode-segmentation",
+ "uuid",
+]
+
+[[package]]
 name = "aere-secure"
 version = "0.0.0"
 dependencies = [

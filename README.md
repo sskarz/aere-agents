@@ -15,6 +15,7 @@ It is being written now, in Rust, on top of [agentloft](https://github.com/agent
 | `crates/aere-inbox` | What a project's coordinator hears about its threads, and when |
 | `crates/aere-wire` | What the background program and the apps say to each other |
 | `crates/aere-secure` | The secured line between two machines: the greeting, the keys and what is written down about them |
+| `crates/aere-notes` | The notes a project's agents and the person share: checked, with Undo, and kept short |
 | `crates/aere-artifacts` | Pages, documents, diagrams and pictures that agents make: kept whole, and shown so that they reach nothing |
 | `crates/aere-tools` | What agents can call: the names, inputs and words of the tools Aere gives them ([more](docs/agent-tools.md)) |
 | `recorded/` | Lines and lists written by today's Swift code, which the tests read and write |

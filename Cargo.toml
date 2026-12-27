@@ -20,6 +20,7 @@ aere-artifacts = { path = "crates/aere-artifacts" }
 aere-tools = { path = "crates/aere-tools" }
 aere-inbox = { path = "crates/aere-inbox" }
 aere-wire = { path = "crates/aere-wire" }
+aere-notes = { path = "crates/aere-notes" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
 loft-store = { path = "crates/loft-store" }
