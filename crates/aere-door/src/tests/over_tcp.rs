@@ -1,7 +1,6 @@
 //! The whole way: a real port, the encrypted line, the greeting and the file with the devices. The phone is played here.
 
 use std::net::Ipv4Addr;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -538,7 +537,7 @@ async fn the_file_with_the_devices_is_the_persons_own_and_nothing_can_be_put_int
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = |path: &Path| {
+        let mode = |path: &std::path::Path| {
             std::fs::metadata(path)
                 .expect("it is there")
                 .permissions()
