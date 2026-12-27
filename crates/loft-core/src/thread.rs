@@ -5,7 +5,8 @@
 
 use crate::{Core, CoreResult, internal};
 use loft_harness::{
-    HandoffContext, HarnessEvent, SessionCommand, SessionConfig, SessionHandle, TurnInput,
+    Brought, HandoffContext, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
+    SessionHandle, TurnInput,
 };
 use loft_protocol::{
     AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
@@ -15,6 +16,7 @@ use loft_protocol::{
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
@@ -236,6 +238,9 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         subagents: HashMap::new(),
         requests: HashMap::new(),
         setup_asked: None,
+        files_asked: None,
+        files_answered: None,
+        files_by_mode: false,
         agent_asked: HashMap::new(),
         secret_asked: HashMap::new(),
         handovers: 0,
@@ -314,6 +319,15 @@ struct ThreadActor {
     /// The project's worktree setup command, asked about before it runs:
     /// the request asking, and the command.
     setup_asked: Option<(RequestId, String)>,
+    /// What the project's own files bring for the agent, asked about before
+    /// it starts: the request asking, and what was found.
+    files_asked: Option<(RequestId, Vec<Brought>)>,
+    /// The person's last answer to that in this thread: for which agent,
+    /// and to what.
+    files_answered: Option<(HarnessId, Vec<Brought>, ProjectFiles)>,
+    /// The session was allowed what the project's files bring only because
+    /// the thread had full access.
+    files_by_mode: bool,
     /// What the agent asked to do through Agentloft's own tools, by the
     /// key its request is filed under in `requests`: who waits for the
     /// answer.
@@ -577,6 +591,10 @@ impl ThreadActor {
                     let _ =
                         self.resolve_request(Self::SETUP_REQUEST, Some(DecisionKind::DenyAndStop));
                 }
+                if self.files_asked.take().is_some() {
+                    let _ =
+                        self.resolve_request(Self::FILES_REQUEST, Some(DecisionKind::DenyAndStop));
+                }
                 let res = self
                     .finish_turn(TurnStatus::Interrupted, None, None)
                     .map(|_| Response::Ok);
@@ -656,8 +674,22 @@ impl ThreadActor {
                 let _ = reply.send(res);
             }
             ThreadCmd::AgentInfo { kind, reply } => {
-                // Starts the agent if it isn't running (it answers at once).
-                if let Err(err) = self.ensure_session() {
+                // Starts the agent if it isn't running (it answers at once),
+                // but not past a question about the project's files, which
+                // belongs to a message.
+                let asks = match &self.files_asked {
+                    Some(_) => Ok(true),
+                    None => self.ensure_session().map(|asks| asks.is_some()),
+                };
+                let started = asks.and_then(|asks| match asks {
+                    false => Ok(()),
+                    true => Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "this project has settings for the agent that you haven't answered \
+                         for yet: send a message first",
+                    )),
+                });
+                if let Err(err) = started {
                     let _ = reply.send(Err(err));
                 } else if let Some(s) = &self.session {
                     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -724,7 +756,12 @@ impl ThreadActor {
                     && self.core.harness(&self.thread.harness).is_some_and(|h| {
                         h.permission_mode_requires_restart(self.thread.permission_mode, mode)
                     });
-                if restart && (self.turn.is_some() || !self.thread.waiting_on.is_empty()) {
+                let full = self.core.mode_or_default(&self.thread.harness, mode)
+                    == PermissionMode::FullAccess;
+                // Nobody was asked about what the session started with.
+                let unasked = matches && self.files_by_mode && !full;
+                let waits = !self.thread.waiting_on.is_empty();
+                if restart && (self.turn.is_some() || waits) || unasked && waits {
                     let _ = reply.send(Err(ErrorBody::new(
                         ErrorCode::Conflict,
                         "Stop the turn and any background work first: the agent has to be started again for this mode.",
@@ -741,6 +778,10 @@ impl ThreadActor {
                         .left_mode = true;
                 }
                 let res = self.save_thread().map(|_| Response::Ok);
+                if full && res.is_ok() {
+                    // More than an earlier answer about the project's files.
+                    self.files_answered = None;
+                }
                 if res.is_err() {
                     self.thread.permission_mode = previous;
                 } else {
@@ -749,6 +790,7 @@ impl ThreadActor {
                         self.restart_session = true;
                     } else if matches && let Some(s) = &self.session {
                         let _ = s.commands.send(SessionCommand::SetPermissionMode(mode));
+                        self.restart_session |= unasked;
                     }
                 }
                 let _ = reply.send(res);
@@ -1306,6 +1348,8 @@ impl ThreadActor {
             && !matches!(command, "/compact" | "/clear"))
         .then(|| self.idle_compaction(now_ms()))
         .flatten();
+        // Not started when the person has to be asked about the project's
+        // files first: that comes last, right before the prompt.
         self.ensure_session()?;
         if self.thread.started_at_ms.is_none() || self.thread.draft.is_some() {
             self.thread.started_at_ms.get_or_insert_with(now_ms);
@@ -1769,6 +1813,71 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
+    const FILES_REQUEST: &'static str = "agentloft-project-files";
+
+    fn ask_files(&mut self, harness: &dyn Harness, brought: Vec<Brought>) -> CoreResult<()> {
+        let request =
+            crate::project_files::request(&self.thread.id, self.turn_id(), harness, &brought);
+        self.requests
+            .insert(request.id.clone(), Self::FILES_REQUEST.to_owned());
+        self.files_asked = Some((request.id.clone(), brought));
+        self.thread.status = ThreadStatus::WaitingApproval;
+        self.thread.updated_at_ms = now_ms();
+        self.core.commit(vec![
+            Event::RequestOpened { request },
+            Event::ThreadUpdated {
+                thread: self.thread.clone(),
+            },
+        ])?;
+        Ok(())
+    }
+
+    /// The person answered whether the project's files may have their say.
+    fn answer_files(
+        &mut self,
+        brought: Vec<Brought>,
+        decision: DecisionKind,
+    ) -> CoreResult<Response> {
+        self.resolve_request_with(Self::FILES_REQUEST, Some(decision), None)?;
+        let Some(turn) = self.turn.clone() else {
+            return Ok(Response::Ok);
+        };
+        let leaves_out = self
+            .core
+            .harness(&self.thread.harness)
+            .is_some_and(|h| h.leaves_out(&brought));
+        match decision {
+            DecisionKind::AllowOnce | DecisionKind::AllowSession => {
+                self.core
+                    .approve_files(&self.thread.project_id, &self.thread.harness, &brought);
+                self.files_answered =
+                    Some((self.thread.harness.clone(), brought, ProjectFiles::Allowed));
+                // Once more: the files may have changed while it was asked.
+                self.capture_checkpoint(&turn, true);
+            }
+            DecisionKind::Deny if leaves_out => {
+                let notice = self.new_item(
+                    self.turn_id(),
+                    ItemBody::Notice {
+                        level: loft_protocol::NoticeLevel::Warning,
+                        text: "Started without this project's settings for the agent".into(),
+                    },
+                    ItemStatus::Completed,
+                )?;
+                self.core
+                    .commit(vec![Event::ItemUpserted { item: notice }])?;
+                self.files_answered =
+                    Some((self.thread.harness.clone(), brought, ProjectFiles::LeftOut));
+                self.capture_checkpoint(&turn, true);
+            }
+            DecisionKind::Deny | DecisionKind::DenyAndStop => {
+                self.pending_start = None;
+                self.finish_turn(TurnStatus::Interrupted, None, None)?;
+            }
+        }
+        Ok(Response::Ok)
+    }
+
     fn run_setup(&mut self, turn: &Turn, cmd: String) -> CoreResult<()> {
         let item = self.new_item(
             Some(turn.id.clone()),
@@ -1942,16 +2051,7 @@ impl ThreadActor {
                 let turn = turn.clone();
                 let _ = self.core.commit(vec![Event::TurnUpdated { turn }]);
             }
-            let Some((text, attachments)) = self.pending_start.take() else {
-                return;
-            };
-            // A note waits for the user's message, not `/compact`.
-            let note = if self.after_compact.is_some() {
-                None
-            } else {
-                self.pending_note.take()
-            };
-            self.start_prompt(text, attachments, note);
+            self.send_pending();
         } else if let Some(sha) = sha {
             let turn = self
                 .core
@@ -1964,6 +2064,42 @@ impl ThreadActor {
                 let _ = self.core.commit(vec![Event::TurnUpdated { turn }]);
             }
         }
+    }
+
+    /// Send the turn's first prompt, once the agent runs: the person may have
+    /// to be asked about the project's files first.
+    fn send_pending(&mut self) {
+        if self.pending_start.is_none() {
+            return;
+        }
+        let asks = self.ensure_session().and_then(|brought| {
+            let Some(brought) = brought else {
+                return Ok(false);
+            };
+            let harness = self
+                .core
+                .harness(&self.thread.harness)
+                .ok_or_else(|| ErrorBody::new(ErrorCode::Harness, "the agent is not available"))?;
+            self.ask_files(&*harness, brought).map(|()| true)
+        });
+        match asks {
+            Ok(false) => {}
+            Ok(true) => return,
+            Err(err) => {
+                let _ = self.finish_turn(TurnStatus::Failed, None, Some(err.message));
+                return;
+            }
+        }
+        let Some((text, attachments)) = self.pending_start.take() else {
+            return;
+        };
+        // A note waits for the user's message, not `/compact`.
+        let note = if self.after_compact.is_some() {
+            None
+        } else {
+            self.pending_note.take()
+        };
+        self.start_prompt(text, attachments, note);
     }
 
     /// Send `text` to the agent as the running turn's prompt (after `note`).
@@ -2115,6 +2251,14 @@ impl ThreadActor {
         {
             return self.answer_setup(cmd, decision, is_elsewhere);
         }
+        if self
+            .files_asked
+            .as_ref()
+            .is_some_and(|(id, _)| *id == request_id)
+            && let Some((_, brought)) = self.files_asked.take()
+        {
+            return self.answer_files(brought, decision);
+        }
         let native = self
             .requests
             .get(&request_id)
@@ -2238,9 +2382,12 @@ impl ThreadActor {
         (session, at, has_mode)
     }
 
-    fn ensure_session(&mut self) -> CoreResult<()> {
+    /// Starts the agent, unless it runs. What the project's files bring for
+    /// it comes back when the person has to be asked about that first: then
+    /// it isn't started.
+    fn ensure_session(&mut self) -> CoreResult<Option<Vec<Brought>>> {
         if self.session.is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let harness = self.core.harness(&self.thread.harness).ok_or_else(|| {
             ErrorBody::new(
@@ -2248,6 +2395,36 @@ impl ThreadActor {
                 format!("harness `{}` is not available", self.thread.harness),
             )
         })?;
+        let mode = self
+            .core
+            .mode_or_default(&self.thread.harness, self.thread.permission_mode);
+        let brought = self
+            .core
+            .project_files(&*harness, Path::new(&self.thread.cwd));
+        let id = &self.thread.harness;
+        let answered = self
+            .files_answered
+            .as_ref()
+            .filter(|(agent, asked, _)| agent == id && *asked == brought)
+            .map(|(_, _, answer)| *answer);
+        if brought.iter().any(|b| b.whole.is_none()) {
+            // It may change without a trace: the answer is for this once.
+            self.files_answered = None;
+        }
+        let approved = |brought| {
+            self.core
+                .files_approved(&self.thread.project_id, id, brought)
+        };
+        let (project_files, by_mode) = match answered {
+            _ if brought.is_empty() => (ProjectFiles::BringNothing, false),
+            // First of all: a no here holds whatever was said elsewhere.
+            Some(answer) => (answer, false),
+            None if approved(&brought) => (ProjectFiles::Allowed, false),
+            // The agent could run all of it anyway.
+            None if mode == PermissionMode::FullAccess => (ProjectFiles::Allowed, true),
+            None => return Ok(Some(brought)),
+        };
+        self.files_by_mode = by_mode;
         let opts = self.core.opts();
         let base_env = self.core.env();
         let hcfg = crate::harness_config(&self.core.config(), &self.thread.harness);
@@ -2310,12 +2487,14 @@ impl ThreadActor {
                     }]
                 })
                 .unwrap_or_default(),
-            // Our own tools (browser panel, thread reading) don't need prompts.
+            // Our own tools (browser panel, thread reading) don't need prompts,
+            // where the agent can be told so.
             allowed_tools: if opts.mcp_bridge.is_some() {
                 vec!["mcp__agentloft".into()]
             } else {
                 vec![]
             },
+            project_files,
             standing_note,
             private_dir: opts.paths.as_ref().map(|paths| {
                 // As the computer names it, behind any link on the way.
@@ -2341,7 +2520,7 @@ impl ThreadActor {
             self.thread.native_session_id = Some(id);
             self.save_thread()?;
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn stop_session(&mut self) {

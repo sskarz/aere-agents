@@ -19,6 +19,7 @@ mod item_pages;
 mod limits;
 mod pages;
 mod ports;
+mod project_files;
 mod prompts;
 mod pull_requests;
 mod remote;
@@ -309,7 +310,8 @@ pub struct Core {
     /// it, so a cloned repository (or an agent editing that file) must not
     /// get a command run outside any sandbox unasked.
     setup_approved: Mutex<HashMap<String, String>>,
-    /// The checks' and actions' commands the user allowed per project, kept
+    /// The checks' and actions' commands the user allowed per project, and
+    /// what agents may take from its files, kept
     /// in `<private>/commands-allowed.json`.
     allowed_commands: Mutex<allowed_commands::AllowedCommands>,
     /// For a thread whose worktree was just made again: a notice for the
@@ -1157,7 +1159,11 @@ impl Core {
 
     /// The commands `harness` offers in `cwd` (asked without a session;
     /// kept for a few minutes, as skills can change on disk).
-    async fn list_commands(&self, harness: &HarnessId, cwd: String) -> CoreResult<Response> {
+    async fn list_commands(
+        self: &Arc<Self>,
+        harness: &HarnessId,
+        cwd: String,
+    ) -> CoreResult<Response> {
         const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(5 * 60);
         let key = (harness.as_str().to_owned(), cwd.clone());
         if let Some((at, commands)) = lock(&self.commands).get(&key)
@@ -1174,10 +1180,16 @@ impl Core {
             )
         })?;
         let base_env = self.env_async().await;
+        // Nobody is asked for a list: what the person didn't allow stays out.
         let hcfg = harness_config(&self.config(), harness);
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
-        let commands = tokio::task::spawn_blocking(move || h.list_commands(&env, binary, &cwd))
+        let core = self.clone();
+        let list = move || match core.project_files_unasked(&*h, cwd.as_ref()) {
+            Some(files) => h.list_commands(&env, binary, &cwd, files),
+            None => Ok(Vec::new()),
+        };
+        let commands = tokio::task::spawn_blocking(list)
             .await
             .map_err(internal)?
             .map_err(|e| ErrorBody::new(ErrorCode::Harness, format!("{e:#}")))?;

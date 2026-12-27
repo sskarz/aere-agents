@@ -2,9 +2,10 @@
 //! What an agent may do with what it may ask for (`agent_role`), given its
 //! thread's permission mode.
 //!
-//! The daemon's own tools (its MCP server) are allowed without asking in
-//! every permission mode (the agent's CLI is told so), so they must never
-//! give an agent more than its thread's permission mode already does.
+//! The daemon's own tools (its MCP server) can run without a question in
+//! every permission mode (Claude Code and Codex are told so, the others once
+//! the person picked "Always allow"), so they must never give an agent more
+//! than its thread's permission mode already does.
 //! Otherwise an agent in a read-only or asking thread (say, one a web page
 //! talked into it) could start a full-access thread and run anything without
 //! the person seeing a prompt.
