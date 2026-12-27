@@ -499,6 +499,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         rest_at: None,
         program: None,
         free_since: None,
+        was_waiting: false,
         looked: false,
     };
     tokio::spawn(actor.run(rx));
@@ -652,8 +653,10 @@ struct ThreadActor {
     rest_at: Option<tokio::time::Instant>,
     /// The program that runs, as it was before it started.
     program: Option<crate::agent_versions::Program>,
-    /// Since when the agent has had nothing to do.
+    /// Since when the agent has had nothing to do and said nothing.
     free_since: Option<tokio::time::Instant>,
+    /// What it had to do before was in the background.
+    was_waiting: bool,
     /// Whether it was looked since then if there is a new version of it.
     looked: bool,
 }
@@ -775,7 +778,10 @@ impl ThreadActor {
                     }
                 },
                 event = next_event(&mut self.session) => match event {
-                    Some(event) => self.on_harness_event(event),
+                    Some(event) => {
+                        self.on_harness_event(event);
+                        self.free_since = None;
+                    }
                     None => self.on_session_lost(None, String::new()),
                 },
                 // Only while there is live text to save: an idle thread's

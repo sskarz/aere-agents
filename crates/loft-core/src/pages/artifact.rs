@@ -401,6 +401,7 @@ impl Pages {
             *lock(&self.none_drew) = Some((tokio::time::Instant::now(), why.clone()));
             why
         })?;
+        *lock(&self.none_drew) = None;
         self.room_for_artifact()?;
         let not_drawn = |why: String| ErrorBody::new(ErrorCode::Conflict, why);
         let page = browser.new_artifact_page(req, size, false).await;

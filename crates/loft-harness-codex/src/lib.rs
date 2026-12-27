@@ -406,7 +406,10 @@ fn app_server_calls(
                 "capabilities": {"experimentalApi": true}
             }}),
         )?;
-        wait_for(1)?;
+        let hello = wait_for(1)?;
+        if let Some(err) = hello.get("error") {
+            anyhow::bail!("initialize: {err}");
+        }
         send(serde_json::json!({"method": "initialized"}))?;
         let mut answers = Vec::new();
         for (id, (method, params)) in (2..).zip(calls) {
@@ -845,6 +848,28 @@ done
         let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
         assert_eq!(ended.unwrap(), "c");
         let _ = session.commands.send(SessionCommand::Shutdown);
+    }
+
+    /// A version that no longer takes our greeting would take every chat along.
+    #[cfg(unix)]
+    #[test]
+    fn one_that_refuses_the_greeting_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let env = std::env::vars()
+            .filter(|(name, _)| name == "PATH")
+            .collect();
+        let starts = |answer: &str| {
+            let script = format!("#!/bin/sh\nread -r line\necho '{answer}'\nread -r line\n");
+            loft_config::write_program(&binary, script).unwrap();
+            CodexHarness
+                .starts(&env, &binary)
+                .map_err(|err| err.to_string())
+        };
+        assert_eq!(starts(r#"{"id":1,"result":{}}"#), Ok(()));
+        let refused =
+            starts(r#"{"id":1,"error":{"code":-32600,"message":"no such field"}}"#).unwrap_err();
+        assert!(refused.contains("no such field"), "{refused}");
     }
 
     /// One too old to list its profiles still gives its models, and what

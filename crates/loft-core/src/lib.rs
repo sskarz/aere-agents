@@ -1086,10 +1086,14 @@ impl Core {
                         .map(|l| l.trim().to_owned()),
                     None,
                 ),
-                Ok(o) => (
-                    None,
-                    Some(String::from_utf8_lossy(&o.stderr).trim().to_owned()),
-                ),
+                Ok(o) => {
+                    let said = sign_in::last_line(&String::from_utf8_lossy(&o.stderr));
+                    let nothing = || "it ended without a word".to_owned();
+                    (
+                        None,
+                        Some(Some(said).filter(|s| !s.is_empty()).unwrap_or_else(nothing)),
+                    )
+                }
                 Err(e) => (None, Some(e.to_string())),
             };
             let update = version
@@ -1128,9 +1132,8 @@ impl Core {
         })
         .await
         .map_err(internal)?;
-        if status.error.is_none() {
-            status.error = self.why_it_fails(harness);
-        }
+        // Said by one that was started for a conversation: more to the point.
+        status.error = self.why_it_fails(harness).or(status.error);
         // What was found before the agent changed is no longer true.
         let mut known = lock(&self.harness_status_cache);
         if self.forgotten.load(Ordering::Relaxed) == forgotten {
@@ -1172,13 +1175,15 @@ impl Core {
                 return Err(failed("It's already being updated.".into()));
             }
         }
-        struct Done<'a>(&'a Core, String);
+        struct Done<'a>(&'a Core, HarnessId);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
-                lock(&self.0.updating).remove(&self.1);
+                lock(&self.0.updating).remove(self.1.as_str());
+                // Those that looked meanwhile, also if it failed.
+                self.0.look_for_versions(&self.1);
             }
         }
-        let done = Done(self, harness.as_str().to_owned());
+        let done = Done(self, harness.clone());
 
         // The package manager's own folder first, so npm finds the Node
         // that owns the package.
@@ -1229,6 +1234,11 @@ impl Core {
     pub(crate) fn forget_agent(&self, harness: &HarnessId) {
         lock(&self.models).remove(harness.as_str());
         lock(&self.models_listed).remove(harness.as_str());
+        self.forget_status(harness);
+    }
+
+    /// The same, but for what may be known of its models.
+    pub(crate) fn forget_status(&self, harness: &HarnessId) {
         let mut known = lock(&self.harness_status_cache);
         self.forgotten.fetch_add(1, Ordering::Relaxed);
         known.remove(harness.as_str());

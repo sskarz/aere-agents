@@ -26,6 +26,8 @@ const AGAIN: Duration = Duration::from_secs(10 * 60);
 /// How long one that was just installed gets to say its version. A Mac looks
 /// through all of it first.
 const FIRST_START: Duration = Duration::from_secs(120);
+/// When one that was replaced while it was tried is looked at again.
+const CHANGES: Duration = Duration::from_secs(10);
 /// Of what an agent says when it doesn't start.
 const LONGEST_REASON: usize = 300;
 
@@ -85,9 +87,13 @@ impl Core {
     /// Whether `had`, which runs, is still what is installed. One nobody has
     /// tried is tried now, and the chats hear when it starts.
     pub(crate) fn is_installed(self: &Arc<Self>, agent: &HarnessId, had: &Program) -> Installed {
-        let Some(now) = self.program_of(agent).filter(|now| now != had) else {
-            return Installed::Same;
+        // One that is gone may be on its way out, or the next one in.
+        let Some(now) = self.program_of(agent) else {
+            return Installed::Unsure;
         };
+        if now == *had {
+            return Installed::Same;
+        }
         // Half of the new one may be there.
         if self.is_being_replaced(agent) {
             return Installed::Unsure;
@@ -159,11 +165,21 @@ impl Core {
                 false => tried.remove(agent),
             };
         }
+        // Who looked at the agent meanwhile didn't know this yet.
+        self.forget_status(agent);
+        if !is_that {
+            // Not at once: it may change with every start.
+            tokio::time::sleep(CHANGES).await;
+        }
+        self.look_for_versions(agent);
+    }
+
+    /// The chats with `agent` look whether they can move to a new version.
+    pub(crate) fn look_for_versions(&self, agent: &HarnessId) {
         let threads: Vec<_> = lock(&self.threads).values().cloned().collect();
         for thread in threads {
-            let _ = thread.send(ThreadCmd::NewVersion {
-                agent: agent.clone(),
-            });
+            let agent = agent.clone();
+            let _ = thread.send(ThreadCmd::NewVersion { agent });
         }
     }
 
@@ -198,6 +214,7 @@ impl Core {
             _ => String::new(),
         };
         let why = if said.is_empty() { why } else { said };
+        let why = why.replace(char::is_control, " ");
         Err(why.chars().take(LONGEST_REASON).collect())
     }
 }

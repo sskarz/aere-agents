@@ -195,8 +195,10 @@ async fn give(
                 if file.data.len() > MAX_PART_BYTES {
                     lock(served).put(key, file.clone(), now);
                     // Deleted meanwhile, nobody would take it out again.
-                    if engine.artifact(id).await?.is_none() {
+                    let there = engine.artifact(id).await;
+                    if !matches!(there, Ok(Some(_))) {
                         lock(served).forget(id);
+                        there?;
                         return Ok(Artifact::new(ArtifactState::Gone));
                     }
                 }

@@ -6824,7 +6824,12 @@ impl PlayedSession {
 
     /// The thread leaves the agent alone: `why`.
     async fn stays(&mut self, why: &str) {
-        let told = tokio::time::timeout(3 * NOTHING_HAPPENS, self.command()).await;
+        self.stays_past(NOTHING_HAPPENS, why).await;
+    }
+
+    /// The same, well after `time`.
+    async fn stays_past(&mut self, time: Duration, why: &str) {
+        let told = tokio::time::timeout(3 * time / 2, self.command()).await;
         assert!(told.is_err(), "it was told something, but {why}");
     }
 
@@ -7007,6 +7012,9 @@ const SOON: Duration = Duration::from_millis(1);
 /// more than `SOON`; a computer too slow for it hides a fault, it doesn't
 /// make one up.
 const NOTHING_HAPPENS: Duration = Duration::from_millis(50);
+/// Ended a while after there is nothing to do: a test on a slow computer does
+/// something about it before.
+const LATER: Duration = Duration::from_secs(2);
 
 #[tokio::test]
 async fn an_agent_with_nothing_to_do_is_ended_and_comes_back_with_the_next_message() {
@@ -7052,6 +7060,7 @@ impl Versioned {
         std::fs::write(&program, "one").unwrap();
         let mut p = Played::new(rest, |o| {
             o.version_wait = SOON;
+            o.word_wait = LATER;
             o.config.harness.codex.path = program.to_string_lossy().into_owned();
         })
         .await;
@@ -7069,6 +7078,15 @@ impl Versioned {
         let next = self.program.with_extension("next");
         std::fs::write(&next, text).unwrap();
         std::fs::rename(&next, &self.program).unwrap();
+    }
+
+    /// What the person is told of it.
+    async fn error(&self) -> Option<String> {
+        let codex = HarnessId(HarnessId::CODEX.into());
+        match self.p.core.probe_harness(&codex).await.unwrap() {
+            Response::HarnessStatus { status } => status.error,
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Aere was asked to update it, and has.
@@ -7110,6 +7128,7 @@ async fn one_at_work_takes_the_new_version_once_it_is_done() {
     v.updated().await;
     first.stays("a command runs").await;
     first.says(vec![HarnessEvent::BackgroundTasks(vec![])]);
+    first.stays("it may have something to say about it").await;
     first.is_ended().await;
     drop(first);
     v.comes_back().await;
@@ -7119,6 +7138,7 @@ async fn one_at_work_takes_the_new_version_once_it_is_done() {
 #[tokio::test]
 async fn a_new_version_nobody_told_of_is_seen_with_the_next_message() {
     let (mut v, mut first) = Versioned::new(NEVER).await;
+    first.stays("it is the same one").await;
     v.replace("another");
     first.stays("nothing has happened in the chat").await;
     // Nobody knows yet whether the new one starts.
@@ -7133,16 +7153,18 @@ async fn a_new_version_nobody_told_of_is_seen_with_the_next_message() {
 /// the chat would come back as one that doesn't start.
 #[tokio::test]
 async fn a_version_that_does_not_start_takes_no_chat_along() {
-    let (mut v, mut first) = Versioned::new(NOTHING_HAPPENS).await;
+    let (mut v, mut first) = Versioned::new(LATER).await;
+    // (What is known of it is kept for a while.)
+    v.error().await;
     v.replace("broken");
     v.updated().await;
-    first.stays("the new one is broken").await;
+    first.stays_past(LATER, "the new one is broken").await;
     let codex = HarnessId(HarnessId::CODEX.into());
-    let why = v.p.core.why_it_fails(&codex).unwrap();
+    let why = v.error().await.unwrap();
     assert!(why.contains("broken"), "{why}");
     v.p.send("second").await;
     assert_eq!(first.turn(vec![]).await.text, "second");
-    first.stays("it still is").await;
+    first.stays_past(LATER, "it still is").await;
     v.replace("another");
     v.updated().await;
     assert_eq!(v.p.core.why_it_fails(&codex), None);
@@ -7154,11 +7176,11 @@ async fn a_version_that_does_not_start_takes_no_chat_along() {
 /// Half of the new one may be there.
 #[tokio::test]
 async fn nothing_moves_while_an_agent_is_being_updated() {
-    let (mut v, mut first) = Versioned::new(NOTHING_HAPPENS).await;
+    let (mut v, mut first) = Versioned::new(LATER).await;
     let codex = || HarnessId::CODEX.to_owned();
     crate::lock(&v.p.core.updating).insert(codex());
     v.replace("another");
-    first.stays("it is being updated").await;
+    first.stays_past(LATER, "it is being updated").await;
     crate::lock(&v.p.core.updating).remove(&codex());
     v.updated().await;
     first.is_ended().await;

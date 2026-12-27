@@ -413,13 +413,11 @@ fn small(data: &[u8]) -> Result<Vec<u8>, Problem> {
     })
 }
 
-/// A small one for a phone, which takes one of so many bytes at most, as the
-/// Mac app sends it.
+/// A phone takes a picture of so many bytes at most.
+const LIGHT: usize = 200 * 1_024;
+
+/// A PNG that is more, for a phone, as the Mac app sends it.
 fn light(png: Vec<u8>) -> Result<Vec<u8>, Problem> {
-    const MOST: usize = 200 * 1_024;
-    if png.len() <= MOST {
-        return Ok(png);
-    }
     let mut jpeg = Vec::new();
     // (Where one is clear, a page is white.)
     let picture = unpacked(&png)?.to_rgba8();
@@ -765,6 +763,9 @@ impl Core {
     }
 
     pub(crate) async fn light_picture(&self, png: Vec<u8>) -> Option<Vec<u8>> {
+        if png.len() <= LIGHT {
+            return Some(png);
+        }
         self.on_picture(move || light(png)).await.ok()
     }
 
