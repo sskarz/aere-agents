@@ -291,6 +291,58 @@ pub struct ModeInfo {
     pub at_least: bool,
 }
 
+impl ModeInfo {
+    /// Its name, which always tells if it never asks.
+    pub fn shown_name(&self) -> String {
+        let name = self.name.to_lowercase();
+        let tells = matches!(&*name, "full access" | "danger full access");
+        if self.level == Some(crate::PermissionMode::FullAccess) && !tells {
+            format!("{} (full access)", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// Which of the agent's `modes` a thread is in: the one picked by its `id`,
+/// or the one for the `level` picked elsewhere.
+pub fn picked_mode<'a>(
+    modes: &'a [ModeInfo],
+    level: Option<crate::PermissionMode>,
+    id: Option<&str>,
+) -> Option<&'a ModeInfo> {
+    level?;
+    match id {
+        Some(_) => modes.iter().find(|m| m.id.as_deref() == id),
+        None => modes.iter().find(|m| m.level == level && !m.at_least),
+    }
+}
+
+/// The one of the agent's `modes` that works by itself. A thread whose mode
+/// nobody picked is in it, if there is one.
+pub fn automatic_mode(modes: &[ModeInfo]) -> Option<&ModeInfo> {
+    use crate::PermissionMode::{AcceptEdits, Auto};
+    let of = |level| {
+        let mut modes = modes.iter();
+        modes.find(|m| m.level == Some(level) && !m.at_least)
+    };
+    of(Auto).or_else(|| of(AcceptEdits))
+}
+
+/// The level and id of `thread`'s mode, to be looked up in its agent's
+/// `modes`. One nobody picked is the agent's automatic one only if it has
+/// such a mode; else the agent says what it is in once it runs.
+pub fn mode_of<'a>(
+    thread: &'a crate::Thread,
+    modes: &[ModeInfo],
+) -> (Option<crate::PermissionMode>, Option<&'a str>) {
+    let unsaid = thread.mode_open && thread.mode_id.is_none();
+    if unsaid && !modes.is_empty() && automatic_mode(modes).is_none() {
+        return (None, None);
+    }
+    (thread.permission_mode, thread.mode_id.as_deref())
+}
+
 /// Whether a harness's CLI is installed (Settings → Agents, onboarding).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HarnessStatus {

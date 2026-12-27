@@ -133,6 +133,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-door"
+version = "0.0.0"
+dependencies = [
+ "aere-secure",
+ "aere-wire",
+ "futures",
+ "if-addrs",
+ "loft-config",
+ "loft-protocol",
+ "serde",
+ "serde_json",
+ "simple-dns",
+ "socket2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "unicode-properties",
+ "uuid",
+]
+
+[[package]]
 name = "aere-inbox"
 version = "0.0.0"
 dependencies = [
@@ -4773,6 +4795,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ignore"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5404,6 +5436,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "subtle",
  "tempfile",
  "tokio",
@@ -5455,6 +5488,7 @@ dependencies = [
  "loft-protocol",
  "loft-view",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "windows-sys 0.61.2",
@@ -5488,6 +5522,7 @@ dependencies = [
  "loft-protocol",
  "loft-view",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -5503,7 +5538,9 @@ dependencies = [
  "loft-harness",
  "loft-protocol",
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
  "workspace-hack",
 ]
@@ -5705,6 +5742,9 @@ dependencies = [
 name = "loftd"
 version = "0.0.13"
 dependencies = [
+ "aere-door",
+ "aere-secure",
+ "aere-wire",
  "anyhow",
  "base64 0.22.1",
  "bytes",
@@ -9052,6 +9092,15 @@ checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 dependencies = [
  "bstr",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "simple-dns"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7"
+dependencies = [
+ "bitflags 2.13.2",
 ]
 
 [[package]]

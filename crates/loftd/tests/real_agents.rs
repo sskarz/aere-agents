@@ -333,6 +333,7 @@ impl Computer {
             own_mode: None,
             left_mode: false,
             private_dir: Some(self.path("aere/private")),
+            project_files: loft_harness::ProjectFiles::BringNothing,
         }
     }
 

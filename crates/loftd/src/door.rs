@@ -1,0 +1,238 @@
+// Changed for Aere Agents.
+// Added for Aere Agents.
+//! Where the person's iPhone and their other machines come in: the door
+//! (`crates/aere-door`) on this daemon's core.
+
+use crate::conn::Hub;
+use crate::outbox::Outbox;
+use aere_door::{Change, Door, Engine, FindProgram, Made, NewChat};
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+use futures::{FutureExt as _, StreamExt as _};
+use loft_config::Paths;
+use loft_core::{BusMsg, Core};
+use loft_protocol::{
+    DoorStatus, ErrorBody, ErrorCode, HarnessId, PermissionMode, Project, ProjectId, Request,
+    Response, ServerMsg, Snapshot, Topic,
+};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+/// The door, or why there is none, for the person.
+pub(crate) type Doorway = Result<Arc<Door>, Arc<str>>;
+
+/// What differs in a test.
+pub struct DoorOptions {
+    pub ports: Vec<u16>,
+    /// Whether it says on the network where it is.
+    pub is_announced: bool,
+    /// Where Tailscale's program is. `None`: where it usually is.
+    pub tailscale: Option<FindProgram>,
+    /// Whose folders are offered. `None`: those of whoever runs this.
+    pub home: Option<PathBuf>,
+    /// Whether an address is one of this machine's, which it lets nobody in
+    /// from.
+    pub is_this_machine: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
+}
+
+impl DoorOptions {
+    pub fn usual() -> Self {
+        Self {
+            ports: aere_door::PORTS.to_vec(),
+            is_announced: true,
+            tailscale: None,
+            home: None,
+            is_this_machine: Arc::new(aere_door::is_this_machine),
+        }
+    }
+}
+
+/// It opens no port yet: that waits for the person.
+pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc<Core>) -> Doorway {
+    let Some(options) = options else {
+        return Err("Other machines can\u{2019}t come in here.".into());
+    };
+    core.always_keep_pages_from(&options.ports);
+    let received = paths.received_dir();
+    let env = core.clone();
+    let settings = aere_door::Settings {
+        machine: aere_door::Machine {
+            app: env!("CARGO_PKG_VERSION").to_owned(),
+            kind: match std::env::consts::OS {
+                "macos" => "mac",
+                other => other,
+            }
+            .to_owned(),
+            home: options
+                .home
+                .or_else(std::env::home_dir)
+                .unwrap_or_else(|| paths.home.clone()),
+            received: received.clone(),
+        },
+        name: tokio::task::spawn_blocking(machine_name)
+            .await
+            .unwrap_or_else(|_| UNNAMED.to_owned()),
+        folder: paths.door_dir(),
+        ports: options.ports,
+        is_announced: options.is_announced,
+        tailscale: options
+            .tailscale
+            .unwrap_or_else(|| Arc::new(move || find_tailscale(&env))),
+        is_this_machine: options.is_this_machine,
+    };
+    let core = core.clone();
+    Door::open(settings, Arc::new(OnCore { core, received }))
+        .map(Arc::new)
+        .map_err(|err| {
+            tracing::error!(%err, "other machines can't come in");
+            format!("Other machines can\u{2019}t come in: {err}").into()
+        })
+}
+
+/// For the app's requests about it.
+pub(crate) fn of(hub: &Hub) -> Result<&Door, ErrorBody> {
+    match &hub.door {
+        Ok(door) => Ok(door),
+        Err(why) => Err(ErrorBody::new(ErrorCode::Unsupported, &**why)),
+    }
+}
+
+pub(crate) fn unsaved(why: aere_door::Unsaved) -> ErrorBody {
+    ErrorBody::new(ErrorCode::Internal, why.to_string())
+}
+
+/// A subscriber of it: how it is now, and again whenever that changes.
+/// While `is_page`, a new device may ask to come in.
+pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outbox) {
+    let send = async |status: DoorStatus| {
+        let snapshot = Snapshot::Door { status };
+        let sent = out.send(ServerMsg::Snapshot { sub_id, snapshot });
+        sent.await.is_ok()
+    };
+    let door = match door {
+        Ok(door) => door,
+        Err(why) => {
+            send(DoorStatus {
+                problem: Some(why.to_string()),
+                ..DoorStatus::default()
+            })
+            .await;
+            return;
+        }
+    };
+    let _looking = is_page.then(|| door.look());
+    let mut status = door.status();
+    loop {
+        let now = status.borrow_and_update().clone();
+        if !send(now).await || status.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+struct OnCore {
+    core: Arc<Core>,
+    /// Where a device's files wait for their message.
+    received: PathBuf,
+}
+
+impl Engine for OnCore {
+    fn ask(&self, request: Request) -> BoxFuture<'_, Result<Response, ErrorBody>> {
+        self.core.handle_device(request, &self.received).boxed()
+    }
+
+    fn new_chat(
+        &self,
+        new: NewChat,
+    ) -> BoxFuture<'_, Result<Made<loft_protocol::Thread>, ErrorBody>> {
+        let made = self
+            .core
+            .device_thread(new.id, new.project.as_ref(), new.agent);
+        std::future::ready(made.map(as_made)).boxed()
+    }
+
+    fn new_project(
+        &self,
+        id: ProjectId,
+        path: String,
+        name: Option<String>,
+    ) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>> {
+        std::future::ready(self.core.device_project(id, path, name).map(as_made)).boxed()
+    }
+
+    fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>> {
+        std::future::ready(self.core.device_look(&topic)).boxed()
+    }
+
+    fn follow(&self) -> BoxStream<'static, Change> {
+        futures::stream::unfold(self.core.subscribe(), |mut bus| async move {
+            loop {
+                let change = match bus.recv().await {
+                    Ok(BusMsg::Event(event)) => Change::Event(event),
+                    Ok(BusMsg::Delta(delta)) => Change::Delta(delta),
+                    // Terminals, pages, simulators: no device's business.
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => Change::Missed,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                };
+                return Some((change, bus));
+            }
+        })
+        .boxed()
+    }
+
+    fn agents(&self) -> Vec<HarnessId> {
+        self.core.harness_ids()
+    }
+
+    fn usual_mode(&self, agent: &HarnessId) -> Option<PermissionMode> {
+        self.core.default_mode(agent)
+    }
+
+    fn is_chats(&self, project: &Project) -> bool {
+        self.core.holds_chats(project)
+    }
+}
+
+fn as_made<T>((one, is_new): (T, bool)) -> Made<T> {
+    if is_new {
+        Made::New(one)
+    } else {
+        Made::There(one)
+    }
+}
+
+fn find_tailscale(core: &Core) -> Option<PathBuf> {
+    let env = core.env();
+    let path = env.get("PATH").map(String::as_str).unwrap_or_default();
+    loft_config::which("tailscale", path).or_else(|| {
+        // The app from the App Store puts nothing in PATH.
+        let app = PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        (cfg!(target_os = "macos") && app.is_file()).then_some(app)
+    })
+}
+
+const UNNAMED: &str = "Computer";
+
+/// What people call this computer.
+fn machine_name() -> String {
+    let name = if cfg!(target_os = "macos") {
+        std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "ComputerName"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+    } else if cfg!(windows) {
+        std::env::var("COMPUTERNAME").ok()
+    } else {
+        std::fs::read_to_string("/etc/hostname").ok()
+    };
+    let name = name.unwrap_or_default();
+    match name.trim() {
+        "" => UNNAMED.to_owned(),
+        name => name.to_owned(),
+    }
+}

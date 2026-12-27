@@ -1,3 +1,4 @@
+// Added for Aere Agents.
 //! Commands a project's own config names (`[[verify]]` checks and
 //! `[[actions]]`) that the person allowed. They run outside any sandbox, and
 //! that file comes with a cloned repository and can be edited by an agent:
@@ -9,7 +10,9 @@ use loft_protocol::{ErrorBody, ErrorCode, ProjectId};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Per project (by id), the commands allowed, to the letter.
+/// Per project (by id), the commands allowed, to the letter. What an agent
+/// may take from a project's own files is kept here too, by the project and
+/// the agent (`project_files.rs`): no command can pass for it.
 type Commands = HashMap<String, BTreeSet<String>>;
 
 /// `None` until the file was read.
@@ -36,11 +39,16 @@ impl Core {
 
     /// Whether the person allowed exactly `command` in `project`.
     pub(crate) fn command_allowed(&self, project: &ProjectId, command: &str) -> bool {
+        self.is_allowed(project.as_str(), command)
+    }
+
+    /// Whether `what` was allowed under `key`.
+    pub(crate) fn is_allowed(&self, key: &str, what: &str) -> bool {
         let file = self.allowed_commands_file();
         crate::lock(&self.allowed_commands)
             .saved(file.as_deref())
-            .get(project.as_str())
-            .is_some_and(|allowed| allowed.contains(command))
+            .get(key)
+            .is_some_and(|allowed| allowed.contains(what))
     }
 
     /// The person allowed `commands` in `project` (`Request::AllowCommands`).
@@ -51,13 +59,15 @@ impl Core {
     ) -> CoreResult<()> {
         self.with_store(|s| s.project(project))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
+        self.allow(project.as_str(), commands)
+    }
+
+    /// The person allowed `what` under `key`.
+    pub(crate) fn allow(&self, key: &str, what: Vec<String>) -> CoreResult<()> {
         let file = self.allowed_commands_file();
         let mut allowed = crate::lock(&self.allowed_commands);
         let saved = allowed.saved(file.as_deref());
-        saved
-            .entry(project.as_str().to_owned())
-            .or_default()
-            .extend(commands);
+        saved.entry(key.to_owned()).or_default().extend(what);
         // Not saved is still allowed until the daemon stops.
         if let Some(file) = file
             && let Err(err) = loft_config::replace_private(

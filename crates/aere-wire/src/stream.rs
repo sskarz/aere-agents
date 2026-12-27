@@ -43,7 +43,13 @@ impl Stream {
 
     /// The chat is `next` now, however long: it is [`Chat::fitted`] here. Returns what to tell those who follow it; `None`: nothing they would see.
     pub fn update(&mut self, next: Chat) -> Option<ChatChange> {
-        let mut next = next.fitted();
+        self.update_fitted(next.fitted())
+    }
+
+    /// The same for one whose entries fit already ([`crate::Entry::fitted`], [`crate::MAX_ENTRIES`], [`crate::MAX_CHAT_BYTES`]): a host
+    /// that kept them needn't look at a long chat again for each new word.
+    pub fn update_fitted(&mut self, mut next: Chat) -> Option<ChatChange> {
+        next.state = next.state.fitted();
         let seconds = next.state.turn_seconds;
         // The turn's clock runs on the device by itself: only a new turn, or its end, is news. Kept all the same, for a device that
         // opens the chat in the middle of the turn.

@@ -235,6 +235,8 @@ fn msg_kind(msg: &ServerMsg) -> &'static str {
 pub(crate) struct Stalled<S> {
     inner: S,
     patience: Duration,
+    /// Called once `patience` is over.
+    hang_up: fn(&S),
     /// Running while a write waits.
     since: Option<Pin<Box<Sleep>>>,
 }
@@ -244,8 +246,14 @@ impl<S> Stalled<S> {
         Self {
             inner,
             patience,
+            hang_up: |_| {},
             since: None,
         }
+    }
+
+    /// For a stream that doesn't close by being dropped.
+    pub(crate) fn hanging_up(self, hang_up: fn(&S)) -> Self {
+        Self { hang_up, ..self }
     }
 
     fn watch<T>(
@@ -262,6 +270,7 @@ impl<S> Stalled<S> {
             .since
             .get_or_insert_with(|| Box::pin(tokio::time::sleep(patience)));
         ready!(since.as_mut().poll(cx));
+        (self.hang_up)(&self.inner);
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
 }
@@ -302,6 +311,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Stalled<S> {
 mod tests {
     use super::*;
     use loft_protocol::{Delta, DeltaChannel, ItemId, MAX_FRAME_LEN, ThreadId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     fn text(id: u64, len: usize) -> ServerMsg {
@@ -409,9 +419,13 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_takes_nothing_is_hung_up_on() {
         let (mut client, ours) = tokio::io::duplex(8);
-        let mut ours = Stalled::new(ours, Duration::from_millis(50));
+        static HUNG_UP: AtomicUsize = AtomicUsize::new(0);
+        let mut ours = Stalled::new(ours, Duration::from_millis(50)).hanging_up(|_| {
+            HUNG_UP.fetch_add(1, Ordering::Relaxed);
+        });
         let stuck = ours.write_all(&[0; 32]).await.unwrap_err();
         assert_eq!(stuck.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(HUNG_UP.load(Ordering::Relaxed), 1);
 
         // As long as some of it is taken, it may take long: each wait
         // starts anew.

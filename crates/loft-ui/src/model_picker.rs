@@ -17,7 +17,9 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{HarnessId, ModeInfo, ModelInfo, PermissionMode, Thread, ThreadId};
+use loft_protocol::{
+    HarnessId, ModeInfo, ModelInfo, PermissionMode, ThreadId, mode_of, picked_mode,
+};
 
 pub enum PickerEvent {
     Close,
@@ -646,7 +648,7 @@ impl ModelPicker {
             } else {
                 picked == Some(mode)
             };
-            let name = own_name(mode);
+            let name = SharedString::from(mode.shown_name());
             let mut tip = match &mode.description {
                 Some(what) => format!("{name}: {what}"),
                 None => name.to_string(),
@@ -733,51 +735,6 @@ impl ModelPicker {
     }
 }
 
-/// Which of the agent's `modes` a thread is in: the one picked by its `id`,
-/// or the one for the `level` picked elsewhere.
-fn picked_mode<'a>(
-    modes: &'a [ModeInfo],
-    level: Option<PermissionMode>,
-    id: Option<&str>,
-) -> Option<&'a ModeInfo> {
-    level?;
-    match id {
-        Some(_) => modes.iter().find(|m| m.id.as_deref() == id),
-        None => modes.iter().find(|m| m.level == level && !m.at_least),
-    }
-}
-
-/// The level and id of `thread`'s mode, to be looked up in its agent's
-/// `modes`. One nobody picked is the agent's automatic one only if it has
-/// such a mode; else the agent says what it is in once it runs.
-pub fn mode_of<'a>(
-    thread: &'a Thread,
-    modes: &[ModeInfo],
-) -> (Option<PermissionMode>, Option<&'a str>) {
-    let automatic = |m: &ModeInfo| {
-        matches!(
-            m.level,
-            Some(PermissionMode::Auto | PermissionMode::AcceptEdits)
-        ) && !m.at_least
-    };
-    let unsaid = thread.mode_open && thread.mode_id.is_none();
-    if unsaid && !modes.is_empty() && !modes.iter().any(automatic) {
-        return (None, None);
-    }
-    (thread.permission_mode, thread.mode_id.as_deref())
-}
-
-/// `mode`'s name, which always tells if it never asks.
-fn own_name(mode: &ModeInfo) -> SharedString {
-    let name = mode.name.to_lowercase();
-    let tells = matches!(&*name, "full access" | "danger full access");
-    if mode.level == Some(PermissionMode::FullAccess) && !tells {
-        format!("{} (full access)", mode.name).into()
-    } else {
-        mode.name.clone().into()
-    }
-}
-
 /// What a thread's mode is called: by its agent, if that says so.
 pub fn mode_name(
     modes: &[ModeInfo],
@@ -785,7 +742,7 @@ pub fn mode_name(
     id: Option<&str>,
 ) -> SharedString {
     match (picked_mode(modes, level, id), id) {
-        (Some(mode), _) => own_name(mode),
+        (Some(mode), _) => mode.shown_name().into(),
         (None, Some(id)) => id.to_owned().into(),
         (None, None) => crate::workspace::mode_label(level).into(),
     }

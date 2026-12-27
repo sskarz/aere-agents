@@ -173,12 +173,8 @@ pub fn fitting(modes: &[ModeInfo], level: PermissionMode) -> Option<&ModeInfo> {
     Some(&modes[of_level(modes, tries)?])
 }
 
-/// The mode of `modes` when nobody picked one: the agent's Auto, or the one
-/// for accepted edits. `None`: what it has by itself.
-pub fn unpicked(modes: &[ModeInfo]) -> Option<&ModeInfo> {
-    let tries = [PermissionMode::Auto, PermissionMode::AcceptEdits];
-    Some(&modes[of_level(modes, &tries)?])
-}
+/// The mode of `modes` when nobody picked one. `None`: what it has by itself.
+pub use loft_protocol::automatic_mode as unpicked;
 
 /// Whether the mode `is` surely allows no more than `wanted`.
 pub fn no_more_than(is: &ModeInfo, wanted: &ModeInfo) -> bool {

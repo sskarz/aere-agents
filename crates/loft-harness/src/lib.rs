@@ -6,19 +6,21 @@
 //! (Claude, Codex, ACP, fake) translate their native protocol into these.
 
 mod asked;
+pub mod brought;
 pub mod events;
 pub mod fake;
 pub mod modes;
 pub mod process;
 
 pub use asked::{Asked, Refused, says_nothing};
+pub use brought::{Brought, ProjectFiles};
 
 use loft_protocol::{
     DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
     RequestKind, TurnStatus, Usage,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -63,6 +65,9 @@ pub struct SessionConfig {
     pub mcp_servers: Vec<McpServer>,
     /// Tools the harness may use without asking (e.g. `mcp__agentloft`).
     pub allowed_tools: Vec<String>,
+    /// What to do with what the project's own files bring
+    /// ([`Harness::project_files`]).
+    pub project_files: ProjectFiles,
     /// Said to the agent next to its own instructions for the whole
     /// session. `None` unless the user asked for it: an agent works as it
     /// does on its own.
@@ -433,6 +438,17 @@ pub trait Harness: Send + Sync + 'static {
     }
     /// Spawn the session. Must be called within a tokio runtime.
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle>;
+    /// What the project's own files would have this agent start, or take as
+    /// allowed, by itself when it works in `cwd`: the person is asked first.
+    /// Only the project's files, not the person's own.
+    fn project_files(&self, _cwd: &Path, _env: &HashMap<String, String>) -> Vec<Brought> {
+        Vec::new()
+    }
+    /// Whether the agent can be started without what they bring
+    /// ([`ProjectFiles::LeftOut`]).
+    fn leaves_out(&self, _brought: &[Brought]) -> bool {
+        true
+    }
     /// Models and modes to offer in the picker. Blocking (may start the CLI
     /// briefly); call off the async runtime. `env` is the login environment.
     fn list_models(
@@ -449,6 +465,7 @@ pub trait Harness: Send + Sync + 'static {
         _env: &HashMap<String, String>,
         _binary: Option<PathBuf>,
         _cwd: &str,
+        _files: ProjectFiles,
     ) -> anyhow::Result<Vec<loft_protocol::SlashCommandInfo>> {
         Ok(Vec::new())
     }

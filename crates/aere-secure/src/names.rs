@@ -14,7 +14,7 @@ pub fn clean_name(name: &str) -> String {
 }
 
 /// Letters that show as nothing, or only change the one before.
-fn is_blank(character: char) -> bool {
+pub fn is_blank(character: char) -> bool {
     matches!(
         character,
         '\u{34F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'

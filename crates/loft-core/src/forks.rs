@@ -114,7 +114,7 @@ impl Core {
             return Err(bad(format!("unknown agent `{harness}`")));
         }
         // Never more than the spawning thread's own mode: its agent's tools
-        // here are allowed without asking (`agent_limits`).
+        // here can run without a question (`agent_limits`).
         let same = harness == parent.harness;
         let permission_mode = match spec.permission_mode {
             Some(wanted) => {
@@ -123,7 +123,10 @@ impl Core {
             }
             None if same => parent.permission_mode,
             // Left unset, another agent would go by its own habits.
-            None => Some(crate::agent_limits::thread_level(parent.permission_mode)),
+            None => {
+                let have = crate::agent_limits::thread_level(parent.permission_mode);
+                Some(have.min(self.mode_or_default(&harness, parent.permission_mode)))
+            }
         };
         let mode_unsure = same && spec.permission_mode.is_none() && parent.mode_unsure;
         // The parent's own mode by the agent's name for it, for the same agent.

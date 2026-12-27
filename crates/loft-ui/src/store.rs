@@ -3802,6 +3802,10 @@ impl AppStore {
         reply: Option<loft_protocol::RequestReply>,
         cx: &mut Context<Self>,
     ) {
+        let allowed = matches!(
+            decision,
+            DecisionKind::AllowOnce | DecisionKind::AllowSession
+        );
         self.request(
             Request::RespondRequest {
                 thread_id,
@@ -3810,7 +3814,13 @@ impl AppStore {
                 reply,
             },
             cx,
-            |_, _, _| {},
+            move |s, _, _| {
+                if allowed {
+                    // It may have been for the project's own commands: the
+                    // daemon is asked again, which keeps them.
+                    s.commands.retain(|_, listed| listed.is_none());
+                }
+            },
         );
     }
 

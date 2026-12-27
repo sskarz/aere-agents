@@ -197,6 +197,11 @@ struct Answers {
     session: Vec<Wanted>,
     turn: Vec<Wanted>,
     declined: Vec<Wanted>,
+    /// How many of its sessions run: for a moment two, where one begins
+    /// while the last is still ending.
+    sessions: usize,
+    /// The last of them has ended or is being stopped, and no other began.
+    left: bool,
     /// The cards that are up, with who waits for them.
     asking: Vec<(Wanted, watch::Receiver<Option<bool>>)>,
     /// Since when a card about a site is up, and how long others were.
@@ -264,7 +269,7 @@ impl Sites {
     }
 
     /// The card for `wanted` was answered, or went away unanswered (`None`).
-    fn answered(&self, thread: &ThreadId, wanted: &Wanted, decision: Option<DecisionKind>) -> bool {
+    fn answered(&self, thread: &ThreadId, wanted: &Wanted, decision: Option<DecisionKind>) {
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
         answers.asking.retain(|(asked, _)| asked != wanted);
@@ -278,13 +283,9 @@ impl Sites {
             Some(DecisionKind::AllowSession) => &mut answers.session,
             Some(DecisionKind::AllowOnce) => &mut answers.turn,
             Some(_) => &mut answers.declined,
-            None => return false,
+            None => return,
         };
         list.push(wanted.clone());
-        matches!(
-            decision,
-            Some(DecisionKind::AllowSession | DecisionKind::AllowOnce)
-        )
     }
 
     /// The thread's turn ended, and the answers that were for it. Whether
@@ -295,6 +296,35 @@ impl Sites {
             answers.declined.clear();
             !std::mem::take(&mut answers.turn).is_empty()
         })
+    }
+
+    fn session_began(&self, thread: &ThreadId) {
+        let mut threads = lock(&self.0);
+        let answers = threads.entry(thread.clone()).or_default();
+        answers.sessions += 1;
+        answers.left = false;
+    }
+
+    /// One of its sessions ended. Whether no agent is there now.
+    fn session_ended(&self, thread: &ThreadId) -> bool {
+        let mut threads = lock(&self.0);
+        let answers = threads.entry(thread.clone()).or_default();
+        answers.sessions = answers.sessions.saturating_sub(1);
+        answers.left |= answers.sessions == 0;
+        answers.left
+    }
+
+    /// The thread is being stopped: its agent counts as gone from now on,
+    /// however long its session takes to end.
+    pub(crate) fn stopping(&self, thread: &ThreadId) {
+        let mut threads = lock(&self.0);
+        threads.entry(thread.clone()).or_default().left = true;
+    }
+
+    /// Whether a question would be for an agent that is there no more: a
+    /// script or a page it left behind may still want something.
+    pub(crate) fn agent_left(&self, thread: &ThreadId) -> bool {
+        lock(&self.0).get(thread).is_some_and(|a| a.left)
     }
 
     /// The thread is gone.
@@ -311,6 +341,24 @@ impl Sites {
             }
         }
         threads.keys().cloned().collect()
+    }
+}
+
+/// One session of a thread's agent, for as long as this is kept. Dropping
+/// it ends what the agent was allowed for the turn, and nobody is asked for
+/// it any more, unless another session of the thread runs.
+pub(crate) struct AgentThere {
+    core: Weak<Core>,
+    thread: ThreadId,
+}
+
+impl Drop for AgentThere {
+    fn drop(&mut self) {
+        if let Some(core) = self.core.upgrade()
+            && core.sites.session_ended(&self.thread)
+        {
+            core.sites_turn_ended(&self.thread);
+        }
     }
 }
 
@@ -372,6 +420,15 @@ impl Core {
         }
     }
 
+    /// A session of the thread's agent began.
+    pub(crate) fn agent_came(self: &Arc<Self>, thread: &ThreadId) -> AgentThere {
+        self.sites.session_began(thread);
+        AgentThere {
+            core: Arc::downgrade(self),
+            thread: thread.clone(),
+        }
+    }
+
     /// The thread's agent may use less than before.
     pub(crate) fn sites_narrowed(self: &Arc<Self>, thread: &ThreadId) {
         self.pages.end_captures(thread, &*self.site_gate(thread));
@@ -412,19 +469,20 @@ impl Core {
             "The user didn't allow {site} in the browser. Don't try another way to get \
              there; ask them what they want instead."
         );
-        self.ask_for(thread, Wanted::Site(site), title, reason, declined)
+        self.ask_for(thread, Wanted::Site(site), title, reason, &name, declined)
             .await
     }
 
     /// Ask the person whether `thread`'s agent may have what is `wanted`,
-    /// unless they said already. `declined` is what the agent is told when
-    /// it may not.
+    /// unless they said already. `covers` is what the card says a yes that
+    /// lasts is for, `declined` what the agent is told when it may not.
     pub(crate) async fn ask_for(
         self: &Arc<Self>,
         thread: &ThreadId,
         wanted: Wanted,
         title: String,
         reason: String,
+        covers: &str,
         declined: String,
     ) -> CoreResult<()> {
         if self.has_full_access(thread) {
@@ -444,16 +502,29 @@ impl Core {
                 // A task of its own: the card stays up, and its answer
                 // counts, whoever stops waiting for it.
                 let (core, thread) = (self.clone(), thread.clone());
+                let covers = format!("{covers} in this chat, until Aere stops");
                 tokio::spawn(async move {
+                    let note = {
+                        let (core, thread, wanted) = (core.clone(), thread.clone(), wanted.clone());
+                        move |decision| core.sites.answered(&thread, &wanted, Some(decision))
+                    };
                     let options = vec![
                         DecisionKind::AllowOnce,
                         DecisionKind::AllowSession,
                         DecisionKind::Deny,
                     ];
-                    let decision = core.ask_agent_for(&thread, title, reason, options).await;
-                    let decision = decision.ok().flatten();
-                    let allowed = core.sites.answered(&thread, &wanted, decision);
-                    say.send_replace(Some(allowed));
+                    let decision = core
+                        .ask_agent_for(&thread, title, reason, Some(covers), options, note)
+                        .await
+                        .ok()
+                        .flatten();
+                    if decision.is_none() {
+                        core.sites.answered(&thread, &wanted, None);
+                    }
+                    say.send_replace(Some(matches!(
+                        decision,
+                        Some(DecisionKind::AllowSession | DecisionKind::AllowOnce)
+                    )));
                 });
                 answer
             }
@@ -666,7 +737,7 @@ mod tests {
             // One card per site, however many want it.
             assert!(matches!(sites.want(&thread, site), Standing::Asked(_)));
             let yes = decision != DecisionKind::Deny;
-            assert_eq!(sites.answered(&thread, site, Some(decision)), yes);
+            sites.answered(&thread, site, Some(decision));
             assert_eq!(sites.allows(&thread, site), yes);
             // One thread's answer is no other's.
             assert!(!sites.allows(&other, site));
@@ -680,6 +751,31 @@ mod tests {
         assert!(unasked(&sites, &thread, &no));
         assert_eq!(sites.forget(), std::slice::from_ref(&thread));
         assert!(!sites.allows(&thread, &always));
+    }
+
+    #[test]
+    fn an_agent_is_there_until_its_last_session_ends() {
+        let sites = Sites::default();
+        let (thread, other) = (ThreadId::new(), ThreadId::new());
+        // One that never ran hasn't left.
+        assert!(!sites.agent_left(&thread));
+        sites.session_began(&thread);
+        sites.session_began(&other);
+        // The next one began before the last had ended.
+        sites.session_began(&thread);
+        assert!(!sites.session_ended(&thread) && !sites.agent_left(&thread));
+        assert!(sites.session_ended(&thread) && sites.agent_left(&thread));
+        assert!(!sites.agent_left(&other));
+        sites.session_began(&thread);
+        assert!(!sites.agent_left(&thread));
+        // One that is being stopped is gone at once, and stays so when its
+        // session ends; the next one isn't touched by that end.
+        sites.stopping(&thread);
+        assert!(sites.agent_left(&thread));
+        sites.session_began(&thread);
+        assert!(!sites.session_ended(&thread) && !sites.agent_left(&thread));
+        sites.stopping(&thread);
+        assert!(sites.session_ended(&thread) && sites.agent_left(&thread));
     }
 
     #[test]
@@ -704,7 +800,7 @@ mod tests {
         let thread = ThreadId::new();
         let here = wanted("https://here.test");
         assert!(unasked(&sites, &thread, &here));
-        assert!(!sites.answered(&thread, &here, None));
+        sites.answered(&thread, &here, None);
         assert!(!sites.allows(&thread, &here));
         assert!(unasked(&sites, &thread, &here));
     }

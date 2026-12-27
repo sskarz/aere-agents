@@ -36,6 +36,8 @@ pub(crate) struct Hub {
     pub shutdown: watch::Sender<bool>,
     /// Web access, for the local clients that manage it.
     pub web: Option<Arc<crate::web::Web>>,
+    /// Where other machines come in, likewise.
+    pub door: crate::door::Doorway,
 }
 
 /// Who is on the other end.
@@ -63,7 +65,7 @@ const MAX_REMOTE_SUBSCRIPTIONS: usize = 256;
 /// Serve a local client on the daemon's socket (`loft_client::local`).
 /// `app_key` is what the person's own programs show.
 pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<SecretString>) {
-    let mut stream = Stalled::new(stream, WRITE_TIMEOUT);
+    let mut stream = Stalled::new(stream, WRITE_TIMEOUT).hanging_up(loft_client::local::hang_up);
     let first = inbox::message(&mut stream, MAX_KEY_FRAME_LEN);
     let peer = match tokio::time::timeout(KEY_TIME, first).await {
         Ok(Ok(first)) => who(&first, &app_key, &hub.core),
@@ -86,6 +88,18 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
         }
         connection => connection,
     };
+    // What the app says next tells whether it is the app that talks here.
+    let mut next = None;
+    if agent.is_none() {
+        let Ok(said) = inbox::message(&mut stream, MAX_FRAME_LEN).await else {
+            return;
+        };
+        if let Ok(ClientMsg::Attach) = serde_json::from_slice(&said) {
+            crate::attach::serve(stream, crate::door::of(&hub).ok()).await;
+            return;
+        }
+        next = Some(Bytes::from(said));
+    }
     let (hears, says) = tokio::io::split(stream);
     let (out_tx, waiting) = outbox_of(agent.as_ref());
     let inbox = match &agent {
@@ -97,6 +111,7 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
         let frame = inbox.next().await.ok()?;
         Some((frame, inbox))
     });
+    let frames = futures::stream::iter(next).chain(frames);
     let serve = async {
         let frames = pin!(frames);
         let mut write = pin!(write_all(waiting, says));
@@ -353,7 +368,7 @@ where
             }
         };
         match msg {
-            ClientMsg::Key { .. } | ClientMsg::Hello(_) => {}
+            ClientMsg::Key { .. } | ClientMsg::Attach | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
                 if let Some(agent) = &agent {
                     let Some(permit) = agent.slot() else {
@@ -489,6 +504,11 @@ where
                     Topic::Devices => {
                         tokio::spawn(forward_devices(core.clone(), sub_id, out_tx.clone()))
                     }
+                    topic @ (Topic::Door | Topic::DoorPage) => {
+                        let is_page = topic == Topic::DoorPage;
+                        let door = hub.door.clone();
+                        tokio::spawn(crate::door::forward(door, is_page, sub_id, out_tx.clone()))
+                    }
                     topic => {
                         // A browser session that may not use the browser isn't
                         // told about pages.
@@ -576,6 +596,25 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
                 status: web.status(),
             })
         }
+        Request::DoorShare { on } => {
+            let shared = crate::door::of(hub)?.share(on).await;
+            shared.map(|()| Response::Ok).map_err(crate::door::unsaved)
+        }
+        Request::DoorAnswer { allow, code } => {
+            let answered = crate::door::of(hub)?.answer(allow, code).await;
+            if answered.map_err(crate::door::unsaved)? {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "nobody with this code is asking any more",
+                ))
+            }
+        }
+        Request::DoorRemove { id } => {
+            let removed = crate::door::of(hub)?.remove(id).await;
+            removed.map(|()| Response::Ok).map_err(crate::door::unsaved)
+        }
         // The listener follows the config; answer once it has caught up, so
         // a status asked right after is true.
         Request::ReloadConfig => {
@@ -609,7 +648,7 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
             | Snapshot::Terminal { seq, .. }
             | Snapshot::Page { seq, .. }
             | Snapshot::Device { seq, .. } => *seq,
-            Snapshot::Devices { .. } => 0,
+            Snapshot::Devices { .. } | Snapshot::Door { .. } => 0,
         };
         if out
             .send(ServerMsg::Snapshot { sub_id, snapshot })
@@ -974,7 +1013,12 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
     match topic {
         Topic::Workspace => event.is_workspace_event(),
         Topic::Thread(id) => event.thread_id() == Some(id),
-        Topic::Terminal(_) | Topic::Page(_) | Topic::Devices | Topic::Device(_) => false,
+        Topic::Terminal(_)
+        | Topic::Page(_)
+        | Topic::Devices
+        | Topic::Device(_)
+        | Topic::Door
+        | Topic::DoorPage => false,
     }
 }
 

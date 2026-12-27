@@ -5051,7 +5051,8 @@ impl WorkspaceView {
             .as_deref()
             .map(|e| crate::model_picker::effort_label(e).to_owned());
         let current_mode = {
-            use crate::model_picker::{mode_name, mode_of};
+            use crate::model_picker::mode_name;
+            use loft_protocol::mode_of;
             let modes = self.store.read(cx).modes_of(&model.thread);
             let (level, id) = mode_of(&model.thread, modes);
             // One of unknown reach is shown by its name alone.

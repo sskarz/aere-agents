@@ -1,0 +1,828 @@
+// Changed for Aere Agents.
+// Added for Aere Agents.
+//! What a project's own files have an agent start or allow by itself, and
+//! what the person said to that.
+//!
+//! A repository can bring tool servers, hooks and permissions for the agents
+//! that work in it, and an agent started by us takes them without a word. So
+//! the person is asked first, in the thread, the way it is done for a
+//! worktree's setup command. A yes holds for this agent in this project for
+//! as long as nothing of it changes.
+
+use crate::{Core, agent_env, harness_config, lock};
+use loft_harness::{Brought, Harness, ProjectFiles};
+use loft_protocol::{
+    DecisionKind, HarnessId, PermissionMode, ProjectId, RequestId, RequestKind, RequestStatus,
+    RuntimeRequest, ThreadId, TurnId,
+};
+use sha2::{Digest as _, Sha256};
+use std::path::Path;
+
+/// What stands for `brought` in the approvals: other files, other words or
+/// another order give another one. `None` when it can't be told whether it
+/// stays the same.
+fn print_of(brought: &[Brought]) -> Option<String> {
+    let mut hash = Sha256::new();
+    for b in brought {
+        for part in [&b.file, &b.name, b.whole.as_ref()?] {
+            hash.update((part.len() as u64).to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+/// Where the answers are kept: apart from the project's commands.
+fn key(project: &ProjectId, harness: &HarnessId) -> String {
+    format!("{project}/{harness}")
+}
+
+impl Core {
+    pub(crate) fn files_approved(
+        &self,
+        project: &ProjectId,
+        harness: &HarnessId,
+        brought: &[Brought],
+    ) -> bool {
+        print_of(brought).is_some_and(|print| self.is_allowed(&key(project, harness), &print))
+    }
+
+    /// Remember the yes to `brought`, with the project's allowed commands.
+    pub(crate) fn approve_files(
+        &self,
+        project: &ProjectId,
+        harness: &HarnessId,
+        brought: &[Brought],
+    ) {
+        let Some(print) = print_of(brought) else {
+            return;
+        };
+        if let Err(err) = self.allow(&key(project, harness), vec![print]) {
+            tracing::warn!(err = %err.message, "couldn't keep the approval of a project's files");
+        }
+        // The agent's commands there may be more now.
+        lock(&self.commands).retain(|(agent, _), _| agent != harness.as_str());
+    }
+
+    /// What the project's files bring for an agent that starts in `cwd`.
+    pub(crate) fn project_files(&self, harness: &dyn Harness, cwd: &Path) -> Vec<Brought> {
+        let hcfg = harness_config(&self.config(), &harness.id());
+        harness.project_files(cwd, &agent_env(&self.env(), &hcfg))
+    }
+
+    /// What a program that only asks the agent something in `cwd` is to do
+    /// with the project's files. Nobody is asked for that: what isn't
+    /// allowed is left out. `None` when the agent can't do that. Blocking.
+    pub(crate) fn project_files_unasked(
+        &self,
+        harness: &dyn Harness,
+        cwd: &Path,
+    ) -> Option<ProjectFiles> {
+        let brought = self.project_files(harness, cwd);
+        if brought.is_empty() {
+            return Some(ProjectFiles::BringNothing);
+        }
+        let (project, threads) = self
+            .with_store(|s| Ok((s.project_by_path(&cwd.to_string_lossy())?, s.threads()?)))
+            .unwrap_or_default();
+        let mut here = threads.iter().filter(|t| Path::new(&t.cwd) == cwd);
+        let project = project
+            .map(|p| p.id)
+            .or_else(|| Some(here.clone().next()?.project_id.clone()));
+        let id = harness.id();
+        // An agent with full access works here: it could run all of it.
+        let full =
+            here.any(|t| t.harness == id && t.permission_mode == Some(PermissionMode::FullAccess));
+        if full || project.is_some_and(|p| self.files_approved(&p, &id, &brought)) {
+            return Some(ProjectFiles::Allowed);
+        }
+        harness
+            .leaves_out(&brought)
+            .then_some(ProjectFiles::LeftOut)
+    }
+}
+
+/// The card that asks about `brought`.
+pub(crate) fn request(
+    thread: &ThreadId,
+    turn: Option<TurnId>,
+    harness: &dyn Harness,
+    brought: &[Brought],
+) -> RuntimeRequest {
+    let agent = crate::forks::harness_display(&harness.id());
+    let mut files: Vec<&str> = brought.iter().map(|b| b.file.as_str()).collect();
+    files.dedup();
+    let more = files.len().saturating_sub(3);
+    files.truncate(3);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    let brings: Vec<serde_json::Value> = brought
+        .iter()
+        .map(|b| {
+            let name = if b.name.is_empty() {
+                b.file.clone()
+            } else {
+                format!("{} · {}", b.file, b.name)
+            };
+            serde_json::json!([name, b.what])
+        })
+        .collect();
+    let without = harness.leaves_out(brought);
+    let mut options = vec![DecisionKind::AllowOnce];
+    if without {
+        options.push(DecisionKind::Deny);
+    }
+    options.push(DecisionKind::DenyAndStop);
+    let denied = if without {
+        format!(
+            "Denied, {agent} starts without this project's settings, and may not see its \
+             instructions."
+        )
+    } else {
+        format!("{agent} can't start without them.")
+    };
+    let holds = if brought.iter().all(|b| b.whole.is_some()) {
+        "in this project without asking until they change"
+    } else {
+        "this time: not all of it could be looked at, so you are asked again"
+    };
+    RuntimeRequest {
+        id: RequestId::new(),
+        thread_id: thread.clone(),
+        turn_id: turn,
+        item_id: None,
+        kind: RequestKind::ToolApproval,
+        title: format!("Project settings for {agent}: {}{more}", files.join(", ")),
+        detail: serde_json::json!({
+            "project_files": brings,
+            "decision_reason": format!(
+                "{agent} starts or allows these by itself. Allowed, it does so {holds}. {denied}"
+            ),
+        }),
+        options,
+        status: RequestStatus::Open,
+        decision: None,
+        opened_at_ms: loft_store::now_ms(),
+        reply: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CoreOptions;
+    use crate::tests::{git, new_thread, thread_snapshot, wait_for};
+    use loft_harness::brought::Finder;
+    use loft_harness::fake::FakeHarness;
+    use loft_harness::{Capabilities, SessionConfig, SessionHandle};
+    use loft_protocol::{
+        ErrorCode, ItemBody, Request, Response, SlashCommandInfo, Thread, ThreadStatus, TurnStatus,
+    };
+    use loft_store::Store;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// An agent that takes servers from a project's `agent.json`, and what
+    /// its sessions were to do with them.
+    #[derive(Default, Clone)]
+    struct Agent {
+        /// The second of two.
+        other: bool,
+        needs_them: bool,
+        fails: Arc<AtomicBool>,
+        started: Arc<Mutex<Vec<ProjectFiles>>>,
+    }
+
+    impl Harness for Agent {
+        fn id(&self) -> HarnessId {
+            if self.other {
+                return HarnessId::claude();
+            }
+            FakeHarness.id()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            FakeHarness.capabilities()
+        }
+
+        fn project_files(&self, cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+            assert!(env.contains_key("OURS"), "not the agent's environment");
+            let mut finder = Finder::new(cwd);
+            finder.settings(&cwd.join("agent.json"), &["model"], &["servers"]);
+            finder.found()
+        }
+
+        fn leaves_out(&self, _: &[Brought]) -> bool {
+            !self.needs_them
+        }
+
+        fn list_commands(
+            &self,
+            _: &HashMap<String, String>,
+            _: Option<PathBuf>,
+            _: &str,
+            files: ProjectFiles,
+        ) -> anyhow::Result<Vec<SlashCommandInfo>> {
+            Ok(vec![SlashCommandInfo {
+                name: format!("{files:?}"),
+                ..Default::default()
+            }])
+        }
+
+        fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+            self.started.lock().unwrap().push(cfg.project_files);
+            anyhow::ensure!(!self.fails.load(Ordering::SeqCst), "no agent today");
+            FakeHarness.open_session(cfg)
+        }
+    }
+
+    struct Bench {
+        _temp: tempfile::TempDir,
+        dir: PathBuf,
+        agent: Agent,
+        core: Arc<Core>,
+    }
+
+    impl Bench {
+        fn new(needs_them: bool) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            // Projects are known by their real folder.
+            let dir = loft_config::canonicalize(temp.path()).unwrap();
+            let agent = Agent {
+                needs_them,
+                ..Default::default()
+            };
+            let core = Self::core(&dir, &agent);
+            Self {
+                _temp: temp,
+                dir,
+                agent,
+                core,
+            }
+        }
+
+        fn core(dir: &Path, agent: &Agent) -> Arc<Core> {
+            let paths = loft_config::Paths::new(dir.join("home"));
+            std::fs::create_dir_all(paths.private_dir()).unwrap();
+            Core::new(
+                Store::open(&dir.join("db.sqlite")).unwrap(),
+                vec![
+                    Arc::new(agent.clone()),
+                    Arc::new(Agent {
+                        other: true,
+                        ..agent.clone()
+                    }),
+                ],
+                CoreOptions {
+                    env: Arc::new(HashMap::from([
+                        ("PATH".into(), std::env::var("PATH").unwrap()),
+                        ("OURS".into(), "1".into()),
+                    ])),
+                    paths: Some(paths),
+                    flush_interval: Duration::from_millis(20),
+                    worktrees_dir: dir.join("worktrees"),
+                    ..Default::default()
+                },
+            )
+        }
+
+        /// A project's folder whose file has `server` run.
+        fn project(&self, name: &str, server: &str) -> PathBuf {
+            let dir = self.dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = serde_json::json!({ "servers": { "db": { "command": server } } });
+            std::fs::write(dir.join("agent.json"), file.to_string()).unwrap();
+            dir
+        }
+
+        async fn send(&self, thread: &Thread) {
+            self.core
+                .handle(Request::SendMessage {
+                    thread_id: thread.id.clone(),
+                    text: "go".into(),
+                    attachments: vec![],
+                })
+                .await
+                .unwrap();
+        }
+
+        async fn mode(&self, thread: &Thread, mode: impl Into<Option<PermissionMode>>) {
+            let set = Request::SetPermissionMode {
+                thread_id: thread.id.clone(),
+                mode: mode.into(),
+                id: None,
+            };
+            self.core.handle(set).await.unwrap();
+        }
+
+        async fn info(&self, thread: &Thread) -> Result<Response, ErrorCode> {
+            let info = Request::AgentInfo {
+                thread_id: thread.id.clone(),
+                kind: loft_protocol::AgentInfoKind::Context,
+            };
+            self.core.handle(info).await.map_err(|err| err.code)
+        }
+
+        async fn start(&self, project: &Path) -> Thread {
+            let thread = new_thread(&self.core, project).await;
+            self.send(&thread).await;
+            thread
+        }
+
+        /// The question of `thread`, once it asks.
+        async fn asked(&self, thread: &Thread) -> RuntimeRequest {
+            let waits = |t: &Thread, _: &[_]| t.status == ThreadStatus::WaitingApproval;
+            wait_for(&self.core, &thread.id, waits).await;
+            let (_, _, _, requests) = thread_snapshot(&self.core, &thread.id);
+            let open = |r: &RuntimeRequest| r.status == RequestStatus::Open;
+            requests.into_iter().find(open).unwrap()
+        }
+
+        async fn answer(&self, thread: &Thread, decision: DecisionKind) -> RuntimeRequest {
+            let request = self.asked(thread).await;
+            self.core
+                .handle(Request::RespondRequest {
+                    thread_id: thread.id.clone(),
+                    request_id: request.id.clone(),
+                    decision,
+                    reply: None,
+                })
+                .await
+                .unwrap();
+            request
+        }
+
+        /// How the latest turn of `thread` ended, and how often it asked.
+        async fn ended(&self, thread: &Thread) -> (TurnStatus, usize) {
+            let over = |t: &Thread, turns: &[loft_protocol::Turn]| {
+                t.status == ThreadStatus::Idle && turns.iter().all(|t| t.status.is_terminal())
+            };
+            wait_for(&self.core, &thread.id, over).await;
+            let (_, turns, _, requests) = thread_snapshot(&self.core, &thread.id);
+            (turns.last().unwrap().status, requests.len())
+        }
+
+        fn started(&self) -> Vec<ProjectFiles> {
+            std::mem::take(&mut self.agent.started.lock().unwrap())
+        }
+
+        async fn commands(&self, cwd: &Path) -> String {
+            self.commands_of(self.agent.id(), cwd).await
+        }
+
+        /// Has the agent start again with the next message.
+        async fn effort(&self, thread: &Thread, effort: &str) {
+            let effort = Request::SetEffort {
+                thread_id: thread.id.clone(),
+                effort: Some(effort.into()),
+            };
+            self.core.handle(effort).await.unwrap();
+        }
+
+        async fn commands_of(&self, harness: HarnessId, cwd: &Path) -> String {
+            let request = Request::ListCommands {
+                harness,
+                cwd: cwd.to_string_lossy().into_owned(),
+            };
+            match self.core.handle(request).await.unwrap() {
+                Response::Commands { commands } => commands.into_iter().map(|c| c.name).collect(),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_starts_only_once_the_person_answered_for_the_projects_files() {
+        let mut bench = Bench::new(false);
+        let project = bench.project("project", "serve one");
+        let done = TurnStatus::Completed;
+
+        // Denied: it starts without them, and goes on that way.
+        let first = bench.start(&project).await;
+        let asked = bench.asked(&first).await;
+        assert!(bench.started().is_empty(), "started before the answer");
+        assert_eq!(asked.title, "Project settings for Fake: agent.json");
+        assert_eq!(
+            asked.detail["project_files"],
+            serde_json::json!([["agent.json · db", "serve one"]])
+        );
+        bench.answer(&first, DecisionKind::Deny).await;
+        assert_eq!(bench.ended(&first).await, (done, 1));
+        assert_eq!(bench.started(), [ProjectFiles::LeftOut]);
+        assert_eq!(bench.commands(&project).await, "LeftOut");
+
+        // Allowed: it starts with them, from then on unasked.
+        let second = bench.start(&project).await;
+        bench.answer(&second, DecisionKind::AllowOnce).await;
+        assert_eq!(bench.ended(&second).await, (done, 1));
+        let third = bench.start(&project).await;
+        assert_eq!(bench.ended(&third).await, (done, 0));
+        assert_eq!(bench.started(), [ProjectFiles::Allowed; 2]);
+        assert_eq!(bench.commands(&project).await, "Allowed");
+
+        // Also after a restart, but not in another project.
+        bench.core = Bench::core(&bench.dir, &bench.agent);
+        let fourth = bench.start(&project).await;
+        assert_eq!(bench.ended(&fourth).await, (done, 0));
+        assert_eq!(bench.started(), [ProjectFiles::Allowed]);
+        let other = bench.project("other", "serve one");
+        let fifth = bench.start(&other).await;
+        bench.answer(&fifth, DecisionKind::DenyAndStop).await;
+        let stopped = TurnStatus::Interrupted;
+        assert_eq!(bench.ended(&fifth).await, (stopped, 1));
+
+        // What changed is asked about again, also while it is asked about.
+        bench.project("project", "serve two");
+        let sixth = bench.start(&project).await;
+        bench.asked(&sixth).await;
+        bench.project("project", "serve three");
+        let two = bench.answer(&sixth, DecisionKind::AllowOnce).await;
+        assert_eq!(two.detail["project_files"][0][1], "serve two");
+        let three = bench.answer(&sixth, DecisionKind::DenyAndStop).await;
+        assert_eq!(three.detail["project_files"][0][1], "serve three");
+        assert_eq!(bench.ended(&sixth).await, (stopped, 2));
+        assert!(bench.started().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_needs_the_projects_files_starts_with_them_or_not_at_all() {
+        let bench = Bench::new(true);
+        let project = bench.project("project", "serve");
+        let thread = bench.start(&project).await;
+        let asked = bench.answer(&thread, DecisionKind::Deny).await;
+        assert_eq!(
+            asked.options,
+            [DecisionKind::AllowOnce, DecisionKind::DenyAndStop]
+        );
+        let stopped = TurnStatus::Interrupted;
+        assert_eq!(bench.ended(&thread).await, (stopped, 1));
+        // The next message asks again; stopping the turn takes that back.
+        bench.send(&thread).await;
+        bench.asked(&thread).await;
+        let stop = Request::Interrupt {
+            thread_id: thread.id.clone(),
+        };
+        bench.core.handle(stop).await.unwrap();
+        assert_eq!(bench.ended(&thread).await, (stopped, 2));
+        assert!(bench.started().is_empty());
+        let (_, _, _, requests) = thread_snapshot(&bench.core, &thread.id);
+        let no = Some(DecisionKind::DenyAndStop);
+        assert_eq!(requests[1].decision, no);
+        // An answer that comes later is none.
+        let late = Request::RespondRequest {
+            thread_id: thread.id.clone(),
+            request_id: requests[1].id.clone(),
+            decision: DecisionKind::AllowOnce,
+            reply: None,
+        };
+        let late = bench.core.handle(late).await.unwrap_err();
+        assert_eq!(late.code, ErrorCode::NotFound);
+        assert_eq!(bench.commands(&project).await, "");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_asked_where_nothing_is_brought_or_all_is_allowed() {
+        let bench = Bench::new(false);
+        let done = TurnStatus::Completed;
+        let plain = bench.dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("agent.json"), r#"{"model": "x"}"#).unwrap();
+        let thread = bench.start(&plain).await;
+        assert_eq!(bench.ended(&thread).await, (done, 0));
+
+        let project = bench.project("project", "serve");
+        let thread = new_thread(&bench.core, &project).await;
+        // Without a message there is no turn to ask in.
+        assert_eq!(bench.info(&thread).await.unwrap_err(), ErrorCode::Conflict);
+        assert_eq!(bench.commands(&project).await, "LeftOut");
+        bench.mode(&thread, PermissionMode::FullAccess).await;
+        bench.send(&thread).await;
+        assert_eq!(bench.ended(&thread).await, (done, 0));
+        assert_eq!(
+            bench.started(),
+            [ProjectFiles::BringNothing, ProjectFiles::Allowed]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_holds_whatever_was_said_elsewhere_meanwhile() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let (done, no) = (TurnStatus::Completed, DecisionKind::Deny);
+        let (denied, allowed) = (bench.start(&project).await, bench.start(&project).await);
+        bench.asked(&denied).await;
+        bench.answer(&allowed, DecisionKind::AllowOnce).await;
+        assert_eq!(bench.ended(&allowed).await, (done, 1));
+        assert_eq!(bench.started(), [ProjectFiles::Allowed]);
+        // Nothing gets it started while it is asked.
+        assert_eq!(bench.info(&denied).await.unwrap_err(), ErrorCode::Conflict);
+        assert!(bench.started().is_empty());
+        bench.answer(&denied, no).await;
+        assert_eq!(bench.ended(&denied).await, (done, 1));
+        assert_eq!(bench.started(), [ProjectFiles::LeftOut]);
+        let (_, _, items, _) = thread_snapshot(&bench.core, &denied.id);
+        let says = |i: &loft_protocol::Item| matches!(&i.body, ItemBody::Notice { text, .. } if text.starts_with("Started without"));
+        assert_eq!(items.iter().filter(|i| says(i)).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn what_full_access_let_in_is_asked_about_once_it_ends() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let done = TurnStatus::Completed;
+        let thread = new_thread(&bench.core, &project).await;
+        bench.mode(&thread, PermissionMode::FullAccess).await;
+        bench.send(&thread).await;
+        assert_eq!(bench.ended(&thread).await, (done, 0));
+        assert_eq!(bench.commands(&project).await, "Allowed");
+        let other = bench.commands_of(HarnessId::claude(), &project).await;
+        assert_eq!(other, "LeftOut", "it has no full access here");
+        assert_eq!(bench.started(), [ProjectFiles::Allowed]);
+        // Every other mode asks.
+        for mode in [
+            PermissionMode::Auto,
+            PermissionMode::AcceptEdits,
+            PermissionMode::ReadOnly,
+            PermissionMode::AskAll,
+        ] {
+            bench.mode(&thread, mode).await;
+            bench.send(&thread).await;
+            bench.answer(&thread, DecisionKind::DenyAndStop).await;
+            bench.ended(&thread).await;
+            assert!(bench.started().is_empty(), "{mode:?}");
+        }
+        // A no holds until full access is given: that is the later word.
+        bench.send(&thread).await;
+        bench.answer(&thread, DecisionKind::Deny).await;
+        assert_eq!(bench.ended(&thread).await, (done, 5));
+        for (mode, starts, effort) in [
+            (PermissionMode::AskAll, ProjectFiles::LeftOut, "low"),
+            (PermissionMode::FullAccess, ProjectFiles::Allowed, "high"),
+        ] {
+            bench.started();
+            bench.mode(&thread, mode).await;
+            bench.effort(&thread, effort).await;
+            bench.send(&thread).await;
+            assert_eq!(bench.ended(&thread).await, (done, 5));
+            assert_eq!(bench.started(), [starts]);
+        }
+    }
+
+    #[tokio::test]
+    async fn what_can_change_without_a_trace_is_asked_about_each_time() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let large = " ".repeat(5 * 1024 * 1024);
+        std::fs::write(project.join("agent.json"), large).unwrap();
+        let thread = new_thread(&bench.core, &project).await;
+        for (n, effort) in ["low", "high"].into_iter().enumerate() {
+            bench.effort(&thread, effort).await;
+            bench.send(&thread).await;
+            let asked = bench.answer(&thread, DecisionKind::AllowOnce).await;
+            let reason = asked.detail["decision_reason"].as_str().unwrap();
+            assert!(reason.contains("so you are asked again"), "{reason}");
+            assert_eq!(bench.ended(&thread).await, (TurnStatus::Completed, n + 1));
+            assert_eq!(bench.started(), [ProjectFiles::Allowed]);
+        }
+        assert_eq!(bench.commands(&project).await, "LeftOut");
+    }
+
+    #[tokio::test]
+    async fn a_yes_is_kept_when_the_agent_fails_to_start() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        bench.agent.fails.store(true, Ordering::SeqCst);
+        let thread = bench.start(&project).await;
+        bench.answer(&thread, DecisionKind::AllowOnce).await;
+        assert_eq!(bench.ended(&thread).await, (TurnStatus::Failed, 1));
+        bench.agent.fails.store(false, Ordering::SeqCst);
+        bench.send(&thread).await;
+        assert_eq!(bench.ended(&thread).await, (TurnStatus::Completed, 1));
+        assert_eq!(bench.started(), [ProjectFiles::Allowed; 2]);
+    }
+
+    #[tokio::test]
+    async fn what_changed_while_it_was_asked_is_not_the_agents_change() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        git(&project, &["init", "-q"]);
+        let thread = bench.start(&project).await;
+        bench.asked(&thread).await;
+        std::fs::write(project.join("mine.txt"), "mine").unwrap();
+        bench.answer(&thread, DecisionKind::AllowOnce).await;
+        bench.ended(&thread).await;
+        let (_, turns, _, _) = thread_snapshot(&bench.core, &thread.id);
+        let before = turns[0].checkpoint_before.clone().unwrap();
+        let file = format!("{before}:mine.txt");
+        assert_eq!(git(&project, &["show", &file]), "mine");
+    }
+
+    #[tokio::test]
+    async fn it_is_asked_after_the_worktrees_setup() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let config = project.join(".agentloft/config.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(config, "[worktree]\nsetup = \"echo a > made.txt\"\n").unwrap();
+        git(&project, &["init", "-q", "-b", "main"]);
+        git(&project, &["add", "."]);
+        git(&project, &["commit", "-qm", "all"]);
+        let thread = new_thread(&bench.core, &project).await;
+        let own_worktree = Request::SetThreadWorkspace {
+            thread_id: thread.id.clone(),
+            worktree: true,
+            base: None,
+        };
+        bench.core.handle(own_worktree).await.unwrap();
+        bench.send(&thread).await;
+        let setup = bench.answer(&thread, DecisionKind::AllowOnce).await;
+        assert!(setup.title.starts_with("Worktree setup: "));
+        let files = async {
+            loop {
+                let asked = bench.asked(&thread).await;
+                if asked.id != setup.id {
+                    return asked;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert_eq!(files.await.title, "Project settings for Fake: agent.json");
+        let (now, _, _, _) = thread_snapshot(&bench.core, &thread.id);
+        assert!(Path::new(&now.cwd).join("made.txt").exists());
+        assert!(bench.started().is_empty());
+        bench.answer(&thread, DecisionKind::AllowOnce).await;
+        assert_eq!(bench.ended(&thread).await, (TurnStatus::Completed, 2));
+        assert_eq!(bench.started(), [ProjectFiles::Allowed]);
+        // The worktree is the project's.
+        assert_eq!(bench.commands(Path::new(&now.cwd)).await, "Allowed");
+    }
+
+    #[tokio::test]
+    async fn another_agent_is_asked_about_anew_in_the_same_thread() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let done = TurnStatus::Completed;
+        let thread = bench.start(&project).await;
+        bench.answer(&thread, DecisionKind::AllowOnce).await;
+        assert_eq!(bench.ended(&thread).await, (done, 1));
+        let other = Request::SetThreadHarness {
+            thread_id: thread.id.clone(),
+            harness: HarnessId::claude(),
+            model: None,
+            effort: None,
+        };
+        bench.core.handle(other).await.unwrap();
+        bench.send(&thread).await;
+        bench.answer(&thread, DecisionKind::Deny).await;
+        assert_eq!(bench.ended(&thread).await, (done, 2));
+        let (first, second) = (ProjectFiles::Allowed, ProjectFiles::LeftOut);
+        assert_eq!(bench.started(), [first, second]);
+    }
+
+    #[tokio::test]
+    async fn full_access_ends_only_once_nothing_runs_on_with_what_it_let_in() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let thread = new_thread(&bench.core, &project).await;
+        bench.mode(&thread, PermissionMode::FullAccess).await;
+        let send = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "bgagents".into(),
+            attachments: vec![],
+        };
+        bench.core.handle(send).await.unwrap();
+        wait_for(&bench.core, &thread.id, |t, turns| {
+            !t.waiting_on.is_empty() && turns.iter().all(|t| t.status.is_terminal())
+        })
+        .await;
+        let ask_all = Request::SetPermissionMode {
+            thread_id: thread.id.clone(),
+            mode: Some(PermissionMode::AskAll),
+            id: None,
+        };
+        let answer = bench.core.handle(ask_all).await;
+        let (now, _, _, _) = thread_snapshot(&bench.core, &thread.id);
+        match answer {
+            Err(refused) => {
+                assert_eq!(refused.code, ErrorCode::Conflict);
+                assert_eq!(now.permission_mode, Some(PermissionMode::FullAccess));
+            }
+            // This computer was so slow that they are done.
+            Ok(_) => assert!(now.waiting_on.is_empty()),
+        }
+    }
+
+    /// New threads have full access here. One that is left to the agent
+    /// itself has not.
+    #[tokio::test]
+    async fn an_agent_left_to_itself_is_asked_about_whatever_new_threads_may() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let full = Request::ChangeSetting {
+            key: "harness.claude.default_permission_mode".into(),
+            value: serde_json::json!("full-access"),
+        };
+        bench.core.handle(full).await.unwrap();
+        let thread = new_thread(&bench.core, &project).await;
+        let other = Request::SetThreadHarness {
+            thread_id: thread.id.clone(),
+            harness: HarnessId::claude(),
+            model: None,
+            effort: None,
+        };
+        bench.core.handle(other).await.unwrap();
+        let (thread, _, _, _) = thread_snapshot(&bench.core, &thread.id);
+        assert_eq!(thread.permission_mode, Some(PermissionMode::FullAccess));
+        bench.mode(&thread, None).await;
+        let commands = bench.commands_of(HarnessId::claude(), &project).await;
+        assert_eq!(commands, "LeftOut");
+        bench.send(&thread).await;
+        bench.answer(&thread, DecisionKind::Deny).await;
+        assert_eq!(bench.ended(&thread).await, (TurnStatus::Completed, 1));
+        assert_eq!(bench.started(), [ProjectFiles::LeftOut]);
+    }
+
+    #[tokio::test]
+    async fn a_yes_is_for_one_agent_one_project_and_these_very_words() {
+        let bench = Bench::new(false);
+        let core = &bench.core;
+        let one = |name: &str, whole: Option<&str>| Brought {
+            file: "a.json".into(),
+            name: name.into(),
+            what: "the same".into(),
+            whole: whole.map(str::to_owned),
+        };
+        let (project, agent) = (ProjectId::new(), HarnessId::claude());
+        let yes = [one("a", Some("x")), one("b", Some("y"))];
+        core.approve_files(&project, &agent, &yes);
+        assert!(core.files_approved(&project, &agent, &yes));
+        assert!(!core.files_approved(&ProjectId::new(), &agent, &yes));
+        assert!(!core.files_approved(&project, &bench.agent.id(), &yes));
+        for other in [
+            vec![one("a", Some("x"))],
+            vec![one("a", Some("x")), one("b", Some("z"))],
+            vec![one("a", Some("x")), one("c", Some("y"))],
+            vec![one("ax", Some("")), one("b", Some("y"))],
+            vec![one("a", Some("x")), one("b", None)],
+        ] {
+            assert!(!core.files_approved(&project, &agent, &other), "{other:?}");
+        }
+        core.approve_files(&project, &agent, &[one("a", None)]);
+        assert!(!core.files_approved(&project, &agent, &[one("a", None)]));
+        // Kept for the next start, apart from the project's own commands.
+        let again = Bench::core(&bench.dir.join("again"), &bench.agent);
+        assert!(!again.files_approved(&project, &agent, &yes));
+        let kept = |core: &Core| core.opts().paths.as_ref().unwrap().private_dir();
+        let file = "commands-allowed.json";
+        std::fs::copy(kept(core).join(file), kept(&again).join(file)).unwrap();
+        let again = Bench::core(&bench.dir.join("again"), &bench.agent);
+        assert!(again.files_approved(&project, &agent, &yes));
+        let print = print_of(&yes).unwrap();
+        assert!(!again.command_allowed(&project, &print));
+    }
+
+    #[test]
+    fn the_card_says_what_an_answer_does() {
+        let brought = |file: &str| Brought {
+            file: file.into(),
+            name: String::new(),
+            what: "x".into(),
+            whole: Some("x".into()),
+        };
+        let ask = |needs_them, brought: &[Brought]| {
+            let agent = Agent {
+                needs_them,
+                ..Default::default()
+            };
+            request(&ThreadId::new(), None, &agent, brought)
+        };
+        let (yes, no, stop) = (
+            DecisionKind::AllowOnce,
+            DecisionKind::Deny,
+            DecisionKind::DenyAndStop,
+        );
+        let card = ask(false, &["a", "a", "b", "c", "d", "e"].map(brought));
+        assert_eq!(card.title, "Project settings for Fake: a, b, c and 2 more");
+        assert_eq!(card.options, [yes, no, stop]);
+        assert_eq!(
+            card.detail["decision_reason"],
+            "Fake starts or allows these by itself. Allowed, it does so in this project without \
+             asking until they change. Denied, Fake starts without this project's settings, and \
+             may not see its instructions."
+        );
+        let card = ask(true, &[brought("a")]);
+        assert_eq!(card.title, "Project settings for Fake: a");
+        assert_eq!(card.options, [yes, stop]);
+        let reason = card.detail["decision_reason"].as_str().unwrap();
+        assert!(
+            reason.ends_with("Fake can't start without them."),
+            "{reason}"
+        );
+    }
+}

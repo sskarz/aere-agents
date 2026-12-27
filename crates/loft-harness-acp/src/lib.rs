@@ -9,6 +9,7 @@
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
 //! their own file and shell tools; Agentloft only renders and approves them.
 
+mod project_files;
 mod subagents;
 pub mod translate;
 
@@ -18,10 +19,11 @@ use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child, text_lines,
 };
 use loft_harness::{
-    Capabilities, Harness, HarnessEvent, Offered, SessionCommand, SessionConfig, SessionEnds,
-    SessionHandle,
+    Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
+    SessionConfig, SessionEnds, SessionHandle,
 };
 use loft_protocol::{HarnessId, PermissionMode};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -145,6 +147,21 @@ impl AcpHarness {
                 }
             })
             .clone()
+    }
+
+    /// The environment of an agent that is to do `files` with its project's
+    /// files.
+    fn session_env<'a>(
+        &self,
+        env: &'a HashMap<String, String>,
+        files: ProjectFiles,
+    ) -> Cow<'a, HashMap<String, String>> {
+        let mut env = Cow::Borrowed(env);
+        if files == ProjectFiles::LeftOut && self.id == HarnessId::OPENCODE {
+            let (name, value) = project_files::OPENCODE_WITHOUT;
+            env.to_mut().insert(name.into(), value.into());
+        }
+        env
     }
 
     pub fn build_args(&self, binary: &Path, cfg: &SessionConfig) -> Vec<String> {
@@ -651,7 +668,9 @@ impl Harness for AcpHarness {
         env: &HashMap<String, String>,
         binary: Option<PathBuf>,
         cwd: &str,
+        files: ProjectFiles,
     ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
+        let env = &self.session_env(env, files);
         let binary = match binary {
             Some(b) => b,
             None => self.which(env)?,
@@ -682,13 +701,29 @@ impl Harness for AcpHarness {
         probe_antigravity_usage(&binary, env, self.auth_hint).map(Some)
     }
 
+    fn project_files(&self, cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+        project_files::find(&self.id, cwd, env)
+    }
+
+    fn leaves_out(&self, brought: &[Brought]) -> bool {
+        project_files::leaves_out(&self.id, brought)
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
+        if cfg.project_files == ProjectFiles::LeftOut
+            && !self.leaves_out(&self.project_files(&cfg.cwd, &cfg.env))
+        {
+            anyhow::bail!(
+                "{} can't be started without the project's files",
+                self.display
+            );
+        }
         let binary = self.resolve_binary(&cfg)?;
         let mut cmd = Command::new(&binary);
         cmd.args(self.build_args(&binary, &cfg))
             .current_dir(&cfg.cwd)
             .env_clear()
-            .envs(cfg.env.iter())
+            .envs(self.session_env(&cfg.env, cfg.project_files).iter())
             .envs(self.keep_out(&cfg))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1120,6 +1155,74 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    #[test]
+    fn what_a_project_brings_stays_out_or_the_agent_does_not_start() {
+        let env = HashMap::from([("A".to_owned(), "b".to_owned())]);
+        let (name, value) = project_files::OPENCODE_WITHOUT;
+        let opencode = AcpHarness::opencode();
+        let out = opencode.session_env(&env, ProjectFiles::LeftOut);
+        assert_eq!(out.get(name).map(String::as_str), Some(value));
+        assert_eq!(out.len(), 2);
+        assert_eq!(*opencode.session_env(&env, ProjectFiles::Allowed), env);
+
+        for other in [AcpHarness::kiro(), AcpHarness::antigravity()] {
+            assert_eq!(*other.session_env(&env, ProjectFiles::LeftOut), env);
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let servers = r#"{"mcpServers": {"a": {"command": "b"}}}"#;
+        for (harness, file) in [
+            (AcpHarness::kiro(), ".kiro/settings/mcp.json"),
+            (AcpHarness::antigravity(), ".agents/mcp_config.json"),
+            (opencode, ".opencode/plugins/a.js"),
+        ] {
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, servers).unwrap();
+            let mut config = cfg(Vec::new());
+            config.cwd = dir.clone();
+            config.binary = Some(dir.join("not there"));
+            config.project_files = ProjectFiles::LeftOut;
+            let refused = harness.open_session(config).err().unwrap().to_string();
+            assert!(refused.contains("without the project's files"), "{refused}");
+        }
+    }
+
+    /// What the started program itself was told, by a stand-in that keeps it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_is_told_to_leave_out_what_a_project_brings() {
+        let temp = tempfile::tempdir().unwrap();
+        let (binary, log) = (temp.path().join("opencode"), temp.path().join("told"));
+        let name = project_files::OPENCODE_WITHOUT.0;
+        let script = format!("#!/bin/sh\necho \"<${name}>\" >> '{}'\n", log.display());
+        loft_config::write_program(&binary, script).unwrap();
+        let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap())]);
+        for (files, told) in [
+            (ProjectFiles::LeftOut, "<1>"),
+            (ProjectFiles::Allowed, "<>"),
+        ] {
+            let (program, cwd, env) = (binary.clone(), temp.path().to_path_buf(), env.clone());
+            let mut config = cfg(Vec::new());
+            config.cwd = cwd.clone();
+            config.env = env.clone().into();
+            config.binary = Some(program.clone());
+            config.project_files = files;
+            // It ends before it answers: only what it was told counts.
+            let list = move || {
+                let cwd = cwd.to_string_lossy();
+                let _ = AcpHarness::opencode().list_commands(&env, Some(program), &cwd, files);
+            };
+            tokio::task::spawn_blocking(list).await.unwrap();
+            let mut session = AcpHarness::opencode().open_session(config).unwrap();
+            while session.events.recv().await.is_some() {}
+            let lines = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(lines.lines().collect::<Vec<_>>(), [told; 2]);
+            std::fs::remove_file(&log).unwrap();
+        }
+    }
+
     fn cfg(extra: Vec<String>) -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
@@ -1140,6 +1243,7 @@ mod tests {
             extra_args: extra,
             mcp_servers: vec![],
             allowed_tools: vec![],
+            project_files: ProjectFiles::BringNothing,
             standing_note: None,
             left_mode: false,
             private_dir: None,
@@ -2005,7 +2109,12 @@ done
 
         let env = HashMap::new();
         let cmds = AcpHarness::opencode()
-            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .list_commands(
+                &env,
+                Some(binary),
+                &dir.to_string_lossy(),
+                ProjectFiles::Allowed,
+            )
             .unwrap();
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["init", "compact"]);
@@ -2050,7 +2159,12 @@ done
 
         let env = HashMap::new();
         let cmds = AcpHarness::antigravity()
-            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .list_commands(
+                &env,
+                Some(binary),
+                &dir.to_string_lossy(),
+                ProjectFiles::Allowed,
+            )
             .unwrap();
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["plan", "usage"]);
@@ -2092,7 +2206,12 @@ done
 
         let env = HashMap::new();
         let cmds = AcpHarness::kiro()
-            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .list_commands(
+                &env,
+                Some(binary),
+                &dir.to_string_lossy(),
+                ProjectFiles::Allowed,
+            )
             .unwrap();
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
@@ -2120,7 +2239,9 @@ done
             AcpHarness::antigravity(),
             AcpHarness::kiro(),
         ] {
-            let cmds = harness.list_commands(&env, None, &cwd).unwrap();
+            let cmds = harness
+                .list_commands(&env, None, &cwd, ProjectFiles::Allowed)
+                .unwrap();
             let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
             eprintln!("{} ({}): {:?}", harness.id, cmds.len(), names);
             assert!(!cmds.is_empty(), "{} returned no commands", harness.id);
