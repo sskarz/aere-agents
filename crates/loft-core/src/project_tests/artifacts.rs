@@ -440,6 +440,22 @@ async fn a_device_sees_what_the_person_sees() {
     assert_eq!((&one.project, &*one.title), (&lead.project, "Prices"));
     assert_eq!(one.picture.as_deref(), Some(&b"png"[..]));
     assert!(one.is_alone);
+    // One that has much in it comes lighter.
+    let mut seed = 1_u32;
+    let busy = image::RgbaImage::from_fn(480, 300, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [a, b, c, _] = seed.to_be_bytes();
+        image::Rgba([a, b, c, 255])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    busy.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let png = png.into_inner();
+    assert!(png.len() > 200 * 1_024);
+    let kept = core.on_shelf(move |all| all.set_picture(id, 2, &png));
+    assert!(kept.await.unwrap());
+    let heavy = core.device_artifact(id).await.unwrap().unwrap();
+    let light = heavy.picture.unwrap();
+    assert!(light.starts_with(b"\xff\xd8") && light.len() <= 200 * 1_024);
     let versions = one.versions.iter().map(|one| (one.version, &*one.note));
     assert_eq!(versions.collect::<Vec<_>>(), [(2, "Dearer"), (1, "")]);
     let file = |version: u32, name: &str| core.device_artifact_file(id, version, name.to_owned());

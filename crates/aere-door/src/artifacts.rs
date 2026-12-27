@@ -22,7 +22,7 @@ const DELETED: &str = "That artifact was deleted.";
 const MAX_TITLE: usize = 80;
 /// Of a file in it.
 const MAX_NAME_BYTES: usize = 1_024;
-/// One is 480 by 300, seldom more than this.
+/// One is 480 by 300, and the engine gives none that is larger than this.
 const MAX_PICTURE_BYTES: usize = 200 * 1_024;
 /// Files that a phone gets in parts, so that each part is of the same bytes. No single one is larger.
 const MAX_SERVED_BYTES: usize = 32 * 1_024 * 1_024;
@@ -194,6 +194,11 @@ async fn give(
                 // One that goes whole isn't asked for again.
                 if file.data.len() > MAX_PART_BYTES {
                     lock(served).put(key, file.clone(), now);
+                    // Deleted meanwhile, nobody would take it out again.
+                    if engine.artifact(id).await?.is_none() {
+                        lock(served).forget(id);
+                        return Ok(Artifact::new(ArtifactState::Gone));
+                    }
                 }
                 file
             }

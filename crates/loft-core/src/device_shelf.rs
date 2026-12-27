@@ -75,6 +75,10 @@ impl Core {
             Err(err) if err.code == ErrorCode::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
+        let picture = match picture {
+            Some(png) => self.light_picture(png).await,
+            None => None,
+        };
         let versions = versions.into_iter().rev().map(|one| DeviceVersion {
             version: one.version,
             by: one.made_by,

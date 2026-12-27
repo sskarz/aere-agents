@@ -413,6 +413,28 @@ fn small(data: &[u8]) -> Result<Vec<u8>, Problem> {
     })
 }
 
+/// A small one for a phone, which takes one of so many bytes at most, as the
+/// Mac app sends it.
+fn light(png: Vec<u8>) -> Result<Vec<u8>, Problem> {
+    const MOST: usize = 200 * 1_024;
+    if png.len() <= MOST {
+        return Ok(png);
+    }
+    let mut jpeg = Vec::new();
+    // (Where one is clear, a page is white.)
+    let picture = unpacked(&png)?.to_rgba8();
+    let (width, height) = picture.dimensions();
+    let on_white = image::RgbImage::from_fn(width, height, |x, y| {
+        let [colours @ .., clear] = picture.get_pixel(x, y).0;
+        let part = u32::from(clear);
+        image::Rgb(colours.map(|one| ((u32::from(one) * part + 255 * (255 - part)) / 255) as u8))
+    });
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&on_white)
+        .map_err(|_| unreadable())?;
+    Ok(jpeg)
+}
+
 /// A picture that isn't a PNG, as one.
 fn as_png(data: &[u8]) -> Result<Vec<u8>, Problem> {
     if data.starts_with(b"\x89PNG") {
@@ -740,6 +762,10 @@ impl Core {
         };
         let read = tokio::time::timeout(READ_WITHIN, read).await;
         read.unwrap_or_else(|_| Err(Problem::Refused("Reading that takes too long.".into())))
+    }
+
+    pub(crate) async fn light_picture(&self, png: Vec<u8>) -> Option<Vec<u8>> {
+        self.on_picture(move || light(png)).await.ok()
     }
 
     /// Works on a picture, which may take much memory: one at a time.

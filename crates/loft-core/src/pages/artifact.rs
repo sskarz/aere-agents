@@ -72,6 +72,8 @@ const SETTLES: Duration = Duration::from_millis(300);
 /// picture, for which others wait.
 const DRAWS_WITHIN: Duration = Duration::from_secs(60);
 const DRAWS_SMALL_WITHIN: Duration = Duration::from_secs(if cfg!(test) { 20 } else { 5 });
+/// So long no other small picture starts a browser that doesn't start.
+const NO_BROWSER: Duration = Duration::from_secs(30);
 /// How large a PDF may be.
 const LARGEST_PDF: usize = 256 * 1_024 * 1_024;
 
@@ -383,11 +385,21 @@ impl Pages {
         req.is_dark = false;
         let size = (req.width, req.height, 1.);
         let one_at_a_time = self.opening.lock().await;
+        if what == Drawing::Small
+            && let Some((when, why)) = &*lock(&self.none_drew)
+            && when.elapsed() < NO_BROWSER
+        {
+            return Err(why.clone());
+        }
         let browser = self.browser_for(For::Artifacts, executable, profile, bus);
-        // A browser that doesn't start is not the page's fault.
-        let browser = browser.await.map_err(|err| match err.code {
-            ErrorCode::Internal => ErrorBody::new(ErrorCode::Conflict, err.message),
-            _ => err,
+        let browser = browser.await.map_err(|err| {
+            if err.code != ErrorCode::Internal {
+                return err;
+            }
+            // That is not the page's fault.
+            let why = ErrorBody::new(ErrorCode::Conflict, err.message);
+            *lock(&self.none_drew) = Some((tokio::time::Instant::now(), why.clone()));
+            why
         })?;
         self.room_for_artifact()?;
         let not_drawn = |why: String| ErrorBody::new(ErrorCode::Conflict, why);
