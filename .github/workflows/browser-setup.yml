@@ -23,79 +23,94 @@ defaults:
     shell: bash
 
 jobs:
-  # Macs are few and others wait for them.
   mac:
     name: Mac
     if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[mac]')
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-toolchain
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-      - name: Build it as it is, and without the refusal
+      - name: What makes macOS ask
         run: |
-          build() {
-            cargo test --locked -p loftd --test live_browser --no-run
-            cp "$(ls -t target/debug/deps/live_browser-* | grep -v '\.d$' | head -1)" "$RUNNER_TEMP/$1"
+          cd "$RUNNER_TEMP"; mkdir -p x; cd x
+          version=$(curl -sS https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE)
+          curl -sSO "https://storage.googleapis.com/chrome-for-testing-public/$version/mac-arm64/chrome-mac-arm64.zip"
+          unzip -q chrome-mac-arm64.zip
+          CHROME="$PWD/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+          system_profiler SPAudioDataType
+          cat > starts.c <<'C'
+          #include <spawn.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/wait.h>
+          extern char **environ;
+          int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *, int);
+          int main(int n, char **a) {
+            posix_spawnattr_t at; posix_spawnattr_init(&at);
+            a++;
+            if (!strcmp(a[0], "disclaim")) { responsibility_spawnattrs_setdisclaim(&at, 1); a++; }
+            pid_t p; int s;
+            if (posix_spawn(&p, a[0], 0, &at, a, environ)) return 9;
+            waitpid(p, &s, 0); return 0;
           }
-          build refuses
-          sed -i '' 's/for name in \["microphone", "camera"\]/for name in [""; 0]/' crates/loft-core/src/pages/mod.rs
-          sed -i '' '/"--disable-audio-input".into(),/d' crates/loft-core/src/pages/chrome.rs
-          git diff --stat
-          build lets
-          git checkout crates
-      - name: What macOS does when it stands in an app
-        run: |
-          cd "$RUNNER_TEMP"
-          app() {
-            mkdir -p "$1.app/Contents/MacOS"
-            cp "$2" "$1.app/Contents/MacOS/$1"
-            cat > "$1.app/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <plist version="1.0"><dict>
-          <key>CFBundleIdentifier</key><string>com.example.$1</string>
-          <key>CFBundleName</key><string>$1</string>
-          <key>CFBundleExecutable</key><string>$1</string>
-          <key>CFBundlePackageType</key><string>APPL</string>
-          <key>NSMicrophoneUsageDescription</key><string>Only for dictation.</string>
-          <key>NSCameraUsageDescription</key><string>Only for a try.</string>
-          </dict></plist>
-          PLIST
-            codesign --force -s - "$1.app"
+          C
+          cc -o starts starts.c
+          cat > serve.py <<'P'
+          import http.server, sys
+          JS = {
+           'plain': "say('plain')",
+           'list': "navigator.mediaDevices.enumerateDevices().then(d=>say('list-'+d.map(x=>x.kind).join('+')),e=>say(e.name))",
+           'camera': "navigator.mediaDevices.getUserMedia({video:true}).then(()=>say('YES'),e=>say(e.name))",
+           'mic': "navigator.mediaDevices.getUserMedia({audio:true}).then(()=>say('YES'),e=>say(e.name))",
+           'sound': "const c=new AudioContext();const o=c.createOscillator();o.connect(c.destination);o.start();setTimeout(()=>say('sound-'+c.state+'-'+(c.currentTime>0)),2500)",
+           'call': "const p=new RTCPeerConnection();p.addTransceiver('audio');p.createOffer().then(o=>p.setLocalDescription(o)).then(()=>say('call'),e=>say(e.name))",
+           'speech': "try{const r=new webkitSpeechRecognition();r.onerror=e=>say('speech-'+e.error);r.onstart=()=>say('speech-start');r.start()}catch(e){say(e.name)}",
           }
-          look() {
-            echo "==== $1: $2"
-            from=$(date "+%Y-%m-%d %H:%M:%S")
-            open -n -W ${3:+--env "AERE_INSTALLED=$3"} --stdout "$1.txt" --stderr "$1.txt" "$1.app" --args --ignored --nocapture --exact "$2" &
-            for i in $(seq 45); do sleep 1; grep -q "test result" "$1.txt" 2>/dev/null && break; done
-            sleep 3
-            screencapture -x "$1.png" || true
-            grep -E "the page|test result|panicked" "$1.txt" || tail -5 "$1.txt" || true
-            log show --start "$from" --style compact --predicate 'process == "tccd"' > "$1.log" 2>/dev/null || true
-            grep -E "PROMPT|kTCCService(Microphone|Camera)" "$1.log" | cut -c1-330 | head -40 || true
-            echo "-- whose:"
-            ids=$(grep -E "kTCCService(Microphone|Camera)" "$1.log" | grep -oE "msgID=[0-9.]+" | sort -u) || true
-            [ -z "$ids" ] || { grep -wF "$ids" "$1.log" | grep -E "ATTRIBUTION|AUTHREQ_RESULT|refus|Refus" | cut -c1-700 | head -30; } || true
-            sips -Z 1000 -s format jpeg -s formatOptions 45 "$1.png" --out "$1.jpg" > /dev/null || true
-            echo "-- picture $1"; base64 -b 200 < "$1.jpg" | sed 's/^/PIC /' || true; echo "-- end"
-            grep -c "AUTHREQ_PROMPTING" "$1.log" > "$1.asked" || true
-            pkill -f "$1.app" || true; sudo killall tccd UserNotificationCenter || true; pkill -f "Google Chrome" || true; sleep 2
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  p = self.path[1:]
+                  if p.startswith('told/'): open('told.txt', 'a').write(p[5:] + '\n')
+                  b = ("<!doctype html><script>const say=t=>fetch('/told/'+t);" + JS.get(p, '') + "</script>").encode()
+                  self.send_response(200); self.send_header('Content-Type', 'text/html'); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+              def log_message(self, *a): pass
+          http.server.ThreadingHTTPServer(('127.0.0.1', 8123), H).serve_forever()
+          P
+          python3 serve.py & 
+          n=0
+          try() { # page, then Chrome's own arguments; first "disclaim" if wanted
+            n=$((n + 1)); name="Try$n"; page=$1; shift; dis=(); [ "${1:-}" = disclaim ] && { dis=(disclaim); shift; }
+            mkdir -p "$name.app/Contents/MacOS"; cp starts "$name.app/Contents/MacOS/$name"
+            printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.example.%s</string><key>CFBundleName</key><string>%s</string><key>CFBundleExecutable</key><string>%s</string><key>CFBundlePackageType</key><string>APPL</string><key>NSMicrophoneUsageDescription</key><string>Only for dictation.</string><key>NSCameraUsageDescription</key><string>Only for a try.</string></dict></plist>' "$name" "$name" "$name" > "$name.app/Contents/Info.plist"
+            codesign --force -s - "$name.app" 2> /dev/null
+            : > told.txt; from=$(date "+%Y-%m-%d %H:%M:%S")
+            open -n "$name.app" --args ${dis[@]+"${dis[@]}"} "$CHROME" --headless=new --no-first-run --use-mock-keychain --disable-component-update --disable-background-networking --autoplay-policy=no-user-gesture-required "--user-data-dir=$PWD/$name.profile" "$@" "http://127.0.0.1:8123/$page"
+            for i in $(seq 12); do sleep 1; [ -s told.txt ] && break; done; sleep 2
+            log show --start "$from" --style compact --predicate 'process == "tccd"' > "$name.log" 2>/dev/null || true
+            asks=$(grep -c AUTHREQ_PROMPTING "$name.log" || true)
+            echo "RESULT $n: page=$page ${dis[*]-} $* -> told=$(paste -sd, - < told.txt) prompts=$asks $(grep AUTHREQ_PROMPTING "$name.log" | grep -oE 'service=[A-Za-z]+|Sub:\{[^}]*' | sort -u | paste -sd' ' -) micchecks=$(grep AUTHREQ_CTX "$name.log" | grep -c kTCCServiceMicrophone || true)"
+            if [ "$asks" != 0 ] && [ ! -e sampled ]; then
+              touch sampled; id=$(grep AUTHREQ_PROMPTING "$name.log" | head -1 | grep -oE "msgID=[0-9.]+")
+              pid=$(grep -wF "$id" "$name.log" | grep ATTRIBUTION | grep -oE "accessing=.*" | grep -oE "pid=[0-9]+" | head -1 | cut -d= -f2)
+              echo "accessor $pid"; ps -o command= -p "$pid" | grep -oE "\-\-(type|utility-sub-type)=[^ ]+" || true
+              sample "$pid" 1 -mayDie 2> /dev/null | grep -vE "^ *[0-9]+ +(start|thread_start|_pthread)" | grep -E "Audio|HAL|TCC|CoreAudio|AU|Thread_|mach_msg" | cut -c1-200 | head -90 || true
+            fi
+            pkill -f "$name.profile" || true; sudo killall UserNotificationCenter tccd 2> /dev/null || true; sleep 1
           }
-          app AereInstalled refuses; app AereRefuses refuses; app AereLets lets
-          look AereRefuses live_a_page_gets_no_microphone_or_camera
-          look AereInstalled live_a_page_gets_no_microphone_or_camera "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-          look AereLets live_a_page_gets_no_microphone_or_camera
-          head *.asked
-          [ "$(cat AereRefuses.asked AereInstalled.asked | tr -d '\n')" = 00 ]
-          grep -q "test result: ok" AereRefuses.txt
-          grep -q "test result: ok" AereInstalled.txt
-      - name: The tests without a network, many times
-        run: |
-          for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
-          cargo test --locked -p loft-core --lib --no-run
-          for i in $(seq 25); do cargo test --locked -p loft-core --lib -q browser_app || exit 1; done
+          try plain
+          try mic
+          try list
+          try camera
+          try sound
+          try call
+          try speech
+          try mic --disable-audio-input
+          try mic --use-fake-device-for-media-stream
+          try mic --disable-audio-input --disable-audio-output
+          try mic --disable-audio-output
+          try mic --deny-permission-prompts
+          try mic --mute-audio
+          try mic --mute-audio --disable-audio-input
+          try mic --use-fake-device-for-media-stream --disable-audio-output
+          try mic disclaim
+          try sound --use-fake-device-for-media-stream
+          try list --use-fake-device-for-media-stream
+          kill %1 || true
