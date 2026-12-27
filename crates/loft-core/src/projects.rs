@@ -36,10 +36,10 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, broadcast};
 use uuid::Uuid;
 
-/// Why a turn that ran when the daemon ended is over.
 /// Nobody stopped such a turn: its message waits in line for the person.
 pub(crate) const HELD: &str =
     "The message waits for the person: the thread may do more than who wrote it";
+/// Why a turn that ran when the daemon ended is over.
 pub(crate) const RESTARTED: &str = "Agentloft daemon restarted during this turn";
 /// How long the message of a turn that was cut off waits before it is begun
 /// again, by how many were in a row. It may be what ends the daemon: so more
@@ -280,6 +280,11 @@ impl Rest {
             _ => None,
         }
     }
+}
+
+/// Whether `turn` was never begun, and its message is back in line.
+pub(crate) fn was_held(turn: &Turn) -> bool {
+    turn.status == TurnStatus::Interrupted && turn.error.as_deref() == Some(HELD)
 }
 
 fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>> {

@@ -694,3 +694,28 @@ fn the_person_hears_of_the_end_after_a_failure_that_was_gone_on_after() {
     desk.after(600);
     assert_eq!(desk.notices.len(), 1);
 }
+
+/// Nor what another thread did meanwhile.
+#[test]
+fn the_person_hears_of_the_others_when_a_thread_goes_on() {
+    let thread = id(1);
+    for gone in [Event::GoesOn { thread }, Event::Deleted { thread }] {
+        let mut desk = Desk::with_threads(3);
+        desk.end(2, TurnEnd::Finished);
+        desk.end(3, TurnEnd::Finished);
+        desk.hear(Event::Left);
+        desk.end(1, TurnEnd::Failed("At its limit".into()));
+        assert_eq!(desk.notices.len(), 1);
+        desk.notices.clear();
+        desk.turn(3);
+        desk.turn(2);
+        desk.end(2, TurnEnd::Finished);
+        desk.after(600);
+        assert_eq!(desk.notices.len(), 0);
+        desk.hear(gone);
+        // No news itself.
+        desk.end(3, TurnEnd::PlanDeclined);
+        desk.after(600);
+        assert_eq!(desk.notices.len(), 1);
+    }
+}

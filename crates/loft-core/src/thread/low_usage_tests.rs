@@ -463,6 +463,10 @@ impl Desk {
 
     /// By hand, as in the message box's list of models.
     async fn pick(&self, agent: &str) {
+        self.try_pick(agent).await.unwrap();
+    }
+
+    async fn try_pick(&self, agent: &str) -> CoreResult<Response> {
         self.ask(Request::SetThreadHarness {
             thread_id: self.thread.clone(),
             harness: HarnessId(agent.into()),
@@ -470,7 +474,6 @@ impl Desk {
             effort: None,
         })
         .await
-        .unwrap();
     }
 
     /// The list that `agent` was picked in is closed.
@@ -2980,6 +2983,15 @@ impl Desk {
         self.life().ends_after(0);
         self.works_on(&[]);
         self.until(|_, _| self.life().refused() > before + 5).await;
+        self.core.plan_use.set_reset_time(false);
+    }
+
+    /// The disk has room, and it is time for the next try, if there is one.
+    async fn has_room(&self) {
+        self.life().ends_after(usize::MAX);
+        self.core.plan_use.set_reset_time(true);
+        // Whatever the thread is asked, it looks at that.
+        self.is_through().await;
     }
 }
 
@@ -3121,17 +3133,41 @@ async fn a_reset_is_not_the_next_agents() {
     })
     .await;
     d.waits_to_go_on().await;
-    // Both before the next try.
     d.life().ends_after(usize::MAX);
     d.pick(CODEX).await;
-    let n = d.core.with_store(|s| s.turns(&d.thread)).unwrap().len();
-    assert_eq!(n, 1);
     d.sent();
-    // Longer than it would wait.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.has_room().await;
     d.is_through().await;
     assert_eq!(d.sent(), [""; 0]);
     d.turns(1).await;
+}
+
+/// Nor does a pick that couldn't be written down change anything.
+#[tokio::test]
+async fn a_pick_that_fails_leaves_the_reset() {
+    for by_hand in [true, false] {
+        let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+        let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+            c.threads.resume_at_reset = true;
+        })
+        .await;
+        d.waits_to_go_on().await;
+        let asked = if by_hand {
+            d.try_pick(CODEX).await
+        } else {
+            d.hand_off(Some(CODEX)).await
+        };
+        assert!(asked.is_err());
+        d.sent();
+        d.has_room().await;
+        d.turns(2).await;
+        let (now, sent) = (d.thread(), d.sent());
+        assert_eq!((now.harness.as_str(), now.limit), (CLAUDE, None));
+        assert!(
+            sent.len() == 1 && sent[0].starts_with("claude (") && sent[0].ends_with(CARRY_ON),
+            "{sent:?}"
+        );
+    }
 }
 
 /// A Stop that couldn't be written down is none, and the person is told.
@@ -3150,6 +3186,68 @@ async fn a_stop_holds_or_fails() {
     d.stop().await;
     assert_eq!(d.thread().limit, None);
     d.turns(1).await;
+}
+
+/// What comes after a message that waits for the person needn't wait.
+#[tokio::test]
+async fn the_line_goes_on_past_a_message_held_behind_a_card() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    d.brings(CLAUDE);
+    d.told("two", &by).await.unwrap();
+    d.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+        .await;
+    d.mode(PermissionMode::FullAccess).await;
+    let full = d.thread();
+    assert!(d.told("three", &full).await.unwrap());
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(2).await;
+    assert_eq!(d.queue(), [("two".to_owned(), true)]);
+    let sent = d.sent();
+    assert!(sent.len() == 1 && sent[0].ends_with("three"), "{sent:?}");
+}
+
+/// An agent picked after that has nothing to go on with, and is told once if
+/// it has.
+#[tokio::test]
+async fn an_agent_picked_after_a_held_message_adds_none() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    d.brings(CLAUDE);
+    d.told("two", &by).await.unwrap();
+    d.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+        .await;
+    d.mode(PermissionMode::FullAccess).await;
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    d.picked(CODEX).await;
+    d.is_through().await;
+    assert_eq!(d.queue(), [("two".to_owned(), true)]);
+
+    let d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    d.told("limit", &by).await.unwrap();
+    d.until(|t, _| t.limit.is_some()).await;
+    d.mode(PermissionMode::FullAccess).await;
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.until(|t, _| t.limit.is_none()).await;
+    assert_eq!(d.queue(), [(CARRY_ON.to_owned(), true)]);
+    d.pick(CODEX).await;
+    d.picked(CODEX).await;
+    d.is_through().await;
+    assert_eq!(d.queue(), [(CARRY_ON.to_owned(), true)]);
+    // Where that one may do no more, it goes on with it.
+    d.sent();
+    d.mode(PermissionMode::AskAll).await;
+    d.picked(CODEX).await;
+    d.turns(2).await;
+    d.until(|_, _| !d.core.is_busy()).await;
+    assert_eq!((d.queue().len(), d.sent().len()), (0, 1));
 }
 
 /// Nobody stopped a coordinator whose message waits for the person.

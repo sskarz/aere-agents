@@ -390,6 +390,17 @@ struct Away {
     said: usize,
 }
 
+impl Away {
+    /// The one at `at` in the list is no news any more. What the notification didn't count yet stays that.
+    fn forget(&mut self, at: usize) {
+        let gone = self.count.saturating_sub(self.news.len());
+        if self.news.remove(at).is_some() {
+            self.count -= 1;
+            self.said -= usize::from(gone + at < self.said);
+        }
+    }
+}
+
 /// Where ids and the marks around threads' words come from: random bytes that nobody can guess.
 pub type Chance = Box<dyn FnMut() -> [u8; 16] + Send>;
 
@@ -1363,9 +1374,7 @@ impl Inbox {
         if let Some(away) = &mut self.away
             && let Some(at) = (away.news.iter()).rposition(|one| *one == (id, News::Failed))
         {
-            away.news.remove(at);
-            away.count = away.count.saturating_sub(1);
-            away.said = away.said.min(away.count);
+            away.forget(at);
         }
     }
 
@@ -1405,9 +1414,9 @@ impl Inbox {
             _ => true,
         });
         if let Some(away) = &mut self.away {
-            away.news.retain(|(thread, _)| *thread != id);
-            away.count = away.news.len();
-            away.said = away.said.min(away.count);
+            while let Some(at) = away.news.iter().position(|(thread, _)| *thread == id) {
+                away.forget(at);
+            }
         }
     }
 

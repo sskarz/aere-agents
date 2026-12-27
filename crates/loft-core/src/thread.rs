@@ -735,6 +735,8 @@ impl ThreadActor {
                 let is_time = self
                     .reset_again
                     .is_none_or(|at| at <= tokio::time::Instant::now());
+                #[cfg(test)]
+                let is_time = self.core.plan_use.is_reset_time().unwrap_or(is_time);
                 if self.reset_waits && is_time && self.waits_for.is_none() {
                     self.find_files().await;
                     if !self.go_on_after_reset() {
@@ -1817,10 +1819,28 @@ impl ThreadActor {
             most: turns.into_iter().next_back().and_then(|turn| turn.most),
             ..Outgoing::typed(CARRY_ON.to_owned(), attachments)
         };
-        if !self.is_too_much(message.most.as_ref()) {
-            return self.send(message, With::default()).map(|_| ());
+        // An agent before this one may have left it in line.
+        let is_same = |m: &QueuedMessage| {
+            m.most.is_some() && m.from == message.from && m.text == message.text
+        };
+        let in_line = self.queue.iter().position(is_same);
+        let (before, line) = (self.thread.clone(), self.queue.clone());
+        if let Some(at) = in_line {
+            self.queue.remove(at);
         }
-        let before = self.thread.clone();
+        if !self.is_too_much(message.most.as_ref()) {
+            let with = With {
+                left_queue: in_line.is_some(),
+                ..With::default()
+            };
+            return match self.send(message, with) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    self.queue = line;
+                    Err(err)
+                }
+            };
+        }
         let message = self.queued(message);
         self.queue.insert(0, message);
         self.thread.limit = None;
@@ -1828,8 +1848,7 @@ impl ThreadActor {
         let thread = self.thread.clone();
         let events = vec![self.queue_now(), Event::ThreadUpdated { thread }];
         if let Err(err) = self.core.commit(events) {
-            self.queue.remove(0);
-            self.thread = before;
+            (self.queue, self.thread) = (line, before);
             return Err(err);
         }
         if before.limit.is_some() {
@@ -1898,9 +1917,8 @@ impl ThreadActor {
 
         let turns = self.core.with_store(|s| s.turns(&self.thread.id))?;
         let started = !turns.is_empty();
+        let before = self.thread.clone();
         let old_harness = self.thread.harness.clone();
-        // It isn't the new one's reset.
-        (self.reset_waits, self.reset_again) = (false, None);
         let mut events = Vec::new();
 
         if started {
@@ -1957,6 +1975,16 @@ impl ThreadActor {
         self.thread.low = None;
         self.thread.ran_low = false;
         let was_stopped = self.thread.limit.take().is_some();
+        self.thread.updated_at_ms = now_ms();
+        events.push(Event::ThreadUpdated {
+            thread: self.thread.clone(),
+        });
+        if let Err(err) = self.core.commit(events) {
+            self.thread = before;
+            return Err(err);
+        }
+        // It isn't the new one's reset.
+        (self.reset_waits, self.reset_again) = (false, None);
         self.look_is_moot();
         // The one the thread leaves is done here: nothing it still does or
         // says may count as the new one's.
@@ -1964,11 +1992,6 @@ impl ThreadActor {
         if self.session_harness.as_ref() != Some(&self.thread.harness) {
             self.session_model = None;
         }
-        self.thread.updated_at_ms = now_ms();
-        events.push(Event::ThreadUpdated {
-            thread: self.thread.clone(),
-        });
-        self.core.commit(events)?;
         self.core.sites_new_agent(&self.thread.id);
         if was_stopped {
             self.core.limit_changed(&self.thread.id, None);
@@ -3284,11 +3307,11 @@ impl ThreadActor {
             return false;
         };
         let most = turn.most.clone();
-        // An agent that was to go on for another one keeps the chat: once the
-        // person sends the message, it does.
-        self.thread.left = None;
         let ended = match self.core.turn_prompt(&self.thread.id, &turn.id) {
             Ok(message) => {
+                // An agent that was to go on for another one keeps the chat:
+                // once the person sends the message, it does.
+                self.thread.left = None;
                 let message = self.queued(Outgoing { most, ..message });
                 self.queue.insert(0, message);
                 self.queue[0].is_held = true;
@@ -4576,13 +4599,15 @@ impl ThreadActor {
         crate::pull_requests::turn_ended(&self.core, &self.thread);
         crate::cleanup::turn_ended(&self.core, &self.thread);
         let finished_id = finished.as_ref().map(|t| t.id.clone());
+        // Its message is back in line: the others needn't wait for it.
+        let is_held = finished.as_ref().is_some_and(projects::was_held);
         if let Some(turn) = finished.filter(|t| t.checkpoint_before.is_some()) {
             self.capture_checkpoint(&turn, false);
         }
         // The run loop sends it, after a session restart that was waiting
         // for the thread to be idle.
         let is_completed = status == TurnStatus::Completed;
-        self.send_next = is_completed && !self.queue.is_empty();
+        self.send_next = (is_completed || is_held) && !self.queue.is_empty();
         self.turn_ended(status);
         if is_completed
             && self.queue.is_empty()

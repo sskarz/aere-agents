@@ -120,6 +120,10 @@ impl Core {
         let Some(turn) = turns.into_iter().next_back() else {
             return Ok(false);
         };
+        if crate::projects::was_held(&turn) {
+            // Nothing was begun, and its message is still in line.
+            return Ok(false);
+        }
         // One that tried and couldn't begin left it to the one before.
         let by_another = turn.harness.as_ref().is_some_and(|h| *h != thread.harness)
             || self.could_not_begin(thread, &turn)?;
