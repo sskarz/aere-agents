@@ -497,6 +497,12 @@ pub enum Request {
     UpdateHarness {
         harness: HarnessId,
     },
+    /// Set up an agent that isn't installed, or sign in to it. Only from the
+    /// app on the daemon's computer.
+    SetUpAgent {
+        harness: HarnessId,
+        action: AgentAction,
+    },
     /// Files under a root matching `query` fuzzily (composer `@` mentions).
     FindFiles {
         root: FsRoot,
@@ -1223,6 +1229,11 @@ pub enum Topic {
     Door,
     /// The same, for the page about it: while somebody follows this, a device that is new may ask.
     DoorPage,
+    /// Only what one asks that wants to come in ([`DoorStatus::asking`]), for a window that shows neither: a computer of the person's own
+    /// may ask while no page is open. Nobody is reached because of this.
+    DoorAsks,
+    /// The agents that are being set up or signed in to ([`AgentSetup`]).
+    AgentSetup,
 }
 
 // ---------------------------------------------------------------------------
@@ -1618,6 +1629,8 @@ pub enum Snapshot {
     },
     /// Comes again whenever something changed.
     Door { status: DoorStatus },
+    /// Comes again whenever something changed.
+    AgentSetup { agents: Vec<AgentSetup> },
     /// A device as it is now, with its latest picture if it has one.
     Device {
         seq: u64,

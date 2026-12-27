@@ -443,20 +443,12 @@ impl SettingsView {
                     },
                 )),
             );
-        let theme_heading = v_flex()
-            .min_w_0()
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Themes"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.muted_foreground)
-                    .child("Each has a light and a dark side; the mode above picks one."),
-            );
+        let theme_heading = v_flex().min_w_0().child(
+            div()
+                .text_base()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Themes"),
+        );
         let header: AnyElement = if self.narrow {
             v_flex()
                 .gap_2p5()
@@ -655,22 +647,12 @@ impl SettingsView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Interface"),
             )
-            .child(self.setting_row(
-                "Accent",
-                "Buttons, highlights and links. Keep the theme's own or pick one.",
-                swatches.into_any_element(),
-                p,
-            ))
-            .child(self.setting_row(
-                "Contrast",
-                "How strongly borders and secondary text stand out.",
-                contrast_ctl,
-                p,
-            ))
+            .child(self.setting_row("Accent", "", swatches.into_any_element(), p))
+            .child(self.setting_row("Contrast", "", contrast_ctl, p))
             .child(self.setting_row("Density", "Spacing in the conversation.", density, p))
             .child(self.setting_row(
                 "Conversation width",
-                "Maximum width of the conversation column.",
+                "",
                 self.stepper(
                     "content_width",
                     ui.content_width,
@@ -693,13 +675,13 @@ impl SettingsView {
             )
             .child(self.setting_row(
                 "Text size",
-                "Base size of the interface and conversation.",
+                "",
                 self.stepper("font_size", ui.font_size, 11., 20., 1., "px", p, cx),
                 p,
             ))
             .child(self.setting_row(
                 "Code text size",
-                "Code blocks, tool output, diffs and the terminal.",
+                "",
                 self.stepper(
                     "mono_font_size",
                     ui.mono_font_size,
@@ -712,18 +694,8 @@ impl SettingsView {
                 ),
                 p,
             ))
-            .child(self.setting_row(
-                "Interface font",
-                "Any installed font family.",
-                self.text_field(Field::UiFont),
-                p,
-            ))
-            .child(self.setting_row(
-                "Monospace font",
-                "For code, diffs and the terminal.",
-                self.text_field(Field::MonoFont),
-                p,
-            ))
+            .child(self.setting_row("Interface font", "", self.text_field(Field::UiFont), p))
+            .child(self.setting_row("Monospace font", "", self.text_field(Field::MonoFont), p))
             .into_any_element()
     }
 

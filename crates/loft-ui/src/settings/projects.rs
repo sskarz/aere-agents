@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings ▸ Projects: where projects go, then one row per project; a row
 //! opens that project's page (name, pin, defaults for new threads,
 //! removal).
@@ -137,13 +138,13 @@ impl SettingsView {
             .when(!crate::host::IS_WEB, |d| {
                 d.child(self.setting_row(
                     "New projects go in",
-                    "Where a project made from a name is created (a folder named after it). Empty: ~/.agentloft/projects.",
+                    "",
                     self.text_field(Field::NewProjectsDir),
                     p,
                 ))
                 .child(self.setting_row(
                     "Add project starts in",
-                    "Where Add Project's folder browser opens, and where clones go. Empty: your home folder.",
+                    "",
                     self.text_field(Field::ProjectsDir),
                     p,
                 ))
@@ -154,7 +155,7 @@ impl SettingsView {
                     .pb_2()
                     .text_sm()
                     .text_color(p.muted_foreground)
-                    .child("Choose a project to manage its name, defaults for new threads, and removal."),
+                    .child("Choose a project."),
             )
             .child(rows)
             .into_any_element()
@@ -357,50 +358,54 @@ impl SettingsView {
             .child(card(
                 "Project",
                 v_flex()
-                    .child(self.setting_row(
-                        "Name",
-                        "How it shows in the sidebar and pickers.",
-                        match name_input {
-                            Some(input) => div()
-                                .map(|d| if narrow { d.w_full() } else { d.w(px(260.)) })
-                                .child(Input::new(&input).small())
-                                .into_any_element(),
-                            None => div().into_any_element(),
-                        },
-                        p,
-                    ))
+                    .child(
+                        self.setting_row(
+                            "Name",
+                            "",
+                            match name_input {
+                                Some(input) => div()
+                                    .map(|d| if narrow { d.w_full() } else { d.w(px(260.)) })
+                                    .child(Input::new(&input).small())
+                                    .into_any_element(),
+                                None => div().into_any_element(),
+                            },
+                            p,
+                        ),
+                    )
                     .child(self.setting_row(
                         "Project icon",
                         &icon_hint,
                         self.icon_controls(&project, p, cx),
                         p,
                     ))
-                    .child(self.toggle_row(
-                        "Pin",
-                        "Pinned projects come first in the sidebar and project pickers.",
-                        Switch::new("project-pin")
-                            .checked(pinned)
-                            .on_click(cx.listener(move |this, _: &bool, _, cx| {
-                                let id = pin_id.clone();
-                                this.store.update(cx, |s, cx| s.toggle_pinned(id, cx));
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                        p,
-                    )),
+                    .child(
+                        self.toggle_row(
+                            "Pin",
+                            "",
+                            Switch::new("project-pin")
+                                .checked(pinned)
+                                .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                                    let id = pin_id.clone();
+                                    this.store.update(cx, |s, cx| s.toggle_pinned(id, cx));
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                            p,
+                        ),
+                    ),
             ))
             .child(card(
                 "New threads",
                 v_flex()
                     .child(self.setting_row(
                         "Agent and model",
-                        "What new threads in this project start with. Default: your last choice and each agent's defaults.",
+                        "",
                         self.agent_menus(&project, &agents, p, cx),
                         p,
                     ))
                     .child(self.setting_row(
                         "Workspace",
-                        "Where new threads in this project work.",
+                        "",
                         self.workspace_menu(&project, p, cx),
                         p,
                     )),

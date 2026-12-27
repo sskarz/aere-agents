@@ -136,6 +136,7 @@ dependencies = [
 name = "aere-chrome"
 version = "0.0.0"
 dependencies = [
+ "aere-fetch",
  "tempfile",
  "thiserror 2.0.21",
  "workspace-hack",
@@ -171,6 +172,15 @@ dependencies = [
  "tracing",
  "unicode-properties",
  "uuid",
+]
+
+[[package]]
+name = "aere-fetch"
+version = "0.0.0"
+dependencies = [
+ "tempfile",
+ "thiserror 2.0.21",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -215,6 +225,21 @@ dependencies = [
  "time",
  "unicode-segmentation",
  "uuid",
+]
+
+[[package]]
+name = "aere-programs"
+version = "0.0.0"
+dependencies = [
+ "aere-fetch",
+ "base64 0.22.1",
+ "flate2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -5442,6 +5467,7 @@ dependencies = [
  "aere-chrome",
  "aere-inbox",
  "aere-limits",
+ "aere-programs",
  "aere-tools",
  "aere-wire",
  "anyhow",
@@ -5449,6 +5475,7 @@ dependencies = [
  "bytes",
  "chrono",
  "command-fds",
+ "flate2",
  "h2",
  "http",
  "ignore",
@@ -5471,6 +5498,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
+ "tar",
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
@@ -5784,6 +5812,7 @@ version = "0.0.13"
 dependencies = [
  "aere-chrome",
  "aere-door",
+ "aere-fetch",
  "aere-secure",
  "aere-wire",
  "anyhow",

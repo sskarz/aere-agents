@@ -216,6 +216,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `ask_once` | no | yes | |
 | `probe_harness` | yes | yes | An agent: without the person's account and where the program is |
 | `update_harness` | no | no | |
+| `set_up_agent` | no | no | Downloading an agent's program, deleting it, signing in to it |
 | `list_models` | yes | yes | |
 | `list_commands` | no | limits | In a project's or a thread's folder |
 | `list_automations` | yes | yes | An agent: its project's, and those it made |

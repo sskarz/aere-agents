@@ -66,6 +66,7 @@
     {"op": "ask_once", "prompt": "hello", "harness": "none"},
     {"op": "probe_harness", "harness": "fake"},
     {"op": "update_harness", "harness": "none"},
+    {"op": "set_up_agent", "harness": "none", "action": {"do": "cancel"}},
     {"op": "list_models", "harness": "fake"},
     {"op": "list_commands", "harness": "fake", "cwd": "$FOLDER"},
     {"op": "list_automations"},

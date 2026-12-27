@@ -141,9 +141,11 @@ The Context tab shows tools and skills as pictures (picked 2026-12-26): the inst
 
 On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).
 
+**In:** the first start (`first_start.rs`), setting up and signing in to an agent (`agent_setup.rs`; the engine's part is `crates/loft-core/src/agent_setup.rs` and `sign_in.rs`, on `crates/aere-programs`), and Settings ▸ Your machines (`settings/machines.rs`). Another computer that is connected may open this one, and this one it; its chats aren't shown here yet.
+
 ### 18. Installers and updates: `packaging/`, `xtask`
 
-Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB). Publishing anything needs Sanskar's yes, each time.
+Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB), and `agents`, the agents' programs it may have downloaded (250 to 420 MB each). Publishing anything needs Sanskar's yes, each time.
 
 ## Later
 

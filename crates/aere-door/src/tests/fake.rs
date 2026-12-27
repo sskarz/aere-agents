@@ -211,6 +211,8 @@ impl State {
                     error: None,
                     update: None,
                     auth: None,
+                    is_ours: false,
+                    can_be_set_up: false,
                 },
             },
             Request::ListModels { .. } => {

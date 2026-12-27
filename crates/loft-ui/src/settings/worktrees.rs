@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings ▸ Worktrees, cleaning up: what happens to a worktree whose work
 //! is already in its base branch (`[worktrees] cleanup`, `delete_branch`,
 //! `delete_remote_branch`, `archive_after_cleanup`), and the worktrees and
@@ -62,29 +63,19 @@ impl SettingsView {
         v_flex()
             .child(heading(
                 "Cleaning up",
-                "A worktree whose work is all in its base branch (merged back, or its pull request merged) and has nothing uncommitted can go without losing anything. The thread stays: its next message makes a new worktree, in the same folder, from the base as it is then.",
+                "Only where all of the work is merged. The thread stays.",
                 p,
             ))
-            .child(self.setting_row(
-                "Clean up merged worktrees",
-                "Offer: the thread offers to. Automatically: once nothing runs there. Off: worktrees stay until their thread is archived.",
-                mode,
-                p,
-            ))
+            .child(self.setting_row("Clean up merged worktrees", "", mode, p))
             .child(self.toggle_row(
                 "Delete the branch too",
-                "Also when archiving or deleting a thread. Its last commit stays on the thread, to restore it.",
-                switch(
-                    "wt-delete-branch",
-                    "delete_branch",
-                    cfg.delete_branch,
-                    true,
-                ),
+                "The last commit stays on the thread.",
+                switch("wt-delete-branch", "delete_branch", cfg.delete_branch, true),
                 p,
             ))
             .child(self.toggle_row(
                 "Delete the remote branch",
-                "Only when you click Clean up, never automatically, and once its pull request is merged and the remote branch is where the thread pushed it. GitHub can also do this for you.",
+                "Only when you click Clean up, once its pull request is merged.",
                 switch(
                     "wt-delete-remote",
                     "delete_remote_branch",
@@ -95,7 +86,7 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "Archive the thread after cleaning up",
-                "Off: the thread stays in the sidebar.",
+                "",
                 switch(
                     "wt-archive-after",
                     "archive_after_cleanup",
@@ -154,7 +145,7 @@ impl SettingsView {
             });
         let leftover_head = heading(
             "Left over",
-            "Worktrees and branches no active thread works in: from deleted threads, archived ones, or before cleaning up existed. Only those whose work is in the main branch can be removed here.",
+            "Of threads that are gone or archived. Only what is merged can be removed here.",
             p,
         );
         if self.narrow {

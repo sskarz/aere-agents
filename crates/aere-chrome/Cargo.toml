@@ -8,6 +8,7 @@ repository = "https://github.com/sskarz/aere-agents"
 publish.workspace = true
 
 [dependencies]
+aere-fetch = { workspace = true }
 thiserror = { workspace = true }
 # Google's Chrome comes as a zip file.
 zip = { workspace = true }

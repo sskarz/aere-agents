@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 aere-chrome.workspace = true
+aere-fetch.workspace = true
 loft-protocol.workspace = true
 loft-config.workspace = true
 loft-store.workspace = true

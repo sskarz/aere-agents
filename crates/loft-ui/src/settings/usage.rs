@@ -210,11 +210,7 @@ impl SettingsView {
             }
         }
         page = page.child(self.prices_row(p, cx));
-        page = page.child(heading(
-            "Plan limits",
-            "Asked directly of each installed agent (uses no tokens).",
-            p,
-        ));
+        page = page.child(heading("Plan limits", "", p));
         for (agent, name) in LIMIT_AGENTS {
             let state = match self.usage.limits.get(agent) {
                 None => Limits::Unavailable,
@@ -231,7 +227,7 @@ impl SettingsView {
     fn prices_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         row(
             "Look up current prices",
-            "From models.dev, when you open this page.",
+            "",
             Switch::new("usage-prices")
                 .checked(self.config.usage.price_catalog_url().is_some())
                 .on_click(cx.listener(|this, on: &bool, _, cx| {

@@ -486,6 +486,42 @@ async fn an_agents_program_is_told_that_this_isnt_for_it() {
     env.daemon.shutdown().await;
 }
 
+/// The page is closed: every window hears that one asks, and nothing else of the door.
+#[tokio::test]
+async fn one_that_asks_is_heard_of_without_the_page() {
+    let mut env = Env::start().await;
+    let share = Request::DoorShare { on: true };
+    assert_eq!(env.app.request(share).await.unwrap(), Response::Ok);
+    env.app.unsubscribe(env.page);
+    let asks = env.app.subscribe(Topic::DoorAsks);
+
+    let mut laptop = device();
+    let mut line = Line::over_ssh(&env.paths);
+    line.say(&laptop.hello()).await;
+    let step = line.step(&mut laptop).await;
+    let DeviceStep::ShowCode(code) = step else {
+        panic!("the person is asked: {step:?}");
+    };
+    let hears = async |env: &mut Env| loop {
+        if let ClientEvent::Snapshot { sub_id, snapshot } = env.events.recv().await.unwrap()
+            && sub_id == asks
+            && let Snapshot::Door { status } = snapshot
+        {
+            return status;
+        }
+    };
+    let mut status = (tokio::time::timeout(HUNG, hears(&mut env)).await).expect("in time");
+    let asking = status.asking.take().unwrap();
+    assert_eq!((&asking.name[..], &asking.code), ("Laptop", &code));
+    assert_eq!(status, DoorStatus::default());
+
+    // It gave up.
+    drop(line);
+    let status = (tokio::time::timeout(HUNG, hears(&mut env)).await).expect("in time");
+    assert_eq!(status, DoorStatus::default());
+    env.daemon.shutdown().await;
+}
+
 /// The port opens with the page and goes with it, and a program on this
 /// computer hears nothing there.
 #[tokio::test]

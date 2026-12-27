@@ -107,6 +107,17 @@ fn known_packages(harness: &str) -> &'static [&'static str] {
     }
 }
 
+/// The same for a program that Aere downloaded, which comes from npm too.
+pub(crate) fn own(harness: &str) -> Option<Install> {
+    let package = known_packages(harness).first()?;
+    Some(Install {
+        source: Source::Npm {
+            package: (*package).to_owned(),
+        },
+        command: None,
+    })
+}
+
 /// Where `bin` (the CLI the harness runs) was installed from.
 pub(crate) fn locate(harness: &str, bin: &Path, env: &HashMap<String, String>) -> Option<Install> {
     let path_env = env.get("PATH").map(String::as_str).unwrap_or("");

@@ -80,35 +80,21 @@ impl SettingsView {
             })
             .into_any_element();
 
-        let mut page = v_flex().child(self.setting_row(
-            "Search engine",
-            "Used when you type words in the address bar instead of an address.",
-            picker,
-            p,
-        ));
+        let mut page = v_flex().child(self.setting_row("Search engine", "", picker, p));
         if custom {
             page = page.child(self.setting_row(
                 "Search address",
-                "The address to search with. Put %s where your words go.",
+                "%s stands for your words.",
                 self.text_field(Field::BrowserSearch),
                 p,
             ));
         }
-        page = page.child(self.setting_row(
-            "Home page",
-            "Opens in each new browser tab. Leave it empty for a blank tab.",
-            self.text_field(Field::BrowserHome),
-            p,
-        ));
-        page = page
-            .child(heading(
-                "Agents",
-                "Agents use the thread's browser tab with the mouse and keyboard, as you would.",
-                p,
-            ))
-            .child(self.toggle_row(
+        page =
+            page.child(self.setting_row("Home page", "", self.text_field(Field::BrowserHome), p));
+        page = page.child(heading("Agents", "", p)).child(
+            self.toggle_row(
                 "Human-like input",
-                "The pointer moves along curved paths, typing and scrolling are paced like a person's. A little slower, and sites are less likely to take the agent for a bot.",
+                "A little slower. Fewer sites take the agent for a bot.",
                 Switch::new("browser-human-input")
                     .cursor_pointer()
                     .checked(self.config.browser.human_input())
@@ -123,7 +109,8 @@ impl SettingsView {
                     }))
                     .into_any_element(),
                 p,
-            ));
+            ),
+        );
         // Which program runs on the daemon's computer is for that computer
         // to decide, not for a browser signed in to it.
         if !crate::host::IS_WEB {
@@ -174,18 +161,14 @@ impl SettingsView {
             (hint, button.into_any_element())
         };
         let mut page = page
-            .child(heading(
-                "Browser app",
-                "Shows the pages of the Browser tab and of agents.",
-                p,
-            ))
+            .child(heading("Browser app", "", p))
             .child(self.setting_row("In use", &hint, control, p));
         match app.copy {
             Some(copy) if copy.used => {
                 page = page.child(
                     self.toggle_row(
                         "Keep it updated",
-                        "Once a day, while it is used.",
+                        "",
                         Switch::new("browser-keep-updated")
                             .cursor_pointer()
                             .checked(self.config.browser.keep_updated())
@@ -210,12 +193,7 @@ impl SettingsView {
             }
             None => {}
         }
-        page.child(self.setting_row(
-            "Use another one",
-            "The path of the browser to run. Leave it empty to use Chrome, Chromium, Edge or Brave, whichever is installed.",
-            self.text_field(Field::BrowserApp),
-            p,
-        ))
+        page.child(self.setting_row("Use another one", "", self.text_field(Field::BrowserApp), p))
     }
     /// Deletes the one that was set up.
     fn remove_button(&self) -> AnyElement {

@@ -161,6 +161,12 @@ impl Paths {
         self.home.join("attachments")
     }
 
+    /// The agents' own programs, those Aere downloaded: a folder for each.
+    /// Agents may read it, or they couldn't run.
+    pub fn agents_dir(&self) -> PathBuf {
+        self.home.join("agents")
+    }
+
     /// Colour themes the user (or an agent) added.
     pub fn themes_dir(&self) -> PathBuf {
         self.home.join("themes")

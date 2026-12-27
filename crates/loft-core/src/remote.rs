@@ -834,6 +834,7 @@ impl Core {
             Request::Shutdown { .. } => Err(forbidden("Stopping Agentloft")),
             // Runs a package manager on the daemon's computer.
             Request::UpdateHarness { .. } => Err(forbidden("Updating an agent")),
+            Request::SetUpAgent { .. } => Err(forbidden("Setting up an agent")),
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
@@ -934,7 +935,11 @@ impl Core {
             Topic::Page(_) => Err(browser_off()),
             Topic::Devices | Topic::Device(_) if policy.allow_browser => Ok(()),
             Topic::Devices | Topic::Device(_) => Err(browser_off()),
-            Topic::Door | Topic::DoorPage => Err(forbidden("Letting other machines in")),
+            Topic::Door | Topic::DoorPage | Topic::DoorAsks => {
+                Err(forbidden("Letting other machines in"))
+            }
+            // It names pages and codes for signing in.
+            Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }
     }
 }
@@ -1611,7 +1616,12 @@ mod tests {
                 .is_ok()
         );
 
-        for topic in [Topic::Door, Topic::DoorPage] {
+        for topic in [
+            Topic::Door,
+            Topic::DoorPage,
+            Topic::DoorAsks,
+            Topic::AgentSetup,
+        ] {
             let r = f.core.check_remote_topic(&topic, &with_terminal);
             assert!(is_forbidden(&r), "{topic:?}");
         }
