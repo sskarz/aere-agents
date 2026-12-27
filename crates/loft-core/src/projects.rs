@@ -1270,7 +1270,8 @@ pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
     }
 }
 
-/// Plans in a chat since the person last wrote there.
+/// Plans in a chat that wait for the person's Start since they last wrote
+/// there.
 pub(crate) const MAX_PLANS: usize = 3;
 
 /// What a coordinator proposes to start.

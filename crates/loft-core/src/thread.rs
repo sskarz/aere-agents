@@ -1793,7 +1793,7 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
-    /// (`Conflict`: enough of them wait for the person.)
+    /// (`Conflict`: enough of them wait for the person's Start.)
     fn plan_card(&mut self, plan: &projects::Plan) -> CoreResult<Response> {
         let mut waiting = 0;
         self.core.with_store(|s| {
@@ -1801,7 +1801,9 @@ impl ThreadActor {
                 // The person wrote since.
                 ItemBody::UserMessage { from: None, .. } => Some(()),
                 body => {
-                    waiting += usize::from(projects::plan_on(body).is_some());
+                    let waits =
+                        |plan: projects::Plan| plan.steps.iter().any(|s| s.started.is_none());
+                    waiting += usize::from(projects::plan_on(body).is_some_and(waits));
                     (waiting >= projects::MAX_PLANS).then_some(())
                 }
             })
@@ -4193,6 +4195,7 @@ impl ThreadActor {
                     harness: Some(self.thread.harness.clone()),
                 };
                 self.thread.status = ThreadStatus::Running;
+                self.thread.doing = None;
                 self.thread.updated_at_ms = now;
                 self.core.sites_turn_ended(&self.thread.id);
                 self.core.commit(vec![

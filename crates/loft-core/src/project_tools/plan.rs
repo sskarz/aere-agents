@@ -2,7 +2,7 @@
 //! What a coordinator proposes, and the person starts from its card.
 
 use super::{Caller, Core, Done, blocking, number, place_apart, plain};
-use crate::agent_limits::{one_line, thread_level, writer};
+use crate::agent_limits::{has_more, one_line, thread_level, writer};
 use crate::projects::{MAX_PLANS, Plan, plan_body, plan_on};
 use crate::thread::{Outgoing, ThreadCmd};
 use crate::{CoreResult, internal};
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A plan's card, and what is on it.
-struct Card {
+pub(crate) struct Card {
     item: Item,
     plan: Plan,
 }
@@ -43,14 +43,14 @@ impl Core {
         let shown = self.thread_call(&caller.me.id, |reply| ThreadCmd::PlanCard { plan, reply });
         shown.await.map_err(|err| match err.code {
             ErrorCode::Conflict => Refusal(format!(
-                "You proposed {MAX_PLANS} plans since the person last wrote. Wait until they answer or press Start."
+                "You proposed {MAX_PLANS} plans since the person last wrote. Wait until they press Start or write."
             )),
             _ => super::trouble(err),
         })?;
         Ok(words::proposed(count))
     }
 
-    fn plan(&self, chat: &ThreadId, card: &ItemId) -> CoreResult<Card> {
+    pub(crate) fn plan(&self, chat: &ThreadId, card: &ItemId) -> CoreResult<Card> {
         let item = self.with_store(|s| s.item(chat, card))?;
         let card = item.and_then(|item| {
             let plan = plan_on(&item.body)?;
@@ -69,11 +69,13 @@ impl Core {
         step: Option<usize>,
     ) -> CoreResult<Response> {
         let gone = || ErrorBody::new(ErrorCode::NotFound, "the project has no coordinator");
-        let me = self.load_thread(&self.coordinator_of(project).ok_or_else(gone)?)?;
+        let chat = self.coordinator_of(project).ok_or_else(gone)?;
         let project = self.project(project)?;
         let root = PathBuf::from(&project.root_path);
         let has_commits = blocking(move || Ok(loft_git::has_commits(&root))).await;
         let has_commits = has_commits.unwrap_or(false);
+        // (Its mode, as it is now.)
+        let me = self.load_thread(&chat)?;
         let steps = self.plan(&me.id, card)?.plan.steps;
         let chosen = match step {
             Some(at) if at >= steps.len() => {
@@ -89,7 +91,10 @@ impl Core {
         let mut starting = tokio::task::JoinSet::new();
         let mut wrong = None;
         for at in chosen {
-            match self.create_planned(&project, &me, card, at, has_commits) {
+            let created = self
+                .plan(&me.id, card)
+                .and_then(|there| self.create_planned(&project, &me, &there, at, has_commits));
+            match created {
                 Ok(None) => {}
                 Ok(Some(thread)) => {
                     let (core, card) = (self.clone(), card.clone());
@@ -119,20 +124,21 @@ impl Core {
     }
 
     /// The thread, its first message and the card that names it are written
-    /// down in one stroke. `None`: there is one for this step.
-    fn create_planned(
+    /// down in one stroke. `None`: there is one for this step, on the card
+    /// as it was `seen` or by now.
+    pub(crate) fn create_planned(
         &self,
         project: &Project,
         me: &Thread,
-        card: &ItemId,
+        seen: &Card,
         at: usize,
         has_commits: bool,
     ) -> CoreResult<Option<Thread>> {
-        let Plan { steps, by } = self.plan(&me.id, card)?.plan;
-        let step = steps.into_iter().nth(at);
-        let Some(step) = step.filter(|step| step.started.is_none()) else {
+        let Plan { steps, by } = &seen.plan;
+        let Some(step) = steps.get(at).filter(|step| step.started.is_none()) else {
             return Ok(None);
         };
+        let (step, by) = (step.clone(), by.clone());
         let harness = HarnessId(step.agent);
         if !self.is_set_up(&harness) {
             let name = crate::forks::harness_display(&harness);
@@ -142,9 +148,9 @@ impl Core {
         let mut thread = self.new_thread(ThreadId::new(), project, harness, Some(step.title))?;
         place_apart(&mut thread, None, has_commits);
         self.hold_to(&mut thread, me);
-        let most = thread_level(by.mode);
-        if most < thread_level(me.permission_mode) && most < thread_level(thread.permission_mode) {
-            thread.permission_mode = Some(most);
+        if has_more(&thread, &by) {
+            let most = thread_level(by.mode).min(thread_level(me.permission_mode));
+            thread.permission_mode = Some(most.min(thread_level(thread.permission_mode)));
             thread.mode_id = None;
             thread.mode_unsure = false;
         }
@@ -158,7 +164,7 @@ impl Core {
         let marked = |thread: &Thread| {
             let named = number(thread).to_string();
             // (Nobody else starts one meanwhile: a second press waits here.)
-            let mut card = self.plan(&me.id, card)?;
+            let mut card = self.plan(&me.id, &seen.item.id)?;
             let step = card.plan.steps.get_mut(at);
             let Some(step) = step.filter(|step| step.started.is_none()) else {
                 is_there = true;

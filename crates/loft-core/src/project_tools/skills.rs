@@ -12,23 +12,28 @@ use std::path::{Path, PathBuf};
 
 /// Where an agent reads the person's skills, under their home folder. `None`:
 /// nobody knows, or the person moved it.
-fn folder(agent: &HarnessId, env: &HashMap<String, String>) -> Option<&'static [&'static str]> {
+fn folder(
+    agent: &HarnessId,
+    home: &Path,
+    env: &HashMap<String, String>,
+) -> Option<&'static [&'static str]> {
     let moves = match agent.as_str() {
         HarnessId::CLAUDE => "CLAUDE_CONFIG_DIR",
+        HarnessId::COPILOT => "COPILOT_HOME",
         HarnessId::OPENCODE => "XDG_CONFIG_HOME",
         _ => "",
     };
-    if env.get(moves).is_some_and(|to| !to.is_empty()) {
-        return None;
-    }
-    Some(match agent.as_str() {
+    let to = env.get(moves).filter(|to| !to.is_empty());
+    let folder: &[&str] = match agent.as_str() {
         HarnessId::CLAUDE => &[".claude", "skills"],
         HarnessId::CODEX => &[".agents", "skills"],
         HarnessId::ANTIGRAVITY => &[".gemini", "skills"],
         HarnessId::COPILOT => &[".copilot", "skills"],
         HarnessId::OPENCODE => &[".config", "opencode", "skills"],
         _ => return None,
-    })
+    };
+    let is_there = to.is_none_or(|to| Path::new(to) == home.join(folder[0]));
+    is_there.then_some(folder)
 }
 
 /// What an agent in this seat is told to read.
@@ -48,7 +53,7 @@ impl Core {
     pub(crate) fn give_skills(&self, me: &Thread, env: &HashMap<String, String>) -> Vec<Skill> {
         let seat = self.seat(me);
         let home = self.opts().skills_home.as_deref();
-        let place = folder(&me.harness, env).zip(home);
+        let place = home.and_then(|home| Some((folder(&me.harness, home, env)?, home)));
         let is_there = |skill: Skill| {
             let Some((folder, home)) = place else {
                 return false;
@@ -121,7 +126,8 @@ mod tests {
     fn each_agent_has_its_folder() {
         let is_at = |agent: &str, env: &[(&str, &str)]| {
             let env = env.iter().map(|(k, v)| ((*k).into(), (*v).into()));
-            folder(&HarnessId(agent.into()), &env.collect()).map(|parts| parts.join("/"))
+            folder(&HarnessId(agent.into()), Path::new("/me"), &env.collect())
+                .map(|parts| parts.join("/"))
         };
         for (agent, at) in [
             ("claude", ".claude/skills"),
@@ -136,7 +142,11 @@ mod tests {
         // The person moved it.
         assert_eq!(is_at("claude", &[("CLAUDE_CONFIG_DIR", "/x")]), None);
         assert_eq!(is_at("opencode", &[("XDG_CONFIG_HOME", "/x")]), None);
+        assert_eq!(is_at("copilot", &[("COPILOT_HOME", "/x")]), None);
         assert!(is_at("claude", &[("CLAUDE_CONFIG_DIR", "")]).is_some());
+        // To where it is anyway.
+        assert!(is_at("claude", &[("CLAUDE_CONFIG_DIR", "/me/.claude/")]).is_some());
+        assert!(is_at("opencode", &[("XDG_CONFIG_HOME", "/me/.config")]).is_some());
         assert!(is_at("codex", &[("XDG_CONFIG_HOME", "/x")]).is_some());
     }
 

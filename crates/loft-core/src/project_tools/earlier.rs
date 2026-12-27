@@ -145,12 +145,6 @@ fn whose(items: &[Item], turns: &[Turn], thread: &Thread) -> Vec<HarnessId> {
     let mut whose: Vec<Option<&HarnessId>> = Vec::with_capacity(items.len());
     let mut last = None;
     for item in items {
-        if let ItemBody::Handoff { from_harness, .. } = &item.body {
-            for one in whose.iter_mut().rev().take_while(|one| one.is_none()) {
-                *one = Some(from_harness);
-            }
-            last = None;
-        }
         let its = item.turn_id.as_ref().and_then(|id| by.get(id)).copied();
         last = its.or(last);
         whose.push(last);

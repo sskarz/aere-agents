@@ -137,24 +137,11 @@ async fn a_plan_pressed_at_once_starts_each_once() {
     let lead = Arc::new(Lead::new(rest).await);
     let card = lead.proposes(&TITLES).await;
     let mut presses = tokio::task::JoinSet::new();
-    // All have seen that nothing is started before the first one starts it.
-    let core = lead.daemon.core.clone();
-    let (held, is_held) = tokio::sync::oneshot::channel();
-    let (go, waits) = std::sync::mpsc::channel();
-    let holds = std::thread::spawn(move || {
-        let _starting = crate::lock(&core.starting_threads);
-        held.send(()).unwrap();
-        waits.recv().unwrap();
-    });
-    is_held.await.unwrap();
-    for nth in 0..3 {
+    for nth in 0..8 {
         let (lead, card) = (lead.clone(), card.clone());
-        let step = (nth > 0).then_some(nth);
+        let step = (nth % 2 == 1).then_some(nth % 3);
         presses.spawn(async move { lead.starts(&card, step).await });
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    go.send(()).unwrap();
-    holds.join().unwrap();
     for pressed in presses.join_all().await {
         assert!(matches!(pressed, Ok(()) | Err(ErrorCode::Conflict)));
     }
@@ -164,6 +151,30 @@ async fn a_plan_pressed_at_once_starts_each_once() {
         let its = threads.iter().find(|t| t.title == *title).unwrap();
         assert_eq!(started, Some(format!("t{}", its.number().unwrap())));
     }
+}
+
+/// Both saw a card on which nothing was started.
+#[tokio::test]
+async fn whoever_saw_an_old_card_starts_nothing_twice() {
+    let lead = Lead::new(rest).await;
+    let card = lead.proposes(&TITLES).await;
+    let core = &lead.daemon.core;
+    let me = core.load_thread(&lead.chat).unwrap();
+    let project = core.project(&lead.project).unwrap();
+    let seen = core.plan(&lead.chat, &card).unwrap();
+    // The person gave it more since: what waits says what it had.
+    lead.mode(&lead.chat, PermissionMode::FullAccess).await;
+    let now = core.load_thread(&lead.chat).unwrap();
+    let created = |at| core.create_planned(&project, &now, &seen, at, false);
+    let thread = created(1).unwrap().unwrap();
+    assert!(created(1).unwrap().is_none());
+    assert_eq!(lead.threads().len(), 1);
+    let waits = core.with_store(|s| s.queue(&thread.id)).unwrap();
+    assert_eq!(waits[0].most, Some(crate::agent_limits::writer(&me)));
+    assert!(created(0).unwrap().is_some());
+    let started = lead.started();
+    assert!(started[0].is_some() && started[2].is_none(), "{started:?}");
+    assert_eq!(started[1], Some("t1".into()));
 }
 
 /// Pressing Start gives a plan's thread no more than the coordinator that
@@ -202,6 +213,30 @@ async fn a_plan_keeps_to_the_rights_it_was_written_with() {
     let thread = lead.threads().remove(0);
     assert_eq!(thread.permission_mode, Some(PermissionMode::ReadOnly));
 
+    // Left to the agent it may do anything, which nobody said it might.
+    let lead = Lead::new(rest).await;
+    lead.mode(&lead.chat, PermissionMode::AskAll).await;
+    let mut steps = planned(&TITLES[..2]);
+    steps["threads"][1]["agent"] = json!(LEAD);
+    let proposed = lead.call("propose_threads", steps).await;
+    assert!(!proposed.is_error, "{}", proposed.text);
+    let (card, _) = plan(&lead.daemon.core, &lead.chat).unwrap();
+    let unset = Request::SetPermissionMode {
+        thread_id: lead.chat.clone(),
+        mode: None,
+        id: None,
+        agent: None,
+    };
+    lead.daemon.core.handle(unset).await.unwrap();
+    lead.starts(&card, None).await.unwrap();
+    for thread in lead.threads() {
+        assert_eq!(thread.permission_mode, Some(PermissionMode::AskAll));
+        until("it gets its task", || {
+            !delivered(&lead.daemon.core, &thread.id).is_empty()
+        })
+        .await;
+    }
+
     // Less than then is less.
     let lead = Lead::new(rest).await;
     lead.mode(&lead.chat, PermissionMode::Auto).await;
@@ -227,6 +262,14 @@ async fn so_many_plans_and_no_more() {
     );
     assert_eq!(lead.cards().len(), 3);
     lead.person_writes("Another one.").await;
+    let mut card = lead.proposes(&TITLES[..1]).await;
+    for _ in 0..2 {
+        card = lead.proposes(&TITLES[..1]).await;
+    }
+    // One that is started doesn't wait any more.
+    let more = lead.call("propose_threads", planned(&TITLES)).await;
+    assert!(more.is_error);
+    lead.starts(&card, None).await.unwrap();
     lead.proposes(&TITLES).await;
 }
 
@@ -411,6 +454,15 @@ async fn a_thread_says_what_it_is_at() {
     let after = core.load_thread(&thread.id).unwrap().updated_at_ms;
     assert_eq!(before, after);
 
+    // Not every step. (Two within ten seconds, also on a slow day.)
+    let mut soon = say("Writing").await;
+    for _ in 0..5 {
+        if !soon.text.starts_with("Kept the last") {
+            soon = say("Writing").await;
+        }
+    }
+    assert!(soon.text.starts_with("Kept the last"), "{}", soon.text);
+
     let of_coordinator = lead.call("update_status", json!({ "text": "Hi" })).await;
     assert!(of_coordinator.is_error);
     // It was about what it did then.
@@ -422,7 +474,12 @@ async fn a_thread_says_what_it_is_at() {
 
 /// Says something that no other one says.
 fn chat(_: &Working, message: String) -> Doing<'_> {
-    Box::pin(async move { format!("Heard: {message}") })
+    Box::pin(async move {
+        match message.ends_with("/clear and break") {
+            true => FAILS.to_owned(),
+            false => format!("Heard: {message}"),
+        }
+    })
 }
 
 impl Lead {
@@ -445,6 +502,22 @@ impl Lead {
             effort: None,
         };
         self.daemon.core.handle(switch).await.unwrap();
+    }
+
+    /// A chat of `agent`'s that is made from this one, as it was after its
+    /// turn `at`.
+    async fn forks(&self, chat: &ThreadId, agent: &str, at: Option<usize>) -> ThreadId {
+        let turns = self.daemon.core.with_store(|s| s.turns(chat)).unwrap();
+        let fork = Request::ForkThread {
+            thread_id: chat.clone(),
+            harness: Some(HarnessId(agent.into())),
+            share_workspace: true,
+            at_turn: at.map(|at| turns[at].id.clone()),
+        };
+        match self.daemon.core.handle(fork).await.unwrap() {
+            Response::Forked { thread, .. } => thread.id,
+            other => panic!("{other:?}"),
+        }
     }
 
     async fn earlier(&self, chat: &ThreadId, what: Value) -> Answered {
@@ -532,14 +605,30 @@ async fn nothing_from_before_a_clear() {
     let id = &lead.thread("Paint the roof.").await.id;
     lead.says(id, "/clear").await;
     lead.says(id, "Take red.").await;
+    // One that didn't work.
+    lead.daemon.write(id, "/clear and break").await;
+    until("it broke", || {
+        let turns = lead.daemon.core.with_store(|s| s.turns(id)).unwrap();
+        turns.last().is_some_and(|t| t.status == TurnStatus::Failed)
+    })
+    .await;
     lead.goes_on_with(id, LEAD).await;
     lead.says(id, "Go on.").await;
     let all = lead.earlier(id, json!({})).await.text;
     assert!(all.contains("Take red."), "{all}");
-    assert!(
-        !all.contains("Paint the roof.") && !all.contains("/clear"),
-        "{all}"
-    );
+    assert!(!all.contains("Paint the roof."), "{all}");
+    // Nor in a chat that is made from this one.
+    let fork = lead.forks(id, HAND, None).await;
+    lead.says(&fork, "Go on there.").await;
+    let all = lead.earlier(&fork, json!({})).await.text;
+    assert!(all.contains("Take red."), "{all}");
+    assert!(!all.contains("Paint the roof."), "{all}");
+    lead.says(&fork, "Take blue.").await;
+    lead.says(&fork, "/clear").await;
+    lead.goes_on_with(&fork, LEAD).await;
+    lead.says(&fork, "And there.").await;
+    assert!(lead.earlier(&fork, json!({})).await.is_error);
+
     // (Another text: a test's person says nothing twice.)
     lead.says(id, "/clear it").await;
     lead.says(id, "Take green.").await;
@@ -600,6 +689,9 @@ async fn what_was_said_before_in_the_chat_a_fork_was_made_from() {
     made(&thread);
     let theirs = lead.earlier(&thread.id, json!({})).await;
     assert!(theirs.is_error, "{}", theirs.text);
+    thread.parent.as_mut().unwrap().kind = ForkKind::Native;
+    made(&thread);
+    assert!(!lead.has_tool(&thread.id, "earlier_chat").await);
 }
 
 /// A chat that was made from another one, for another agent.
@@ -631,6 +723,12 @@ async fn what_was_said_in_the_chat_it_was_made_from() {
         !all.contains("Or green.") && !all.contains("Go on."),
         "{all}"
     );
+
+    // From where the person pressed it.
+    let fork = lead.forks(&first, LEAD, Some(0)).await;
+    lead.says(&fork, "Go on there.").await;
+    let all = lead.earlier(&fork, json!({})).await.text;
+    assert!(all.contains("Paint the roof.") && !all.contains("Take red."));
 
     let delete = Request::DeleteThread { thread_id: first };
     lead.daemon.core.handle(delete).await.unwrap();
