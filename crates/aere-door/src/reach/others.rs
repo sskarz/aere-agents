@@ -518,20 +518,23 @@ impl Others {
                 new.one = Some(one);
                 return;
             }
+            // It may be busy with this one: both pressed Connect.
+            let is_busy = &State::Trouble(Trouble::Refused(Refusal::TryLater));
             if let State::Trouble(
-                why @ (Trouble::OtherMachine
-                | Trouble::Unreachable
-                | Trouble::Refused(Refusal::WrongProof)),
+                why @ (Trouble::OtherMachine | Trouble::Unreachable | Trouble::Refused(_)),
             ) = one.link.state()
+                && one.link.state() != is_busy
                 && !one.link.is_it()
                 && gate.pairing() == &Pairing::Reaching
                 && new.passed_over.len() < MAX_PASSED_OVER
                 && let Some(at) = new.at.take()
             {
-                // Anybody on the network can say that it is that machine. The right one may be at another address. A refusal counts, whoever it
-                // is from: asked at each of its addresses, the right one would soon have been asked too often.
+                // Anybody on the network can say that it is that machine. The right one may be at another address, and nobody proves
+                // whose refusal it is.
                 new.passed_over.push(at);
-                new.missed = Some(why.clone());
+                if !new.missed.as_ref().is_some_and(is_refusal) || is_refusal(why) {
+                    new.missed = Some(why.clone());
+                }
                 for act in acts {
                     self.pass_on(&mut one, act);
                 }
@@ -625,13 +628,19 @@ impl Others {
         let is_in = one.is_some_and(|one| one.link.is_on());
         let is_it = one.is_some_and(|one| one.link.is_it());
         let missed = self.missed();
-        self.end_new(why.map(|why| match why {
-            // Nobody was asked.
-            Refusal::Unanswered if !is_it => missed.unwrap_or(Trouble::Unreachable),
-            Refusal::WrongProof if !is_it => missed.unwrap_or(Trouble::Refused(why)),
-            Refusal::Unanswered if is_in && has_said_yes => Trouble::Lost,
-            Refusal::Unanswered if is_in => Trouble::NobodyHere,
-            why => Trouble::Refused(why),
+        self.end_new(why.map(|why| {
+            match why {
+                // Nobody was asked.
+                Refusal::Unanswered if !is_it => missed.unwrap_or(Trouble::Unreachable),
+                Refusal::WrongProof if !is_it => missed.unwrap_or(Trouble::Refused(why)),
+                // Each of its addresses counted as a try.
+                Refusal::TryLater if !is_it => missed
+                    .filter(is_about_version)
+                    .unwrap_or(Trouble::Refused(why)),
+                Refusal::Unanswered if is_in && has_said_yes => Trouble::Lost,
+                Refusal::Unanswered if is_in => Trouble::NobodyHere,
+                why => Trouble::Refused(why),
+            }
         }));
         if !is_told {
             self.new = None;
@@ -732,6 +741,18 @@ impl Others {
             .filter(|(_, one)| !matches!(one.link.state(), State::Off | State::On));
         away.map(|(id, _)| sign_of(id))
     }
+}
+
+/// It says more than that something else is there.
+fn is_refusal(why: &Trouble) -> bool {
+    matches!(why, Trouble::Refused(why) if *why != Refusal::WrongProof)
+}
+
+fn is_about_version(why: &Trouble) -> bool {
+    matches!(
+        why,
+        Trouble::Refused(Refusal::HostIsOlder | Refusal::DeviceIsOlder)
+    )
 }
 
 /// Allow was pressed here, and it goes on.

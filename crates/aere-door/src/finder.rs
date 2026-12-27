@@ -105,6 +105,19 @@ pub(crate) fn ready(
     all
 }
 
+/// Where else the machine with this mark is. Anybody near can say that it is theirs, so what they say hides nothing.
+pub(crate) fn ways<'a>(
+    sign: &'a str,
+    seen: &'a [Seen],
+    tailscale: &'a [OnTailscale],
+) -> impl Iterator<Item = Route> + 'a {
+    let near = seen.iter().filter(move |one| one.sign == sign);
+    let far = tailscale.iter().filter_map(|one| one.found.as_ref());
+    let far = far.filter(move |one| one.sign == sign);
+    let near = near.map(|one| &one.route);
+    near.chain(far.map(|one| &one.route)).cloned()
+}
+
 /// For the page. One whose Aere doesn't answer is named too, unless it is one of those that do, or `is_there` already.
 pub(crate) fn list(
     ready: &[Found],
@@ -187,6 +200,19 @@ mod tests {
             .collect();
         let all = [("Laptop", Some("b")), ("mini", Some("d")), ("studio", None)];
         assert_eq!(listed, all);
+    }
+
+    #[test]
+    fn whoever_is_near_hides_no_other_way() {
+        let near = [seen("b", Some("Laptop")), seen("c", None)];
+        let far = [
+            on_tailscale("laptop", "100.64.0.1", Some("b")),
+            on_tailscale("mini", "100.64.0.2", Some("d")),
+            on_tailscale("studio", "100.64.0.3", None),
+        ];
+        let all = |sign| ways(sign, &near, &far).collect::<Vec<_>>();
+        assert_eq!(all("b"), [route("192.0.2.7"), route("100.64.0.1")]);
+        assert_eq!(all("d"), [route("100.64.0.2")]);
     }
 
     #[test]

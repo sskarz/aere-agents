@@ -2,8 +2,9 @@
 //! only so much is kept, only of places where Aere may be, so that nobody has this machine knock elsewhere, and a machine that is reached
 //! with it has to prove which one it is.
 
-use std::collections::{BTreeSet, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use aere_secure::{clean_kind, clean_name, clean_sign};
@@ -26,6 +27,40 @@ const MAX_OF_SIGN: usize = 4;
 /// In one packet.
 const MAX_RECORDS: usize = 64;
 const MAX_LOOKED_FOR: usize = 16;
+const MAX_DOUBTS: usize = 64;
+
+/// Where a machine was looked for, and nobody proved to be it: the lines write it down, and what is said from there counts less.
+#[derive(Clone, Default)]
+pub(crate) struct Doubts(Arc<Mutex<VecDeque<SocketAddr>>>);
+
+impl Doubts {
+    fn all(&self) -> MutexGuard<'_, VecDeque<SocketAddr>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn note(&self, there: SocketAddr) {
+        let mut all = self.all();
+        all.retain(|one| *one != there);
+        if all.len() >= MAX_DOUBTS {
+            all.pop_front();
+        }
+        all.push_back(there);
+    }
+
+    pub fn clear(&self, there: SocketAddr) {
+        self.all().retain(|one| *one != there);
+    }
+
+    /// All of it was tried.
+    fn has(&self, route: &Route) -> bool {
+        let all = self.all();
+        let mut addresses = route.addresses.iter();
+        addresses.all(|one| {
+            let there = one.parse().map(|ip| SocketAddr::new(ip, route.port));
+            there.is_ok_and(|there| all.contains(&there))
+        })
+    }
+}
 
 /// What is looked for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -76,22 +111,34 @@ struct Sighting {
     until: Instant,
 }
 
+/// The oldest first.
 #[derive(Default)]
-pub(crate) struct Sightings(Vec<Sighting>);
+pub(crate) struct Sightings {
+    all: Vec<Sighting>,
+    doubts: Doubts,
+}
 
 impl Sightings {
-    /// One mark may be there more than once: nobody can take another one's words back, nor put their own in their place.
+    pub fn new(doubts: Doubts) -> Self {
+        Self {
+            all: Vec::new(),
+            doubts,
+        }
+    }
+
+    /// One mark may be there more than once, since anybody can say that it is theirs. Whoever only does that takes no words of another
+    /// one back. Somebody who sends in another one's name, or from many addresses, can: then that machine is there again once it answers.
     pub fn all(&self) -> Vec<Seen> {
-        self.0.iter().map(|one| one.seen.clone()).collect()
+        self.all.iter().map(|one| one.seen.clone()).collect()
     }
 
     pub fn deadline(&self) -> Option<Instant> {
-        self.0.iter().map(|one| one.until).min()
+        self.all.iter().map(|one| one.until).min()
     }
 
     /// Those that nobody looks for any more, or that weren't heard for too long.
     pub fn let_go(&mut self, search: &Search, now: Instant) {
-        self.0.retain(|one| {
+        self.all.retain(|one| {
             now < one.until && (search.is_for_all || search.signs.contains(&one.seen.sign))
         });
     }
@@ -122,7 +169,7 @@ impl Sightings {
                 _ => None,
             };
             if let Some(gone) = gone {
-                self.0
+                self.all
                     .retain(|one| one.from != from || one.seen.sign != gone);
             }
         }
@@ -135,7 +182,7 @@ impl Sightings {
                 continue;
             }
             let about = said_about(&records, &record.name);
-            let mut all = self.0.iter_mut();
+            let mut all = self.all.iter_mut();
             let mut known = all.find(|one| one.from == from && one.seen.sign == sign);
             let there = match &record.rdata {
                 RData::SRV(there) if PORTS.contains(&there.port) => there,
@@ -166,27 +213,41 @@ impl Sightings {
             if let Some(known) = known {
                 *known = new;
             } else if self.has_room(&new, is_looked_for, search) {
-                self.0.push(new);
+                self.all.push(new);
             }
         }
     }
 
-    /// Whoever says a lot doesn't take the place of one that is known here.
+    /// Whoever says a lot doesn't take the place of one that is known here. Whoever says first that a mark is theirs doesn't keep others from
+    /// it: one that proved nothing goes, or else the oldest.
     fn has_room(&mut self, new: &Sighting, is_looked_for: bool, search: &Search) -> bool {
-        let of_sign = self.0.iter().filter(|one| one.seen.sign == new.seen.sign);
-        if of_sign.count() >= MAX_OF_SIGN {
+        let is_same = |one: &Sighting| one.seen.sign == new.seen.sign;
+        let of_it = self.all.iter().filter(|one| one.from == new.from).count();
+        if !is_looked_for && of_it >= MAX_OF_ONE {
             return false;
         }
-        let of_it = self.0.iter().filter(|one| one.from == new.from).count();
-        if !is_looked_for {
-            return of_it < MAX_OF_ONE && self.0.len() < MAX_SEEN;
+        if self.all.iter().filter(|one| is_same(one)).count() >= MAX_OF_SIGN {
+            let is_doubted = |one: &Sighting| self.doubts.has(&one.seen.route);
+            let mut all = self.all.iter();
+            let doubted = all.position(|one| is_same(one) && is_doubted(one));
+            let oldest = || {
+                self.all
+                    .iter()
+                    .position(is_same)
+                    .filter(|_| !is_doubted(new))
+            };
+            return self.make_room(doubted.or_else(oldest));
         }
-        if self.0.len() >= MAX_SEEN {
-            let mut others = self.0.iter();
-            let other = others.position(|one| !search.signs.contains(&one.seen.sign));
-            return other.map(|at| self.0.remove(at)).is_some();
+        if self.all.len() < MAX_SEEN {
+            return true;
         }
-        true
+        let mut all = self.all.iter();
+        let other = all.position(|one| !search.signs.contains(&one.seen.sign));
+        self.make_room(other.filter(|_| is_looked_for))
+    }
+
+    fn make_room(&mut self, at: Option<usize>) -> bool {
+        at.map(|at| self.all.remove(at)).is_some()
     }
 }
 
@@ -495,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn nobody_takes_back_or_replaces_what_another_one_said() {
+    fn nobody_takes_back_what_another_one_said() {
         let liar = |n: usize| Ipv4Addr::from_bits(FROM.to_bits() + n as u32);
         for search in [for_all(), for_one(SIGN)] {
             let (mut sightings, now) = (Sightings::default(), Instant::now());
@@ -510,13 +571,58 @@ mod tests {
             lies.lifetime = 0;
             sightings.take(&lies.packet(), &place(), liar(1), &search, now);
             assert_eq!(sightings.all(), real, "only its own is gone");
-            lies.lifetime = 120;
-            for n in 1..=MAX_OF_SIGN {
-                sightings.take(&lies.packet(), &place(), liar(n), &search, now);
-            }
-            let all = sightings.all();
-            assert_eq!((all.len(), &all[..1]), (MAX_OF_SIGN, &real[..]));
         }
+    }
+
+    /// However many say first that they are a machine, it is heard as well, and stays once they were tried.
+    #[test]
+    fn nobody_keeps_a_machine_away_by_being_first() {
+        let from = |n: usize| Ipv4Addr::from_bits(FROM.to_bits() + n as u32);
+        let mut lies = Says::new();
+        (lies.addresses, lies.text) = (Vec::new(), None);
+        let lies = lies.packet();
+        for search in [for_all(), for_one(SIGN)] {
+            let (doubts, now) = (Doubts::default(), Instant::now());
+            let mut sightings = Sightings::new(doubts.clone());
+            let mut say = |packet: &[u8], n| {
+                sightings.take(packet, &place(), from(n), &search, now);
+                let all = sightings.all().into_iter();
+                let all: Vec<_> = all.map(|one| one.route.addresses[0].clone()).collect();
+                (all.len(), all.contains(&FROM.to_string()))
+            };
+            for n in 1..=MAX_OF_SIGN {
+                assert_eq!(say(&lies, n), (n, false));
+            }
+            assert_eq!(say(&Says::new().packet(), 0), (MAX_OF_SIGN, true));
+            for n in 1..=2 * MAX_OF_SIGN {
+                doubts.note(SocketAddr::new(from(n).into(), 47_370));
+            }
+            for n in (1..=2 * MAX_OF_SIGN).chain(1..=2 * MAX_OF_SIGN) {
+                assert_eq!(say(&lies, n), (MAX_OF_SIGN, true), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_doubt_is_about_all_of_a_place_and_goes_with_a_proof() {
+        let doubts = Doubts::default();
+        let there = |n: u8| SocketAddr::from(([192, 0, 2, n], 47_370));
+        let route = |all: &[u8]| Route {
+            addresses: all.iter().map(|n| there(*n).ip().to_string()).collect(),
+            port: 47_370,
+        };
+        doubts.note(there(1));
+        assert!(doubts.has(&route(&[1])) && !doubts.has(&route(&[1, 2])));
+        doubts.note(there(2));
+        assert!(doubts.has(&route(&[1, 2])));
+        doubts.clear(there(1));
+        assert!(!doubts.has(&route(&[1])) && doubts.has(&route(&[2])));
+        for n in 3..=255 {
+            doubts.note(there(n));
+            doubts.note(there(n));
+        }
+        assert_eq!(doubts.all().len(), MAX_DOUBTS);
+        assert!(!doubts.has(&route(&[2])) && doubts.has(&route(&[255])));
     }
 
     #[test]

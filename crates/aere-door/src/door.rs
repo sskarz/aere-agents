@@ -26,7 +26,7 @@ use crate::nearby;
 use crate::net::{self, Lines, Strangers};
 use crate::notices::{Notice, Notices};
 use crate::reach::{Do, Found, Others, Place};
-use crate::seen::{Search, Seen};
+use crate::seen::{Doubts, Search, Seen};
 use crate::tailscale::{FindProgram, Tailscale};
 
 /// The ports, the first that is free: devices look at these.
@@ -184,6 +184,7 @@ impl Door {
             tailscale: Tailscale::new(settings.tailscale.clone()),
             is_this_machine: settings.is_this_machine.clone(),
             strangers: Strangers::default(),
+            doubts: Doubts::default(),
         });
         let others = Others::new(
             identity.clone(),
@@ -822,9 +823,8 @@ impl Running {
             Do::Dial { conn, mut there } => {
                 let (seat, to) = self.lines.seats.seat(conn);
                 self.boxes.insert(conn, to);
-                let seen = self.on_network.borrow();
-                let seen = seen.iter().filter(|seen| seen.sign == there.sign);
-                there.routes.extend(seen.map(|seen| seen.route.clone()));
+                let (near, far) = (self.on_network.borrow().clone(), self.tailscale());
+                there.routes.extend(finder::ways(&there.sign, &near, &far));
                 let (lines, is_over) = (self.lines.clone(), self.is_over.subscribe());
                 self.links.spawn(net::reach(there, seat, lines, is_over));
             }
@@ -972,7 +972,7 @@ impl Running {
                 notices.look_for(search);
                 return notices.change(notice);
             }
-            match Notices::say(notice) {
+            match Notices::say(notice, self.lines.doubts.clone()) {
                 Ok(notices) => {
                     notices.look_for(search);
                     self.on_network = notices.seen();

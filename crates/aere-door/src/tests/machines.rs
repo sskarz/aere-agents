@@ -35,7 +35,7 @@ struct Two {
 #[derive(Clone, Copy, Debug)]
 enum Lie {
     HasAnotherKey,
-    ProvesNothing,
+    Refuses(Refusal),
     SaysNothing,
     HangsUp,
 }
@@ -227,8 +227,7 @@ impl Two {
                     one.others.heard(conn, &line, gate, now);
                 }
             }
-            Lie::ProvesNothing => {
-                let why = Refusal::WrongProof;
+            Lie::Refuses(why) => {
                 let line = aere_wire::line(&Greeting::Refused { why });
                 one.others.heard(conn, &line, gate, now);
             }
@@ -397,8 +396,16 @@ async fn both_people_say_yes_and_each_opens_the_other() {
 /// Anybody on the network can say that it is the machine that was picked, and be faster.
 #[tokio::test]
 async fn whoever_says_it_is_that_machine_doesnt_keep_it_away() {
-    use Lie::{HangsUp, HasAnotherKey, ProvesNothing, SaysNothing};
-    for lie in [HasAnotherKey, ProvesNothing, SaysNothing, HangsUp] {
+    use Lie::{HangsUp, HasAnotherKey, Refuses, SaysNothing};
+    for lie in [
+        HasAnotherKey,
+        Refuses(Refusal::WrongProof),
+        Refuses(Refusal::NotLooking),
+        Refuses(Refusal::SharingOff),
+        Refuses(Refusal::HostIsOlder),
+        SaysNothing,
+        HangsUp,
+    ] {
         let mut two = Two::new().await;
         two.liars = vec![lie, HasAnotherKey];
         two.press_connect(0);
@@ -417,7 +424,10 @@ async fn whoever_says_it_is_that_machine_doesnt_keep_it_away() {
     // It isn't there: then the person hears what was wrong.
     let texts = [
         (HasAnotherKey, "Another machine answers"),
-        (ProvesNothing, "It couldn\u{2019}t prove"),
+        (Refuses(Refusal::WrongProof), "It couldn\u{2019}t prove"),
+        (Refuses(Refusal::NotLooking), "It doesn\u{2019}t know"),
+        // Not asked elsewhere: it may be busy with this very question.
+        (Refuses(Refusal::TryLater), "It is busy"),
         (SaysNothing, "It isn\u{2019}t reachable."),
         (HangsUp, "It isn\u{2019}t reachable."),
     ];
@@ -461,6 +471,18 @@ async fn what_the_person_hears_is_about_the_right_machine() {
     );
     two.is_as_before();
 
+    // What it refused for says more than what else is at its addresses, and asking there may have been too much.
+    let older = Lie::Refuses(Refusal::HostIsOlder);
+    for last in [Lie::HasAnotherKey, Lie::Refuses(Refusal::TryLater)] {
+        let mut two = Two::new().await;
+        two.liars = vec![older, last];
+        two.is_near = false;
+        two.press_connect(0);
+        two.settle().await;
+        let problem = two.problem(0).expect("it is over");
+        assert!(problem.starts_with("Aere there is too old"), "{problem}");
+    }
+
     // Nor among very many.
     let mut two = Two::new().await;
     two.liars = vec![Lie::HasAnotherKey; 20];
@@ -471,9 +493,8 @@ async fn what_the_person_hears_is_about_the_right_machine() {
     two.is_as_before();
 }
 
-/// Its no counts at once: it isn't asked again at each of its addresses.
 #[tokio::test]
-async fn a_machine_that_refuses_is_asked_once() {
+async fn the_person_hears_why_a_machine_refuses() {
     let mut two = Two::new().await;
     two.all[1].room.host.gate.set_looking(false);
     two.press_connect(0);
