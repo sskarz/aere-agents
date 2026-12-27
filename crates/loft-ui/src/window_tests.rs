@@ -252,6 +252,11 @@ impl<'a> Shown<'a> {
         (0..ms / 50).for_each(|_| self.waits(50));
     }
 
+    /// What is in the message box.
+    fn message(&self, name: &str) -> String {
+        self.cx.read(|cx| self.view.read(cx).written(&id(name), cx))
+    }
+
     fn cue(&self) -> (gpui::Point<gpui::Pixels>, State, Option<Picture>) {
         self.cx.read(|cx| self.view.read(cx).cue.read(cx).seen())
     }
@@ -424,11 +429,7 @@ fn a_question_takes_no_key_at_first(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.gets("chat", 30);
     app.opens("chat");
-    let question = json!({"questions": [{
-        "id": "q", "question": "Which?", "header": "Which", "multi_select": false,
-        "options": [{"label": "One", "description": ""}, {"label": "Two", "description": ""}],
-    }]});
-    app.asks_for("chat", "first", "question", question);
+    app.asks_for("chat", "first", "question", which());
     app.cx.simulate_keystrokes("1 enter");
     app.waits(300);
     assert_eq!(app.answered("chat"), 0);
@@ -436,6 +437,132 @@ fn a_question_takes_no_key_at_first(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes("1 enter");
     app.waits(300);
     assert_eq!(app.answered("chat"), 1);
+}
+
+/// A question with two answers.
+fn which() -> Value {
+    json!({"questions": [{
+        "id": "q", "question": "Which?", "header": "Which", "multi_select": false,
+        "options": [{"label": "One", "description": ""}, {"label": "Two", "description": ""}],
+    }]})
+}
+
+#[gpui::test]
+fn a_form_leaves_the_keys_to_a_message_being_written(cx: &mut TestAppContext) {
+    for (kind, detail) in [
+        ("question", which()),
+        ("secret", json!({"secret": {"label": "Token"}})),
+    ] {
+        let mut app = Shown::new(cx);
+        app.gets("chat", 30);
+        app.opens("chat");
+        let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+        app.cx.simulate_click(within, gpui::Modifiers::default());
+        // Begun long ago, and gone on with.
+        app.cx.simulate_input("Take ");
+        app.waits(10_000);
+        app.asks_for("chat", "first", kind, detail);
+        app.waits(5_000);
+        app.cx.simulate_input("1 or 2");
+        app.waits(100);
+        assert_eq!(app.message("chat"), "Take 1 or 2", "{kind}");
+        assert_eq!(app.answered("chat"), 0, "{kind}");
+    }
+}
+
+#[gpui::test]
+fn a_form_takes_no_keys_from_somebody_who_types_elsewhere(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.cx.simulate_keystrokes("x");
+    app.asks_for("chat", "first", "question", which());
+    app.waits(5_000);
+    app.cx.simulate_keystrokes("1 enter");
+    app.waits(100);
+    assert_eq!(app.answered("chat"), 0);
+}
+
+#[gpui::test]
+fn a_form_waits_until_the_keys_stop(cx: &mut TestAppContext) {
+    for (kind, detail, keys) in [
+        ("question", which(), "1"),
+        ("secret", json!({"secret": {"label": "Token"}}), "a"),
+    ] {
+        let mut app = Shown::new(cx);
+        app.gets("chat", 30);
+        app.opens("chat");
+        app.waits(5_000);
+        app.asks_for("chat", "first", kind, detail);
+        for _ in 0..10 {
+            app.cx.simulate_keystrokes(keys);
+            app.waits(300);
+        }
+        app.cx.simulate_keystrokes("enter");
+        app.waits(100);
+        assert_eq!(app.answered("chat"), 0, "{kind}");
+        app.waits(1_000);
+        app.cx.simulate_keystrokes(keys);
+        app.cx.simulate_keystrokes("enter");
+        app.waits(100);
+        assert_eq!(app.answered("chat"), 1, "{kind}");
+    }
+}
+
+#[gpui::test]
+fn an_approval_pushed_under_the_pointer_takes_no_press_at_first(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    // Into the message box: it grows with its lines, and the card goes up.
+    let none = gpui::Modifiers::default();
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, none);
+    app.asks("chat", "first");
+    app.waits(5_000);
+    let at = |app: &mut Shown| app.cx.debug_bounds("AllowOnce").unwrap().center();
+    let writes = |app: &mut Shown| {
+        app.cx.simulate_input(&"word ".repeat(200));
+        app.draws();
+    };
+    let before = at(&mut app);
+    writes(&mut app);
+    let pushed = at(&mut app);
+    assert!(before.y - pushed.y > px(100.), "{before:?} {pushed:?}");
+    app.cx.simulate_keystrokes("secondary-a backspace");
+    app.draws();
+    assert_eq!(at(&mut app), before);
+    app.cx.simulate_mouse_move(pushed, None, none);
+    app.waits(5_000);
+    writes(&mut app);
+    assert_eq!(at(&mut app), pushed);
+    assert_eq!(app.allows("chat", 1), 0);
+    app.waits(1_000);
+    assert_eq!(app.allows("chat", 1), 1);
+}
+
+#[gpui::test]
+fn the_inbox_holds_back_answers_alone(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    app.asks("chat", "first");
+    app.store.update(app.cx, |store, cx| {
+        store.workspace.threads[0].status = loft_protocol::ThreadStatus::WaitingApproval;
+        store.inbox_open = true;
+        cx.notify();
+    });
+    app.waits(100);
+    let press = |app: &mut Shown, what: &'static str| {
+        let at = app.cx.debug_bounds(what).expect(what).center();
+        app.cx.simulate_click(at, gpui::Modifiers::default());
+        app.cx.run_until_parked();
+    };
+    press(&mut app, "inbox-approve");
+    assert_eq!(app.answered("chat"), 0);
+    press(&mut app, "inbox-read");
+    let read = |app: &Shown| app.store.read_with(app.cx, |s, _| s.inbox_read.clone());
+    assert!(!read(&app).is_empty());
 }
 
 #[gpui::test]
