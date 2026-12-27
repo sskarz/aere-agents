@@ -47,7 +47,6 @@ pub fn read(report: &Value) -> Vec<Limit> {
     claude(report, &mut out);
     codex(report, &mut out);
     antigravity::read(report, &mut out);
-    out.truncate(MAX_LIMITS);
     out
 }
 
@@ -82,7 +81,8 @@ fn words(name: &str) -> String {
 /// `scope`.
 fn claude(report: &Value, out: &mut Vec<Limit>) {
     let limits = report.pointer("/rate_limits/limits");
-    for limit in limits.and_then(Value::as_array).into_iter().flatten() {
+    let limits = limits.and_then(Value::as_array).into_iter().flatten();
+    for limit in limits.take(MAX_LIMITS) {
         let Some(used) = percent(limit.get("percent")) else {
             continue;
         };

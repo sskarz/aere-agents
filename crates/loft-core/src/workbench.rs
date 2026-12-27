@@ -672,10 +672,12 @@ impl Core {
         });
         let status = match thread.status {
             _ if thread.is_waiting() => "waiting_on_background_work",
+            // A limit ended its turn, and another agent may go on with it.
+            loft_protocol::ThreadStatus::Archived => "archived",
+            _ if self.plan_use.is_changing(id) => "running",
             loft_protocol::ThreadStatus::Running => "running",
             loft_protocol::ThreadStatus::WaitingApproval => "waiting_for_approval",
             loft_protocol::ThreadStatus::Error => "error",
-            loft_protocol::ThreadStatus::Archived => "archived",
             _ => "idle",
         };
         let last = turns.last();

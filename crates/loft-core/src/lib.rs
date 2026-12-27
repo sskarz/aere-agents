@@ -716,6 +716,29 @@ impl Core {
         Ok((texts.join("\n\n"), images))
     }
 
+    /// Start a turn. `by_person`: it isn't an automation's.
+    async fn send_message(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        text: String,
+        attachments: Vec<loft_protocol::Attachment>,
+        by_person: bool,
+    ) -> CoreResult<Response> {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
+        }
+        let _ = self.env_async().await;
+        let attachments = self.store_attachments(thread_id, attachments).await?;
+        self.ensure_workspace(thread_id, &text).await?;
+        self.thread_call(thread_id, |reply| ThreadCmd::SendMessage {
+            text,
+            attachments,
+            by_person,
+            reply,
+        })
+        .await
+    }
+
     /// Validate and store uploaded images and files; the agent gets paths.
     async fn store_attachments(
         &self,
@@ -1838,20 +1861,7 @@ impl Core {
                 thread_id,
                 text,
                 attachments,
-            } => {
-                if text.trim().is_empty() && attachments.is_empty() {
-                    return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
-                }
-                let _ = self.env_async().await;
-                let attachments = self.store_attachments(&thread_id, attachments).await?;
-                self.ensure_workspace(&thread_id, &text).await?;
-                self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
-                    text,
-                    attachments,
-                    reply,
-                })
-                .await
-            }
+            } => self.send_message(&thread_id, text, attachments, true).await,
             Request::Steer {
                 thread_id,
                 text,
@@ -2338,6 +2348,7 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
                     text,
                     attachments,
+                    by_person: true,
                     reply,
                 })
                 .await
@@ -2966,7 +2977,8 @@ impl Core {
     pub fn is_busy(&self) -> bool {
         self.with_store(|s| {
             Ok(!s.running_turns()?.is_empty()
-                || s.threads()?.iter().any(|t| !t.waiting_on.is_empty()))
+                || s.threads()?.iter().any(|t| !t.waiting_on.is_empty())
+                || self.plan_use.any_changing())
         })
         .unwrap_or(true)
     }

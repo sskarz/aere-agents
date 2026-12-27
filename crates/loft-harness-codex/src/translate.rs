@@ -1131,8 +1131,16 @@ impl Translator {
             _ => {}
         }
         if let Pending::Query { query, part } = kind {
-            // A part that failed is just missing from the report.
             let value = v.get("result").cloned().unwrap_or(Value::Null);
+            // A part that failed is just missing from the report, unless it was
+            // the only one.
+            let alone = (self.queries.get(&query)).is_some_and(|(wanted, _)| wanted.len() == 1);
+            if value.is_null() && alone {
+                self.queries.remove(&query);
+                let why = v.pointer("/error/message").and_then(Value::as_str);
+                let result = Err(why.unwrap_or("Codex didn't answer").to_owned());
+                return vec![Out::Reply { query, result }];
+            }
             return self.query_part(query, part, value);
         }
         if let Some(err) = v.get("error") {

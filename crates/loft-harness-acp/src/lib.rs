@@ -254,7 +254,8 @@ impl<'a> AcpProbe<'a> {
         let stdin = child.stdin.take().context("ACP agent stdin")?;
         let stdout = child.stdout.take().context("ACP agent stdout")?;
         // Read on a thread so a stuck agent can't hang us past the deadline.
-        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        // Only so far ahead of who takes them.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<serde_json::Value>(256);
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(stdout)
                 .lines()
@@ -275,6 +276,22 @@ impl<'a> AcpProbe<'a> {
         })
     }
 
+    /// The next message, if one comes before `deadline`: one that never stops
+    /// talking is cut off too.
+    fn next(&self, deadline: std::time::Instant) -> Option<serde_json::Value> {
+        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        self.rx.recv_timeout(left).ok()
+    }
+
+    /// Say something that has no answer.
+    fn tell(&mut self, method: &str, params: serde_json::Value) -> Result<()> {
+        use std::io::Write as _;
+        let msg = serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        let stdin = self.stdin.as_mut().context("ACP agent stdin closed")?;
+        writeln!(stdin, "{msg}")?;
+        Ok(stdin.flush()?)
+    }
+
     fn call(
         &mut self,
         id: u64,
@@ -290,10 +307,8 @@ impl<'a> AcpProbe<'a> {
         writeln!(stdin, "{msg}")?;
         stdin.flush()?;
         loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
             let v = self
-                .rx
-                .recv_timeout(left)
+                .next(deadline)
                 .with_context(|| format!("the agent didn't answer `{method}`"))?;
             if v.get("id") == Some(&serde_json::json!(id)) && v.get("method").is_none() {
                 if let Some(err) = v.get("error") {
@@ -651,7 +666,8 @@ impl Harness for AcpHarness {
             None => self.which(env)?,
         };
         let args = self.agent_args(&binary, env);
-        probe_antigravity_usage(&binary, &args, env, self.auth_hint).map(Some)
+        let zone = &chrono::Local;
+        probe_antigravity_usage(&binary, &args, env, self.auth_hint, COMMANDS_WAIT, zone).map(Some)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -740,7 +756,8 @@ impl Harness for AcpHarness {
 /// What Antigravity has left of its plan: its own `/usage`, asked in a
 /// conversation opened for it and deleted again (no tokens; `agy` reads the
 /// account's quota itself). Sent only where the agent lists the command: an
-/// older one would hand the word to the model. `ANTIGRAVITY_REMOTE_OOB_AUTH`
+/// older one would hand the word to the model; `commands_wait` is how long the
+/// list may take. The times in the answer are in `zone`. `ANTIGRAVITY_REMOTE_OOB_AUTH`
 /// keeps an `agy` that isn't signed in from opening a browser window.
 // Runs a CLI: never in a browser, so std's clock is fine here.
 #[allow(clippy::disallowed_methods)]
@@ -749,10 +766,15 @@ fn probe_antigravity_usage(
     args: &[String],
     env: &HashMap<String, String>,
     auth_hint: Option<&str>,
+    commands_wait: Duration,
+    zone: &impl chrono::TimeZone,
 ) -> Result<serde_json::Value> {
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
     let mut env = env.clone();
     env.insert("ANTIGRAVITY_REMOTE_OOB_AUTH".into(), "1".into());
+    // It works for no thread, and gets no key to the engine.
+    env.remove(loft_config::THREAD_ENV);
+    env.remove(loft_config::SESSION_PASS_ENV);
     let mut probe = AcpProbe::spawn(binary, args, &env, &cwd, auth_hint)?;
     let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
     let mut has_usage = false;
@@ -763,10 +785,9 @@ fn probe_antigravity_usage(
         |v| has_usage |= lists_command(v, "usage"),
     )?;
     let id = session.get("sessionId").cloned().unwrap_or_default();
-    let deadline = std::time::Instant::now() + COMMANDS_WAIT;
+    let deadline = std::time::Instant::now() + commands_wait;
     while !has_usage {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let Ok(message) = probe.rx.recv_timeout(left) else {
+        let Some(message) = probe.next(deadline) else {
             break;
         };
         has_usage = lists_command(&message, "usage");
@@ -792,12 +813,14 @@ fn probe_antigravity_usage(
             }
         },
     );
+    if asked.is_err() {
+        let _ = probe.tell("session/cancel", serde_json::json!({ "sessionId": id }));
+    }
     probe.close_session(3, &init, &id);
     asked?;
     // Nothing in a form known here (an API key has no plan either).
     Ok(aere_limits::antigravity_from_text(&text, |at| {
-        use chrono::TimeZone as _;
-        let at = chrono::Local.from_local_datetime(&at).earliest()?;
+        let at = zone.from_local_datetime(&at).earliest()?;
         Some(at.timestamp_millis())
     })
     .unwrap_or_else(
@@ -828,7 +851,15 @@ impl AntigravityUsageProbe {
     /// Answers `reply` once `agy` has; the session goes on meanwhile.
     fn ask(self, reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>) {
         tokio::task::spawn_blocking(move || {
-            let res = probe_antigravity_usage(&self.binary, &self.args, &self.env, self.auth_hint);
+            let (hint, zone) = (self.auth_hint, &chrono::Local);
+            let res = probe_antigravity_usage(
+                &self.binary,
+                &self.args,
+                &self.env,
+                hint,
+                COMMANDS_WAIT,
+                zone,
+            );
             let _ = reply.send(res.map_err(|e| e.to_string()));
         });
     }
@@ -1301,6 +1332,7 @@ read l
     fn stand_in_agy(
         commands: &str,
         answer: &str,
+        commands_wait: Duration,
     ) -> (tempfile::TempDir, Result<serde_json::Value>, String) {
         let dir = tempfile::tempdir().unwrap();
         let (fake, log) = (dir.path().join("agy"), dir.path().join("sent"));
@@ -1316,6 +1348,7 @@ read l
             format!(
                 r#"#!/bin/sh
 [ "$*" = acp ] && [ "$ANTIGRAVITY_REMOTE_OOB_AUTH" = 1 ] || exit 9
+[ -z "$AGENTLOFT_SESSION_PASS$AGENTLOFT_THREAD_ID" ] || exit 9
 cd '{dir}'
 while read -r line; do
   printf '%s\n' "$line" >> sent
@@ -1332,10 +1365,15 @@ done
             ),
         )
         .unwrap();
-        let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
-        let info = AcpHarness::antigravity()
-            .plan_limits(&env, Some(fake))
-            .map(|info| info.expect("antigravity reports limits"));
+        let env = [
+            ("PATH", "/usr/bin:/bin"),
+            (loft_config::SESSION_PASS_ENV, "a thread's key"),
+            (loft_config::THREAD_ENV, "a thread"),
+        ];
+        let env = env.map(|(k, v)| (k.to_owned(), v.to_owned())).into();
+        let west = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+        let info =
+            probe_antigravity_usage(&fake, &["acp".into()], &env, None, commands_wait, &west);
         let sent = std::fs::read_to_string(log).unwrap_or_default();
         (dir, info, sent)
     }
@@ -1343,19 +1381,23 @@ done
     #[cfg(unix)]
     #[test]
     fn antigravity_is_asked_with_its_own_usage_command() {
-        let answer = "### Quota\n- **Gemini Models**\n  - Weekly Limit Remaining: 74%\n";
-        let (_dir, info, sent) = stand_in_agy(r#"[{"name":"help"},{"name":"usage"}]"#, answer);
-        let bucket = "/command/data/groups/0/buckets/0/remaining_fraction";
-        assert_eq!(
-            info.unwrap().pointer(bucket),
-            Some(&serde_json::json!(0.74))
-        );
+        // Ends as soon as the list is there; only a hung test waits this long.
+        let long = Duration::from_secs(60);
+        let answer = "### Quota\n- **Gemini Models**\n  \
+                      - Weekly Limit Remaining: 74% (resets 2026-12-21 13:01 PST)\n";
+        let (_dir, info, sent) =
+            stand_in_agy(r#"[{"name":"help"},{"name":"usage"}]"#, answer, long);
+        let info = info.unwrap();
+        let bucket = &info["command"]["data"]["groups"][0]["buckets"][0];
+        assert_eq!(bucket["remaining_fraction"], 0.74);
+        assert_eq!(bucket["reset_time"], "2026-12-21T21:01:00+00:00");
         assert_eq!(sent.matches("session/prompt").count(), 1, "{sent}");
         assert!(sent.contains(r#""text":"/usage""#), "{sent}");
         // The conversation it was asked in is gone again.
         assert!(sent.contains("session/delete"), "{sent}");
         // An API key has no plan, so no quota.
-        let (_dir, info, _) = stand_in_agy(r#"[{"name":"usage"}]"#, "### Session\n- Context: 0");
+        let (_dir, info, _) =
+            stand_in_agy(r#"[{"name":"usage"}]"#, "### Session\n- Context: 0", long);
         assert_eq!(
             info.unwrap().pointer("/command/data/groups"),
             Some(&serde_json::json!([]))
@@ -1374,7 +1416,11 @@ done
     #[cfg(unix)]
     #[test]
     fn an_older_antigravity_is_not_asked() {
-        let (_dir, info, sent) = stand_in_agy(r#"[{"name":"help"}]"#, "words of a model");
+        let (_dir, info, sent) = stand_in_agy(
+            r#"[{"name":"help"}]"#,
+            "words of a model",
+            Duration::from_millis(200),
+        );
         assert!(info.unwrap_err().to_string().contains("Update it"));
         assert!(!sent.contains("session/prompt"), "{sent}");
         assert!(sent.contains("session/delete"), "{sent}");

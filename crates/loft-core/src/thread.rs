@@ -40,6 +40,8 @@ pub(crate) enum ThreadCmd {
     SendMessage {
         text: String,
         attachments: Vec<AttachmentRef>,
+        /// Not an automation's.
+        by_person: bool,
         reply: Reply,
     },
     Steer {
@@ -354,6 +356,7 @@ impl ThreadActor {
                     Some(ThreadCmd::Shutdown { done }) => {
                         self.agent_asked.clear();
                         self.secret_asked.clear();
+                        self.core.plan_use.set_changing(&self.thread.id, false);
                         self.stop_session().await;
                         let _ = done.send(());
                         return;
@@ -424,6 +427,8 @@ impl ThreadActor {
                 self.restart_session = false;
                 self.stop_session().await;
             }
+            self.look_again();
+            self.say_if_changing();
             if std::mem::take(&mut self.send_next) {
                 self.send_next_queued();
             }
@@ -459,9 +464,12 @@ impl ThreadActor {
             ThreadCmd::SendMessage {
                 text,
                 attachments,
+                by_person,
                 reply,
             } => {
-                self.person_goes_on();
+                if by_person {
+                    self.person_goes_on();
+                }
                 let _ = reply.send(self.send_message(text, attachments));
             }
             ThreadCmd::Steer {
@@ -549,10 +557,7 @@ impl ThreadActor {
                     self.offer_suggestion(text);
                 }
             }
-            ThreadCmd::Handover { reason } => {
-                self.on_handover(reason);
-                self.look_again();
-            }
+            ThreadCmd::Handover { reason } => self.on_handover(reason),
             ThreadCmd::GeneratedTitle { placeholder, title } => {
                 if self.thread.title == placeholder && title != placeholder {
                     self.thread.title = title;
@@ -682,6 +687,11 @@ impl ThreadActor {
             ThreadCmd::SetModel { model, reply } => {
                 // What the session said it ran no longer holds.
                 self.session_model = None;
+                if self.thread.model != model {
+                    // The limit may have been the other model's.
+                    self.thread.low = None;
+                    self.look_is_moot();
+                }
                 self.thread.model = model.clone();
                 if self.session_matches_harness()
                     && let Some(s) = &self.session
@@ -716,7 +726,14 @@ impl ThreadActor {
                 effort,
                 reply,
             } => {
-                let _ = reply.send(self.set_harness(harness, model, effort));
+                let before = self.thread.harness.clone();
+                let mut res = self.set_harness(harness, model, effort);
+                if res.is_ok() && self.thread.harness != before {
+                    res = self.picked_by_hand().map(|()| Response::Thread {
+                        thread: self.thread.clone(),
+                    });
+                }
+                let _ = reply.send(res);
             }
             ThreadCmd::Reverted {
                 ordinal,
@@ -991,6 +1008,7 @@ impl ThreadActor {
         // Offered, and allowed, for the agent before.
         self.thread.low = None;
         self.thread.ran_low = false;
+        let was_stopped = self.thread.limit.take().is_some();
         self.look_is_moot();
         self.core.sites_new_agent(&self.thread.id);
         if self.session_harness.as_ref() != Some(&self.thread.harness) {
@@ -1001,6 +1019,9 @@ impl ThreadActor {
             thread: self.thread.clone(),
         });
         self.core.commit(events)?;
+        if was_stopped {
+            self.core.limit_changed(&self.thread.id, None);
+        }
         Ok(Response::Thread {
             thread: self.thread.clone(),
         })
@@ -2370,7 +2391,6 @@ impl ThreadActor {
                     self.core.commit(vec![Event::ThreadUpdated {
                         thread: self.thread.clone(),
                     }])?;
-                    self.look_again();
                 }
             }
             HarnessEvent::CommandsAvailable(commands) => {

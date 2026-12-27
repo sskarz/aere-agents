@@ -246,6 +246,8 @@ fn antigravity_says_in_words_that_its_quota_is_reached() {
         said("Individual quota reached. Resets in 99999999999999999999h."),
         Some(None)
     );
+    // Of a minute, not of the plan.
+    assert_eq!(said("Quota exceeded for requests per minute"), None);
     assert_eq!(said("the disk quota was read"), None);
     assert_eq!(said("boom"), None);
 }

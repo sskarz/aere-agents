@@ -5,8 +5,10 @@
 //! The look is after a turn, never during one and never on a clock. When the
 //! agent changes:
 //!
-//! - It gets the mode the old one ran in, by name, never its own default. By
-//!   itself the engine only picks an agent that keeps to that mode.
+//! - It gets the mode the old one ran in, by name, never its own default; or
+//!   it asks about everything, where that mode is each agent's own idea
+//!   ([`mode_there`]). By itself the engine only picks an agent
+//!   that keeps to its mode.
 //! - What was allowed the old one for the session or a site is over.
 //! - No turn is sent a second time: one that a limit ended goes on with a short
 //!   message, as at the reset.
@@ -19,16 +21,12 @@ use crate::agent_limits::{label, rank};
 use crate::forks::harness_display;
 use crate::plan_use::Other;
 use crate::{CoreResult, internal};
-use loft_harness::SessionCommand;
 use loft_protocol::{
-    ErrorBody, ErrorCode, HarnessId, Item, ItemBody, ItemStatus, LowUsage, NoticeLevel, OtherAgent,
-    PermissionMode, Response, ThreadStatus, Told, TurnStatus,
+    AttachmentRef, ErrorBody, ErrorCode, HarnessId, Item, ItemBody, ItemStatus, LowUsage,
+    NoticeLevel, OtherAgent, PermissionMode, Response, ThreadStatus, Told, TurnStatus,
 };
 use loft_store::now_ms;
-use std::time::Duration;
 
-/// The thread's own agent has this long to say how much is used.
-const OWN_WAIT: Duration = Duration::from_secs(20);
 /// From here on (percent used) the next message waits for the answer, where
 /// another agent may take over by itself.
 const NEAR: f64 = 80.0;
@@ -72,6 +70,8 @@ pub(super) struct Look {
     number: u64,
     /// The queue waits for that answer.
     holds_queue: bool,
+    /// So does the turn a limit ended: another agent may go on with it.
+    decides: bool,
     /// Look again once nothing of the old agent's is in the way.
     again: bool,
     in_a_row: u8,
@@ -94,16 +94,61 @@ impl ThreadActor {
     /// A turn begins: whatever is being looked up is about the time before.
     pub(super) fn look_is_moot(&mut self) {
         self.look.number += 1;
-        self.look.holds_queue = false;
+        self.look.decides = false;
         self.look.again = false;
+        self.free_the_queue();
     }
 
-    /// The person wrote: they stay with this agent, whatever was offered.
+    /// What is in line goes on once the agent is known.
+    fn free_the_queue(&mut self) {
+        let held = std::mem::take(&mut self.look.holds_queue);
+        if held && !self.queue.is_empty() {
+            self.send_next = true;
+            // To the agent it is now, if the person changed it meanwhile.
+            self.restart_session |= self.session.is_some() && !self.session_matches_harness();
+        }
+    }
+
+    fn when_low(&self) -> WhenLow {
+        WhenLow::parse(&self.core.config().threads.when_low)
+    }
+
+    /// The person wrote. Asked who goes on, that is an answer: this agent does.
     pub(super) fn person_goes_on(&mut self) {
         self.look.in_a_row = 0;
-        if let Some(low) = &mut self.thread.low {
+        if self.when_low() == WhenLow::Ask
+            && let Some(low) = &mut self.thread.low
+            && !low.others.is_empty()
+        {
             low.staying = true;
         }
+    }
+
+    /// The person changed the agent of a running chat by hand. To one that is nearly out: they
+    /// stay with it.
+    pub(super) fn picked_by_hand(&mut self) -> CoreResult<()> {
+        self.look.in_a_row = 0;
+        if self.thread.started_at_ms.is_none() {
+            return Ok(());
+        }
+        let model = self.thread.model.as_deref();
+        let limit = self.core.plan_use.fullest(&self.thread.harness, model);
+        if let Some(limit) = limit.filter(aere_limits::Limit::is_low) {
+            self.thread.low = Some(LowUsage {
+                used: Some(percent(limit.used)),
+                resets_at_ms: limit.resets_at_ms,
+                others: Vec::new(),
+                staying: true,
+            });
+            self.save_quietly()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the thread is between two agents, for who waits for it.
+    pub(super) fn say_if_changing(&self) {
+        let changing = self.look.decides || self.carries_on;
+        self.core.plan_use.set_changing(&self.thread.id, changing);
     }
 
     /// A turn ended as `status`: see whether the agent is nearly out.
@@ -119,32 +164,26 @@ impl ThreadActor {
 
     fn look_at_usage(&mut self) {
         self.look_is_moot();
-        let when_low = WhenLow::parse(&self.core.config().threads.when_low);
+        let by_itself = self.when_low() != WhenLow::Ask;
         let harness = self.thread.harness.clone();
         let model = self
             .session_model
             .clone()
             .or_else(|| self.thread.model.clone());
         let stopped = self.thread.limit;
-        if when_low == WhenLow::Ask && stopped.is_none() && self.stays() {
+        if stopped.is_none() && self.stays() {
+            #[cfg(test)]
+            self.core.plan_use.looked();
             return;
         }
-        let due = stopped.is_none() && self.core.plan_use.due(&harness, model.as_deref());
-        let mut answer = None;
-        if due
-            && self.session_matches_harness()
-            && let Some(session) = &self.session
-        {
-            let (reply, said) = tokio::sync::oneshot::channel();
-            let _ = session.commands.send(SessionCommand::Limits { reply });
-            answer = Some(said);
-        }
+        self.look.decides = by_itself && stopped.is_some();
+        self.say_if_changing();
+        let session = (self.session.as_ref())
+            .filter(|_| stopped.is_none() && self.session_matches_harness())
+            .map(|s| s.commands.clone());
         let known = self.core.plan_use.fullest(&harness, model.as_deref());
-        self.look.holds_queue = when_low != WhenLow::Ask
-            && self.send_next
-            && known
-                .as_ref()
-                .is_some_and(|l| l.is_low() || (due && l.used >= NEAR));
+        self.look.holds_queue =
+            by_itself && self.send_next && known.is_some_and(|l| l.used >= NEAR);
         if self.look.holds_queue {
             self.send_next = false;
         }
@@ -155,11 +194,8 @@ impl ThreadActor {
             self.self_tx.clone(),
         );
         tokio::spawn(async move {
-            // One that doesn't say drops the question.
-            if let Some(said) = answer
-                && let Ok(Ok(Ok(report))) = tokio::time::timeout(OWN_WAIT, said).await
-            {
-                core.plan_use.heard(&harness, &report);
+            if let Some(session) = session {
+                core.ask_own(harness.clone(), model.clone(), session).await;
             }
             let limit = core.plan_use.fullest(&harness, model.as_deref());
             let low = stopped.is_some() || limit.as_ref().is_some_and(aere_limits::Limit::is_low);
@@ -188,19 +224,24 @@ impl ThreadActor {
     /// They were asked, and stay with the agent until this limit has reset or
     /// stops it.
     fn stays(&self) -> bool {
-        let low = self.thread.low.as_ref().filter(|low| low.staying);
-        low.is_some_and(|low| low.resets_at_ms.is_none_or(|at| at > now_ms()))
+        (self.thread.low.as_ref()).is_some_and(|low| stays(low, now_ms()))
     }
 
     pub(super) fn on_usage_found(&mut self, look: u64, low: bool, found: Found) {
+        self.use_what_was_found(look, low, found);
+        #[cfg(test)]
+        self.core.plan_use.looked();
+    }
+
+    fn use_what_was_found(&mut self, look: u64, low: bool, found: Found) {
         if look != self.look.number || self.turn.is_some() || self.pending_start.is_some() {
             return;
         }
-        let held = std::mem::take(&mut self.look.holds_queue);
+        self.look.decides = false;
         if let Err(err) = self.act_on(low, found) {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "an agent runs low");
         }
-        self.send_next |= held && !self.queue.is_empty();
+        self.free_the_queue();
     }
 
     fn act_on(&mut self, low: bool, found: Found) -> CoreResult<()> {
@@ -217,7 +258,7 @@ impl ThreadActor {
             used: found.used.map(percent),
             resets_at_ms: found.resets_at_ms,
             others: found.others.iter().map(other_agent).collect(),
-            staying: self.thread.limit.is_none() && self.stays(),
+            staying: false,
         });
         if self.thread.low != offer {
             self.thread.low = offer;
@@ -229,14 +270,14 @@ impl ThreadActor {
     /// Who takes over without a question, if the person's setting names someone
     /// who can. `None`: they are asked.
     fn pick(&self, found: &Found) -> Option<Other> {
-        if self.look.in_a_row >= MAX_IN_A_ROW {
+        // One that didn't say until when may be over in a minute.
+        let for_how_long = self.thread.limit.is_none_or(|l| l.resets_at_ms.is_some());
+        if self.look.in_a_row >= MAX_IN_A_ROW || !for_how_long {
             return None;
         }
-        let mode = self
-            .core
-            .mode_or_default(&self.thread.harness, self.thread.permission_mode);
-        let mut can = found.others.iter().filter(|o| keeps_to(&o.harness, mode));
-        match WhenLow::parse(&self.core.config().threads.when_low) {
+        let mut can =
+            (found.others.iter()).filter(|o| keeps_to(&o.harness, self.mode_there(&o.harness)));
+        match self.when_low() {
             WhenLow::Ask => None,
             // One that doesn't say what it has left can't have the most.
             WhenLow::MostLeft => can.find(|o| o.signed_in && o.left.is_some()),
@@ -275,7 +316,10 @@ impl ThreadActor {
         };
         let Some(to) = to else {
             self.look_is_moot();
-            self.person_goes_on();
+            self.look.in_a_row = 0;
+            if let Some(low) = &mut self.thread.low {
+                low.staying = true;
+            }
             self.save_quietly()?;
             return Ok(Response::Ok);
         };
@@ -301,17 +345,12 @@ impl ThreadActor {
     fn hand_off(&mut self, to: &HarnessId, by_itself: bool) -> CoreResult<()> {
         let before = self.thread.clone();
         let from = before.harness.clone();
-        let mode = self.core.mode_or_default(&from, before.permission_mode);
+        let mode = self.mode_there(to);
         // By name, or it would be the new agent's own default.
         self.thread.permission_mode = Some(mode);
-        self.thread.low = None;
-        self.thread.limit = None;
         if let Err(err) = self.set_harness(to.clone(), None, None) {
             self.thread = before;
             return Err(err);
-        }
-        if before.limit.is_some() {
-            self.core.limit_changed(&self.thread.id, None);
         }
         self.carries_on = before.limit.is_some();
         self.look.in_a_row += u8::from(by_itself);
@@ -337,7 +376,7 @@ impl ThreadActor {
         if !self.carries_on || self.turn.is_some() {
             return;
         }
-        if let Err(err) = self.send_message(super::CARRY_ON.to_owned(), Vec::new()) {
+        if let Err(err) = self.send_message(super::CARRY_ON.to_owned(), self.pictures_before()) {
             self.carries_on = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "go on with another agent");
             let text = format!(
@@ -362,6 +401,22 @@ impl ThreadActor {
         }
     }
 
+    /// What was attached to the turn that is gone on with: the new agent gets
+    /// the words of the conversation, and these with them.
+    fn pictures_before(&self) -> Vec<AttachmentRef> {
+        let thread = &self.thread.id;
+        let turns = self.core.with_store(|s| s.turns(thread));
+        let last = turns.ok().and_then(|t| t.into_iter().next_back());
+        last.and_then(|turn| self.core.turn_prompt(thread, &turn.id).ok())
+            .map_or_else(Vec::new, |(_, attached)| attached)
+    }
+
+    fn mode_there(&self, to: &HarnessId) -> PermissionMode {
+        let core = &self.core;
+        let mode = core.mode_or_default(&self.thread.harness, self.thread.permission_mode);
+        mode_there(mode, core.mode_or_default(to, None))
+    }
+
     /// Not activity: `updated_at_ms` stays, and with it the sidebar's order.
     fn save_quietly(&self) -> CoreResult<()> {
         let thread = self.thread.clone();
@@ -369,6 +424,24 @@ impl ThreadActor {
             .commit(vec![loft_protocol::Event::ThreadUpdated { thread }])
             .map(|_| ())
     }
+}
+
+/// The mode a thread in `mode` goes on in with another agent: never one that
+/// lets it do more. What "accept edits" and "auto" let an agent do is up to its
+/// own program (Codex runs commands in its sandbox where Claude Code asks), so
+/// they are kept only where the person lets that agent do as much (`own`).
+pub(super) fn mode_there(mode: PermissionMode, own: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::AcceptEdits | PermissionMode::Auto if rank(own) < rank(mode) => {
+            PermissionMode::AskAll
+        }
+        mode => mode,
+    }
+}
+
+/// Whether the person stays with the agent that `low` is about.
+pub(super) fn stays(low: &LowUsage, now_ms: i64) -> bool {
+    low.staying && low.resets_at_ms.is_none_or(|at| at > now_ms)
 }
 
 fn other_agent(other: &Other) -> OtherAgent {

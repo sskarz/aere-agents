@@ -757,6 +757,28 @@ mod tests {
 
     /// Claude Code as the engine starts it, with our own tools allowed.
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_agent_says_what_is_left_of_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let script = r#"#!/bin/sh
+while read -r line; do case "$line" in *get_usage*)
+  id=${line#*'"request_id":"'}; id=${id%%'"'*}
+  printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"rate_limits":{"limits":[]}}}}\n' "$id";;
+esac; done
+"#;
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.path().to_owned();
+        c.binary = Some(binary);
+        let session = ClaudeHarness.open_session(c).unwrap();
+        let (reply, said) = tokio::sync::oneshot::channel();
+        let _ = session.commands.send(SessionCommand::Limits { reply });
+        assert!(said.await.unwrap().unwrap()["rate_limits"].is_object());
+        let _ = session.commands.send(SessionCommand::Shutdown);
+    }
+
     #[tokio::test]
     async fn every_question_of_a_running_agent_reaches_the_person() {
         use serde_json::json;

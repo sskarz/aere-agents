@@ -12,13 +12,13 @@ use loft_store::Store;
 use serde_json::{Value, json};
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 type Log = Arc<Mutex<Vec<String>>>;
 
 /// An agent that answers every message at once. "limit" in it: its limit
-/// ends the turn. "background": it leaves something running. "wait": it ends
-/// the turn when `go` says so.
+/// ends the turn ("some limit": it doesn't say until when). "background": it
+/// leaves something running. "wait": it ends the turn when `go` says so.
 struct StandIn {
     id: &'static str,
     /// Percent used; `None`: it doesn't say.
@@ -27,6 +27,8 @@ struct StandIn {
     go: Arc<Notify>,
     /// The running session's, to end what is in the background.
     events: Arc<Mutex<Option<mpsc::UnboundedSender<HarnessEvent>>>>,
+    /// Answers only while there is a permit.
+    door: Arc<Semaphore>,
 }
 
 /// When every plan here resets.
@@ -60,13 +62,15 @@ impl Harness for StandIn {
         _binary: Option<std::path::PathBuf>,
     ) -> anyhow::Result<Option<Value>> {
         lock(&self.log).push(format!("{}: asked from outside", self.id));
+        let open = self.door.acquire();
+        drop(tokio::runtime::Handle::current().block_on(open)?);
         Ok(self.report())
     }
 
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
         let (handle, mut ends) = SessionHandle::pair();
         let (id, log, go) = (self.id, self.log.clone(), self.go.clone());
-        let used = self.used.clone();
+        let (used, door) = (self.used.clone(), self.door.clone());
         *lock(&self.events) = Some(ends.events.clone());
         let mode = serde_json::to_value(cfg.permission_mode)?;
         tokio::spawn(async move {
@@ -84,7 +88,11 @@ impl Harness for StandIn {
                         } else {
                             ""
                         };
-                        lock(&log).push(format!("{id} ({mode}{told}): {}", input.text));
+                        let (text, files) = match input.text.split_once("\n\nAttached files") {
+                            Some((text, _)) => (text, ", with a file"),
+                            None => (input.text.as_str(), ""),
+                        };
+                        lock(&log).push(format!("{id} ({mode}{told}{files}): {text}"));
                         ends.emit(HarnessEvent::TurnStarted);
                         if input.text.contains("wait") {
                             go.notified().await;
@@ -95,7 +103,7 @@ impl Harness for StandIn {
                         let limit = input.text.contains("limit");
                         if limit {
                             ends.emit(HarnessEvent::LimitReached(LimitHit {
-                                resets_at_ms: Some(reset()),
+                                resets_at_ms: (!input.text.contains("some limit")).then(reset),
                             }));
                         }
                         ends.emit(HarnessEvent::TurnCompleted {
@@ -110,9 +118,14 @@ impl Harness for StandIn {
                     }
                     SessionCommand::Limits { reply } => {
                         lock(&log).push(format!("{id}: asked"));
-                        if let Some(used) = *lock(&used) {
-                            let _ = reply.send(Ok(report(used)));
-                        }
+                        let (used, door) = (used.clone(), door.clone());
+                        tokio::spawn(async move {
+                            let _open = door.acquire().await;
+                            let used = *lock(&used);
+                            if let Some(used) = used {
+                                let _ = reply.send(Ok(report(used)));
+                            }
+                        });
                     }
                     SessionCommand::Shutdown => break,
                     _ => {}
@@ -128,6 +141,7 @@ struct Desk {
     thread: ThreadId,
     log: Log,
     go: Arc<Notify>,
+    door: Arc<Semaphore>,
     used: HashMap<&'static str, Arc<Mutex<Option<f64>>>>,
     events: HashMap<&'static str, Arc<Mutex<Option<mpsc::UnboundedSender<HarnessEvent>>>>>,
     _dir: tempfile::TempDir,
@@ -155,6 +169,7 @@ async fn desk(
     config.threads.when_low = when_low.into();
     change(&mut config);
     let (log, go) = (Log::default(), Arc::new(Notify::new()));
+    let door = Arc::new(Semaphore::new(1));
     let (mut used, mut events) = (HashMap::new(), HashMap::new());
     let mut harnesses: Vec<Arc<dyn Harness>> = vec![Arc::new(loft_harness::fake::FakeHarness)];
     for (id, percent) in agents {
@@ -164,23 +179,31 @@ async fn desk(
             log: log.clone(),
             go: go.clone(),
             events: Arc::default(),
+            door: door.clone(),
         };
         used.insert(*id, stand_in.used.clone());
         events.insert(*id, stand_in.events.clone());
         harnesses.push(Arc::new(stand_in));
     }
+    let home = dir.path().to_string_lossy();
     let env = [
         ("ANTHROPIC_API_KEY", "none"),
         ("OPENAI_API_KEY", "none"),
         ("PATH", ""),
+        ("HOME", &home),
+        ("USERPROFILE", &home),
     ];
     let core = Core::new(
         Store::open_in_memory().unwrap(),
         harnesses,
         CoreOptions {
             flush_interval: Duration::from_millis(20),
+            // The stand-ins don't say when they have ended.
+            stop_wait: Duration::from_millis(20),
             config,
             env: Arc::new(env.map(|(k, v)| (k.into(), v.into())).into()),
+            attachments_dir: dir.path().join("attachments"),
+            secrets_dir: dir.path().join("secrets"),
             ..Default::default()
         },
     );
@@ -192,6 +215,7 @@ async fn desk(
         thread,
         log,
         go,
+        door,
         used,
         events,
         _dir: dir,
@@ -213,8 +237,11 @@ impl Desk {
     }
 
     async fn send(&self, text: &str) {
+        self.send_with(text, vec![]).await;
+    }
+
+    async fn send_with(&self, text: &str, attachments: Vec<loft_protocol::Attachment>) {
         let (thread_id, text) = (self.thread.clone(), text.into());
-        let attachments = vec![];
         self.ask(Request::SendMessage {
             thread_id,
             text,
@@ -243,6 +270,36 @@ impl Desk {
         })
         .await
         .unwrap();
+    }
+
+    /// By hand, as in the message box's list of models.
+    async fn pick(&self, agent: &str) {
+        self.ask(Request::SetThreadHarness {
+            thread_id: self.thread.clone(),
+            harness: HarnessId(agent.into()),
+            model: None,
+            effort: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    /// `n` times it was seen to the end how much is used.
+    async fn looks(&self, n: usize) {
+        self.until(|_, _| self.core.plan_use.looks() >= n).await;
+    }
+
+    /// The agents were sent or asked this.
+    async fn heard(&self, line: &str) {
+        self.until(|_, _| lock(&self.log).iter().any(|l| l == line))
+            .await;
+    }
+
+    /// The messages the agents were sent since the last call.
+    fn sent(&self) -> Vec<String> {
+        (self.log().into_iter())
+            .filter(|l| l.contains('('))
+            .collect()
     }
 
     async fn hand_off(&self, to: Option<&str>) -> CoreResult<Response> {
@@ -357,14 +414,16 @@ async fn an_agent_with_enough_left_is_never_mentioned() {
     )
     .await;
     d.send("one").await;
-    d.turns(1).await;
+    d.looks(1).await;
     d.send("two").await;
-    d.turns(2).await;
+    d.looks(2).await;
     let now = d.thread();
     assert_eq!((now.harness.as_str(), now.low), (CLAUDE, None));
-    // The other agent isn't even asked.
+    // The other agent isn't even asked, and its own only once, in the session
+    // that runs.
     let sent = d.log();
-    assert!(!sent.iter().any(|l| l.contains("codex")), "{sent:?}");
+    let turn = |text: &str| format!("claude (null): {text}");
+    assert_eq!(sent, [&turn("one"), "claude: asked", &turn("two")]);
 }
 
 #[tokio::test]
@@ -412,7 +471,7 @@ async fn the_one_with_the_most_left_goes_on_by_itself_if_the_setting_says_so() {
     d.turns(2).await;
     let now = d.thread();
     assert_eq!((now.harness.as_str(), now.low), (CODEX, None));
-    let turns: Vec<String> = d.log().into_iter().filter(|l| l.contains('(')).collect();
+    let turns = d.sent();
     assert_eq!(
         turns,
         ["claude (null): wait", r#"codex ("ask-all", told): next"#]
@@ -439,16 +498,14 @@ async fn switched_with_nothing_in_line_the_new_agent_waits_for_a_message() {
         .await;
     let sent = d.log();
     assert!(!sent.iter().any(|l| l.contains("codex (")), "{sent:?}");
-    // Going back takes it all away.
-    d.ask(Request::SetThreadHarness {
-        thread_id: d.thread.clone(),
-        harness: HarnessId(CLAUDE.into()),
-        model: None,
-        effort: None,
-    })
-    .await
-    .unwrap();
-    assert!(!d.thread().ran_low);
+    // Going back takes it all away, and there it stays: the person said so.
+    d.pick(CLAUDE).await;
+    let now = d.thread();
+    assert!(!now.ran_low && now.low.unwrap().staying);
+    let looks = d.core.plan_use.looks();
+    d.send("two").await;
+    d.looks(looks + 1).await;
+    assert_eq!(d.thread().harness.as_str(), CLAUDE);
 }
 
 #[tokio::test]
@@ -476,7 +533,7 @@ async fn a_turn_a_limit_ended_goes_on_with_the_new_agent_and_is_not_sent_again()
             d.hand_off(Some(CODEX)).await.unwrap();
         }
         d.turns(3).await;
-        let turns: Vec<String> = d.log().into_iter().filter(|l| l.contains('(')).collect();
+        let turns = d.sent();
         assert_eq!(
             turns,
             [
@@ -488,7 +545,8 @@ async fn a_turn_a_limit_ended_goes_on_with_the_new_agent_and_is_not_sent_again()
         let now = d.thread();
         assert_eq!((now.limit, now.low), (None, None));
         // Nor does it go on a second time at the reset.
-        assert_eq!(d.core.resume_due(now_ms() + 100 * 3_600_000), None);
+        assert_eq!(d.core.resume_due(now_ms()), None);
+        assert!(!d.core.plan_use.any_changing());
         let handoffs = d.handoffs();
         let [
             ItemBody::Handoff {
@@ -580,7 +638,7 @@ async fn agents_whose_limits_stop_them_do_not_pass_a_chat_around() {
                             lock(&log).push(format!("{id} ("));
                             ends.emit(HarnessEvent::TurnStarted);
                             // Over at once, so that neither counts as stopped.
-                            let resets_at_ms = Some(now_ms() - 1);
+                            let resets_at_ms = Some(1);
                             ends.emit(HarnessEvent::LimitReached(LimitHit { resets_at_ms }));
                             ends.emit(HarnessEvent::TurnCompleted {
                                 status: TurnStatus::Failed,
@@ -605,6 +663,7 @@ async fn agents_whose_limits_stop_them_do_not_pass_a_chat_around() {
             log: log.clone(),
             go: Arc::default(),
             events: Arc::default(),
+            door: Arc::new(Semaphore::new(1)),
         }))
     };
     let core = Core::new(
@@ -617,6 +676,7 @@ async fn agents_whose_limits_stop_them_do_not_pass_a_chat_around() {
         CoreOptions {
             config: d.core.config(),
             env: d.core.env(),
+            stop_wait: Duration::from_millis(20),
             ..Default::default()
         },
     );
@@ -643,6 +703,11 @@ async fn agents_whose_limits_stop_them_do_not_pass_a_chat_around() {
         1,
         "from here the person says"
     );
+    // A word from them, and it goes on as before.
+    d.send("two").await;
+    let all = 2 * (1 + usize::from(MAX_IN_A_ROW));
+    d.until(|t, turns| turns.len() == all && t.low.is_some())
+        .await;
 }
 
 #[tokio::test]
@@ -662,6 +727,184 @@ async fn work_left_in_the_background_is_waited_for() {
     assert_eq!(err.code, ErrorCode::Conflict);
     d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
     d.until(|t, _| t.harness.as_str() == CODEX).await;
+}
+
+#[tokio::test]
+async fn whoever_stays_does_so_whatever_the_setting() {
+    let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.send("background").await;
+    d.until(|t, _| t.low.is_some()).await;
+    d.hand_off(None).await.unwrap();
+    d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
+    d.send("two").await;
+    d.looks(2).await;
+    let now = d.thread();
+    assert_eq!(now.harness.as_str(), CLAUDE);
+    assert!(now.waiting_on.is_empty() && now.low.unwrap().staying);
+}
+
+#[test]
+fn whoever_stays_does_so_until_the_limit_resets() {
+    let low = |staying, resets_at_ms| LowUsage {
+        staying,
+        resets_at_ms,
+        ..LowUsage::default()
+    };
+    let stays = |low| low_usage::stays(&low, 1000);
+    assert!(stays(low(true, Some(1001))) && stays(low(true, None)));
+    assert!(!stays(low(true, Some(1000))));
+    assert!(!stays(low(false, Some(1001))) && !stays(low(false, None)));
+}
+
+/// A message in line waits until it is known who gets it, and then goes.
+#[tokio::test]
+async fn a_message_in_line_is_never_left_behind() {
+    for pick in [None, Some(CODEX)] {
+        let agents = [(CLAUDE, Some(85.0)), (CODEX, Some(28.0))];
+        let d = desk("most_left", &agents, |_| {}).await;
+        let claude = HarnessId(CLAUDE.into());
+        d.core.plan_use.heard(&claude, &report(85.0));
+        d.core.plan_use.grow_old();
+        let shut = d.door.clone().acquire_owned().await.unwrap();
+        d.send("wait").await;
+        d.enqueue("next").await;
+        d.go.notify_one();
+        d.heard("claude: asked").await;
+        assert_eq!(d.sent(), ["claude (null): wait"]);
+        let to = if let Some(pick) = pick {
+            // By hand meanwhile: what the look finds is moot.
+            d.pick(pick).await;
+            *lock(&d.used[CLAUDE]) = Some(99.0);
+            d.turns(2).await;
+            drop(shut);
+            r#"codex (null, told): next"#
+        } else {
+            drop(shut);
+            d.turns(2).await;
+            "claude (null): next"
+        };
+        d.looks(2).await;
+        assert_eq!(d.sent(), [to]);
+        let now = d.thread();
+        assert_eq!((now.low, now.ran_low), (None, false));
+        assert_eq!(now.harness.as_str(), pick.unwrap_or(CLAUDE));
+    }
+}
+
+#[tokio::test]
+async fn one_that_does_not_say_what_it_has_is_not_the_one_with_the_most() {
+    let agents = [(CLAUDE, Some(96.0)), (OPENCODE, None)];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.mode(PermissionMode::FullAccess).await;
+    d.send("one").await;
+    d.until(|t, _| t.low.is_some()).await;
+    let now = d.thread();
+    assert_eq!(now.harness.as_str(), CLAUDE);
+    assert_eq!(now.low.unwrap().others, [other(OPENCODE, None)]);
+}
+
+#[tokio::test]
+async fn an_agent_a_limit_stopped_is_not_offered_until_it_works_again() {
+    let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    // In another thread. Its plan doesn't show it.
+    let codex = HarnessId(CODEX.into());
+    d.core.plan_use.stopped(&codex, None);
+    d.send("one").await;
+    d.until(|t, _| t.low.is_some()).await;
+    assert_eq!(d.thread().low.unwrap().others, []);
+    d.core.plan_use.works(&codex);
+    d.send("two").await;
+    d.until(|t, _| t.low.as_ref().is_some_and(|l| !l.others.is_empty()))
+        .await;
+}
+
+/// It may be a limit of a minute: nothing goes to another agent for that
+/// without a question.
+#[tokio::test]
+async fn a_limit_with_no_end_is_asked_about() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.send("some limit").await;
+    d.until(|t, _| t.low.is_some()).await;
+    let now = d.thread();
+    assert_eq!(now.harness.as_str(), CLAUDE);
+    assert_eq!(now.low.unwrap().others, [other(CODEX, Some(72))]);
+}
+
+#[tokio::test]
+async fn what_was_attached_goes_along_and_nobody_takes_it_for_over() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    let shut = d.door.clone().acquire_owned().await.unwrap();
+    let notes = loft_protocol::Attachment {
+        name: "notes.txt".into(),
+        mime: "text/plain".into(),
+        data: b"three pages".to_vec().into(),
+        path: None,
+    };
+    d.send_with("limit", vec![notes]).await;
+    d.heard("codex: asked from outside").await;
+    // The agent that started this thread waits on, and so does an update.
+    let status = |d: &Desk| d.core.thread_outcome(&d.thread).unwrap()["status"].clone();
+    assert_eq!(status(&d), "running");
+    assert!(d.core.is_busy());
+    drop(shut);
+    d.turns(2).await;
+    let carry_on = format!(r#"codex ("ask-all", told, with a file): {CARRY_ON}"#);
+    assert_eq!(d.sent(), ["claude (null, with a file): limit", &carry_on]);
+    d.until(|_, _| status(&d) == "idle" && !d.core.is_busy())
+        .await;
+}
+
+#[tokio::test]
+async fn another_model_is_another_question() {
+    let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("one").await;
+    d.until(|t, _| t.low.is_some()).await;
+    let thread_id = d.thread.clone();
+    let model = Some("another".into());
+    d.ask(Request::SetModel { thread_id, model }).await.unwrap();
+    assert_eq!(d.thread().low, None);
+}
+
+#[tokio::test]
+async fn an_automations_message_is_no_word_from_the_person() {
+    for by_person in [true, false] {
+        let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
+        let d = desk("ask", &agents, |_| {}).await;
+        d.send("one").await;
+        d.until(|t, _| t.low.is_some()).await;
+        let text = "wait".to_owned();
+        let sent = d.core.send_message(&d.thread, text, vec![], by_person);
+        sent.await.unwrap();
+        assert_eq!(d.thread().low.unwrap().staying, by_person);
+        d.go.notify_one();
+    }
+}
+
+#[test]
+fn the_new_agent_never_gets_more_freedom() {
+    use PermissionMode::{AcceptEdits, AskAll, Auto, FullAccess, ReadOnly};
+    // These mean the same to every agent that is taken without a question.
+    for mode in [ReadOnly, AskAll, FullAccess] {
+        for own in [ReadOnly, AskAll, FullAccess] {
+            assert_eq!(low_usage::mode_there(mode, own), mode);
+        }
+    }
+    for (mode, own, there) in [
+        (AcceptEdits, AskAll, AskAll),
+        (AcceptEdits, AcceptEdits, AcceptEdits),
+        (AcceptEdits, Auto, AcceptEdits),
+        (Auto, ReadOnly, AskAll),
+        (Auto, AcceptEdits, AskAll),
+        (Auto, Auto, Auto),
+        (Auto, FullAccess, Auto),
+    ] {
+        assert_eq!(low_usage::mode_there(mode, own), there, "{mode:?} {own:?}");
+    }
 }
 
 #[tokio::test]

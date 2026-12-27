@@ -11,11 +11,13 @@ const MAX_TEXT: usize = 64 * 1024;
 /// The groups of a report: what `agy` answers as JSON, or [`from_text`].
 pub(crate) fn read(report: &Value, out: &mut Vec<Limit>) {
     let groups = report.pointer("/command/data/groups");
-    for group in groups.and_then(Value::as_array).into_iter().flatten() {
+    let groups = groups.and_then(Value::as_array).into_iter().flatten();
+    for group in groups.take(MAX_LIMITS) {
+        let room = MAX_LIMITS.saturating_sub(out.len());
         let text = |key: &str| group.get(key).and_then(Value::as_str).unwrap_or_default();
         let models = models(text("name"), text("description"));
         let buckets = group.get("buckets").and_then(Value::as_array);
-        for bucket in buckets.into_iter().flatten().take(MAX_LIMITS) {
+        for bucket in buckets.into_iter().flatten().take(room) {
             let left = bucket.get("remaining_fraction").and_then(Value::as_f64);
             let Some(left) = left.filter(|l| l.is_finite()) else {
                 continue;
@@ -151,7 +153,7 @@ fn local_time(text: &str) -> Option<NaiveDateTime> {
 /// subscription to increase your limits. Resets in 1h56m59s."
 pub fn quota_reached(error: &str) -> Option<Option<Duration>> {
     let error: String = error.chars().take(1000).collect::<String>().to_lowercase();
-    if !error.contains("quota reached") && !error.contains("quota exceeded") {
+    if !error.contains("quota reached") {
         return None;
     }
     let after = error.split_once("resets in ").map(|(_, after)| after);

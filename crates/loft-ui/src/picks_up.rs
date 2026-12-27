@@ -191,8 +191,12 @@ pub(crate) fn line(
 }
 
 /// Who may go on instead, while the person hasn't said.
-fn offer(model: &ThreadModel) -> Option<(&LowUsage, &OtherAgent)> {
+fn offer(model: &ThreadModel, now_ms: i64) -> Option<(&LowUsage, &OtherAgent)> {
     let low = model.thread.low.as_ref().filter(|low| !low.staying)?;
+    // Its agent has all of its plan again.
+    if low.resets_at_ms.is_some_and(|at| at <= now_ms) {
+        return None;
+    }
     if model.running_turn().is_some() || model.thread.status == ThreadStatus::Archived {
         return None;
     }
@@ -205,7 +209,7 @@ pub(crate) fn low_card(
     store: &Entity<AppStore>,
     p: &Palette,
 ) -> Option<AnyElement> {
-    let (low, other) = offer(model)?;
+    let (low, other) = offer(model, chrono::Utc::now().timestamp_millis())?;
     let thread = &model.thread;
     let how = if thread.limit.is_some() {
         "used up"
@@ -423,7 +427,7 @@ mod tests {
         let others = json!([{ "harness": CODEX, "left": 80 }, { "harness": "opencode" }]);
         let asks = |low: Value| {
             let model = chat(CLAUDE, &[CLAUDE], json!({ "low": low }));
-            offer(&model).map(|(_, other)| other.harness.to_string())
+            offer(&model, 1000).map(|(_, other)| other.harness.to_string())
         };
         assert_eq!(
             asks(json!({ "used": 96, "others": others })).as_deref(),
@@ -433,13 +437,19 @@ mod tests {
         // Nobody else has enough, or they said they stay.
         assert_eq!(asks(json!({ "used": 96 })), None);
         assert_eq!(asks(json!({ "others": others, "staying": true })), None);
+        // Until the limit resets, and no longer.
+        assert!(asks(json!({ "others": others, "resets_at_ms": 1001 })).is_some());
+        assert_eq!(
+            asks(json!({ "others": others, "resets_at_ms": 1000 })),
+            None
+        );
 
         let low = json!({ "low": { "others": others } });
         let mut works = chat(CLAUDE, &[CLAUDE], low.clone());
         works.turns[0].status = loft_protocol::TurnStatus::Running;
-        assert!(offer(&works).is_none());
+        assert!(offer(&works, 0).is_none());
         let mut away = chat(CLAUDE, &[CLAUDE], low);
         away.thread.status = ThreadStatus::Archived;
-        assert!(offer(&away).is_none());
+        assert!(offer(&away, 0).is_none());
     }
 }

@@ -67,6 +67,16 @@ fn when_low_options(agents: &[(String, String)], now: &str) -> Vec<(String, Stri
     options
 }
 
+/// Said once it isn't "Ask me": the chat goes to another maker.
+fn when_low_hint(now: &str) -> &'static str {
+    match now {
+        "" | "ask" => "",
+        "most_left" | HarnessId::CLAUDE | HarnessId::CODEX => "The next one reads the chat.",
+        // They don't keep to a mode as those two do (`low_usage::keeps_to`).
+        _ => "The next one reads the chat. Asks first, unless the chat has full access.",
+    }
+}
+
 impl SettingsView {
     pub(super) fn threads_page(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let titles = &self.config.titles;
@@ -226,11 +236,7 @@ impl SettingsView {
         let label = (options.iter())
             .find(|(value, _)| *value == now)
             .map_or(ASK_ME, |(_, label)| label);
-        let hint = if label == ASK_ME {
-            ""
-        } else {
-            "The next one reads the chat."
-        };
+        let hint = when_low_hint(&now);
         let label = label.to_owned();
         let view = cx.entity();
         let picker = Button::new("threads-when-low")
@@ -347,6 +353,9 @@ mod tests {
         ];
         assert_eq!(words(&[("codex", "Codex")], "ask"), first);
         assert_eq!(words(&[("codex", "Codex")], "codex"), first);
+        assert_eq!(when_low_hint("ask"), "");
+        assert_eq!(when_low_hint("codex"), "The next one reads the chat.");
+        assert!(when_low_hint("opencode").contains("Asks first"));
         // Its program is gone: the setting still says so.
         assert_eq!(words(&[], "codex"), first);
     }
