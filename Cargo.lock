@@ -133,6 +133,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-inbox"
+version = "0.0.0"
+dependencies = [
+ "aere-wire",
+ "serde",
+ "serde_json",
+ "unicode-properties",
+ "unicode-segmentation",
+ "uuid",
+]
+
+[[package]]
 name = "aere-secure"
 version = "0.0.0"
 dependencies = [

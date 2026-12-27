@@ -12,6 +12,7 @@ It is being written now, in Rust, on top of [agentloft](https://github.com/agent
 | Folder | What |
 |---|---|
 | `crates/loft-*` | agentloft's background program (`loftd`, `loft-core`), its agents (`loft-harness-*`) and its app (`loft-ui`, `loft-app`) |
+| `crates/aere-inbox` | What a project's coordinator hears about its threads, and when |
 | `crates/aere-wire` | What the background program and the apps say to each other |
 | `crates/aere-secure` | The secured line between two machines: the greeting, the keys and what is written down about them |
 | `crates/aere-artifacts` | Pages, documents, diagrams and pictures that agents make: kept whole, and shown so that they reach nothing |
