@@ -419,7 +419,7 @@ mod steer_tests {
             .expect("a page")
         };
         let to = ThreadId("new".into());
-        for empty in ["", "about:blank"] {
+        for empty in ["", "about:blank", "chrome-error://chromewebdata/"] {
             assert!(same_page(&page(empty), &to).is_none());
         }
         let Some(Request::PageOpen {
@@ -843,10 +843,11 @@ fn still_aside(
     all.split_off(all.len().saturating_sub(KEPT))
 }
 
-/// What opens a browser tab of another thread in `to`; nothing for an empty
-/// one.
+/// What opens a browser tab of another thread in `to`; nothing for one that
+/// is empty or shows that its page couldn't be loaded.
 fn same_page(page: &loft_protocol::PageInfo, to: &ThreadId) -> Option<Request> {
-    let empty = page.url.is_empty() || page.url == "about:blank";
+    let empty =
+        ["", "about:blank"].contains(&page.url.as_str()) || page.url.starts_with("chrome-error:");
     (!empty).then(|| Request::PageOpen {
         thread_id: to.clone(),
         url: Some(page.url.clone()),
@@ -2351,7 +2352,7 @@ impl AppStore {
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
-        // Other windows, this computer's and others', write the same file.
+        // Other windows write the same file.
         let there = load_list::<ThreadId>(&self.paths, "set_aside");
         let set_aside = still_aside(there, &self.set_aside, |id| {
             self.workspace.thread(id).is_some_and(|t| t.is_started())
@@ -2792,6 +2793,7 @@ impl AppStore {
             .map(|p| p.id.clone())
             .collect();
         let from = from.filter(|from| self.is_unstarted(from));
+        self.hear_of_set_aside();
         let blank = self
             .workspace
             .threads
@@ -2838,6 +2840,7 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let from = from.filter(|from| self.is_unstarted(from));
+        self.hear_of_set_aside();
         let blank = self
             .workspace
             .threads
@@ -2875,6 +2878,12 @@ impl AppStore {
         );
     }
 
+    /// Another window may have set some aside meanwhile.
+    fn hear_of_set_aside(&mut self) {
+        let there = load_list::<ThreadId>(&self.paths, "set_aside");
+        self.set_aside.extend(there);
+    }
+
     fn is_unstarted(&self, id: &ThreadId) -> bool {
         self.workspace.thread(id).is_some_and(|t| !t.is_started())
     }
@@ -2904,7 +2913,14 @@ impl AppStore {
     }
 
     /// What was begun in `from` is in `to` now.
-    pub fn moved_over(&mut self, from: ThreadId, to: &ThreadId, cx: &mut Context<Self>) {
+    /// `shown`: the browser tab it showed.
+    pub fn moved_over(
+        &mut self,
+        from: ThreadId,
+        to: &ThreadId,
+        shown: Option<loft_protocol::PageId>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(picked) = self.picked.remove(&from) {
             self.picked.insert(to.clone(), picked);
         }
@@ -2914,12 +2930,19 @@ impl AppStore {
         }
         self.set_aside.insert(from.clone());
         self.save_sidebar();
-        self.move_pages(from, to.clone(), cx);
+        self.move_pages(from, to.clone(), shown, cx);
     }
 
     /// The browser tabs of `from` open in `to` and close where they were:
     /// each project has a browser of its own, which runs while it has a tab.
-    fn move_pages(&mut self, from: ThreadId, to: ThreadId, cx: &mut Context<Self>) {
+    /// They load anew there, signed in to what that project is.
+    fn move_pages(
+        &mut self,
+        from: ThreadId,
+        to: ThreadId,
+        shown: Option<loft_protocol::PageId>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.pages_allowed() {
             return;
         }
@@ -2927,11 +2950,13 @@ impl AppStore {
             thread_id: from.clone(),
         };
         self.request_result(list, cx, move |store, answer, cx| {
-            let Ok(Response::Pages { pages }) = answer else {
+            let Ok(Response::Pages { mut pages }) = answer else {
                 return;
             };
             // A message was on its way there: its agent may be using them.
             if store.is_unstarted(&from) {
+                // The last one opened is the one an agent is asked about.
+                pages.sort_by_key(|p| Some(&p.id) == shown.as_ref());
                 store.next_page(pages.into_iter(), to, cx);
             }
         });
@@ -2950,11 +2975,14 @@ impl AppStore {
             id: page.id.clone(),
         };
         let Some(open) = same_page(&page, &to) else {
-            self.request_result(close, cx, |_, _, _| {});
+            // On its way to an address that isn't known yet: it stays.
+            if !page.loading {
+                self.request_result(close, cx, |_, _, _| {});
+            }
             return self.next_page(pages, to, cx);
         };
         self.request_result(open, cx, move |store, opened, cx| {
-            // One that can't open there stays: nothing is lost.
+            // One that can't open there stays.
             if opened.is_ok() {
                 store.request_result(close, cx, |_, _, _| {});
             }
