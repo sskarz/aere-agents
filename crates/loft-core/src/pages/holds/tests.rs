@@ -1093,6 +1093,35 @@ async fn live_frames_from_before_the_agent_are_asked_about() {
     lab.pages.shutdown().await;
 }
 
+/// What the browser and the system say about a page that should be gone.
+async fn looks(browser: &Browser, page: &crate::pages::Page) -> String {
+    let soon = Duration::from_secs(5);
+    let version = browser.cdp.send("Browser.getVersion", json!({}), None);
+    let mut out = format!("{:?}", version.await.map(|v| v["product"].clone()));
+    let script = json!({ "expression": "1 + 1" });
+    let alive = browser
+        .cdp
+        .send_within("Runtime.evaluate", script, Some(&page.session), soon);
+    out += &format!("\nthe page answers: {:?}", alive.await);
+    for file in ["core_pattern", "yama/ptrace_scope"] {
+        let says = std::fs::read_to_string(format!("/proc/sys/kernel/{file}"));
+        out += &format!("\n{file}: {says:?}");
+    }
+    let info = browser
+        .cdp
+        .send("SystemInfo.getProcessInfo", json!({}), None);
+    for process in info.await.unwrap()["processInfo"].as_array().unwrap() {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", process["id"]));
+        let status = status.unwrap_or_default();
+        let wanted = ["State", "PPid", "VmSize", "VmRSS", "CoreDumping"];
+        let lines = status
+            .lines()
+            .filter(|l| wanted.iter().any(|w| l.starts_with(w)));
+        out += &format!("\n{process} {:?}", lines.collect::<Vec<_>>());
+    }
+    out
+}
+
 /// A window whose page crashed is closed: nothing can send it on.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts a real browser"]
@@ -1135,7 +1164,8 @@ async fn live_a_crashed_window_is_closed() {
         let closing = lock(&browser.closed).contains(&page.target);
         assert!(
             crashed.elapsed() < TOO_LONG,
-            "it stayed open (still a tab: {known}, told to close: {closing}): {targets}"
+            "it stayed open (still a tab: {known}, told to close: {closing}): {targets}\n{}",
+            looks(&browser, &page).await
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
