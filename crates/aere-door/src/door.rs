@@ -1,6 +1,6 @@
 //! Does what the [`Host`] says: it has the lines, the clock, the file and the tasks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -8,8 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aere_secure::{Allowed, Gate, Identity, Invite, KeyProblem, KeyStore, Now, Way, sign_of};
-use aere_wire::{DeviceKind, Nearby, Route};
+use aere_secure::{
+    Allowed, Gate, Identity, Invite, KeyProblem, KeyStore, Now, Pairing, Way, sign_of,
+};
+use aere_wire::{DeviceKind, Nearby, Refusal, Route};
 use futures::stream::BoxStream;
 use futures::{FutureExt as _, StreamExt as _};
 use loft_protocol::{DoorAsking, DoorDevice, DoorStatus};
@@ -18,10 +20,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::engine::{Change, Engine};
+use crate::finder::{self, OnTailscale};
 use crate::host::{Done, Host, Machine, Out};
 use crate::nearby;
 use crate::net::{self, Lines, Strangers};
 use crate::notices::{Notice, Notices};
+use crate::reach::{Do, Found, Others, Place};
+use crate::seen::{Search, Seen};
 use crate::tailscale::{FindProgram, Tailscale};
 
 /// The ports, the first that is free: devices look at these.
@@ -32,8 +37,12 @@ const PORT_PAUSE: Duration = Duration::from_secs(30);
 const NETWORKS_PAUSE: Duration = Duration::from_secs(60);
 /// Whoever knocks doesn't make it look each time.
 const NETWORKS_AGE: Duration = Duration::from_secs(10);
+/// When it looks so many seconds later, it slept in between.
+const SLEPT: i64 = 90;
 /// When devices were here last needn't be on the disk at once.
 const TIMES_PAUSE: Duration = Duration::from_secs(300);
+/// Nor where other machines are, which they may say all the time.
+const PLACES_PAUSE: Duration = Duration::from_secs(10);
 /// The disk was full, say.
 const SAVE_PAUSE: Duration = Duration::from_secs(30);
 /// What waits for one line to be sent. More: it is gone, and the device comes back.
@@ -61,9 +70,17 @@ pub struct Door {
     to: mpsc::Sender<Msg>,
     seats: Seats,
     status: watch::Receiver<DoorStatus>,
-    /// How many pages are open.
-    pages: Arc<watch::Sender<usize>>,
+    watchers: Arc<watch::Sender<Watchers>>,
     task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+/// How many look, and at what.
+#[derive(Clone, Copy, Default)]
+struct Watchers {
+    /// At the page for connecting.
+    pages: usize,
+    /// At the machines, the page too.
+    all: usize,
 }
 
 /// It is done, but would be forgotten when Aere ends: the list of devices couldn't be written. It is tried again.
@@ -99,6 +116,15 @@ pub(crate) enum Msg {
     Closed {
         conn: u64,
     },
+    /// There is a line to the machine that `conn` is for. `binding`: `None` over SSH.
+    Opened {
+        conn: u64,
+        binding: Option<String>,
+    },
+    /// All before this was acted on.
+    Settled {
+        done: oneshot::Sender<()>,
+    },
     Share {
         is_on: bool,
         done: oneshot::Sender<Result<(), Unsaved>>,
@@ -112,11 +138,29 @@ pub(crate) enum Msg {
         device: String,
         done: oneshot::Sender<Result<(), Unsaved>>,
     },
+    Connect {
+        to: String,
+        done: oneshot::Sender<bool>,
+    },
+    Confirm {
+        allow: bool,
+        code: String,
+        done: oneshot::Sender<()>,
+    },
     Quit,
 }
 
 impl Door {
     pub fn open(settings: Settings, engine: Arc<dyn Engine>) -> Result<Self, KeyProblem> {
+        Self::open_beside(settings, engine, watch::channel(Vec::new()).1)
+    }
+
+    /// `on_network`: what is known of others before it listens for them itself, if it does.
+    pub(crate) fn open_beside(
+        settings: Settings,
+        engine: Arc<dyn Engine>,
+        on_network: watch::Receiver<Vec<Seen>>,
+    ) -> Result<Self, KeyProblem> {
         let identity = Arc::new(KeyStore::open(&settings.folder)?.identity()?);
         let kept = Kept::read(&settings.folder);
         let gate = Gate::new(
@@ -128,7 +172,7 @@ impl Door {
         let (to, from) = mpsc::channel(MAX_UNREAD);
         let seats = Seats::new(to.clone());
         let (status, status_out) = watch::channel(DoorStatus::default());
-        let pages = Arc::new(watch::Sender::new(0));
+        let watchers = Arc::new(watch::Sender::new(Watchers::default()));
         let (is_looking, looking_out) = watch::channel(false);
         let (about, about_out) = watch::channel(None);
         let lines = Arc::new(Lines {
@@ -140,14 +184,26 @@ impl Door {
             is_this_machine: settings.is_this_machine.clone(),
             strangers: Strangers::default(),
         });
+        let others = Others::new(
+            identity.clone(),
+            &settings.name,
+            &settings.machine.kind,
+            seats.next.clone(),
+            kept.places.clone(),
+        );
         let host = Host::new(settings.machine.clone(), engine.clone(), gate);
         let running = Running {
             settings,
             identity,
             engine,
             host,
+            others,
             lines,
             boxes: HashMap::new(),
+            links: JoinSet::new(),
+            is_over: watch::Sender::new(false),
+            on_network,
+            on_tailscale: None,
             jobs: JoinSet::new(),
             changes: None,
             listening: None,
@@ -164,12 +220,12 @@ impl Door {
             waits: None,
             problem: None,
         };
-        let task = tokio::spawn(running.run(from, pages.subscribe()));
+        let task = tokio::spawn(running.run(from, watchers.subscribe()));
         Ok(Self {
             to,
             seats,
             status: status_out,
-            pages,
+            watchers,
             task: tokio::sync::Mutex::new(Some(task)),
         })
     }
@@ -180,8 +236,12 @@ impl Door {
 
     /// The page is open for as long as this is held.
     pub fn look(&self) -> Looking {
-        self.pages.send_modify(|count| *count += 1);
-        Looking(self.pages.clone())
+        Looking::new(&self.watchers, true)
+    }
+
+    /// Somebody sees the machines that this one opens: for as long as this is held, there are lines to them.
+    pub fn watch(&self) -> Looking {
+        Looking::new(&self.watchers, false)
     }
 
     /// Off: whoever is in is sent away. The devices stay in the list.
@@ -204,6 +264,22 @@ impl Door {
         is_done.await.unwrap_or(Ok(()))
     }
 
+    /// The person pressed Connect. `to`: the mark of a machine that was found ([`loft_protocol::DoorFound::sign`]), or the text of the
+    /// code on another one's page. `false`: it is neither.
+    pub async fn connect(&self, to: String) -> bool {
+        let (done, is_done) = oneshot::channel();
+        self.to.send(Msg::Connect { to, done }).await.ok();
+        is_done.await.unwrap_or(false)
+    }
+
+    /// Allow, or Don't Allow and Cancel, for the machine that is being connected. `code`: the digits the person saw.
+    pub async fn confirm(&self, allow: bool, code: String) {
+        let (done, is_done) = oneshot::channel();
+        self.to.send(Msg::Confirm { allow, code, done }).await.ok();
+        // The page may be closed then.
+        is_done.await.ok();
+    }
+
     /// A connection that the system let in with the person's own login.
     pub async fn attach(&self) -> Option<Seat> {
         self.seats.take(Way::Ssh).await
@@ -218,11 +294,30 @@ impl Door {
     }
 }
 
-pub struct Looking(Arc<watch::Sender<usize>>);
+pub struct Looking {
+    watchers: Arc<watch::Sender<Watchers>>,
+    is_page: bool,
+}
+
+impl Looking {
+    fn new(watchers: &Arc<watch::Sender<Watchers>>, is_page: bool) -> Self {
+        watchers.send_modify(|count| {
+            count.all += 1;
+            count.pages += usize::from(is_page);
+        });
+        Self {
+            watchers: watchers.clone(),
+            is_page,
+        }
+    }
+}
 
 impl Drop for Looking {
     fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
+        self.watchers.send_modify(|count| {
+            count.all -= 1;
+            count.pages -= usize::from(self.is_page);
+        });
     }
 }
 
@@ -272,20 +367,27 @@ impl Seats {
 
     pub async fn take(&self, way: Way) -> Option<Seat> {
         let conn = self.next.fetch_add(1, Ordering::Relaxed);
+        let (seat, to) = self.seat(conn);
+        self.to.send(Msg::Open { conn, way, to }).await.ok()?;
+        Some(seat)
+    }
+
+    /// `conn`: a new number.
+    fn seat(&self, conn: u64) -> (Seat, Outbox) {
         let (to_line, told) = mpsc::unbounded_channel();
         let waiting = Arc::new(AtomicUsize::new(0));
         let to = Outbox {
             to: to_line,
             waiting: waiting.clone(),
         };
-        self.to.send(Msg::Open { conn, way, to }).await.ok()?;
-        Some(Seat {
+        let seat = Seat {
             conn,
             to: self.to.clone(),
             told,
             waiting,
             taken: 0,
-        })
+        };
+        (seat, to)
     }
 }
 
@@ -316,12 +418,33 @@ impl Seat {
         self.to.send(Msg::IsNow { conn, is }).await.ok();
     }
 
+    pub(crate) async fn opened(&self, binding: String) {
+        let (conn, binding) = (self.conn, Some(binding));
+        self.to.send(Msg::Opened { conn, binding }).await.ok();
+    }
+
+    /// Whatever [`Self::hear`] leads to is there now.
+    pub(crate) async fn is_settled(&self) {
+        let (done, is_done) = oneshot::channel();
+        self.to.send(Msg::Settled { done }).await.ok();
+        is_done.await.ok();
+    }
+
     pub(crate) async fn next(&mut self) -> Option<ToLine> {
         let told = self.told.recv().await?;
+        Some(self.took(told))
+    }
+
+    pub(crate) fn next_now(&mut self) -> Option<ToLine> {
+        let told = self.told.try_recv().ok()?;
+        Some(self.took(told))
+    }
+
+    fn took(&mut self, told: ToLine) -> ToLine {
         if let ToLine::Line(line) = &told {
             self.taken += line.len();
         }
-        Some(told)
+        told
     }
 
     /// The next line to send there. `None`: it is over, close it.
@@ -367,8 +490,16 @@ struct Running {
     identity: Arc<Identity>,
     engine: Arc<dyn Engine>,
     host: Host,
+    others: Others,
     lines: Arc<Lines>,
     boxes: HashMap<u64, Outbox>,
+    /// The lines that this machine made.
+    links: JoinSet<()>,
+    is_over: watch::Sender<bool>,
+    /// Who says on the network where they are.
+    on_network: watch::Receiver<Vec<Seen>>,
+    /// While the page is open.
+    on_tailscale: Option<(watch::Receiver<Vec<OnTailscale>>, JoinSet<()>)>,
     jobs: JoinSet<Done>,
     changes: Option<BoxStream<'static, Change>>,
     listening: Option<Listening>,
@@ -383,7 +514,7 @@ struct Running {
     save_at: Option<Instant>,
     after: Vec<After>,
     /// What networks this machine is on, and when it looked.
-    networks: Option<(Instant, Vec<if_addrs::Interface>)>,
+    networks: Option<(Now, Vec<if_addrs::Interface>)>,
     /// Until when no new device may ask, by both clocks.
     waits: Option<(Instant, i64)>,
     problem: Option<String>,
@@ -398,7 +529,7 @@ fn now() -> Now {
 }
 
 impl Running {
-    async fn run(mut self, mut from: mpsc::Receiver<Msg>, mut pages: watch::Receiver<usize>) {
+    async fn run(mut self, mut from: mpsc::Receiver<Msg>, mut watchers: watch::Receiver<Watchers>) {
         self.follow();
         self.act();
         self.show();
@@ -407,6 +538,7 @@ impl Running {
                 .host
                 .deadline()
                 .into_iter()
+                .chain(self.others.deadline())
                 .chain(self.listen_again)
                 .chain(self.save_at)
                 .chain(self.look_again())
@@ -445,7 +577,15 @@ impl Running {
                         None => self.changes = None,
                     }
                 }
-                Ok(()) = pages.changed() => {}
+                Ok(()) = watchers.changed() => {}
+                Some(_) = self.links.join_next() => is_about_door = false,
+                Ok(()) = self.on_network.changed() => self.look_at_network(),
+                Ok(()) = async {
+                    match &mut self.on_tailscale {
+                        Some((found, _)) => found.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {}
                 () = async {
                     match deadline {
                         Some(at) => tokio::time::sleep_until(at.into()).await,
@@ -460,13 +600,21 @@ impl Running {
                         self.write();
                     }
                     self.host.tick(now());
+                    self.others.tick(&mut self.host.gate, now());
                 }
             }
-            let is_open = *pages.borrow_and_update() > 0;
+            let looks = *watchers.borrow_and_update();
+            self.others
+                .set_wanted(looks.all > 0, &self.host.gate, now());
+            let is_open = looks.pages > 0;
             if is_open != *self.is_looking.borrow() {
                 self.is_looking.send_replace(is_open);
                 self.host.gate.set_looking(is_open);
                 self.networks = None;
+                self.look_on_tailscale(is_open);
+                if !is_open {
+                    self.others.page_closed(&mut self.host.gate, now());
+                }
                 is_about_door = true;
             }
             is_about_door |= self.act();
@@ -480,6 +628,7 @@ impl Running {
             }
         }
         self.host.quit(now());
+        self.others.quit(&mut self.host.gate, now());
         self.act();
         if self.save_at.is_some() {
             self.write();
@@ -492,6 +641,60 @@ impl Running {
             listening.stop.send_replace(true);
             listening.task.await.ok();
         }
+        self.is_over.send_replace(true);
+        let rest = async { while self.links.join_next().await.is_some() {} };
+        tokio::time::timeout(net::LEAVE_TIME, rest).await.ok();
+    }
+
+    /// One that couldn't be reached may be there now.
+    fn look_at_network(&mut self) {
+        for seen in self.on_network.borrow_and_update().iter() {
+            self.others.is_seen(&seen.sign, now());
+        }
+    }
+
+    fn look_on_tailscale(&mut self, is_open: bool) {
+        self.on_tailscale = is_open.then(|| {
+            let (to, found) = watch::channel(Vec::new());
+            let mut task = JoinSet::new();
+            task.spawn(finder::look(self.lines.clone(), to));
+            (found, task)
+        });
+    }
+
+    /// The machines that could be connected now.
+    fn ready(&self) -> Vec<Found> {
+        if !*self.is_looking.borrow() {
+            return Vec::new();
+        }
+        let own = sign_of(self.identity.id());
+        let known: HashSet<_> = self.others.fine().map(|one| sign_of(&one.id)).collect();
+        let is_known = |sign: &str| sign == own || known.contains(sign);
+        finder::ready(&self.on_network.borrow(), &self.tailscale(), is_known)
+    }
+
+    fn tailscale(&self) -> Vec<OnTailscale> {
+        let found = self.on_tailscale.as_ref();
+        found.map_or_else(Vec::new, |(found, _)| found.borrow().clone())
+    }
+
+    fn connect(&mut self, to: &str) -> bool {
+        let found = match Invite::read(to) {
+            Some(Ok(invite)) => Some(Found {
+                name: invite.name,
+                kind: invite.kind,
+                sign: invite.sign,
+                route: invite.route,
+            }),
+            Some(Err(_)) => None,
+            None => self.ready().into_iter().find(|one| one.sign == to),
+        };
+        let own = sign_of(self.identity.id());
+        let Some(found) = found.filter(|found| found.sign != own) else {
+            return false;
+        };
+        self.others.connect(found, &mut self.host.gate, now());
+        true
     }
 
     /// All that the engine said until now.
@@ -513,11 +716,28 @@ impl Running {
                 self.boxes.insert(conn, to);
                 self.host.open(conn, way, now);
             }
+            Msg::Line { conn, line, .. } if self.others.has(conn) => {
+                self.others.heard(conn, &line, &mut self.host.gate, now);
+            }
+            Msg::Opened { conn, binding } => {
+                self.others.opened(conn, binding, &mut self.host.gate, now);
+            }
+            Msg::Settled { done } => {
+                self.act();
+                done.send(()).ok();
+            }
             Msg::Line { conn, line, peer } => self.host.heard(conn, &line, peer.as_deref(), now),
             Msg::IsNow { conn, is } => self.host.is_now(conn, is, now),
             Msg::Closed { conn } => {
                 self.boxes.remove(&conn);
-                self.host.closed(conn, now);
+                self.closed(conn);
+            }
+            Msg::Connect { to, done } => {
+                done.send(self.connect(&to)).ok();
+            }
+            Msg::Confirm { allow, code, done } => {
+                self.others.answer(allow, &code, &mut self.host.gate, now);
+                done.send(()).ok();
             }
             Msg::Share { is_on, done } => {
                 self.host.share(is_on, now);
@@ -532,6 +752,7 @@ impl Running {
                 }));
             }
             Msg::Remove { device, done } => {
+                self.others.remove(&device);
                 self.host.remove(&device, now);
                 self.after.push(Box::new(|saved| {
                     done.send(saved).ok();
@@ -541,18 +762,36 @@ impl Running {
         }
     }
 
-    /// Returns whether the devices changed, or who is in.
+    fn closed(&mut self, conn: u64) {
+        if self.others.has(conn) {
+            self.others.closed(conn, &mut self.host.gate, now());
+        } else {
+            self.host.closed(conn, now());
+        }
+    }
+
+    /// Returns whether the devices changed, who is in, or how a machine is reached.
     fn act(&mut self) -> bool {
         let mut has_changed = false;
         loop {
             let all = self.host.take_out(now());
-            if all.is_empty() {
+            let ours = self.others.take_out();
+            if all.is_empty() && ours.is_empty() {
                 return has_changed;
+            }
+            for one in ours {
+                has_changed |= !matches!(one, Do::Send { .. });
+                self.act_on(one);
             }
             for out in all {
                 match out {
                     Out::Send { conn, line } => self.tell(conn, ToLine::Line(line)),
                     Out::Welcome { conn, peer } => self.tell(conn, ToLine::Welcome { peer }),
+                    Out::Next(next) => self.others.next(next, &mut self.host.gate, now()),
+                    Out::Mutual { device, about } => {
+                        let gate = &self.host.gate;
+                        self.others.is_mutual(&device, about, gate, now());
+                    }
                     Out::Asked { conn } => {
                         has_changed = true;
                         self.tell(conn, ToLine::Asked);
@@ -563,6 +802,7 @@ impl Running {
                     }
                     Out::Save => {
                         has_changed = true;
+                        self.others.follow(&self.host.gate, now());
                         self.save();
                     }
                     Out::Start(job) => {
@@ -575,42 +815,62 @@ impl Running {
         }
     }
 
-    fn tell(&mut self, conn: u64, say: ToLine) {
-        if self.boxes.get(&conn).is_some_and(|to| !to.send(say)) {
-            // Without its box it hears that it is over.
-            self.boxes.remove(&conn);
-            self.host.closed(conn, now());
+    fn act_on(&mut self, one: Do) {
+        match one {
+            Do::Dial { conn, mut there } => {
+                let (seat, to) = self.lines.seats.seat(conn);
+                self.boxes.insert(conn, to);
+                let seen = self.on_network.borrow();
+                let seen = seen.iter().filter(|seen| seen.sign == there.sign);
+                there.routes.extend(seen.map(|seen| seen.route.clone()));
+                let (lines, is_over) = (self.lines.clone(), self.is_over.subscribe());
+                self.links.spawn(net::reach(there, seat, lines, is_over));
+            }
+            Do::Send { conn, line } => self.tell(conn, ToLine::Line(line)),
+            Do::Welcome { conn, peer } => self.tell(conn, ToLine::Welcome { peer }),
+            Do::End { conn } => {
+                self.tell(conn, ToLine::End);
+                self.boxes.remove(&conn);
+            }
+            Do::Save => self.save(),
+            Do::Refuse { guest } => self.host.refuse(guest, Refusal::TryLater, now()),
+            Do::Changed => {}
         }
     }
 
-    /// Only what is different: whoever knocks and isn't let in costs the disk nothing.
+    fn tell(&mut self, conn: u64, say: ToLine) {
+        if self.boxes.get(&conn).is_some_and(|to| !to.send(say)) {
+            // Without its box it hears that it is over, and says so after what it has said already.
+            self.boxes.remove(&conn);
+        }
+    }
+
+    /// Only what is different: whoever knocks and isn't let in costs the disk nothing, and whoever says something new all the time little.
     fn save(&mut self) {
-        let is_same = self.kept.is_sharing == self.host.gate.is_sharing()
-            && self.kept.devices == self.host.gate.devices();
-        if is_same {
+        let kept = self.to_keep();
+        if kept == self.kept {
             return;
         }
-        let without_times = |devices: &[Allowed]| -> Vec<Allowed> {
-            let one = |device: &Allowed| Allowed {
-                last_seen: 0,
-                ..device.clone()
-            };
-            devices.iter().map(one).collect()
-        };
-        let is_time = self.kept.is_sharing == self.host.gate.is_sharing()
-            && without_times(&self.kept.devices) == without_times(self.host.gate.devices());
-        if is_time {
-            self.save_at.get_or_insert(Instant::now() + TIMES_PAUSE);
+        if kept.who() == self.kept.who() {
+            let is_moved = kept.places != self.kept.places;
+            let pause = if is_moved { PLACES_PAUSE } else { TIMES_PAUSE };
+            let at = Instant::now() + pause;
+            self.save_at = Some(self.save_at.map_or(at, |old| old.min(at)));
         } else {
             self.write();
         }
     }
 
-    fn write(&mut self) {
-        let kept = Kept {
+    fn to_keep(&self) -> Kept {
+        Kept {
             is_sharing: self.host.gate.is_sharing(),
             devices: self.host.gate.devices().to_vec(),
-        };
+            places: self.others.places().to_vec(),
+        }
+    }
+
+    fn write(&mut self) {
+        let kept = self.to_keep();
         let saved = kept.write(&self.settings.folder);
         self.is_saved = saved.is_ok();
         match saved {
@@ -627,7 +887,9 @@ impl Running {
 
     fn look_again(&self) -> Option<Instant> {
         self.listening.as_ref()?;
-        self.networks.as_ref().map(|(at, _)| *at + NETWORKS_PAUSE)
+        self.networks
+            .as_ref()
+            .map(|(at, _)| at.steady + NETWORKS_PAUSE)
     }
 
     /// Listens while somebody may come, and says where.
@@ -636,7 +898,9 @@ impl Running {
         let gate = &self.host.gate;
         let has_direct = gate.devices().iter().any(|device| device.is_direct);
         // The page may be closed while one is still being connected.
-        let is_connecting = gate.asking().is_some() || gate.unconfirmed().is_some();
+        let is_connecting = gate.asking().is_some()
+            || gate.unconfirmed().is_some()
+            || *gate.pairing() != Pairing::Idle;
         let is_wanted = is_looking || is_connecting || gate.is_sharing() && has_direct;
         if !is_wanted {
             self.listening = None;
@@ -668,12 +932,16 @@ impl Running {
     fn say_where(&mut self, is_looking: bool) {
         let Some(listening) = &self.listening else {
             self.about.send_replace(None);
-            return self.host.moved(None, now());
+            return self.is_at(None);
         };
         let port = listening.port;
-        self.networks
-            .take_if(|(at, _)| at.elapsed() >= NETWORKS_AGE);
-        let look = || (Instant::now(), if_addrs::get_if_addrs().unwrap_or_default());
+        let now = now();
+        let old = self
+            .networks
+            .take_if(|(at, _)| now.steady >= at.steady + NETWORKS_AGE);
+        // The steady clock may stand still for that long.
+        let has_slept = old.is_some_and(|(at, _)| now.unix - at.unix > SLEPT);
+        let look = || (now, if_addrs::get_if_addrs().unwrap_or_default());
         let (_, networks) = self.networks.get_or_insert_with(look);
         let (addresses, places) = (nearby::addresses(networks), nearby::places(networks));
         let sign = sign_of(self.identity.id());
@@ -687,20 +955,42 @@ impl Running {
         let addresses = nearby::route(&addresses);
         let route = Route { addresses, port };
         let route = Some(route).filter(|route| !route.addresses.is_empty());
-        self.host.moved(route, now());
+        self.is_at(route);
+        if has_slept {
+            self.others.network_changed(now);
+        }
         self.about.send_replace(Some(about.clone()));
         if self.settings.is_announced {
             let notice = Notice::new(about, port, places, is_looking);
+            let search = Search {
+                is_for_all: is_looking,
+                signs: self.others.looked_for().collect(),
+            };
             if let Some(notices) = &self.notices {
+                notices.look_for(search);
                 return notices.change(notice);
             }
             match Notices::say(notice) {
-                Ok(notices) => self.notices = Some(notices),
+                Ok(notices) => {
+                    notices.look_for(search);
+                    self.on_network = notices.seen();
+                    self.notices = Some(notices);
+                }
                 // Found by its addresses all the same.
                 Err(error) => {
                     tracing::warn!(%error, "this machine can't be announced on the network");
                 }
             }
+        }
+    }
+
+    /// This machine is reached there now, and others may be reached otherwise.
+    fn is_at(&mut self, route: Option<Route>) {
+        let has_moved = self.host.route != route;
+        self.others.moved(route.clone());
+        self.host.moved(route, now());
+        if has_moved {
+            self.others.network_changed(now());
         }
     }
 
@@ -734,7 +1024,11 @@ impl Running {
             allowed_at: device.allowed_at,
             last_seen: device.last_seen,
             is_here: self.host.is_here(&device.id),
+            machine: self.others.machine(&device.id),
         };
+        let places = self.others.fine().filter_map(|one| one.route.as_ref());
+        let known: HashSet<_> = places.flat_map(|route| &route.addresses).collect();
+        let is_known = |address: &str| known.iter().any(|one| *one == address);
         let status = DoorStatus {
             is_sharing: gate.is_sharing(),
             is_looking,
@@ -753,6 +1047,8 @@ impl Running {
                 true => self.problem.clone(),
                 false => Some(Unsaved.to_string()),
             },
+            found: finder::list(&self.ready(), &self.tailscale(), is_known),
+            connecting: self.others.connecting(gate),
         };
         self.status.send_if_modified(|shown| {
             let is_new = *shown != status;
@@ -763,16 +1059,28 @@ impl Running {
 }
 
 /// What stays when the engine ends.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Kept {
     is_sharing: bool,
     /// Each with the voucher of this machine's key: one that another program put in is asked about like any other.
     devices: Vec<Allowed>,
+    /// Where those are that this machine opens too. Whoever is there has to prove that it is the device.
+    places: Vec<Place>,
 }
 
 impl Kept {
     const FILE: &str = "devices.json";
+
+    /// Without what may be lost: when each was here, and where it was.
+    fn who(&self) -> Self {
+        let mut who = self.clone();
+        who.places.clear();
+        for device in &mut who.devices {
+            device.last_seen = 0;
+        }
+        who
+    }
 
     fn read(folder: &Path) -> Self {
         let Ok(kept) = std::fs::read(folder.join(Self::FILE)) else {
@@ -802,6 +1110,43 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another machine may say all the time where it is. A device that is new or gone is written at once.
+    #[test]
+    fn only_who_may_come_in_is_worth_the_disk_at_once() {
+        let device = Allowed {
+            id: "a key".into(),
+            name: "Laptop".into(),
+            voucher: "a voucher".into(),
+            kind: DeviceKind::Mac,
+            allowed_at: 1,
+            last_seen: 1,
+            is_direct: true,
+            is_unconfirmed: false,
+        };
+        let kept = Kept {
+            is_sharing: true,
+            devices: vec![device],
+            places: Vec::new(),
+        };
+        let mut later = kept.clone();
+        later.devices[0].last_seen = 2;
+        later.places.push(Place {
+            id: "a key".into(),
+            kind: "linux".into(),
+            route: None,
+        });
+        assert!(later != kept && later.who() == kept.who());
+        for change in [
+            |kept: &mut Kept| kept.is_sharing = false,
+            |kept: &mut Kept| kept.devices.clear(),
+            |kept: &mut Kept| kept.devices[0].name.push('!'),
+        ] {
+            let mut new = kept.clone();
+            change(&mut new);
+            assert!(new.who() != kept.who());
+        }
+    }
 
     #[test]
     fn one_that_takes_too_little_gets_no_more() {

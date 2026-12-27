@@ -29,6 +29,9 @@ pub struct Room {
     waits: Vec<BoxFuture<'static, Done>>,
     /// What a direct line says when it is asked whether it is this device's.
     pub is_its_line: bool,
+    pub identity: Arc<Identity>,
+    /// What the host wants done with the machines that this one opens.
+    pub for_others: Vec<Out>,
     _folder: tempfile::TempDir,
 }
 
@@ -69,7 +72,8 @@ impl Room {
             home: home.clone(),
             received: folder.path().join("received"),
         };
-        let gate = Gate::new(Arc::new(Identity::new()), "Workshop", Vec::new(), false);
+        let identity = Arc::new(Identity::new());
+        let gate = Gate::new(identity.clone(), "Workshop", Vec::new(), false);
         Self {
             host: Host::new(machine, engine.clone(), gate),
             engine,
@@ -86,6 +90,8 @@ impl Room {
             is_slow: false,
             waits: Vec::new(),
             is_its_line: true,
+            identity,
+            for_others: Vec::new(),
             _folder: folder,
         }
     }
@@ -109,6 +115,7 @@ impl Room {
                     }
                     Out::Follow(follows) => self.follows = follows,
                     Out::Asked { .. } => {}
+                    out @ (Out::Next(_) | Out::Mutual { .. }) => self.for_others.push(out),
                 }
             }
             is_quiet &= !self.tell_changes();

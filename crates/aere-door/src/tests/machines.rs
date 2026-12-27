@@ -1,0 +1,718 @@
+//! Two machines that are connected with each other. Both are ours, without a socket or a clock.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use aere_secure::{Gate, Identity, Pairing, Way, sign_of};
+use aere_wire::{About, Route};
+use loft_protocol::{DoorConnecting, DoorMachineState};
+
+use super::fake::project;
+use super::room::Room;
+use crate::host::Out;
+use crate::reach::{Do, Found, Others};
+
+struct Machine {
+    room: Room,
+    others: Others,
+}
+
+/// The machines `0` and `1`. The one with the lower key is the first.
+struct Two {
+    all: [Machine; 2],
+    /// From the number of a line where it was made to the one where it came in.
+    lines: HashMap<(usize, u64), u64>,
+    made: usize,
+    /// Whether a new line gets there.
+    is_near: bool,
+}
+
+fn others(identity: &Arc<Identity>, name: &str) -> Others {
+    // Not the numbers of the room.
+    let next = Arc::new(AtomicU64::new(1_000));
+    Others::new(identity.clone(), name, "linux", next, Vec::new())
+}
+
+fn route(address: &str) -> Route {
+    Route {
+        addresses: vec![address.to_owned()],
+        port: 47_370,
+    }
+}
+
+impl Two {
+    async fn new() -> Self {
+        let mut rooms = [Room::new(), Room::new()];
+        rooms.sort_by(|a, b| a.identity.id().cmp(b.identity.id()));
+        let mut at = 0;
+        let all = rooms.map(|mut room| {
+            at += 1;
+            let path = room.home.join("code/app");
+            let project = project("p2", &format!("App {at}"), &path.to_string_lossy());
+            room.engine.state().projects.push(project);
+            room.host.gate.set_looking(true);
+            let others = others(&room.identity, "Workshop");
+            Machine { room, others }
+        });
+        let mut two = Self {
+            all,
+            lines: HashMap::new(),
+            made: 0,
+            is_near: true,
+        };
+        for at in 0..2 {
+            two.move_to(at, &route(&format!("192.0.2.{at}")));
+            two.look(at, true);
+        }
+        two.settle().await;
+        two
+    }
+
+    fn id(&self, at: usize) -> String {
+        self.all[at].room.identity.id().to_owned()
+    }
+
+    async fn settle(&mut self) {
+        for _ in 0..1_000 {
+            let mut is_quiet = true;
+            for at in 0..2 {
+                is_quiet &= !self.go_on(at).await;
+            }
+            is_quiet &= !self.pass_on();
+            if is_quiet {
+                return;
+            }
+        }
+        panic!("it never ends");
+    }
+
+    fn problem(&self, at: usize) -> Option<String> {
+        self.connecting(at)?.problem
+    }
+
+    fn move_to(&mut self, at: usize, route: &Route) {
+        let one = &mut self.all[at];
+        one.others.moved(Some(route.clone()));
+        one.room.host.moved(Some(route.clone()), one.room.now);
+    }
+
+    /// Aere ends there.
+    fn quit(&mut self, at: usize) {
+        let one = &mut self.all[at];
+        one.room.host.quit(one.room.now);
+        one.others.quit(&mut one.room.host.gate, one.room.now);
+    }
+
+    fn look(&mut self, at: usize, is_wanted: bool) {
+        let one = &mut self.all[at];
+        let (gate, now) = (&one.room.host.gate, one.room.now);
+        one.others.set_wanted(is_wanted, gate, now);
+    }
+
+    /// One machine does what there is to do. Whether there was something.
+    async fn go_on(&mut self, at: usize) -> bool {
+        let one = &mut self.all[at];
+        one.room.settle().await;
+        let (gate, now) = (&mut one.room.host.gate, one.room.now);
+        let left = std::mem::take(&mut one.room.for_others);
+        let mut is_busy = !left.is_empty();
+        for out in left {
+            match out {
+                Out::Next(next) => one.others.next(next, gate, now),
+                Out::Mutual { device, about } => one.others.is_mutual(&device, about, gate, now),
+                _ => unreachable!("the room does the rest"),
+            }
+        }
+        one.others.follow(gate, now);
+        for act in one.others.take_out() {
+            is_busy = true;
+            self.act(at, act).await;
+        }
+        is_busy
+    }
+
+    async fn act(&mut self, at: usize, act: Do) {
+        let there = 1 - at;
+        match act {
+            Do::Dial { conn, there: goal } => {
+                let now = self.all[at].room.now;
+                if self.is_near && goal.sign == sign_of(&self.id(there)) {
+                    self.made += 1;
+                    let binding = format!("line {}", self.made);
+                    let way = Way::Direct {
+                        binding: binding.clone(),
+                        is_to_connect: goal.is_to_connect,
+                        own_machine: None,
+                    };
+                    let theirs = self.all[there].room.open(way);
+                    self.lines.insert((at, conn), theirs);
+                    let one = &mut self.all[at];
+                    let gate = &mut one.room.host.gate;
+                    one.others.opened(conn, Some(binding), gate, now);
+                } else {
+                    let one = &mut self.all[at];
+                    one.others.closed(conn, &mut one.room.host.gate, now);
+                }
+            }
+            Do::Send { conn, line } => {
+                if let Some(theirs) = self.lines.get(&(at, conn)) {
+                    self.all[there].room.line(*theirs, &line).await;
+                }
+            }
+            Do::End { conn } => {
+                if let Some(theirs) = self.lines.remove(&(at, conn)) {
+                    // What they said last isn't read any more.
+                    let room = &mut self.all[there].room;
+                    room.host.closed(theirs, room.now);
+                    room.lines(theirs);
+                }
+            }
+            Do::Refuse { guest } => {
+                let room = &mut self.all[at].room;
+                let why = aere_wire::Refusal::TryLater;
+                room.host.refuse(guest, why, room.now);
+            }
+            Do::Welcome { peer, .. } => assert_eq!(peer, self.id(there)),
+            Do::Save | Do::Changed => {}
+        }
+    }
+
+    /// What was said on the lines arrives where they were made.
+    fn pass_on(&mut self) -> bool {
+        let mut is_busy = false;
+        for ((at, conn), theirs) in self.lines.clone() {
+            let room = &mut self.all[1 - at].room;
+            let (lines, is_over) = (room.lines(theirs), room.ended.contains(&theirs));
+            let one = &mut self.all[at];
+            let (gate, now) = (&mut one.room.host.gate, one.room.now);
+            is_busy |= is_over || !lines.is_empty();
+            for line in lines {
+                one.others.heard(conn, &line, gate, now);
+            }
+            if is_over {
+                self.lines.remove(&(at, conn));
+                one.others.closed(conn, gate, now);
+            }
+        }
+        is_busy
+    }
+
+    async fn wait(&mut self, seconds: u64) {
+        for one in &mut self.all {
+            one.room.wait(Duration::from_secs(seconds)).await;
+            let gate = &mut one.room.host.gate;
+            one.others.tick(gate, one.room.now);
+        }
+        self.settle().await;
+        for one in &mut self.all {
+            one.room.wait(Duration::from_millis(400)).await;
+        }
+        self.settle().await;
+    }
+
+    fn press_connect(&mut self, at: usize) {
+        let found = Found {
+            name: "Workshop".into(),
+            kind: "linux".into(),
+            sign: sign_of(&self.id(1 - at)),
+            route: route(&format!("192.0.2.{}", 1 - at)),
+        };
+        let one = &mut self.all[at];
+        one.others
+            .connect(found, &mut one.room.host.gate, one.room.now);
+    }
+
+    async fn answer_here(&mut self, at: usize, allow: bool) {
+        let code = self.connecting(at).and_then(|one| one.code);
+        let one = &mut self.all[at];
+        let gate = &mut one.room.host.gate;
+        one.others
+            .answer(allow, &code.unwrap_or_default(), gate, one.room.now);
+        self.settle().await;
+    }
+
+    async fn answer_there(&mut self, at: usize, allow: bool) {
+        let room = &mut self.all[at].room;
+        let asking = room.host.gate.asking().expect("a question").code.clone();
+        assert!(room.host.answer(allow, &asking, room.now));
+        self.settle().await;
+    }
+
+    fn connecting(&self, at: usize) -> Option<DoorConnecting> {
+        let one = &self.all[at];
+        one.others.connecting(&one.room.host.gate)
+    }
+
+    fn is_asked(&self, at: usize) -> bool {
+        self.all[at].room.host.gate.asking().is_some()
+    }
+
+    fn state(&self, at: usize) -> Option<DoorMachineState> {
+        let machine = self.all[at].others.machine(&self.id(1 - at));
+        machine.map(|machine| machine.state)
+    }
+
+    /// Neither knows anything of the other one, and nothing goes on.
+    fn is_as_before(&self) {
+        for one in &self.all {
+            let gate = &one.room.host.gate;
+            assert!(gate.devices().is_empty() && gate.asking().is_none());
+            assert_eq!((gate.pairing(), gate.unconfirmed()), (&Pairing::Idle, None));
+            assert!(one.others.places().is_empty());
+        }
+        assert!(self.lines.is_empty(), "{:?}", self.lines);
+    }
+
+    /// Each opens the other one.
+    fn are_connected(&self) {
+        for at in 0..2 {
+            let one = &self.all[at];
+            let gate = &one.room.host.gate;
+            assert!(gate.is_sharing() && gate.asking().is_none());
+            assert_eq!((gate.pairing(), gate.unconfirmed()), (&Pairing::Idle, None));
+            assert_eq!(gate.devices().len(), 1);
+            let machine = one.others.machine(&self.id(1 - at)).expect("it is known");
+            assert_eq!(machine.state, DoorMachineState::On, "{:?}", machine.problem);
+            assert_eq!(
+                machine.projects,
+                ["App".to_owned(), format!("App {}", 2 - at)]
+            );
+            assert_eq!(machine.kind, "linux");
+            let place = &one.others.places()[0];
+            assert_eq!(place.route, Some(route(&format!("192.0.2.{}", 1 - at))));
+            assert_eq!(self.connecting(at), None);
+        }
+        assert_eq!(self.lines.len(), 2);
+    }
+
+    async fn connected() -> Self {
+        let mut two = Self::new().await;
+        two.press_connect(0);
+        two.settle().await;
+        two.answer_there(1, true).await;
+        two.answer_here(0, true).await;
+        two.wait(1).await;
+        two.are_connected();
+        two
+    }
+
+    /// Without a word, as when a network goes.
+    fn break_lines(&mut self) {
+        for ((at, conn), theirs) in std::mem::take(&mut self.lines) {
+            let room = &mut self.all[1 - at].room;
+            room.host.closed(theirs, room.now);
+            let one = &mut self.all[at];
+            one.others
+                .closed(conn, &mut one.room.host.gate, one.room.now);
+        }
+    }
+}
+
+#[tokio::test]
+async fn both_people_say_yes_and_each_opens_the_other() {
+    for is_other_first in [true, false] {
+        let mut two = Two::new().await;
+        two.press_connect(0);
+        two.settle().await;
+        let connecting = two.connecting(0).expect("it goes on");
+        let asking = two.all[1].room.host.gate.asking().expect("a question");
+        assert_eq!(connecting.code.as_ref(), Some(&asking.code));
+        assert!(!connecting.has_said_yes && !two.is_asked(0));
+        if is_other_first {
+            two.answer_there(1, true).await;
+            assert!(two.connecting(0).is_some_and(|one| !one.has_said_yes));
+            assert_eq!(two.state(1), None, "nothing is kept until both said yes");
+            two.answer_here(0, true).await;
+        } else {
+            two.answer_here(0, true).await;
+            assert!(two.connecting(0).is_some_and(|one| one.has_said_yes));
+            assert_eq!(two.state(0), None);
+            two.answer_there(1, true).await;
+        }
+        two.wait(1).await;
+        two.are_connected();
+    }
+}
+
+#[tokio::test]
+async fn a_no_on_either_side_leaves_nothing() {
+    let mut two = Two::new().await;
+    two.press_connect(0);
+    two.settle().await;
+    two.answer_there(1, false).await;
+    let connecting = two.connecting(0).expect("the person is told");
+    let problem = connecting.problem.as_deref();
+    assert_eq!(problem, Some("Nobody pressed Allow there."));
+    two.is_as_before();
+    two.answer_here(0, false).await;
+    assert_eq!(two.connecting(0), None, "it was read");
+
+    // Here, before and after the other person's yes.
+    for is_other_first in [false, true] {
+        let mut two = Two::new().await;
+        two.press_connect(0);
+        two.settle().await;
+        if is_other_first {
+            two.answer_there(1, true).await;
+        }
+        two.answer_here(0, false).await;
+        two.is_as_before();
+        assert_eq!(two.connecting(0), None);
+    }
+}
+
+#[tokio::test]
+async fn only_a_yes_for_the_digits_that_were_shown_counts() {
+    let mut two = Two::new().await;
+    two.press_connect(0);
+    two.settle().await;
+    two.answer_there(1, true).await;
+    let one = &mut two.all[0];
+    let gate = &mut one.room.host.gate;
+    one.others.answer(true, "000000 ", gate, one.room.now);
+    two.settle().await;
+    let connecting = two.connecting(0).expect("it goes on");
+    assert!(!connecting.has_said_yes && connecting.code.is_some());
+    assert_eq!(two.state(0), None);
+}
+
+/// The other person said yes, and then it isn't there any more, or nobody answers here.
+#[tokio::test]
+async fn a_question_that_leads_nowhere_goes_away() {
+    let asked = async || {
+        let mut two = Two::new().await;
+        two.press_connect(0);
+        two.settle().await;
+        two.answer_there(1, true).await;
+        assert!(two.connecting(0).is_some_and(|one| one.code.is_some()));
+        two
+    };
+    let mut two = asked().await;
+    two.quit(1);
+    two.settle().await;
+    assert!(two.connecting(0).is_some_and(|one| one.code.is_none()));
+    let gone = "Aere isn\u{2019}t open there now.";
+    assert_eq!(two.problem(0).as_deref(), Some(gone));
+
+    let mut two = asked().await;
+    two.wait(310).await;
+    let nobody = Some("Nobody pressed Allow here.");
+    assert_eq!(two.problem(0).as_deref(), nobody);
+    two.is_as_before();
+
+    // Yes, in the last moment, to one that fell asleep.
+    let mut two = asked().await;
+    two.wait(290).await;
+    let code = two.connecting(0).and_then(|one| one.code).expect("digits");
+    let one = &mut two.all[0];
+    let gate = &mut one.room.host.gate;
+    one.others.answer(true, &code, gate, one.room.now);
+    one.others.take_out();
+    one.room.now.steady += Duration::from_secs(16);
+    one.room.host.tick(one.room.now);
+    two.go_on(0).await;
+    let lost = Some("The connection was lost.");
+    assert_eq!(two.problem(0).as_deref(), lost);
+    let one = &mut two.all[0];
+    one.others
+        .page_closed(&mut one.room.host.gate, one.room.now);
+    assert_eq!(two.connecting(0), None, "it was read");
+
+    // Whoever turns sharing off wants nobody in.
+    let mut two = asked().await;
+    let room = &mut two.all[0].room;
+    room.host.share(false, room.now);
+    two.settle().await;
+    two.answer_here(0, false).await;
+    two.is_as_before();
+}
+
+/// It says yes to the digits and closes the page before the other person did.
+#[tokio::test]
+async fn after_a_yes_here_the_page_may_be_closed() {
+    let mut two = Two::new().await;
+    two.press_connect(0);
+    two.settle().await;
+    two.answer_here(0, true).await;
+    let one = &mut two.all[0];
+    let gate = &mut one.room.host.gate;
+    gate.set_looking(false);
+    one.others.page_closed(gate, one.room.now);
+    two.look(0, false);
+    two.settle().await;
+    two.answer_there(1, true).await;
+    two.wait(1).await;
+    two.are_connected();
+    // Nobody looks at the machines either.
+    two.wait(60).await;
+    assert_eq!(two.state(0), Some(DoorMachineState::Off));
+}
+
+#[tokio::test]
+async fn both_press_connect_and_one_question_is_enough() {
+    for first in [0, 1] {
+        for is_at_once in [false, true] {
+            let mut two = Two::new().await;
+            two.press_connect(first);
+            if !is_at_once {
+                two.settle().await;
+            }
+            two.press_connect(1 - first);
+            two.settle().await;
+            // The one with the lower key goes on.
+            assert!(two.is_asked(1) && !two.is_asked(0));
+            assert!(two.connecting(0).is_some_and(|one| one.code.is_some()));
+            assert_eq!(two.connecting(1), None);
+            two.answer_there(1, true).await;
+            two.answer_here(0, true).await;
+            two.wait(1).await;
+            two.are_connected();
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_that_was_set_up_anew_asks_both_again() {
+    let mut two = Two::connected().await;
+    two.break_lines();
+    let one = &mut two.all[0];
+    let gate = Gate::new(one.room.identity.clone(), "Workshop", Vec::new(), false);
+    one.room.host.gate = gate;
+    one.others = others(&one.room.identity, "Workshop");
+    one.others
+        .set_wanted(true, &one.room.host.gate, one.room.now);
+    two.press_connect(0);
+    two.settle().await;
+    let connecting = two.connecting(0).expect("it goes on");
+    assert!(connecting.code.is_some() && two.is_asked(1));
+    two.answer_there(1, true).await;
+    two.answer_here(0, true).await;
+    two.wait(1).await;
+    assert_eq!(two.state(0), Some(DoorMachineState::On));
+    assert_eq!(two.all[1].room.host.gate.devices().len(), 1);
+}
+
+#[tokio::test]
+async fn two_that_know_each_other_need_no_digits() {
+    let mut two = Two::connected().await;
+    two.press_connect(1);
+    two.settle().await;
+    two.wait(1).await;
+    two.are_connected();
+}
+
+#[tokio::test]
+async fn it_is_given_up_when_nobody_answers_or_the_page_closes() {
+    let mut two = Two::new().await;
+    two.press_connect(0);
+    two.settle().await;
+    two.wait(310).await;
+    let connecting = two.connecting(0).expect("the person is told");
+    assert!(connecting.problem.is_some() && connecting.code.is_none());
+    two.is_as_before();
+
+    let mut two = Two::new().await;
+    two.is_near = false;
+    two.press_connect(0);
+    two.settle().await;
+    let connecting = two.connecting(0).expect("the person is told");
+    assert!(connecting.problem.is_some());
+    two.is_as_before();
+
+    let mut two = Two::new().await;
+    two.press_connect(0);
+    two.settle().await;
+    two.break_lines();
+    two.settle().await;
+    let problem = two.connecting(0).and_then(|one| one.problem);
+    assert_eq!(problem.as_deref(), Some("The connection was lost."));
+    two.is_as_before();
+
+    let mut two = Two::new().await;
+    two.press_connect(0);
+    two.settle().await;
+    let one = &mut two.all[0];
+    one.others
+        .page_closed(&mut one.room.host.gate, one.room.now);
+    two.settle().await;
+    two.is_as_before();
+    assert_eq!(two.connecting(0), None);
+}
+
+/// It was taken out there while there was no line, so it has to be connected again.
+#[tokio::test]
+async fn one_that_forgot_this_machine_can_be_connected_again() {
+    let mut two = Two::connected().await;
+    two.is_near = false;
+    two.break_lines();
+    two.settle().await;
+    assert_eq!(two.all[0].others.fine().count(), 1, "it is tried again");
+    let id = two.id(0);
+    let one = &mut two.all[1];
+    one.others.remove(&id);
+    one.room.host.remove(&id, one.room.now);
+    two.settle().await;
+    two.all[1].room.host.gate.set_looking(false);
+    two.is_near = true;
+    two.wait(3).await;
+    assert_eq!(two.state(0), Some(DoorMachineState::Away));
+    assert_eq!(two.all[0].others.places().len(), 1);
+    // Also while the network says that it is there.
+    let sign = sign_of(&two.id(1));
+    for _ in 0..12 {
+        assert_eq!(two.all[0].others.fine().count(), 0);
+        let one = &mut two.all[0];
+        one.others.is_seen(&sign, one.room.now);
+        assert_eq!(one.others.fine().count(), 0);
+        two.wait(1).await;
+    }
+    two.all[1].room.host.gate.set_looking(true);
+    two.press_connect(0);
+    two.settle().await;
+    two.answer_there(1, true).await;
+    two.answer_here(0, true).await;
+    two.wait(1).await;
+    two.are_connected();
+}
+
+/// Any program can write into the file with the list.
+#[tokio::test]
+async fn one_that_nobody_allowed_here_is_never_opened() {
+    let two = Two::connected().await;
+    let one = &two.all[0];
+    let (devices, places) = (one.room.host.gate.devices(), one.others.places());
+    for is_true in [true, false] {
+        let mut devices = devices.to_vec();
+        if !is_true {
+            devices[0].voucher = two.all[1].room.host.gate.devices()[0].voucher.clone();
+        }
+        let identity = one.room.identity.clone();
+        let gate = Gate::new(identity.clone(), "Workshop", devices, true);
+        let next = Arc::new(AtomicU64::new(0));
+        let places = places.to_vec();
+        let mut others = Others::new(identity, "Workshop", "linux", next, places);
+        others.set_wanted(true, &gate, one.room.now);
+        let has_dialed = others
+            .take_out()
+            .iter()
+            .any(|act| matches!(act, Do::Dial { .. }));
+        assert_eq!(
+            (has_dialed, others.places().len()),
+            (is_true, usize::from(is_true))
+        );
+    }
+}
+
+#[tokio::test]
+async fn there_are_lines_only_while_somebody_looks() {
+    let mut two = Two::connected().await;
+    let made = two.made;
+    two.look(0, false);
+    two.wait(59).await;
+    assert_eq!(two.state(0), Some(DoorMachineState::On));
+    two.wait(2).await;
+    assert_eq!(two.state(0), Some(DoorMachineState::Off));
+    assert_eq!((two.lines.len(), two.all[0].others.deadline()), (1, None));
+    let machine = two.all[0].others.machine(&two.id(1)).expect("it is known");
+    assert_eq!(machine.projects.len(), 2, "what it said last");
+    assert_eq!(two.all[0].others.looked_for().count(), 0);
+    two.wait(3_600).await;
+    assert_eq!(two.made, made);
+    two.look(0, true);
+    two.settle().await;
+    assert_eq!(two.state(0), Some(DoorMachineState::On));
+}
+
+#[tokio::test]
+async fn one_that_is_removed_is_told_and_forgets_too() {
+    let mut two = Two::connected().await;
+    let id = two.id(1);
+    let one = &mut two.all[0];
+    one.others.remove(&id);
+    one.room.host.remove(&id, one.room.now);
+    two.settle().await;
+    for one in &two.all {
+        assert!(one.room.host.gate.devices().is_empty());
+        assert!(one.others.places().is_empty());
+    }
+    assert!(two.lines.is_empty());
+}
+
+#[tokio::test]
+async fn it_goes_on_where_the_other_one_is_now() {
+    let mut two = Two::connected().await;
+    let far = Route {
+        addresses: vec!["192.0.2.1".into(), "100.64.0.1".into()],
+        port: 47_371,
+    };
+    two.move_to(1, &far);
+    two.wait(1).await;
+    assert_eq!(two.all[0].others.places()[0].route, Some(far));
+    // Tailscale is off there now, and may be on again.
+    two.move_to(1, &route("198.51.100.1"));
+    two.wait(1).await;
+    let kept = two.all[0].others.places()[0].route.clone();
+    let addresses = kept.expect("a route").addresses;
+    assert_eq!(addresses, ["198.51.100.1", "100.64.0.1"]);
+    // What it says there is taken as what anybody said.
+    let id = two.id(1);
+    let one = &mut two.all[0];
+    let about = About {
+        kind: "linux<script>".repeat(9),
+        route: Some(Route {
+            addresses: vec!["-oProxyCommand=x".into(), "192.0.2.9".into()],
+            port: 47_370,
+        }),
+    };
+    let gate = &one.room.host.gate;
+    one.others.is_mutual(&id, about, gate, one.room.now);
+    let place = &one.others.places()[0];
+    assert_eq!(place.kind, "linuxscriptlinuxscri");
+    let addresses = &place.route.as_ref().expect("a route").addresses;
+    assert_eq!(addresses, &["192.0.2.9", "100.64.0.1"]);
+    // It can't be reached, until somebody on the network says that it is there.
+    two.is_near = false;
+    two.break_lines();
+    two.settle().await;
+    assert_eq!(two.state(0), Some(DoorMachineState::Away));
+    let sign = sign_of(&two.id(1));
+    assert!(two.all[0].others.looked_for().any(|one| one == sign));
+    let one = &mut two.all[0];
+    let made = two.made;
+    two.is_near = true;
+    one.room.now.steady += Duration::from_secs(1);
+    one.others.is_seen(&sign, one.room.now);
+    two.settle().await;
+    assert_eq!(two.made, made, "it was tried a moment ago");
+    let one = &mut two.all[0];
+    one.room.now.steady += Duration::from_secs(10);
+    one.others.is_seen("0123456789abcdef", one.room.now);
+    two.settle().await;
+    assert_eq!(two.made, made, "that is another one");
+    let one = &mut two.all[0];
+    one.others.tick(&mut one.room.host.gate, one.room.now);
+    two.settle().await;
+    // It was said, so it doesn't wait for its next turn.
+    assert_eq!(two.state(0), Some(DoorMachineState::On));
+    assert_eq!(two.all[0].others.looked_for().count(), 0);
+}
+
+/// This one has moved, and says so to a machine it opens: at once, and to one that wasn't there when it comes back.
+#[tokio::test]
+async fn it_says_where_it_is_now() {
+    let mut two = Two::connected().await;
+    let new = route("192.0.2.50");
+    two.move_to(0, &new);
+    two.settle().await;
+    assert_eq!(two.all[1].others.places()[0].route, Some(new));
+    two.break_lines();
+    let newer = route("192.0.2.51");
+    two.move_to(0, &newer);
+    two.settle().await;
+    let there = &two.all[1].others;
+    assert_ne!(there.places()[0].route, Some(newer.clone()));
+    two.wait(3).await;
+    assert_eq!(two.all[1].others.places()[0].route, Some(newer));
+}
