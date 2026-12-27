@@ -40,4 +40,8 @@ third-party = [
     { name = "gpui-pre-http-client" },
     { name = "rand" },
     { name = "schemars" },
+    # Unmaintained (RUSTSEC-2026-0192), and comes with GPUI and resvg whatever
+    # we do. Named by workspace-hack it would count as a choice of ours, and
+    # `cargo deny` fails on those.
+    { name = "ttf-parser" },
 ]

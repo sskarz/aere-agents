@@ -308,3 +308,38 @@ async fn unknown_requests_are_answered_and_upgrade_waits_for_idle() {
     assert_eq!(refused.code, ErrorCode::Conflict);
     daemon.shutdown().await;
 }
+
+/// A program that asks and never reads is hung up on in the end, the
+/// person's own too. Takes the half minute it is given.
+#[tokio::test]
+async fn a_program_that_reads_nothing_is_hung_up_on() {
+    use futures::SinkExt as _;
+    use tokio_util::codec::{Framed, LengthDelimitedCodec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    let daemon = start(&paths).await;
+    let mut deaf = Framed::new(known(&paths).await, LengthDelimitedCodec::new());
+    let hello = serde_json::json!({
+        "type": "hello", "protocol_version": PROTOCOL_VERSION,
+        "client_kind": "test", "client_build": "deaf"
+    });
+    deaf.send(bytes::Bytes::from(hello.to_string()))
+        .await
+        .unwrap();
+    let ping = serde_json::json!({ "type": "request", "id": 1, "body": { "op": "ping" } });
+    let ping = bytes::Bytes::from(ping.to_string());
+    // More answers than the socket itself takes in.
+    for _ in 0..50_000 {
+        deaf.feed(ping.clone()).await.unwrap();
+    }
+    let hung_up = async {
+        while deaf.send(ping.clone()).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), hung_up)
+        .await
+        .expect("it is still connected");
+    daemon.shutdown().await;
+}
