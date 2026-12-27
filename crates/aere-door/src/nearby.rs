@@ -47,7 +47,7 @@ pub(crate) fn places(all: &[Interface]) -> Vec<Place> {
 }
 
 /// Another machine may get here with it.
-fn is_worth(address: IpAddr) -> bool {
+pub(crate) fn is_worth(address: IpAddr) -> bool {
     let is_near = match address {
         IpAddr::V4(it) => it.is_link_local(),
         IpAddr::V6(it) => it.is_unicast_link_local(),
@@ -63,7 +63,10 @@ pub fn is_this_machine(address: IpAddr) -> bool {
 
 fn is_among(own: &[Interface], address: IpAddr) -> bool {
     let address = address.to_canonical();
-    address.is_loopback() || own.iter().any(|one| one.ip().to_canonical() == address)
+    // A connection to no address at all goes to this machine as well.
+    address.is_loopback()
+        || address.is_unspecified()
+        || own.iter().any(|one| one.ip().to_canonical() == address)
 }
 
 /// The best ones first, and Tailscale's among them.
@@ -149,7 +152,9 @@ mod tests {
         for one in ips(&["198.51.100.8", "2001:db8::8"]) {
             assert!(!is_among(&own, one), "{one}");
         }
-        assert!(is_this_machine(ips(&["127.0.0.1"])[0]));
+        for one in ips(&["127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:0.0.0.0"]) {
+            assert!(is_this_machine(one), "{one}");
+        }
     }
 
     #[test]

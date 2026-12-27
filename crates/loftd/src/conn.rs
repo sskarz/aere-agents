@@ -615,6 +615,20 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             let removed = crate::door::of(hub)?.remove(id).await;
             removed.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
+        Request::DoorConnect { to } => {
+            if crate::door::of(hub)?.connect(to).await {
+                Ok(Response::Ok)
+            } else {
+                Err(ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "that machine can\u{2019}t be found any more",
+                ))
+            }
+        }
+        Request::DoorConfirm { allow, code } => {
+            crate::door::of(hub)?.confirm(allow, code).await;
+            Ok(Response::Ok)
+        }
         // The listener follows the config; answer once it has caught up, so
         // a status asked right after is true.
         Request::ReloadConfig => {

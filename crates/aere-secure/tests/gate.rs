@@ -243,20 +243,29 @@ fn another_machine_under_the_same_name_is_noticed() {
     let (mac, real) = (someone(), someone());
     let mut other = Machine::new();
     let line = binding();
-    let mut guest = other.gate.guest(direct(&line)).unwrap();
-    let known = Some(real.id().to_owned());
-    let mut device = DeviceHandshake::new(mac, "MacBook", DeviceKind::Mac, known, Some(line));
-    let Step::Send(challenge) = other.gate.hear(&mut guest, &device.hello(), None, at(0)) else {
-        panic!("the hello is refused")
+    let new = |known| {
+        let line = Some(line.clone());
+        DeviceHandshake::new(mac.clone(), "MacBook", DeviceKind::Mac, known, line)
     };
-    let name = "Mini".to_owned();
-    assert_eq!(device.receive(&challenge), DeviceStep::OtherHost { name });
-    // It proves nothing to that one, and shows no digits.
-    let waiting = Greeting::Waiting {
-        code: "111 111".into(),
-    };
-    let wrong = DeviceStep::Refused(Refusal::WrongProof);
-    assert_eq!(device.receive(&waiting), wrong);
+    // By its key, or by the mark that the person picked.
+    for mut device in [
+        new(Some(real.id().to_owned())),
+        new(None).only(Some(sign_of(real.id()))),
+    ] {
+        let mut guest = other.gate.guest(direct(&line)).unwrap();
+        let Step::Send(challenge) = other.gate.hear(&mut guest, &device.hello(), None, at(0))
+        else {
+            panic!("the hello is refused")
+        };
+        let name = "Mini".to_owned();
+        assert_eq!(device.receive(&challenge), DeviceStep::OtherHost { name });
+        // It proves nothing to that one, and shows no digits.
+        let waiting = Greeting::Waiting {
+            code: "111 111".into(),
+        };
+        let wrong = DeviceStep::Refused(Refusal::WrongProof);
+        assert_eq!(device.receive(&waiting), wrong);
+    }
 }
 
 #[test]

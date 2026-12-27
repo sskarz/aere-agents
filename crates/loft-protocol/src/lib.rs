@@ -870,6 +870,17 @@ pub enum Request {
     DoorRemove {
         id: String,
     },
+    /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page.
+    DoorConnect {
+        to: String,
+    },
+    /// Allow, or Don't Allow and Cancel, for the machine in [`DoorStatus::connecting`]. `code`: the digits the person saw. Also once it is
+    /// over, when the person has read why.
+    DoorConfirm {
+        allow: bool,
+        #[serde(default)]
+        code: String,
+    },
     /// Agent-facing thread queries (Agentloft MCP server, ADR-0013).
     ListThreads {
         #[serde(default)]

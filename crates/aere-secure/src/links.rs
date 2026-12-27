@@ -96,9 +96,7 @@ impl Invite {
         }
         invite.route = clean_route(&invite.route).ok_or(LinkProblem::Unreadable)?;
         invite.name = clean_name(&invite.name);
-        // One of a few words. An app draws one that it doesn't know as a Mac.
-        invite.kind.retain(|one| one.is_ascii_alphanumeric());
-        invite.kind.truncate(MAX_KIND);
+        invite.kind = clean_kind(invite.kind);
         Ok(invite)
     }
 }
@@ -267,6 +265,13 @@ fn read<T>(
         Ok(Version { v }) if v > 1 => Err(LinkProblem::Newer),
         _ => Err(LinkProblem::Unreadable),
     }
+}
+
+/// Another machine says that it is this kind: one of a few words. An app draws one that it doesn't know as some computer.
+pub fn clean_kind(mut kind: String) -> String {
+    kind.retain(|one| one.is_ascii_alphanumeric());
+    kind.truncate(MAX_KIND);
+    kind
 }
 
 /// Another machine said this: only what can be an address, each once, and not too many. `None`: nothing of it can be used.

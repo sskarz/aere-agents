@@ -1,0 +1,428 @@
+//! One machine that this one opens: how it is reached, and what it says of itself. That stays while it is away.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use aere_secure::{DeviceHandshake, DeviceStep, Identity, clean_name};
+use aere_wire::{About, DeviceKind, Ending, Event, Greeting, Numbered, Refusal, Request};
+
+/// A line has to be there by then, and the greeting done.
+const REACH_TIME: Duration = Duration::from_secs(40);
+/// Where something was asked and nothing at all comes back, the line is dead.
+const ANSWER_TIME: Duration = Duration::from_secs(20);
+/// Between two tries, where somebody says that it is there.
+const HINT_PAUSE: Duration = Duration::from_secs(10);
+/// Between two tries, at most.
+const MAX_PAUSE: Duration = Duration::from_secs(300);
+/// Projects whose names are kept.
+const MAX_PROJECTS: usize = 500;
+
+/// How it is reached now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Off,
+    Reaching,
+    /// Its person is asked: both show these digits.
+    Waits {
+        code: String,
+    },
+    On,
+    Trouble(Trouble),
+}
+
+/// Why it isn't.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Trouble {
+    /// No answer: asleep, off, or on another network. Or nothing of Aere's answers.
+    Unreachable,
+    /// It was there, and then the line broke.
+    Lost,
+    Refused(Refusal),
+    Ended(Ending),
+    /// Another machine is there now.
+    OtherMachine,
+    /// Its person said yes, and nobody did here.
+    NobodyHere,
+}
+
+impl Trouble {
+    /// For the person.
+    pub fn text(&self) -> &'static str {
+        const SHARING_OFF: &str = "It lets no other machine in now. Connect it again.";
+        match self {
+            Self::Unreachable => {
+                "It isn\u{2019}t reachable. It may be asleep or off, on another network, or Aere isn\u{2019}t open there."
+            }
+            Self::Lost => "The connection was lost.",
+            Self::OtherMachine => "Another machine answers in its place.",
+            Self::NobodyHere => "Nobody pressed Allow here.",
+            Self::Refused(why) => match why {
+                Refusal::Denied | Refusal::Unanswered => "Nobody pressed Allow there.",
+                Refusal::TryLater => {
+                    "It is busy with another machine, or was asked too often. Try again in five minutes."
+                }
+                Refusal::SharingOff => SHARING_OFF,
+                Refusal::HostIsOlder => "Aere there is too old for this one. Update it there.",
+                Refusal::DeviceIsOlder => "Aere here is too old for that one. Update it here.",
+                Refusal::NotOpen => "Aere isn\u{2019}t open there.",
+                Refusal::NotLooking => {
+                    "It doesn\u{2019}t know this computer. Open the page for connecting on both, then connect it."
+                }
+                Refusal::NotForAgents | Refusal::WrongProof => {
+                    "It couldn\u{2019}t prove which machine it is."
+                }
+            },
+            Self::Ended(why) => match why {
+                Ending::SharingOff => SHARING_OFF,
+                Ending::Removed => {
+                    "This computer was taken out of the list there. Connect it again."
+                }
+                Ending::AgentsOff => "Agents are off there.",
+                Ending::Quitting => "Aere isn\u{2019}t open there now.",
+            },
+        }
+    }
+
+    /// Whether it may be fine again without the person doing something.
+    fn may_pass(&self, was_known: bool) -> bool {
+        match self {
+            Self::Unreachable | Self::Lost => true,
+            Self::Refused(why) => match why {
+                Refusal::NotOpen => true,
+                Refusal::TryLater => was_known,
+                _ => false,
+            },
+            Self::Ended(why) => *why == Ending::Quitting,
+            // On another network a stranger may have its address.
+            Self::OtherMachine => was_known,
+            Self::NobodyHere => false,
+        }
+    }
+}
+
+/// What the link wants done, or tells.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Act {
+    /// Make a line. Then [`Link::opened`] or [`Link::ended`].
+    Dial,
+    Send(Vec<u8>),
+    HangUp,
+    /// While it is being connected: a step of the greeting, for the gate.
+    Reached(DeviceStep),
+    /// It is in, and this is who that machine is.
+    IsOn {
+        host: String,
+        name: String,
+    },
+    /// The state, or its projects.
+    Changed,
+    /// Where it is now.
+    IsAt(About),
+    /// Whether it answered [`Link::check`].
+    IsThere(bool),
+}
+
+pub(crate) struct Link {
+    identity: Arc<Identity>,
+    /// What people call this machine.
+    name: String,
+    /// The key of the machine it has to be. `None`: it is being connected, and whoever is there is shown to the person.
+    host: Option<String>,
+    /// Its mark, while its key isn't known.
+    sign: Option<String>,
+    is_new: bool,
+    state: State,
+    handshake: Option<DeviceHandshake>,
+    /// Their names, as it last said.
+    projects: Option<Vec<String>>,
+    is_checking: bool,
+    tries: u32,
+    dialed_at: Option<Instant>,
+    /// Somebody said that it is there while this one was trying.
+    is_hinted: bool,
+    /// When to try again.
+    again: Option<Instant>,
+    /// What is wrong doesn't pass by itself.
+    needs_person: bool,
+    /// Something has to come until then.
+    patience: Option<Instant>,
+    out: Vec<Act>,
+}
+
+impl Link {
+    /// One that was allowed on both. `host`: its key.
+    pub fn new(identity: Arc<Identity>, name: &str, host: String) -> Self {
+        Self {
+            host: Some(host),
+            is_new: false,
+            ..Self::connecting(identity, name, None)
+        }
+    }
+
+    /// One that the person is connecting. `sign`: its mark.
+    pub fn connecting(identity: Arc<Identity>, name: &str, sign: Option<String>) -> Self {
+        Self {
+            identity,
+            name: name.to_owned(),
+            is_new: true,
+            host: None,
+            sign,
+            state: State::Off,
+            handshake: None,
+            projects: None,
+            is_checking: false,
+            tries: 0,
+            dialed_at: None,
+            is_hinted: false,
+            again: None,
+            needs_person: false,
+            patience: None,
+            out: Vec::new(),
+        }
+    }
+
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Their names, also while it is away.
+    pub fn projects(&self) -> Option<&[String]> {
+        self.projects.as_deref()
+    }
+
+    /// It has to be connected again. Until it is, or lets this one in after all.
+    pub fn needs_person(&self) -> bool {
+        self.needs_person
+    }
+
+    pub fn take_out(&mut self) -> Vec<Act> {
+        std::mem::take(&mut self.out)
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.again.into_iter().chain(self.patience).min()
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        if self.patience.take_if(|at| *at <= now).is_some() {
+            let why = match self.state {
+                State::On => Trouble::Lost,
+                _ => Trouble::Unreachable,
+            };
+            self.stop(why, now);
+        }
+        if self.again.take_if(|at| *at <= now).is_some() {
+            self.dial(now);
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.state == State::On
+    }
+
+    fn set(&mut self, state: State) {
+        if self.state != state {
+            self.state = state;
+            self.out.push(Act::Changed);
+        }
+    }
+
+    // The line
+
+    /// Now, also where it waits to try again by itself.
+    pub fn connect(&mut self, now: Instant) {
+        if matches!(self.state, State::Off | State::Trouble(_)) {
+            self.dial(now);
+        }
+    }
+
+    /// Somebody says that it is there. They may say so all the time, and it may not be true.
+    pub fn hint(&mut self, now: Instant) {
+        match self.state {
+            State::Reaching => self.is_hinted = true,
+            State::Trouble(_) => {
+                let at = self.dialed_at.map_or(now, |at| at + HINT_PAUSE);
+                if at <= now {
+                    self.dial(now);
+                } else {
+                    self.again = Some(self.again.map_or(at, |again| again.min(at)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Another network, or this machine was asleep: whatever couldn't be reached may be there now, and what was there may not.
+    pub fn network_changed(&mut self, now: Instant) {
+        self.tries = 0;
+        match self.state {
+            State::On => self.check(now),
+            State::Trouble(_) if self.again.is_some() => self.dial(now),
+            State::Reaching => self.is_hinted = true,
+            _ => {}
+        }
+    }
+
+    fn dial(&mut self, now: Instant) {
+        self.again = None;
+        self.is_hinted = false;
+        self.dialed_at = Some(now);
+        self.patience = Some(now + REACH_TIME);
+        self.set(State::Reaching);
+        self.out.push(Act::Dial);
+    }
+
+    /// The line is there. `binding`: which one it is; `None` over SSH.
+    pub fn opened(&mut self, binding: Option<String>) {
+        if self.state != State::Reaching {
+            return;
+        }
+        let handshake = DeviceHandshake::new(
+            self.identity.clone(),
+            &self.name,
+            DeviceKind::Mac,
+            self.host.clone(),
+            binding,
+        )
+        .only(self.sign.clone());
+        self.out
+            .push(Act::Send(aere_wire::line(&handshake.hello())));
+        self.handshake = Some(handshake);
+    }
+
+    /// There is no line, or not any more.
+    pub fn ended(&mut self, now: Instant) {
+        let why = match self.state {
+            State::Off | State::Trouble(_) => return,
+            State::Reaching => Trouble::Unreachable,
+            State::Waits { .. } | State::On => Trouble::Lost,
+        };
+        self.stop(why, now);
+    }
+
+    /// The person doesn't want it any more, or Aere ends.
+    pub fn close(&mut self) {
+        self.hang_up();
+        self.again = None;
+        self.set(State::Off);
+    }
+
+    fn hang_up(&mut self) {
+        if matches!(
+            self.state,
+            State::Reaching | State::Waits { .. } | State::On
+        ) {
+            self.out.push(Act::HangUp);
+        }
+        self.patience = None;
+        self.handshake = None;
+        if std::mem::take(&mut self.is_checking) {
+            self.out.push(Act::IsThere(false));
+        }
+    }
+
+    fn stop(&mut self, why: Trouble, now: Instant) {
+        self.hang_up();
+        let may_pass = why.may_pass(self.projects.is_some());
+        self.needs_person |= !may_pass;
+        // One that is being connected is the person's to try again.
+        if !self.is_new && may_pass {
+            self.tries += 1;
+            // 2, 4, 8 … seconds.
+            let pause = Duration::from_secs(1 << self.tries.min(9)).min(MAX_PAUSE);
+            self.again = Some(now + pause);
+        }
+        self.set(State::Trouble(why));
+        if std::mem::take(&mut self.is_hinted) && !self.is_new {
+            self.hint(now);
+        }
+    }
+
+    pub fn heard(&mut self, line: &[u8], now: Instant) {
+        if self.is_on() {
+            return self.hear(line, now);
+        }
+        // What a shell's start-up files print may come first.
+        let greeting = aere_wire::read_from_stranger::<Greeting>(line);
+        let Some((handshake, greeting)) = self.handshake.as_mut().zip(greeting) else {
+            return;
+        };
+        let step = handshake.receive(&greeting);
+        match &step {
+            DeviceStep::Send(greeting) => {
+                self.out.push(Act::Send(aere_wire::line(greeting)));
+            }
+            DeviceStep::ShowCode(code) => {
+                // Its person has minutes for that, and the gate counts them.
+                self.patience = None;
+                self.set(State::Waits { code: code.clone() });
+            }
+            DeviceStep::Refused(why) => self.stop(Trouble::Refused(*why), now),
+            DeviceStep::OtherHost { .. } => self.stop(Trouble::OtherMachine, now),
+            DeviceStep::Welcome { host, name, .. } => {
+                self.patience = None;
+                self.handshake = None;
+                self.tries = 0;
+                self.host = Some(host.clone());
+                self.sign = None;
+                self.needs_person = false;
+                self.set(State::On);
+                self.out.push(Act::IsOn {
+                    host: host.clone(),
+                    name: name.clone(),
+                });
+            }
+        }
+        if self.is_new {
+            self.out.push(Act::Reached(step));
+        }
+    }
+
+    /// Both people said yes: from now on it is tried again by itself.
+    pub fn is_kept(&mut self) {
+        self.is_new = false;
+    }
+
+    pub fn say(&mut self, request: &Request) {
+        if self.is_on() {
+            self.out.push(Act::Send(aere_wire::line(request)));
+        }
+    }
+
+    /// Whether it is still there: [`Act::IsThere`] says so.
+    pub fn check(&mut self, now: Instant) {
+        if !self.is_on() {
+            return self.out.push(Act::IsThere(false));
+        }
+        if !std::mem::replace(&mut self.is_checking, true) {
+            self.say(&Request::Ping {});
+            self.patience.get_or_insert(now + ANSWER_TIME);
+        }
+    }
+
+    // What it says
+
+    fn hear(&mut self, line: &[u8], now: Instant) {
+        // Whatever it is: something long may be on its way before the answer.
+        self.patience = None;
+        if std::mem::take(&mut self.is_checking) {
+            self.out.push(Act::IsThere(true));
+        }
+        let numbered = aere_wire::read::<Numbered>(line);
+        match numbered.and_then(|numbered| numbered.event) {
+            Some(Event::Projects { projects }) => {
+                if let Some(about) = projects.about {
+                    self.out.push(Act::IsAt(about));
+                }
+                let names = projects.projects.iter().take(MAX_PROJECTS);
+                let names = Some(names.map(|project| clean_name(&project.name)).collect());
+                if self.projects != names {
+                    self.projects = names;
+                    self.out.push(Act::Changed);
+                }
+            }
+            Some(Event::Ended { why }) => self.stop(Trouble::Ended(why), now),
+            _ => {}
+        }
+    }
+}

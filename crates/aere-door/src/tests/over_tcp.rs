@@ -8,15 +8,18 @@ use aere_secure::{
     DeviceHandshake, DeviceStep, DirectLine, Heard, Invite, Said, Side, is_presence,
 };
 use aere_wire::{
-    DeviceKind, DirectWord, Ending, Event, Greeting, Numbered, Refusal, Request as Asked,
+    DeviceKind, DirectWord, Ending, Event, Greeting, Numbered, Refusal, Request as Asked, Route,
 };
-use loft_protocol::DoorStatus;
+use loft_protocol::{DoorMachine, DoorMachineState, DoorStatus};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch::channel as watch_channel;
 
 use super::devices::watch;
-use super::fake::Fake;
+use super::fake::{Fake, project};
 use super::room::Phone;
+use crate::net::who_is_at;
+use crate::seen::Seen;
 use crate::{Door, Machine, Settings};
 
 /// Nothing here takes that long. Without it a fault would hang.
@@ -52,6 +55,12 @@ impl Place {
             // The phone is on this machine too.
             is_this_machine: Arc::new(|_| false),
         }
+    }
+
+    fn named(&self, name: &str) -> Door {
+        let mut settings = self.settings();
+        settings.name = name.into();
+        Door::open(settings, self.engine.clone()).expect("a door")
     }
 
     fn door(&self) -> Door {
@@ -297,6 +306,8 @@ async fn a_machine_says_who_it_is_only_while_its_page_is_open() {
     let mut line = Line::dial(port).await;
     let word = line.word(DirectWord::WhoAreYou {}).await;
     assert_eq!(word, DirectWord::Me { nearby: None });
+    let there = (Ipv4Addr::LOCALHOST, port).into();
+    assert_eq!(who_is_at(there).await, None);
 
     let page = door.look();
     until(&door, |status| status.is_looking).await;
@@ -310,6 +321,7 @@ async fn a_machine_says_who_it_is_only_while_its_page_is_open() {
         (nearby.name.as_str(), nearby.port),
         ("Workshop", Some(port))
     );
+    assert_eq!(who_is_at(there).await, Some(nearby.clone()));
     // It proves that for this line.
     let sign = nearby.sign;
     let DirectWord::ItsMe { proof: Some(proof) } =
@@ -575,4 +587,248 @@ async fn the_file_with_the_devices_is_the_persons_own_and_nothing_can_be_put_int
     let door = place.door();
     door.share(true).await.expect("saved");
     assert!(door.status().borrow().devices.is_empty());
+}
+
+/// What the code on that door's page says, for a machine without a network.
+async fn invite_to(door: &Door) -> String {
+    let status = until(door, |status| status.port.is_some()).await;
+    // A sign is no secret: whoever asks at an open page hears it.
+    let port = status.port.expect("a port");
+    let mut line = Line::dial(port).await;
+    let DirectWord::Me {
+        nearby: Some(nearby),
+    } = line.word(DirectWord::WhoAreYou {}).await
+    else {
+        panic!("its page is open");
+    };
+    let route = Route {
+        addresses: vec!["127.0.0.1".into()],
+        port,
+    };
+    Invite::new(nearby.name, nearby.kind, nearby.sign, route).text()
+}
+
+fn machine(status: &DoorStatus) -> Option<&DoorMachine> {
+    status.devices.first()?.machine.as_ref()
+}
+
+fn is_on(status: &DoorStatus) -> bool {
+    machine(status).is_some_and(|one| one.state == DoorMachineState::On && !one.projects.is_empty())
+}
+
+#[tokio::test]
+async fn two_doors_are_connected_and_find_each_other_again() {
+    let places = [Place::new(), Place::new()];
+    // The first that it says once it is in is longer than what a stranger may say.
+    for n in 0..400 {
+        let path = places[1].folder.path().join("home/code/app");
+        let name = format!("{n} {}", "App ".repeat(14));
+        let project = project(&format!("more-{n}"), &name, &path.to_string_lossy());
+        places[1].engine.state().projects.push(project);
+    }
+    let (here, there) = (places[0].named("Here"), places[1].named("There"));
+    let pages = (here.look(), there.look());
+    assert!(!here.connect("0123456789abcdef".into()).await);
+    let invite = invite_to(&there).await;
+    let own = invite_to(&here).await;
+    assert!(!here.connect(own).await, "that is this one");
+    assert!(here.connect(invite).await);
+    let code = |status: &DoorStatus| status.connecting.as_ref()?.code.clone();
+    let status = until(&here, |status| code(status).is_some()).await;
+    let shown = code(&status).expect("digits");
+    let asked = until(&there, |status| status.asking.is_some()).await;
+    let asking = asked.asking.expect("a question");
+    assert_eq!((&asking.code, &*asking.name), (&shown, "Here"));
+    here.confirm(true, shown.clone()).await;
+    assert_eq!(there.answer(true, shown).await, Ok(true));
+    let status = until(&here, is_on).await;
+    assert_eq!(
+        (&*status.devices[0].name, status.connecting),
+        ("There", None)
+    );
+    until(&there, |status| machine(status).is_some()).await;
+
+    // The engine there ends.
+    drop(pages);
+    let _watch = here.watch();
+    there.close().await;
+    until(&here, |status| {
+        machine(status).is_some_and(|one| one.state == DoorMachineState::Away)
+    })
+    .await;
+
+    // Once it is back it comes here again. The test may have no network, so it is told where that is.
+    let port = here.status().borrow().port.expect("it listens");
+    let file = places[1].folder.path().join("door/devices.json");
+    let kept = std::fs::read(&file).expect("the file");
+    let mut kept: serde_json::Value = serde_json::from_slice(&kept).expect("json");
+    kept["places"][0]["route"] = serde_json::json!({ "addresses": ["127.0.0.1"], "port": port });
+    std::fs::write(&file, kept.to_string()).expect("written");
+    let there = places[1].named("There");
+    let _watch_there = there.watch();
+    let status = until(&there, is_on).await;
+
+    // Taken out there, it is forgotten here too.
+    let id = status.devices[0].id.clone();
+    assert_eq!(there.remove(id).await, Ok(()));
+    let status = until(&there, |status| status.devices.is_empty()).await;
+    assert_eq!(status.port, None);
+    until(&here, |status| status.devices.is_empty()).await;
+    here.close().await;
+    there.close().await;
+}
+
+#[tokio::test]
+async fn another_machine_at_the_address_hears_nothing() {
+    let place = Place::new();
+    let door = place.door();
+    let _page = door.look();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a port");
+    let route = Route {
+        addresses: vec!["127.0.0.1".into()],
+        port: listener.local_addr().expect("an address").port(),
+    };
+    let wanted = Phone::new(DeviceKind::Mac);
+    let sign = aere_secure::sign_of(wanted.identity.id());
+    let invite = Invite::new("Workshop".into(), "linux".into(), sign.clone(), route);
+    assert!(door.connect(invite.text()).await);
+    let accepted = tokio::time::timeout(LONG, listener.accept()).await;
+    let (socket, _) = accepted.expect("in time").expect("it comes");
+    let mut line = Line {
+        socket,
+        line: DirectLine::new(Side::Listens),
+    };
+    assert_eq!(line.hear().await, Some(Heard::Opened));
+    let asked = line.hear().await;
+    assert_eq!(asked, Some(Heard::Word(DirectWord::AreYou { sign })));
+    line.line.say(&DirectWord::ItsMe { proof: None });
+    assert_eq!(line.hear().await, None, "it goes without a word");
+    let problem = |status: &DoorStatus| status.connecting.as_ref()?.problem.clone();
+    until(&door, |status| problem(status).is_some()).await;
+    door.confirm(false, String::new()).await;
+    until(&door, |status| status.connecting.is_none()).await;
+}
+
+/// Whatever another machine says of where it is, this computer never connects to a program of its own.
+#[tokio::test]
+async fn an_address_that_leads_back_here_isnt_dialed() {
+    let place = Place::new();
+    let mut settings = place.settings();
+    settings.is_this_machine = Arc::new(crate::is_this_machine);
+    let door = Door::open(settings, place.engine.clone()).expect("a door");
+    let _page = door.look();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+    let listener = listener.expect("a port");
+    let port = listener.local_addr().expect("an address").port();
+    let addresses = ["127.0.0.1", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1"];
+    let route = Route {
+        addresses: addresses.map(str::to_owned).to_vec(),
+        port,
+    };
+    let sign = "0123456789abcdef".to_owned();
+    let invite = Invite::new("Workshop".into(), "linux".into(), sign, route);
+    assert!(door.connect(invite.text()).await);
+    let problem = |status: &DoorStatus| status.connecting.as_ref()?.problem.clone();
+    until(&door, |status| problem(status).is_some()).await;
+    // The first one that came is this one.
+    let own = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+    let own = own.expect("a line").local_addr().expect("an address");
+    let accepted = tokio::time::timeout(LONG, listener.accept()).await;
+    assert_eq!(accepted.expect("in time").expect("a line").1, own);
+}
+
+/// One that is in says goodbye for good, and is gone at once: what it said last counts.
+#[tokio::test]
+async fn what_was_said_before_the_end_is_heard() {
+    let place = Place::new();
+    let door = place.door();
+    let phone = Phone::new(DeviceKind::Phone);
+    drop(paired(&door, &phone).await);
+    let mut seat = door.attach().await.expect("a seat");
+    let mut device = DeviceHandshake::new(phone.identity.clone(), "Phone", phone.kind, None, None);
+    seat.hear_line(aere_wire::line(&device.hello())).await;
+    loop {
+        let said = seat.next_line().await.expect("it goes on");
+        let greeting = aere_wire::read::<Greeting>(&said).expect("a greeting");
+        match device.receive(&greeting) {
+            DeviceStep::Send(greeting) => seat.hear_line(aere_wire::line(&greeting)).await,
+            DeviceStep::Welcome { .. } => break,
+            step => panic!("{step:?}"),
+        }
+    }
+    // The answer to the first finds nobody.
+    seat.hear_line(aere_wire::line(&Asked::Ping {})).await;
+    seat.hear_line(aere_wire::line(&Asked::ForgetMe {})).await;
+    drop(seat);
+    until(&door, |status| status.devices.is_empty()).await;
+}
+
+#[tokio::test]
+async fn one_that_the_network_knows_is_offered_connected_and_found_again() {
+    let places = [Place::new(), Place::new()];
+    let (sees, on_network) = watch_channel(Vec::new());
+    let mut settings = places[0].settings();
+    settings.name = "Here".into();
+    let here = Door::open_beside(settings, places[0].engine.clone(), on_network).expect("a door");
+    let there = places[1].named("There");
+    let seen = |invite: &str| {
+        let invite = Invite::read(invite)
+            .expect("an invite")
+            .expect("a good one");
+        Seen {
+            sign: invite.sign,
+            about: Some((invite.name, invite.kind)),
+            route: invite.route,
+        }
+    };
+    let (page, there_page) = (here.look(), there.look());
+    let own = seen(&invite_to(&here).await);
+    let mut other = seen(&invite_to(&there).await);
+    let sign = other.sign.clone();
+    sees.send_replace(vec![own, other.clone()]);
+    let status = until(&here, |status| !status.found.is_empty()).await;
+    let found: Vec<_> = status.found.iter().map(|one| one.sign.clone()).collect();
+    assert_eq!(found, [Some(sign.clone())], "not this machine itself");
+    let code = |status: &DoorStatus| status.connecting.as_ref()?.code.clone();
+    // Whoever turns sharing off doesn't want this one either.
+    assert!(here.connect(sign.clone()).await);
+    until(&here, |status| code(status).is_some()).await;
+    until(&there, |status| status.asking.is_some()).await;
+    here.share(false).await.expect("saved");
+    until(&here, |status| status.connecting.is_none()).await;
+    until(&there, |status| status.asking.is_none()).await;
+
+    assert!(here.connect(sign).await);
+    let shown = until(&here, |status| code(status).is_some()).await;
+    let shown = code(&shown).expect("digits");
+    until(&there, |status| status.asking.is_some()).await;
+    here.confirm(true, shown.clone()).await;
+    // The page isn't needed any more, but the port is: that machine comes here too.
+    let watch = here.watch();
+    drop(page);
+    let status = until(&here, |status| !status.is_looking).await;
+    assert!(status.port.is_some() && status.connecting.is_some());
+    assert_eq!(there.answer(true, shown).await, Ok(true));
+    until(&here, is_on).await;
+    let page = here.look();
+    let status = until(&here, |status| status.is_looking).await;
+    assert!(status.found.is_empty(), "it is connected");
+
+    // Nobody looks, and it is somewhere else when somebody does again. Only the network knows where.
+    drop((page, watch, there_page));
+    until(&here, |status| !status.is_looking).await;
+    there.close().await;
+    until(&here, |status| {
+        machine(status).is_some_and(|one| one.state == DoorMachineState::Away)
+    })
+    .await;
+    // Nobody looks there, so it doesn't come here first.
+    let there = places[1].named("There");
+    let port = until(&there, |status| status.port.is_some()).await.port;
+    other.route.port = port.expect("a port");
+    sees.send_replace(vec![other]);
+    let _watch = here.watch();
+    until(&here, is_on).await;
 }

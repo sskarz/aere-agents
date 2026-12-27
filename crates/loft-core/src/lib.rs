@@ -1982,12 +1982,14 @@ impl Core {
                 ErrorCode::Unsupported,
                 "web access is handled by the daemon",
             )),
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } => {
-                Err(ErrorBody::new(
-                    ErrorCode::Unsupported,
-                    "the door for other machines is handled by the daemon",
-                ))
-            }
+            Request::DoorShare { .. }
+            | Request::DoorAnswer { .. }
+            | Request::DoorRemove { .. }
+            | Request::DoorConnect { .. }
+            | Request::DoorConfirm { .. } => Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "the door for other machines is handled by the daemon",
+            )),
             Request::UiFiles { known } => Ok(Response::UiFiles {
                 files: self.ui_files(known.as_deref(), false)?.map(Box::new),
             }),

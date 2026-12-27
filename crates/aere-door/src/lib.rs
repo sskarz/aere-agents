@@ -9,6 +9,7 @@
 //! | `work`, `chat`, `steps`, `asks`, `agents` | The engine's projects, chats, steps, questions and agents, as a phone shows them |
 //! | `files`, `folders` | What a phone sends, and where a project may be |
 //! | `nearby`, `notices`, `tailscale` | Where this machine is, how devices find it, and which of them are the person's own |
+//! | `reach`, `finder`, `seen` | The other way: the machines that this one opens, and how they are found and connected |
 //!
 //! # Who gets what
 //!
@@ -21,7 +22,8 @@
 //! # When it does nothing
 //!
 //! It listens only while the page for it is open, or once a device was allowed that comes without SSH. It follows the engine only while a
-//! device is here, and ten minutes longer. Otherwise it waits. Only while it listens, it looks once a minute whether this machine is on
+//! device is here, and ten minutes longer. It keeps lines to other machines only while somebody looks at them ([`Door::watch`]). Otherwise
+//! it waits. Only while it listens, it looks once a minute whether this machine is on
 //! another network.
 
 mod agents;
@@ -30,12 +32,15 @@ mod chat;
 mod door;
 mod engine;
 mod files;
+mod finder;
 mod folders;
 mod host;
 mod jobs;
 mod nearby;
 mod net;
 mod notices;
+mod reach;
+mod seen;
 mod steps;
 mod tailscale;
 mod text;
