@@ -33,7 +33,8 @@
 //!
 //! - Close a connection that is silent, or whose greeting isn't done within [`GREETING_TIME`], and keep only so many at once.
 //! - Close a line when it is told to: a [`Step::Refuse`], a [`Next::Leave`]. What comes on it after that is still somebody else's. Only
-//!   where [`DirectLine::peer`] is that device already, [`DirectLine::end_answering`] is enough: the other way goes on.
+//!   where [`DirectLine::peer`] is that device already, [`DirectLine::end_answering`] after a refusal and [`DirectLine::end_use`] after a leave are enough: the
+//!   other way goes on.
 //! - Let no connection from this same machine ask, nor one from a program that a chat's agent started: an agent could bring up a question.
 //! - Give a [`DeviceHandshake`] the host's key wherever it is known, after a [`SetupLink`] too. Over SSH nothing else ties it to the line.
 //! - Before it does what a device asks, look at [`Gate::is_still_allowed`], and at the kind that [`Step::Welcome`] said: a phone may do less.
