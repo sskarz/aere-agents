@@ -1,0 +1,1213 @@
+// Added for Aere Agents.
+//! Every request there is, from each kind of caller, against the list people
+//! read (`docs/who-may.md`). The person's own program, which may make them
+//! all, is in `crates/loftd/tests/who_may.rs`.
+
+use crate::tests::{agent_of, answer_agent, git, new_thread, thread_snapshot, wait_for};
+use crate::{Core, CoreOptions, CoreResult, RemotePolicy};
+use loft_harness::fake::FakeHarness;
+use loft_protocol::{
+    Attachment, Automation, AutomationId, AutomationSpec, DecisionKind, ErrorCode, Event,
+    HarnessId, ItemBody, ModelInfo, PermissionMode, Request, RequestKind, RequestStatus, Response,
+    RuntimeRequest, Schedule, Thread, ThreadId, ThreadStatus,
+};
+use loft_store::Store;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// What `docs/who-may.md` says about a request.
+struct Row {
+    agent: &'static str,
+    elsewhere: &'static str,
+}
+
+/// The rows of the page's tables of requests.
+fn page() -> BTreeMap<&'static str, Row> {
+    let (_, tables) = include_str!("../../../docs/who-may.md")
+        .split_once("\n## Every request\n")
+        .unwrap();
+    let mut rows = BTreeMap::new();
+    for line in tables.lines().filter(|l| l.starts_with("| `")) {
+        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+        let [op, agent, elsewhere, _note] = cells[..] else {
+            panic!("not a row of four: {line}");
+        };
+        let row = Row { agent, elsewhere };
+        assert!(rows.insert(op.trim_matches('`'), row).is_none(), "{line}");
+    }
+    rows
+}
+
+/// One of every request, and some that ask for too much, as JSON with
+/// `$NAMES` where a test puts its own things.
+fn samples(which: &str) -> Vec<Value> {
+    let all: Value =
+        serde_json::from_str(include_str!("../../loft-protocol/testdata/requests.json")).unwrap();
+    all[which].as_array().unwrap().clone()
+}
+
+fn op(sample: &Value) -> &str {
+    sample["op"].as_str().unwrap()
+}
+
+/// `sample` with each `$NAME` in `with` replaced.
+fn request(sample: &Value, with: &[(&str, String)]) -> Request {
+    let mut text = sample.to_string();
+    for (name, value) in with {
+        let quoted = Value::String(value.clone()).to_string();
+        text = text.replace(name, quoted.trim_matches('"'));
+    }
+    assert!(!text.contains('$'), "a name nobody filled in: {text}");
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+/// The page, the samples and the code know the same requests. The code's
+/// own list is the one serde gives for a request it doesn't know.
+#[test]
+fn every_request_is_on_the_page_once() {
+    let unknown = serde_json::from_value::<Request>(json!({ "op": "no_such_request" }))
+        .unwrap_err()
+        .to_string();
+    let (_, known) = unknown.split_once("expected one of ").unwrap();
+    let mut known: Vec<&str> = known.split(", ").map(|n| n.trim_matches('`')).collect();
+    known.sort_unstable();
+    assert!(known.len() > 100, "{unknown}");
+    assert_eq!(page().into_keys().collect::<Vec<_>>(), known);
+    let samples = samples("requests");
+    let mut sampled: Vec<&str> = samples.iter().map(op).collect();
+    sampled.sort_unstable();
+    assert_eq!(sampled, known);
+}
+
+struct Fixture {
+    core: Arc<Core>,
+    dir: tempfile::TempDir,
+    /// The agent's thread, one it started, another of its project, and one
+    /// of another project.
+    me: Thread,
+    child: Thread,
+    sibling: Thread,
+    other: Thread,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let (here, there) = (path("here"), path("there"));
+        // No browser is started for what the requests ask of one.
+        let mut config = loft_config::Config::default();
+        config.browser.executable = Some(
+            path("home")
+                .join("no-such-browser")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let core = Core::new(
+            Store::open(&dir.path().join("db.sqlite")).unwrap(),
+            vec![Arc::new(FakeHarness), Arc::new(Another)],
+            CoreOptions {
+                config,
+                config_file: Some(path("home").join("config.toml")),
+                projects_dir: path("projects"),
+                chats_dir: path("chats"),
+                attachments_dir: path("attachments"),
+                secrets_dir: path("secrets"),
+                worktrees_dir: path("worktrees"),
+                flush_interval: Duration::from_millis(20),
+                ..Default::default()
+            },
+        );
+        let me = new_thread(&core, &here).await;
+        let sibling = new_thread(&core, &here).await;
+        let other = new_thread(&core, &there).await;
+        let Response::Thread { thread: child } = core
+            .handle(Request::SpawnThread {
+                from: me.id.clone(),
+                prompt: "look".into(),
+                title: None,
+                harness: None,
+                model: None,
+                effort: None,
+                permission_mode: Some(PermissionMode::ReadOnly),
+                worktree: false,
+                top_level: false,
+                chat: false,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        Self {
+            core,
+            dir,
+            me,
+            child,
+            sibling,
+            other,
+        }
+    }
+
+    /// `sample` about `thread`, its project and things of that project.
+    async fn about(&self, sample: &Value, thread: &Thread) -> Request {
+        let path = |p: &str| {
+            let path = loft_config::canonicalize(self.dir.path()).unwrap().join(p);
+            path.to_string_lossy().into_owned()
+        };
+        let mut with = vec![
+            ("$THREAD", thread.id.to_string()),
+            ("$PROJECTS", path("projects")),
+            ("$PROJECT", thread.project_id.to_string()),
+            ("$FOLDER", path("here")),
+            ("$OUTSIDE", path("home")),
+        ];
+        let text = sample.to_string();
+        if text.contains("$AUTOMATION") {
+            with.push(("$AUTOMATION", self.automation(thread).await));
+        }
+        if text.contains("$SECRET") {
+            with.push(("$SECRET", self.secret(&path("secrets"))));
+        }
+        request(sample, &with)
+    }
+
+    /// A new automation of the person's, in `thread`'s project.
+    async fn automation(&self, thread: &Thread) -> String {
+        let spec = samples("requests")
+            .into_iter()
+            .find(|s| op(s) == "save_automation")
+            .unwrap();
+        let save = request(&spec, &[("$PROJECT", thread.project_id.to_string())]);
+        self.core.handle(save).await.unwrap();
+        let Response::Json { value } = self.core.handle(Request::ListAutomations).await.unwrap()
+        else {
+            panic!()
+        };
+        let all = value.as_array().unwrap();
+        let newest = all
+            .iter()
+            .filter(|a| a["project_id"] == json!(thread.project_id))
+            .max_by_key(|a| a["created_at_ms"].as_i64())
+            .unwrap();
+        newest["id"].as_str().unwrap().to_owned()
+    }
+
+    /// A file as `request_secret` leaves one.
+    fn secret(&self, dir: &str) -> String {
+        let path = Path::new(dir).join(format!("{}test", crate::secrets::EPHEMERAL_PREFIX));
+        std::fs::write(&path, "x").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    async fn mode(&self, mode: PermissionMode) {
+        self.core
+            .handle(Request::SetPermissionMode {
+                thread_id: self.me.id.clone(),
+                mode: Some(mode),
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Say no to the first thing the agent's thread asks the person.
+    async fn say_no(&self, asked_about: &std::cell::Cell<bool>) {
+        let me = &self.me.id;
+        let asked = loop {
+            let (_, _, _, requests) = thread_snapshot(&self.core, me);
+            let open = requests
+                .into_iter()
+                .find(|r| r.status == RequestStatus::Open);
+            match open {
+                Some(asked) => break asked,
+                None => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        };
+        // Before the answer is sent: what waits for it may go on first.
+        asked_about.set(true);
+        let answer = match asked.kind {
+            RequestKind::Secret => Request::SubmitSecret {
+                thread_id: me.clone(),
+                request_id: asked.id,
+                value: None,
+            },
+            _ => Request::RespondRequest {
+                thread_id: me.clone(),
+                request_id: asked.id,
+                decision: DecisionKind::Deny,
+                reply: None,
+            },
+        };
+        self.core.handle(answer).await.unwrap();
+    }
+
+    /// What comes of an agent's request.
+    async fn agent(&self, req: Request, agent: &crate::AgentPass) -> Got {
+        let what = format!("{req:?}");
+        let asked = std::cell::Cell::new(false);
+        let answer = self.core.handle_agent(req, agent);
+        tokio::pin!(answer);
+        let answer = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                answer = &mut answer => answer,
+                () = self.say_no(&asked) => answer.await,
+            }
+        });
+        match answer.await.unwrap_or_else(|_| panic!("no answer: {what}")) {
+            _ if asked.get() => Got::Asked,
+            Err(e) if e.code == ErrorCode::Forbidden => Got::Refused,
+            // How it is told of what it may not even know is there.
+            Err(e)
+                if e.message.starts_with("no such automation in this")
+                    || e.message.starts_with("thread not found among those") =>
+            {
+                Got::Refused
+            }
+            _ => Got::Through,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Got {
+    Refused,
+    /// The person was asked (and said no).
+    Asked,
+    /// It was looked at as asked (what it names may still not be there).
+    Through,
+}
+
+/// Every request from an agent, about its own thread, one it started,
+/// another of its project and one of another project: it gets what the page
+/// says, whether its thread asks for everything or has full access.
+#[tokio::test]
+async fn every_request_is_answered_as_the_page_says() {
+    let f = Fixture::new().await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let page = page();
+    for mode in [PermissionMode::AskAll, PermissionMode::FullAccess] {
+        f.mode(mode).await;
+        let ask = match mode {
+            PermissionMode::FullAccess => Got::Through,
+            _ => Got::Asked,
+        };
+        for sample in samples("requests") {
+            use Got::{Refused, Through};
+            let op = op(&sample);
+            // Its own, one it started, its project's, another project's.
+            let expected = match page[op].agent {
+                "no" => [Refused; 4],
+                "yes" => [Through; 4],
+                "own" => [Through, Refused, Refused, Refused],
+                "own, asks" => [Got::Asked, Refused, Refused, Refused],
+                "started" => [Refused, Through, Refused, Refused],
+                "project" => [Through, Through, Through, Refused],
+                "project, asks" => [ask, ask, ask, Refused],
+                "asks unless started" => [ask, Through, ask, Refused],
+                word => panic!("{op}: the page doesn't explain `{word}`"),
+            };
+            for (thread, expected) in [&f.me, &f.child, &f.sibling, &f.other]
+                .into_iter()
+                .zip(expected)
+            {
+                let req = f.about(&sample, thread).await;
+                let what = format!("{req:?} ({mode:?})");
+                assert_eq!(f.agent(req, &agent).await, expected, "{what}");
+            }
+        }
+    }
+}
+
+/// The same requests once its session is over: none is answered.
+#[tokio::test]
+async fn a_key_is_good_for_nothing_after_its_session() {
+    let f = Fixture::new().await;
+    let (key, agent) = agent_of(&f.core, &f.me.id);
+    let (next, _) = agent_of(&f.core, &f.me.id);
+    let (old, new) = (key.expose().to_owned(), next.expose().to_owned());
+    assert_ne!(old, new);
+    assert!(f.core.agent_with_key(&old).is_some());
+    let over = agent.over();
+    drop(key);
+    tokio::time::timeout(Duration::from_secs(5), over)
+        .await
+        .expect("its connections are told");
+    assert!(f.core.agent_with_key(&old).is_none());
+    for sample in samples("requests") {
+        let req = f.about(&sample, &f.me).await;
+        let what = format!("{req:?}");
+        assert_eq!(f.agent(req, &agent).await, Got::Refused, "{what}");
+    }
+    // The thread's next session has nothing to do with it.
+    let now = f.core.agent_with_key(&new).unwrap();
+    assert_eq!(now.thread(), &f.me.id);
+    // Nor is a part of a key, or nothing, a key.
+    for not in ["", " ", &new[1..], &new[..new.len() - 1]] {
+        assert!(f.core.agent_with_key(not).is_none(), "{not:?}");
+    }
+}
+
+/// A session that ends while the person is asked: their yes comes too late.
+#[tokio::test]
+async fn a_yes_after_the_session_allows_nothing() {
+    let f = Fixture::new().await;
+    let (key, agent) = agent_of(&f.core, &f.me.id);
+    f.mode(PermissionMode::AskAll).await;
+    let id = f.automation(&f.me).await;
+    let delete = f.core.handle_agent(
+        Request::DeleteAutomation {
+            id: loft_protocol::AutomationId(id.clone()),
+        },
+        &agent,
+    );
+    let (deleted, ()) = tokio::join!(delete, async {
+        crate::tests::wait_for(&f.core, &f.me.id, |t, _| {
+            t.status == loft_protocol::ThreadStatus::WaitingApproval
+        })
+        .await;
+        drop(key);
+        crate::tests::answer_agent(&f.core, &f.me.id, DecisionKind::AllowOnce).await;
+    });
+    assert_eq!(deleted.unwrap_err().code, ErrorCode::Forbidden);
+    let Response::Json { value } = f.core.handle(Request::ListAutomations).await.unwrap() else {
+        panic!()
+    };
+    assert!(value.to_string().contains(&id), "{value}");
+}
+
+/// Every request from a browser on another computer.
+#[tokio::test]
+async fn a_browser_elsewhere_may_do_what_the_page_says() {
+    let f = Fixture::new().await;
+    let page = page();
+    let policy = |allow_terminal, allow_browser| RemotePolicy {
+        allow_terminal,
+        allow_browser,
+    };
+    let everything = policy(true, true);
+    let refused = |r: CoreResult<()>| matches!(r, Err(e) if e.code == ErrorCode::Forbidden);
+    for sample in samples("requests") {
+        let op = op(&sample);
+        let req = f.about(&sample, &f.me).await;
+        let may = |policy: &RemotePolicy| !refused(f.core.check_remote(&req, policy));
+        // With neither switch, only the browser's, only the terminal's.
+        let got = [
+            may(&policy(false, false)),
+            may(&policy(false, true)),
+            may(&policy(true, false)),
+            may(&everything),
+        ];
+        let expected = match page[op].elsewhere {
+            "no" => [false; 4],
+            "yes" | "limits" => [true; 4],
+            "browser" => [false, true, false, true],
+            "terminal" => [false, false, true, true],
+            word => panic!("{op}: the page doesn't explain `{word}`"),
+        };
+        assert_eq!(got, expected, "{req:?}");
+    }
+    // Past the limits, whatever is switched on.
+    let too_far = samples("too_far");
+    for sample in &too_far {
+        let req = f.about(sample, &f.me).await;
+        assert!(refused(f.core.check_remote(&req, &everything)), "{req:?}");
+    }
+    let mut limited: Vec<&str> = page
+        .iter()
+        .filter(|(_, row)| row.elsewhere == "limits")
+        .map(|(op, _)| *op)
+        .collect();
+    // Its limit is in its note: it is a device's app like the others.
+    limited.push("device_app");
+    limited.sort_unstable();
+    let mut tried: Vec<&str> = too_far.iter().map(op).collect();
+    tried.sort_unstable();
+    assert_eq!(tried, limited);
+}
+
+/// Who is asking comes from the key, not from what the request says.
+#[tokio::test]
+async fn an_agent_cannot_ask_as_another_thread() {
+    let f = Fixture::new().await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let from = Some(f.other.id.clone());
+    let thread_id = f.other.id.clone();
+    for req in [
+        Request::ListThreads {
+            query: None,
+            project_id: None,
+            from: from.clone(),
+        },
+        Request::ReadThread {
+            thread_id: thread_id.clone(),
+            detail: Default::default(),
+            from: from.clone(),
+        },
+        Request::ThreadOutcome {
+            thread_id: thread_id.clone(),
+            from: from.clone(),
+        },
+        Request::GetDiff {
+            thread_id,
+            scope: loft_protocol::DiffScope::WorkingTree,
+            from,
+        },
+    ] {
+        let what = format!("{req:?}");
+        assert_eq!(f.agent(req, &agent).await, Got::Refused, "{what}");
+    }
+    // Left out, it isn't the person: the list has what the agent may read.
+    let listed = f
+        .core
+        .handle_agent(
+            Request::ListThreads {
+                query: None,
+                project_id: None,
+                from: None,
+            },
+            &agent,
+        )
+        .await
+        .unwrap();
+    let Response::Json { value } = listed else {
+        panic!("{listed:?}")
+    };
+    let has = |t: &ThreadId| value.to_string().contains(t.as_str());
+    assert!(has(&f.sibling.id) && has(&f.child.id), "{value}");
+    assert!(!has(&f.other.id), "{value}");
+    // Nor by writing to a thread it started: the reference the person would
+    // use to let that one read another is only words.
+    use loft_protocol::thread_ref::{CLOSE, ID, OPEN};
+    let named = format!("Look at\n{OPEN}T{ID}{}{CLOSE}", f.other.id.as_str());
+    f.core
+        .handle_agent(
+            Request::Steer {
+                thread_id: f.child.id.clone(),
+                text: named,
+                attachments: vec![],
+            },
+            &agent,
+        )
+        .await
+        .unwrap();
+    let (_child_key, child) = agent_of(&f.core, &f.child.id);
+    let read = Request::ReadThread {
+        thread_id: f.other.id.clone(),
+        detail: Default::default(),
+        from: None,
+    };
+    assert_eq!(f.agent(read, &child).await, Got::Refused);
+}
+
+/// Chats are all kept in one built-in project, but have nothing to do with
+/// each other.
+#[tokio::test]
+async fn a_chats_agent_cannot_read_other_chats() {
+    let f = Fixture::new().await;
+    let chat = || async {
+        let Response::Thread { thread } = f
+            .core
+            .handle(Request::CreateChat {
+                harness: HarnessId(HarnessId::FAKE.into()),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        thread
+    };
+    let (mine, theirs) = (chat().await, chat().await);
+    assert_eq!(mine.project_id, theirs.project_id);
+    let (_key, agent) = agent_of(&f.core, &mine.id);
+    let read = |thread: &Thread| Request::ReadThread {
+        thread_id: thread.id.clone(),
+        detail: Default::default(),
+        from: None,
+    };
+    assert_eq!(f.agent(read(&mine), &agent).await, Got::Through);
+    assert_eq!(f.agent(read(&theirs), &agent).await, Got::Refused);
+}
+
+/// What an agent asks for when it starts a thread.
+fn spawn(from: &Thread) -> Request {
+    Request::SpawnThread {
+        from: from.id.clone(),
+        prompt: "look".into(),
+        title: None,
+        harness: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        worktree: false,
+        top_level: false,
+        chat: false,
+    }
+}
+
+fn thread_in(answer: CoreResult<Response>) -> Thread {
+    match answer {
+        Ok(Response::Thread { thread } | Response::Forked { thread, .. }) => thread,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn automation_in(answer: CoreResult<Response>) -> Automation {
+    match answer {
+        Ok(Response::Automation { automation }) => automation,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An automation of `thread`'s project. It is off: only what a test asks
+/// for runs.
+fn automation(thread: &Thread, mode: Option<PermissionMode>) -> AutomationSpec {
+    AutomationSpec {
+        name: "Nightly".into(),
+        prompt: "check the build".into(),
+        project_id: thread.project_id.clone(),
+        schedule: Schedule::Interval { minutes: 60 },
+        enabled: false,
+        harness: Some(HarnessId(HarnessId::FAKE.into())),
+        model: None,
+        effort: None,
+        permission_mode: mode,
+        worktree: false,
+        reuse_thread: false,
+    }
+}
+
+fn save(id: Option<&AutomationId>, spec: AutomationSpec) -> Request {
+    Request::SaveAutomation {
+        id: id.cloned(),
+        spec,
+        from: None,
+    }
+}
+
+/// Words with a reference to `thread` as the person's `@` makes one.
+fn naming(thread: &Thread) -> String {
+    use loft_protocol::thread_ref::{CLOSE, ID, OPEN};
+    format!("Look at\n{OPEN}T{ID}{}{CLOSE}", thread.id.as_str())
+}
+
+/// The first message of `thread`.
+fn first_message(core: &Core, thread: &Thread) -> String {
+    let (_, _, items, _) = thread_snapshot(core, &thread.id);
+    items
+        .iter()
+        .find_map(|i| match &i.body {
+            ItemBody::UserMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+impl Fixture {
+    /// Nothing runs in `thread` any more.
+    async fn at_rest(&self, thread: &Thread) {
+        wait_for(&self.core, &thread.id, |t, _| {
+            !matches!(
+                t.status,
+                ThreadStatus::Running | ThreadStatus::WaitingApproval
+            )
+        })
+        .await;
+    }
+
+    /// Ask as the agent, with the person saying yes. Also what they read.
+    async fn with_a_yes(
+        &self,
+        req: Request,
+        agent: &crate::AgentPass,
+    ) -> (CoreResult<Response>, RuntimeRequest) {
+        let me = &agent.thread().clone();
+        tokio::join!(self.core.handle_agent(req, agent), async {
+            answer_agent(&self.core, me, DecisionKind::AllowOnce).await;
+            let (_, _, _, requests) = thread_snapshot(&self.core, me);
+            requests.into_iter().next_back().unwrap()
+        })
+    }
+}
+
+/// For a thread an agent starts, the person is asked about the project's
+/// setup however often they said yes.
+#[tokio::test]
+async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
+    let f = Fixture::new().await;
+    let repo = f.dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+    std::fs::write(
+        repo.join(".agentloft/config.toml"),
+        "[worktree]\nsetup = \"echo > ran.txt\"\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        // Whatever this computer signs its own commits with.
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "setup"],
+    ] {
+        git(&repo, args);
+    }
+    let me = new_thread(&f.core, &repo).await;
+    let (_key, agent) = agent_of(&f.core, &me.id);
+    let ran = |t: &Thread| {
+        let (now, _, _, _) = thread_snapshot(&f.core, &t.id);
+        Path::new(&now.cwd).join("ran.txt").exists()
+    };
+    let allowed = || f.core.setup_approved(&me.project_id, "echo > ran.txt");
+    for decision in [DecisionKind::AllowOnce, DecisionKind::Deny] {
+        let mut req = spawn(&me);
+        if let Request::SpawnThread { worktree, .. } = &mut req {
+            *worktree = true;
+        }
+        let child = thread_in(f.core.handle_agent(req, &agent).await);
+        wait_for(&f.core, &child.id, |t, _| {
+            t.status == ThreadStatus::WaitingApproval
+        })
+        .await;
+        assert!(!ran(&child));
+        let (_, _, _, requests) = thread_snapshot(&f.core, &child.id);
+        f.core
+            .handle(Request::RespondRequest {
+                thread_id: child.id.clone(),
+                request_id: requests[0].id.clone(),
+                decision,
+                reply: None,
+            })
+            .await
+            .unwrap();
+        f.at_rest(&child).await;
+        assert_eq!(ran(&child), decision == DecisionKind::AllowOnce);
+        if decision == DecisionKind::AllowOnce {
+            assert!(!allowed(), "a yes for this thread is for no other");
+            // One the person gave for the project isn't for an agent's.
+            f.core.approve_setup(&me.project_id, "echo > ran.txt");
+            assert!(allowed());
+        }
+    }
+}
+
+/// An automation an agent changed goes on in the thread of its last run only
+/// if that one gives it no more than the agent has.
+#[tokio::test]
+async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
+    let f = Fixture::new().await;
+    f.mode(PermissionMode::AskAll).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    for (had, goes_on) in [
+        (PermissionMode::FullAccess, false),
+        (PermissionMode::AskAll, true),
+    ] {
+        let mut spec = automation(&f.me, Some(had));
+        spec.reuse_thread = true;
+        let made = automation_in(f.core.handle(save(None, spec.clone())).await);
+        let run = || Request::RunAutomation {
+            id: made.id.clone(),
+        };
+        let first = thread_in(f.core.handle(run()).await);
+        f.at_rest(&first).await;
+        spec.prompt = "the agent's own words".into();
+        spec.permission_mode = None;
+        let (saved, _) = f.with_a_yes(save(Some(&made.id), spec), &agent).await;
+        let saved = automation_in(saved);
+        assert_eq!(saved.spec.permission_mode, Some(PermissionMode::AskAll));
+        let next = thread_in(f.core.handle(run()).await);
+        assert_eq!(next.permission_mode, Some(PermissionMode::AskAll));
+        assert_eq!(next.id == first.id, goes_on, "{had:?}");
+        f.at_rest(&next).await;
+        // The person gives that thread more: it is for what they do there.
+        f.core
+            .handle(Request::SetPermissionMode {
+                thread_id: next.id.clone(),
+                mode: Some(PermissionMode::FullAccess),
+            })
+            .await
+            .unwrap();
+        let after = thread_in(f.core.handle(run()).await);
+        assert_ne!(after.id, next.id);
+        assert_eq!(after.permission_mode, Some(PermissionMode::AskAll));
+        f.at_rest(&after).await;
+        // One the person saved last goes on wherever they let it.
+        let spec = saved.spec.clone();
+        automation_in(f.core.handle(save(Some(&made.id), spec)).await);
+        f.core
+            .handle(Request::SetPermissionMode {
+                thread_id: after.id.clone(),
+                mode: Some(PermissionMode::AcceptEdits),
+            })
+            .await
+            .unwrap();
+        let theirs = thread_in(f.core.handle(run()).await);
+        assert_eq!(theirs.id, after.id);
+        f.at_rest(&theirs).await;
+        // What the person reads is what that thread runs with.
+        let (_, asked) = f.with_a_yes(run(), &agent).await;
+        let said = asked.detail["decision_reason"].as_str().unwrap();
+        for part in ["thread of its last run", "fake-model", "accept-edits"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+    }
+}
+
+/// [`FakeHarness`] as another agent.
+struct Another;
+
+impl loft_harness::Harness for Another {
+    fn id(&self) -> HarnessId {
+        HarnessId("another".into())
+    }
+
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        FakeHarness.capabilities()
+    }
+
+    fn open_session(
+        &self,
+        cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        FakeHarness.open_session(cfg)
+    }
+
+    fn list_models(
+        &self,
+        _env: &std::collections::HashMap<String, String>,
+        _binary: Option<std::path::PathBuf>,
+    ) -> anyhow::Result<Vec<ModelInfo>> {
+        Ok(vec![model("asked anew")])
+    }
+}
+
+fn model(id: &str) -> ModelInfo {
+    serde_json::from_value(json!({ "id": id, "display_name": id })).unwrap()
+}
+
+/// What an agent hears of the agents set up here: neither the person's
+/// account nor where the program is, and it has none asked anew.
+#[tokio::test]
+async fn an_agent_hears_little_of_the_agents_set_up() {
+    let f = Fixture::new().await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let another = HarnessId("another".into());
+    let status = json!({
+        "installed": true,
+        "path": "/somewhere/another",
+        "version": "1.0",
+        "auth": { "signed_in": true, "account": "somebody" },
+    });
+    crate::lock(&f.core.harness_status_cache).insert(
+        another.0.clone(),
+        (
+            std::time::Instant::now(),
+            serde_json::from_value(status).unwrap(),
+        ),
+    );
+    let probe = Request::ProbeHarness {
+        harness: another.clone(),
+    };
+    match f.core.handle_agent(probe, &agent).await.unwrap() {
+        Response::HarnessStatus { status } => {
+            assert_eq!(status.version.as_deref(), Some("1.0"));
+            assert_eq!((status.path, status.auth), (None, None));
+        }
+        other => panic!("{other:?}"),
+    }
+    let first_model = async |by_the_person: bool| {
+        let list = Request::ListModels {
+            harness: another.clone(),
+            refresh: true,
+        };
+        let answer = match by_the_person {
+            true => f.core.handle(list).await,
+            false => f.core.handle_agent(list, &agent).await,
+        };
+        match answer.unwrap() {
+            Response::Models { models } => models[0].id.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    crate::lock(&f.core.models).insert(another.0.clone(), vec![model("known")]);
+    crate::lock(&f.core.models_listed).insert(another.0.clone());
+    assert_eq!(first_model(false).await, "known");
+    assert_eq!(first_model(true).await, "asked anew");
+}
+
+/// A thread whose mode is unset is taken to ask. Another agent is told so,
+/// rather than left to what it does by itself.
+#[tokio::test]
+async fn another_agent_is_told_its_mode() {
+    let f = Fixture::new().await;
+    f.at_rest(&f.me).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let unset = f.core.load_thread(&f.me.id).unwrap().permission_mode;
+    assert_eq!(unset, None);
+    let same = thread_in(f.core.handle_agent(spawn(&f.me), &agent).await);
+    assert_eq!(same.permission_mode, None);
+    let mut req = spawn(&f.me);
+    if let Request::SpawnThread { harness, .. } = &mut req {
+        *harness = Some(HarnessId("another".into()));
+    }
+    let other = thread_in(f.core.handle_agent(req, &agent).await);
+    assert_eq!(other.permission_mode, Some(PermissionMode::AskAll));
+}
+
+/// How many threads an agent may have running holds when it starts many at
+/// once, and what it writes has a length.
+#[tokio::test]
+async fn an_agent_starts_so_many_and_writes_so_much() {
+    let f = Fixture::new().await;
+    f.at_rest(&f.child).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let mut starting = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let mut req = spawn(&f.me);
+        if let Request::SpawnThread { prompt, .. } = &mut req {
+            // It is still running when the last one is asked for.
+            *prompt = "approve".into();
+        }
+        let (core, agent) = (f.core.clone(), agent.clone());
+        starting.spawn(async move { core.handle_agent(req, &agent).await.is_ok() });
+    }
+    let started = starting.join_all().await;
+    assert_eq!(started.into_iter().filter(|ok| *ok).count(), 8);
+    // One that is done is as good as a new one when it is written to.
+    let write = |text: &str| Request::Steer {
+        thread_id: f.child.id.clone(),
+        text: text.into(),
+        attachments: Vec::new(),
+    };
+    let more = f.core.handle_agent(write("approve"), &agent).await;
+    assert_eq!(more.unwrap_err().code, ErrorCode::BadRequest);
+    // The person may, and what runs already may be written to.
+    f.core.handle(write("approve")).await.unwrap();
+    wait_for(&f.core, &f.child.id, |t, _| {
+        t.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    f.core.handle_agent(write("go on"), &agent).await.unwrap();
+
+    let (_key, agent) = agent_of(&f.core, &f.sibling.id);
+    let with = |words: &str, name: &str| {
+        let mut req = spawn(&f.sibling);
+        if let Request::SpawnThread { prompt, title, .. } = &mut req {
+            *prompt = words.into();
+            *title = Some(name.into());
+        }
+        f.core.handle_agent(req, &agent)
+    };
+    let long = with(&"x".repeat(300 * 1024), "long").await.unwrap_err();
+    assert_eq!(long.code, ErrorCode::BadRequest);
+    let named = thread_in(with("look", &"one\ntwo ".repeat(1000)).await);
+    assert!(!named.title.contains('\n'));
+    assert_eq!(named.title.chars().count(), 201);
+    let mut req = spawn(&f.sibling);
+    if let Request::SpawnThread { model, .. } = &mut req {
+        *model = Some("m".repeat(1000));
+    }
+    let long = f.core.handle_agent(req, &agent).await.unwrap_err();
+    assert_eq!(long.code, ErrorCode::BadRequest);
+}
+
+/// What an agent writes that arrives as a message names no thread for the
+/// person, by whatever way it goes. What they wrote themselves stays.
+#[tokio::test]
+async fn an_agents_words_name_no_thread() {
+    let f = Fixture::new().await;
+    f.mode(PermissionMode::AskAll).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let named = naming(&f.other);
+    let names = |text: &str| loft_protocol::thread_ref::ids(text).count() > 0;
+    assert!(names(&named));
+    let mut req = spawn(&f.me);
+    if let Request::SpawnThread { prompt, .. } = &mut req {
+        *prompt = named.clone();
+    }
+    let child = thread_in(f.core.handle_agent(req, &agent).await);
+    assert!(!names(&first_message(&f.core, &child)));
+
+    let mut spec = automation(&f.me, Some(PermissionMode::AskAll));
+    spec.prompt = named.clone();
+    let (made, _) = f.with_a_yes(save(None, spec.clone()), &agent).await;
+    assert!(!names(&automation_in(made).spec.prompt));
+    // One of the person's, of which the agent changes something else.
+    let theirs = automation_in(f.core.handle(save(None, spec.clone())).await);
+    spec.schedule = Schedule::Interval { minutes: 30 };
+    let (changed, _) = f
+        .with_a_yes(save(Some(&theirs.id), spec.clone()), &agent)
+        .await;
+    assert_eq!(automation_in(changed).spec.prompt, spec.prompt);
+    spec.prompt.push('!');
+    let (changed, _) = f.with_a_yes(save(Some(&theirs.id), spec), &agent).await;
+    assert!(!names(&automation_in(changed).spec.prompt));
+    // What it suggests the person say next is theirs once they send it.
+    f.at_rest(&f.sibling).await;
+    let line = named.lines().last().unwrap();
+    f.core
+        .handle(Request::Steer {
+            thread_id: f.sibling.id.clone(),
+            text: format!("suggest:{line}"),
+            attachments: Vec::new(),
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &f.sibling.id, |t, _| t.suggestion.is_some()).await;
+    let suggested = f.core.load_thread(&f.sibling.id).unwrap().suggestion;
+    let suggested = suggested.unwrap();
+    assert!(
+        suggested.contains(line) && !names(&suggested),
+        "{suggested}"
+    );
+    // Nor does it have the daemon read a file for it.
+    let attach = Request::Steer {
+        thread_id: f.child.id.clone(),
+        text: "look".into(),
+        attachments: vec![Attachment {
+            name: "a.txt".into(),
+            mime: "text/plain".into(),
+            data: Default::default(),
+            path: Some("/etc/hosts".into()),
+        }],
+    };
+    assert_eq!(f.agent(attach, &agent).await, Got::Refused);
+}
+
+/// An automation whose agent isn't set up any more can still go, and an
+/// agent in full access leaves the person's mode as it is.
+#[tokio::test]
+async fn an_automation_of_an_agent_that_is_gone_can_be_deleted() {
+    let f = Fixture::new().await;
+    f.mode(PermissionMode::AskAll).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let made = automation_in(f.core.handle(save(None, automation(&f.me, None))).await);
+    let mut gone = made.clone();
+    gone.spec.harness = Some(HarnessId("gone".into()));
+    f.core
+        .commit(vec![Event::AutomationUpdated { automation: gone }])
+        .unwrap();
+    let delete = Request::DeleteAutomation { id: made.id };
+    let (deleted, asked) = f.with_a_yes(delete, &agent).await;
+    deleted.unwrap();
+    assert!(asked.detail.to_string().contains("with gone"), "{asked:?}");
+
+    f.mode(PermissionMode::FullAccess).await;
+    let mut spec = automation(&f.me, None);
+    let made = automation_in(f.core.handle(save(None, spec.clone())).await);
+    spec.prompt.push('!');
+    let saved = f.core.handle_agent(save(Some(&made.id), spec), &agent);
+    let saved = automation_in(saved.await);
+    assert_eq!(saved.spec.permission_mode, None);
+}
+
+/// The person reads what they say yes to: all of what decides how much it
+/// may do, on lines of its own, and how much of the prompt isn't shown.
+#[tokio::test]
+async fn the_person_is_told_what_an_automation_does() {
+    let f = Fixture::new().await;
+    f.mode(PermissionMode::AcceptEdits).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let mut spec = automation(&f.me, Some(PermissionMode::AcceptEdits));
+    spec.name = format!("Harmless”\n\n{}", "x".repeat(500));
+    spec.prompt = format!("\u{202e}\u{e0041}\u{200b}{}", "p".repeat(4997));
+    spec.model = Some("some-model".into());
+    spec.effort = Some("some-effort".into());
+    spec.worktree = true;
+    spec.enabled = true;
+    let (_, asked) = f.with_a_yes(save(None, spec), &agent).await;
+    assert!(!asked.title.contains('\n'));
+    assert!(asked.title.chars().count() < 150, "{}", asked.title);
+    let said = asked.detail["decision_reason"].as_str().unwrap();
+    for part in [
+        "Every",
+        "in a new thread",
+        "fake",
+        "some-model",
+        "some-effort",
+        "accept-edits",
+        "worktree",
+        "5000",
+        "ppp",
+    ] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert!(!said.contains(crate::agent_limits::unseen), "{said:?}");
+}
+
+/// An automation that changed while the person looked at it isn't the one
+/// they said yes to.
+#[tokio::test]
+async fn a_yes_is_for_the_automation_that_was_shown() {
+    let f = Fixture::new().await;
+    f.mode(PermissionMode::AskAll).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let mut spec = automation(&f.me, Some(PermissionMode::AskAll));
+    let made = automation_in(f.core.handle(save(None, spec.clone())).await);
+    let id = made.id.clone();
+    for req in [
+        Request::RunAutomation { id: id.clone() },
+        Request::DeleteAutomation { id: id.clone() },
+        save(Some(&id), automation(&f.me, Some(PermissionMode::AskAll))),
+    ] {
+        spec.prompt.push('!');
+        let what = format!("{req:?}");
+        let (got, ()) = tokio::join!(f.core.handle_agent(req, &agent), async {
+            wait_for(&f.core, &f.me.id, |t, _| {
+                t.status == ThreadStatus::WaitingApproval
+            })
+            .await;
+            f.core.handle(save(Some(&id), spec.clone())).await.unwrap();
+            answer_agent(&f.core, &f.me.id, DecisionKind::AllowOnce).await;
+        });
+        assert_eq!(got.unwrap_err().code, ErrorCode::Conflict, "{what}");
+        let kept = f.core.with_store(|s| s.automation(&id)).unwrap().unwrap();
+        assert_eq!(kept.spec.prompt, spec.prompt, "{what}");
+    }
+}
+
+/// It knows its project's automations and those it made, and changes no
+/// other, whatever project it says that one is in.
+#[tokio::test]
+async fn an_agent_knows_only_its_own_projects_automations() {
+    let f = Fixture::new().await;
+    f.mode(PermissionMode::FullAccess).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let ours = automation_in(
+        f.core
+            .handle(save(None, automation(&f.sibling, None)))
+            .await,
+    );
+    let theirs = automation_in(f.core.handle(save(None, automation(&f.other, None))).await);
+    // One it made, that the person has since moved to another project.
+    let own = save(None, automation(&f.me, None));
+    let own = automation_in(f.core.handle_agent(own, &agent).await);
+    f.core
+        .handle(save(Some(&own.id), automation(&f.other, None)))
+        .await
+        .unwrap();
+    let listed = f.core.handle_agent(Request::ListAutomations, &agent).await;
+    let Ok(Response::Json { value }) = listed else {
+        panic!("{listed:?}")
+    };
+    let has = |a: &Automation| value.to_string().contains(&a.id.0);
+    assert!(has(&ours) && has(&own) && !has(&theirs), "{value}");
+    let taken = save(Some(&theirs.id), automation(&f.me, None));
+    assert_eq!(f.agent(taken, &agent).await, Got::Refused);
+    let there = save(None, automation(&f.other, None));
+    assert_eq!(f.agent(there, &agent).await, Got::Refused);
+}
+
+/// A thread the person made from the agent's is theirs, not one it started.
+#[tokio::test]
+async fn a_persons_fork_is_not_the_agents() {
+    let f = Fixture::new().await;
+    f.mode(PermissionMode::AskAll).await;
+    f.at_rest(&f.me).await;
+    let fork = thread_in(
+        f.core
+            .handle(Request::ForkThread {
+                thread_id: f.me.id.clone(),
+                harness: None,
+                share_workspace: true,
+                at_turn: None,
+            })
+            .await,
+    );
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let steer = Request::Steer {
+        thread_id: fork.id.clone(),
+        text: "go on".into(),
+        attachments: vec![],
+    };
+    assert_eq!(f.agent(steer, &agent).await, Got::Refused);
+    let stop = Request::Interrupt { thread_id: fork.id };
+    assert_eq!(f.agent(stop, &agent).await, Got::Asked);
+}
+
+/// Chats are in one folder, but the pages an agent opens there are its own
+/// chat's.
+#[tokio::test]
+async fn a_chats_pages_open_only_its_own_files() {
+    let f = Fixture::new().await;
+    let chat = Request::CreateChat {
+        harness: HarnessId(HarnessId::FAKE.into()),
+    };
+    let chat = thread_in(f.core.handle(chat).await);
+    let roots = |t: &Thread| f.core.drive_options(Some(t)).file_roots;
+    assert_eq!(roots(&chat), [Path::new(&chat.cwd)]);
+    // In a project: the project's.
+    let project = f.core.with_store(|s| s.project(&f.me.project_id));
+    let folder = project.unwrap().unwrap().root_path;
+    assert!(roots(&f.me).contains(&folder.into()));
+}
+
+/// The person's phone is asked about once in a session, a simulator never.
+#[tokio::test]
+async fn a_phone_is_asked_about_once() {
+    use crate::devices::fake::FakeBackend;
+    use loft_protocol::DevicePlatform;
+    let dir = tempfile::tempdir().unwrap();
+    let phone = Arc::new(FakeBackend::phone("FAKE-USB", false));
+    let simulator = Arc::new(FakeBackend::new(DevicePlatform::Ios, Duration::ZERO));
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            config_file: Some(dir.path().join("config.toml")),
+            flush_interval: Duration::from_millis(20),
+            device_backends: vec![phone.clone(), simulator.clone()],
+            ..Default::default()
+        },
+    );
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let me = new_thread(&core, &work).await;
+    let (_key, agent) = agent_of(&core, &me.id);
+    let settings = |id| Request::DeviceSettings { id };
+    let quick = |id| {
+        let answer = core.handle_agent(settings(id), &agent);
+        async { tokio::time::timeout(Duration::from_secs(30), answer).await }
+    };
+    quick(simulator.id()).await.expect("asked").unwrap();
+    let say = |decision| answer_agent(&core, &me.id, decision);
+    // Two at once: one question, a no as much as a yes.
+    let (one, two, ()) = tokio::join!(
+        quick(phone.id()),
+        quick(phone.id()),
+        say(DecisionKind::Deny)
+    );
+    for no in [one, two] {
+        let no = no.expect("asked twice").unwrap_err();
+        assert_eq!(no.code, ErrorCode::Forbidden);
+    }
+    let (one, two, ()) = tokio::join!(
+        quick(phone.id()),
+        quick(phone.id()),
+        say(DecisionKind::AllowOnce)
+    );
+    one.unwrap().unwrap();
+    two.expect("asked twice").unwrap();
+    quick(phone.id()).await.expect("asked again").unwrap();
+    let (_, _, _, requests) = thread_snapshot(&core, &me.id);
+    assert_eq!(requests.len(), 2);
+    // Another session is asked about anew, whatever it wants of the phone.
+    let (_next, agent) = agent_of(&core, &me.id);
+    let mut wanted = 0;
+    for mut sample in samples("requests") {
+        if sample.get("id") != Some(&json!("ios:none")) {
+            continue;
+        }
+        wanted += 1;
+        sample["id"] = json!(phone.id());
+        let req = request(&sample, &[("$THREAD", me.id.to_string())]);
+        let (no, ()) = tokio::join!(core.handle_agent(req, &agent), say(DecisionKind::Deny));
+        assert_eq!(no.unwrap_err().code, ErrorCode::Forbidden, "{sample}");
+    }
+    assert_eq!(wanted, 7);
+}

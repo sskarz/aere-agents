@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Live test against the installed `codex` CLI (app-server). Uses real
 //! tokens, so it is ignored by default:
 //!
@@ -102,7 +103,7 @@ async fn live_codex_turn_approval_mcp_resume() {
     std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
 
     let d = daemon(&paths).await;
-    let (client, mut rx) = Client::connect(&paths.socket_file(), ClientKind::Test, "live")
+    let (client, mut rx) = Client::connect(&paths, ClientKind::Test, "live")
         .await
         .unwrap();
     let Response::Project { project } = client
@@ -171,7 +172,7 @@ async fn live_codex_turn_approval_mcp_resume() {
     drop(rx);
     d.shutdown().await;
     let d = daemon(&paths).await;
-    let (client, mut rx) = Client::connect(&paths.socket_file(), ClientKind::Test, "live")
+    let (client, mut rx) = Client::connect(&paths, ClientKind::Test, "live")
         .await
         .unwrap();
     client.subscribe(Topic::Thread(thread_id));

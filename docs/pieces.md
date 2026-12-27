@@ -15,7 +15,7 @@ Each is a library with plain types: no window, no socket, no clock of its own (t
 How a phone or another machine is known, and the encrypted line to it.
 
 - **Spec:** `Aere AgentKit/Remote/RemoteHandshake`, `RemoteSecureLine`, `RemoteKeyStore`, `RemoteDirect`, `RemoteDirectLine`, `RemoteSetup`; `Aere Browser/Agents/Remote/Direct/RemotePairing`; `docs/features/your-machines.md`; `RemoteSecureLineUnitTests`.
-- **Does:** the greeting (`aere-wire` has its messages), six digits both sides show, the line's two channels, the links in `recorded/links.jsonl`, keys kept in a file only the person can read (its folder too, on Windows by its access list), counting tries against guessing.
+- **Does:** the greeting (`aere-wire` has its messages), six digits both sides show, the line's two channels, the links in `recorded/links.jsonl`, keys kept in a file only the person can read (its folder too, on Windows by its access list), counting tries against guessing. Also who may come in (`Gate`): the list of allowed devices, the question to the person as it stands, and connecting two machines both ways.
 - **Not:** opening ports, finding machines, asking the person. It takes bytes and gives bytes.
 - **Use** RustCrypto or `ring` for every primitive. None of our own. Keys are wiped from memory and have no `Debug`.
 - **Done when** lines and signatures made by the Swift code open here and the other way round (record them with `tools/record-lines`), and a wrong key, a changed byte, a repeated, dropped or moved frame, someone in between and an endless frame are each refused in a test.
@@ -58,7 +58,7 @@ The names, inputs and words of the tools Aere gives an agent.
 - **Spec:** `Agents/Projects/ProjectMCPTools` (+ `OtherProjects`), `ProjectSkill`, `Agents/Artifacts/ArtifactMCPTools`, `ArtifactSkill`, `Agents/Projects/Memory/ProjectMemoryTool`, `Agents/Pane/Earlier/EarlierChatTool`; `docs/features/context-budget.md`; the recorded lists in `tools/context-budget/fixtures`; `ArtifactToolsUnitTests`, `ContextBudgetUnitTests`.
 - **Does:** the list for a coordinator, a thread and a chat outside projects; a call read into a typed Rust value with every limit checked, or a refusal in words an agent can act on; the words of each answer; the skill's text. Not the browser tools (agentloft has its own).
 - **Not:** doing what was asked. That is the engine's.
-- **Look at** `crates/loftd/src/mcp.rs` for agentloft's own tools (`spawn_thread`, `wait_for_threads` and more). Where one does the same as ours, write into this page which of the two should stay and why.
+- **Look at** `crates/loftd/src/mcp.rs` for agentloft's own tools (`spawn_thread`, `wait_for_threads` and more). Which of the two stays where one does the same as ours, and why: [`agent-tools.md`](agent-tools.md).
 - **Done when** the lists are the same bytes as the recorded ones, the same bytes on every run, within the token limits, and a random or hostile input never gets further than a refusal.
 
 ## Start when the base is on main ([pull request 1](https://github.com/sskarz/aere-agents/pull/1))
@@ -75,9 +75,13 @@ The findings themselves are in the project's files, not here.
 
 Each agent's connection has a key of its own for its session (handed over without showing in arguments, logs or saved files), with a role that reaches its own thread and what its project allows. The app proves itself with a key only the person can read. Every request the daemon knows is listed with who may make it, and a new one is refused until it is listed. **Done when** a test goes through all requests for each role, and an agent can neither answer its own approval, change settings, nor read another project. Say plainly in the docs what this can't stop: a program that runs as the person, outside any sandbox, can read the person's files.
 
+**Done.** Every request, who may make it, and what this can't stop: [`who-may.md`](who-may.md).
+
 ### 8. No website, no tunnel, no calls home: `cloud/`, `loftd/src/web/`, `loft-config`, `loft-web`
 
 Take out the author's website, the account, the tunnel and everything that contacts them; the look for agentloft's newest release (`loft-core/src/lib.rs`, `check_app_update`); the prices fetched at start from models.dev only when they are shown, and not at all when the person turned them off. Keep what serves a browser on this machine, off by default. **Done when** a test starts the engine, runs a chat with the stand-in agent and shows that nothing tried to reach the network.
+
+**Done.** What the engine can still reach, and what makes it do so: [`network.md`](network.md).
 
 ### 9. The browser tools ask first: `loft-core/src/browser.rs`, `thread.rs`, `crates/loft-browser`
 
@@ -99,7 +103,7 @@ After 2 to 5 and 7. A project has a coordinator that stays, is woken by its thre
 
 ### 13. The door for the iPhone and other machines: `crates/aere-door`
 
-After 1 and 7. Speaks today's language (`aere-wire`) over the secure line and over SSH, and turns it into the engine's own requests. A phone may do what `aere-wire` lets it. **Done when** the recorded lines of today's iPhone app are answered as the Mac answers them, and a device nobody allowed gets nothing.
+After 1 and 7. Speaks today's language (`aere-wire`) over the secure line and over SSH, and turns it into the engine's own requests. It has the sockets and the clock for `aere-secure`, whose first page says what whoever uses it has to do, and finds the other machines (Bonjour, Tailscale). A phone may do what `aere-wire` lets it. **Done when** the recorded lines of today's iPhone app are answered as the Mac answers them, and a device nobody allowed gets nothing.
 
 ### Then the app and the way to people
 

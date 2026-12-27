@@ -1,3 +1,4 @@
+<!-- Changed for Aere Agents. -->
 # ADR-0016: Agentloft in a browser: the same UI as wasm, over a secured listener in the daemon
 
 - **Status:** Accepted. Merged to main on 2026-11-10; the decisions marked "to review" are still the product owner's to revisit.
@@ -8,7 +9,7 @@
 Agentloft's core is a daemon ([ADR-0001](0001-daemon-from-m0.md)) and the GPUI app is one of its clients. We want Agentloft usable from a web browser:
 
 - on the same machine first;
-- later from another machine or a phone ([ADR-0019](0019-website-and-cloudflare-tunnel.md)).
+- later from another machine or a phone (agentloft's way, [ADR-0019](0019-website-and-cloudflare-tunnel.md), is taken out of Aere Agents).
 
 Two constraints shape everything:
 
@@ -64,7 +65,7 @@ Two constraints shape everything:
 ### 2. Transport: an HTTP + WebSocket listener in `agentloftd`
 
 - `agentloftd` gets a listener (hyper 1, tokio-tungstenite, rustls) that serves the bundle and carries the **same `ClientMsg` / `ServerMsg` JSON** as the Unix socket: one message per WebSocket text message.
-- The connection loop (`loftd/src/conn.rs`) is shared by both transports. It knows who is on the other end: `Peer::Local` (the Unix socket) or `Peer::Remote` (a browser session).
+- The connection loop (`loftd/src/conn.rs`) is shared by both transports. It knows who is on the other end: `Peer::App` or `Peer::Agent` (the Unix socket, by the key shown first: `docs/who-may.md`) or `Peer::Remote` (a browser session).
 - **Off by default.** `[web]` in `config.toml`:
 
 ```toml
@@ -92,7 +93,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 
 **Authentication**
 
-- **Pairing token:** 256 random bits from the OS, in `<home>/web/token` (file 0600, folder 0700). Compared in constant time (SHA-256 of both sides, then `subtle`). Rotatable; rotating signs every browser out.
+- **Pairing token:** 256 random bits from the OS, new each time the engine starts and kept in no file. On Linux, *Open in browser* puts the link in a file of the person's for 20 seconds, as a command line would show it to every account. Browsers that have paired stay signed in. Compared in constant time (SHA-256 of both sides, then `subtle`). Rotatable; rotating signs every browser out.
 - **Pairing:** the desktop app shows a link, `http://127.0.0.1:4780/#token=…`. The token is in the URL **fragment**, which browsers never send to a server, so it stays out of request logs and `Referer`. The page reads it, removes it from the address bar, and POSTs it once to `/api/pair`.
 - **Session:** the reply sets a cookie holding another 256-bit secret: `HttpOnly`, `SameSite=Strict`, `Path=/`, and over HTTPS `Secure` with the `__Host-` prefix. Page scripts never see it. Only its SHA-256 is kept, in memory and in `<home>/web/sessions.json` (0600), so that file signs nobody in.
 - Sessions expire (`session_days`, default 30), can be revoked one at a time or all at once, and a revoked session's WebSockets are closed at once (close code 4401, which sends the page back to pairing).
@@ -136,7 +137,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 **Out of scope, stated plainly**
 
 - **A browser session is as powerful as a shell.** It can ask an agent to run commands and approve them, and on a local-only listener it gets a terminal outright. `RemotePolicy` is hygiene: it stops a stolen session from making itself permanent (new binary paths, web settings) or wider (arbitrary files; a terminal, once the listener is reachable from elsewhere). It is not a sandbox.
-- A process already running as the user. It can read the token file and the Unix socket.
+- A process already running as the user. It can read the app's key to the Unix socket (`docs/who-may.md`).
 - A pairing link the user gives away. Treat it like a password; "New link" replaces it.
 - Cookies are not port-scoped: another server on `localhost` receives ours. It cannot use it from a browser (the `Origin` check), and a remote attacker cannot reach a loopback listener at all. Over HTTPS the `__Host-` cookie is tied to the host.
 
@@ -144,7 +145,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 
 Nothing here needs redesign to be reached from another machine or a phone:
 
-- **Behind a tunnel or reverse proxy** (Cloudflare Tunnel does this itself, [ADR-0019](0019-website-and-cloudflare-tunnel.md)): keep `bind = 127.0.0.1` and add the public name to `allowed_hosts`. The proxy ends TLS; we see the browser's `https://` origin and set `Secure`, `__Host-` cookies.
+- **Behind a tunnel or reverse proxy** of the person's own: keep `bind = 127.0.0.1` and add the public name to `allowed_hosts`. The proxy ends TLS; we see the browser's `https://` origin and set `Secure`, `__Host-` cookies.
 - **Directly:** set `bind` and a certificate.
 - **A native remote client** (the desktop app connecting to another machine) pairs for a bearer session (`POST /api/pair {"bearer": true}`) and sends it in `Authorization`. No `Origin` is needed, because nothing sends a bearer token automatically.
 - ADR-0014's second factor (a per-device ed25519 key, approved on the host) can replace the bearer token without touching the transport, the policy or the UI.
@@ -173,7 +174,7 @@ Nothing here needs redesign to be reached from another machine or a phone:
 
 1. **`RUSTC_BOOTSTRAP=wasm_thread`** for the wasm build (one crate, pinned compiler) versus a patched `gpui-kit`.
 2. **Port 4780** as the default.
-3. **A long-lived pairing token** (as asked for) rather than one-time codes. One-time codes would be safer against a leaked link.
+3. **A pairing token for many browsers**, new with each start of the engine, rather than one-time codes. One-time codes would be safer against a leaked link.
 4. **Rotating the link signs everyone out.**
 5. **The browser allow-list**, especially: projects only where projects are kept; settings a browser may change.
 6. **Shortcut defaults in the browser:** new thread Ctrl+Alt+N, new pane Ctrl+Alt+T, settings Ctrl+Alt+, (the browser keeps ⌘N, ⌘T and ⌘,).
@@ -192,7 +193,7 @@ Nothing here needs redesign to be reached from another machine or a phone:
 
 ## References
 
-- [ADR-0014](0014-remote-access-tailscale.md): remote access over SSH (its Tailscale part was dropped); [ADR-0019](0019-website-and-cloudflare-tunnel.md): the website and Cloudflare Tunnel
+- [ADR-0014](0014-remote-access-tailscale.md): remote access over SSH (its Tailscale part was dropped); [ADR-0019](0019-website-and-cloudflare-tunnel.md): the website and Cloudflare Tunnel (taken out of Aere Agents)
 - `crates/loftd/src/web/`, `crates/loft-core/src/remote.rs`, `crates/loft-ui/src/host.rs`, `crates/loft-web/`
 - `crates/loftd/tests/web.rs`
 - Zed's `gpui_web` (Apache-2.0), via `gpui-pre-web`

@@ -437,6 +437,15 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
             "{key}.args={}",
             serde_json::to_string(&server.args).unwrap_or_default()
         ));
+        // Codex starts servers with a few variables of its own choosing,
+        // and those named here.
+        if !server.env.is_empty() {
+            args.push("-c".into());
+            args.push(format!(
+                "{key}.env_vars={}",
+                serde_json::to_string(&server.env).unwrap_or_default()
+            ));
+        }
         // Some calls wait on the person (an approval, a handoff) or on
         // other threads for minutes; Codex gives up on a tool after 60 s.
         args.push("-c".into());
@@ -473,13 +482,14 @@ mod tests {
             new_session_id: None,
             fork_from: None,
             fork_at: None,
-            env: Arc::new(HashMap::new()),
+            env: Arc::new(HashMap::from([("OUR_PASS".into(), "worth-hiding".into())])),
             binary: None,
             extra_args: vec![],
             mcp_servers: vec![loft_harness::McpServer {
                 name: "agentloft".into(),
                 command: "/Apps/Agent loft/agentloftd".into(),
                 args: vec!["mcp".into(), "--thread".into(), "T".into()],
+                env: vec!["OUR_PASS".into()],
             }],
             allowed_tools: vec![],
         };
@@ -489,6 +499,9 @@ mod tests {
             &r#"mcp_servers.agentloft.command="/Apps/Agent loft/agentloftd""#.to_owned()
         ));
         assert!(args.contains(&r#"mcp_servers.agentloft.args=["mcp","--thread","T"]"#.to_owned()));
+        assert!(args.contains(&r#"mcp_servers.agentloft.env_vars=["OUR_PASS"]"#.to_owned()));
+        // By name: anyone on the computer can read a program's arguments.
+        assert!(!args.iter().any(|a| a.contains("worth-hiding")), "{args:?}");
         assert!(args.contains(&"mcp_servers.agentloft.tool_timeout_sec=3600".to_owned()));
     }
 

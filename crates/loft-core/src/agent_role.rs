@@ -1,0 +1,697 @@
+// Added for Aere Agents.
+//! What an agent may ask the daemon for (`docs/who-may.md`).
+//!
+//! Every agent session gets a key of its own ([`SessionKey`]). A connection
+//! that shows it is that thread's agent and nobody else, whatever it says
+//! about itself, until the session ends. [`Core::handle_agent`] goes through
+//! every request there is: its thread, the threads and automations of its
+//! project, and a few plain questions are open to it, the rest is refused.
+//! There is no catch-all on purpose: a new request doesn't build until
+//! somebody has said here whether an agent may make it.
+//!
+//! What an agent may then do with a request it is allowed, given its
+//! thread's permission mode, is in `agent_limits`.
+
+use crate::agent_limits::{label as mode_label, one_line, shorten};
+use crate::{Core, CoreResult};
+use loft_protocol::{
+    Automation, AutomationId, AutomationSpec, DeviceId, ErrorBody, ErrorCode, ForkKind,
+    PermissionMode, Request, Response, Schedule, SecretString, Thread, ThreadId, thread_ref,
+};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+use subtle::ConstantTimeEq as _;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+/// Requests one agent's programs may have running at once, all together.
+const MAX_IN_FLIGHT: usize = 64;
+/// The longest prompt or message an agent may write to another, in bytes.
+const MAX_PROMPT: usize = 256 * 1024;
+/// The longest name of an automation of an agent's, in characters: the
+/// person reads it whole on the card that asks them.
+const MAX_NAME: usize = 80;
+/// How much of an automation's prompt that card shows, in characters.
+const PROMPT_SHOWN: usize = 2000;
+
+/// Who holds an agent's key: that agent, while its session lasts.
+#[derive(Debug, Clone)]
+pub struct AgentPass {
+    thread: ThreadId,
+    /// Its sender is the session's [`SessionKey`].
+    session: watch::Receiver<()>,
+    in_flight: Arc<Semaphore>,
+    /// Held while a thread is started, so that how many run is counted
+    /// before the next one.
+    starting: Arc<tokio::sync::Mutex<()>>,
+    /// What the person said about their phones, held while they are asked.
+    phones: Arc<tokio::sync::Mutex<Phones>>,
+}
+
+/// The person's phones an agent asked to use.
+#[derive(Debug, Default)]
+struct Phones {
+    allowed: HashSet<DeviceId>,
+    /// When they last said no.
+    refused: HashMap<DeviceId, Instant>,
+}
+
+impl AgentPass {
+    /// The thread this agent works for.
+    pub fn thread(&self) -> &ThreadId {
+        &self.thread
+    }
+
+    /// Whether its session has ended: the key opens nothing any more.
+    pub fn is_over(&self) -> bool {
+        self.session.has_changed().is_err()
+    }
+
+    /// Resolves when its session ends.
+    pub async fn over(&self) {
+        let mut session = self.session.clone();
+        while session.changed().await.is_ok() {}
+    }
+
+    /// A place for one more request, if there is one.
+    pub fn slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.in_flight.clone().try_acquire_owned().ok()
+    }
+}
+
+/// The keys of the sessions that run now. In memory only.
+#[derive(Default, Clone)]
+pub(crate) struct AgentKeys(Arc<Mutex<Vec<(SecretString, AgentPass)>>>);
+
+impl AgentKeys {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(SecretString, AgentPass)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A new key for a session of `thread` that is about to start.
+    pub(crate) fn issue(&self, thread: &ThreadId) -> SessionKey {
+        // Two random (v4) ids: 244 bits from the system.
+        let id = || uuid::Uuid::new_v4().simple().to_string();
+        let key = SecretString::new(id() + &id());
+        let (held, session) = watch::channel(());
+        let pass = AgentPass {
+            thread: thread.clone(),
+            session,
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            starting: Arc::default(),
+            phones: Arc::default(),
+        };
+        self.lock().push((key.clone(), pass));
+        SessionKey {
+            key,
+            held: Some(held),
+            keys: self.clone(),
+        }
+    }
+
+    pub(crate) fn whose(&self, key: &str) -> Option<AgentPass> {
+        self.lock()
+            .iter()
+            .find(|(live, _)| live.expose().as_bytes().ct_eq(key.as_bytes()).into())
+            .map(|(_, pass)| pass.clone())
+    }
+}
+
+/// A running session's key. Dropping it ends what the key opens, and the
+/// connections made with it.
+pub(crate) struct SessionKey {
+    key: SecretString,
+    held: Option<watch::Sender<()>>,
+    keys: AgentKeys,
+}
+
+impl SessionKey {
+    pub(crate) fn expose(&self) -> &str {
+        self.key.expose()
+    }
+}
+
+impl Drop for SessionKey {
+    fn drop(&mut self) {
+        self.held = None;
+        self.keys.lock().retain(|(_, pass)| !pass.is_over());
+    }
+}
+
+fn not_an_agents(what: &str) -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Forbidden,
+        format!("{what} is the person's to do, not an agent's. Ask them if it is needed."),
+    )
+}
+
+fn over() -> ErrorBody {
+    ErrorBody::new(ErrorCode::Forbidden, "this agent's session has ended")
+}
+
+/// Only its own thread.
+fn own(me: &ThreadId, thread: &ThreadId) -> CoreResult<()> {
+    if thread == me {
+        Ok(())
+    } else {
+        Err(ErrorBody::new(
+            ErrorCode::Forbidden,
+            "an agent does this for its own thread only",
+        ))
+    }
+}
+
+/// The same where the thread may be left out: then it is its own.
+fn as_own(me: &ThreadId, thread: &mut Option<ThreadId>) -> CoreResult<()> {
+    if let Some(thread) = thread {
+        own(me, thread)?;
+    }
+    *thread = Some(me.clone());
+    Ok(())
+}
+
+/// Names of things from an agent's request, no longer than such names are:
+/// they are kept, and in every list of threads.
+fn short(names: [&Option<String>; 2]) -> CoreResult<()> {
+    if names.into_iter().flatten().any(|name| name.len() > 200) {
+        return Err(ErrorBody::new(
+            ErrorCode::BadRequest,
+            "no model or effort has so long a name",
+        ));
+    }
+    Ok(())
+}
+
+/// What an agent writes that arrives as a message: it can't mention a thread
+/// for the person.
+fn written_by_an_agent(text: &mut String) -> CoreResult<()> {
+    if text.len() > MAX_PROMPT {
+        return Err(ErrorBody::new(
+            ErrorCode::BadRequest,
+            format!(
+                "this is too long ({} KB; {} KB at most)",
+                text.len().div_ceil(1024),
+                MAX_PROMPT / 1024
+            ),
+        ));
+    }
+    if let std::borrow::Cow::Owned(plain) = thread_ref::without_ids(text) {
+        *text = plain;
+    }
+    Ok(())
+}
+
+impl Core {
+    /// Whose key this is, if it is one of a session that runs.
+    pub fn agent_with_key(&self, key: &str) -> Option<AgentPass> {
+        self.agent_keys.whose(key)
+    }
+
+    /// [`Core::handle`] for an agent.
+    pub async fn handle_agent(
+        self: &Arc<Self>,
+        mut req: Request,
+        agent: &AgentPass,
+    ) -> CoreResult<Response> {
+        if agent.is_over() {
+            return Err(over());
+        }
+        let me = agent.thread();
+        let mut _starting = None;
+        match &mut req {
+            // Its own thread: the browser and devices it uses there, what it
+            // shows there, a secret it asks the person for there.
+            Request::BrowserCall { thread_id, .. }
+            | Request::ShowView { thread_id, .. }
+            | Request::RequestSecret { thread_id, .. } => own(me, thread_id)?,
+            Request::DeviceBoot { id, thread_id, .. }
+            | Request::DeviceInput { id, thread_id, .. }
+            | Request::DeviceCapture { id, thread_id }
+            | Request::DeviceApp { id, thread_id, .. } => {
+                as_own(me, thread_id)?;
+                self.ask_about_phone(agent, id).await?;
+            }
+            // Devices are the computer's, not a thread's.
+            Request::DeviceShutdown { id }
+            | Request::DeviceSet { id, .. }
+            | Request::DeviceSettings { id } => self.ask_about_phone(agent, id).await?,
+            Request::DeviceList
+            // The file it names is one of those `RequestSecret` made.
+            | Request::DeleteSecret { .. }
+            | Request::Ping => {}
+
+            // Threads: reading those it may read (`agent_limits`).
+            Request::ListThreads { from, .. }
+            | Request::ReadThread { from, .. }
+            | Request::GetDiff { from, .. }
+            | Request::ThreadOutcome { from, .. } => as_own(me, from)?,
+            // Starting others in its project (or as a chat), and working
+            // with those.
+            Request::SpawnThread {
+                from,
+                prompt,
+                model,
+                effort,
+                ..
+            } => {
+                own(me, from)?;
+                short([&*model, &*effort])?;
+                written_by_an_agent(prompt)?;
+                _starting = Some(agent.starting.lock().await);
+            }
+            Request::Steer {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                // First, as it may wait: what is looked at below holds.
+                _starting = Some(agent.starting.lock().await);
+                let child = self.spawned_by(me, thread_id)?.ok_or_else(|| {
+                    ErrorBody::new(
+                        ErrorCode::Forbidden,
+                        "an agent writes only to threads it started",
+                    )
+                })?;
+                // The person may have given it more since.
+                let mode = self.mode_or_default(&child.harness, child.permission_mode);
+                self.check_agent_grants(me, mode, "the thread it writes to")?;
+                // A path would have the daemon read the file for it.
+                if !attachments.is_empty() {
+                    return Err(not_an_agents("Attaching files"));
+                }
+                written_by_an_agent(text)?;
+                if !crate::forks::is_busy(&child) {
+                    self.check_running_children(me)?;
+                }
+            }
+            Request::Interrupt { thread_id } => {
+                if self.spawned_by(me, thread_id)?.is_none() {
+                    self.check_agent_reads(me, thread_id)?;
+                    let title = self.load_thread(thread_id)?.title;
+                    self.ask(
+                        agent,
+                        format!("stop the thread “{}”", one_line(&title, MAX_NAME)),
+                        "The agent asked to stop another thread's running turn, one it \
+                         didn't start."
+                            .into(),
+                    )
+                    .await?;
+                }
+            }
+
+            // Its project's automations. Each change is asked about.
+            Request::ListAutomations => {
+                return Ok(Response::Json {
+                    value: self.automations_json(Some(&self.agent_reads(me)?))?,
+                });
+            }
+            Request::SaveAutomation { id, spec, from } => {
+                as_own(me, from)?;
+                self.ask_about_saving(agent, id.as_ref(), spec).await?;
+            }
+            Request::DeleteAutomation { id } => {
+                self.ask_about_automation(agent, id, "delete").await?;
+            }
+            Request::RunAutomation { id } => {
+                self.ask_about_automation(agent, id, "run now").await?;
+            }
+
+            // Which agents it can start (`answer_for_agent`).
+            Request::ProbeHarness { .. } => {}
+            Request::ListModels { refresh, .. } => *refresh = false,
+
+            // Answering for the person: approvals, questions, secrets, a tab
+            // handed to them, a project's commands.
+            Request::RespondRequest { .. }
+            | Request::SubmitSecret { .. }
+            | Request::AllowCommands { .. }
+            | Request::PageHandoffDone { .. } => return Err(not_an_agents("Answering a question")),
+
+            // What agents may do, and with what.
+            Request::SetPermissionMode { .. }
+            | Request::SetModel { .. }
+            | Request::SetEffort { .. }
+            | Request::SetThreadHarness { .. }
+            | Request::SetThreadWorkspace { .. } => {
+                return Err(not_an_agents("Changing what a thread runs with"));
+            }
+            Request::GetSettings
+            | Request::ChangeSetting { .. }
+            | Request::ReloadConfig
+            | Request::SaveTheme { .. }
+            | Request::DeleteTheme { .. }
+            | Request::UiFiles { .. }
+            | Request::PutUiState { .. }
+            | Request::UpdateHarness { .. }
+            | Request::SetAutomationEnabled { .. }
+            | Request::SavePrompt { .. }
+            | Request::DeletePrompt { .. } => return Err(not_an_agents("Changing or reading settings")),
+            Request::AddProject { .. }
+            | Request::CreateProject { .. }
+            | Request::CloneProject { .. }
+            | Request::RenameProject { .. }
+            | Request::RemoveProject { .. }
+            | Request::SetProjectIcon { .. }
+            | Request::SetProjectDefaults { .. } => return Err(not_an_agents("Managing projects")),
+            Request::WebStatus
+            | Request::WebRotateToken
+            | Request::WebRevokeSession { .. }
+            | Request::WebRevokeAllSessions => return Err(not_an_agents("Managing web access")),
+            Request::Shutdown { .. } => return Err(not_an_agents("Stopping the app")),
+
+            // Speaking as the person, and what they do to threads.
+            Request::CreateChat { .. }
+            | Request::CreateThread { .. }
+            | Request::SendMessage { .. }
+            | Request::Enqueue { .. }
+            | Request::Dequeue { .. }
+            | Request::MoveQueued { .. }
+            | Request::SendQueued { .. }
+            | Request::ResumeAtReset { .. }
+            | Request::RevertTurn { .. }
+            | Request::RetryTurn { .. }
+            | Request::ForkThread { .. }
+            | Request::MergeThread { .. }
+            | Request::RenameThread { .. }
+            | Request::ArchiveThread { .. }
+            | Request::UnarchiveThread { .. }
+            | Request::DeleteThread { .. }
+            | Request::SetDraft { .. }
+            | Request::StopSubagent { .. }
+            | Request::AskOnce { .. }
+            | Request::CleanUpWorktree { .. }
+            | Request::RestoreBranch { .. }
+            | Request::RemoveWorktreeLeftovers { .. }
+            | Request::CreatePullRequest { .. }
+            | Request::RefreshPullRequest { .. }
+            | Request::GitFileAction { .. }
+            | Request::GitApplyPatch { .. }
+            | Request::RunVerify { .. } => return Err(not_an_agents("This")),
+
+            // What the app shows the person: the daemon would read or run it
+            // for the agent, outside what the agent's own limits say.
+            Request::ListDir { .. }
+            | Request::ReadFile { .. }
+            | Request::WriteFile { .. }
+            | Request::ReadPath { .. }
+            | Request::FilesExist { .. }
+            | Request::FindFiles { .. }
+            | Request::TerminalOpen { .. }
+            | Request::TerminalInput { .. }
+            | Request::TerminalResize { .. }
+            | Request::TerminalClose { .. }
+            | Request::ListTerminals { .. }
+            | Request::PageOpen { .. }
+            | Request::PageOpenFile { .. }
+            | Request::PageList { .. }
+            | Request::PageNavigate { .. }
+            | Request::PageInput { .. }
+            | Request::PageResize { .. }
+            | Request::PageSelection { .. }
+            | Request::PageClose { .. }
+            | Request::PageZoom { .. }
+            | Request::PageEmulate { .. }
+            | Request::PageClearData { .. }
+            | Request::PageCapture { .. }
+            | Request::PageAnnotate { .. }
+            | Request::PageUnpin { .. }
+            | Request::ViewOpen { .. }
+            | Request::ViewTheme { .. }
+            | Request::ViewState { .. }
+            | Request::ViewKeep { .. }
+            | Request::ThreadItems { .. }
+            | Request::SearchThreads { .. }
+            | Request::AgentInfo { .. }
+            | Request::PlanLimits { .. }
+            | Request::UsageReport { .. }
+            | Request::ListCommands { .. }
+            | Request::ListBranches { .. }
+            | Request::WorktreeLeftovers
+            | Request::GitHubLogin
+            | Request::PullRequestDetails { .. }
+            | Request::ListIssues { .. }
+            | Request::ListPorts { .. }
+            | Request::ListPrompts { .. }
+            | Request::ListVerifyChecks { .. }
+            | Request::InspectWorkspaceContext { .. }
+            | Request::ProjectIcon { .. }
+            | Request::ProjectActions { .. }
+            | Request::VoiceStatus
+            | Request::VoiceDownload { .. }
+            | Request::VoiceCancelDownload { .. }
+            | Request::VoiceRemoveModel { .. }
+            | Request::VoiceTranscribe { .. }
+            | Request::VoiceCleanup { .. }
+            | Request::VoiceUnload
+            | Request::VoiceLiveStart { .. }
+            | Request::VoiceLiveFeed { .. }
+            | Request::VoiceLiveFinish { .. }
+            | Request::VoiceLiveCancel { .. } => return Err(not_an_agents("This")),
+        }
+        Ok(match self.handle(req).await? {
+            // Not the person's account, nor where the program lives.
+            Response::HarnessStatus { mut status } => {
+                status.auth = None;
+                status.path = None;
+                Response::HarnessStatus { status }
+            }
+            other => other,
+        })
+    }
+
+    /// Ask the person in the agent's thread ([`Core::ask_agent`]). An answer
+    /// that comes after its session ended allows nothing.
+    async fn ask(
+        self: &Arc<Self>,
+        agent: &AgentPass,
+        title: String,
+        reason: String,
+    ) -> CoreResult<()> {
+        self.ask_agent(agent.thread(), title, reason).await?;
+        if agent.is_over() { Err(over()) } else { Ok(()) }
+    }
+
+    /// Thread `id`, if `me`'s agent started it.
+    fn spawned_by(&self, me: &ThreadId, id: &ThreadId) -> CoreResult<Option<Thread>> {
+        let thread = self.with_store(|s| s.thread(id))?;
+        Ok(thread.filter(|t| {
+            t.parent
+                .as_ref()
+                .is_some_and(|p| p.kind == ForkKind::Spawned && &p.thread_id == me)
+        }))
+    }
+
+    /// Automation `id`, if `me`'s agent may know of it.
+    fn agents_automation(&self, me: &ThreadId, id: &AutomationId) -> CoreResult<Automation> {
+        let readable = self.agent_reads(me)?;
+        self.with_store(|s| s.automation(id))?
+            .filter(|a| readable.allows_automation(a))
+            .ok_or_else(|| {
+                ErrorBody::new(
+                    ErrorCode::NotFound,
+                    "no such automation in this thread's project",
+                )
+            })
+    }
+
+    /// One of the person's own phones, plugged in to this computer: asked
+    /// about once in a session for each. A simulator is a thing to try
+    /// programs on, a phone has the person's life on it.
+    async fn ask_about_phone(self: &Arc<Self>, agent: &AgentPass, id: &DeviceId) -> CoreResult<()> {
+        if id.phone_serial().is_none() {
+            return Ok(());
+        }
+        // Held while the person is asked: another request that comes
+        // meanwhile waits for the same answer instead of asking again.
+        let came = Instant::now();
+        let mut phones = agent.phones.lock().await;
+        if phones.refused.get(id).is_some_and(|at| *at > came) {
+            return Err(not_an_agents("Using this phone"));
+        }
+        if !phones.allowed.contains(id) {
+            if self.devices.info(id).is_none() {
+                self.devices.refresh().await;
+            }
+            let phone = self
+                .devices
+                .info(id)
+                .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))?;
+            let name = one_line(&phone.name, MAX_NAME);
+            let answer = self
+                .ask(
+                    agent,
+                    format!("use your phone “{name}”"),
+                    "The agent asked to see and use this phone, with everything that is on it. \
+                 Allowed, it may until its session ends."
+                        .into(),
+                )
+                .await;
+            if let Err(no) = answer {
+                phones.refused.insert(id.clone(), Instant::now());
+                return Err(no);
+            }
+            phones.allowed.insert(id.clone());
+        }
+        Ok(())
+    }
+
+    /// An automation an agent wants to create (`id: None`) or change.
+    async fn ask_about_saving(
+        self: &Arc<Self>,
+        agent: &AgentPass,
+        id: Option<&AutomationId>,
+        spec: &mut AutomationSpec,
+    ) -> CoreResult<()> {
+        let me = agent.thread();
+        let readable = self.agent_reads(me)?;
+        if spec.project_id != readable.caller().project_id {
+            return Err(not_an_agents("An automation in another project"));
+        }
+        let before = id.map(|id| self.agents_automation(me, id)).transpose()?;
+        // What the person wrote in it themselves stays as it is.
+        if before.as_ref().is_none_or(|b| b.spec.prompt != spec.prompt) {
+            written_by_an_agent(&mut spec.prompt)?;
+        }
+        if before.as_ref().is_none_or(|b| b.spec.name != spec.name) {
+            spec.name = one_line(&spec.name, MAX_NAME);
+        }
+        short([&spec.model, &spec.effort])?;
+        if let Schedule::Cron { expr } = &spec.schedule {
+            short([&Some(expr.clone()), &None])?;
+        }
+        let runs_with = self.check_agent_automation(me, spec)?;
+        // Said on the card and kept: unset would leave it to the agent that
+        // runs, whatever that does by itself. One in full access may leave
+        // the person's as they left it.
+        let caller = readable.caller();
+        let full = self.mode_or_default(&caller.harness, caller.permission_mode)
+            == PermissionMode::FullAccess;
+        if !(full
+            && before
+                .as_ref()
+                .is_some_and(|b| b.spec.permission_mode.is_none()))
+        {
+            spec.permission_mode = Some(runs_with);
+        }
+        let title = match &before {
+            Some(before) if before.spec.name != spec.name => format!(
+                "change the automation “{}” (now “{}”)",
+                one_line(&before.spec.name, MAX_NAME),
+                one_line(&spec.name, MAX_NAME)
+            ),
+            before => format!(
+                "{} the automation “{}”",
+                if before.is_some() { "change" } else { "create" },
+                one_line(&spec.name, MAX_NAME)
+            ),
+        };
+        let goes_on = match before.clone() {
+            Some(mut after) => {
+                after.spec = spec.clone();
+                after.saved_by_agent = true;
+                self.goes_on_in(&after)?
+            }
+            None => None,
+        };
+        self.ask(agent, title, self.automation_in_words(spec, goes_on)?)
+            .await?;
+        // The person said yes to a change of the one they were shown.
+        if let Some(before) = before
+            && self.agents_automation(me, &before.id)?.spec != before.spec
+        {
+            return Err(changed_meanwhile());
+        }
+        Ok(())
+    }
+
+    /// What the person is told of an automation before they say yes.
+    /// `goes_on`: the thread its next run goes on in, if it does.
+    fn automation_in_words(
+        &self,
+        spec: &AutomationSpec,
+        goes_on: Option<Thread>,
+    ) -> CoreResult<String> {
+        let project = self
+            .with_store(|s| s.project(&spec.project_id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "its project is gone"))?;
+        // What a thread that is there runs with is its own.
+        let (harness, mode, model, effort) = match &goes_on {
+            Some(t) => (t.harness.clone(), t.permission_mode, &t.model, &t.effort),
+            None => {
+                // One that isn't set up any more is still deleted by name.
+                let harness = match (self.run_harness(spec, &project), &spec.harness) {
+                    (Err(_), Some(gone)) => gone.clone(),
+                    (harness, _) => harness?,
+                };
+                (harness, spec.permission_mode, &spec.model, &spec.effort)
+            }
+        };
+        let mode = self.mode_or_default(&harness, mode);
+        let mut words = format!(
+            "{}: {}, {}, with {}",
+            if spec.enabled {
+                "It runs by itself"
+            } else {
+                "It is off; turned on, it runs by itself"
+            },
+            crate::automations::describe(&spec.schedule),
+            match (&goes_on, spec.reuse_thread) {
+                (Some(_), _) => "in the thread of its last run",
+                (None, true) => "in a new thread that later runs go on in",
+                (None, false) => "in a new thread each time",
+            },
+            one_line(harness.as_str(), MAX_NAME),
+        );
+        for (what, name) in [("model", model), ("effort", effort)] {
+            if let Some(name) = name {
+                words.push_str(&format!(", {what} {}", one_line(name, MAX_NAME)));
+            }
+        }
+        words.push_str(&format!(" and {} permissions", mode_label(mode)));
+        if spec.worktree && goes_on.is_none() {
+            words.push_str(
+                ", in a new worktree, where the project's setup command runs if you allowed it",
+            );
+        }
+        let long = spec.prompt.chars().count();
+        if long > PROMPT_SHOWN {
+            words.push_str(&format!(
+                ".\n\nIts prompt has {long} characters; the first {PROMPT_SHOWN}:\n\n"
+            ));
+        } else {
+            words.push_str(".\n\nIts prompt:\n\n");
+        }
+        // They see all there is in it, in the order it is in.
+        let prompt = spec.prompt.replace(crate::agent_limits::unseen, "\u{fffd}");
+        words.push_str(&shorten(&prompt, PROMPT_SHOWN));
+        Ok(words)
+    }
+
+    async fn ask_about_automation(
+        self: &Arc<Self>,
+        agent: &AgentPass,
+        id: &AutomationId,
+        what: &str,
+    ) -> CoreResult<()> {
+        let asked = self.agents_automation(agent.thread(), id)?;
+        let name = one_line(&asked.spec.name, MAX_NAME);
+        self.ask(
+            agent,
+            format!("{what} the automation “{name}”"),
+            self.automation_in_words(&asked.spec, self.goes_on_in(&asked)?)?,
+        )
+        .await?;
+        // The person said yes to the one they were shown.
+        if self.agents_automation(agent.thread(), id)?.spec != asked.spec {
+            return Err(changed_meanwhile());
+        }
+        Ok(())
+    }
+}
+
+fn changed_meanwhile() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Conflict,
+        "the automation changed while the user was asked; ask again",
+    )
+}

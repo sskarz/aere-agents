@@ -1,3 +1,4 @@
+<!-- Changed for Aere Agents. -->
 # ADR-0021: Voice input: local speech models in a process that is ended when idle
 
 - **Status:** Accepted. Implemented 2026-11-19.
@@ -23,7 +24,7 @@ T3 Code (read 2026-11-19) transcribes on its server with transcribe.cpp in a chi
 ## Consequences
 
 - `agentloftd` links transcribe.cpp (built with CMake; about 25 s the first time) and candle. The app does not.
-- The website's frame (`/m/<id>`) and the daemon's web pages now allow the microphone for the framed computer's origin (`Permissions-Policy`), and the iframe has `allow="microphone"`. Browsers allow `getUserMedia` only in a secure context: plain HTTP over the LAN can't dictate.
+- The daemon's web pages allow the microphone for their own origin (`Permissions-Policy`). Browsers allow `getUserMedia` only in a secure context: plain HTTP over the LAN can't dictate.
 - While a live transcription runs, its model stays loaded at least a minute after the last piece, whatever `unload_after` says (a window that went away mid-recording is ended then).
 - Not done: cloud speech APIs (OpenAI, xAI), a per-project dictionary, silence filtering (Silero VAD). Long recordings are cut at their quietest moments when a model has a length limit.
 

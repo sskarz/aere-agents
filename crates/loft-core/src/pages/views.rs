@@ -146,7 +146,7 @@ impl Pages {
         let browser = match self.current() {
             Some(browser) => browser,
             None => {
-                let browser = Browser::start(executable, profile, bus).await?;
+                let browser = self.start(executable, profile, bus).await?;
                 *lock(&self.browser) = Some(browser.clone());
                 browser
             }

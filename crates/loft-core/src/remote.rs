@@ -583,7 +583,7 @@ impl Core {
     }
 
     /// Refuse what a remote session may not ask for; `Ok` means "go on".
-    fn check_remote(&self, req: &Request, policy: &RemotePolicy) -> CoreResult<()> {
+    pub(crate) fn check_remote(&self, req: &Request, policy: &RemotePolicy) -> CoreResult<()> {
         let inside = |path: &str, roots: &[PathBuf], what: &str| -> CoreResult<()> {
             confine(&expand_tilde(path), roots)
                 .map(|_| ())
@@ -625,7 +625,6 @@ impl Core {
             | Request::GitFileAction { .. }
             | Request::GitApplyPatch { .. }
             | Request::ListVerifyChecks { .. }
-            | Request::CheckAppUpdate
             | Request::ListPorts { .. }
             | Request::ListPrompts { .. }
             | Request::SavePrompt { .. }
@@ -812,20 +811,14 @@ impl Core {
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
-            | Request::WebRevokeAllSessions
-            | Request::WebLinkStart
-            | Request::WebLinkCancel
-            | Request::WebUnlink
-            | Request::WebSync => Err(forbidden("Managing web access")),
+            | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
             // Agent-facing requests (the Agentloft MCP server); the UI
             // doesn't use them.
             Request::BrowserCall { .. }
             | Request::SpawnThread { .. }
-            | Request::ListProjects
             | Request::ThreadOutcome { .. }
             | Request::ListThreads { .. }
             | Request::ReadThread { .. }
-            | Request::AgentApproval { .. }
             | Request::RequestSecret { .. }
             | Request::DeleteSecret { .. } => Err(forbidden("That request")),
         }
@@ -926,8 +919,8 @@ fn redact_settings_response(response: Response) -> Response {
     }
 }
 
-/// `GetSettings`'s answer as a browser session or an agent sees it.
-pub fn redact_settings(mut value: serde_json::Value) -> serde_json::Value {
+/// `GetSettings`'s answer as a browser session sees it.
+fn redact_settings(mut value: serde_json::Value) -> serde_json::Value {
     if let Some(current) = value.get_mut("current").and_then(|c| c.as_object_mut()) {
         current.remove("web");
         if let Some(agents) = current.get_mut("harness").and_then(|h| h.as_object_mut()) {
@@ -1299,7 +1292,6 @@ mod tests {
         let set = |key: &str, value: serde_json::Value| Request::ChangeSetting {
             key: key.into(),
             value,
-            from: None,
         };
         for key in [
             "harness.claude.path",
@@ -1593,20 +1585,10 @@ mod tests {
             Request::WebRotateToken,
             Request::WebRevokeAllSessions,
             Request::WebRevokeSession { id: "x".into() },
-            Request::WebLinkStart,
-            Request::WebLinkCancel,
-            Request::WebUnlink,
-            Request::WebSync,
-            Request::ListProjects,
             Request::ListThreads {
                 query: None,
                 project_id: None,
                 from: None,
-            },
-            Request::AgentApproval {
-                thread_id: ThreadId("t".into()),
-                title: "remove a project".into(),
-                reason: String::new(),
             },
             Request::RequestSecret {
                 thread_id: ThreadId("t".into()),

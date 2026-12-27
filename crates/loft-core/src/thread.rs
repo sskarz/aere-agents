@@ -213,6 +213,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         core,
         thread,
         session: None,
+        session_key: None,
         session_harness: None,
         session_pid: None,
         restart_session: false,
@@ -262,6 +263,8 @@ struct ThreadActor {
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
+    /// What `session`'s own programs show the daemon; goes when it does.
+    session_key: Option<crate::agent_role::SessionKey>,
     /// Which harness owns `self.session` (may differ from `self.thread.harness`
     /// while the thread is idle after switching harnesses before sending).
     session_harness: Option<HarnessId>,
@@ -1398,13 +1401,23 @@ impl ThreadActor {
     /// repository's, or one an agent just edited. It runs outside any
     /// agent's sandbox, so it is asked about first, unless this very
     /// command was allowed for the project before, or the thread has full
-    /// access (its agent could run it anyway).
+    /// access (its agent could run it anyway). For a thread another agent
+    /// started it is asked about each time: nobody but that agent asked for
+    /// the worktree.
     fn setup_needs_asking(&self, cmd: &str) -> bool {
         let mode = self
             .core
             .mode_or_default(&self.thread.harness, self.thread.permission_mode);
         mode != PermissionMode::FullAccess
-            && !self.core.setup_approved(&self.thread.project_id, cmd)
+            && (self.started_by_an_agent()
+                || !self.core.setup_approved(&self.thread.project_id, cmd))
+    }
+
+    fn started_by_an_agent(&self) -> bool {
+        self.thread
+            .parent
+            .as_ref()
+            .is_some_and(|p| p.kind == loft_protocol::ForkKind::Spawned)
     }
 
     const SETUP_REQUEST: &'static str = "agentloft-worktree-setup";
@@ -1524,6 +1537,11 @@ impl ThreadActor {
     }
 
     fn ask_setup(&mut self, turn: &Turn, cmd: String) -> CoreResult<()> {
+        let allowed = if self.started_by_an_agent() {
+            "An agent started this thread, so you are asked each time."
+        } else {
+            "Allowed, it runs without asking until the command changes."
+        };
         let request = RuntimeRequest {
             id: RequestId::new(),
             thread_id: self.thread.id.clone(),
@@ -1533,9 +1551,11 @@ impl ThreadActor {
             title: format!("Worktree setup: {cmd}"),
             detail: serde_json::json!({
                 "input": { "command": cmd },
-                "decision_reason": "This project's .agentloft/config.toml asks to run this to set up \
-                    the new worktree, outside the agent's sandbox. Allowed, it runs without asking \
-                    until the command changes. Denied, the agent starts without it.",
+                "decision_reason": format!(
+                    "This project's .agentloft/config.toml asks to run this to set up \
+                     the new worktree, outside the agent's sandbox. {allowed} \
+                     Denied, the agent starts without it."
+                ),
             }),
             options: vec![
                 DecisionKind::AllowOnce,
@@ -1569,7 +1589,9 @@ impl ThreadActor {
         };
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
-                self.core.approve_setup(&self.thread.project_id, &cmd);
+                if !self.started_by_an_agent() {
+                    self.core.approve_setup(&self.thread.project_id, &cmd);
+                }
                 self.run_setup(&turn, cmd)?;
             }
             DecisionKind::Deny => {
@@ -2060,6 +2082,8 @@ impl ThreadActor {
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
         let (fork_from, fork_at) = self.native_fork_source();
+        // Only agents that are given our tools need one.
+        let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
         let cfg = SessionConfig {
             thread_label: self.thread.id.to_string(),
             cwd: self.thread.cwd.clone().into(),
@@ -2075,6 +2099,7 @@ impl ThreadActor {
                 &hcfg,
                 opts.mcp_bridge.as_ref(),
                 &self.thread.id,
+                key.as_ref(),
             )),
             binary: (hcfg.path != "auto").then(|| hcfg.path.clone().into()),
             extra_args: hcfg.extra_args.clone(),
@@ -2092,6 +2117,7 @@ impl ThreadActor {
                             "--home".into(),
                             b.home.to_string_lossy().into_owned(),
                         ],
+                        env: vec![crate::SESSION_PASS_ENV.into()],
                     }]
                 })
                 .unwrap_or_default(),
@@ -2111,6 +2137,7 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        self.session_key = key;
         self.session_harness = Some(self.thread.harness.clone());
         if let Some(id) = new_session_id {
             // Persist the pre-assigned id right away so a crash can resume it.
@@ -2123,6 +2150,7 @@ impl ThreadActor {
     async fn stop_session(&mut self) {
         self.flush_dirty();
         self.session_harness = None;
+        self.session_key = None;
         if let Some(session) = self.session.take() {
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
@@ -2580,6 +2608,7 @@ impl ThreadActor {
 
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.session = None;
+        self.session_key = None;
         self.session_harness = None;
         self.background_work_gone();
         if let Some(pid) = self.session_pid.take() {
@@ -2818,7 +2847,8 @@ impl ThreadActor {
     /// suggestions are wanted and none is offered yet (the first one stays:
     /// text shouldn't change under the user's eyes).
     fn offer_suggestion(&mut self, text: String) {
-        let text = text.trim();
+        // An agent wrote it, and once sent it counts as the person's words.
+        let text = loft_protocol::thread_ref::without_ids(text.trim());
         if text.is_empty()
             || self.turn.is_some()
             || self.pending_start.is_some()
@@ -2828,7 +2858,7 @@ impl ThreadActor {
         {
             return;
         }
-        self.thread.suggestion = Some(text.to_owned());
+        self.thread.suggestion = Some(text.into_owned());
         // Not activity: keep `updated_at_ms` (sidebar order).
         if let Err(err) = self.core.commit(vec![Event::ThreadUpdated {
             thread: self.thread.clone(),

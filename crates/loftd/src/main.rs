@@ -270,14 +270,13 @@ fn terminated() -> std::io::Result<impl std::future::Future<Output = &'static st
     })
 }
 
-/// `agentloftd web`: ask the running daemon (over its Unix socket, so only
-/// this user can) and print what it says.
+/// `agentloftd web`: ask the running daemon (over its Unix socket, with the
+/// app's key, so only this user can) and print what it says.
 async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<()> {
     use loft_protocol::{ClientKind, Request, Response};
-    let (client, _events) =
-        loft_client::Client::connect(&paths.socket_file(), ClientKind::Cli, loftd::BUILD)
-            .await
-            .map_err(|err| anyhow::anyhow!("agentloftd isn't running for this home ({err:#})"))?;
+    let (client, _events) = loft_client::Client::connect(&paths, ClientKind::Cli, loftd::BUILD)
+        .await
+        .map_err(|err| anyhow::anyhow!("agentloftd isn't running for this home ({err:#})"))?;
     let request = if new_link {
         Request::WebRotateToken
     } else if sign_out_all {
@@ -308,26 +307,6 @@ async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<
     }
     if !status.bundle && status.running {
         println!("The web client's files weren't found (build them with `cargo xtask web`).");
-    }
-    if let Some(tunnel) = &status.tunnel {
-        match (tunnel.state.as_str(), &tunnel.url, &tunnel.error) {
-            ("on", Some(url), _) => println!("On the internet at {url} (Cloudflare Tunnel)"),
-            (_, _, Some(error)) => println!("Cloudflare Tunnel: {error}"),
-            (state, _, None) => println!("Cloudflare Tunnel: {state}"),
-        }
-    }
-    match &status.website.account {
-        Some(account) => println!(
-            "Linked to {account} on {}{}",
-            status.website.url,
-            status
-                .website
-                .reported_url
-                .as_deref()
-                .map(|url| format!(" (opens {url})"))
-                .unwrap_or_default()
-        ),
-        None => println!("Not linked to {}", status.website.url),
     }
     if let Some(link) = &status.pairing_url {
         println!("Pairing link (keep it secret): {link}");

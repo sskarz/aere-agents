@@ -45,6 +45,10 @@ pub const MAX_FRAME_LEN: usize = 256 * 1024 * 1024;
 /// are small, and the browser is on the network.
 pub const MAX_REMOTE_FRAME_LEN: usize = 16 * 1024 * 1024;
 
+/// The same for an agent's programs, both ways. More than the pictures one
+/// browser script may answer with (24 MB).
+pub const MAX_AGENT_FRAME_LEN: usize = 32 * 1024 * 1024;
+
 /// The capability of a browser that unpacks compressed messages: the daemon
 /// then sends any message of [`DEFLATE_FROM`] bytes or more as a binary
 /// WebSocket message holding raw deflate (RFC 1951) of its JSON. Smaller
@@ -69,6 +73,13 @@ pub const DEFLATE_FROM: usize = 8 * 1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    /// Who is calling, before anything else on the daemon's local socket:
+    /// the person's own programs show the key only they can read, an agent's
+    /// the key of its session (`docs/who-may.md`). A browser signs in with
+    /// its cookie instead and never sends this.
+    Key {
+        key: SecretString,
+    },
     Hello(Hello),
     Request {
         id: u64,
@@ -147,10 +158,6 @@ pub enum Request {
     ChangeSetting {
         key: String,
         value: serde_json::Value,
-        /// The thread whose agent asks (Agentloft's MCP server): it may
-        /// change only what its own permission mode covers.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from: Option<ThreadId>,
     },
     /// Save a colour theme (its TOML) and optionally switch to it. Saved
     /// under `id` (`custom:<name>`) when given, else under a name made from
@@ -499,8 +506,8 @@ pub enum Request {
     GetDiff {
         thread_id: ThreadId,
         scope: DiffScope,
-        /// The thread whose agent asks (Agentloft's MCP server): below full
-        /// access it sees only threads it may read (`agent_limits`).
+        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
     },
@@ -758,23 +765,16 @@ pub enum Request {
         /// A thread of its own in the sidebar instead of one under `from`.
         #[serde(default)]
         top_level: bool,
-        /// Start it in another project (its name, root path or id) instead
-        /// of `from`'s.
-        #[serde(default)]
-        project: Option<String>,
         /// Start it as a chat (no project).
         #[serde(default)]
         chat: bool,
     },
-    /// The projects, for agents choosing where to start threads
-    /// (`Response::Json`: id, name, path).
-    ListProjects,
     /// Where a thread stands, for an orchestrating agent: status, settings,
     /// its latest reply and who spawned it (`Response::Json`).
     ThreadOutcome {
         thread_id: ThreadId,
-        /// The thread whose agent asks (Agentloft's MCP server): below full
-        /// access it sees only threads it may read (`agent_limits`).
+        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
     },
@@ -850,24 +850,14 @@ pub enum Request {
     },
     /// Sign every browser out (the pairing link keeps working).
     WebRevokeAllSessions,
-    /// Start linking this computer to the website (ADR-0019): the answer's
-    /// `website.pending` holds the page to open and the code it shows.
-    WebLinkStart,
-    /// Stop waiting for a link started with `WebLinkStart`.
-    WebLinkCancel,
-    /// Unlink this computer from the website.
-    WebUnlink,
-    /// Check the tunnel and the website again now, rather than within the
-    /// minute (after fixing what the status said was wrong).
-    WebSync,
     /// Agent-facing thread queries (Agentloft MCP server, ADR-0013).
     ListThreads {
         #[serde(default)]
         query: Option<String>,
         #[serde(default)]
         project_id: Option<ProjectId>,
-        /// The thread whose agent asks (Agentloft's MCP server): below full
-        /// access it sees only threads it may read (`agent_limits`).
+        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
     },
@@ -875,22 +865,10 @@ pub enum Request {
         thread_id: ThreadId,
         #[serde(default)]
         detail: ReadDetail,
-        /// The thread whose agent asks (Agentloft's MCP server): below full
-        /// access it sees only threads it may read (`agent_limits`).
+        /// The thread whose agent asks (Agentloft's MCP server): it sees
+        /// only threads it may read (`agent_limits`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<ThreadId>,
-    },
-    /// An agent (Agentloft's MCP server, for thread `thread_id`) asks to do
-    /// something that deletes or lasts beyond its turn: the person is asked
-    /// in the thread, unless it has full access. Answers `Response::Ok` when
-    /// allowed, `Forbidden` when declined.
-    AgentApproval {
-        thread_id: ThreadId,
-        /// What it would do, e.g. "Remove the project “site”".
-        title: String,
-        /// Why it is asked, shown under it.
-        #[serde(default)]
-        reason: String,
     },
     /// An agent (Agentloft's MCP server, for thread `thread_id`) requests a
     /// secret from the user out-of-band. Always prompts the user in the UI
@@ -1095,8 +1073,6 @@ pub enum Request {
         project_id: ProjectId,
         commands: Vec<String>,
     },
-    /// Check GitHub Releases for a newer Agentloft build (`Response::AppUpdate`).
-    CheckAppUpdate,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1427,9 +1403,6 @@ pub enum Response {
     /// (`Request::AllowCommands`), then ask for the run again.
     VerifyAsk {
         checks: Vec<VerifyCheckSpec>,
-    },
-    AppUpdate {
-        update: AppUpdateInfo,
     },
 }
 
@@ -1877,65 +1850,13 @@ pub struct WebStatus {
     /// pairing link uses marked `default`.
     #[serde(default)]
     pub addresses: Vec<WebAddress>,
-    /// Public with Cloudflare Tunnel (`[web] tunnel`), when asked for.
-    #[serde(default)]
-    pub tunnel: Option<TunnelStatus>,
-    /// The website this computer is linked to, or being linked to.
-    #[serde(default)]
-    pub website: WebsiteStatus,
-}
-
-/// Public with Cloudflare Tunnel: `cloudflared` carries this computer's own
-/// address on the internet to the listener (ADR-0019).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct TunnelStatus {
-    /// `starting` (setting up, or connecting), `on`, `missing` (no
-    /// cloudflared here), `error`, `waiting` (asked for, but held until
-    /// something else is done: a quick tunnel until the computer is linked).
-    pub state: String,
-    /// `https://agentloft-desk.example.com`.
-    #[serde(default)]
-    pub url: Option<String>,
-    /// What's wrong, in words.
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// This computer and the website it can be opened from (ADR-0019).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct WebsiteStatus {
-    /// `https://agentloft.promptanddone.com`.
-    #[serde(default)]
-    pub url: String,
-    /// Linked to this account (an email address).
-    #[serde(default)]
-    pub account: Option<String>,
-    /// The address it last told the website; `None`: none to give.
-    #[serde(default)]
-    pub reported_url: Option<String>,
-    /// Waiting for someone to approve the link in a browser.
-    #[serde(default)]
-    pub pending: Option<WebsiteLinkPending>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// A link waiting to be approved on the website.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct WebsiteLinkPending {
-    /// The page to open; it asks to sign in, then to approve.
-    pub verify_url: String,
-    /// Shown on both sides, to compare: `BCDF-GH23`.
-    pub user_code: String,
-    pub expires_ms: i64,
 }
 
 /// One address web access can be reached at.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WebAddress {
-    /// `local` (this computer only), `lan` (the local network), `name` (a
-    /// name in `allowed_hosts`) or `cloudflare` (the public name,
-    /// Cloudflare Tunnel).
+    /// `local` (this computer only), `lan` (the local network) or `name` (a
+    /// name in `allowed_hosts`).
     pub kind: String,
     /// The host part (`192.168.1.209`), what `[web] link_host` names.
     pub host: String,

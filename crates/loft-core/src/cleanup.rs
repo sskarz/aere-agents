@@ -121,7 +121,7 @@ impl Core {
             return;
         }
         let cleans_up = self.config().worktrees.cleans_up();
-        let landed = match self.look_landed(&thread, fetch).await {
+        let landed = match self.look_landed(&thread, fetch && cleans_up).await {
             // Only shown (and acted on) when cleaning up is on.
             Ok(landed) => landed && cleans_up,
             Err(err) => {
@@ -148,8 +148,10 @@ impl Core {
     }
 
     /// Look at every worktree thread (the hourly sweep): each repository's
-    /// bases are fetched once, then each thread is looked at.
+    /// bases are fetched once, then each thread is looked at. With cleaning
+    /// up turned off nothing would be shown or done, so nothing is fetched.
     pub async fn check_all_landed(self: &Arc<Self>) {
+        let fetches = self.config().worktrees.cleans_up();
         let Ok(threads) = self.with_store(|s| s.threads()) else {
             return;
         };
@@ -165,7 +167,7 @@ impl Core {
             let ThreadWorkspace::Worktree { base, .. } = &thread.workspace else {
                 continue;
             };
-            if !fetched.insert((thread.project_id.clone(), base.clone())) {
+            if !fetches || !fetched.insert((thread.project_id.clone(), base.clone())) {
                 continue;
             }
             let Ok(Some(project)) = self.with_store(|s| s.project(&thread.project_id)) else {
