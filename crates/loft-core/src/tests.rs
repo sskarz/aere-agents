@@ -3481,7 +3481,7 @@ pub(crate) fn agent_of(
     (key, agent)
 }
 
-/// Agentloft's tools are allowed without asking in every mode, so through
+/// Agentloft's tools can run without a question in every mode, so through
 /// them an agent never gets more than its own thread's permission mode.
 #[tokio::test]
 async fn agents_never_grant_more_than_their_own_mode() {

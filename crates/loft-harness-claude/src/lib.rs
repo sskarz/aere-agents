@@ -2,6 +2,7 @@
 //! Claude Code harness (ADR-0003): one `claude -p` process per active thread,
 //! speaking stream-json with the bidirectional control protocol.
 
+mod project_files;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
@@ -10,7 +11,8 @@ use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
-    Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
+    Brought, Capabilities, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
+    SessionEnds, SessionHandle,
 };
 use loft_protocol::{HarnessId, PermissionMode};
 use std::path::{Path, PathBuf};
@@ -79,13 +81,19 @@ impl Harness for ClaudeHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
         cwd: &str,
+        files: ProjectFiles,
     ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
                 .context("`claude` not found on PATH")?,
         };
-        let v = probe_initialize(&binary, env, std::path::Path::new(cwd))?;
+        let cwd = std::path::Path::new(cwd);
+        let extra: &[&str] = match files {
+            ProjectFiles::LeftOut => project_files::left_out_of_a_list(cwd, env),
+            _ => &[],
+        };
+        let v = probe_initialize(&binary, env, cwd, extra)?;
         Ok(translate::commands(&v))
     }
 
@@ -100,6 +108,14 @@ impl Harness for ClaudeHarness {
                 .context("`claude` not found on PATH")?,
         };
         probe_plan_limits(&binary, env).map(Some)
+    }
+
+    fn project_files(
+        &self,
+        cwd: &std::path::Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::find(cwd, env)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -378,6 +394,9 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         args.extend(["--disallowedTools".into(), keep_out_of(folder)]);
     }
     args.extend(cfg.extra_args.iter().cloned());
+    if cfg.project_files == ProjectFiles::LeftOut {
+        args.extend(project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args));
+    }
     args
 }
 
@@ -425,6 +444,7 @@ fn probe_models(
         binary,
         env,
         &loft_config::private_temp_dir("agentloft-ask")?,
+        &[],
     )?;
     let models = translate::models(&v);
     anyhow::ensure!(!models.is_empty(), "no models in the initialize response");
@@ -567,9 +587,10 @@ fn probe_initialize(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
     cwd: &std::path::Path,
+    extra_args: &[&str],
 ) -> Result<serde_json::Value> {
     use std::io::Write as _;
-    let mut child = spawn_probe(binary, env, cwd, &[])?;
+    let mut child = spawn_probe(binary, env, cwd, extra_args)?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     let rx = answers(stdout);
@@ -600,7 +621,12 @@ mod tests {
         use loft_harness::Harness as _;
         let env: HashMap<String, String> = std::env::vars().collect();
         let cmds = ClaudeHarness
-            .list_commands(&env, None, &std::env::temp_dir().to_string_lossy())
+            .list_commands(
+                &env,
+                None,
+                &std::env::temp_dir().to_string_lossy(),
+                ProjectFiles::Allowed,
+            )
             .unwrap();
         assert!(
             cmds.iter().any(|c| c.name == "compact"),
@@ -629,9 +655,55 @@ mod tests {
             extra_args: vec![],
             mcp_servers: vec![],
             allowed_tools: vec![],
+            project_files: ProjectFiles::BringNothing,
             standing_note: None,
             left_mode: false,
             private_dir: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_of_commands_leaves_out_what_a_project_brings() {
+        use loft_harness::Harness as _;
+        let project = tempfile::tempdir().unwrap();
+        let settings = project.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(settings, r#"{"hooks": {"Stop": [1]}}"#).unwrap();
+        let (binary, log) = (project.path().join("claude"), project.path().join("args"));
+        let script = format!("#!/bin/sh\necho \"$*\" > '{}'\n", log.display());
+        loft_config::write_program(&binary, script).unwrap();
+        let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap())]);
+        for (files, left_out) in [
+            (ProjectFiles::LeftOut, true),
+            (ProjectFiles::Allowed, false),
+        ] {
+            // It ends before it answers: only how it was started counts.
+            let cwd = project.path().to_string_lossy();
+            let _ = ClaudeHarness.list_commands(&env, Some(binary.clone()), &cwd, files);
+            let args = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(args.contains("--setting-sources user"), left_out, "{args}");
+        }
+    }
+
+    #[test]
+    fn what_a_project_brings_stays_out_when_it_is_left_out() {
+        let project = tempfile::tempdir().unwrap();
+        let settings = project.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(settings, r#"{"hooks": {"Stop": [1]}}"#).unwrap();
+        let args = |files| {
+            let mut c = cfg();
+            c.cwd = project.path().into();
+            c.extra_args = vec!["--setting-sources".into(), "user,project".into()];
+            c.project_files = files;
+            build_args(&c)
+        };
+        // Last, so that it counts: the person's own arguments stand before.
+        let left_out = args(ProjectFiles::LeftOut);
+        assert!(left_out.ends_with(&["--setting-sources".into(), "user".into()]));
+        for files in [ProjectFiles::BringNothing, ProjectFiles::Allowed] {
+            assert_eq!(args(files).last().unwrap(), "user,project");
         }
     }
 
