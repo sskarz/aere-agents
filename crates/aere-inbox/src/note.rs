@@ -21,6 +21,8 @@ pub enum Origin {
     Plan,
     /// The person handed another thread over to a new agent.
     HandOff,
+    /// An automation that an agent saved.
+    Automation,
 }
 
 impl Origin {
@@ -30,6 +32,7 @@ impl Origin {
             Self::Person => " (The person started this thread, not you.)",
             Self::Plan => " (The person started this thread from your plan.)",
             Self::HandOff => " (The person handed this thread over from another one, not you.)",
+            Self::Automation => " (An automation started this thread, not you.)",
             Self::Coordinator => "",
         }
     }

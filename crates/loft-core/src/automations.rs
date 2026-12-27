@@ -17,8 +17,9 @@ use chrono::{
     DateTime, Datelike as _, Duration as Span, Local, NaiveDate, NaiveTime, TimeZone as _,
 };
 use loft_protocol::{
-    Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId,
-    PermissionMode, Project, Response, Schedule, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
+    Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId, MessageFrom,
+    PermissionMode, Project, Response, Schedule, StartedBy, Thread, ThreadId, ThreadStatus,
+    ThreadWorkspace,
 };
 use loft_store::now_ms;
 use std::path::Path;
@@ -284,7 +285,7 @@ impl Core {
     /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
         if let Some(prev) = self.goes_on_in(a)? {
-            let message = Outgoing::typed(a.spec.prompt.clone(), Vec::new());
+            let message = prompt_of(a);
             self.send_in(&prev.id, message, Way::Send).await?;
             return Ok(self.with_store(|s| s.thread(&prev.id))?.unwrap_or(prev));
         }
@@ -346,7 +347,14 @@ impl Core {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
-            role: self.role_in(&project, loft_protocol::StartedBy::Person)?,
+            role: self.role_in(
+                &project,
+                if a.saved_by_agent {
+                    StartedBy::Automation
+                } else {
+                    StartedBy::Person
+                },
+            )?,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -355,7 +363,7 @@ impl Core {
         // prompt; then the message starts the turn.
         let sent = async {
             self.ensure_workspace(&id, &a.spec.name).await?;
-            let message = Outgoing::typed(a.spec.prompt.clone(), Vec::new());
+            let message = prompt_of(a);
             self.send_in(&id, message, Way::Send).await
         }
         .await;
@@ -446,6 +454,15 @@ impl Core {
             None
         };
         Ok(a)
+    }
+}
+
+/// The message of a run. What an agent wrote isn't the person's word, also
+/// when they allowed the automation.
+fn prompt_of(a: &Automation) -> Outgoing {
+    Outgoing {
+        from: a.saved_by_agent.then_some(MessageFrom::Automation),
+        ..Outgoing::typed(a.spec.prompt.clone(), Vec::new())
     }
 }
 

@@ -627,16 +627,16 @@ async fn recovery_after_crash_interrupts_running_turns() {
     f.core
         .handle(Request::SendMessage {
             thread_id: thread.id.clone(),
-            text: "slow a b c d e f g h".into(),
+            text: "approve".into(),
             attachments: vec![],
         })
         .await
         .unwrap();
-    // Its agent has begun.
-    let has_said = |item: &loft_protocol::Item| matches!(&item.body, ItemBody::AssistantMessage { text } if !text.is_empty());
+    // Its agent has begun, and waits for as long as it takes.
+    let has_begun = |item: &loft_protocol::Item| matches!(&item.body, ItemBody::ToolCall { .. });
     wait_for(&f.core, &thread.id, |thread, _| {
         let items = f.core.with_store(|s| s.items(&thread.id)).unwrap();
-        items.iter().any(has_said)
+        items.iter().any(has_begun)
     })
     .await;
 

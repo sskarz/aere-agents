@@ -2,10 +2,13 @@
 
 use std::time::Duration;
 
-use aere_inbox::{Chat, Event, Inbox, Press, Reply, Reported, TurnEnd, Typed, Unreadable, Wants};
+use aere_inbox::{
+    About, Chat, Event, Inbox, MAX_STARTS_WITHOUT_PERSON, Origin, Press, Reply, Reported, TurnEnd,
+    Typed, Unreadable, Wants,
+};
 use aere_wire::Question;
 
-use crate::desk::{Desk, chance, id, lines, named};
+use crate::desk::{Desk, about, chance, id, lines, named};
 
 fn open(saved: &[u8]) -> Result<Inbox, Unreadable> {
     Inbox::open(Duration::from_secs(1), saved, 0, &[], chance(9))
@@ -407,4 +410,77 @@ fn steps_out_of_order_are_refused() {
         let bad = saved.replace(&step(first + 1), &step(number));
         assert_eq!(open(bad.as_bytes()).err(), Some(Unreadable), "{number}");
     }
+}
+
+/// Its message begins again; the question it left to the person stands as it stood.
+#[test]
+fn a_question_is_still_there_when_its_thread_begins_again() {
+    let mut desk = Desk::with_threads(1);
+    let thread = Chat::Thread(id(1));
+    desk.ask_person(thread, "a");
+    desk.ask(thread, "b", Question::new("Now?", vec![]));
+    desk.restart_with(&[id(1)]);
+    assert!(!desk.press(thread, "b", Press::Skip), "of the turn");
+    assert!(desk.press(thread, "a", Press::Skip));
+}
+
+/// So many threads one after the other with nobody there, then the person is asked.
+#[test]
+fn threads_are_started_only_so_long_without_the_person() {
+    let mut desk = Desk::with_threads(0);
+    let mine = |desk: &mut Desk, number| {
+        let about = About {
+            origin: Origin::Person,
+            ..about(number, "Their own")
+        };
+        let thread = id(number);
+        desk.hear(Event::ThreadStarted { thread, about });
+    };
+    for number in 1..=MAX_STARTS_WITHOUT_PERSON {
+        assert!(desk.inbox.may_start(), "{number}");
+        desk.start(number);
+        mine(&mut desk, 1_000 + number);
+        if number % 5 == 0 {
+            desk.restart();
+        }
+    }
+    assert!(!desk.inbox.may_start());
+    desk.restart();
+    assert!(!desk.inbox.may_start());
+    desk.person_wrote();
+    assert!(desk.inbox.may_start());
+}
+
+/// What was heard for a write that failed is forgotten, all of it.
+#[test]
+fn what_was_never_written_down_was_never_heard() {
+    let begin = || {
+        let mut desk = Desk::with_threads(2);
+        desk.ask_person(Chat::Thread(id(1)), "a");
+        desk.report(2, "one");
+        desk
+    };
+    let mut desk = begin();
+    let before = desk.inbox.before();
+    for event in [
+        Event::PersonWrote(Chat::Coordinator),
+        Event::CoordinatorBusy,
+        Event::CameBack,
+        Event::Deleted { thread: id(2) },
+        Event::ThreadWrote,
+    ] {
+        desk.inbox.hear(desk.now, event);
+    }
+    desk.inbox.undo(before);
+    assert!(desk.inbox.to_save().is_none(), "nothing to write down");
+    assert!(desk.inbox.next().is_none(), "nor to do");
+    let after = |mut desk: Desk| {
+        desk.after(60);
+        desk.end(2, TurnEnd::Finished);
+        let is_answered = desk.press(Chat::Thread(id(1)), "a", Press::Skip);
+        desk.after(600);
+        let notices: Vec<_> = desk.notices.into_values().collect();
+        (desk.told, desk.shown.len(), is_answered, notices)
+    };
+    assert_eq!(after(desk), after(begin()));
 }

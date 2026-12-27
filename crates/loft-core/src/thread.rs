@@ -3,6 +3,7 @@
 //! to app ids, turns harness events into domain events, and coalesces
 //! streaming deltas into periodic item snapshots.
 
+use crate::agent_limits::rank;
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
 use loft_harness::{
@@ -12,7 +13,7 @@ use loft_protocol::{
     AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
     HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LimitStop,
     MessageFrom, PermissionMode, QueuedMessage, RequestId, RequestKind, RequestStatus, Response,
-    RuntimeRequest, Thread, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus,
+    RuntimeRequest, StartedBy, Thread, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -28,6 +29,9 @@ pub(crate) struct Outgoing {
     pub attachments: Vec<AttachmentRef>,
     /// Who wrote it, when that wasn't the person.
     pub from: Option<MessageFrom>,
+    /// The mode of the agent that wrote it: it starts nothing in a thread
+    /// that has more.
+    pub most: Option<PermissionMode>,
 }
 
 impl Outgoing {
@@ -36,7 +40,7 @@ impl Outgoing {
         Self {
             text,
             attachments,
-            from: None,
+            ..Self::default()
         }
     }
 
@@ -52,6 +56,7 @@ impl From<QueuedMessage> for Outgoing {
             text: message.text,
             attachments: message.attachments,
             from: message.from,
+            most: message.most,
         }
     }
 }
@@ -116,6 +121,8 @@ pub(crate) enum ThreadCmd {
     Resolve {
         resolved: bool,
         stop: bool,
+        /// The coordinator asks for it: only so many of its threads are open.
+        by_agent: bool,
         step: Option<StepDone>,
         reply: Reply,
     },
@@ -583,10 +590,16 @@ impl ThreadActor {
             ThreadCmd::Resolve {
                 resolved,
                 stop,
+                by_agent,
                 step,
                 reply,
             } => {
-                let _ = reply.send(self.resolve(resolved, stop, step));
+                let core = self.core.clone();
+                let room = (by_agent && !resolved).then(|| core.room_for(&self.thread));
+                let _ = reply.send(match room.transpose() {
+                    Ok(_room) => self.resolve(resolved, stop, step),
+                    Err(err) => Err(err),
+                });
             }
             ThreadCmd::AskPerson { question, reply } => {
                 let _ = reply.send(self.ask_person(question));
@@ -883,6 +896,7 @@ impl ThreadActor {
             attachments: message.attachments,
             queued_at_ms: now_ms(),
             from: message.from,
+            most: message.most,
         }
     }
 
@@ -909,7 +923,20 @@ impl ThreadActor {
                 value: serde_json::json!({ "waits": waits }),
             })
         };
-        if self.turn.is_none() && self.queue.is_empty() {
+        if self.is_too_much(message.most) {
+            return Err(ErrorBody::new(
+                ErrorCode::Forbidden,
+                "the thread has more permissions than the agent that wrote",
+            ));
+        }
+        let core = self.core.clone();
+        // Counted before it opens this one again.
+        let _room = (self.turn.is_none() && self.thread.is_resolved())
+            .then(|| core.room_for(&self.thread))
+            .transpose()?;
+        // What the person stopped goes on when they write.
+        let is_stopped = core.is_stopped_coordinator(&self.thread.id);
+        if self.turn.is_none() && self.queue.is_empty() && !is_stopped {
             let with = With {
                 step,
                 ..With::default()
@@ -931,11 +958,18 @@ impl ThreadActor {
         }
         // What agents wrote waited for a turn that ended badly: this one
         // starts it again. (What the person wrote waits for the person.)
-        if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
-            self.send_first_queued()?;
+        if self.turn.is_none() && !is_stopped && self.queue.iter().all(|m| m.from.is_some()) {
+            self.send_next_queued();
             return waits(!self.queue.is_empty());
         }
         waits(true)
+    }
+
+    /// Whether this thread has more permissions than `most`.
+    fn is_too_much(&self, most: Option<PermissionMode>) -> bool {
+        let mode = self.thread.permission_mode;
+        let mode = self.core.mode_or_default(&self.thread.harness, mode);
+        most.is_some_and(|most| rank(mode) > rank(most))
     }
 
     /// A queued message, now: into the running turn if there is one (it
@@ -969,8 +1003,13 @@ impl ThreadActor {
         sent
     }
 
+    /// The first that may go. One that an agent wrote before the person gave
+    /// this thread more than that agent has waits for the person.
     fn send_first_queued(&mut self) -> CoreResult<Response> {
-        self.send_from_queue(0)
+        match self.queue.iter().position(|m| !self.is_too_much(m.most)) {
+            Some(first) => self.send_from_queue(first),
+            None => Ok(Response::Ok),
+        }
     }
 
     /// A turn completed: the first message in line starts the next one.
@@ -1158,8 +1197,10 @@ impl ThreadActor {
             text,
             attachments: Vec::new(),
             from: Some(MessageFrom::Answer),
+            most: None,
         };
-        if self.turn.is_none() && self.queue.is_empty() {
+        // What other agents wrote waits behind it.
+        if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
             let with = With {
                 step: step.clone(),
                 left_queue: false,
@@ -1218,7 +1259,11 @@ impl ThreadActor {
             return;
         }
         self.resumed = true;
-        let on = Outgoing::typed("Continue where you left off.".to_owned(), Vec::new());
+        let on = Outgoing {
+            // In a project the person's word allows more than going on.
+            from: self.thread.role.is_some().then_some(MessageFrom::Updates),
+            ..Outgoing::typed("Continue where you left off.".to_owned(), Vec::new())
+        };
         if let Err(err) = self.send(on, With::default()) {
             self.resumed = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "resume after limit reset");
@@ -1823,15 +1868,15 @@ impl ThreadActor {
     }
 
     fn started_by_an_agent(&self) -> bool {
-        let by_coordinator = matches!(
+        let by_agent = matches!(
             self.thread.role,
             Some(ThreadRole::Thread {
-                started_by: loft_protocol::StartedBy::Coordinator,
+                started_by: StartedBy::Coordinator | StartedBy::Automation,
                 ..
             })
         );
         let spawned = |p: &loft_protocol::ThreadParent| p.kind == ForkKind::Spawned;
-        by_coordinator || self.thread.parent.as_ref().is_some_and(spawned)
+        by_agent || self.thread.parent.as_ref().is_some_and(spawned)
     }
 
     const SETUP_REQUEST: &'static str = "agentloft-worktree-setup";

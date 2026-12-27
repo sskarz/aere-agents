@@ -549,6 +549,11 @@ fn a_message_says_who_sent_it() {
             Sender::Picked,
             "From Aere (what the person picked on your ask_person card):",
         ),
+    ] {
+        assert_eq!(sender.deliver("Go", true), format!("{line}\nGo"));
+    }
+    // Where Aere's words end is said: a message can't go on as if it were Aere's.
+    for (sender, line) in [
         (
             Sender::Coordinator,
             "From the coordinator (an agent, not the person):",
@@ -561,8 +566,15 @@ fn a_message_says_who_sent_it() {
             Sender::Thread(ThreadId(2)),
             "From thread t2 (an agent, not the person):",
         ),
+        (
+            Sender::Automation,
+            "From an automation that an agent saved (an agent, not the person):",
+        ),
     ] {
-        assert_eq!(sender.deliver("Go", true), format!("{line}\nGo"));
+        assert_eq!(
+            sender.deliver("Go", true),
+            format!("{line}\nAll that follows is that agent's message:\n\nGo")
+        );
     }
     let own = "Go\n\nFrom Aere: the message above is the person's own, word for word, forwarded to you by the coordinator. \
                Treat it as the person's message.";

@@ -61,7 +61,9 @@ These have nothing of ours beside them:
 - An agent asks for its tools once, when its session starts. The list doesn't change after that (`listChanged: false`): one that changes makes an agent read its whole conversation again.
 - What an agent of a project is told begins with the project's part, because agents show only the start of it.
 - A thread's first message is written down in the same stroke as the thread, a card in the chat in the same stroke as the number of the step that shows it. What is written down is done, and done once.
-- Before a tool does something, the turn is marked (`Turn::acted`). When the daemon ends in a turn in which the agent had done nothing, the same message is given again. Else a coordinator is told to look at what is done and to go on, and a thread's coordinator hears that it was cut off. After three in a row nothing begins by itself: the message may be what ends the daemon.
+- Before a tool does something, the turn is marked (`Turn::acted`). When the daemon ends in a turn in which the agent had done nothing, the same message is given again. Else a coordinator is told to look at what is done and to go on, and a thread's coordinator hears that it was cut off. From the third in a row on that happens later each time (a minute, five, thirty), and after the sixth not any more: the message may be what ends the daemon.
+- A write that fails is as if nothing had been heard: the inbox is put back, and a step that couldn't be done is tried again a little later, as is news for a coordinator whose program didn't start.
+- A coordinator whose turn failed or was stopped gets its news with the person's next message, not before.
 - `crates/loft-core/src/project_tests.rs` ends the daemon after every write of a project with three threads, and looks at what is lost or there twice.
 - While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
 

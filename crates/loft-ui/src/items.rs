@@ -928,6 +928,7 @@ fn render_item_spaced(
                 .when(space_above, |d| d.pt_5())
                 .children(from.as_ref().map(|from| {
                     div()
+                        .max_w(relative(0.82))
                         .text_xs()
                         .text_color(p.faint_foreground)
                         .child(written_by(from))
@@ -1179,12 +1180,17 @@ fn render_item_spaced(
 /// Who wrote a message that the person didn't.
 fn written_by(from: &MessageFrom) -> SharedString {
     match from {
-        MessageFrom::Forwarded { .. } => "Passed on by the coordinator".into(),
+        // What it said with it, the person never wrote.
+        MessageFrom::Forwarded { note: Some(note) } => {
+            format!("Passed on by the coordinator, which adds: {}", plain(note)).into()
+        }
+        MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
         MessageFrom::Updates => "News from the threads".into(),
         MessageFrom::Answer => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
         MessageFrom::Thread { number } => format!("Thread t{number}").into(),
         MessageFrom::OtherProject { name } => format!("The coordinator of {name}").into(),
+        MessageFrom::Automation => "An agent's automation".into(),
     }
 }
 

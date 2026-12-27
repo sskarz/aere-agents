@@ -21,6 +21,8 @@ pub const BATCH: Duration = Duration::from_secs(20);
 pub const MAX_WAIT_FOR_OTHERS: Duration = Duration::from_secs(2 * 60);
 /// Messages to the coordinator with nothing from the person between them, so that it and its threads don't go on for ever.
 pub const MAX_WITHOUT_PERSON: u32 = 6;
+/// Threads that a coordinator starts with nothing from the person between them: each costs them something.
+pub const MAX_STARTS_WITHOUT_PERSON: u32 = 24;
 /// Kept while nobody has written to the coordinator. More than that: the oldest go.
 pub const MAX_CARDS: usize = 60;
 /// An absence shorter than this needs no line.
@@ -310,7 +312,7 @@ impl fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Unshown {
     chat: Chat,
     request: Id,
@@ -318,7 +320,7 @@ struct Unshown {
 }
 
 /// Everything that outlives a restart.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Kept {
     name: String,
     is_muted: bool,
@@ -326,6 +328,9 @@ struct Kept {
     has_chat: bool,
     /// Messages to the coordinator since the person last wrote.
     told: u32,
+    /// Threads that the coordinator started since then.
+    #[serde(default)]
+    started: u32,
     /// Of the newest step.
     number: u64,
     #[serde(serialize_with = "without_secrets")]
@@ -364,6 +369,7 @@ impl Do {
     }
 }
 
+#[derive(Clone)]
 struct Away {
     since: Duration,
     news: VecDeque<(Id, News)>,
@@ -375,6 +381,19 @@ struct Away {
 
 /// Where ids and the marks around threads' words come from: random bytes that nobody can guess.
 pub type Chance = Box<dyn FnMut() -> [u8; 16] + Send>;
+
+/// An inbox as it was: [`Inbox::undo`].
+pub struct Before {
+    kept: Kept,
+    is_unsaved: bool,
+    is_free: bool,
+    is_chat_on_screen: bool,
+    away: Option<Away>,
+    forwards: Forwards,
+    asked_at: BTreeMap<Chat, Vec<Duration>>,
+    last_artifact: Option<(Id, ArtifactCard)>,
+    away_line: Option<Id>,
+}
 
 /// The inbox of one project's coordinator. The crate's page says how to use it.
 pub struct Inbox {
@@ -477,6 +496,50 @@ impl Inbox {
         }
         // Nothing in it can fail to be written: every key is text.
         serde_json::to_vec(&self.kept).ok()
+    }
+
+    /// The inbox as it is now, to go back to when what it hears next turns out not to have happened.
+    pub fn before(&self) -> Before {
+        Before {
+            kept: self.kept.clone(),
+            is_unsaved: self.is_unsaved,
+            is_free: self.is_free,
+            is_chat_on_screen: self.is_chat_on_screen,
+            away: self.away.clone(),
+            forwards: self.forwards.clone(),
+            asked_at: self.asked_at.clone(),
+            last_artifact: self.last_artifact.clone(),
+            away_line: self.away_line,
+        }
+    }
+
+    /// Forgets all it heard since [`Inbox::before`]. Only while nothing of it was written down.
+    pub fn undo(&mut self, before: Before) {
+        let Before {
+            kept,
+            is_unsaved,
+            is_free,
+            is_chat_on_screen,
+            away,
+            forwards,
+            asked_at,
+            last_artifact,
+            away_line,
+        } = before;
+        self.kept = kept;
+        self.is_unsaved = is_unsaved;
+        self.is_free = is_free;
+        self.is_chat_on_screen = is_chat_on_screen;
+        self.away = away;
+        self.forwards = forwards;
+        self.asked_at = asked_at;
+        self.last_artifact = last_artifact;
+        self.away_line = away_line;
+    }
+
+    /// Whether the coordinator may start one more thread before the person writes.
+    pub fn may_start(&self) -> bool {
+        self.kept.started < MAX_STARTS_WITHOUT_PERSON
     }
 
     /// The next thing to do. `None` also while there is something to save: only what is written down may be done.
@@ -701,6 +764,7 @@ impl Inbox {
     fn person_wrote(&mut self, chat: Chat) {
         self.is_unsaved = true;
         self.kept.told = 0;
+        self.kept.started = 0;
         match chat {
             Chat::Thread(thread) => self.forwards.wrote_to(thread),
             Chat::Coordinator => {
@@ -1028,6 +1092,9 @@ impl Inbox {
             thread.about = about;
             return;
         }
+        if about.origin == note::Origin::Coordinator {
+            self.kept.started = self.kept.started.saturating_add(1);
+        }
         let kind = CardKind::ThreadStarted {
             thread: id,
             label: format!("t{}", about.number),
@@ -1131,7 +1198,11 @@ impl Inbox {
         if let Some(thread) = self.kept.threads.get_mut(&id) {
             thread.program_ended();
             let chat = Chat::Thread(id);
-            self.drop_asks(|of, _, _| of == chat, &Settled::ThreadEnded);
+            // One that waits for the person still does.
+            self.drop_asks(
+                |of, _, holds_turn| of == chat && holds_turn,
+                &Settled::ThreadEnded,
+            );
         }
     }
 

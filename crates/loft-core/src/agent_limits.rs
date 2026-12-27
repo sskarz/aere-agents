@@ -15,9 +15,8 @@
 //!   it spawned or was started from, plus threads the person named in a
 //!   message of theirs in it (the composer's `@`, `loft_protocol::thread_ref`).
 //!   This holds in every mode: full access is about the caller's own work.
-//! - Whatever deletes, or lasts beyond the turn (automations, stopping a
-//!   thread it didn't start), is asked about in the thread first
-//!   ([`Core::ask_agent`]). Full access isn't asked.
+//! - Whatever deletes, or lasts beyond the turn (automations), is asked about
+//!   in the thread first ([`Core::ask_agent`]). Full access isn't asked.
 
 use crate::{Core, CoreResult};
 use loft_protocol::{

@@ -250,6 +250,8 @@ pub enum ThreadRole {
 pub enum StartedBy {
     Person,
     Coordinator,
+    /// An automation that an agent saved. (The person's own start theirs.)
+    Automation,
 }
 
 /// Per-harness session state kept across cross-harness handoffs.
@@ -526,6 +528,10 @@ pub struct QueuedMessage {
     /// Who wrote it, when that wasn't the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<MessageFrom>,
+    /// An agent wrote it, with this mode. While the thread has more, the
+    /// message waits for the person to send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<PermissionMode>,
 }
 
 /// Who a message to an agent comes from, when it isn't the person. The
@@ -552,6 +558,8 @@ pub enum MessageFrom {
     OtherProject {
         name: String,
     },
+    /// An automation that an agent saved: its prompt.
+    Automation,
 }
 
 /// Where a fork came from (ADR-0011).

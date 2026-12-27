@@ -2,11 +2,11 @@
 //! Workbench services on the core: scoped file access, diffs from
 //! checkpoints, and agent-facing thread queries (ADR-0013).
 
-use crate::{Core, CoreResult, internal};
+use crate::{Core, CoreResult, internal, projects};
 use loft_protocol::{
     DiffFileStat, DiffResult, DiffScope, DirEntry, ErrorBody, ErrorCode, FileContent, FsRoot,
-    GitFileActionKind, ItemBody, ItemStatus, ProjectId, ReadDetail, ThreadId, Turn, TurnStatus,
-    VerifyCheckResult, VerifyCheckSpec,
+    GitFileActionKind, ItemBody, ItemStatus, MessageFrom, ProjectId, ReadDetail, ThreadId, Turn,
+    TurnStatus, VerifyCheckResult, VerifyCheckSpec,
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -748,8 +748,13 @@ impl Core {
                 } => out.push_str(&format!(
                     "## Context handoff ({from_harness} -> {to_harness}; {selected_items} selected, {omitted_items} omitted) · {at}\n\n"
                 )),
-                ItemBody::UserMessage { text, .. } => {
-                    out.push_str(&format!("## User · {at}\n{text}\n\n"))
+                ItemBody::UserMessage { text, from, .. } => {
+                    let who = match from {
+                        None | Some(MessageFrom::Forwarded { .. }) => "User",
+                        Some(_) => "Not the user",
+                    };
+                    let text = projects::delivered(from.as_ref(), text);
+                    out.push_str(&format!("## {who} · {at}\n{text}\n\n"))
                 }
                 ItemBody::AssistantMessage { text } if !text.trim().is_empty() => {
                     out.push_str(&format!("## Assistant · {at}\n{text}\n\n"))

@@ -8,8 +8,8 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, ItemBody, ProjectId, Response, Thread, ThreadId, ThreadStatus,
-    ThreadWorkspace, WorktreeBase,
+    ErrorBody, ErrorCode, Event, ItemBody, ItemStatus, ProjectId, RequestStatus, Response, Thread,
+    ThreadId, ThreadStatus, ThreadWorkspace, TurnStatus, WorktreeBase,
 };
 use loft_store::now_ms;
 use std::path::{Path, PathBuf};
@@ -526,12 +526,45 @@ impl Core {
         thread.landed = false;
         thread.status = ThreadStatus::Archived;
         thread.updated_at_ms = now_ms();
-        self.save_thread(&thread)?;
+        thread.waiting_on.clear();
+        let mut events = self.end_what_ran(id)?;
+        events.push(Event::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        self.commit(events)?;
         Ok(Response::Thread { thread })
     }
 }
 
 impl Core {
+    /// What thread `id` was doing ended with its actor: neither the next
+    /// start of the daemon nor its coordinator has to take it for cut off.
+    fn end_what_ran(&self, id: &ThreadId) -> CoreResult<Vec<Event>> {
+        let (turns, items, requests) =
+            self.with_store(|s| Ok((s.running_turns()?, s.in_progress_items()?, s.requests(id)?)))?;
+        let items = items.into_iter().filter(|item| item.thread_id == *id);
+        let mut events: Vec<Event> = items
+            .map(|mut item| {
+                item.status = ItemStatus::Completed;
+                item.updated_at_ms = now_ms();
+                Event::ItemUpserted { item }
+            })
+            .collect();
+        let requests = requests.into_iter();
+        let open = requests.filter(|r| r.status == RequestStatus::Open);
+        events.extend(open.map(|mut request| {
+            request.status = RequestStatus::Expired;
+            Event::RequestUpdated { request }
+        }));
+        let turns = turns.into_iter().filter(|turn| turn.thread_id == *id);
+        events.extend(turns.map(|mut turn| {
+            turn.status = TurnStatus::Interrupted;
+            turn.ended_at_ms = Some(now_ms());
+            Event::TurnUpdated { turn }
+        }));
+        Ok(events)
+    }
+
     /// Delete a thread: stop it, remove its worktree (keeping the branch)
     /// and checkpoint refs, then erase it from the store.
     pub(crate) async fn delete_thread(self: &Arc<Self>, id: &ThreadId) -> CoreResult<Response> {

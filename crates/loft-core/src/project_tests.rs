@@ -8,8 +8,9 @@ use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
 use loft_protocol::{
-    CardPress, DiffScope, HarnessId, ItemBody, ItemStatus, MessageFrom, PermissionMode, ProjectId,
-    Request, Response, Thread, ThreadId, ThreadStatus, ToolKind, TurnStatus,
+    CardPress, DecisionKind, DiffScope, HarnessId, ItemBody, ItemStatus, MessageFrom,
+    PermissionMode, ProjectId, Request, Response, Thread, ThreadId, ThreadStatus, ToolKind,
+    TurnStatus,
 };
 use loft_store::{Life, Store};
 use serde_json::{Value, json};
@@ -19,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
+
+mod rules;
 
 /// Longer than anything takes that works. Only a broken test waits so long.
 const HUNG: Duration = Duration::from_secs(60);
@@ -109,6 +112,14 @@ struct Log {
     /// confirmed.
     sent: BTreeMap<String, bool>,
     reported: BTreeMap<String, bool>,
+    /// Every message as its agent got it.
+    heard: Vec<String>,
+    /// Agents that were told to wait still do.
+    holds: bool,
+    /// The agents' programs don't start.
+    is_broken: bool,
+    /// What the person decided, by what the agent asked.
+    decided: HashMap<String, DecisionKind>,
 }
 
 type Doing<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
@@ -151,21 +162,23 @@ impl Working {
     async fn call(&self, name: &str, arguments: Value) -> Answered {
         self.live().await;
         let id = uuid::Uuid::new_v4().to_string();
+        // The daemon hears of the call from the tool first, as with some of
+        // the real ones.
+        let answer = call(&self.core, &self.pass, name, arguments.clone()).await;
+        self.live().await;
         let _ = self.events.send(HarnessEvent::ItemStarted {
             native_id: id.clone(),
             body: ItemBody::ToolCall {
                 tool: format!("mcp__agentloft__{name}"),
                 tool_kind: ToolKind::Mcp,
                 title: name.to_owned(),
-                input: arguments.clone(),
+                input: arguments,
                 output: None,
                 is_error: false,
                 images: Vec::new(),
             },
             parent: None,
         });
-        let answer = call(&self.core, &self.pass, name, arguments).await;
-        self.live().await;
         let _ = self.events.send(HarnessEvent::ItemCompleted {
             native_id: id,
             body: None,
@@ -242,6 +255,7 @@ impl Harness for StandIn {
     }
 
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+        anyhow::ensure!(!crate::lock(&self.log).is_broken, "no such program");
         let (handle, ends) = SessionHandle::pair();
         let core = self.core.get().and_then(Weak::upgrade).unwrap();
         let pass = core.agent_with_key(&cfg.env[SESSION_PASS_ENV]).unwrap();
@@ -257,6 +271,9 @@ impl Harness for StandIn {
         Ok(handle)
     }
 }
+
+/// Said at the end of a turn that fails.
+const FAILS: &str = "It broke.";
 
 async fn run(mut ends: SessionEnds, working: Working, script: Script) {
     working.live().await;
@@ -275,6 +292,7 @@ async fn run(mut ends: SessionEnds, working: Working, script: Script) {
         };
         working.live().await;
         ends.emit(HarnessEvent::TurnStarted);
+        crate::lock(&working.log).heard.push(input.text.clone());
         let turn = script(&working, input.text);
         tokio::pin!(turn);
         let said = loop {
@@ -283,15 +301,19 @@ async fn run(mut ends: SessionEnds, working: Working, script: Script) {
                 command = ends.commands.recv() => match command {
                     Some(SessionCommand::Interrupt) => break None,
                     Some(SessionCommand::Shutdown) | None => return,
+                    Some(SessionCommand::Respond { native_request_id, decision, .. }) => {
+                        let mut log = crate::lock(&working.log);
+                        log.decided.insert(native_request_id, decision);
+                    }
                     _ => {}
                 },
             }
         };
         working.live().await;
-        let status = if said.is_some() {
-            TurnStatus::Completed
-        } else {
-            TurnStatus::Interrupted
+        let status = match said.as_deref() {
+            Some(FAILS) => TurnStatus::Failed,
+            Some(_) => TurnStatus::Completed,
+            None => TurnStatus::Interrupted,
         };
         if let Some(text) = said {
             let native_id = uuid::Uuid::new_v4().to_string();
@@ -311,7 +333,7 @@ async fn run(mut ends: SessionEnds, working: Working, script: Script) {
         ends.emit(HarnessEvent::TurnCompleted {
             status,
             usage: None,
-            error: None,
+            error: (status == TurnStatus::Failed).then(|| "It broke.".to_owned()),
         });
     }
     ends.emit(HarnessEvent::Exited {
@@ -469,7 +491,9 @@ const PARTS: [&str; 3] = ["roof", "walls", "floor"];
 fn lead(me: &Working, message: String) -> Doing<'_> {
     Box::pin(async move {
         for line in message.lines().filter(|l| l.contains("Which colour")) {
-            me.mind(|m| m.questions.push(line.trim().to_owned()));
+            // Aere's words may stand before it.
+            let at = line.find("Which colour").unwrap_or_default();
+            me.mind(|m| m.questions.push(line[at..].trim().to_owned()));
         }
         // Asked for the first time it begins at once. Later it looks: it may
         // have started one and never heard that it did.
@@ -512,7 +536,14 @@ fn lead(me: &Working, message: String) -> Doing<'_> {
         for (part, row) in listed {
             if row.contains("Cut off") {
                 let thread = me.mind(|m| m.threads[part].clone());
-                me.send("message_thread", "Go on.", json!({ "thread": thread }))
+                // What it was told last may never have reached its program.
+                let read = json!({ "thread": thread, "last": 30 });
+                let read = me.call("read_thread", read).await.text;
+                let on = match read.contains("Red, to: ") {
+                    true => "Go on. Red, to: your question.",
+                    false => "Go on.",
+                };
+                me.send("message_thread", on, json!({ "thread": thread }))
                     .await;
             }
         }
@@ -800,15 +831,18 @@ fn nothing_is_lost_or_done_twice_wherever_the_daemon_is_killed() {
     try_all(&lives);
 }
 
-/// And again soon after it was started again. (Three times in a row is where
-/// it stops by itself: `MAX_CUT_OFF`.)
+/// And again soon after it was started again, up to four times in a row.
 #[test]
-fn nothing_is_lost_or_done_twice_when_it_is_killed_twice() {
+fn nothing_is_lost_or_done_twice_when_it_is_killed_again_and_again() {
     let writes = alone(build(&[]));
     let first = (1..=writes).step_by(3);
     let lives: Vec<_> = first
         .zip((1..=40).cycle())
-        .map(|(a, b)| vec![a, b])
+        .map(|(a, b)| match b % 4 {
+            0 => vec![a, b / 8 + 1, 4],
+            1 => vec![a, 5, b / 8 + 1, 3],
+            _ => vec![a, b],
+        })
         .collect();
     try_all(&lives);
 }
@@ -837,7 +871,7 @@ fn toil(_: &Working, _: String) -> Doing<'_> {
 struct Lead {
     daemon: Daemon,
     /// Its folder goes with it.
-    _machine: Machine,
+    machine: Machine,
     project: ProjectId,
     chat: ThreadId,
     _key: crate::agent_role::SessionKey,
@@ -856,7 +890,7 @@ impl Lead {
         let (_key, agent) = crate::tests::agent_of(&daemon.core, &chat);
         Self {
             daemon,
-            _machine: machine,
+            machine,
             project,
             chat,
             _key,
@@ -919,7 +953,7 @@ async fn a_thread_never_gets_more_than_its_coordinator_has() {
 }
 
 /// Six threads, also when more are asked for in one moment.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn so_many_threads_and_no_more() {
     let lead = Arc::new(Lead::new(toil).await);
     let mut starts = tokio::task::JoinSet::new();
@@ -946,7 +980,7 @@ async fn so_many_threads_and_no_more() {
 }
 
 /// Windows that open a project's coordinator at once get the same one.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_has_one_coordinator() {
     let machine = Machine::new(rest, rest);
     let daemon = machine.start(None);
@@ -1018,6 +1052,7 @@ async fn a_question_waits_for_the_person_and_is_answered_once() {
     let daemon = machine.start(None);
     let (_, _, _, requests) = thread_snapshot(&daemon.core, &door);
     let mut presses = tokio::task::JoinSet::new();
+    let options = ["Oak", "Pine"];
     for picked in [0, 1, 0, 1] {
         let press = Request::PressCard {
             project_id: project.clone(),
@@ -1028,11 +1063,12 @@ async fn a_question_waits_for_the_person_and_is_answered_once() {
             },
         };
         let core = daemon.core.clone();
-        presses.spawn(async move { core.handle(press).await });
+        presses.spawn(async move { (picked, core.handle(press).await) });
     }
     let pressed = presses.join_all().await;
-    let taken = pressed.iter().filter(|p| p.is_ok()).count();
-    assert_eq!(taken, 1, "{pressed:?}");
+    let taken: Vec<_> = pressed.iter().filter(|(_, p)| p.is_ok()).collect();
+    assert_eq!(taken.len(), 1, "{pressed:?}");
+    let (taken, other) = (options[taken[0].0], options[1 - taken[0].0]);
     until("the thread worked on the answer", || {
         let turns = daemon.core.with_store(|s| s.turns(&door)).unwrap();
         turns.len() == 2 && is_free(&daemon.core, &door)
@@ -1041,8 +1077,8 @@ async fn a_question_waits_for_the_person_and_is_answered_once() {
     let told = delivered(&daemon.core, &door);
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(
-        told[1].0.contains("Oak") != told[1].0.contains("Pine"),
-        "{told:?}"
+        told[1].0.contains(taken) && !told[1].0.contains(other),
+        "{taken}: {told:?}"
     );
 }
 
@@ -1075,6 +1111,33 @@ async fn only_the_person_has_a_thread_stopped() {
     assert!(lead.threads()[0].is_resolved());
 }
 
+/// Nor may a coordinator that works on what an agent wrote.
+#[tokio::test]
+async fn an_agents_word_isnt_enough_to_stop_a_thread() {
+    let begins: Script = |_, message| {
+        Box::pin(async move {
+            if message != "Begin." {
+                std::future::pending::<()>().await;
+            }
+            "Done.".to_owned()
+        })
+    };
+    let lead = Lead::with(begins, toil).await;
+    lead.person_writes("Begin.").await;
+    until("it is read", || is_free(&lead.daemon.core, &lead.chat)).await;
+    assert!(!lead.start("Look").await.is_error);
+    let child = lead.threads().remove(0);
+    until("it works", || !is_free(&lead.daemon.core, &child.id)).await;
+    let (_key, agent) = crate::tests::agent_of(&lead.daemon.core, &child.id);
+    let ask = json!({ "question": "Shall I stop?" });
+    let asked = call(&lead.daemon.core, &agent, "ask_coordinator", ask).await;
+    assert!(!asked.is_error, "{}", asked.text);
+    until("both work", || !is_free(&lead.daemon.core, &lead.chat)).await;
+    let stop = json!({ "thread": "t1", "stop": true });
+    assert!(lead.call("resolve_thread", stop).await.is_error);
+    assert!(!is_free(&lead.daemon.core, &child.id));
+}
+
 /// What the person wrote goes on in their own words, once to each thread.
 /// A command of an agent's isn't sent on as one.
 #[tokio::test]
@@ -1094,8 +1157,8 @@ async fn the_persons_words_are_passed_on() {
 
     lead.person_writes("/clear").await;
     until("it is read too", || {
-        let turns = lead.daemon.core.with_store(|s| s.turns(&lead.chat));
-        turns.unwrap().len() == 2 && is_free(&lead.daemon.core, &lead.chat)
+        let told = delivered(&lead.daemon.core, &lead.chat);
+        told.iter().any(|(text, _)| text == "/clear") && is_free(&lead.daemon.core, &lead.chat)
     })
     .await;
     assert!(lead.call("start_thread", pass_on).await.is_error);

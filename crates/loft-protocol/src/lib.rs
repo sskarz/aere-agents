@@ -746,7 +746,8 @@ pub enum Request {
     /// An agent starts another thread (orchestration): a child of `from`,
     /// with `from`'s agent, model, effort and permissions unless given, in
     /// `from`'s workspace (or a new worktree from it), sent `prompt` at
-    /// once. Answers `Response::Thread`.
+    /// once. Answers `Response::Thread`. agentloft's own, kept for merges
+    /// from there: agents start threads with their project's tools.
     SpawnThread {
         from: ThreadId,
         prompt: String,
@@ -850,7 +851,8 @@ pub enum Request {
     },
     /// Sign every browser out (the pairing link keeps working).
     WebRevokeAllSessions,
-    /// Agent-facing thread queries (Agentloft MCP server, ADR-0013).
+    /// Agent-facing thread queries (ADR-0013). agentloft's own, kept for
+    /// merges from there, as `SpawnThread` is.
     ListThreads {
         #[serde(default)]
         query: Option<String>,

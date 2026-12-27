@@ -1071,12 +1071,21 @@ mod tests {
             .unwrap();
         store.commit_with(vec![], &[write(None, Some(4))]).unwrap();
         assert_eq!(store.inbox(&p.id).unwrap(), (Some(b"one".to_vec()), 4));
+        // What was done stays done.
+        store.commit_with(vec![], &[write(None, Some(3))]).unwrap();
+        assert_eq!(store.inbox(&p.id).unwrap(), (Some(b"one".to_vec()), 4));
         // The project is there already: nothing of this is written.
         store
             .commit_with(added, &[write(Some(b"two"), Some(5))])
             .unwrap_err();
         assert_eq!(store.inbox(&p.id).unwrap(), (Some(b"one".to_vec()), 4));
         assert_eq!(store.new_thread_number(&p.id).unwrap(), 2);
+        // Put aside, it is kept, and so is what was done.
+        store.put_inbox_aside(&p.id).unwrap();
+        assert_eq!(store.inbox(&p.id).unwrap(), (None, 4));
+        let aside = "SELECT unreadable FROM project_work";
+        let aside: Vec<u8> = store.conn.query_row(aside, [], |r| r.get(0)).unwrap();
+        assert_eq!(aside, b"one");
         let gone = Event::ProjectRemoved {
             project_id: p.id.clone(),
         };
@@ -1342,6 +1351,7 @@ mod tests {
             attachments: vec![],
             queued_at_ms: 1,
             from: None,
+            most: None,
         };
         let update = |queue: Vec<loft_protocol::QueuedMessage>| Event::QueueUpdated {
             thread_id: t.id.clone(),

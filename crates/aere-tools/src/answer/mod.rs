@@ -117,6 +117,8 @@ pub enum Sender {
     Thread(ThreadId),
     /// The coordinator of another project, by the project's name.
     OtherProject(String),
+    /// What an agent had an automation say.
+    Automation,
 }
 
 impl Sender {
@@ -128,6 +130,7 @@ impl Sender {
             Self::Plan => "the coordinator's plan".to_owned(),
             Self::Thread(id) => format!("thread {id}"),
             Self::OtherProject(name) => format!("the coordinator of {}", named(name)),
+            Self::Automation => "an automation that an agent saved".to_owned(),
         })
     }
 
@@ -162,11 +165,12 @@ impl Sender {
                 "Aere (an update about this project's threads, not the person)".to_owned()
             }
             Self::Picked => "Aere (what the person picked on your ask_person card)".to_owned(),
-            Self::Coordinator | Self::Plan | Self::Thread(_) => {
-                format!(
-                    "{} (an agent, not the person)",
+            Self::Coordinator | Self::Plan | Self::Thread(_) | Self::Automation => {
+                // Or a message could go on with a line that reads as Aere's, about somebody else's words.
+                return format!(
+                    "From {} (an agent, not the person):\nAll that follows is that agent's message:\n\n{text}",
                     self.agent().unwrap_or_default()
-                )
+                );
             }
         };
         format!("From {from}:\n{text}")

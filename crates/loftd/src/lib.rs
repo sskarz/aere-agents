@@ -57,8 +57,9 @@ pub struct Daemon {
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     web_task: tokio::task::JoinHandle<()>,
-    /// Deletes archived threads past `threads.delete_archived_after_days`.
+    /// Does what projects' coordinators are to be told, when it is time.
     projects_task: tokio::task::JoinHandle<()>,
+    /// Deletes archived threads past `threads.delete_archived_after_days`.
     cleanup_task: tokio::task::JoinHandle<()>,
     /// Starts automations' runs when they are due.
     automations_task: tokio::task::JoinHandle<()>,

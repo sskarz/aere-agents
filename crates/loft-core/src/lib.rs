@@ -701,7 +701,7 @@ impl Core {
         turn_id: &loft_protocol::TurnId,
     ) -> CoreResult<Outgoing> {
         let items = self.with_store(|s| s.items(thread_id))?;
-        let mut by = None;
+        let mut by: Option<Option<loft_protocol::MessageFrom>> = None;
         let mut texts = Vec::new();
         let mut images = Vec::new();
         for item in items {
@@ -714,9 +714,14 @@ impl Core {
                 from,
             } = item.body
             {
-                by.get_or_insert(from);
+                // All of it counts as the first one's. That is no more than
+                // it is, but for what an agent wrote into the person's.
+                let is_same = *by.get_or_insert_with(|| from.clone()) == from;
                 if !text.trim().is_empty() {
-                    texts.push(text);
+                    texts.push(match from {
+                        Some(_) if !is_same => projects::delivered(from.as_ref(), &text),
+                        _ => text,
+                    });
                 }
                 images.extend(
                     attachments
@@ -735,6 +740,7 @@ impl Core {
             text: texts.join("\n\n"),
             attachments: images,
             from: by.flatten(),
+            most: None,
         })
     }
 
@@ -1386,6 +1392,7 @@ impl Core {
         }
         events.extend(resumed);
         self.commit(events)?;
+        self.number_old_threads()?;
         Ok(recovered_turns)
     }
 
@@ -1967,6 +1974,7 @@ impl Core {
                 self.thread_call(&thread_id, |reply| ThreadCmd::Resolve {
                     resolved,
                     stop: false,
+                    by_agent: false,
                     step: None,
                     reply,
                 })
@@ -2008,14 +2016,8 @@ impl Core {
                 decision,
                 reply: answer,
             } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::Respond {
-                    request_id,
-                    decision,
-                    answer,
-                    step: None,
-                    reply,
-                })
-                .await
+                self.respond(&thread_id, request_id, decision, answer, None)
+                    .await
             }
             Request::SetPermissionMode { thread_id, mode } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SetPermissionMode {
@@ -2914,6 +2916,24 @@ impl Core {
             started_by,
             resolved: false,
         }))
+    }
+
+    /// Threads from before projects had numbers for them get theirs, the
+    /// oldest first.
+    fn number_old_threads(&self) -> CoreResult<()> {
+        let (projects, mut threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
+        threads.retain(|t| t.role.is_none());
+        threads.sort_by_key(|t| t.created_at_ms);
+        for mut thread in threads {
+            let Some(project) = projects.iter().find(|p| p.id == thread.project_id) else {
+                continue;
+            };
+            thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+            if thread.role.is_some() {
+                self.commit(vec![Event::ThreadUpdated { thread }])?;
+            }
+        }
+        Ok(())
     }
 
     /// The agent set for the project (Settings ▸ Projects), or this one.

@@ -26,7 +26,7 @@ use loft_protocol::{
 };
 use loft_store::now_ms;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use uuid::Uuid;
 
 /// Those that are done here. The others come with the notes, the artifacts
@@ -42,10 +42,13 @@ const READY: [Name; 9] = [
     Name::Report,
     Name::AskPerson,
 ];
-const NOT_READY: &str = "This version of Aere has no memory tool, no artifacts, no propose_threads and no aere-projects \
-     skill yet: go on without them.";
+const NOT_READY: &str =
+    "(No memory tool, artifacts, propose_threads or aere-projects skill in this version yet.)";
 /// Rows of `list_threads`.
 const LISTED: usize = 40;
+
+/// How [`Core::room_for`] refuses.
+const FULL: ErrorCode = ErrorCode::Unsupported;
 
 /// Done, or why not: both are answers for the agent.
 type Done = Result<Answer, Refusal>;
@@ -105,12 +108,6 @@ impl Caller {
         threads
             .find(|t| number(t) == id && t.status != ThreadStatus::Archived)
             .ok_or(Problem::NoSuchThread)
-    }
-
-    /// As many as there may be, `but` this one.
-    fn is_full(&self, but: Option<&ThreadId>) -> bool {
-        let open = self.threads.iter().filter(|t| is_open(t));
-        open.filter(|t| Some(&t.id) != but).count() >= limits::THREADS
     }
 
     /// Where `of` works.
@@ -183,7 +180,8 @@ impl Core {
             let mut tools = seat.tools();
             tools.retain(|tool| READY.iter().any(|one| one.as_str() == tool.name));
             let told = seat.instructions("", Some(&place), false);
-            (tools, format!("{told}\n\n{NOT_READY}"))
+            // First: some agents get only the beginning.
+            (tools, format!("{NOT_READY}\n\n{told}"))
         };
         Ok(Response::Json {
             value: serde_json::json!({ "tools": tools, "instructions": instructions }),
@@ -309,6 +307,10 @@ impl Core {
                         started_by: StartedBy::Coordinator,
                         ..
                     }) => words::StartedBy::Coordinator,
+                    Some(ThreadRole::Thread {
+                        started_by: StartedBy::Automation,
+                        ..
+                    }) => words::StartedBy::Automation,
                     _ => words::StartedBy::Person,
                 },
                 report: wire(thread.id.as_str()).and_then(|id| reports.get(&id).cloned()),
@@ -414,6 +416,7 @@ impl Core {
                 text: task,
                 attachments: Vec::new(),
                 from: Some(MessageFrom::Coordinator),
+                most: None,
             },
             Some(persons) => Outgoing {
                 from: Some(MessageFrom::Forwarded {
@@ -488,18 +491,53 @@ impl Core {
         Ok(words::started(&started, nonce()))
     }
 
+    /// Whether a project's coordinator has as many threads open as it may.
+    /// Those of the person and of automations are theirs.
+    fn is_full(&self, project: &ProjectId) -> CoreResult<bool> {
+        let threads = self.with_store(|s| s.threads())?;
+        let of_coordinator = threads.iter().filter(|t| {
+            t.project_id == *project
+                && is_open(t)
+                && matches!(
+                    t.role,
+                    Some(ThreadRole::Thread {
+                        started_by: StartedBy::Coordinator,
+                        ..
+                    })
+                )
+        });
+        Ok(of_coordinator.count() >= limits::THREADS)
+    }
+
+    /// Before an agent opens `thread` again. No other one opens or starts
+    /// while this is held.
+    pub(crate) fn room_for(&self, thread: &Thread) -> CoreResult<MutexGuard<'_, ()>> {
+        let starting = lock(&self.starting_threads);
+        let is_counted = matches!(
+            thread.role,
+            Some(ThreadRole::Thread {
+                started_by: StartedBy::Coordinator,
+                resolved: true,
+                ..
+            })
+        );
+        if is_counted && self.is_full(&thread.project_id)? {
+            return Err(ErrorBody::new(FULL, "enough threads are open"));
+        }
+        Ok(starting)
+    }
+
     /// The thread and its first message are written down in one stroke.
     fn create_with_message(&self, thread: &mut Thread, message: Outgoing) -> Result<(), Refusal> {
         // How many there are is counted before the next one comes.
         let _starting = lock(&self.starting_threads);
-        let caller_threads = self.with_store(|s| s.threads()).map_err(trouble)?;
         let project = self.project(&thread.project_id);
         let project = project.map_err(|_| Problem::ProjectGone)?;
-        let of_project = caller_threads
-            .iter()
-            .filter(|t| t.project_id == project.id && t.number().is_some() && is_open(t));
-        if of_project.count() >= limits::THREADS {
+        if self.is_full(&project.id).map_err(trouble)? {
             return Err(Problem::ThreadsFull.into());
+        }
+        if !self.may_start(&project.id) {
+            return Err(Problem::StartedTooMany.into());
         }
         thread.role = self
             .role_in(&project, StartedBy::Coordinator)
@@ -515,6 +553,7 @@ impl Core {
                 attachments: message.attachments,
                 queued_at_ms: now_ms(),
                 from: message.from,
+                most: message.most,
             }],
         };
         self.commit(vec![created, queued]).map_err(trouble)?;
@@ -573,13 +612,11 @@ impl Core {
         if to.id == caller.me.id {
             return Err(Problem::ItsYou.into());
         }
-        if to.is_resolved() && caller.is_full(Some(&to.id)) {
-            return Err(Problem::ThreadsFullToWake(id).into());
-        }
         // The person may have given it more since.
         let mode = self.mode_or_default(&to.harness, to.permission_mode);
         self.check_agent_grants(&caller.me.id, mode, "the thread it writes to")
             .map_err(trouble)?;
+        let most = Some(self.mode_or_default(&caller.me.harness, caller.me.permission_mode));
         let text = plain(&text);
         let project = &caller.project.id;
         let message = if forward {
@@ -589,6 +626,7 @@ impl Core {
                 from: Some(MessageFrom::Forwarded {
                     note: (!text.is_empty()).then(|| text.clone()),
                 }),
+                most,
                 ..persons
             }
         } else {
@@ -602,6 +640,7 @@ impl Core {
                         number: caller.me.number().unwrap_or_default(),
                     }
                 }),
+                most,
             }
         };
         let counted = if forward {
@@ -627,10 +666,10 @@ impl Core {
                 if let Some(to) = wire {
                     self.was_not_forwarded(project, to);
                 }
-                Err(if err.code == ErrorCode::Conflict {
-                    Problem::QueueFull(id)
-                } else {
-                    Problem::CantWake(id)
+                Err(match err.code {
+                    ErrorCode::Conflict => Problem::QueueFull(id),
+                    FULL => Problem::ThreadsFullToWake(id),
+                    _ => Problem::CantWake(id),
                 }
                 .into())
             }
@@ -688,6 +727,7 @@ impl Core {
             from: Some(MessageFrom::OtherProject {
                 name: caller.project.name.clone(),
             }),
+            most: Some(self.mode_or_default(&caller.me.harness, caller.me.permission_mode)),
         };
         match self.deliver(&to.id, message).await {
             Ok(true) => Ok(words::sent_to_project(&other.name, words::Reached::Busy)),
@@ -723,6 +763,9 @@ impl Core {
             from: Some(MessageFrom::Thread {
                 number: caller.me.number().unwrap_or_default(),
             }),
+            // A thread mostly has less than its coordinator, and asks it all
+            // the same: what it writes is marked as an agent's.
+            most: None,
         };
         match self.deliver(&to.id, message).await {
             Ok(_) => Ok(words::asked_coordinator()),
@@ -731,7 +774,7 @@ impl Core {
                 Err(if err.code == ErrorCode::Conflict {
                     Problem::CoordinatorQueueFull
                 } else {
-                    Problem::NoCoordinator
+                    Problem::CantWakeCoordinator
                 }
                 .into())
             }
@@ -757,6 +800,7 @@ impl Core {
         let resolved = self.thread_call(&thread.id, |reply| ThreadCmd::Resolve {
             resolved: true,
             stop,
+            by_agent: true,
             step: None,
             reply,
         });
@@ -776,16 +820,17 @@ impl Core {
         if !thread.is_resolved() {
             return Ok(words::not_resolved(id));
         }
-        if caller.is_full(None) {
-            return Err(Problem::ThreadsFullToReopen.into());
-        }
         let reopened = self.thread_call(&thread.id, |reply| ThreadCmd::Resolve {
             resolved: false,
             stop: false,
+            by_agent: true,
             step: None,
             reply,
         });
-        reopened.await.map_err(trouble)?;
+        reopened.await.map_err(|err| match err.code {
+            FULL => Problem::ThreadsFullToReopen.into(),
+            _ => trouble(err),
+        })?;
         Ok(words::reopened(id))
     }
 
