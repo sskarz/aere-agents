@@ -3348,8 +3348,8 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     }
 }
 
-/// Whether somebody sees what stands in `bounds`: half of it, or as much as
-/// there is room for.
+/// Whether somebody sees what stands in `bounds`: its end, where the buttons
+/// are, and half of it or as much as there is room for.
 fn seen(
     bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
     view: gpui_kit::Bounds<gpui_kit::Pixels>,
@@ -3357,6 +3357,7 @@ fn seen(
     let shown = bounds.intersect(&view).size;
     shown.width > px(0.)
         && shown.height > px(0.)
+        && bounds.bottom() <= view.bottom() + px(1.)
         && shown.height * 2. >= bounds.size.height.min(view.size.height)
 }
 
@@ -4295,7 +4296,10 @@ mod tests {
         assert!(!seen(at(60., 50.), view));
         assert!(!seen(at(400., 50.), view));
         // Taller than there is room for.
-        assert!(seen(at(0., 1000.), view));
+        assert!(seen(at(-720., 1000.), view));
+        // There is more below than somebody has seen.
+        assert!(!seen(at(120., 1000.), view));
+        assert!(!seen(at(280., 50.), view));
         assert!(!seen(at(120., 50.), at(100., 0.)));
     }
 

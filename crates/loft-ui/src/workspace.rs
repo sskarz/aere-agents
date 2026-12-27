@@ -16,6 +16,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::message_scroller::MessageScroller;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight,
@@ -3096,6 +3097,11 @@ impl WorkspaceView {
         let Some((from, _)) = moved else {
             return;
         };
+        // Sent in the meantime: what is typed there now belongs there.
+        let begun = (self.store.read(cx).workspace.thread(&from)).is_none_or(|t| t.is_started());
+        if begun {
+            return;
+        }
         join(&mut self.pasted, &from, to);
         join(&mut self.page_notes, &from, to);
         join(&mut self.doc_notes, &from, to);
@@ -3103,20 +3109,17 @@ impl WorkspaceView {
         if let Some(images) = self.attachments.remove(&from) {
             self.add_images(to, images, cx);
         }
-        let Some(old) = self.composers.get(&from).cloned() else {
-            return;
-        };
-        let text = old.read(cx).value().to_string();
         self.typed.remove(&from);
-        if !text.is_empty() {
-            old.update(cx, |c, cx| c.set_value("", window, cx));
-            self.queue_draft_save(&from, &old, cx);
+        self.draft_saves.remove(&from);
+        let text = (self.composers.remove(&from)).map(|old| old.read(cx).value().to_string());
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
             self.back_to_composer(to, &text, window, cx);
             self.typed.insert(to.clone());
             if let Some(composer) = self.composers.get(to).cloned() {
                 self.queue_draft_save(to, &composer, cx);
             }
         }
+        self.store.update(cx, |s, cx| s.drop_emptied(from, cx));
     }
 
     /// Messages the daemon didn't take go back where they were typed.
@@ -4968,6 +4971,7 @@ impl WorkspaceView {
                     .into_any_element()
             })
             .collect();
+        let pinned_id = (model.open_requests().next()).map_or(String::new(), |r| r.id.to_string());
         let pinned: Vec<AnyElement> = ask_forms
             .into_iter()
             .map(|f| f.into_any_element())
@@ -5274,15 +5278,10 @@ impl WorkspaceView {
                             .when(!pinned.is_empty(), |d| {
                                 // A long one scrolls: its buttons and the box
                                 // below stay in the window.
-                                d.child(
-                                    v_flex()
-                                        .id("pinned-approvals")
-                                        .max_h(window.viewport_size().height * 0.5)
-                                        .overflow_y_scroll()
-                                        .gap_2()
-                                        .pb_2()
-                                        .children(pinned),
-                                )
+                                d.child(PinnedCards {
+                                    id: pinned_id.into(),
+                                    cards: pinned,
+                                })
                             })
                             // The card that asks is further up, or one of
                             // several may be.
@@ -6254,19 +6253,20 @@ impl WorkspaceView {
         .into_iter()
         .filter(|(id, _)| known(id).is_some_and(|s| !s.installed))
         .collect();
-        if ready && any && !self.welcomed {
+        let first = first_agent(
+            &store.default_harness,
+            &store.available_harnesses_all(),
+            |id| known(id).map(|s| s.installed),
+        );
+        if ready
+            && !self.welcomed
+            && let Some(first) = first
+        {
             self.welcomed = true;
-            // With an agent that is there.
-            let first = (store.available_harnesses_all().into_iter())
-                .map(|(id, _)| id)
-                .find(|id| installed(id))
-                .filter(|_| !installed(store.default_harness.as_str()));
             let store = self.store.clone();
             cx.defer(move |cx| {
                 store.update(cx, |s, cx| {
-                    if let Some(id) = first {
-                        s.default_harness = HarnessId(id);
-                    }
+                    s.default_harness = first;
                     s.new_chat(None, cx)
                 })
             });
@@ -7978,6 +7978,57 @@ fn confirm_delete_many(
 }
 
 /// "Remove “name”?": its threads are deleted, its files stay.
+/// Cards over the message box, half the window at most. It shows when there
+/// is more of them.
+#[derive(IntoElement)]
+struct PinnedCards {
+    /// The first card: the next one starts at its top.
+    id: SharedString,
+    cards: Vec<AnyElement>,
+}
+
+impl gpui_kit::RenderOnce for PinnedCards {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll =
+            window.use_keyed_state(self.id.clone(), cx, |_, _| gpui_kit::ScrollHandle::new());
+        let scroll = scroll.read(cx).clone();
+        div()
+            .relative()
+            .child(
+                v_flex()
+                    .id(self.id)
+                    .max_h(window.viewport_size().height * 0.5)
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .gap_2()
+                    .pb_2()
+                    .children(self.cards),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(Scrollbar::vertical(&scroll).mode(ScrollbarMode::Always)),
+            )
+    }
+}
+
+/// The agent a first chat is with: the usual one, else one that is there.
+/// `None` while it isn't known whether the usual one is.
+fn first_agent(
+    usual: &HarnessId,
+    enabled: &[(String, String)],
+    installed: impl Fn(&str) -> Option<bool>,
+) -> Option<HarnessId> {
+    let is_enabled = enabled.iter().any(|(id, _)| id == usual.as_str());
+    if is_enabled && installed(usual.as_str())? {
+        return Some(usual.clone());
+    }
+    (enabled.iter())
+        .find(|(id, _)| installed(id) == Some(true))
+        .map(|(id, _)| HarnessId(id.clone()))
+}
+
 fn confirm_remove_project(
     store: Entity<AppStore>,
     project_id: ProjectId,
@@ -8519,6 +8570,31 @@ fn dev_click(spec: String, window: &mut Window, cx: &mut Context<WorkspaceView>)
 #[cfg(test)]
 mod tests {
     use super::pretty_model;
+
+    #[test]
+    fn a_first_chat_is_with_an_agent_that_is_there() {
+        use loft_protocol::HarnessId;
+        let all = [HarnessId::CLAUDE, HarnessId::CODEX].map(|id| (id.to_owned(), String::new()));
+        let usual = HarnessId::claude();
+        let first = |enabled: &[(String, String)], claude, codex| {
+            let picked = super::first_agent(&usual, enabled, |id| match id {
+                HarnessId::CLAUDE => claude,
+                _ => codex,
+            });
+            picked.map(|id| id.0)
+        };
+        let (yes, no) = (Some(true), Some(false));
+        assert_eq!(first(&all, yes, yes).as_deref(), Some(HarnessId::CLAUDE));
+        assert_eq!(first(&all, no, yes).as_deref(), Some(HarnessId::CODEX));
+        // The other one answered first: that is no reason to take it.
+        assert_eq!(first(&all, None, yes), None);
+        assert_eq!(first(&all, no, no), None);
+        // Turned off.
+        assert_eq!(
+            first(&all[1..], yes, yes).as_deref(),
+            Some(HarnessId::CODEX)
+        );
+    }
 
     #[test]
     fn the_details_card_never_changes_how_many_panes_fit_by_itself() {

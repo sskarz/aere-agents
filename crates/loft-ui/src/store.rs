@@ -12,7 +12,8 @@ use loft_client::{Client, ClientEvent};
 use loft_config::Paths;
 use loft_protocol::{
     Attachment, DecisionKind, Delta, ErrorBody, Event, HarnessId, ItemBody, ItemId, ItemStatus,
-    ProjectId, Request, RequestId, Response, Snapshot, TerminalId, ThreadId, ThreadStatus, Topic,
+    PermissionMode, ProjectId, Request, RequestId, Response, Snapshot, TerminalId, Thread,
+    ThreadId, ThreadStatus, Topic,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -325,36 +326,77 @@ mod steer_tests {
         assert_eq!(rows.len(), 6);
     }
 
+    /// The names and new values of what a move sets.
+    fn steps(picked: &Picked, old: &Thread, new: &Thread) -> Vec<String> {
+        (picked.steps(old, new).into_iter())
+            .map(|r| match r {
+                Request::SetThreadHarness {
+                    harness,
+                    model: None,
+                    effort: None,
+                    ..
+                } => format!("agent {}", harness.as_str()),
+                Request::SetModel { model, .. } => format!("model {model:?}"),
+                Request::SetEffort { effort, .. } => format!("effort {effort:?}"),
+                Request::SetPermissionMode { mode, .. } => format!("mode {mode:?}"),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn blank(harness: HarnessId, mode: Option<PermissionMode>) -> Thread {
+        serde_json::from_value(serde_json::json!({
+            "id": ThreadId::new(), "project_id": ProjectId::new(), "title": "", "cwd": "/",
+            "harness": harness, "permission_mode": mode, "status": "idle",
+            "created_at_ms": 0, "updated_at_ms": 0,
+        }))
+        .expect("a thread")
+    }
+
     #[test]
     fn what_was_picked_goes_along_to_another_folder() {
-        use loft_protocol::PermissionMode;
-        let to = ThreadId::new();
-        assert!(Picked::default().requests(to.clone()).is_empty());
-        let mut picked = Picked {
-            model: Some(Some("small".into())),
-            mode: Some(Some(PermissionMode::ReadOnly)),
-            ..Default::default()
-        };
-        let kinds = |picked: &Picked| -> Vec<String> {
-            (picked.clone().requests(to.clone()).iter())
-                .map(|r| {
-                    serde_json::to_value(r).unwrap()["op"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect()
-        };
-        assert_eq!(kinds(&picked), ["set_model", "set_permission_mode"]);
-        // The agent first, with its model: it would start with its own.
-        picked.harness = Some(HarnessId::claude());
+        let (claude, codex) = (HarnessId::claude(), HarnessId(HarnessId::CODEX.into()));
+        let ask = Some(PermissionMode::AskAll);
+        let (old, new) = (blank(claude.clone(), ask), blank(claude.clone(), ask));
+        let mut picked = Picked::default();
+        assert_eq!(steps(&picked, &old, &new), [""; 0]);
+        // Nothing picked: the new folder's own agent stays.
+        assert_eq!(steps(&picked, &old, &blank(codex.clone(), ask)), [""; 0]);
+
+        picked.model = Some(Some("small".into()));
+        picked.effort = Some(None);
+        picked.mode = Some(Some(PermissionMode::FullAccess));
+        let set = [
+            "model Some(\"small\")",
+            "effort None",
+            "mode Some(FullAccess)",
+        ];
+        assert_eq!(steps(&picked, &old, &new), set);
+        // A model is one of its agent's, so that comes first.
+        let there = blank(codex.clone(), Some(PermissionMode::FullAccess));
+        let mut all = vec!["agent claude".to_owned()];
+        all.extend(set.map(String::from));
+        assert_eq!(steps(&picked, &old, &there), all);
+
+        // Another agent: what was picked for the first doesn't come back.
+        picked.switch_agent(codex);
         assert_eq!(
-            kinds(&picked),
-            ["set_thread_harness", "set_permission_mode"]
+            steps(&picked, &old, &new),
+            ["agent codex", "mode Some(AskAll)"]
         );
-        let first = serde_json::to_value(&picked.requests(to.clone())[0]).unwrap();
-        assert_eq!(first["model"], "small");
-        assert_eq!(first["thread_id"], to.as_str());
+    }
+
+    #[test]
+    fn a_folder_gives_an_agent_no_more_than_the_chat_showed() {
+        let with = |mode| blank(HarnessId::claude(), mode);
+        let none = Picked::default();
+        let (read, full) = (PermissionMode::ReadOnly, PermissionMode::FullAccess);
+        assert_eq!(
+            steps(&none, &with(Some(read)), &with(Some(full))),
+            ["mode Some(ReadOnly)"]
+        );
+        assert_eq!(steps(&none, &with(None), &with(Some(full))), ["mode None"]);
+        assert_eq!(steps(&none, &with(Some(full)), &with(Some(read))), [""; 0]);
     }
 
     #[test]
@@ -668,38 +710,68 @@ pub struct Picked {
     pub harness: Option<HarnessId>,
     pub model: Option<Option<String>>,
     pub effort: Option<Option<String>>,
-    pub mode: Option<Option<loft_protocol::PermissionMode>>,
+    pub mode: Option<Option<PermissionMode>>,
 }
 
 impl Picked {
-    /// What sets the same in `thread`. The agent goes first: another one
-    /// starts with a model and effort of its own.
-    fn requests(self, thread_id: ThreadId) -> Vec<Request> {
+    /// Another agent was picked: it comes with settings of its own.
+    fn switch_agent(&mut self, harness: HarnessId) {
+        *self = Self {
+            harness: Some(harness),
+            ..Default::default()
+        };
+    }
+
+    /// What `new` needs to take over from `old`, one after the other (the
+    /// agent sets the rest anew). What wasn't picked is as the new folder
+    /// has it, but the agent may do no more there than the chat showed.
+    fn steps(&self, old: &Thread, new: &Thread) -> Vec<Request> {
+        let id = || new.id.clone();
         let mut out = Vec::new();
-        let id = || thread_id.clone();
-        if let Some(harness) = self.harness {
+        // What was picked is for the agent it was picked with.
+        let harness = self.harness.as_ref().unwrap_or(&old.harness);
+        let another = *self != Self::default() && *harness != new.harness;
+        if another {
             out.push(Request::SetThreadHarness {
                 thread_id: id(),
-                harness,
-                model: self.model.flatten(),
-                effort: self.effort.flatten(),
+                harness: harness.clone(),
+                model: None,
+                effort: None,
             });
-        } else {
-            let model = self.model.map(|model| Request::SetModel {
-                thread_id: id(),
-                model,
-            });
-            let effort = self.effort.map(|effort| Request::SetEffort {
-                thread_id: id(),
-                effort,
-            });
-            out.extend(model.into_iter().chain(effort));
         }
-        out.extend(self.mode.map(|mode| Request::SetPermissionMode {
+        out.extend(self.model.clone().map(|model| Request::SetModel {
             thread_id: id(),
-            mode,
+            model,
         }));
+        out.extend(self.effort.clone().map(|effort| Request::SetEffort {
+            thread_id: id(),
+            effort,
+        }));
+        let (shown, there) = (old.permission_mode, new.permission_mode);
+        let mode = self.mode.unwrap_or(if freedom(shown) < freedom(there) {
+            shown
+        } else {
+            there
+        });
+        if another || mode != there {
+            out.push(Request::SetPermissionMode {
+                thread_id: id(),
+                mode,
+            });
+        }
         out
+    }
+}
+
+/// How much a mode lets an agent do without asking, in order. Unset is
+/// asking.
+fn freedom(mode: Option<PermissionMode>) -> u8 {
+    match mode {
+        Some(PermissionMode::ReadOnly) => 0,
+        None | Some(PermissionMode::AskAll) => 1,
+        Some(PermissionMode::AcceptEdits) => 2,
+        Some(PermissionMode::Auto) => 3,
+        Some(PermissionMode::FullAccess) => 4,
     }
 }
 
@@ -2012,6 +2084,8 @@ impl AppStore {
 
     pub fn select_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
+        // Somewhere else than where it was going: it stays where it is.
+        self.moved.take_if(|(_, to)| *to != id);
         self.automations_open = false;
         self.inbox_open = false;
         self.board_open = false;
@@ -2601,8 +2675,10 @@ impl AppStore {
                     && t.draft_text().is_none()
             })
             .map(|t| t.id.clone());
-        if let Some(id) = blank {
-            self.take_over(from, &id, cx);
+        // For what was begun elsewhere, a fresh one: this may have its own
+        // settings, or something in it.
+        let from = from.filter(|from| self.is_unstarted(from));
+        if let Some(id) = blank.filter(|_| from.is_none()) {
             self.select_thread(id, cx);
             return;
         }
@@ -2618,8 +2694,10 @@ impl AppStore {
                     && store.selection_revision == revision
                 {
                     store.next_in_new_pane = new_pane;
-                    store.take_over(from, &thread.id, cx);
-                    store.select_thread(thread.id, cx);
+                    match from {
+                        Some(from) => store.take_over(from, thread, cx),
+                        None => store.select_thread(thread.id, cx),
+                    }
                 }
             },
         );
@@ -2647,8 +2725,10 @@ impl AppStore {
                     && t.draft_text().is_none()
             })
             .map(|t| t.id.clone());
-        if let Some(id) = blank {
-            self.take_over(from, &id, cx);
+        // For what was begun elsewhere, a fresh one: this may have its own
+        // settings, or something in it.
+        let from = from.filter(|from| self.is_unstarted(from));
+        if let Some(id) = blank.filter(|_| from.is_none()) {
             self.select_thread(id, cx);
             return;
         }
@@ -2666,26 +2746,67 @@ impl AppStore {
                     && store.selection_revision == revision
                 {
                     store.next_in_new_pane = new_pane;
-                    store.take_over(from, &thread.id, cx);
-                    store.select_thread(thread.id, cx);
+                    match from {
+                        Some(from) => store.take_over(from, thread, cx),
+                        None => store.select_thread(thread.id, cx),
+                    }
                 }
             },
         );
     }
 
-    /// The new thread `to` is for what was begun in the chat `from`.
-    fn take_over(&mut self, from: Option<ThreadId>, to: &ThreadId, cx: &mut Context<Self>) {
-        let unstarted = |id: &ThreadId| self.workspace.thread(id).is_some_and(|t| !t.is_started());
-        let Some(from) = from.filter(|from| from != to && unstarted(from)) else {
+    fn is_unstarted(&self, id: &ThreadId) -> bool {
+        self.workspace.thread(id).is_some_and(|t| !t.is_started())
+    }
+
+    /// The fresh thread `to` is for what was begun in the chat `from`. It
+    /// shows once it is set up the same; if that fails, all stays as it was.
+    fn take_over(&mut self, from: ThreadId, to: Thread, cx: &mut Context<Self>) {
+        let Some(old) = self.workspace.thread(&from) else {
             return;
         };
-        if let Some(picked) = self.picked.remove(&from) {
-            for request in picked.clone().requests(to.clone()) {
-                self.request(request, cx, |_, _, _| {});
+        let steps = match self.picked.get(&from) {
+            Some(picked) => picked.steps(old, &to),
+            None => Picked::default().steps(old, &to),
+        };
+        let revision = self.selection_revision;
+        self.one_by_one(steps.into_iter(), cx, move |store, cx| {
+            if store.selection_revision != revision || !store.is_unstarted(&from) {
+                return;
             }
-            self.picked.insert(to.clone(), picked);
+            if let Some(picked) = store.picked.remove(&from) {
+                store.picked.insert(to.id.clone(), picked);
+            }
+            store.moved = Some((from, to.id.clone()));
+            store.select_thread(to.id, cx);
+        });
+    }
+
+    /// Each once the one before is done; `then`, if none failed.
+    fn one_by_one(
+        &mut self,
+        mut steps: std::vec::IntoIter<Request>,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        match steps.next() {
+            None => then(self, cx),
+            Some(step) => self.request(step, cx, move |store, _, cx| {
+                store.one_by_one(steps, cx, then)
+            }),
         }
-        self.moved = Some((from, to.clone()));
+    }
+
+    /// The chat `id` was emptied into another one: it goes, without a word.
+    pub fn drop_emptied(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        let body = Request::DeleteThread {
+            thread_id: id.clone(),
+        };
+        self.request_result(body, cx, move |store, result, cx| {
+            if result.is_ok() {
+                store.forget_thread(&id, cx);
+            }
+        });
     }
 
     /// Remember a choice made in a chat that hasn't begun.
@@ -2714,9 +2835,10 @@ impl AppStore {
         if !started {
             self.default_harness = harness.clone();
         }
-        self.pick(&thread_id, |p| {
-            (p.harness, p.model, p.effort) = (Some(harness.clone()), None, None);
-        });
+        let now = self.workspace.thread(&thread_id).map(|t| &t.harness);
+        if now != Some(&harness) {
+            self.pick(&thread_id, |p| p.switch_agent(harness.clone()));
+        }
         self.request(
             Request::SetThreadHarness {
                 thread_id,

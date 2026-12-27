@@ -211,7 +211,7 @@ impl ChangesView {
                     if this.result.is_none()
                         && this.scope == DiffScope::Origin
                         && diff.scope == DiffScope::Origin
-                        && diff.note.is_some() =>
+                        && diff.base.is_none() =>
                 {
                     this.set_scope(DiffScope::WorkingTree, cx);
                     return;
