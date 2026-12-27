@@ -439,7 +439,10 @@ impl Waiting {
                             return Err(NOT_ALL_SEEN.into());
                         }
                     }
-                    return Ok(Some(self.respond(self.request.options[at], None)));
+                    let mut all = self.request.options.iter();
+                    let decision = all.find(|it| described(**it).0 == id);
+                    let decision = *decision.ok_or(NOT_WAITING)?;
+                    return Ok(Some(self.respond(decision, None)));
                 }
                 let picked = self.questions.get(self.at).filter(|_| id != SKIP);
                 let picked = picked.and_then(|question| question.options.get(at));
@@ -714,10 +717,11 @@ mod tests {
     #[test]
     fn a_browser_is_allowed_only_where_it_is_set_up() {
         let why = json!({ SETS_UP_BROWSER: true, "decision_reason": "why" });
-        let request = request("r", RequestKind::ToolApproval, why);
+        let mut request = request("r", RequestKind::ToolApproval, why);
+        request.options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
         let ask = Waiting::new(request.clone()).ask(None);
         let ids: Vec<_> = ask.options.iter().map(|one| one.id.as_str()).collect();
-        assert_eq!(ids, ["deny", "denyAndStop"]);
+        assert_eq!(ids, ["deny"]);
         let why = "why\nYou can allow it on the computer it runs on.";
         assert_eq!(ask.tool.detail.as_deref(), Some(why));
         for is_phone in [true, false] {
@@ -727,7 +731,10 @@ mod tests {
             };
             assert_eq!(answer("allow"), Err(NOT_WAITING.into()));
             assert_eq!(answer("allowSession"), Err(NOT_WAITING.into()));
-            assert!(answer("deny").is_ok());
+            let Ok(Some(Request::RespondRequest { decision, .. })) = answer("deny") else {
+                panic!("no answer");
+            };
+            assert_eq!(decision, DecisionKind::Deny);
         }
     }
 

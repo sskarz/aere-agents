@@ -3475,6 +3475,9 @@ pub(crate) fn approval_card(
     // The yes stands last, at the end of the card.
     for decision in req.options.iter().rev() {
         let decision = *decision;
+        if !crate::browser_setup::may_answer(req, decision) {
+            continue;
+        }
         let store = store.clone();
         let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
         // The default keys, spelled for the device in hand (⌘↩ on a Mac,

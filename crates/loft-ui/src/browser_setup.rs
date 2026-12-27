@@ -11,7 +11,10 @@ use gpui_kit::{
     AnyElement, Context, Entity, IntoElement as _, ParentElement as _, SharedString, Styled as _,
     Task, div, px, relative,
 };
-use loft_protocol::{BrowserApp, BrowserAppAction, BrowserSetup, ErrorBody, Request, Response};
+use loft_protocol::{
+    BrowserApp, BrowserAppAction, BrowserSetup, DecisionKind, ErrorBody, Request, Response,
+    RuntimeRequest,
+};
 use std::time::Duration;
 
 /// Where the person gets Chrome, where a downloaded one won't run.
@@ -43,6 +46,14 @@ fn share(setup: &BrowserSetup) -> f32 {
         BrowserSetup::Starting => 0.98,
         _ => 0.0,
     }
+}
+
+/// Whether this window may give that answer: a browser signed in to that
+/// computer says no to setting one up there, never yes.
+pub(crate) fn may_answer(request: &RuntimeRequest, decision: DecisionKind) -> bool {
+    use DecisionKind::{AllowOnce, AllowSession};
+    let is_yes = matches!(decision, AllowOnce | AllowSession);
+    !(crate::host::IS_WEB && is_yes && request.sets_up_a_browser())
 }
 
 impl AppStore {
