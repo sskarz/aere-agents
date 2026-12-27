@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A DevTools-protocol connection to a browser we started, over a pair of
 //! pipes (`--remote-debugging-pipe`): JSON messages, each ended by a NUL.
 //! Nothing listens on a port, so only this process can drive the browser.
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
 
@@ -44,7 +45,38 @@ fn spawn_with_pipes(
             },
         ])
         .map_err(|_| std::io::Error::other("pipe setup"))?;
+    #[cfg(target_os = "linux")]
+    leaves_no_core_dump(&mut command);
     command.spawn()
+}
+
+/// Where the system hands core dumps to a program (`systemd-coredump`), the
+/// kernel reads all of a crashed page's address space for it, over a
+/// terabyte: that took over a minute on GitHub's machines, during which
+/// Chrome believed the page alive. What a page had in memory isn't for the
+/// system's journal either. A limit of 1 byte is what turns such a dump off;
+/// at 0 it is made all the same.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn leaves_no_core_dump(command: &mut tokio::process::Command) {
+    let limit = || {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only read or write `limit`, which outlives them.
+        // Where they are refused the browser starts all the same.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) == 0 {
+                limit.rlim_cur = 1;
+                libc::setrlimit(libc::RLIMIT_CORE, &limit);
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: between fork and exec the closure makes two system calls and
+    // touches nothing but its own stack: no allocation, no lock.
+    unsafe { command.pre_exec(limit) };
 }
 
 /// Windows has no fd 3 and 4 to hand over: Chromium takes the pipes' handle
@@ -93,7 +125,9 @@ pub struct Cdp {
     writer: tokio::sync::Mutex<tokio::fs::File>,
     pending: Arc<Mutex<Pending>>,
     next: AtomicU64,
-    child: Mutex<Option<tokio::process::Child>>,
+    /// `None` once it has gone.
+    child: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
+    questions: Mutex<Questions>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -164,10 +198,26 @@ impl Cdp {
                 writer: tokio::sync::Mutex::new(writer),
                 pending,
                 next: AtomicU64::new(1),
-                child: Mutex::new(Some(child)),
+                child: Arc::new(tokio::sync::Mutex::new(Some(child))),
+                questions: Mutex::default(),
             }),
             events_rx,
         ))
+    }
+
+    /// While the guard lives the browser holds something back for a person's
+    /// answer. It keeps commands to that page back too, and says so of none,
+    /// so no command runs out of time meanwhile ([`Cdp::send_promptly`]
+    /// does).
+    pub fn questioning(self: &Arc<Self>) -> Questioning {
+        lock(&self.questions).open += 1;
+        Questioning(self.clone())
+    }
+
+    /// Whether a question is up, or was within `ago`.
+    fn questioned(&self, ago: Duration) -> bool {
+        let questions = lock(&self.questions);
+        questions.open > 0 || questions.answered.is_some_and(|at| at.elapsed() < ago)
     }
 
     /// Send a command and wait for its result.
@@ -190,6 +240,31 @@ impl Cdp {
         session: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.send_until(method, params, session, timeout, true)
+            .await
+    }
+
+    /// [`Cdp::send`] with something others wait for in hand: a question to
+    /// the person, about whichever page, gives it no more time.
+    pub async fn send_promptly(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<Value, String> {
+        self.send_until(method, params, session, COMMAND_TIMEOUT, false)
+            .await
+    }
+
+    /// `patient`: the time a question to the person is up doesn't count.
+    async fn send_until(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        timeout: Duration,
+        patient: bool,
+    ) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session {
@@ -197,7 +272,7 @@ impl Cdp {
         }
         let mut bytes = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
         bytes.push(0);
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         lock(&self.pending).insert(id, tx);
         let written = {
             let mut writer = self.writer.lock().await;
@@ -210,35 +285,58 @@ impl Cdp {
             lock(&self.pending).remove(&id);
             return Err("the browser stopped".into());
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("the browser stopped".into()),
-            Err(_) => {
-                lock(&self.pending).remove(&id);
-                Err(format!("the browser didn't answer `{method}`"))
+        loop {
+            match tokio::time::timeout(timeout, &mut rx).await {
+                Ok(Ok(result)) => return result,
+                Ok(Err(_)) => return Err("the browser stopped".into()),
+                Err(_) if patient && !timeout.is_zero() && self.questioned(timeout) => {}
+                Err(_) => {
+                    lock(&self.pending).remove(&id);
+                    return Err(format!("the browser didn't answer `{method}`"));
+                }
             }
         }
     }
 
     /// Stop the browser and wait until it has gone (and let go of its
-    /// profile).
+    /// profile), also when somebody else has stopped it.
     pub async fn kill_and_wait(&self) {
-        let child = lock(&self.child).take();
-        if let Some(mut child) = child {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-        }
+        end(&self.child).await;
     }
 
     /// Stop the browser.
     pub fn kill(&self) {
-        if let Some(mut child) = lock(&self.child).take() {
-            let _ = child.start_kill();
-            // Reap it off to the side.
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-        }
+        let child = self.child.clone();
+        tokio::spawn(async move { end(&child).await });
+    }
+}
+
+async fn end(child: &tokio::sync::Mutex<Option<tokio::process::Child>>) {
+    // Held until it has gone: whoever comes meanwhile waits as well.
+    let mut child = child.lock().await;
+    if let Some(running) = child.as_mut() {
+        let _ = running.start_kill();
+        let _ = running.wait().await;
+        *child = None;
+    }
+}
+
+/// The questions [`Cdp::questioning`] counts.
+#[derive(Default)]
+struct Questions {
+    open: usize,
+    /// When the last one was answered.
+    answered: Option<Instant>,
+}
+
+/// See [`Cdp::questioning`].
+pub struct Questioning(Arc<Cdp>);
+
+impl Drop for Questioning {
+    fn drop(&mut self) {
+        let mut questions = lock(&self.0.questions);
+        questions.open -= 1;
+        questions.answered = Some(Instant::now());
     }
 }
 
@@ -299,5 +397,56 @@ mod tests {
         assert_eq!(event.method, "Page.frameNavigated");
         assert_eq!(event.session.as_deref(), Some("s1"));
         assert!(parse(b"not json").is_none());
+    }
+
+    /// A browser that never answers, as while the person is asked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_does_not_run_out_of_time_while_a_question_is_up() {
+        let (cdp, _events) = Cdp::launch(Path::new("sleep"), &["120".into()]).unwrap();
+        let limit = Duration::from_millis(50);
+        let question = cdp.questioning();
+        let mut sent = Box::pin(cdp.send_within("Page.navigate", json!({}), None, limit));
+        assert!(tokio::time::timeout(4 * limit, &mut sent).await.is_err());
+        // One that others wait for does, whatever the question is about.
+        let promptly = cdp.send_until("Page.navigate", json!({}), None, limit, false);
+        promptly.await.unwrap_err();
+        drop(question);
+        assert_eq!(
+            sent.await.unwrap_err(),
+            "the browser didn't answer `Page.navigate`"
+        );
+        cdp.kill_and_wait().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_crash_of_the_browsers_is_not_written_out() {
+        let (cdp, _events) = Cdp::launch(Path::new("sleep"), &["120".into()]).unwrap();
+        let pid = cdp.child.lock().await.as_ref().unwrap().id().unwrap();
+        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+        let core = limits
+            .lines()
+            .find(|l| l.starts_with("Max core file size"))
+            .and_then(|l| l.split_whitespace().nth(4));
+        assert_eq!(core, Some("1"), "{limits}");
+        cdp.kill_and_wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whoever_waits_for_the_end_waits_until_it_has_gone() {
+        let (cdp, mut events) = Cdp::launch(Path::new("sleep"), &["120".into()]).unwrap();
+        let pid = cdp.child.lock().await.as_ref().unwrap().id().unwrap();
+        // One that stops waiting ends nothing half.
+        let _ = tokio::time::timeout(Duration::ZERO, cdp.kill_and_wait()).await;
+        cdp.kill();
+        cdp.kill_and_wait().await;
+        let still = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status();
+        assert!(!still.unwrap().success());
+        assert!(events.recv().await.is_none());
     }
 }

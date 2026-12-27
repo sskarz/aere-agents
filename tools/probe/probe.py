@@ -85,7 +85,7 @@ class Line:
         else:
             raise SystemExit("the engine never answered")
         self.number = 0
-        with open(os.path.join(HOME, "run", "app.key"), encoding="ascii") as key:
+        with open(os.path.join(HOME, "private", "app.key"), encoding="ascii") as key:
             self.say({"type": "key", "key": key.read().strip()})
         self.say({"type": "hello", "protocol_version": 1, "client_kind": "test", "client_build": "probe"})
         assert self.hear()["type"] == "welcome"
@@ -231,7 +231,8 @@ def main():
     project = os.path.join(SCRATCH, "project")
     os.makedirs(project)
     os.makedirs(HOME, exist_ok=True)
-    with open(os.path.join(HOME, "config.toml"), "w") as file:
+    os.makedirs(os.path.join(HOME, "private"))
+    with open(os.path.join(HOME, "private", "config.toml"), "w") as file:
         file.write('[usage]\nprice_catalog = ""\n')
     began = time.monotonic()
     engine = start()

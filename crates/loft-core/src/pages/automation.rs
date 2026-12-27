@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Agents drive a thread's page (ADR-0017): the `browser_*` tools'
 //! [`BrowserCommand`]s run here, over the same DevTools connection the
 //! viewers' pictures and input use, so the app, the web client and the
@@ -25,6 +26,7 @@ use super::cdp::Event;
 use super::{Browser, Page, Pages, bad, check_url, first_real_entry, gone, lock};
 use super::{dialogs, frames, human};
 use crate::BusMsg;
+use crate::sites::{Gate, Site};
 use loft_page_script::{
     BrowserCommand, BrowserError, EVAL_TIMEOUT, Helper, NAVIGATION_TIMEOUT, SCRIPT_TIMEOUT,
     action_result, eval_reply, normalize_address, script,
@@ -101,6 +103,12 @@ pub struct DriveOptions {
     /// The thread has full access: it may open any local file (its agent
     /// can read any anyway).
     pub any_local_file: bool,
+    /// Who says which sites the agent may use (`crate::sites`; `None`:
+    /// any, for tests).
+    pub gate: Option<Arc<dyn Gate>>,
+    /// The engine's own folder: nothing in it is uploaded, nor opened below
+    /// full access.
+    pub private_dir: Option<PathBuf>,
 }
 
 /// The main frame's loads, as the browser reports them.
@@ -112,6 +120,8 @@ struct Loads {
     started_at: u64,
     stopped_at: u64,
     loading: bool,
+    /// When a load last stopped.
+    stopped: Option<Instant>,
     /// The document is the browser's error page (the load failed).
     error_page: bool,
     /// A `file:` address the page was stopped from opening, and when.
@@ -187,6 +197,15 @@ pub fn is_file_url(url: &str) -> bool {
     is_file(url.trim())
 }
 
+impl Driver {
+    /// Whether nothing loads now, and something stopped loading after
+    /// `since`.
+    pub(super) fn stopped_loading_since(&self, since: Instant) -> bool {
+        let loads = lock(&self.loads);
+        !loads.loading && loads.stopped.is_some_and(|at| at > since)
+    }
+}
+
 impl Drivers {
     pub(super) fn get(&self, id: &PageId) -> Option<Arc<Driver>> {
         lock(&self.0).get(id).cloned()
@@ -223,6 +242,7 @@ impl Browser {
                     loads.started_at = loads.events;
                 } else {
                     loads.stopped_at = loads.events;
+                    loads.stopped = Some(Instant::now());
                 }
             }
             "Page.frameNavigated" if !params["frame"]["parentId"].is_string() => {
@@ -237,13 +257,33 @@ impl Browser {
             // daemon loaded itself (see `allow_file`).
             "Fetch.requestPaused" => {
                 let url = params["request"]["url"].as_str().unwrap_or_default();
-                let allowed = self
-                    .drivers
-                    .get(&page.id)
-                    .is_some_and(|d| lock(&d.files).contains(without_fragment(url)));
+                let web = !is_file_url(url);
+                let allowed = if !web {
+                    self.drivers
+                        .get(&page.id)
+                        .is_some_and(|d| lock(&d.files).contains(without_fragment(url)))
+                } else if main(params["frameId"].as_str()) {
+                    // A tab's own documents are `holds::on_held`'s to
+                    // judge. A preview shows its file and goes nowhere.
+                    !page.preview
+                } else {
+                    let frame = params["frameId"].as_str().unwrap_or_default();
+                    self.frame_loads(page, frame, url)
+                };
                 let id = params["requestId"].clone();
                 let answer = if allowed {
                     ("Fetch.continueRequest", json!({ "requestId": id }))
+                } else if web {
+                    // A preview stays where it was, a frame says it failed.
+                    let reason = if main(params["frameId"].as_str()) {
+                        "Aborted"
+                    } else {
+                        "BlockedByClient"
+                    };
+                    (
+                        "Fetch.failRequest",
+                        json!({ "requestId": id, "errorReason": reason }),
+                    )
                 } else {
                     tracing::warn!("a page asked for a local file by itself; refused");
                     if main(params["frameId"].as_str()) {
@@ -278,14 +318,18 @@ impl Browser {
     }
 
     /// Let the page show `url`, a local file the daemon is about to load,
-    /// and from then on refuse the page any other: the first time, the
-    /// browser is asked to hold every local document the page asks for
-    /// until it is let through (`Fetch.requestPaused` above). A page that
-    /// never showed a local file needs no such watch: the browser itself
-    /// keeps web pages from opening local files.
+    /// and refuse the page any other (`Fetch.requestPaused` above; the
+    /// browser itself keeps web pages from opening local files).
     pub(super) async fn allow_file(self: &Arc<Self>, page: &Page, url: &str) -> Result<(), String> {
         let driver = self.drivers.of(self, &page.id);
         lock(&driver.files).insert(without_fragment(url).to_owned());
+        self.watch_documents(page).await
+    }
+
+    /// Have the browser hold every document the page and its frames ask for
+    /// (`Fetch.requestPaused` above).
+    pub(super) async fn watch_documents(self: &Arc<Self>, page: &Page) -> Result<(), String> {
+        let driver = self.drivers.of(self, &page.id);
         let _once = driver.fetching.lock().await;
         if driver.fetch_on.load(Ordering::Relaxed) {
             return Ok(());
@@ -293,7 +337,11 @@ impl Browser {
         self.cdp
             .send(
                 "Fetch.enable",
-                json!({ "patterns": [{ "urlPattern": "file:*", "resourceType": "Document" }] }),
+                json!({ "patterns": [
+                    { "urlPattern": "file:*", "resourceType": "Document" },
+                    { "urlPattern": "http://*", "resourceType": "Document" },
+                    { "urlPattern": "https://*", "resourceType": "Document" },
+                ] }),
                 Some(&page.session),
             )
             .await?;
@@ -322,7 +370,7 @@ impl Pages {
     /// The thread's tab an agent drives: the one used last (by a person or
     /// the agent), else its newest.
     pub fn thread_page(&self, thread: &ThreadId) -> Option<PageId> {
-        let browser = self.current()?;
+        let browser = self.of_thread(thread)?;
         browser.current_tab(thread).map(|p| p.id.clone())
     }
 
@@ -362,14 +410,20 @@ impl Pages {
         let _driving = driver.dialogs.driving();
         let _turn = driver.turn.lock().await;
         tracing::debug!(action = command.action(), page = %id.0, "an agent drives a page");
-        let agent = Agent {
-            browser: &browser,
-            page: &page,
-            driver: &driver,
-            options,
-        };
-        let _busy = driver.tab.busy();
-        agent.run(command).await
+        let agent = Agent::of(&browser, &page, &driver, options);
+        let _busy = agent.enter(command.goes_somewhere()).await?;
+        let result = agent.run(command).await;
+        agent.leave().await?;
+        result
+    }
+
+    /// Ask for the site the tab is at, as a command there would.
+    pub async fn may_use(&self, id: &PageId, options: &DriveOptions) -> Result<(), BrowserError> {
+        let (browser, page) = self.page(id).map_err(|_| BrowserError::Closed)?;
+        let driver = browser.drivers.of(&browser, &page.id);
+        let _turn = driver.turn.lock().await;
+        let agent = Agent::of(&browser, &page, &driver, options);
+        agent.enter(false).await.map(drop)
     }
 
     /// Send the page to a local file: a client on this computer asked (a
@@ -377,6 +431,10 @@ impl Pages {
     pub async fn open_file(&self, id: &PageId, url: &str) -> Result<(), ErrorBody> {
         let url = check_file_url(url)?;
         let (browser, page) = self.page(id)?;
+        browser.used_by_person(&page);
+        // It may be none the agent may open.
+        let driver = browser.drivers.of(&browser, id);
+        browser.end_captures_in(&page, &driver, None);
         browser
             .allow_file(&page, &url)
             .await
@@ -405,15 +463,70 @@ pub(super) enum In {
     Page,
 }
 
+/// How long the browser may take over one thing it was told, when what it
+/// waits for may be the person's answer.
+const LONGEST_QUESTION: Duration = Duration::from_secs(60 * 60);
+
+/// A time limit that stands still while the person is being asked.
+pub(super) struct Patience {
+    limit: Duration,
+    since: Instant,
+    gate: Option<Arc<dyn Gate>>,
+    /// How long they had been asked before it began.
+    waited: Duration,
+}
+
+impl Patience {
+    fn asked(&self) -> Duration {
+        let waited = self.gate.as_ref().map_or(Duration::ZERO, |g| g.waited());
+        waited.saturating_sub(self.waited)
+    }
+
+    pub(super) fn elapsed(&self) -> Duration {
+        self.since.elapsed().saturating_sub(self.asked())
+    }
+
+    pub(super) fn over(&self) -> bool {
+        self.elapsed() >= self.limit
+    }
+
+    async fn runs_out(&self) {
+        // Never a zero wait: a question that is up now keeps the rest as
+        // it is, however often it is looked at.
+        while !self.over() {
+            let rest = self.limit.saturating_sub(self.elapsed());
+            tokio::time::sleep(rest.max(POLL)).await;
+        }
+    }
+}
+
 /// One command on one page.
 pub(super) struct Agent<'a> {
     pub(super) browser: &'a Arc<Browser>,
     pub(super) page: &'a Arc<Page>,
     pub(super) driver: &'a Driver,
     pub(super) options: &'a DriveOptions,
+    /// It is at work in the page, and only there: a command that takes the
+    /// tab elsewhere isn't (`Agent::enter`).
+    pub(super) inside: AtomicBool,
 }
 
-impl Agent<'_> {
+impl<'a> Agent<'a> {
+    pub(super) fn of(
+        browser: &'a Arc<Browser>,
+        page: &'a Arc<Page>,
+        driver: &'a Driver,
+        options: &'a DriveOptions,
+    ) -> Self {
+        Self {
+            browser,
+            page,
+            driver,
+            options,
+            inside: AtomicBool::new(false),
+        }
+    }
+
     async fn run(&self, command: BrowserCommand) -> Result<Value, BrowserError> {
         // A page held by a dialog runs nothing else until it is answered.
         if !matches!(command, BrowserCommand::Dialog { .. })
@@ -421,6 +534,7 @@ impl Agent<'_> {
         {
             return Err(BrowserError::DialogOpen(dialog.blocking()));
         }
+        let leaves = command.goes_somewhere();
         let acts = !matches!(
             command,
             BrowserCommand::Snapshot { .. }
@@ -432,6 +546,10 @@ impl Agent<'_> {
                 | BrowserCommand::Locate { .. }
                 | BrowserCommand::EvalOn { .. }
         );
+        // The page it leaves copies nothing for it.
+        if acts && !leaves {
+            self.uses_clipboard();
+        }
         let result = match self.run_command(command).await {
             // What the command did opened a dialog, which stopped it: that
             // is its result.
@@ -633,35 +751,53 @@ impl Agent<'_> {
         timeout: Duration,
         what: &str,
     ) -> Result<Value, BrowserError> {
+        // Every time: the person may take the tab elsewhere meanwhile. The
+        // browser is told to stop holding drags back wherever it is.
+        if method != "Input.setInterceptDrags" {
+            self.still_allowed()?;
+        }
         let mut dialog = self.driver.dialogs.watch();
+        let patience = self.patience(timeout);
         // Its own task: one stopped waiting mustn't stop half-way through
         // writing to the browser's pipe.
         let (browser, session, method_name) =
             (self.browser.clone(), session.to_owned(), method.to_owned());
+        let longest = match self.options.gate {
+            // It may be the person's answer it waits for.
+            Some(_) => LONGEST_QUESTION,
+            None => Duration::from_secs(1),
+        };
         let sent = tokio::spawn(async move {
             // A little longer than ours, so that it is ours that runs out.
             browser
                 .cdp
-                .send_within(
-                    &method_name,
-                    params,
-                    Some(&session),
-                    timeout + Duration::from_secs(1),
-                )
+                .send_within(&method_name, params, Some(&session), timeout + longest)
                 .await
         });
         tokio::select! {
-            sent = tokio::time::timeout(timeout, sent) => match sent {
-                Err(_) => Err(BrowserError::Timeout {
-                    what: what.to_owned(),
-                    after: timeout,
-                }),
-                Ok(Ok(Ok(value))) => Ok(value),
-                Ok(_) if self.closed() => Err(BrowserError::Closed),
-                Ok(Ok(Err(err))) => Err(BrowserError::Action(format!("{what}: {err}"))),
+            sent = sent => match sent {
+                Ok(Ok(value)) => Ok(value),
+                _ if self.closed() => Err(BrowserError::Closed),
                 Ok(Err(err)) => Err(BrowserError::Action(format!("{what}: {err}"))),
+                Err(err) => Err(BrowserError::Action(format!("{what}: {err}"))),
             },
+            () = patience.runs_out() => Err(BrowserError::Timeout {
+                what: what.to_owned(),
+                after: timeout,
+            }),
             opened = dialogs::opened(&mut dialog) => Err(BrowserError::DialogOpen(opened.blocking())),
+        }
+    }
+
+    /// `limit` from now, not counting the time the person is being asked
+    /// something for this agent.
+    pub(super) fn patience(&self, limit: Duration) -> Patience {
+        let gate = self.options.gate.clone();
+        Patience {
+            limit,
+            since: Instant::now(),
+            waited: gate.as_ref().map_or(Duration::ZERO, |g| g.waited()),
+            gate,
         }
     }
 
@@ -804,7 +940,7 @@ impl Agent<'_> {
     /// A navigation that never starts (within the document, or a no-op)
     /// succeeds after a short grace period.
     pub(super) async fn wait_for_load(&self, mark: Mark, what: &str) -> Result<(), BrowserError> {
-        let start = Instant::now();
+        let start = self.patience(NAVIGATION_TIMEOUT);
         loop {
             let progress = self.progress(mark);
             if let Some(url) = &progress.blocked {
@@ -825,7 +961,7 @@ impl Agent<'_> {
             if self.closed() {
                 return Err(BrowserError::Closed);
             }
-            if start.elapsed() >= NAVIGATION_TIMEOUT {
+            if start.over() {
                 let at = self.summary().await["url"]
                     .as_str()
                     .map_or_else(|| "no page".to_owned(), str::to_owned);
@@ -845,6 +981,7 @@ impl Agent<'_> {
         let target = url.to_string();
         // Tabs and handoff (C): only where the tab was opened to go.
         self.browser.may_go(self.page, &target).await?;
+        self.may_use(Site::of(&target)).await?;
         if url.scheme() == "file" {
             self.may_open_file(&url)?;
             // Agents open pages they built; the page itself may not go on
@@ -882,7 +1019,7 @@ impl Agent<'_> {
 
     /// Refuse a local file outside the thread's workspace and its own
     /// captures, unless the thread has full access.
-    fn may_open_file(&self, url: &url::Url) -> Result<(), BrowserError> {
+    pub(super) fn may_open_file(&self, url: &url::Url) -> Result<(), BrowserError> {
         if self.options.any_local_file {
             return Ok(());
         }
@@ -893,7 +1030,9 @@ impl Agent<'_> {
         if let Ok(captures) = super::capture::folder(self.page) {
             roots.push(captures);
         }
+        let private = self.options.private_dir.as_deref();
         super::uploads::check_open(&path, &super::uploads::real_roots(&roots))
+            .and_then(|real| super::uploads::not_private(real, private))
             .map(|_| ())
             .map_err(BrowserError::Blocked)
     }
@@ -1053,6 +1192,43 @@ pub(super) fn exception_message(details: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Somebody who has been asked things for this long.
+    #[derive(Debug)]
+    struct Asked(Duration);
+
+    impl Gate for Asked {
+        fn allows(&self, _: &Site) -> bool {
+            false
+        }
+        fn ask(
+            &self,
+            _: Site,
+            _: bool,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+            Box::pin(std::future::pending())
+        }
+        fn waited(&self) -> Duration {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_time_limit_leaves_out_the_questions_since_it_began() {
+        let secs = Duration::from_secs;
+        let patience = |before, gate: Option<Asked>| Patience {
+            limit: secs(20),
+            since: Instant::now().checked_sub(secs(30)).unwrap(),
+            gate: gate.map(|g| Arc::new(g) as Arc<dyn Gate>),
+            waited: secs(before),
+        };
+        assert!(patience(0, None).over());
+        assert!(!patience(0, Some(Asked(secs(25)))).over());
+        // Asked before it began: that is no time of this one's.
+        assert!(patience(20, Some(Asked(secs(25)))).over());
+        // More than it took altogether is no time gained.
+        assert_eq!(patience(0, Some(Asked(secs(99)))).elapsed(), secs(0));
+    }
 
     #[test]
     fn a_load_counts_from_the_mark_on() {

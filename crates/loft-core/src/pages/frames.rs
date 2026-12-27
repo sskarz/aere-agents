@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Frames of other sites in an agent's page: what the helpers' world (in
 //! the top document) can't read or reach.
 //!
@@ -21,8 +22,9 @@
 //! down, which keeps an outline short and quick.
 
 use super::automation::{Agent, exception_message};
-use super::lock;
-use loft_page_script::{BrowserError, SCRIPT_TIMEOUT, script};
+use super::{holds, lock};
+use crate::sites::Site;
+use loft_page_script::{BrowserError, Helper, SCRIPT_TIMEOUT, script};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -83,8 +85,7 @@ impl Frames {
         }
     }
 
-    /// How many frames of their own are attached.
-    #[cfg(test)]
+    /// How many frames have a process of their own.
     pub fn attached(&self) -> usize {
         self.children.len()
     }
@@ -258,11 +259,33 @@ impl Agent<'_> {
         Ok((frame, context))
     }
 
+    /// The site the document of a helpers' world is on.
+    async fn world_site(&self, session: &str, context: i64) -> Result<Option<Site>, BrowserError> {
+        let reply = self
+            .send_on(
+                session,
+                "Runtime.evaluate",
+                json!({
+                    "expression": "[location.href, self.origin]",
+                    "returnByValue": true,
+                    "contextId": context,
+                }),
+                SCRIPT_TIMEOUT,
+                "asking which site a frame is on",
+            )
+            .await?;
+        let said = &reply["result"]["value"];
+        if !said.is_array() {
+            return Err(BrowserError::Script("a frame didn't say its site".into()));
+        }
+        Ok(holds::site_of_frame(said[0].as_str(), said[1].as_str()))
+    }
+
     /// Run a helper body in frame `n`'s world and parse its JSON.
     pub(super) async fn frame_helper(
         &self,
         n: u32,
-        helper: loft_page_script::Helper,
+        helper: Helper,
         mut args: Value,
     ) -> Result<Value, BrowserError> {
         args["refBase"] = json!(n * FRAME_REFS);
@@ -271,6 +294,18 @@ impl Agent<'_> {
         loop {
             let (frame, context) = self.frame_world(n, fresh).await?;
             let session = frame.session.as_deref().unwrap_or(&self.page.session);
+            // Anything but reading it is using its site. Asked in the very
+            // document the helper runs in: another one has another world.
+            if !matches!(helper, Helper::Snapshot | Helper::Wait) {
+                match self.world_site(session, context).await {
+                    Ok(site) => self.may_use(site).await?,
+                    Err(BrowserError::Action(_)) if !fresh => {
+                        fresh = true;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
             let reply = self
                 .send_on(
                     session,

@@ -519,13 +519,16 @@ Layout uses gpui-kit `Resizable` and `Dock`. The right dock can be split. The bo
 ### 4.1 Data home `~/.agentloft/`
 
 ```
-config.toml                   # user config (hand-editable; UI writes via toml_edit preserving comments)
-agentloft.db (+ -wal, -shm)   # SQLite, owned exclusively by agentloftd
-backups/                      # pre-migration VACUUM INTO snapshots (keep last 5)
+private/                      # the engine's own (docs/who-may.md):
+  config.toml                 # user config (hand-editable; UI writes via toml_edit preserving comments)
+  agentloft.db (+ -wal, -shm) # SQLite, owned exclusively by agentloftd
+  backups/                    # pre-migration VACUUM INTO snapshots (keep last 5)
+  logs/agentloftd.log  logs/agentloft.log   # tracing JSON, daily rotation, 7 days
+  app.key  web/  browser/     # who may control the engine; the agents' browser
+  login-env.json  setup-approved.json
 worktrees/<project-slug>/<thread-slug>/
 attachments/<sha256>.<ext>    # pasted images etc. (content-addressed)
 run/agentloftd.sock  run/agentloftd.lock  run/agentloftd.pid
-logs/agentloftd.log  logs/agentloft.log   # tracing JSON, daily rotation, 7 days
 cache/                        # model lists, probe results
 ```
 
@@ -579,7 +582,7 @@ Text and output deltas are **not** individual rows. The daemon keeps in-progress
 ### 4.5 Config format: TOML
 
 ```toml
-# ~/.agentloft/config.toml
+# ~/.agentloft/private/config.toml
 [ui]
 theme = "system"            # system | light | dark | <theme name>
 open_thread_in = "current-group"  # current-group | new-window
