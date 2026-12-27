@@ -446,7 +446,12 @@ impl Play {
 
     /// Nothing moves, and nothing is going to.
     pub fn is_still(&self) -> bool {
-        self.state == State::Sits
+        let rests = match self.state {
+            State::Sits => true,
+            State::Held => self.hangs(),
+            _ => false,
+        };
+        rests
             && self.run.is_none()
             && self.flip.is_none()
             && self.blinks.is_none()
@@ -1242,7 +1247,15 @@ impl Play {
         ))
     }
 
+    /// The finger keeps still.
+    fn hangs(&self) -> bool {
+        self.trail.last().is_none_or(|t| self.now - t.0 > 0.25)
+    }
+
     fn finger_speed(&self) -> Point {
+        if self.hangs() {
+            return at(0., 0.);
+        }
         match (self.trail.first(), self.trail.last()) {
             (Some(first), Some(last)) if last.0 - first.0 > 0.008 => {
                 let time = (self.now - first.0).max(0.016);

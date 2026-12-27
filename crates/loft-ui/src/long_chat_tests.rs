@@ -32,7 +32,11 @@ fn chat(id: &str, rows: usize) -> Snapshot {
         })
     };
     for turn in 0..=turns {
-        let state = if turn == turns { "in_progress" } else { "completed" };
+        let state = if turn == turns {
+            "in_progress"
+        } else {
+            "completed"
+        };
         let ask = json!({"kind": "user_message", "text": format!("Question {turn}")});
         said.push(item(turn * 2, turn, "completed", ask));
         let text = format!("Answer **{turn}**, with a `word` or two.\n\nAnd a line.");
@@ -171,7 +175,8 @@ impl<'a> Shown<'a> {
         let state = self.state(name);
         self.cx.read(|cx| {
             let read = state.read(cx).markdown.iter();
-            read.map(|(id, text)| (id.clone(), text.entity_id())).collect()
+            read.map(|(id, text)| (id.clone(), text.entity_id()))
+                .collect()
         })
     }
 }
@@ -181,7 +186,10 @@ fn only_what_is_on_the_screen_is_built_however_long_the_chat(cx: &mut TestAppCon
     let mut app = Shown::new(cx);
     app.gets("short", SHORT);
     app.gets("long", LONG);
-    let rows = |app: &Shown, name| app.state(name).read_with(app.cx, |state, _| state.rows.len());
+    let rows = |app: &Shown, name| {
+        app.state(name)
+            .read_with(app.cx, |state, _| state.rows.len())
+    };
     assert!(rows(&app, "long") >= LONG);
     let counts = ["short", "long"].map(|name| {
         app.opens(name);
@@ -190,7 +198,10 @@ fn only_what_is_on_the_screen_is_built_however_long_the_chat(cx: &mut TestAppCon
         (opened, app.built(name), app.read(name).len())
     });
     let (opened, written, read) = counts[0];
-    assert!([opened, written].as_flattened().iter().all(|n| *n > 0) && read > 0, "{counts:?}");
+    assert!(
+        [opened, written].as_flattened().iter().all(|n| *n > 0) && read > 0,
+        "{counts:?}"
+    );
     assert_eq!(counts[0], counts[1]);
 }
 
@@ -203,7 +214,9 @@ fn a_chat_nobody_sees_is_not_built_and_comes_back_as_it_was(cx: &mut TestAppCont
     // Somebody reads far up in it.
     let state = app.state("long");
     state.update(app.cx, |state, cx| {
-        state.scroller.update(cx, |s, cx| s.scroll_to_item(LONG / 2, cx));
+        state
+            .scroller
+            .update(cx, |s, cx| s.scroll_to_item(LONG / 2, cx));
         cx.notify();
     });
     app.built("long");
@@ -223,5 +236,8 @@ fn a_chat_nobody_sees_is_not_built_and_comes_back_as_it_was(cx: &mut TestAppCont
     // What was read stays read, and nothing else needed to be.
     assert_eq!(app.read("long"), read);
     let back = app.built("long");
-    assert!(back[0] > 0 && back[0] <= 2 * a_screen[0] && back[1] <= 2 * a_screen[1], "{back:?} {a_screen:?}");
+    assert!(
+        back[0] > 0 && back[0] <= 2 * a_screen[0] && back[1] <= 2 * a_screen[1],
+        "{back:?} {a_screen:?}"
+    );
 }

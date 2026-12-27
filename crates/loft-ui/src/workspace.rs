@@ -341,7 +341,9 @@ const TICKS: usize = 90;
 
 /// Which of so many ticks are drawn: those around the one that is lit.
 fn ticks_shown(count: usize, lit: usize) -> std::ops::Range<usize> {
-    let first = lit.saturating_sub(TICKS / 2).min(count.saturating_sub(TICKS));
+    let first = lit
+        .saturating_sub(TICKS / 2)
+        .min(count.saturating_sub(TICKS));
     first..count.min(first + TICKS)
 }
 

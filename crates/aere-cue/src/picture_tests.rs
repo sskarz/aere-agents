@@ -213,3 +213,27 @@ fn faces() {
     file.extend(sheet);
     std::fs::write(path, file).expect("written");
 }
+
+/// How long a picture takes: cargo test -p aere-cue --release costs -- --ignored --nocapture
+#[test]
+#[ignore = "prints times"]
+fn what_he_costs() {
+    use crate::perch::Doing;
+    let work = |many| Job::Work {
+        doing: Doing::Write,
+        many,
+    };
+    for (job, pixels) in [
+        (Job::Rest, 1.),
+        (Job::Rest, 2.),
+        (work(true), 1.),
+        (work(true), 2.),
+    ] {
+        let perch = perch(job);
+        let from = std::time::Instant::now();
+        for frame in 0..500 {
+            draw(&perch, &inks(pixels), f64::from(frame) / 20.).expect("he is there");
+        }
+        println!("{job:?} at {pixels}: {:?}", from.elapsed() / 500);
+    }
+}

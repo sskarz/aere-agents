@@ -64,6 +64,22 @@ fn rests(play: &mut Play, within: f32, what: &str) {
     assert!(play.fingers().is_none(), "{what}");
 }
 
+#[test]
+fn in_a_hand_that_keeps_still_he_is_still() {
+    let mut play = rested();
+    let from = at(100., EDGE - 20.);
+    play.down(from);
+    run(&mut play, 0.6, |play, frame| {
+        play.moved(at(from.x - frame, from.y - frame * 3.));
+    });
+    assert_eq!(play.state(), State::Held);
+    assert!(!play.is_still());
+    run(&mut play, 4., |_, _| {});
+    assert!(play.is_still(), "{play:?}");
+    play.moved(at(40., 80.));
+    assert!(!play.is_still());
+}
+
 fn acts() -> Vec<Act> {
     let mut acts: Vec<Act> = (1..=5).map(Act::Tapped).collect();
     acts.extend((0..3).map(Act::Fidgets));
