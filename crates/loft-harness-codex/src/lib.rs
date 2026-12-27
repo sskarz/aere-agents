@@ -6,6 +6,7 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
+use loft_harness::events::Input;
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
@@ -16,7 +17,6 @@ use loft_protocol::HarnessId;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
 
@@ -135,6 +135,8 @@ impl Harness for CodexHarness {
                     tracing::info!("codex app-server stopped");
                 }
                 RunEnd::Eof => {
+                    // It may only have closed its output.
+                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
                     let status = child.wait().await.ok();
                     events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
@@ -148,16 +150,17 @@ impl Harness for CodexHarness {
 }
 
 enum RunEnd {
-    Shutdown(ChildStdin),
+    Shutdown(Input),
     Eof,
 }
 
 async fn run(
     mut ends: SessionEnds,
     mut t: Translator,
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
 ) -> RunEnd {
+    let stdin = Input::new(stdin);
     let events = ends.events.clone();
     let mut lines = Lines::new(stdout, MAX_LINE);
     let mut waiting: std::collections::HashMap<
@@ -165,7 +168,7 @@ async fn run(
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     > = std::collections::HashMap::new();
     let init = t.initialize();
-    if write_json(&mut stdin, &init).await.is_err() {
+    if write_json(&stdin, &init).is_err() {
         return RunEnd::Eof;
     }
     loop {
@@ -182,7 +185,7 @@ async fn run(
                 if line.trim().is_empty() {
                     continue;
                 }
-                if dispatch(&events, &mut stdin, &mut waiting, t.on_line(&line)).await.is_err() {
+                if dispatch(&events, &stdin, &mut waiting, t.on_line(&line)).is_err() {
                     return RunEnd::Eof;
                 }
                 events.end_of_line(line.len());
@@ -223,7 +226,7 @@ async fn run(
                     Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
-                if dispatch(&events, &mut stdin, &mut waiting, outs).await.is_err() {
+                if dispatch(&events, &stdin, &mut waiting, outs).is_err() {
                     return RunEnd::Eof;
                 }
             }
@@ -231,9 +234,9 @@ async fn run(
     }
 }
 
-async fn dispatch(
+fn dispatch(
     events: &loft_harness::events::EventSender,
-    stdin: &mut ChildStdin,
+    stdin: &Input,
     waiting: &mut std::collections::HashMap<
         u64,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
@@ -245,7 +248,7 @@ async fn dispatch(
             Out::Event(e) => {
                 events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v).await?,
+            Out::Send(v) => write_json(stdin, &v)?,
             Out::Reply { query, result } => {
                 if let Some(reply) = waiting.remove(&query) {
                     let _ = reply.send(result);
@@ -256,11 +259,10 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(stdin: &mut ChildStdin, v: &serde_json::Value) -> std::io::Result<()> {
+fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
+    stdin.send(line)
 }
 
 /// Ask a short-lived `codex app-server` for `model/list`.

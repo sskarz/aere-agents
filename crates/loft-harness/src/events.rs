@@ -3,8 +3,9 @@
 
 use crate::HarnessEvent;
 use crate::process::Lines;
+use std::io;
 use std::sync::Arc;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// The most an agent may have printed that the core hasn't taken yet: the
@@ -67,10 +68,20 @@ impl EventSender {
     pub async fn next_line<R: AsyncRead + Unpin>(
         &self,
         lines: &mut Lines<R>,
-    ) -> std::io::Result<Option<String>> {
+    ) -> io::Result<Option<String>> {
+        self.room().await;
+        lines.next_line().await
+    }
+
+    /// Whether the agent is listened to. If not, it only seems quiet.
+    pub fn has_room(&self) -> bool {
+        self.room.available_permits() > 0
+    }
+
+    /// Done once [`has_room`](Self::has_room).
+    pub async fn room(&self) {
         // Never closed.
         drop(self.room.acquire().await);
-        lines.next_line().await
     }
 
     /// The events of a line of `length` bytes are all sent.
@@ -86,9 +97,49 @@ impl EventSender {
     }
 }
 
+/// An agent's stdin. It is written to by a task of its own: an agent that
+/// first wants its output read would else wait for us, and we for it.
+/// Dropped, it is closed once all is written.
+pub struct Input {
+    lines: mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>,
+    room: Arc<Semaphore>,
+}
+
+impl Input {
+    pub fn new(mut to: impl AsyncWrite + Send + Unpin + 'static) -> Self {
+        let (lines, mut waiting) = mpsc::unbounded_channel::<(Vec<u8>, _)>();
+        tokio::spawn(async move {
+            while let Some((line, _room)) = waiting.recv().await {
+                if to.write_all(&line).await.is_err() || to.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            lines,
+            room: Arc::new(Semaphore::new(MAX_WAITING)),
+        }
+    }
+
+    /// An error when it is closed, or when more than [`MAX_WAITING`] bytes
+    /// wait already: the agent has stopped reading.
+    pub fn send(&self, line: Vec<u8>) -> io::Result<()> {
+        let takes = (line.len() + LINE).min(self.room.available_permits());
+        if takes == 0 {
+            return Err(io::Error::other("the agent doesn't read what it is told"));
+        }
+        let room = self.room.clone().try_acquire_many_owned(takes as u32);
+        let room = room.map_err(io::Error::other)?;
+        self.lines
+            .send((line, room))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt as _;
 
     fn event(text: &str) -> HarnessEvent {
         HarnessEvent::PromptSuggestion(text.into())
@@ -145,5 +196,31 @@ mod tests {
         drop(sender);
         assert!(events.recv().await.is_some());
         assert!(events.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn nobody_waits_for_an_agent_to_read() {
+        let (ours, mut agent) = tokio::io::duplex(1 << 20);
+        let input = Input::new(ours);
+        let half = MAX_WAITING / 2;
+        for _ in 0..2 {
+            input.send(vec![b'x'; half]).unwrap();
+        }
+        assert!(input.send(b"more".to_vec()).is_err());
+        // It is closed at the end, with all of it written.
+        let read = tokio::spawn(async move {
+            let mut all = Vec::new();
+            agent.read_to_end(&mut all).await.unwrap();
+            all.len()
+        });
+        drop(input);
+        assert_eq!(read.await.unwrap(), 2 * half);
+
+        let (ours, agent) = tokio::io::duplex(10);
+        let input = Input::new(ours);
+        drop(agent);
+        while input.send(b"x".to_vec()).is_ok() {
+            tokio::task::yield_now().await;
+        }
     }
 }

@@ -12,6 +12,7 @@ mod subagents;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
+use loft_harness::events::Input;
 use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child, text_lines,
 };
@@ -25,7 +26,6 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
 
@@ -670,6 +670,8 @@ impl Harness for AcpHarness {
                     tracing::info!(%agent, "ACP agent stopped");
                 }
                 RunEnd::Eof => {
+                    // It may only have closed its output.
+                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
                     let status = child.wait().await.ok();
                     events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
@@ -809,7 +811,7 @@ type AntigravityUsageProbe = (
 );
 
 enum RunEnd {
-    Shutdown(ChildStdin),
+    Shutdown(Input),
     Eof,
 }
 
@@ -842,15 +844,16 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 async fn run(
     mut ends: SessionEnds,
     mut t: Translator,
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
     usage_probe: Option<AntigravityUsageProbe>,
     mut subagent_watcher: Option<subagents::SubagentWatcher>,
 ) -> RunEnd {
+    let stdin = Input::new(stdin);
     let events = ends.events.clone();
     let mut lines = Lines::new(stdout, MAX_LINE);
     let init = t.initialize();
-    if write_json(&mut stdin, &init, &t).await.is_err() {
+    if write_json(&stdin, &init, &t).is_err() {
         return RunEnd::Eof;
     }
     let mut settle_deadline: Option<tokio::time::Instant> = None;
@@ -876,6 +879,12 @@ async fn run(
                 tracing::trace!(target: "harness.acp", "<< {}", t.for_log(&line));
                 read = Some(line.len());
                 t.on_line(&line)
+            }
+            // While the core is behind, the agent isn't quiet, only not heard.
+            () = events.room(), if !events.has_room() => {
+                settle_deadline = None;
+                model_deadline = None;
+                vec![]
             }
             cmd = ends.commands.recv() => {
                 match cmd {
@@ -918,12 +927,12 @@ async fn run(
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }
-            () = sleep_until_opt(settle_deadline) => {
+            () = sleep_until_opt(settle_deadline), if events.has_room() => {
                 settle_deadline = None;
                 t.finish_autonomous_turn()
             }
-            () = sleep_until_opt(model_deadline) => t.finish_model_wait(),
-            () = sleep_until_opt(subagent_deadline) => {
+            () = sleep_until_opt(model_deadline), if events.has_room() => t.finish_model_wait(),
+            () = sleep_until_opt(subagent_deadline), if events.has_room() => {
                 subagent_deadline = None;
                 subagent_watcher
                     .as_mut()
@@ -948,10 +957,7 @@ async fn run(
             && outs
                 .iter()
                 .any(|out| matches!(out, Out::Event(HarnessEvent::TurnCompleted { .. })));
-        if dispatch(&events, &mut stdin, &mut context_waiters, outs, &t)
-            .await
-            .is_err()
-        {
+        if dispatch(&events, &stdin, &mut context_waiters, outs, &t).is_err() {
             return RunEnd::Eof;
         }
         if let Some(length) = read {
@@ -964,6 +970,10 @@ async fn run(
                     events.send(ev);
                 }
             }
+            match watcher.take_read() {
+                0 => {}
+                length => events.end_of_line(length),
+            }
             subagent_deadline = watcher.needs_poll().then(|| {
                 subagent_deadline.unwrap_or_else(|| tokio::time::Instant::now() + SUBAGENT_POLL)
             });
@@ -974,9 +984,9 @@ async fn run(
     }
 }
 
-async fn dispatch(
+fn dispatch(
     events: &loft_harness::events::EventSender,
-    stdin: &mut ChildStdin,
+    stdin: &Input,
     context_waiters: &mut Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>,
     outs: Vec<Out>,
     t: &Translator,
@@ -986,7 +996,7 @@ async fn dispatch(
             Out::Event(e) => {
                 events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v, t).await?,
+            Out::Send(v) => write_json(stdin, &v, t)?,
             Out::QueryReply(res) => {
                 for tx in context_waiters.drain(..) {
                     let _ = tx.send(res.clone());
@@ -997,16 +1007,11 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(
-    stdin: &mut ChildStdin,
-    v: &serde_json::Value,
-    t: &Translator,
-) -> std::io::Result<()> {
+fn write_json(stdin: &Input, v: &serde_json::Value, t: &Translator) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
     tracing::trace!(target: "harness.acp", ">> {}", t.for_log(&String::from_utf8_lossy(&line)));
     line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
+    stdin.send(line)
 }
 
 /// Attached images as `(mime, base64)` for ACP image content blocks.

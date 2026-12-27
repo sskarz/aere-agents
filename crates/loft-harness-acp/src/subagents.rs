@@ -83,6 +83,8 @@ struct LineTailer {
     offset: u64,
     /// The most read at a time, and the longest entry.
     at_once: usize,
+    /// Bytes read since [`SubagentWatcher::take_read`].
+    read: usize,
 }
 
 impl LineTailer {
@@ -92,6 +94,7 @@ impl LineTailer {
             chosen: None,
             offset: 0,
             at_once: 64 * 1024 * 1024,
+            read: 0,
         }
     }
 
@@ -182,6 +185,7 @@ impl LineTailer {
         if file.take(limit as u64).read_to_end(&mut buf).is_err() || buf.is_empty() {
             return Vec::new();
         }
+        self.read += buf.len();
         let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
             // Too long to be an entry: go on after it.
             if buf.len() == limit {
@@ -395,6 +399,16 @@ impl SubagentWatcher {
                 .values()
                 .any(|s| s.state == SubagentState::Running)
             || (self.turn_active && !self.subagents.is_empty())
+    }
+
+    /// How much was read since the last time this was asked.
+    pub(crate) fn take_read(&mut self) -> usize {
+        let children = self.subagents.values_mut().map(|s| &mut s.tailer);
+        self.parent_tailer
+            .iter_mut()
+            .chain(children)
+            .map(|tailer| std::mem::take(&mut tailer.read))
+            .sum()
     }
 
     pub(crate) fn poll(&mut self) -> Vec<HarnessEvent> {
