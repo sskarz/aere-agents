@@ -45,7 +45,38 @@ fn spawn_with_pipes(
             },
         ])
         .map_err(|_| std::io::Error::other("pipe setup"))?;
+    #[cfg(target_os = "linux")]
+    leaves_no_core_dump(&mut command);
     command.spawn()
+}
+
+/// Where the system hands core dumps to a program (`systemd-coredump`), the
+/// kernel reads all of a crashed page's address space for it, over a
+/// terabyte: that took over a minute on GitHub's machines, during which
+/// Chrome believed the page alive. What a page had in memory isn't for the
+/// system's journal either. A limit of 1 byte is what turns such a dump off;
+/// at 0 it is made all the same.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn leaves_no_core_dump(command: &mut tokio::process::Command) {
+    let limit = || {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only read or write `limit`, which outlives them.
+        // Where they are refused the browser starts all the same.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) == 0 {
+                limit.rlim_cur = 1;
+                libc::setrlimit(libc::RLIMIT_CORE, &limit);
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: between fork and exec the closure makes two system calls and
+    // touches nothing but its own stack: no allocation, no lock.
+    unsafe { command.pre_exec(limit) };
 }
 
 /// Windows has no fd 3 and 4 to hand over: Chromium takes the pipes' handle
@@ -385,6 +416,20 @@ mod tests {
             sent.await.unwrap_err(),
             "the browser didn't answer `Page.navigate`"
         );
+        cdp.kill_and_wait().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_crash_of_the_browsers_is_not_written_out() {
+        let (cdp, _events) = Cdp::launch(Path::new("sleep"), &["120".into()]).unwrap();
+        let pid = cdp.child.lock().await.as_ref().unwrap().id().unwrap();
+        let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+        let core = limits
+            .lines()
+            .find(|l| l.starts_with("Max core file size"))
+            .and_then(|l| l.split_whitespace().nth(4));
+        assert_eq!(core, Some("1"), "{limits}");
         cdp.kill_and_wait().await;
     }
 
