@@ -412,13 +412,16 @@ fn fetch_on(address: &str, part: &Path, job: &Job) -> Result<(), Error> {
     if body.size == 0 || body.size > LARGEST {
         return Err(Error::Damaged(format!("{} bytes long", body.size)));
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(part)?;
-    if body.from != have || have > body.size {
-        if body.from != 0 {
-            return Err(Error::Damaged("it began in the wrong place".into()));
-        }
-        file.set_len(0)?;
+    if (body.from != have || have > body.size) && body.from != 0 {
+        return Err(Error::Damaged("it began in the wrong place".into()));
     }
+    let mut file = if body.from == 0 {
+        // Emptied by opening it: Windows lets nobody shorten a file that is
+        // open for adding to only.
+        File::create(part)?
+    } else {
+        OpenOptions::new().append(true).open(part)?
+    };
     let mut done = body.from;
     let mut some = vec![0; 256 * 1024];
     loop {

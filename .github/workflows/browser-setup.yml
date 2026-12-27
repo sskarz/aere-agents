@@ -50,18 +50,17 @@ jobs:
         run: $LIVE --ignored --nocapture live_a_computer_with_a_browser
       - name: Ubuntu as it comes, without one
         run: $LIVE --ignored --nocapture live_a_system_that_refuses_a_copy
-      - name: Chromium from the app store
-        run: |
-          sudo snap install chromium
-          mkdir -p "$HOME/.aere-try"
-          echo "--- at work?"
-          TMPDIR="$HOME/.aere-try" AERE_INSTALLED=/snap/bin/chromium timeout 300 $LIVE --ignored --nocapture live_a_computer_with_a_browser || echo "no"
       - name: A system without the lock, without a browser
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           $LIVE --ignored --nocapture live_a_computer_without_a_browser
       - name: A system without the lock, with a browser that doesn't start
         run: $LIVE --ignored --nocapture live_a_computer_whose_browser_does_not_start
+      - name: Chromium from the app store, which can't use the private folder
+        run: |
+          sudo snap install chromium
+          mkdir -p "$HOME/.aere-try"
+          TMPDIR="$HOME/.aere-try" AERE_BROKEN=/snap/bin/chromium $LIVE --ignored --nocapture live_a_computer_whose_browser_does_not_start
       - name: A system without Chrome's libraries
         run: |
           docker run --rm --user 1000:1000 -v "$RUNNER_TEMP/try:/try:ro" -e HOME=/tmp ubuntu:24.04 \

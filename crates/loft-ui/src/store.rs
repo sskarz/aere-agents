@@ -802,6 +802,8 @@ pub struct AppStore {
     /// A chat was given another folder: what is typed in the first goes to
     /// the second, which took its place.
     pub moved: Option<(ThreadId, ThreadId)>,
+    /// The daemon's browser, and setting one up.
+    pub browser_setup: crate::browser_setup::BrowserState,
     /// Blank threads left for another folder, or made for a move that didn't
     /// happen. No new chat uses them: they may have settings nobody picked
     /// for it.
@@ -993,6 +995,7 @@ impl AppStore {
             default_harness: HarnessId::claude(),
             picked: HashMap::new(),
             moved: None,
+            browser_setup: Default::default(),
             set_aside: set_aside.into_iter().collect(),
             automations_open: false,
             requests_on_screen: Default::default(),
@@ -2898,7 +2901,7 @@ impl AppStore {
     }
 
     /// Like [`Self::request`], but the callback also gets errors.
-    fn request_result(
+    pub(crate) fn request_result(
         &mut self,
         body: Request,
         cx: &mut Context<Self>,
@@ -3523,6 +3526,14 @@ impl AppStore {
         reply: Option<loft_protocol::RequestReply>,
         cx: &mut Context<Self>,
     ) {
+        let sets_up_a_browser = decision == DecisionKind::AllowOnce
+            && self.threads.get(&thread_id).is_some_and(|state| {
+                let model = state.read(cx).model.as_ref();
+                model.is_some_and(|model| {
+                    let mut requests = model.requests.iter();
+                    requests.any(|r| r.id == request_id && crate::browser_setup::asks_for_one(r))
+                })
+            });
         self.request(
             Request::RespondRequest {
                 thread_id,
@@ -3531,7 +3542,11 @@ impl AppStore {
                 reply,
             },
             cx,
-            |_, _, _| {},
+            move |store, _, cx| {
+                if sets_up_a_browser {
+                    store.browser_allowed(cx);
+                }
+            },
         );
     }
 

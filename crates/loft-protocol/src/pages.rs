@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The daemon's own browser (ADR-0017): tabs it runs in a headless Chrome
 //! and streams to whoever is looking. A viewer subscribes to
 //! [`crate::Topic::Page`], gets pictures of the page ([`PageFrame`]) and its

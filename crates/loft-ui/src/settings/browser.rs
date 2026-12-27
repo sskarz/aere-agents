@@ -1,20 +1,25 @@
+// Changed for Aere Agents.
 //! Settings ▸ Browser: what the browser panel searches with, what a new
 //! tab opens, whether agents' input there is human-like, and which browser
 //! shows pages in the web client.
 
 use super::{Field, SettingsView, web::heading};
+use crate::browser_setup::{install_button, progress, set_up_button};
 use crate::theme::Palette;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, v_flex};
-use gpui_kit::{AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _};
+use gpui_kit::{AnyElement, Context, Div, IntoElement as _, ParentElement as _, Styled as _, div};
 use loft_config::{SEARCH_ENGINES, SettingValue};
+use loft_protocol::{BrowserAppAction, BrowserSetup};
 
 #[derive(Default)]
 pub(super) struct BrowserPage {
     /// "Custom" was picked and no address has been saved for it yet.
     custom: bool,
+    /// The daemon was asked about its browser since the page came up.
+    pub(super) asked: bool,
 }
 
 impl SettingsView {
@@ -122,19 +127,98 @@ impl SettingsView {
         // Which program runs on the daemon's computer is for that computer
         // to decide, not for a browser signed in to it.
         if !crate::host::IS_WEB {
-            page = page
-                .child(heading(
-                    "In the web client",
-                    "There the browser tab shows pages loaded by a browser on this computer.",
-                    p,
-                ))
-                .child(self.setting_row(
-                    "Browser app",
-                    "The path of the browser to run. Leave it empty to use Chrome, Chromium, Edge or Brave, whichever is installed.",
-                    self.text_field(Field::BrowserApp),
-                    p,
-                ));
+            page = self.browser_rows(page, p, cx);
         }
         page.into_any_element()
+    }
+
+    /// Which browser shows the pages, setting one up, and the one that was.
+    fn browser_rows(&mut self, page: Div, p: &Palette, cx: &mut Context<Self>) -> Div {
+        if !std::mem::replace(&mut self.browser.asked, true) {
+            self.store
+                .update(cx, |s, cx| s.browser_app(BrowserAppAction::Status, cx));
+        }
+        let app = self
+            .store
+            .read(cx)
+            .browser_setup
+            .app
+            .clone()
+            .unwrap_or_default();
+        let (hint, control) = if app.setup.is_busy() {
+            let bar = progress("browser-settings-cancel", &app.setup, &self.store, p);
+            ("Setting up a browser".to_owned(), bar)
+        } else if let Some(program) = &app.program {
+            let own = app.copy.as_ref().filter(|copy| copy.used);
+            let hint = match own {
+                Some(copy) => format!("Chrome {}, from {}", copy.version, copy.from),
+                None => crate::workspace::tilde_path(std::path::Path::new(program)),
+            };
+            (hint, div().into_any_element())
+        } else if let Some(problem) = app.problem {
+            (problem, div().into_any_element())
+        } else if app.refused.is_some() {
+            let button = install_button("browser-settings-install").outline();
+            (
+                "Install Google Chrome to see pages here".into(),
+                button.into_any_element(),
+            )
+        } else {
+            let hint = match app.setup {
+                BrowserSetup::Failed { reason } => reason,
+                _ => "None yet. This downloads Google's Chrome (about 200 MB).".into(),
+            };
+            let button =
+                set_up_button("browser-settings-set-up", "Set up browser", &self.store).outline();
+            (hint, button.into_any_element())
+        };
+        let mut page = page
+            .child(heading(
+                "Browser app",
+                "Shows the pages of the Browser tab and of agents.",
+                p,
+            ))
+            .child(self.setting_row("In use", &hint, control, p));
+        if let Some(copy) = app.copy {
+            let store = self.store.clone();
+            let remove = Button::new("browser-remove")
+                .cursor_pointer()
+                .outline()
+                .small()
+                .label("Remove")
+                .on_click(move |_, _, cx| {
+                    store.update(cx, |s, cx| s.browser_app(BrowserAppAction::Remove, cx));
+                })
+                .into_any_element();
+            let hint = format!("Chrome {}, from {}", copy.version, copy.from);
+            page = page
+                .child(self.setting_row("Set up by Aere Agents", &hint, remove, p))
+                .child(
+                    self.toggle_row(
+                        "Keep it updated",
+                        "Looks for a new version once a day while it is used.",
+                        Switch::new("browser-keep-updated")
+                            .cursor_pointer()
+                            .checked(self.config.browser.keep_updated())
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                // On is the default.
+                                let value = if *on {
+                                    SettingValue::Unset
+                                } else {
+                                    SettingValue::Bool(false)
+                                };
+                                this.write(&["browser", "keep_updated"], value, true, cx);
+                            }))
+                            .into_any_element(),
+                        p,
+                    ),
+                );
+        }
+        page.child(self.setting_row(
+            "Use another one",
+            "The path of the browser to run. Leave it empty to use Chrome, Chromium, Edge or Brave, whichever is installed.",
+            self.text_field(Field::BrowserApp),
+            p,
+        ))
     }
 }
