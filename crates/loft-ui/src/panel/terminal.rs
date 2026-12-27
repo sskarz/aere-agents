@@ -58,22 +58,19 @@ const OFFER_SHOWN: Duration = Duration::from_secs(20);
 /// was there before.
 const OFFER_SETTLES: Duration = Duration::from_millis(500);
 
-/// The start of an offered text, on one line, with how many more lines
-/// there are.
-fn offer_label(text: &str) -> String {
-    const MOST: usize = 48;
-    let text = text.trim_end_matches(['\r', '\n']);
-    let mut lines = text.split('\n');
-    let shown = command_text::shown(lines.next().unwrap_or_default().trim_end_matches('\r'));
-    let mut label: String = shown.chars().take(MOST).collect();
-    if label.len() < shown.len() {
-        label.push('…');
-    }
-    match lines.count() {
-        0 => label,
-        1 => format!("{label} (1 more line)"),
-        n => format!("{label} ({n} more lines)"),
-    }
+/// The start of an offered text, on one line, and how many more lines there
+/// are.
+fn offer_label(text: &str) -> (String, Option<String>) {
+    let (first, more) = match text.split_once('\n') {
+        Some((first, rest)) => (first, rest.split('\n').count()),
+        None => (text, 0),
+    };
+    let more = match more {
+        0 => None,
+        1 => Some("1 more line".to_owned()),
+        n => Some(format!("{n} more lines")),
+    };
+    (command_text::line(first.trim_end_matches('\r'), 48), more)
 }
 
 /// The terminal's selection, asked to go into the thread's message
@@ -151,7 +148,7 @@ impl TerminalPane {
                 cx.notify();
             }
             TerminalEvent::Bell => {}
-            TerminalEvent::CopyOffered(text) => self.offered(text.clone(), cx),
+            TerminalEvent::CopyOffered(text) => self.offered(text, cx),
             // For the composer of the thread this shell belongs to.
             TerminalEvent::AddToMessage(text) => cx.emit(AddToMessage(text.clone())),
             TerminalEvent::OpenUrl(url) => {
@@ -191,7 +188,12 @@ impl TerminalPane {
         }
     }
 
-    fn offered(&mut self, text: String, cx: &mut Context<Self>) {
+    fn offered(&mut self, text: &str, cx: &mut Context<Self>) {
+        // Pasted into a shell, a last line's end would run it.
+        let text = text.trim_end_matches(['\r', '\n']);
+        if text.is_empty() {
+            return;
+        }
         // The same again (a program redrawing itself) isn't a change.
         let since = match &self.offer {
             Some(offer) if offer.text == text => offer.since,
@@ -205,7 +207,7 @@ impl TerminalPane {
             });
         });
         self.offer = Some(Offer {
-            text,
+            text: text.to_owned(),
             since,
             _timeout: timeout,
         });
@@ -228,6 +230,7 @@ impl TerminalPane {
 
     fn render_offer(&self, p: &Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let offer = self.offer.as_ref()?;
+        let (first, more) = offer_label(&offer.text);
         Some(
             h_flex()
                 .id("terminal-offer")
@@ -254,8 +257,9 @@ impl TerminalPane {
                         .truncate()
                         .font_family(p.mono.clone())
                         .text_color(p.muted_foreground)
-                        .child(offer_label(&offer.text)),
+                        .child(first),
                 )
+                .children(more.map(|more| div().flex_shrink_0().child(more)))
                 .occlude()
                 .claims_press()
                 .on_click(cx.listener(|this, _, _, cx| this.copy_offer(cx))),
@@ -536,12 +540,14 @@ mod tests {
 
     #[test]
     fn an_offer_says_what_would_be_copied() {
-        assert_eq!(offer_label("AB12-CD34"), "AB12-CD34");
-        assert_eq!(offer_label("AB12-CD34\r\n"), "AB12-CD34");
-        assert_eq!(offer_label("one\ntwo"), "one (1 more line)");
-        assert_eq!(offer_label("one\r\ntwo\r\nthree\r\n"), "one (2 more lines)");
-        assert_eq!(offer_label("a\u{202e}b"), "a\\u{202e}b");
-        let long = offer_label(&"é".repeat(60));
-        assert_eq!(long, format!("{}…", "é".repeat(48)));
+        let label = |text: &str| {
+            let (first, more) = offer_label(text);
+            (first, more.unwrap_or_default())
+        };
+        let is = |first: &str, more: &str| (first.to_owned(), more.to_owned());
+        assert_eq!(label("AB12-CD34"), is("AB12-CD34", ""));
+        assert_eq!(label("one\ntwo"), is("one", "1 more line"));
+        assert_eq!(label("one\r\ntwo\r\nthree"), is("one", "2 more lines"));
+        assert_eq!(label("a\u{202e}b"), is("a\\u{202e}b", ""));
     }
 }

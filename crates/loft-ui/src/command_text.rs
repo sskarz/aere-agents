@@ -36,6 +36,16 @@ pub(crate) fn shown(command: &str) -> String {
     out
 }
 
+/// `text` on one line, `most` characters of it at the most.
+pub(crate) fn line(text: &str, most: usize) -> String {
+    let shown = shown(&text.replace('\n', " "));
+    let mut line: String = shown.chars().take(most).collect();
+    if line.len() < shown.len() {
+        line.push('…');
+    }
+    line
+}
+
 fn blank(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n')
 }
@@ -77,6 +87,14 @@ mod tests {
         assert_eq!(shown("a\u{200b}b\u{e0041}"), "a\\u{200b}b\\u{e0041}");
         assert_eq!(shown("a\rb\u{1b}[2K"), "a\\u{d}b\\u{1b}[2K");
         assert_eq!(shown("a\u{a0}b\u{2028}c"), "a\\u{a0}b\\u{2028}c");
+    }
+
+    #[test]
+    fn a_name_stays_on_its_line() {
+        assert_eq!(line("Dev", 60), "Dev");
+        assert_eq!(line("Dev\n\u{202e}x", 60), "Dev \\u{202e}x");
+        assert_eq!(line(&"é".repeat(80), 60), format!("{}…", "é".repeat(60)));
+        assert_eq!(line(&"\n".repeat(200), 60), " [200 blanks] ");
     }
 
     #[test]

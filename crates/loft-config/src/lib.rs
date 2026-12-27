@@ -1188,12 +1188,17 @@ impl ProjectConfig {
             .actions
             .into_iter()
             .filter_map(|a| {
-                let (name, command) = (a.name.trim(), a.command.trim());
-                let keep =
-                    !name.is_empty() && !command.is_empty() && seen.insert(name.to_lowercase());
+                // Typed into a live shell, where a tab or another control
+                // character is a key: a tab is typed as a space, and a
+                // command with any other but a line's end is left out.
+                let (name, command) = (a.name.trim(), a.command.trim().replace('\t', " "));
+                let keep = !name.is_empty()
+                    && !command.is_empty()
+                    && !command.chars().any(|c| c.is_control() && c != '\n')
+                    && seen.insert(name.to_lowercase());
                 keep.then(|| ProjectAction {
                     name: name.to_owned(),
-                    command: command.to_owned(),
+                    command,
                     icon: filled(a.icon),
                     preview_url: filled(a.preview_url),
                 })
@@ -2064,6 +2069,18 @@ name = "No command"
                 preview_url: None,
             }]
         );
+    }
+
+    #[test]
+    fn an_actions_command_holds_no_keys() {
+        let c = ProjectConfig::parse(
+            "[[actions]]\nname = 'Tab'\ncommand = \"ls\\tsrc\"\n\
+             [[actions]]\nname = 'Escape'\ncommand = \"ls\\u001b[A\"\n\
+             [[actions]]\nname = 'Lines'\ncommand = \"one\\ntwo\"\n",
+        )
+        .unwrap();
+        let commands: Vec<_> = c.actions.iter().map(|a| a.command.as_str()).collect();
+        assert_eq!(commands, ["ls src", "one\ntwo"]);
     }
 
     #[test]

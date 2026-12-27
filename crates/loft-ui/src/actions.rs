@@ -19,7 +19,7 @@ use crate::store::AppStore;
 use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AssetSource as _, Bounds, Context, InteractiveElement as _, IntoElement as _,
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
@@ -361,6 +361,8 @@ impl WorkspaceView {
                     Ok(Some(action)) if action.allowed => {
                         this.start_action(&thread_id, &action, window, cx)
                     }
+                    // Left while the daemon answered: nothing would start.
+                    Ok(Some(_)) if this.store.read(cx).selected.as_ref() != Some(&thread_id) => {}
                     Ok(Some(action)) => {
                         confirm_action(cx.weak_entity(), thread_id, project, action, window, cx)
                     }
@@ -387,6 +389,8 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.store.read(cx).client() else {
+            self.store
+                .update(cx, |s, cx| s.fail("Not connected.".to_owned(), cx));
             return;
         };
         let allowed = client.request(Request::AllowCommands {
@@ -461,7 +465,10 @@ fn confirm_action(
 ) {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::button::{Button, ButtonVariants as _};
-    use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+    // Asked already (a second click), or something else is.
+    if window.has_active_dialog(cx) {
+        return;
+    }
     window.open_dialog(cx, move |dialog, _, cx| {
         let p = Palette::of(cx);
         let (view, thread_id, project_id, action) = (
@@ -470,40 +477,48 @@ fn confirm_action(
             project_id.clone(),
             action.clone(),
         );
+        let code = |text: &str| {
+            div()
+                .p_2()
+                .rounded(px(6.))
+                .bg(p.hover)
+                .text_xs()
+                .font_family(p.mono.clone())
+                .child(command_text::shown(text))
+        };
         dialog
             .centered()
-            .title(format!("Run “{}”?", action.name))
+            .title(format!("Run “{}”?", command_text::line(&action.name, 60)))
             .child(
-                div()
+                // The button comes after all there is to read, in what
+                // scrolls: a long command can't be allowed unseen.
+                v_flex()
                     .id("action-command")
-                    .max_h(px(240.))
+                    .max_h(px(320.))
                     .overflow_y_scroll()
-                    .p_2()
-                    .rounded(px(6.))
-                    .bg(p.hover)
-                    .text_xs()
-                    .font_family(p.mono.clone())
-                    .child(command_text::shown(&action.command)),
-            )
-            .footer(
-                DialogFooter::new()
+                    .gap_2()
+                    .child(code(&action.command))
+                    .children(action.preview_url.as_deref().map(code))
                     .child(
-                        DialogClose::new()
-                            .child(Button::new("cancel").cursor_pointer().label("Cancel")),
-                    )
-                    .child(
-                        DialogAction::new()
-                            .child(Button::new("ok").cursor_pointer().primary().label("Run")),
+                        h_flex().child(
+                            Button::new("action-allow")
+                                .cursor_pointer()
+                                .primary()
+                                .label("Always allow and run")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let (thread_id, project_id, action) =
+                                        (thread_id.clone(), project_id.clone(), action.clone());
+                                    let _ = view.update(cx, |v, cx| {
+                                        v.allow_action(thread_id, project_id, action, window, cx)
+                                    });
+                                }),
+                        ),
                     ),
             )
-            .on_ok(move |_, window, cx| {
-                let (thread_id, project_id, action) =
-                    (thread_id.clone(), project_id.clone(), action.clone());
-                let _ = view.update(cx, |v, cx| {
-                    v.allow_action(thread_id, project_id, action, window, cx)
-                });
-                true
-            })
+            // Enter would answer it, and may have been meant for whatever
+            // had the keyboard before.
+            .on_ok(|_, _, _| false)
     });
 }
 

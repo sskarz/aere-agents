@@ -1526,6 +1526,7 @@ impl ChangesView {
                         .claims_press()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.verify.open = false;
+                            this.verify.ask = None;
                             cx.notify();
                         })),
                 ),
@@ -1587,7 +1588,7 @@ impl ChangesView {
                         .text_color(p.foreground)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover))
-                        .child("Allow and run")
+                        .child("Always allow and run")
                         .claims_press()
                         .on_click(cx.listener(|this, _, _, cx| this.allow_verify(cx))),
                 ),
