@@ -15,7 +15,12 @@ publish = false
 
 [workspace.dependencies]
 # internal: crates named loft-* came from agentloft (Apache-2.0, README.md), those named aere-* are ours (GPL-3.0)
+aere-secure = { path = "crates/aere-secure" }
+aere-artifacts = { path = "crates/aere-artifacts" }
+aere-tools = { path = "crates/aere-tools" }
+aere-inbox = { path = "crates/aere-inbox" }
 aere-wire = { path = "crates/aere-wire" }
+aere-notes = { path = "crates/aere-notes" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
 loft-store = { path = "crates/loft-store" }
@@ -58,6 +63,8 @@ bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+unicode-normalization = "0.1"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 unicode-segmentation = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.9"
@@ -93,6 +100,15 @@ csv = "1.4"
 hayro = "0.9"
 hayro-jbig2 = "0.4"
 
+# what agents make (aere-artifacts): files are read through a folder's own
+# handle, so nothing swapped or linked leads out of it
+cap-std = "4"
+cap-fs-ext = { version = "4", default-features = false, features = ["std"] }
+icu_normalizer = "2.4"
+icu_properties = "2.4"
+percent-encoding = "2.3"
+pulldown-cmark = { version = "0.13", default-features = false }
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
@@ -113,8 +129,11 @@ opt-level = 1
 [profile.dev.package.loft-raster]
 opt-level = 3
 
-# Its tests cut texts of many megabytes.
+# Their tests cut and read texts of many megabytes.
 [profile.dev.package.aere-wire]
+opt-level = 1
+[profile.dev.package.aere-artifacts]
+[profile.dev.package.aere-tools]
 opt-level = 1
 
 # Build scripts, proc macros and the crates they are made of get the same

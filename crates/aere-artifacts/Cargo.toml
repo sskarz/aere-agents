@@ -1,0 +1,31 @@
+[package]
+name = "aere-artifacts"
+description = "Pages, documents, diagrams and pictures that agents make: kept whole, and shown so that they reach nothing"
+version = "0.0.0"
+edition.workspace = true
+license = "GPL-3.0-only"
+repository = "https://github.com/sskarz/aere-agents"
+publish.workspace = true
+
+[dependencies]
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
+icu_normalizer = { workspace = true }
+icu_properties = { workspace = true }
+loft-config = { workspace = true }
+percent-encoding = { workspace = true }
+pulldown-cmark = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+unicode-segmentation = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+workspace-hack.workspace = true
+
+[dev-dependencies]
+rusqlite = { workspace = true, features = ["hooks"] }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

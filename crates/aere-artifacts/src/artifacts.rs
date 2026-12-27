@@ -1,0 +1,1043 @@
+//! What is kept of an artifact, and the rules for making and changing one. The rows themselves: `store.rs`.
+
+use std::cmp::Reverse;
+
+use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, params};
+use uuid::Uuid;
+
+use crate::edit::{Edit, apply};
+use crate::limits;
+use crate::payload::{Kind, Payload};
+use crate::problem::Problem;
+use crate::store::{Artifacts, size, uuid};
+use crate::words::{as_on_disk, first_characters, folded, line, shown_name};
+
+const MINUTE: i64 = 60_000;
+
+/// Where an artifact is listed and numbered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Place {
+    Project(Uuid),
+    /// All chats outside projects.
+    Chats,
+}
+
+impl Place {
+    pub(crate) fn key(self) -> String {
+        match self {
+            Self::Project(id) => id.to_string(),
+            Self::Chats => "chats".into(),
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        if key == "chats" {
+            Some(Self::Chats)
+        } else {
+            Uuid::try_parse(key).ok().map(Self::Project)
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Artifact {
+    pub id: Uuid,
+    pub place: Place,
+    /// The chat that made it.
+    pub chat: Uuid,
+    /// a1, a2… in its place. Never used again, whatever is deleted.
+    pub number: u32,
+    pub title: String,
+    pub kind: Kind,
+    pub summary: String,
+    /// "coordinator", "t3", "chat" or "you".
+    pub made_by: String,
+    /// "claude". Empty: the person made it, as a copy of another.
+    pub agent: String,
+    pub latest: u32,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+impl Artifact {
+    /// "a4"
+    pub fn handle(&self) -> String {
+        format!("a{}", self.number)
+    }
+
+    pub(crate) const COLUMNS: &str = "id, place, chat, number, title, kind, summary, made_by, agent, latest, created_ms, updated_ms";
+
+    pub(crate) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let broken = |column: usize| {
+            rusqlite::Error::InvalidColumnType(column, String::new(), rusqlite::types::Type::Text)
+        };
+        Ok(Self {
+            id: uuid(row, 0)?,
+            place: Place::from_key(row.get_ref(1)?.as_str()?).ok_or_else(|| broken(1))?,
+            chat: uuid(row, 2)?,
+            number: row.get(3)?,
+            title: row.get(4)?,
+            kind: Kind::from_name(row.get_ref(5)?.as_str()?).ok_or_else(|| broken(5))?,
+            summary: row.get(6)?,
+            made_by: row.get(7)?,
+            agent: row.get(8)?,
+            latest: row.get(9)?,
+            created_ms: row.get(10)?,
+            updated_ms: row.get(11)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub version: u32,
+    pub made_by: String,
+    pub agent: String,
+    /// What changed.
+    pub note: String,
+    pub entry: String,
+    pub bytes: u64,
+    pub created_ms: i64,
+}
+
+/// Who makes a change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Maker {
+    pub place: Place,
+    pub chat: Uuid,
+    /// "coordinator", "t3" or "chat".
+    pub label: String,
+    pub agent: String,
+    /// The chats outside projects that this one carries on from: what they made is its own too.
+    pub earlier: Vec<Uuid>,
+}
+
+impl Maker {
+    /// The person, who may change any artifact.
+    pub fn person(artifact: &Artifact) -> Self {
+        Self {
+            place: artifact.place,
+            chat: artifact.chat,
+            label: "you".into(),
+            agent: String::new(),
+            earlier: Vec::new(),
+        }
+    }
+
+    fn may_use(&self, artifact: &Artifact) -> bool {
+        self.place == artifact.place
+            && (artifact.place != Place::Chats
+                || artifact.chat == self.chat
+                || self.earlier.contains(&artifact.chat))
+    }
+}
+
+/// What an update changes. A new version is made only of `payload`, and only if it says something else than the latest one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Change<'a> {
+    pub payload: Option<&'a Payload>,
+    pub note: &'a str,
+    pub title: Option<&'a str>,
+    pub summary: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Saved {
+    /// The artifact's `latest` is a new version.
+    Version(Artifact),
+    /// The same files as the latest version: at most its title or summary changed.
+    NoVersion(Artifact),
+}
+
+impl Saved {
+    pub fn artifact(&self) -> &Artifact {
+        match self {
+            Self::Version(artifact) | Self::NoVersion(artifact) => artifact,
+        }
+    }
+}
+
+/// What there is of an artifact that something (a card, a tab) names by its id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Look {
+    Here(Artifact),
+    /// The person deleted it, or is about to: there is an Undo.
+    Gone,
+}
+
+/// A file as an agent reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadText {
+    /// At most [`limits::READ_CHARACTERS`] of it.
+    pub text: String,
+    /// The characters of the whole file.
+    pub total: usize,
+    is_cut: bool,
+}
+
+impl ReadText {
+    pub fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+}
+
+/// Whether every word of `query` is in the artifact's title, summary or handle, whatever the accents and capitals.
+pub fn matches(artifact: &Artifact, query: &str) -> bool {
+    let hay = folded(&format!(
+        "{} {} {}",
+        artifact.title,
+        artifact.summary,
+        artifact.handle()
+    ));
+    folded(query)
+        .split_whitespace()
+        .all(|word| hay.contains(word))
+}
+
+fn title_line(title: &str) -> String {
+    let title = line(title, limits::TITLE_CHARACTERS);
+    if title.is_empty() {
+        "Untitled".into()
+    } else {
+        title
+    }
+}
+
+/// "a4", "A4" or "4"
+fn number_in(name: &str) -> Option<u32> {
+    let name = name.trim();
+    let digits = name.strip_prefix(['a', 'A']).unwrap_or(name);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|number| *number > 0)
+}
+
+const STORAGE_FULL: &str =
+    "Aere’s artifact storage is full (2 GB). Ask the person to delete some artifacts.";
+
+fn get(db: &Connection, id: Uuid) -> Result<Option<Artifact>, Problem> {
+    let sql = format!("SELECT {} FROM artifacts WHERE id = ?1", Artifact::COLUMNS);
+    Ok(db
+        .prepare_cached(&sql)?
+        .query_row([id.to_string()], Artifact::from_row)
+        .optional()?)
+}
+
+fn entry_of(db: &Connection, id: Uuid, version: u32) -> Result<Option<String>, Problem> {
+    let sql = "SELECT entry FROM versions WHERE artifact = ?1 AND version = ?2";
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row(params![id.to_string(), version], |row| row.get(0))
+        .optional()?)
+}
+
+pub(crate) fn file_of(
+    db: &Connection,
+    id: Uuid,
+    version: u32,
+    name: &str,
+) -> Result<Option<Vec<u8>>, Problem> {
+    let sql = "SELECT data FROM files WHERE artifact = ?1 AND version = ?2 AND name = ?3";
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row(params![id.to_string(), version, name], |row| row.get(0))
+        .optional()?)
+}
+
+/// The name of a version's file that `name` means: that very one, or else the only one that the disk of a Mac or of Windows takes for the
+/// same (other capitals, an accent written another way). There the agent's page worked.
+pub(crate) fn name_of(
+    db: &Connection,
+    id: Uuid,
+    version: u32,
+    name: &str,
+) -> Result<Option<String>, Problem> {
+    let mut rows =
+        db.prepare_cached("SELECT name FROM files WHERE artifact = ?1 AND version = ?2")?;
+    let names = rows
+        .query_map(params![id.to_string(), version], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    if names.iter().any(|one| one == name) {
+        return Ok(Some(name.to_owned()));
+    }
+    let wanted = as_on_disk(name);
+    let mut same = names.into_iter().filter(|one| as_on_disk(one) == wanted);
+    let found = same.next();
+    Ok(found.filter(|_| same.next().is_none()))
+}
+
+/// All files of a version, to copy it or to change one of them.
+fn payload_of(
+    db: &Connection,
+    artifact: &Artifact,
+    version: u32,
+) -> Result<Option<Payload>, Problem> {
+    let Some(entry) = entry_of(db, artifact.id, version)? else {
+        return Ok(None);
+    };
+    let mut rows =
+        db.prepare_cached("SELECT name, data FROM files WHERE artifact = ?1 AND version = ?2")?;
+    let files = rows
+        .query_map(params![artifact.id.to_string(), version], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    // (Checked again: never a copy with a file missing.)
+    Payload::checked(artifact.kind, entry, files).map(Some)
+}
+
+fn check_storage(db: &Connection, adding: usize, limit: u64) -> Result<(), Problem> {
+    // What the store really takes on the disk: names, comments and pictures too.
+    let pragma = |name: &str| db.query_row(&format!("PRAGMA {name}"), [], |row| size(row, 0));
+    let pages = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
+    let used = pages.saturating_mul(pragma("page_size")?);
+    if (used as u64).saturating_add(adding as u64) > limit {
+        return Problem::refused(STORAGE_FULL);
+    }
+    Ok(())
+}
+
+/// How many of `sql`'s rows are of the last minute. (What a clock that was set back left in the future doesn't count, or it would hold
+/// everything up until then.)
+fn in_the_last_minute(db: &Connection, sql: &str, of: Uuid, now: i64) -> Result<usize, Problem> {
+    let since = now.saturating_sub(MINUTE);
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row(params![of.to_string(), since, now], |row| size(row, 0))?)
+}
+
+struct NewVersion<'a> {
+    id: Uuid,
+    version: u32,
+    payload: &'a Payload,
+    note: &'a str,
+    by: &'a Maker,
+    now: i64,
+}
+
+fn insert_version(db: &Connection, new: &NewVersion<'_>) -> Result<(), Problem> {
+    let id = new.id.to_string();
+    let bytes = i64::try_from(new.payload.bytes()).unwrap_or(i64::MAX);
+    db.prepare_cached(
+        "INSERT INTO versions (artifact, version, made_by, agent, note, entry, bytes, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        id,
+        new.version,
+        line(&new.by.label, limits::MAKER_CHARACTERS),
+        line(&new.by.agent, limits::MAKER_CHARACTERS),
+        line(new.note, limits::NOTE_CHARACTERS),
+        new.payload.entry(),
+        bytes,
+        new.now
+    ])?;
+    let mut file = db.prepare_cached(
+        "INSERT INTO files (artifact, version, name, data) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (name, data) in new.payload.files() {
+        file.execute(params![id, new.version, name, data])?;
+    }
+    Ok(())
+}
+
+impl Artifacts {
+    // Reading.
+
+    pub fn look(&self, id: Uuid) -> Result<Look, Problem> {
+        Ok(match get(&self.db, id)? {
+            Some(artifact) if !self.is_hidden(&artifact) => Look::Here(artifact),
+            _ => Look::Gone,
+        })
+    }
+
+    /// The artifacts of `place`, or of all places (`None`), the newest change first.
+    pub fn list(&self, place: Option<Place>) -> Result<Vec<Artifact>, Problem> {
+        let sql = format!(
+            "SELECT {} FROM artifacts WHERE ?1 IS NULL OR place = ?1",
+            Artifact::COLUMNS
+        );
+        let mut rows = self.db.prepare_cached(&sql)?;
+        let found = rows.query_map([place.map(Place::key)], Artifact::from_row)?;
+        let mut list = found.collect::<Result<Vec<_>, _>>()?;
+        list.retain(|artifact| !self.is_hidden(artifact));
+        list.sort_by_key(|artifact| Reverse((artifact.updated_ms, artifact.number)));
+        Ok(list)
+    }
+
+    /// The artifact an agent calls "a4", if `by` may read and change it.
+    pub fn named(&self, name: &str, by: &Maker) -> Result<Artifact, Problem> {
+        let unknown = || {
+            Problem::refused(format!(
+                "No artifact {} here. list_artifacts shows them.",
+                shown_name(name.trim())
+            ))
+        };
+        let Some(number) = number_in(name) else {
+            return unknown();
+        };
+        let sql = format!(
+            "SELECT {} FROM artifacts WHERE place = ?1 AND number = ?2",
+            Artifact::COLUMNS
+        );
+        let found = self
+            .db
+            .prepare_cached(&sql)?
+            .query_row(params![by.place.key(), number], Artifact::from_row)
+            .optional()?;
+        match found {
+            Some(artifact) if !self.is_hidden(&artifact) => {
+                may_use(&artifact, by)?;
+                Ok(artifact)
+            }
+            _ if number <= self.last_number(by.place)? => {
+                Problem::refused(format!("a{number} was deleted by the person."))
+            }
+            _ => unknown(),
+        }
+    }
+
+    fn last_number(&self, place: Place) -> Result<u32, Problem> {
+        let sql = "SELECT last_number FROM places WHERE place = ?1";
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .query_row([place.key()], |row| row.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// The versions that are kept, the oldest first.
+    pub fn versions(&self, id: Uuid) -> Result<Vec<Version>, Problem> {
+        let sql = "SELECT version, made_by, agent, note, entry, bytes, created_ms FROM versions WHERE artifact = ?1 ORDER BY version";
+        let mut rows = self.db.prepare_cached(sql)?;
+        let found = rows.query_map([id.to_string()], |row| {
+            Ok(Version {
+                version: row.get(0)?,
+                made_by: row.get(1)?,
+                agent: row.get(2)?,
+                note: row.get(3)?,
+                entry: row.get(4)?,
+                bytes: size(row, 5)? as u64,
+                created_ms: row.get(6)?,
+            })
+        })?;
+        Ok(found.collect::<Result<_, _>>()?)
+    }
+
+    /// The names and sizes of a version's files, by name.
+    pub fn files(&self, id: Uuid, version: u32) -> Result<Vec<(String, u64)>, Problem> {
+        let sql = "SELECT name, length(data) FROM files WHERE artifact = ?1 AND version = ?2 ORDER BY name";
+        let mut rows = self.db.prepare_cached(sql)?;
+        let found = rows.query_map(params![id.to_string(), version], |row| {
+            Ok((row.get(0)?, size(row, 1)? as u64))
+        })?;
+        Ok(found.collect::<Result<_, _>>()?)
+    }
+
+    /// The bytes of a file as they were made (what a view gets is [`Artifacts::answer`]).
+    pub fn file(&self, id: Uuid, version: u32, name: &str) -> Result<Option<Vec<u8>>, Problem> {
+        file_of(&self.db, id, version, name)
+    }
+
+    /// All files of a version.
+    pub fn payload(&self, id: Uuid, version: u32) -> Result<Payload, Problem> {
+        let artifact = self.kept(&self.db, id)?;
+        payload_of(&self.db, &artifact, version)?.ok_or_else(not_kept)
+    }
+
+    /// A file's text for an agent. `version`: the latest if none is given; `file`: the artifact's own.
+    pub fn read(
+        &self,
+        artifact: &Artifact,
+        version: Option<u32>,
+        file: Option<&str>,
+    ) -> Result<ReadText, Problem> {
+        let (handle, number) = (artifact.handle(), version.unwrap_or(artifact.latest));
+        let Some(entry) = entry_of(&self.db, artifact.id, number)? else {
+            let kept: Vec<_> = self
+                .versions(artifact.id)?
+                .iter()
+                .map(|version| format!("v{}", version.version))
+                .collect();
+            return Problem::refused(format!(
+                "{handle} has no v{number} (kept: {}).",
+                kept.join(", ")
+            ));
+        };
+        let file = file.unwrap_or(&entry);
+        let data = match name_of(&self.db, artifact.id, number, file)? {
+            Some(name) => file_of(&self.db, artifact.id, number, &name)?,
+            None => None,
+        };
+        let Some(data) = data else {
+            return Problem::refused(format!(
+                "{handle} v{number} has no file {}.",
+                shown_name(file)
+            ));
+        };
+        let Ok(text) = String::from_utf8(data) else {
+            return Problem::refused(format!("{} isn't text.", shown_name(file)));
+        };
+        let total =
+            unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true).count();
+        // (A character may be thousands of marks long, so its bytes have a limit of their own.)
+        let mut start = first_characters(&text, limits::READ_CHARACTERS);
+        start = &start[..start.floor_char_boundary(16 * limits::READ_CHARACTERS)];
+        Ok(ReadText {
+            text: start.to_owned(),
+            total,
+            is_cut: start.len() < text.len(),
+        })
+    }
+
+    /// The bytes that all versions of one artifact, or of all (`None`), take.
+    pub fn used_bytes(&self, id: Option<Uuid>) -> Result<u64, Problem> {
+        let sql = "SELECT coalesce(sum(bytes), 0) FROM versions WHERE ?1 IS NULL OR artifact = ?1";
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .query_row([id.map(|id| id.to_string())], |row| size(row, 0))? as u64)
+    }
+
+    pub fn picture(&self, id: Uuid) -> Result<Option<Vec<u8>>, Problem> {
+        let sql = "SELECT picture FROM artifacts WHERE id = ?1";
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .query_row([id.to_string()], |row| row.get(0))
+            .optional()?
+            .flatten())
+    }
+
+    // Making and changing.
+
+    /// Saves a new artifact as version 1. `id` is a new one.
+    pub fn create(
+        &mut self,
+        id: Uuid,
+        title: &str,
+        summary: &str,
+        payload: &Payload,
+        by: &Maker,
+        now: i64,
+    ) -> Result<Artifact, Problem> {
+        let limit = self.storage_limit;
+        let tx = self.write()?;
+        let place = by.place.key();
+        if is_deleted(&tx, by.place)? {
+            return Problem::refused("The project was deleted.");
+        }
+        let count = tx
+            .prepare_cached("SELECT count(*) FROM artifacts WHERE place = ?1")?
+            .query_row([&place], |row| size(row, 0))?;
+        if count >= limits::PER_PLACE {
+            let full = match by.place {
+                Place::Project(_) => {
+                    format!("This project already has {count} artifacts, the most it can hold.")
+                }
+                Place::Chats => format!(
+                    "The chats outside projects already have {count} artifacts, the most they can hold."
+                ),
+            };
+            return Problem::refused(
+                full + " Update one instead, or ask the person to delete some.",
+            );
+        }
+        check_storage(&tx, payload.bytes(), limit)?;
+        if !by.agent.is_empty() {
+            let sql = "SELECT count(*) FROM artifacts WHERE chat = ?1 AND agent <> '' AND created_ms > ?2 AND created_ms <= ?3";
+            if in_the_last_minute(&tx, sql, by.chat, now)? >= limits::CREATES_PER_MINUTE {
+                return Problem::refused(format!(
+                    "This chat already made {} artifacts this minute. Wait a minute, and put things that belong together in one artifact.",
+                    limits::CREATES_PER_MINUTE
+                ));
+            }
+        }
+        let number: u32 = tx
+            .prepare_cached(
+                "INSERT INTO places (place, last_number) VALUES (?1, 1)
+                 ON CONFLICT (place) DO UPDATE SET last_number = last_number + 1 RETURNING last_number",
+            )?
+            .query_row([&place], |row| row.get(0))?;
+        let artifact = Artifact {
+            id,
+            place: by.place,
+            chat: by.chat,
+            number,
+            title: title_line(title),
+            kind: payload.kind(),
+            summary: line(summary, limits::SUMMARY_CHARACTERS),
+            made_by: line(&by.label, limits::MAKER_CHARACTERS),
+            agent: line(&by.agent, limits::MAKER_CHARACTERS),
+            latest: 1,
+            created_ms: now,
+            updated_ms: now,
+        };
+        tx.prepare_cached(&format!(
+            "INSERT INTO artifacts ({}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
+            Artifact::COLUMNS
+        ))?
+        .execute(params![
+            id.to_string(),
+            place,
+            artifact.chat.to_string(),
+            number,
+            artifact.title,
+            artifact.kind.name(),
+            artifact.summary,
+            artifact.made_by,
+            artifact.agent,
+            now
+        ])?;
+        insert_version(
+            &tx,
+            &NewVersion {
+                id,
+                version: 1,
+                payload,
+                note: "",
+                by,
+                now,
+            },
+        )?;
+        tx.commit()?;
+        Ok(artifact)
+    }
+
+    pub fn update(
+        &mut self,
+        id: Uuid,
+        change: &Change<'_>,
+        by: &Maker,
+        now: i64,
+    ) -> Result<Saved, Problem> {
+        self.change(id, by, now, |_, _| {
+            Ok(Wanted {
+                payload: change.payload.cloned(),
+                note: change.note.to_owned(),
+                title: change.title.map(title_line),
+                summary: change
+                    .summary
+                    .map(|summary| line(summary, limits::SUMMARY_CHARACTERS)),
+            })
+        })
+    }
+
+    /// A new version: the latest with `edits` made in one of its files (the artifact's own, if none is named).
+    pub fn edit(
+        &mut self,
+        id: Uuid,
+        file: Option<&str>,
+        edits: &[Edit],
+        note: &str,
+        by: &Maker,
+        now: i64,
+    ) -> Result<Saved, Problem> {
+        self.change(id, by, now, |db, artifact| {
+            if artifact.kind == Kind::Image {
+                return Err(Problem::Slip(format!(
+                    "{} is an image; replace it with update_artifact and path.",
+                    artifact.handle()
+                )));
+            }
+            let latest = payload_of(db, artifact, artifact.latest)?
+                .ok_or_else(|| files_missing(artifact))?;
+            let file = file.unwrap_or(latest.entry());
+            let file = name_of(db, id, artifact.latest, file)?.unwrap_or_else(|| file.to_owned());
+            let name = format!("{} v{}", artifact.handle(), artifact.latest);
+            let Some(text) = latest
+                .files()
+                .get(&file)
+                .and_then(|data| std::str::from_utf8(data).ok())
+            else {
+                return Err(Problem::Slip(format!(
+                    "{name} has no text file {}.",
+                    shown_name(&file)
+                )));
+            };
+            let text = apply(edits, text, &name)?;
+            Ok(Wanted::version(
+                latest.with(&file, text.into_bytes())?,
+                note,
+            ))
+        })
+    }
+
+    /// (The person) Copies an old version forward as a new one.
+    pub fn make_latest(&mut self, id: Uuid, version: u32, now: i64) -> Result<Saved, Problem> {
+        let person = Maker::person(&self.kept(&self.db, id)?);
+        self.change(id, &person, now, |db, artifact| {
+            let payload = payload_of(db, artifact, version)?.ok_or_else(not_kept)?;
+            Ok(Wanted::version(payload, &format!("Back to v{version}")))
+        })
+    }
+
+    /// (The person) A version of an artifact as a new one, "Pricing copy".
+    pub fn duplicate(
+        &mut self,
+        id: Uuid,
+        version: u32,
+        new: Uuid,
+        now: i64,
+    ) -> Result<Artifact, Problem> {
+        const COPY: &str = " copy";
+        let artifact = self.kept(&self.db, id)?;
+        let payload = self.payload(id, version)?;
+        let title = first_characters(&artifact.title, limits::TITLE_CHARACTERS - COPY.len())
+            .to_owned()
+            + COPY;
+        self.create(
+            new,
+            &title,
+            &artifact.summary,
+            &payload,
+            &Maker::person(&artifact),
+            now,
+        )
+    }
+
+    /// (The person) Another title; no new version, and no change that a list of the newest ones shows.
+    pub fn rename(&mut self, id: Uuid, title: &str) -> Result<Artifact, Problem> {
+        let mut artifact = self.kept(&self.db, id)?;
+        artifact.title = title_line(title);
+        self.db
+            .prepare_cached("UPDATE artifacts SET title = ?2 WHERE id = ?1")?
+            .execute([&id.to_string(), &artifact.title])?;
+        Ok(artifact)
+    }
+
+    /// Keeps `picture` (a small PNG or JPEG) of `version`, unless there is a newer version by now. Whether it was kept.
+    pub fn set_picture(&mut self, id: Uuid, version: u32, picture: &[u8]) -> Result<bool, Problem> {
+        if picture.len() > limits::PICTURE_BYTES {
+            return Problem::refused("The picture is too large.");
+        }
+        let sql = "UPDATE artifacts SET picture = ?3 WHERE id = ?1 AND latest = ?2";
+        Ok(self
+            .db
+            .prepare_cached(sql)?
+            .execute(params![id.to_string(), version, picture])?
+            == 1)
+    }
+
+    /// Makes one change, on what is there now: two at once both land, one after the other.
+    fn change(
+        &mut self,
+        id: Uuid,
+        by: &Maker,
+        now: i64,
+        wanted: impl FnOnce(&Connection, &Artifact) -> Result<Wanted, Problem>,
+    ) -> Result<Saved, Problem> {
+        let limit = self.storage_limit;
+        let hidden = self.hidden.clone();
+        let tx = self.write()?;
+        let old = get(&tx, id)?;
+        let Some(old) = old.filter(|artifact| !hidden.hides(artifact)) else {
+            return Err(gone(&tx, id)?);
+        };
+        may_use(&old, by)?;
+        let wanted = wanted(&tx, &old)?;
+        let mut new = old.clone();
+        if let Some(title) = wanted.title {
+            new.title = title;
+        }
+        if let Some(summary) = wanted.summary {
+            new.summary = summary;
+        }
+        let mut payload = wanted.payload;
+        if let Some(given) = &payload {
+            if given.kind() != old.kind {
+                let (handle, kind) = (old.handle(), old.kind.name());
+                return Problem::refused(format!(
+                    "{handle} is a {kind}, and stays one. Make a new artifact for a {}.",
+                    given.kind().name()
+                ));
+            }
+            // (A latest one that lost its files is no reason to keep a new one out.)
+            if payload_of(&tx, &old, old.latest).ok().flatten().as_ref() == Some(given) {
+                payload = None;
+            }
+        }
+        let Some(payload) = payload else {
+            if new != old {
+                new.updated_ms = now;
+                save_facts(&tx, &new)?;
+                tx.commit()?;
+            }
+            return Ok(Saved::NoVersion(new));
+        };
+        let sql = "SELECT count(*) FROM versions WHERE artifact = ?1 AND created_ms > ?2 AND created_ms <= ?3";
+        if in_the_last_minute(&tx, sql, id, now)? >= limits::VERSIONS_PER_MINUTE {
+            return Problem::refused(format!(
+                "{} already got {} versions this minute. Wait a minute, and put the changes in one update.",
+                old.handle(),
+                limits::VERSIONS_PER_MINUTE
+            ));
+        }
+        check_storage(&tx, payload.bytes(), limit)?;
+        new.latest = old
+            .latest
+            .checked_add(1)
+            .ok_or_else(|| Problem::Refused("It has too many versions.".into()))?;
+        new.updated_ms = now;
+        insert_version(
+            &tx,
+            &NewVersion {
+                id,
+                version: new.latest,
+                payload: &payload,
+                note: &wanted.note,
+                by,
+                now,
+            },
+        )?;
+        save_facts(&tx, &new)?;
+        // The picture shows the version before.
+        tx.prepare_cached("UPDATE artifacts SET picture = NULL WHERE id = ?1")?
+            .execute([id.to_string()])?;
+        let dropped = tx
+            .prepare_cached(
+                "DELETE FROM versions WHERE artifact = ?1 AND version IN (
+                     SELECT version FROM versions WHERE artifact = ?1 AND version <> 1 ORDER BY version
+                     LIMIT max(0, (SELECT count(*) FROM versions WHERE artifact = ?1) - ?2))",
+            )?
+            .execute(params![id.to_string(), limits::VERSIONS_KEPT as u32])?;
+        tx.commit()?;
+        if dropped > 0 {
+            self.give_back_space();
+        }
+        Ok(Saved::Version(new))
+    }
+
+    // Deleting. Only the person does.
+
+    /// Takes an artifact out of every list while its Undo runs. Not kept: after a crash it is back.
+    pub fn hide(&mut self, id: Uuid) {
+        self.hidden.artifacts.insert(id);
+    }
+
+    /// Undo of [`Artifacts::hide`].
+    pub fn show_again(&mut self, id: Uuid) {
+        self.hidden.artifacts.remove(&id);
+    }
+
+    /// The same for all of a project's, while the project's own Undo runs.
+    pub fn hide_project(&mut self, project: Uuid) {
+        self.hidden.projects.insert(project);
+    }
+
+    pub fn show_project_again(&mut self, project: Uuid) {
+        self.hidden.projects.remove(&project);
+    }
+
+    /// Deletes an artifact with its versions and comments, for good.
+    pub fn delete(&mut self, id: Uuid) -> Result<(), Problem> {
+        self.db
+            .prepare_cached("DELETE FROM artifacts WHERE id = ?1")?
+            .execute([id.to_string()])?;
+        self.hidden.artifacts.remove(&id);
+        self.give_back_space();
+        Ok(())
+    }
+
+    /// Deletes all of a deleted project's. Nothing is saved for that project from then on.
+    pub fn delete_project(&mut self, project: Uuid) -> Result<(), Problem> {
+        let place = Place::Project(project).key();
+        let tx = self.write()?;
+        tx.prepare_cached("DELETE FROM artifacts WHERE place = ?1")?
+            .execute([&place])?;
+        tx.prepare_cached("INSERT INTO places (place, deleted) VALUES (?1, 1) ON CONFLICT (place) DO UPDATE SET deleted = 1")?
+            .execute([&place])?;
+        tx.commit()?;
+        self.hidden.projects.remove(&project);
+        self.give_back_space();
+        Ok(())
+    }
+
+    /// The artifact, if it is neither deleted nor hidden.
+    pub(crate) fn kept(&self, db: &Connection, id: Uuid) -> Result<Artifact, Problem> {
+        match get(db, id)? {
+            Some(artifact) if !self.is_hidden(&artifact) => Ok(artifact),
+            _ => Err(gone(db, id)?),
+        }
+    }
+
+    fn is_hidden(&self, artifact: &Artifact) -> bool {
+        self.hidden.hides(artifact)
+    }
+}
+
+struct Wanted {
+    payload: Option<Payload>,
+    note: String,
+    title: Option<String>,
+    summary: Option<String>,
+}
+
+impl Wanted {
+    fn version(payload: Payload, note: &str) -> Self {
+        Self {
+            payload: Some(payload),
+            note: note.to_owned(),
+            title: None,
+            summary: None,
+        }
+    }
+}
+
+fn save_facts(tx: &Transaction<'_>, artifact: &Artifact) -> Result<(), Problem> {
+    tx.prepare_cached(
+        "UPDATE artifacts SET title = ?2, summary = ?3, latest = ?4, updated_ms = ?5 WHERE id = ?1",
+    )?
+    .execute(params![
+        artifact.id.to_string(),
+        artifact.title,
+        artifact.summary,
+        artifact.latest,
+        artifact.updated_ms
+    ])?;
+    Ok(())
+}
+
+fn may_use(artifact: &Artifact, by: &Maker) -> Result<(), Problem> {
+    if by.may_use(artifact) {
+        return Ok(());
+    }
+    let handle = artifact.handle();
+    if by.place == Place::Chats && artifact.place == Place::Chats {
+        return Problem::refused(format!(
+            "{handle} was made in another chat; a chat outside projects can only use its own."
+        ));
+    }
+    Problem::refused(format!("{handle} belongs to another project."))
+}
+
+fn is_deleted(db: &Connection, place: Place) -> Result<bool, Problem> {
+    let sql = "SELECT deleted FROM places WHERE place = ?1";
+    Ok(db
+        .prepare_cached(sql)?
+        .query_row([place.key()], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+fn gone(db: &Connection, id: Uuid) -> Result<Problem, Problem> {
+    let handle =
+        get(db, id)?.map_or_else(|| "That artifact".to_owned(), |artifact| artifact.handle());
+    Ok(Problem::Refused(format!(
+        "{handle} was deleted by the person."
+    )))
+}
+
+fn not_kept() -> Problem {
+    Problem::Refused("That version isn't kept any more.".into())
+}
+
+fn files_missing(artifact: &Artifact) -> Problem {
+    Problem::Failed(format!("{}'s files are missing.", artifact.handle()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: Uuid = Uuid::from_u128(1);
+    const NEW: Uuid = Uuid::from_u128(2);
+
+    fn maker() -> Maker {
+        Maker {
+            place: Place::Chats,
+            chat: Uuid::from_u128(9),
+            label: "chat".into(),
+            agent: "claude".into(),
+            earlier: vec![],
+        }
+    }
+
+    fn page(bytes: usize) -> Payload {
+        Payload::from_content(&"x".repeat(bytes), Kind::Page).unwrap()
+    }
+
+    fn opened() -> (Artifacts, tempfile::TempDir) {
+        let folder = tempfile::tempdir().unwrap();
+        (
+            Artifacts::open(&folder.path().join("home/a.db")).unwrap(),
+            folder,
+        )
+    }
+
+    #[test]
+    fn a_full_store_takes_nothing_more() {
+        let (mut store, _folder) = opened();
+        store
+            .create(ID, "a", "", &page(100_000), &maker(), 0)
+            .unwrap();
+        let used = |store: &Artifacts| {
+            let count = |of: &str| -> u64 {
+                let sql = format!("PRAGMA {of}");
+                let found = store.db.query_row(&sql, [], |row| size(row, 0));
+                found.unwrap() as u64
+            };
+            (count("page_count") - count("freelist_count")) * 4_096
+        };
+        store.storage_limit = used(&store) + 50_000;
+        let full = |result: Result<(), Problem>| assert_eq!(result, Problem::refused(STORAGE_FULL));
+        let payload = page(50_001);
+        let change = Change {
+            payload: Some(&payload),
+            title: Some("b"),
+            ..Change::default()
+        };
+        full(store.create(NEW, "a", "", &payload, &maker(), 0).map(drop));
+        full(store.update(ID, &change, &maker(), 0).map(drop));
+        full(store.duplicate(ID, 1, NEW, 0).map(drop));
+        let list = store.list(None).unwrap();
+        assert_eq!(
+            (list.len(), list[0].latest, list[0].title.as_str()),
+            (1, 1, "a")
+        );
+        let fits = page(50_000);
+        let change = Change {
+            payload: Some(&fits),
+            ..Change::default()
+        };
+        assert!(store.update(ID, &change, &maker(), 0).is_ok());
+        store.storage_limit = used(&store);
+        full(store.create(NEW, "a", "", &page(1), &maker(), 0).map(drop));
+        store.delete(ID).unwrap();
+        assert!(
+            store.create(NEW, "a", "", &payload, &maker(), 0).is_ok(),
+            "there is room again"
+        );
+    }
+
+    #[test]
+    fn names_take_room_too() {
+        let (mut store, _folder) = opened();
+        let files = (0..150)
+            .map(|n| (format!("{n:0>1000}"), vec![]))
+            .chain([("index.html".to_owned(), vec![])])
+            .collect();
+        let names = Payload::checked(Kind::Page, "index.html".into(), files).unwrap();
+        store.storage_limit = 300_000;
+        store.create(ID, "a", "", &names, &maker(), 0).unwrap();
+        assert_eq!(store.used_bytes(None).unwrap(), 0);
+        assert!(store.create(NEW, "a", "", &names, &maker(), 0).is_err());
+    }
+
+    #[test]
+    fn a_version_that_lost_its_files_keeps_no_new_one_out() {
+        let (mut store, _folder) = opened();
+        store.create(ID, "a", "", &page(1), &maker(), 0).unwrap();
+        store.db.execute("DELETE FROM files", []).unwrap();
+        assert!(store.payload(ID, 1).is_err());
+        let payload = page(1);
+        let change = Change {
+            payload: Some(&payload),
+            ..Change::default()
+        };
+        let saved = store.update(ID, &change, &maker(), 0).unwrap();
+        assert!(matches!(saved, Saved::Version(Artifact { latest: 2, .. })));
+        assert_eq!(store.payload(ID, 2).unwrap(), payload);
+    }
+}
