@@ -47,24 +47,31 @@ jobs:
           for name in google-chrome chromium chromium-browser microsoft-edge brave-browser; do command -v "$name" || true; done
           curl -sS https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE; echo
       - name: Ubuntu as it comes, with its Chrome
-        run: $LIVE --ignored --nocapture live_a_computer_with_a_browser
+        run: $LIVE --ignored --nocapture --exact live_a_computer_with_a_browser
       - name: Ubuntu as it comes, without one
-        run: $LIVE --ignored --nocapture live_a_system_that_refuses_a_copy
+        run: $LIVE --ignored --nocapture --exact live_a_system_that_refuses_a_copy
       - name: A system without the lock, without a browser
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          $LIVE --ignored --nocapture live_a_computer_without_a_browser
+          $LIVE --ignored --nocapture --exact live_a_computer_without_a_browser
       - name: A system without the lock, with a browser that doesn't start
-        run: $LIVE --ignored --nocapture live_a_computer_whose_browser_does_not_start
+        run: $LIVE --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
+      - name: A page that wants the microphone
+        run: $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone
+      - name: The tests without a network, many times
+        run: |
+          for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
+          cargo test --locked -p loft-core --lib --no-run
+          for i in $(seq 25); do cargo test --locked -p loft-core --lib -q browser_app || exit 1; done
       - name: Chromium from the app store, which can't use the private folder
         run: |
           sudo snap install chromium
           mkdir -p "$HOME/.aere-try"
-          TMPDIR="$HOME/.aere-try" AERE_BROKEN=/snap/bin/chromium $LIVE --ignored --nocapture live_a_computer_whose_browser_does_not_start
+          TMPDIR="$HOME/.aere-try" AERE_BROKEN=/snap/bin/chromium $LIVE --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
       - name: A system without Chrome's libraries
         run: |
           docker run --rm --user 1000:1000 -v "$RUNNER_TEMP/try:/try:ro" -e HOME=/tmp ubuntu:24.04 \
-            /try/live --ignored --nocapture live_a_system_that_lacks_a_part
+            /try/live --ignored --nocapture --exact live_a_system_that_lacks_a_part
 
   windows:
     name: Windows
@@ -81,11 +88,13 @@ jobs:
       - name: Build
         run: cargo test --locked -p loftd --test live_browser --no-run
       - name: With its browsers
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_with_a_browser
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_with_a_browser
       - name: Without one
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_without_a_browser
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
       - name: With one that doesn't start
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_whose_browser_does_not_start
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
+      - name: A page that wants the microphone
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone
       - name: The tests without a network, many times
         run: |
           for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
@@ -107,11 +116,26 @@ jobs:
         with:
           cache-on-failure: true
       - name: With its browsers
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_with_a_browser
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_with_a_browser
       - name: Without one
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_without_a_browser
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
       - name: With one that doesn't start
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_whose_browser_does_not_start
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
+      - name: A page that wants the microphone
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone
+      - name: What macOS was asked, and in whose name
+        run: |
+          log show --last 15m --style compact --predicate 'process == "tccd" OR process == "syspolicyd" OR process == "nehelper" OR process == "CoreServicesUIAgent"' > "$RUNNER_TEMP/asked.log" 2>/dev/null || true
+          grep -iE "chrome|live_browser" "$RUNNER_TEMP/asked.log" | cut -c1-400 | head -80 || true
+      - name: What Google's file is
+        run: |
+          mkdir "$RUNNER_TEMP/g" && cd "$RUNNER_TEMP/g"
+          version=$(curl -sS https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE)
+          curl -sSO "https://storage.googleapis.com/chrome-for-testing-public/$version/mac-arm64/chrome-mac-arm64.zip"
+          unzip -q chrome-mac-arm64.zip
+          codesign -dvv "chrome-mac-arm64/Google Chrome for Testing.app" 2>&1 || true
+          codesign --verify --deep "chrome-mac-arm64/Google Chrome for Testing.app" 2>&1 || true
+          spctl --assess -vv "chrome-mac-arm64/Google Chrome for Testing.app" 2>&1 || true
       - name: The tests without a network, many times
         run: |
           for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done

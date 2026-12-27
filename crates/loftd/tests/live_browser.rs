@@ -172,9 +172,18 @@ fn serve() -> String {
                 let mut some = [0; 4096];
                 if stream.read(&mut some).is_ok_and(|n| n > 0) {
                     // The script gives the title: the page has to run.
+                    let script = if some.starts_with(b"GET /microphone") {
+                        "document.title = 'it asks';
+                         navigator.mediaDevices.getUserMedia({ audio: true }).then(
+                             () => document.title = 'it listens',
+                             (error) => document.title = error.name)"
+                            .to_owned()
+                    } else {
+                        format!("document.title = '{TITLE}'")
+                    };
                     let body = format!(
                         "<!doctype html><meta charset=utf-8><title>not run</title>\
-                         <body style='background:#0a0'><script>document.title='{TITLE}'</script>"
+                         <body style='background:#0a0'><script>{script}</script>"
                     );
                     let length = body.len();
                     let _ = write!(
@@ -229,9 +238,21 @@ impl Lab {
     }
 
     async fn open(&self) -> Result<PageInfo, ErrorBody> {
+        self.open_at(self.page.clone()).await
+    }
+
+    async fn title(&self, page: &PageInfo) -> String {
+        let Response::Pages { pages } = self.core.handle(self.pages()).await.unwrap() else {
+            panic!()
+        };
+        let now = pages.into_iter().find(|p| p.id == page.id);
+        now.expect("it closed").title
+    }
+
+    async fn open_at(&self, url: String) -> Result<PageInfo, ErrorBody> {
         let open = Request::PageOpen {
             thread_id: self.thread.clone(),
-            url: Some(self.page.clone()),
+            url: Some(url),
             width: 800,
             height: 600,
             scale: 1.0,
@@ -254,14 +275,11 @@ impl Lab {
     async fn shows_a_page(&self) {
         let page = self.open().await.unwrap();
         for tries in 0.. {
-            let Response::Pages { pages } = self.core.handle(self.pages()).await.unwrap() else {
-                panic!()
-            };
-            let now = pages.iter().find(|p| p.id == page.id).expect("it closed");
-            if now.title == TITLE {
+            let title = self.title(&page).await;
+            if title == TITLE {
                 break;
             }
-            assert!(tries < 1200, "{now:?}");
+            assert!(tries < 1200, "{title}");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let capture = Request::PageCapture { id: page.id };
@@ -367,6 +385,28 @@ async fn live_a_computer_with_a_browser() {
     println!("used: {:?}", app.program);
     assert!(app.program.is_some() && app.copy.is_none());
     assert_eq!(lab.asked(), []);
+    lab.core.shutdown().await;
+}
+
+/// The person sees no question of a browser's, and the system's would be in
+/// the app's name: neither comes up, and a page gets no microphone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads Chrome"]
+async fn live_a_page_gets_no_microphone() {
+    let lab = lab(none()).await;
+    lab.set_up().await;
+    let mut page = lab.page.clone();
+    page.push_str("microphone");
+    let page = lab.open_at(page).await.unwrap();
+    // Long enough for a yes that nobody gave.
+    let mut title = String::new();
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        title = lab.title(&page).await;
+        assert_ne!(title, "it listens");
+    }
+    println!("the page: {title}");
+    assert!(title == "it asks" || title == "NotAllowedError", "{title}");
     lab.core.shutdown().await;
 }
 
