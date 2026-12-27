@@ -2040,6 +2040,20 @@ impl ThreadActor {
             .get(&request_id)
             .cloned()
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "request is not open"))?;
+        let request = self
+            .find_open_request(&native)?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "request is not open"))?;
+        // A yes the card didn't offer would be taken for some other yes.
+        if matches!(
+            decision,
+            DecisionKind::AllowOnce | DecisionKind::AllowSession
+        ) && !request.options.contains(&decision)
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "this answer was not among the choices",
+            ));
+        }
         if let Some(decided) = self.agent_asked.remove(&native) {
             self.resolve_request(&native, Some(decision))?;
             let allowed = matches!(
@@ -2062,9 +2076,7 @@ impl ThreadActor {
             .session
             .as_ref()
             .ok_or_else(|| ErrorBody::new(ErrorCode::Conflict, "session is not running"))?;
-        let plan = self
-            .find_open_request(&native)?
-            .is_some_and(|r| r.kind == RequestKind::Plan);
+        let plan = request.kind == RequestKind::Plan;
         session
             .commands
             .send(SessionCommand::Respond {
@@ -2807,6 +2819,20 @@ impl ThreadActor {
             self.dirty.clear();
         }
         self.subagents.clear();
+        // What it asked outside a turn; a turn's end sees to its own.
+        if self.turn.is_none() && !self.requests.is_empty() {
+            match self.expire_requests() {
+                Ok(expired) => events.extend(expired),
+                Err(err) => tracing::error!(%err, "failed to expire what the session asked"),
+            }
+            if self.handovers == 0 && self.thread.status == ThreadStatus::WaitingApproval {
+                self.thread.status = ThreadStatus::Idle;
+                self.thread.updated_at_ms = now_ms();
+                events.push(Event::ThreadUpdated {
+                    thread: self.thread.clone(),
+                });
+            }
+        }
         if !self.thread.waiting_on.is_empty() {
             self.thread.waiting_on.clear();
             events.push(Event::ThreadUpdated {
@@ -2878,17 +2904,7 @@ impl ThreadActor {
         }
         self.dirty.retain(|id| keep.values().any(|k| k == id));
         self.items = keep;
-        // Expire approvals that were never answered.
-        let open: Vec<String> = self.requests.drain().map(|(_, n)| n).collect();
-        // Whoever waits on the agent's own asks hears no.
-        self.agent_asked.clear();
-        self.secret_asked.clear();
-        for native in open {
-            if let Some(mut request) = self.find_open_request(&native)? {
-                request.status = RequestStatus::Expired;
-                events.push(Event::RequestUpdated { request });
-            }
-        }
+        events.extend(self.expire_requests()?);
         if let Some(error) = error.clone().filter(|_| status == TurnStatus::Failed) {
             let item = self.new_item(
                 self.turn_id(),
@@ -3170,17 +3186,37 @@ impl ThreadActor {
         self.core.with_store(|s| s.item(&self.thread.id, id))
     }
 
+    /// The open request the agent knows as `native`; none when it was
+    /// answered already, whatever else is open.
     fn find_open_request(&self, native: &str) -> CoreResult<Option<RuntimeRequest>> {
-        // Map native → app id through our table first.
-        let app_id = self
-            .requests
-            .iter()
-            .find(|(_, n)| n.as_str() == native)
-            .map(|(id, _)| id.clone());
+        let Some((id, _)) = self.requests.iter().find(|(_, n)| n.as_str() == native) else {
+            return Ok(None);
+        };
         let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
-        Ok(requests.into_iter().find(|r| {
-            r.status == RequestStatus::Open && app_id.as_ref().is_none_or(|id| &r.id == id)
-        }))
+        Ok(requests
+            .into_iter()
+            .find(|r| r.status == RequestStatus::Open && &r.id == id))
+    }
+
+    /// Nobody waits for an answer any more: every open request expires, and
+    /// an answer that still comes for one reaches nothing.
+    fn expire_requests(&mut self) -> CoreResult<Vec<Event>> {
+        // Whoever waits on the agent's own asks hears no.
+        self.agent_asked.clear();
+        self.secret_asked.clear();
+        if self.requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let open = std::mem::take(&mut self.requests);
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        Ok(requests
+            .into_iter()
+            .filter(|r| r.status == RequestStatus::Open && open.contains_key(&r.id))
+            .map(|mut request| {
+                request.status = RequestStatus::Expired;
+                Event::RequestUpdated { request }
+            })
+            .collect())
     }
 
     fn resolve_request(&mut self, native: &str, decision: Option<DecisionKind>) -> CoreResult<()> {

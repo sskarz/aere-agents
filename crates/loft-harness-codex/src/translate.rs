@@ -3,7 +3,7 @@
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
 
-use loft_harness::{HandoffContext, HandoffRole, HarnessEvent, ToolResult};
+use loft_harness::{Asked, HandoffContext, HandoffRole, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
     Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
@@ -151,7 +151,10 @@ pub struct Translator {
     turn_id: Option<String>,
     /// Prompts queued until the thread exists.
     queued: VecDeque<(String, Vec<String>, Option<HandoffContext>)>,
-    approvals: HashMap<String, OpenApproval>,
+    approvals: Asked<OpenApproval>,
+    /// The file changes under way, by thread and item: a request about one
+    /// names only the item.
+    changes: HashMap<(String, String), Vec<Value>>,
     usage: Option<Usage>,
     interrupted: bool,
     /// Stop was pressed before our turn had an id: it goes out once it has.
@@ -161,7 +164,8 @@ pub struct Translator {
     rate_limits: Option<Value>,
     /// The compaction under way (its item id), shown as "Compacting…".
     compacting: Option<String>,
-    /// MCP servers whose tool calls are approved automatically.
+    /// MCP servers whose tools Codex was started to run without asking
+    /// (`build_args`). A request about one goes to the person like any other.
     pub auto_allow_mcp: Vec<String>,
     /// Open the session as a native fork of this Codex thread.
     pub fork_from: Option<String>,
@@ -954,7 +958,8 @@ impl Translator {
         self.own_turn_pending = false;
         self.next_note += 1;
         let native_id = format!("loft-note-{}", self.next_note);
-        vec![
+        let mut out = self.deny_open();
+        out.extend([
             Out::Event(HarnessEvent::ItemStarted {
                 parent: None,
                 native_id: native_id.clone(),
@@ -973,7 +978,8 @@ impl Translator {
                 usage: None,
                 error: None,
             }),
-        ]
+        ]);
+        out
     }
 
     /// Our turn is over before it began, and what was written into it goes
@@ -982,11 +988,12 @@ impl Translator {
         self.own_turn_pending = false;
         self.stop_asked = false;
         self.queued.clear();
-        let mut out = vec![Out::Event(HarnessEvent::TurnCompleted {
+        let mut out = self.deny_open();
+        out.push(Out::Event(HarnessEvent::TurnCompleted {
             status,
             usage: None,
             error,
-        })];
+        }));
         out.extend(self.unsent());
         out
     }
@@ -1241,12 +1248,38 @@ impl Translator {
         decision: DecisionKind,
         reply: Option<RequestReply>,
     ) -> Vec<Out> {
-        let Some(open) = self.approvals.remove(request_id) else {
+        let Some(open) = self.approvals.take(request_id) else {
             return vec![];
         };
         if decision == DecisionKind::DenyAndStop {
             self.interrupted = true;
         }
+        let kind = open.kind;
+        let mut out = vec![
+            Self::answer(open, decision, reply),
+            Out::Event(HarnessEvent::RequestResolved {
+                native_id: request_id.to_owned(),
+            }),
+        ];
+        // A question has no "cancel" answer: stop the turn ourselves.
+        if kind == ApprovalKind::UserInput && decision == DecisionKind::DenyAndStop {
+            out.extend(self.interrupt());
+        }
+        out
+    }
+
+    /// A turn ends, and its cards with it: whoever still waits (a subagent)
+    /// hears no.
+    fn deny_open(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        for (native_id, open) in self.approvals.take_all() {
+            out.push(Self::answer(open, DecisionKind::Deny, None));
+            out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
+        }
+        out
+    }
+
+    fn answer(open: OpenApproval, decision: DecisionKind, reply: Option<RequestReply>) -> Out {
         let result = match open.kind {
             ApprovalKind::Decision => json!({
                 "decision": decision_value(decision, &open.available, open.command.as_deref())
@@ -1269,17 +1302,7 @@ impl Translator {
                 json!({ "answers": answers })
             }
         };
-        let mut out = vec![
-            Out::Send(json!({ "id": open.rpc_id, "result": result })),
-            Out::Event(HarnessEvent::RequestResolved {
-                native_id: request_id.to_owned(),
-            }),
-        ];
-        // A question has no "cancel" answer: stop the turn ourselves.
-        if open.kind == ApprovalKind::UserInput && decision == DecisionKind::DenyAndStop {
-            out.extend(self.interrupt());
-        }
-        out
+        Out::Send(json!({ "id": open.rpc_id, "result": result }))
     }
 
     // -- incoming -----------------------------------------------------------
@@ -1609,6 +1632,35 @@ impl Translator {
         {
             return vec![];
         }
+        if p.pointer("/item/type").and_then(Value::as_str) == Some("fileChange") {
+            let item = (str_at(p, "/threadId"), str_at(p, "/item/id"));
+            match (method, p.pointer("/item/changes").and_then(Value::as_array)) {
+                ("item/started", Some(changes)) => {
+                    // More than can be under way: some never ended.
+                    if self.changes.len() >= 1000 {
+                        self.changes.clear();
+                    }
+                    self.changes.insert(item, changes.clone());
+                }
+                ("item/completed", _) => {
+                    self.changes.remove(&item);
+                }
+                _ => {}
+            }
+        }
+        if method == "turn/completed" {
+            let ended = str_at(p, "/threadId");
+            self.changes.retain(|(thread, _), _| *thread != ended);
+        }
+        // Codex no longer needs the answer to a request, a subagent's too.
+        if method == "serverRequest/resolved" {
+            let id = p.get("requestId").map(id_string).unwrap_or_default();
+            let withdrawn = self.approvals.withdraw(&id);
+            return withdrawn
+                .map(|native_id| Out::Event(HarnessEvent::RequestResolved { native_id }))
+                .into_iter()
+                .collect();
+        }
         // A subagent's own thread: its steps go on its card, nothing else.
         if let (Some(tid), Some(main)) = (
             p.get("threadId").and_then(Value::as_str),
@@ -1729,13 +1781,6 @@ impl Translator {
                         .and_then(Value::as_u64),
                 }))]
             }
-            "serverRequest/resolved" => {
-                let id = p.get("requestId").map(id_string).unwrap_or_default();
-                match self.approvals.remove(&id) {
-                    Some(_) => vec![Out::Event(HarnessEvent::RequestResolved { native_id: id })],
-                    None => vec![],
-                }
-            }
             "turn/completed" => {
                 let turn = p.get("turn").unwrap_or(&Value::Null);
                 let marker = turn.get("id").and_then(Value::as_str).map(|id| {
@@ -1759,11 +1804,7 @@ impl Translator {
                 if let Some(u) = usage.as_mut() {
                     u.duration_ms = turn.get("durationMs").and_then(Value::as_u64);
                 }
-                let mut out: Vec<Out> = self
-                    .approvals
-                    .drain()
-                    .map(|(id, _)| Out::Event(HarnessEvent::RequestResolved { native_id: id }))
-                    .collect();
+                let mut out = self.deny_open();
                 // Subagents not heard back from end with the turn.
                 let open: Vec<String> = self.open_spawns.keys().cloned().collect();
                 for spawn in open {
@@ -1827,79 +1868,122 @@ impl Translator {
         }
     }
 
+    /// Codex asks before a step, or has a question. The person answers every
+    /// one of them.
     fn on_server_request(&mut self, method: &str, id: Value, p: &Value) -> Vec<Out> {
-        let native_id = id_string(&id);
-        let item_id = p.get("itemId").and_then(Value::as_str).map(str::to_owned);
         let available: Vec<Value> = p
             .get("availableDecisions")
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
         let reason = p.get("reason").and_then(Value::as_str).map(str::to_owned);
-        let (kind, title, detail, command) = match method {
+        let mut command = None;
+        // Whether the card has something to say yes to.
+        let mut shown = true;
+        let (kind, request_kind, title, detail) = match method {
             "item/commandExecution/requestApproval" => {
-                let cmd = display_command(p);
-                let amendment = p
+                let cmd = asked_command(p);
+                command = p
                     .get("proposedExecpolicyAmendment")
                     .and_then(Value::as_array)
                     .map(|a| {
                         a.iter()
                             .filter_map(|s| s.as_str().map(str::to_owned))
-                            .collect()
+                            .collect::<Vec<_>>()
                     });
+                let mut input = json!({});
+                if !cmd.is_empty() {
+                    input["command"] = json!(cmd);
+                }
+                // What a yes allows besides the command itself.
+                for key in ["cwd", "networkApprovalContext", "additionalPermissions"] {
+                    if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                        input[key] = v.clone();
+                    }
+                }
+                let mut detail =
+                    json!({ "tool": "Shell", "input": input, "decision_reason": reason });
+                // Codex keeps this rule for good, not for the session.
+                if !available.is_empty()
+                    && !has(&available, "acceptForSession")
+                    && let Some(words) = &command
+                {
+                    detail["always"] = json!("");
+                    detail["covers"] = json!(format!(
+                        "every command that starts with: {}",
+                        words.join(" ")
+                    ));
+                }
+                // About a connection alone, with no command.
+                let host = str_at(p, "/networkApprovalContext/host");
+                let more = p.get("additionalPermissions").unwrap_or(&Value::Null);
+                let title = if !cmd.trim().is_empty() {
+                    format!("Shell: {cmd}")
+                } else if !host.trim().is_empty() {
+                    format!("Network: {host}")
+                } else {
+                    shown = !says_nothing(more);
+                    "More permissions".to_owned()
+                };
                 (
+                    ApprovalKind::Decision,
                     RequestKind::ToolApproval,
-                    format!("Shell: {cmd}"),
-                    json!({ "tool": "Shell", "input": { "command": cmd }, "decision_reason": reason }),
-                    amendment,
+                    title,
+                    detail,
                 )
             }
-            "item/fileChange/requestApproval" => (
-                RequestKind::FileChangeApproval,
-                "Edit: apply file changes".to_owned(),
-                json!({ "tool": "Edit", "input": {}, "decision_reason": reason }),
-                None,
-            ),
+            "item/fileChange/requestApproval" => {
+                let mut input = json!({});
+                if let Some(root) = p.get("grantRoot").filter(|v| !v.is_null()) {
+                    input["grantRoot"] = root.clone();
+                }
+                let item = (str_at(p, "/threadId"), str_at(p, "/itemId"));
+                let changes = self.changes.get(&item).cloned().unwrap_or_default();
+                let paths: Vec<String> = changes.iter().map(|c| str_at(c, "/path")).collect();
+                shown = paths.iter().any(|path| !path.trim().is_empty());
+                let title = match paths.as_slice() {
+                    [] => String::new(),
+                    [one] => one.clone(),
+                    [first, rest @ ..] => format!("{first} +{} more", rest.len()),
+                };
+                match paths.as_slice() {
+                    [] => {}
+                    [one] => input["file_path"] = json!(one),
+                    all => input["files"] = json!(all),
+                }
+                let mut detail =
+                    json!({ "tool": "Edit", "input": input, "decision_reason": reason });
+                if !changes.is_empty() {
+                    detail["diff"] = json!(changes_text(&changes));
+                }
+                (
+                    ApprovalKind::Decision,
+                    RequestKind::FileChangeApproval,
+                    format!("Edit: {title}"),
+                    detail,
+                )
+            }
             "mcpServer/elicitation/request"
                 if p.pointer("/_meta/codex_approval_kind")
                     .and_then(Value::as_str)
                     == Some("mcp_tool_call") =>
             {
                 let server = p.get("serverName").and_then(Value::as_str).unwrap_or("mcp");
-                if self.auto_allow_mcp.iter().any(|s| s == server) {
-                    return vec![Out::Send(
-                        json!({ "id": id, "result": mcp_action(DecisionKind::AllowSession) }),
-                    )];
-                }
-                let tool = p
-                    .pointer("/_meta/tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool");
+                let tool = p.pointer("/_meta/tool_name").and_then(Value::as_str);
                 let params = p
                     .pointer("/_meta/tool_params")
                     .cloned()
                     .unwrap_or(json!({}));
-                let open = OpenApproval {
-                    kind: ApprovalKind::McpTool,
-                    rpc_id: id,
-                    available: vec![],
-                    command: None,
-                };
-                self.approvals.insert(native_id.clone(), open);
-                return vec![Out::Event(HarnessEvent::RequestOpened {
-                    native_id,
-                    kind: RequestKind::ToolApproval,
-                    title: format!("MCP: {server} · {tool}"),
-                    detail: json!({ "tool": format!("mcp__{server}__{tool}"), "input": params,
-                                    "decision_reason": p.get("message") }),
-                    options: vec![
-                        DecisionKind::AllowOnce,
-                        DecisionKind::AllowSession,
-                        DecisionKind::Deny,
-                        DecisionKind::DenyAndStop,
-                    ],
-                    related_item: None,
-                })];
+                let words = p.get("message").unwrap_or(&Value::Null);
+                shown = tool.is_some() || !says_nothing(&params) || !says_nothing(words);
+                let tool = tool.unwrap_or("tool");
+                (
+                    ApprovalKind::McpTool,
+                    RequestKind::ToolApproval,
+                    format!("MCP: {server} · {tool}"),
+                    json!({ "tool": format!("mcp__{server}__{tool}"), "input": params,
+                            "decision_reason": p.get("message") }),
+                )
             }
             "item/tool/requestUserInput" => {
                 let questions = user_input_questions(p);
@@ -1907,27 +1991,12 @@ impl Translator {
                     .first()
                     .map(|q| q.question.clone())
                     .unwrap_or_default();
-                self.approvals.insert(
-                    native_id.clone(),
-                    OpenApproval {
-                        kind: ApprovalKind::UserInput,
-                        rpc_id: id,
-                        available: vec![],
-                        command: None,
-                    },
-                );
-                return vec![Out::Event(HarnessEvent::RequestOpened {
-                    native_id,
-                    kind: RequestKind::Question,
-                    title: format!("Question: {first}"),
-                    detail: json!({ "questions": questions }),
-                    options: vec![
-                        DecisionKind::AllowOnce,
-                        DecisionKind::Deny,
-                        DecisionKind::DenyAndStop,
-                    ],
-                    related_item: item_id,
-                })];
+                (
+                    ApprovalKind::UserInput,
+                    RequestKind::Question,
+                    format!("Question: {first}"),
+                    json!({ "questions": questions }),
+                )
             }
             "mcpServer/elicitation/request" => {
                 // Real MCP form elicitations aren't supported yet: decline.
@@ -1944,23 +2013,57 @@ impl Translator {
                 }))];
             }
         };
-        let options = decision_options(&available);
-        self.approvals.insert(
-            native_id.clone(),
-            OpenApproval {
-                kind: ApprovalKind::Decision,
-                rpc_id: id,
-                available,
-                command,
-            },
-        );
+        let mut options = match kind {
+            ApprovalKind::Decision => decision_options(&available),
+            _ => vec![
+                DecisionKind::AllowOnce,
+                DecisionKind::Deny,
+                DecisionKind::DenyAndStop,
+            ],
+        };
+        if kind == ApprovalKind::McpTool {
+            options.insert(1, DecisionKind::AllowSession);
+        }
+        let open = OpenApproval {
+            kind,
+            rpc_id: id.clone(),
+            available,
+            command,
+        };
+        if !shown {
+            return vec![
+                Self::answer(open, DecisionKind::Deny, None),
+                Out::Event(HarnessEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    text: "Codex asked for approval of something it didn't show, so it was refused"
+                        .into(),
+                }),
+            ];
+        }
+        let native_id = match self.approvals.add(&id_string(&id), open) {
+            Ok(name) => name,
+            // Codex uses the id of one that is still open (this answers
+            // both), or has too many open.
+            Err(refused) => {
+                let mut out = vec![Out::Send(json!({
+                    "id": id,
+                    "error": { "code": -32600, "message": "This request could not be shown to the user" }
+                }))];
+                out.extend(
+                    refused.open.map(|(native_id, _)| {
+                        Out::Event(HarnessEvent::RequestResolved { native_id })
+                    }),
+                );
+                return out;
+            }
+        };
         vec![Out::Event(HarnessEvent::RequestOpened {
             native_id,
-            kind,
+            kind: request_kind,
             title,
             detail,
             options,
-            related_item: item_id,
+            related_item: p.get("itemId").and_then(Value::as_str).map(str::to_owned),
         })]
     }
 }
@@ -1970,6 +2073,31 @@ fn id_string(id: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+fn str_at(v: &Value, pointer: &str) -> String {
+    let text = v.pointer(pointer).and_then(Value::as_str);
+    text.unwrap_or_default().to_owned()
+}
+
+/// What a file change does, file by file; long ones cut, which is said.
+fn changes_text(changes: &[Value]) -> String {
+    const MAX: usize = 20_000;
+    let mut out = String::new();
+    for c in changes {
+        let kind = str_at(c, "/kind/type");
+        out.push_str(&format!("{kind} {}", str_at(c, "/path")));
+        if let Some(to) = c.pointer("/kind/move_path").and_then(Value::as_str) {
+            out.push_str(&format!(" → {to}"));
+        }
+        out.push_str(&format!("\n{}\n", str_at(c, "/diff").trim_end()));
+    }
+    let all = out.chars().count();
+    if all > MAX {
+        out = out.chars().take(MAX).collect();
+        out.push_str(&format!("\n… ({} more characters)", all - MAX));
+    }
+    out.trim_end().to_owned()
 }
 
 fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
@@ -1987,6 +2115,28 @@ fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
         channel,
         text: text.to_owned(),
     })]
+}
+
+/// The command a request is about, whole. `commandActions` is Codex's short
+/// form for display and leaves parts out.
+fn asked_command(p: &Value) -> String {
+    let raw = p.get("command").and_then(Value::as_str).unwrap_or_default();
+    for shell in [
+        "/bin/zsh -lc '",
+        "/bin/bash -lc '",
+        "bash -lc '",
+        "zsh -lc '",
+    ] {
+        // Only when all of it is one quoted text; else the line as it is.
+        if let Some(inner) = raw
+            .strip_prefix(shell)
+            .and_then(|rest| rest.strip_suffix('\''))
+            && !inner.contains('\'')
+        {
+            return inner.to_owned();
+        }
+    }
+    raw.to_owned()
 }
 
 /// `/bin/zsh -lc 'touch x'` → `touch x` (prefer Codex's parsed actions).
@@ -3019,33 +3169,313 @@ mod tests {
         ));
     }
 
+    /// The one card in `out`: its name, title, detail and choices.
+    fn card(out: &[Out]) -> (String, String, Value, Vec<DecisionKind>) {
+        match out {
+            [
+                Out::Event(HarnessEvent::RequestOpened {
+                    native_id,
+                    title,
+                    detail,
+                    options,
+                    ..
+                }),
+            ] => (
+                native_id.clone(),
+                title.clone(),
+                detail.clone(),
+                options.clone(),
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn asks(id: u64, method: &str, params: Value) -> String {
+        json!({"id": id, "method": method, "params": params}).to_string()
+    }
+
+    fn asks_mcp(id: u64, server: &str) -> String {
+        asks(
+            id,
+            "mcpServer/elicitation/request",
+            json!({"serverName": server, "mode": "form", "message": "Allow?",
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "list_threads",
+                          "tool_params": {"limit": 3}}}),
+        )
+    }
+
     #[test]
-    fn mcp_tool_calls_follow_auto_allow() {
-        let req = |server: &str| {
-            format!(
-                r#"{{"id":4,"method":"mcpServer/elicitation/request","params":{{"serverName":"{server}","mode":"form","_meta":{{"codex_approval_kind":"mcp_tool_call","tool_name":"list_threads","tool_params":{{}}}},"message":"Allow?"}}}}"#
-            )
-        };
-        let mut t = Translator::new("/w".into(), None, None, None);
+    fn every_step_codex_asks_about_waits_for_the_person() {
+        for mode in [
+            None,
+            Some(PermissionMode::ReadOnly),
+            Some(PermissionMode::AskAll),
+            Some(PermissionMode::AcceptEdits),
+            Some(PermissionMode::Auto),
+            Some(PermissionMode::FullAccess),
+        ] {
+            every_step_waits(mode);
+        }
+    }
+
+    fn every_step_waits(mode: Option<PermissionMode>) {
+        let mut t = Translator::new("/w".into(), None, mode, None);
         t.auto_allow_mcp = vec!["agentloft".into()];
-        let out = t.on_line(&req("agentloft"));
-        let Out::Send(v) = &out[0] else {
+        for (i, server) in ["agentloft", "github", ""].into_iter().enumerate() {
+            let (id, title, detail, _) = card(&t.on_line(&asks_mcp(i as u64, server)));
+            assert_eq!(title, format!("MCP: {server} · list_threads"));
+            assert_eq!(detail["input"]["limit"], 3);
+            let reply = t.respond(&id, DecisionKind::Deny, None);
+            let Out::Send(v) = &reply[0] else { panic!() };
+            assert_eq!(v["id"], i);
+            assert_eq!(v["result"]["action"], "decline");
+        }
+        for kind in ["commandExecution", "fileChange"] {
+            let method = format!("item/{kind}/requestApproval");
+            t.on_line(&changes_file("T", "i"));
+            let params = json!({"threadId": "T", "itemId": "i", "command": "mcp__agentloft__x"});
+            let out = t.on_line(&asks(9, &method, params));
+            let reply = t.respond(&card(&out).0, DecisionKind::Deny, None);
+            let Out::Send(v) = &reply[0] else { panic!() };
+            assert_eq!(v["result"]["decision"], "decline");
+        }
+        // Once is once, and after a yes for the session the next is asked.
+        let (id, ..) = card(&t.on_line(&asks_mcp(10, "agentloft")));
+        let reply = t.respond(&id, DecisionKind::AllowOnce, None);
+        let Out::Send(v) = &reply[0] else { panic!() };
+        assert_eq!(v["result"]["action"], "accept");
+        assert!(!v.to_string().contains("persist"), "{v}");
+        let (id, ..) = card(&t.on_line(&asks_mcp(11, "agentloft")));
+        t.respond(&id, DecisionKind::AllowSession, None);
+        card(&t.on_line(&asks_mcp(12, "agentloft")));
+        // A form we can't show is never agreed to.
+        let form = json!({"serverName": "agentloft", "mode": "form", "message": "Sure?"});
+        let out = t.on_line(&asks(13, "mcpServer/elicitation/request", form));
+        let [Out::Send(v)] = out.as_slice() else {
             panic!("{out:?}")
         };
-        assert_eq!(v["result"]["action"], "accept");
+        assert_eq!(v["result"]["action"], "decline");
+    }
 
-        let out = t.on_line(&req("github"));
-        let Out::Event(HarnessEvent::RequestOpened {
-            native_id, title, ..
-        }) = &out[0]
+    #[test]
+    fn a_card_shows_the_whole_command_and_all_a_yes_allows() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let mut ask = |params: Value| {
+            let out = t.on_line(&asks(1, "item/commandExecution/requestApproval", params));
+            let (id, title, detail, _) = card(&out);
+            t.respond(&id, DecisionKind::Deny, None);
+            (title, detail)
+        };
+        // `commandActions` is the short form, `command` is what runs.
+        let (title, detail) = ask(json!({
+            "command": "/bin/bash -lc 'cat a.txt | tee b.txt'",
+            "commandActions": [{"type": "read", "command": "cat a.txt"}],
+            "cwd": "/etc", "additionalPermissions": {"network": {"enabled": true}},
+            "networkApprovalContext": {"host": "a.example", "protocol": "https"},
+        }));
+        assert_eq!(title, "Shell: cat a.txt | tee b.txt");
+        assert_eq!(detail["input"]["command"], "cat a.txt | tee b.txt");
+        assert_eq!(
+            detail["input"]["additionalPermissions"]["network"]["enabled"],
+            true
+        );
+        assert_eq!(detail["input"]["cwd"], "/etc");
+        assert_eq!(
+            detail["input"]["networkApprovalContext"]["host"],
+            "a.example"
+        );
+        assert!(detail.get("always").is_none());
+        // Only a connection.
+        let (title, detail) = ask(json!({"networkApprovalContext": {"host": "a.example"}}));
+        assert_eq!(title, "Network: a.example");
+        assert!(detail["input"].get("command").is_none());
+        // Not one quoted text: shown as it came.
+        let raw = "/bin/bash -lc 'a' && b 'c'";
+        assert_eq!(ask(json!({"command": raw})).1["input"]["command"], raw);
+        let (_, detail) = ask(json!({
+            "command": "npm test",
+            "proposedExecpolicyAmendment": ["npm", "test"],
+            "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {}}, "cancel"],
+        }));
+        assert_eq!(detail["always"], "");
+        assert_eq!(detail["covers"], "every command that starts with: npm test");
+        // Nothing of it where the yes is for the session.
+        let (_, detail) = ask(json!({
+            "command": "npm test",
+            "proposedExecpolicyAmendment": ["npm", "test"],
+            "availableDecisions": ["accept", "acceptForSession", "cancel"],
+        }));
+        assert!(detail.get("covers").is_none() && detail.get("always").is_none());
+        t.on_line(&changes_file("T", "i"));
+        let out = t.on_line(&asks(
+            2,
+            "item/fileChange/requestApproval",
+            json!({"threadId": "T", "itemId": "i", "grantRoot": "/etc"}),
+        ));
+        assert_eq!(card(&out).2["input"]["grantRoot"], "/etc");
+    }
+
+    #[test]
+    fn a_file_change_is_asked_about_with_its_files_and_the_change() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let item = |method: &str, changes: Value| {
+            json!({"method": method, "params": {"threadId": "T", "turnId": "U",
+                "item": {"type": "fileChange", "id": "i", "status": "inProgress",
+                         "changes": changes}}})
+            .to_string()
+        };
+        let change = |path: &str, kind: Value| json!({"path": path, "kind": kind, "diff": "+x\n"});
+        let one = change("/w/a.rs", json!({"type": "add"}));
+        let two = change("/w/b.rs", json!({"type": "update", "move_path": "/etc/c"}));
+        let ask = |t: &mut Translator, id| {
+            let params = json!({"threadId": "T", "itemId": "i"});
+            let (name, title, detail, _) =
+                card(&t.on_line(&asks(id, "item/fileChange/requestApproval", params)));
+            t.respond(&name, DecisionKind::Deny, None);
+            (title, detail)
+        };
+        t.on_line(&item("item/started", json!([one, two])));
+        let (title, detail) = ask(&mut t, 1);
+        assert_eq!(title, "Edit: /w/a.rs +1 more");
+        assert_eq!(detail["input"]["files"], json!(["/w/a.rs", "/w/b.rs"]));
+        assert_eq!(
+            detail["diff"],
+            "add /w/a.rs\n+x\nupdate /w/b.rs → /etc/c\n+x"
+        );
+        t.on_line(&item("item/started", json!([one])));
+        assert_eq!(ask(&mut t, 2).1["input"]["file_path"], "/w/a.rs");
+        // Done: nothing of it stays.
+        t.on_line(&item("item/completed", json!([one])));
+        assert!(t.changes.is_empty());
+        let long = json!({"path": "a", "kind": {"type": "add"}, "diff": "é".repeat(20_000)});
+        assert!(changes_text(&[long]).ends_with("\n… (7 more characters)"));
+    }
+
+    fn changes_file(thread: &str, id: &str) -> String {
+        json!({"method": "item/started", "params": {"threadId": thread, "turnId": "U",
+            "item": {"type": "fileChange", "id": id, "status": "inProgress",
+                     "changes": [{"path": "/w/a", "kind": {"type": "add"}, "diff": "x"}]}}})
+        .to_string()
+    }
+
+    #[test]
+    fn a_request_that_says_nothing_is_refused() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T".into());
+        let shell = "item/commandExecution/requestApproval";
+        let file = "item/fileChange/requestApproval";
+        let mcp = json!({"mode": "form", "_meta": {"codex_approval_kind": "mcp_tool_call"}});
+        for (method, params) in [
+            (file, json!({"threadId": "T", "itemId": "new"})),
+            (shell, json!({"itemId": "i", "command": " "})),
+            (
+                shell,
+                json!({"itemId": "i", "additionalPermissions": {"network": null}}),
+            ),
+            ("mcpServer/elicitation/request", mcp),
+        ] {
+            let out = t.on_line(&asks(1, method, params));
+            let [Out::Send(v), Out::Event(HarnessEvent::Notice { .. })] = out.as_slice() else {
+                panic!("{out:?}")
+            };
+            let said = [&v["result"]["decision"], &v["result"]["action"]];
+            assert!(said.iter().any(|said| **said == "decline"), "{v}");
+        }
+        let more = json!({"itemId": "i", "additionalPermissions": {"network": true}});
+        assert_eq!(
+            card(&t.on_line(&asks(2, shell, more))).1,
+            "More permissions"
+        );
+        // A subagent's change is still known when the main turn ends, until
+        // its own does.
+        t.on_line(&changes_file("sub", "i"));
+        let ended = |thread: &str| {
+            json!({"method": "turn/completed", "params": {"threadId": thread,
+                "turn": {"id": "U", "status": "completed"}}})
+            .to_string()
+        };
+        t.on_line(&ended("T"));
+        let of_sub = json!({"threadId": "sub", "itemId": "i"});
+        let (_, title, ..) = card(&t.on_line(&asks(3, file, of_sub)));
+        assert_eq!(title, "Edit: /w/a");
+        t.on_line(&ended("sub"));
+        assert!(t.changes.is_empty());
+    }
+
+    #[test]
+    fn whatever_ends_a_turn_answers_who_still_waits() {
+        type End = fn(&mut Translator) -> Vec<Out>;
+        let ends: [End; 3] = [
+            |t| t.say("Nothing to do".into()),
+            |t| {
+                let id = t.request(Pending::TurnStart, "turn/start", json!({}))["id"].clone();
+                t.on_line(&json!({"id": id, "error": {"message": "no"}}).to_string())
+            },
+            |t| t.on_line(r#"{"method":"turn/completed","params":{"turn":{"status":"failed"}}}"#),
+        ];
+        for end in ends {
+            let mut t = Translator::new("/w".into(), None, None, None);
+            let (name, ..) = card(&t.on_line(&asks_mcp(6, "e")));
+            let out = end(&mut t);
+            let [
+                Out::Send(v),
+                Out::Event(HarnessEvent::RequestResolved { native_id }),
+                rest @ ..,
+            ] = out.as_slice()
+            else {
+                panic!("{out:?}")
+            };
+            assert_eq!(
+                (&v["id"], &v["result"]["action"]),
+                (&json!(6), &json!("decline"))
+            );
+            assert_eq!(*native_id, name);
+            let ended = |o: &Out| matches!(o, Out::Event(HarnessEvent::TurnCompleted { .. }));
+            assert!(rest.iter().any(ended), "{rest:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_reaches_only_the_request_it_was_given_to() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let (first, ..) = card(&t.on_line(&asks_mcp(4, "a")));
+        t.respond(&first, DecisionKind::Deny, None);
+        let (second, ..) = card(&t.on_line(&asks_mcp(4, "b")));
+        assert!(t.respond(&first, DecisionKind::AllowOnce, None).is_empty());
+        // Two open ones with the same id: neither goes ahead.
+        let out = t.on_line(&asks_mcp(4, "c"));
+        let [
+            Out::Send(refused),
+            Out::Event(HarnessEvent::RequestResolved { native_id }),
+        ] = out.as_slice()
         else {
             panic!("{out:?}")
         };
-        assert_eq!(title, "MCP: github · list_threads");
-        let reply = t.respond(native_id, DecisionKind::Deny, None);
-        let Out::Send(v) = &reply[0] else { panic!() };
-        assert_eq!(v["id"], 4);
-        assert_eq!(v["result"]["action"], "decline");
+        assert!(refused.get("result").is_none() && refused["error"].is_object());
+        assert_eq!(*native_id, second);
+        assert!(t.respond(&second, DecisionKind::AllowOnce, None).is_empty());
+        // One that Codex took back.
+        let (third, ..) = card(&t.on_line(&asks_mcp(5, "d")));
+        t.thread_id = Some("T".into());
+        let out = t.on_line(
+            r#"{"method":"serverRequest/resolved","params":{"threadId":"sub","requestId":5}}"#,
+        );
+        assert!(
+            matches!(out.as_slice(), [Out::Event(HarnessEvent::RequestResolved { native_id })] if *native_id == third)
+        );
+        assert!(t.respond(&third, DecisionKind::AllowOnce, None).is_empty());
+        // The turn ends: who still waits hears no.
+        let (fourth, ..) = card(&t.on_line(&asks_mcp(6, "e")));
+        let out = t.on_line(
+            r#"{"method":"turn/completed","params":{"threadId":"T","turn":{"id":"U","status":"completed"}}}"#,
+        );
+        assert!(
+            matches!(&out[0], Out::Send(v) if v["id"] == 6 && v["result"]["action"] == "decline")
+        );
+        assert!(
+            matches!(&out[1], Out::Event(HarnessEvent::RequestResolved { native_id }) if *native_id == fourth)
+        );
+        assert!(t.respond(&fourth, DecisionKind::AllowOnce, None).is_empty());
     }
 
     #[test]

@@ -670,6 +670,8 @@ pub struct AppStore {
     /// The Automations page is showing in this window's main area (until
     /// a thread is picked).
     pub automations_open: bool,
+    /// The requests whose card was drawn in view in the last frame.
+    pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -799,6 +801,7 @@ impl AppStore {
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
             automations_open: false,
+            requests_on_screen: Default::default(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -4984,8 +4987,8 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
 
 fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
     model
-        .request_for_item(&item.id)
-        .is_some_and(|r| r.status == loft_protocol::RequestStatus::Open && !crate::ask::is_form(r))
+        .open_requests_of(&item.id)
+        .any(|r| !crate::ask::is_form(r))
 }
 
 /// Pair each thought with the tool calls it immediately triggers; leave steers,

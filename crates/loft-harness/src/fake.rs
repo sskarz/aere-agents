@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A scripted in-process harness for tests and UI development.
 //!
 //! Behaviour is driven by the prompt text:
@@ -37,6 +38,70 @@ use loft_protocol::{
     Usage,
 };
 use std::time::Duration;
+
+/// A stand-in agent program for tests (a `sh` script): it answers a line
+/// that holds `when` with `say`, for each `(when, say)`, keeps every line
+/// that holds `answer` in the file `log`, and says `done` once it has as
+/// many of those as it asked for.
+pub fn stand_in(
+    talk: &[(&str, &[String])],
+    (answer, asked): (&str, usize),
+    log: &std::path::Path,
+    done: &str,
+) -> String {
+    let say = |lines: &[String]| -> String {
+        lines
+            .iter()
+            .map(|l| format!("printf '%s\\n' '{l}'\n"))
+            .collect()
+    };
+    let mut script = String::from("#!/bin/sh\nn=0\nwhile read -r line; do\ncase \"$line\" in\n");
+    for (when, lines) in talk {
+        script += &format!("*'{when}'*)\n{};;\n", say(lines));
+    }
+    script += &format!(
+        "*'{answer}'*)\nprintf '%s\\n' \"$line\" >> '{}'\nn=$((n+1))\n\
+         if [ $n = {asked} ]; then\n{}fi;;\nesac\ndone\n",
+        log.display(),
+        say(&[done.to_owned()])
+    );
+    script
+}
+
+/// Starts a turn, says no to every approval the person is asked for, and
+/// returns their titles when the turn has ended.
+pub async fn deny_all(session: &mut SessionHandle) -> Vec<String> {
+    let start = SessionCommand::StartTurn(crate::TurnInput {
+        text: "go".into(),
+        images: Vec::new(),
+        handoff: None,
+        name_for: None,
+    });
+    session.commands.send(start).expect("a running session");
+    let mut titles = Vec::new();
+    let turn = async {
+        while let Some(event) = session.events.recv().await {
+            match event {
+                HarnessEvent::RequestOpened {
+                    native_id, title, ..
+                } => {
+                    titles.push(title);
+                    let _ = session.commands.send(SessionCommand::Respond {
+                        native_request_id: native_id,
+                        decision: DecisionKind::Deny,
+                        reply: None,
+                    });
+                }
+                HarnessEvent::TurnCompleted { .. } => return,
+                HarnessEvent::Exited { stderr_tail, .. } => panic!("it ended: {stderr_tail}"),
+                _ => {}
+            }
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(60), turn).await;
+    assert!(ended.is_ok(), "the turn hangs; asked so far: {titles:?}");
+    titles
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct FakeHarness;

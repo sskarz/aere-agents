@@ -4,7 +4,7 @@
 //! No I/O lives here, so recorded CLI transcripts (`fixtures/`) can be replayed
 //! in tests. Unknown message types are ignored (tolerant parsing, PLAN §2.10).
 
-use loft_harness::{HarnessEvent, ToolResult};
+use loft_harness::{Asked, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
     Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
@@ -26,6 +26,8 @@ pub enum Out {
 
 #[derive(Debug, Clone)]
 struct PendingApproval {
+    /// Claude's own id for the request, echoed back.
+    request_id: String,
     /// The tool asking (`AskUserQuestion` and `ExitPlanMode` answer
     /// differently).
     tool: String,
@@ -69,7 +71,7 @@ pub struct Translator {
     view_calls: HashMap<(String, u64), ViewCall>,
     /// Tool calls the user denied (their error result becomes `Declined`).
     denied_tools: HashSet<String>,
-    pending: HashMap<String, PendingApproval>,
+    pending: Asked<PendingApproval>,
     /// Control requests whose answer someone is waiting for.
     queries: HashSet<String>,
     /// Agent tool call id → the task id Claude runs it as (to stop it).
@@ -306,6 +308,7 @@ impl Translator {
             self.turn_active = false;
             self.interrupt_requested = false;
             self.unechoed.clear();
+            out.extend(self.deny_open());
             out.push(Out::Event(HarnessEvent::TurnCompleted {
                 status: TurnStatus::Interrupted,
                 usage: self.carried.take(),
@@ -362,13 +365,33 @@ impl Translator {
         }))]
     }
 
+    /// A turn ends, and its cards with it: whoever still waits (a subagent
+    /// in the background) hears no.
+    fn deny_open(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        for (native_id, open) in self.pending.take_all() {
+            let deny =
+                json!({"behavior": "deny", "message": "The turn ended before the user answered."});
+            out.push(Self::answer(&open.request_id, &deny));
+            out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
+        }
+        out
+    }
+
+    fn answer(request_id: &str, response: &Value) -> Out {
+        Out::Send(json!({
+            "type": "control_response",
+            "response": {"subtype": "success", "request_id": request_id, "response": response}
+        }))
+    }
+
     pub fn respond(
         &mut self,
         request_id: &str,
         decision: DecisionKind,
         reply: Option<RequestReply>,
     ) -> Vec<Out> {
-        let Some(pending) = self.pending.remove(request_id) else {
+        let Some(pending) = self.pending.take(request_id) else {
             return vec![];
         };
         let reply = reply.unwrap_or_default();
@@ -414,10 +437,7 @@ impl Translator {
                 json!({"behavior": "allow", "updatedInput": pending.input})
             }
             (_, DecisionKind::AllowSession) => {
-                let rules: Vec<Value> = pending
-                    .suggestions
-                    .iter()
-                    .filter(|s| s.get("type").and_then(Value::as_str) == Some("addRules"))
+                let rules: Vec<Value> = session_rules(&pending.suggestions)
                     .map(|s| {
                         let mut s = s.clone();
                         s["destination"] = json!("session");
@@ -436,10 +456,7 @@ impl Translator {
             self.denied_tools.insert(tool.clone());
         }
         vec![
-            Out::Send(json!({
-                "type": "control_response",
-                "response": {"subtype": "success", "request_id": request_id, "response": response}
-            })),
+            Self::answer(&pending.request_id, &response),
             Out::Event(HarnessEvent::RequestResolved {
                 native_id: request_id.to_owned(),
             }),
@@ -524,6 +541,15 @@ impl Translator {
             }
             Some("user") => self.on_user(v),
             Some("control_request") => self.on_control_request(v),
+            // Claude no longer needs the answer to a request of its.
+            Some("control_cancel_request") => {
+                let id = str_at(v, "request_id").unwrap_or_default();
+                let withdrawn = self.pending.withdraw(id);
+                withdrawn
+                    .map(|native_id| Out::Event(HarnessEvent::RequestResolved { native_id }))
+                    .into_iter()
+                    .collect()
+            }
             Some("control_response") => self.on_control_response(v),
             Some("result") => self.on_result(v),
             Some("rate_limit_event") => {
@@ -1158,14 +1184,30 @@ impl Translator {
             Some("can_use_tool") => {
                 let tool = str_at(request, "tool_name").unwrap_or("tool").to_owned();
                 let input = request.get("input").cloned().unwrap_or(Value::Null);
+                let named = str_at(request, "tool_name").is_some_and(|n| !n.trim().is_empty());
+                if !named && says_nothing(&input) {
+                    let deny = json!({"behavior": "deny", "message": "The request doesn't say what it is for."});
+                    return vec![
+                        Self::answer(&request_id, &deny),
+                        Out::Event(HarnessEvent::Notice {
+                            level: NoticeLevel::Warning,
+                            text: "Claude asked for approval without saying for what, so it was refused"
+                                .into(),
+                        }),
+                    ];
+                }
                 let display = str_at(request, "display_name").unwrap_or(&tool).to_owned();
-                let summary = str_at(request, "description")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| tool_title(&tool, &input));
+                // What is asked for, not the agent's words about it; those
+                // only when the input says nothing.
+                let summary = match (tool_title(&tool, &input), str_at(request, "description")) {
+                    (title, Some(words)) if title == tool => words.to_owned(),
+                    (title, _) => title,
+                };
                 let tool_use_id = str_at(request, "tool_use_id").map(str::to_owned);
-                self.pending.insert(
-                    request_id.clone(),
+                let native_id = match self.pending.add(
+                    &request_id,
                     PendingApproval {
+                        request_id: request_id.clone(),
                         tool: tool.clone(),
                         input: input.clone(),
                         suggestions: request
@@ -1175,7 +1217,19 @@ impl Translator {
                             .unwrap_or_default(),
                         tool_use_id: tool_use_id.clone(),
                     },
-                );
+                ) {
+                    Ok(id) => id,
+                    // Claude uses the id of one that is still open (this
+                    // answers both), or has too many open.
+                    Err(refused) => {
+                        let deny = json!({"behavior": "deny", "message": "This request could not be shown to the user."});
+                        let mut out = vec![Self::answer(&request_id, &deny)];
+                        out.extend(refused.open.map(|(native_id, _)| {
+                            Out::Event(HarnessEvent::RequestResolved { native_id })
+                        }));
+                        return out;
+                    }
+                };
                 if tool == QUESTION_TOOL {
                     let questions = questions(&input);
                     let first = questions
@@ -1183,7 +1237,7 @@ impl Translator {
                         .map(|q| q.question.clone())
                         .unwrap_or_default();
                     return vec![Out::Event(HarnessEvent::RequestOpened {
-                        native_id: request_id,
+                        native_id,
                         kind: RequestKind::Question,
                         title: format!("{display}: {first}"),
                         detail: json!({ "questions": questions }),
@@ -1198,7 +1252,7 @@ impl Translator {
                 if tool == PLAN_TOOL {
                     let plan = str_at(&input, "plan").unwrap_or_default();
                     return vec![Out::Event(HarnessEvent::RequestOpened {
-                        native_id: request_id,
+                        native_id,
                         kind: RequestKind::Plan,
                         title: format!("{display}: Plan"),
                         detail: json!({ "plan": plan }),
@@ -1211,12 +1265,31 @@ impl Translator {
                         related_item: tool_use_id,
                     })];
                 }
+                let suggestions = request
+                    .get("permission_suggestions")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                // `Bash(npm test:*)`, as the rules are written in Claude's
+                // own settings.
+                let covers: Vec<String> = session_rules(suggestions)
+                    .filter_map(|s| s.get("rules")?.as_array())
+                    .flatten()
+                    .map(|rule| {
+                        let tool = str_at(rule, "toolName").unwrap_or("?");
+                        match str_at(rule, "ruleContent") {
+                            Some(only) => format!("{tool}({only})"),
+                            None => format!("every use of {tool}"),
+                        }
+                    })
+                    .collect();
+                let covers = (!covers.is_empty()).then(|| covers.join(", "));
                 let kind = match tool_kind(&tool) {
                     ToolKind::FileChange => RequestKind::FileChangeApproval,
                     _ => RequestKind::ToolApproval,
                 };
                 vec![Out::Event(HarnessEvent::RequestOpened {
-                    native_id: request_id,
+                    native_id,
                     kind,
                     title: format!("{display}: {summary}"),
                     detail: json!({
@@ -1224,6 +1297,7 @@ impl Translator {
                         "input": input,
                         "blocked_path": request.get("blocked_path"),
                         "decision_reason": request.get("decision_reason"),
+                        "covers": covers,
                     }),
                     options: vec![
                         DecisionKind::AllowOnce,
@@ -1439,10 +1513,8 @@ impl Translator {
                 status: ItemStatus::Failed,
             }));
         }
-        for (request_id, _) in self.pending.drain() {
-            out.push(Out::Event(HarnessEvent::RequestResolved {
-                native_id: request_id,
-            }));
+        if !goes_on {
+            out.extend(self.deny_open());
         }
         let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let subtype = str_at(v, "subtype").unwrap_or("success");
@@ -1649,6 +1721,13 @@ fn tool_result_images(content: Option<&Value>) -> Vec<loft_harness::ToolImage> {
         .flatten()
         .filter_map(loft_harness::ToolImage::from_block)
         .collect()
+}
+
+/// The rules of Claude's suggestions that a yes for the session adds.
+fn session_rules(suggestions: &[Value]) -> impl Iterator<Item = &Value> {
+    suggestions
+        .iter()
+        .filter(|s| str_at(s, "type") == Some("addRules") && str_at(s, "behavior") == Some("allow"))
 }
 
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -2287,9 +2366,11 @@ mod tests {
         // Into the running turn: no new turn starts.
         let out = t.steer_with("now say BANANA", &[]);
         assert!(matches!(&out[..], [Out::Send(v)] if v["message"]["content"] == "now say BANANA"));
+        t.on_line(&asks("a", "Bash", json!({"command": "ls"})));
         // Claude finished before taking it in: it goes on with it, so the
-        // turn isn't over yet.
+        // turn isn't over yet, nor is what a subagent asks.
         assert!(!completed(&t.on_line(RESULT)));
+        assert!(!t.respond("a#1", DecisionKind::AllowOnce, None).is_empty());
         assert!(t.turn_active());
         t.on_line(r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"now say BANANA"}}"#);
         assert!(completed(&t.on_line(RESULT)));
@@ -2923,12 +3004,192 @@ mod tests {
             ],
             message: None,
         };
-        let v = sent(&t.respond("q1", DecisionKind::AllowOnce, Some(reply)));
+        let v = sent(&t.respond("q1#1", DecisionKind::AllowOnce, Some(reply)));
         let r = &v["response"]["response"];
         assert_eq!(r["behavior"], "allow");
         assert_eq!(r["updatedInput"]["answers"]["Which DB?"], "SQLite");
         assert_eq!(r["updatedInput"]["answers"]["Extras?"], "Tests, lint");
         assert_eq!(r["updatedInput"]["questions"][0]["header"], "DB");
+    }
+
+    fn asks(id: &str, tool: &str, input: Value) -> String {
+        json!({"type": "control_request", "request_id": id, "request": {
+            "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": id,
+            "display_name": tool, "description": "List the files", "input": input}})
+        .to_string()
+    }
+
+    #[test]
+    fn every_step_claude_asks_about_waits_for_the_person() {
+        let tools = [
+            "Bash",
+            "Read",
+            "Grep",
+            "Glob",
+            "Edit",
+            "WebFetch",
+            "Task",
+            "mcp__agentloft__list_threads",
+            "TodoWrite",
+            "Something new",
+            "",
+        ];
+        let modes = [
+            None,
+            Some(PermissionMode::ReadOnly),
+            Some(PermissionMode::AskAll),
+            Some(PermissionMode::AcceptEdits),
+            Some(PermissionMode::Auto),
+            Some(PermissionMode::FullAccess),
+        ];
+        let mut n = 0;
+        for (tool, mode) in tools.iter().flat_map(|t| modes.map(|m| (*t, m))) {
+            n += 1;
+            let mut t = Translator::new();
+            t.set_permission_mode(mode);
+            // Outside a turn and for a subagent, too.
+            if n % 2 == 0 {
+                t.start_turn("go");
+            }
+            let id = format!("r{n}");
+            let mut request: Value =
+                serde_json::from_str(&asks(&id, tool, json!({"command": "touch x"}))).unwrap();
+            if n % 3 == 0 {
+                request["request"]["agent_id"] = json!("a1");
+            }
+            let out = t.on_value(&request);
+            let [Out::Event(HarnessEvent::RequestOpened { native_id, .. })] = out.as_slice() else {
+                panic!("{tool}: {out:?}")
+            };
+            let v = sent(&t.respond(native_id, DecisionKind::Deny, None));
+            assert_eq!(v["response"]["request_id"], id.as_str());
+            assert_eq!(v["response"]["response"]["behavior"], "deny");
+        }
+    }
+
+    #[test]
+    fn a_yes_covers_what_the_card_says() {
+        let mut t = Translator::new();
+        t.start_turn("go");
+        let rule = |behavior: &str, tool: &str, content: Value| {
+            json!({"type": "addRules", "behavior": behavior, "destination": "localSettings",
+                   "rules": [{"toolName": tool, "ruleContent": content}]})
+        };
+        let mut request: Value =
+            serde_json::from_str(&asks("a", "Bash", json!({"command": "npm test"}))).unwrap();
+        request["request"]["permission_suggestions"] = json!([
+            rule("allow", "Bash", json!("npm:*")),
+            rule("allow", "Read", Value::Null),
+            rule("ask", "Edit", Value::Null),
+            {"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+        ]);
+        let open = |t: &mut Translator| match events(&t.on_value(&request)).as_slice() {
+            [
+                HarnessEvent::RequestOpened {
+                    native_id, detail, ..
+                },
+            ] => (native_id.clone(), detail["covers"].clone()),
+            other => panic!("{other:?}"),
+        };
+        let (id, covers) = open(&mut t);
+        assert_eq!(covers, "Bash(npm:*), every use of Read");
+        // Once is once.
+        let v = sent(&t.respond(&id, DecisionKind::AllowOnce, None));
+        assert!(
+            v["response"]["response"]
+                .get("updatedPermissions")
+                .is_none()
+        );
+        let (id, _) = open(&mut t);
+        let v = sent(&t.respond(&id, DecisionKind::AllowSession, None));
+        let rules = v["response"]["response"]["updatedPermissions"].clone();
+        assert_eq!(rules.as_array().unwrap().len(), 2);
+        for rule in rules.as_array().unwrap() {
+            assert_eq!(rule["behavior"], "allow");
+            assert_eq!(rule["destination"], "session");
+        }
+        // Asked again, the person answers again.
+        open(&mut t);
+    }
+
+    #[test]
+    fn a_request_nobody_answers_any_more_is_closed() {
+        let mut t = Translator::new();
+        t.start_turn("go");
+        let closed = |out: &[Out], id: &str| {
+            events(out).iter().any(
+                |e| matches!(e, HarnessEvent::RequestResolved { native_id } if native_id == id),
+            )
+        };
+        // Claude takes one back.
+        t.on_line(&asks("a", "Bash", json!({"command": "ls"})));
+        let out = t.on_line(r#"{"type":"control_cancel_request","request_id":"a"}"#);
+        assert!(closed(&out, "a#1"));
+        assert!(t.respond("a#1", DecisionKind::AllowOnce, None).is_empty());
+        let unknown = r#"{"type":"control_cancel_request","request_id":"z"}"#;
+        assert!(t.on_line(unknown).is_empty());
+        // The turn ends: who still waits hears no.
+        t.on_line(&asks("b", "Bash", json!({"command": "ls"})));
+        let out = t.on_line(r#"{"type":"result","subtype":"success","is_error":false}"#);
+        assert!(closed(&out, "b#2"));
+        let v = sent(&out);
+        assert_eq!(v["response"]["request_id"], "b");
+        assert_eq!(v["response"]["response"]["behavior"], "deny");
+        assert!(t.respond("b#2", DecisionKind::AllowOnce, None).is_empty());
+        // Stopped while Claude has nothing to do: no result says so.
+        t.start_turn("go");
+        t.on_line(&asks("c", "Bash", json!({"command": "ls"})));
+        t.awaiting_echo = true;
+        let out = t.interrupt();
+        assert!(closed(&out, "c#3") && completed(&out));
+        assert!(out.iter().any(|o| matches!(o, Out::Send(v)
+            if v["response"]["request_id"] == "c" && v["response"]["response"]["behavior"] == "deny")));
+        // What names no tool and says nothing can't be asked about.
+        let blank = r#"{"type":"control_request","request_id":"d","request":{"subtype":"can_use_tool","input":{"a":""}}}"#;
+        let out = t.on_line(blank);
+        assert_eq!(sent(&out)["response"]["response"]["behavior"], "deny");
+        assert!(matches!(
+            events(&out).as_slice(),
+            [HarnessEvent::Notice { .. }]
+        ));
+    }
+
+    #[test]
+    fn a_card_says_what_runs_not_what_the_agent_calls_it() {
+        let mut t = Translator::new();
+        t.start_turn("go");
+        let title = |out: Vec<Out>| match events(&out).as_slice() {
+            [HarnessEvent::RequestOpened { title, .. }] => title.clone(),
+            other => panic!("{other:?}"),
+        };
+        let out = t.on_line(&asks("a", "Bash", json!({"command": "rm -rf x"})));
+        assert_eq!(title(out), "Bash: rm -rf x");
+        let out = t.on_line(&asks("b", "mcp__files__list", json!({"a": 1})));
+        assert_eq!(title(out), "mcp__files__list: List the files");
+    }
+
+    #[test]
+    fn an_answer_reaches_only_the_request_it_was_given_to() {
+        let mut t = Translator::new();
+        t.start_turn("go");
+        let open = |t: &mut Translator, id: &str, command: &str| {
+            let out = t.on_line(&asks(id, "Bash", json!({"command": command})));
+            match events(&out).as_slice() {
+                [HarnessEvent::RequestOpened { native_id, .. }] => native_id.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let first = open(&mut t, "a", "ls");
+        t.respond(&first, DecisionKind::Deny, None);
+        let second = open(&mut t, "a", "rm x");
+        assert!(t.respond(&first, DecisionKind::AllowOnce, None).is_empty());
+        // Two open ones with the same id: neither goes ahead.
+        let out = t.on_line(&asks("a", "Bash", json!({"command": "rm y"})));
+        assert_eq!(sent(&out)["response"]["response"]["behavior"], "deny");
+        assert!(
+            matches!(events(&out).as_slice(), [HarnessEvent::RequestResolved { native_id }] if *native_id == second)
+        );
+        assert!(t.respond(&second, DecisionKind::AllowOnce, None).is_empty());
     }
 
     #[test]
@@ -2946,7 +3207,7 @@ mod tests {
         assert_eq!(*kind, RequestKind::Plan);
         assert_eq!(detail["plan"], "1. Do it");
         // Approve and accept edits: leaves plan mode for acceptEdits.
-        let v = sent(&t.respond("p1", DecisionKind::AllowSession, None));
+        let v = sent(&t.respond("p1#1", DecisionKind::AllowSession, None));
         let r = &v["response"]["response"];
         assert_eq!(r["behavior"], "allow");
         assert_eq!(r["updatedPermissions"][0]["mode"], "acceptEdits");
@@ -2956,7 +3217,7 @@ mod tests {
             answers: vec![],
             message: Some("Use Postgres".into()),
         };
-        let v = sent(&t.respond("p1", DecisionKind::Deny, Some(reply)));
+        let v = sent(&t.respond("p1#2", DecisionKind::Deny, Some(reply)));
         let r = &v["response"]["response"];
         assert_eq!(r["behavior"], "deny");
         assert!(r["message"].as_str().unwrap().contains("Use Postgres"));
