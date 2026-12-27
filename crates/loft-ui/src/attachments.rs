@@ -483,7 +483,9 @@ mod tests {
     fn images_and_other_files_are_read_but_not_folders() {
         let dir = tempfile::tempdir().unwrap();
         let png = dir.path().join("shot.PNG");
-        std::fs::write(&png, [0x89, b'P', b'N', b'G']).unwrap();
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
         let pdf = dir.path().join("Report.pdf");
         std::fs::write(&pdf, b"%PDF-1.7").unwrap();
         let txt = dir.path().join("notes.txt");

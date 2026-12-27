@@ -1,8 +1,13 @@
+// Changed for Aere Agents.
 //! SQLite persistence (ADR-0006).
 //!
-//! Domain events are appended to `events` and applied to projection tables in
-//! the same transaction. Projections store the serialized entity in `data` plus
-//! a few indexed columns, so the wire model stays the single source of shape.
+//! Domain events are numbered and applied to projection tables in one
+//! transaction; the events themselves aren't kept. Projections store the
+//! serialized entity in `data` plus a few indexed columns, so the wire model
+//! stays the single source of shape.
+//!
+//! What is deleted is gone from the files on disk too, not only from the
+//! tables.
 
 use anyhow::{Context as _, Result};
 use loft_protocol::{
@@ -12,7 +17,7 @@ use loft_protocol::{
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MIGRATIONS: &[&str] = &[
@@ -126,10 +131,27 @@ const MIGRATIONS: &[&str] = &[
             substr(json_extract(data, '$.workspace.path'), 5))
         WHERE json_extract(data, '$.workspace.path') LIKE '\\?\_:%';
     "#,
+    // 7: only the number of the last event is kept. Nothing read the log, and
+    // it held every draft and every version of every thread.
+    r#"
+    CREATE TABLE last_event (
+        only INTEGER PRIMARY KEY CHECK (only = 0),
+        seq  INTEGER NOT NULL
+    );
+    INSERT INTO last_event SELECT 0, COALESCE(MAX(seq), 0) FROM events;
+    DROP TABLE events;
+    "#,
 ];
+
+/// The most messages one search looks at.
+const MAX_FOUND: usize = 10_000;
+/// The longest text that is searched for, in letters.
+const MAX_SOUGHT: usize = 200;
 
 pub struct Store {
     conn: Connection,
+    /// The copy made before the last upgrade, while there may be one.
+    copy: Option<PathBuf>,
 }
 
 pub fn now_ms() -> i64 {
@@ -141,15 +163,18 @@ pub fn now_ms() -> i64 {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        private(path).with_context(|| format!("open {}", path.display()))?;
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        Self::init(conn)
+        let mut copy = path.as_os_str().to_owned();
+        copy.push(".before-upgrade");
+        Self::init(conn, Some(copy.into()))
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        Self::init(Connection::open_in_memory()?)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(conn: Connection, copy: Option<PathBuf>) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -157,17 +182,34 @@ impl Store {
              PRAGMA busy_timeout=5000;
              PRAGMA temp_store=MEMORY;
              PRAGMA cache_size=-64000;
-             PRAGMA mmap_size=268435456;",
+             PRAGMA mmap_size=268435456;
+             PRAGMA secure_delete=ON;",
         )?;
-        let mut store = Self { conn };
+        let mut store = Self { conn, copy };
         store.migrate()?;
         Ok(store)
     }
 
     fn migrate(&mut self) -> Result<()> {
-        let version: usize =
-            self.conn
-                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
+        let version = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+        let version = usize::try_from(version).unwrap_or(usize::MAX);
+        anyhow::ensure!(
+            version <= MIGRATIONS.len(),
+            "a newer version of the app has written here: update the app to open it"
+        );
+        if version == MIGRATIONS.len() {
+            // The upgrade before this start went well.
+            self.drop_copy();
+            return Ok(());
+        }
+        if version > 0
+            && let Some(copy) = &self.copy
+        {
+            self.copy_to(copy)
+                .context("copying what is there before the upgrade")?;
+        }
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
             let tx = self.conn.transaction()?;
             tx.execute_batch(sql)
@@ -176,53 +218,92 @@ impl Store {
             tx.commit()?;
             tracing::info!(version = i + 1, "applied migration");
         }
+        self.empty_log();
         Ok(())
     }
 
-    /// Online backup (`VACUUM INTO`), taken before upgrades.
-    pub fn backup_to(&self, dest: &Path) -> Result<()> {
+    /// Write everything to a new file at `dest`, in place of an older one.
+    fn copy_to(&self, dest: &Path) -> Result<()> {
+        let mut unfinished = dest.as_os_str().to_owned();
+        unfinished.push(".tmp");
+        let unfinished = PathBuf::from(unfinished);
+        remove(&unfinished)?;
+        // An empty file is taken as it is, with its rights.
+        private(&unfinished)?;
         self.conn
-            .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])?;
+            .execute("VACUUM INTO ?1", params![unfinished.to_string_lossy()])?;
+        std::fs::rename(&unfinished, dest)?;
         Ok(())
+    }
+
+    fn drop_copy(&mut self) {
+        if let Some(copy) = &self.copy {
+            match remove(copy) {
+                Ok(()) => self.copy = None,
+                Err(err) => tracing::warn!(%err, "the copy from before the upgrade stays"),
+            }
+        }
+    }
+
+    /// Write what the write-ahead log holds into the database and empty the
+    /// log: older versions of what was changed stay in it until then.
+    fn empty_log(&self) {
+        let emptied = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+        if !matches!(emptied, Ok(0)) {
+            tracing::warn!(?emptied, "the database's log couldn't be emptied yet");
+        }
     }
 
     // -- writes -------------------------------------------------------------
 
-    /// Append events and apply them to projections atomically.
+    /// Number events and apply them to projections atomically. One about a
+    /// thread that is deleted (what its agent still said) is left out.
     pub fn commit(&mut self, events: Vec<Event>) -> Result<Vec<EventEnvelope>> {
         let tx = self.conn.transaction()?;
         let mut out = Vec::with_capacity(events.len());
+        let mut deleted = false;
         for event in events {
-            let at_ms = now_ms();
-            let payload = logged(&tx, &event)?;
-            tx.execute(
-                "INSERT INTO events(thread_id, at_ms, type, payload) VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    event.thread_id().map(|t| t.as_str()),
-                    at_ms,
-                    event_type(&event),
-                    payload
-                ],
-            )?;
-            let seq = tx.last_insert_rowid() as u64;
-            // A queue update says the whole queue: the ones before it tell
-            // a reader catching up nothing (and each holds every message).
-            if let Event::QueueUpdated { thread_id, .. } = &event {
-                tx.execute(
-                    "DELETE FROM events
-                     WHERE thread_id = ?1 AND type = 'queue_updated' AND seq < ?2",
-                    params![thread_id.as_str(), seq as i64],
-                )?;
+            let has_thread = match (&event, event.thread_id()) {
+                (Event::ThreadCreated { .. } | Event::ThreadDeleted { .. }, _) | (_, None) => true,
+                (_, Some(thread)) => thread_exists(&tx, thread)?,
+            };
+            if !has_thread {
+                tracing::debug!("an event about a thread that isn't there");
+                continue;
             }
+            deleted |= matches!(
+                event,
+                Event::ThreadDeleted { .. }
+                    | Event::ProjectRemoved { .. }
+                    | Event::AutomationDeleted { .. }
+            );
             apply(&tx, &event)?;
-            out.push(EventEnvelope { seq, at_ms, event });
+            let seq: i64 = tx
+                .prepare_cached("UPDATE last_event SET seq = seq + 1 RETURNING seq")?
+                .query_row([], |r| r.get(0))?;
+            out.push(EventEnvelope {
+                seq: seq as u64,
+                at_ms: now_ms(),
+                event,
+            });
         }
         tx.commit()?;
+        if deleted {
+            self.drop_copy();
+            self.empty_log();
+        }
         Ok(out)
     }
 
-    /// Projection-only update for a streaming item (no event appended).
+    /// Projection-only update for a streaming item (it gets no number).
     pub fn snapshot_item(&mut self, item: &Item) -> Result<()> {
+        if !thread_exists(&self.conn, &item.thread_id)? {
+            return Ok(());
+        }
         upsert_item(&self.conn, item)
     }
 
@@ -258,6 +339,9 @@ impl Store {
         item: &loft_protocol::ItemId,
         state: &serde_json::Value,
     ) -> Result<()> {
+        if !thread_exists(&self.conn, thread)? {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO view_state(thread_id, item_id, updated_at_ms, data) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(thread_id, item_id) DO UPDATE SET
@@ -302,10 +386,10 @@ impl Store {
     // -- reads --------------------------------------------------------------
 
     pub fn max_seq(&self) -> Result<u64> {
-        let seq: Option<i64> = self
+        let seq: i64 = self
             .conn
-            .query_row("SELECT MAX(seq) FROM events", [], |r| r.get(0))?;
-        Ok(seq.unwrap_or(0) as u64)
+            .query_row("SELECT seq FROM last_event", [], |r| r.get(0))?;
+        Ok(seq as u64)
     }
 
     pub fn projects(&self) -> Result<Vec<Project>> {
@@ -441,7 +525,9 @@ impl Store {
             .prepare_cached("SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal DESC")?;
         let mut rows = stmt.query([thread.as_str()])?;
         while let Some(row) = rows.next()? {
-            let item: Item = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+            let Some(item) = read(row.get_ref(0)?.as_str()?) else {
+                continue;
+            };
             if let Some(found) = pick(item) {
                 return Ok(Some(found));
             }
@@ -460,11 +546,13 @@ impl Store {
     /// Messages (yours and the agent's) whose stored form mentions `text`
     /// (case-insensitive for ASCII), in timeline order per thread. A coarse
     /// prefilter: callers check the text itself. Only messages are read out:
-    /// tool calls match most short searches and hold most of the bytes.
-    pub fn messages_mentioning(&self, text: &str) -> Result<Vec<Item>> {
+    /// tool calls match most short searches and hold most of the bytes. `found`
+    /// gets them one by one, at most [`MAX_FOUND`].
+    pub fn messages_mentioning(&self, text: &str, mut found: impl FnMut(Item)) -> Result<()> {
+        let text: String = text.chars().take(MAX_SOUGHT).collect();
         // Match the text as it appears inside the JSON (quotes, newlines
         // and backslashes are escaped there), as a literal LIKE pattern.
-        let json = serde_json::to_string(text)?;
+        let json = serde_json::to_string(&text)?;
         let inner = &json[1..json.len() - 1];
         let mut pattern = String::from("%");
         for c in inner.chars() {
@@ -474,12 +562,21 @@ impl Store {
             pattern.push(c);
         }
         pattern.push('%');
-        self.query_data(
-            "SELECT data FROM items WHERE data LIKE ?1 ESCAPE '|'
+        // Without the texts: sorting would hold all of them.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM items WHERE data LIKE ?1 ESCAPE '|'
                AND json_extract(data, '$.body.kind') IN ('user_message', 'assistant_message')
-             ORDER BY thread_id, ordinal",
-            [pattern],
-        )
+             ORDER BY thread_id, ordinal LIMIT ?2",
+        )?;
+        let ids = stmt
+            .query_map(params![pattern, MAX_FOUND as i64], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        for id in ids {
+            if let Some(item) = self.query_one("SELECT data FROM items WHERE id = ?1", [id])? {
+                found(item);
+            }
+        }
+        Ok(())
     }
 
     pub fn requests(&self, thread: &ThreadId) -> Result<Vec<RuntimeRequest>> {
@@ -539,77 +636,7 @@ impl Store {
         Ok(max.map(|m| m as u32 + 1).unwrap_or(1))
     }
 
-    /// Events after `seq`, optionally limited to one thread: as they were
-    /// committed, whatever the log left out to say them in less (see
-    /// [`logged`]).
-    pub fn events_after(&self, seq: u64, thread: Option<&ThreadId>) -> Result<Vec<EventEnvelope>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, at_ms, payload FROM events
-             WHERE seq > ?1 AND (?2 IS NULL OR thread_id = ?2) ORDER BY seq",
-        )?;
-        let rows = stmt.query_map(params![seq as i64, thread.map(|t| t.as_str())], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        // Each thread's commands as of the events read so far.
-        let mut commands: std::collections::HashMap<ThreadId, Commands> = Default::default();
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq, at_ms, payload) = row?;
-            let logged: serde_json::Value = serde_json::from_str(&payload)?;
-            let as_before = logged.get(COMMANDS).and_then(|c| c.as_str()) == Some(AS_BEFORE);
-            let mut event: Event = serde_json::from_value(logged)?;
-            if let Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } = &mut event {
-                if as_before {
-                    let (names, info) = match commands.get(&thread.id) {
-                        Some(known) => known.clone(),
-                        None => self.commands_before(&thread.id, seq)?,
-                    };
-                    thread.slash_commands = names;
-                    thread.command_info = info;
-                }
-                commands.insert(
-                    thread.id.clone(),
-                    (thread.slash_commands.clone(), thread.command_info.clone()),
-                );
-            }
-            out.push(EventEnvelope {
-                seq: seq as u64,
-                at_ms,
-                event,
-            });
-        }
-        Ok(out)
-    }
-
-    /// A thread's commands as the log had them just before event `seq`:
-    /// those of the last event of the thread's that spelled them out.
-    fn commands_before(&self, thread: &ThreadId, seq: i64) -> Result<Commands> {
-        let payload: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT payload FROM events
-                 WHERE thread_id = ?1 AND seq < ?2
-                   AND type IN ('thread_created', 'thread_updated')
-                   AND json_extract(payload, '$.commands') IS NULL
-                 ORDER BY seq DESC LIMIT 1",
-                params![thread.as_str(), seq],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(
-            match payload.map(|p| serde_json::from_str(&p)).transpose()? {
-                Some(Event::ThreadCreated { thread } | Event::ThreadUpdated { thread }) => {
-                    (thread.slash_commands, thread.command_info)
-                }
-                _ => Default::default(),
-            },
-        )
-    }
-
+    /// Every row that can be read. One that can't must not hide the others.
     fn query_data<T: DeserializeOwned, P: rusqlite::Params>(
         &self,
         sql: &str,
@@ -619,7 +646,7 @@ impl Store {
         let rows = stmt.query_map(p, |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(serde_json::from_str(&row?)?);
+            out.extend(read(&row?));
         }
         Ok(out)
     }
@@ -636,66 +663,41 @@ impl Store {
     }
 }
 
-/// A thread's commands: their names, and what each does.
-type Commands = (Vec<String>, Vec<loft_protocol::SlashCommandInfo>);
-
-/// In a logged thread update, in place of the thread's commands: they are
-/// what they were. (`"commands": "as_before"` beside `"thread"`.)
-const COMMANDS: &str = "commands";
-const AS_BEFORE: &str = "as_before";
-
-/// An event as the log keeps it.
-///
-/// A thread carries its agent's commands with their descriptions, about
-/// 26 KB of it, and is logged whole every time anything about it changes: a
-/// status, a title, a draft saved after each pause in typing. In one real
-/// database that was 2,784 updates, 18 of which changed the commands, and
-/// 72 of the file's 113 MB. An update that leaves the commands as they were
-/// is logged without them and says so; [`Store::events_after`] puts them
-/// back. Projections and what subscribers are sent have the whole thread, as
-/// before.
-fn logged(conn: &Connection, event: &Event) -> Result<String> {
-    if let Event::ThreadUpdated { thread } = event
-        && !(thread.slash_commands.is_empty() && thread.command_info.is_empty())
-    {
-        let before: Option<String> = conn
-            .query_row(
-                "SELECT data FROM threads WHERE id = ?1",
-                [thread.id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let before: Option<Thread> = before.and_then(|data| serde_json::from_str(&data).ok());
-        if before.is_some_and(|b| {
-            b.slash_commands == thread.slash_commands && b.command_info == thread.command_info
-        }) {
-            let mut bare = serde_json::to_value(Event::ThreadUpdated {
-                thread: thread.without_commands(),
-            })?;
-            bare[COMMANDS] = AS_BEFORE.into();
-            return Ok(serde_json::to_string(&bare)?);
-        }
-    }
-    Ok(serde_json::to_string(event)?)
+/// Make sure the file at `path` is there and only its owner's. Where there are
+/// no such rights, the folder's count.
+fn private(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    drop(file);
+    Ok(())
 }
 
-fn event_type(event: &Event) -> &'static str {
-    match event {
-        Event::ProjectAdded { .. } => "project_added",
-        Event::ProjectUpdated { .. } => "project_updated",
-        Event::ProjectRemoved { .. } => "project_removed",
-        Event::ThreadCreated { .. } => "thread_created",
-        Event::ThreadUpdated { .. } => "thread_updated",
-        Event::TurnStarted { .. } => "turn_started",
-        Event::TurnUpdated { .. } => "turn_updated",
-        Event::ItemUpserted { .. } => "item_upserted",
-        Event::RequestOpened { .. } => "request_opened",
-        Event::RequestUpdated { .. } => "request_updated",
-        Event::ThreadDeleted { .. } => "thread_deleted",
-        Event::QueueUpdated { .. } => "queue_updated",
-        Event::AutomationUpdated { .. } => "automation_updated",
-        Event::AutomationDeleted { .. } => "automation_deleted",
+fn remove(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
     }
+}
+
+fn thread_exists(conn: &Connection, thread: &ThreadId) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM threads WHERE id = ?1")?
+        .exists([thread.as_str()])?)
+}
+
+/// `None` for what can't be read. Its text stays out of the log.
+fn read<T: DeserializeOwned>(data: &str) -> Option<T> {
+    serde_json::from_str(data)
+        .inspect_err(|err| {
+            let (what, line, column) = (err.classify(), err.line(), err.column());
+            tracing::warn!(?what, line, column, "a row of the database can't be read");
+        })
+        .ok()
 }
 
 fn json<T: Serialize>(v: &T) -> rusqlite::Result<String> {
@@ -757,8 +759,6 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM view_state WHERE thread_id = ?1",
                 "DELETE FROM queues WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
-                // The log keeps only the deletion itself.
-                "DELETE FROM events WHERE thread_id = ?1 AND type != 'thread_deleted'",
             ] {
                 conn.execute(sql, params![id])?;
             }
@@ -861,7 +861,13 @@ mod tests {
                 Event::ThreadCreated { thread: t.clone() },
             ])
             .unwrap();
-        store.conn.pragma_update(None, "user_version", 5).unwrap();
+        // As if the last steps had not been made.
+        store
+            .conn
+            .execute_batch(&format!(
+                "DROP TABLE last_event; {EVENTS} PRAGMA user_version = 5;"
+            ))
+            .unwrap();
         store.migrate().unwrap();
 
         p.root_path = r"C:\dev\app".into();
@@ -931,138 +937,6 @@ mod tests {
         );
         assert_eq!(store.project_by_path("/tmp/p").unwrap().unwrap().id, p.id);
         assert_eq!(store.max_seq().unwrap(), 3);
-        assert_eq!(store.events_after(1, Some(&t.id)).unwrap().len(), 2);
-        assert_eq!(store.events_after(0, None).unwrap().len(), 3);
-    }
-
-    /// A thread whose agent has commands worth not repeating.
-    fn thread_with_commands(project: &Project, described: &str) -> Thread {
-        let mut t = thread(project);
-        t.slash_commands = vec!["help".into(), "compact".into()];
-        t.command_info = vec![
-            SlashCommandInfo {
-                name: "help".into(),
-                description: described.into(),
-                ..Default::default()
-            },
-            SlashCommandInfo {
-                name: "compact".into(),
-                description: "Summarize the conversation so far".into(),
-                ..Default::default()
-            },
-        ];
-        t
-    }
-
-    fn logged_payloads(store: &Store) -> Vec<String> {
-        store
-            .conn
-            .prepare("SELECT payload FROM events ORDER BY seq")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect()
-    }
-
-    #[test]
-    fn the_log_says_a_threads_commands_once_and_reads_back_whole() {
-        let mut store = Store::open_in_memory().unwrap();
-        let p = project();
-        let mut t = thread_with_commands(&p, "What you can do here");
-        let mut committed = store
-            .commit(vec![
-                Event::ProjectAdded { project: p.clone() },
-                Event::ThreadCreated { thread: t.clone() },
-            ])
-            .unwrap();
-        // Two updates that leave the commands alone, one that changes
-        // them, one more that doesn't (two of them in one commit).
-        t.status = ThreadStatus::Running;
-        committed.extend(
-            store
-                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
-                .unwrap(),
-        );
-        t.draft = Some("half a thought".into());
-        committed.extend(
-            store
-                .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
-                .unwrap(),
-        );
-        t.command_info[0].description = "Something else entirely".into();
-        let changed = t.clone();
-        t.status = ThreadStatus::Idle;
-        committed.extend(
-            store
-                .commit(vec![
-                    Event::ThreadUpdated { thread: changed },
-                    Event::ThreadUpdated { thread: t.clone() },
-                ])
-                .unwrap(),
-        );
-
-        // In the log: spelled out when the thread is made and when they
-        // change, and not otherwise.
-        let payloads = logged_payloads(&store);
-        let spelled: Vec<bool> = payloads[1..]
-            .iter()
-            .map(|p| p.contains("Summarize the conversation"))
-            .collect();
-        assert_eq!(spelled, [true, false, false, true, false], "{payloads:#?}");
-        assert!(payloads[2].contains(r#""commands":"as_before""#));
-        assert!(payloads[2].contains("running"));
-
-        // Read back: every event as it was committed.
-        assert_eq!(store.events_after(0, None).unwrap(), committed);
-        assert_eq!(store.events_after(0, Some(&t.id)).unwrap(), committed[1..]);
-        // From the middle too, where the first event read is one that
-        // leaves the commands out: before the change, and after it.
-        for from in 2..committed.len() {
-            assert_eq!(
-                store.events_after(from as u64, Some(&t.id)).unwrap(),
-                committed[from..],
-                "from {from}"
-            );
-        }
-        // The thread itself (what the app is given) always has them.
-        assert_eq!(store.thread(&t.id).unwrap().unwrap(), t);
-    }
-
-    #[test]
-    fn a_log_written_before_commands_were_left_out_still_reads() {
-        let mut store = Store::open_in_memory().unwrap();
-        let p = project();
-        let mut t = thread_with_commands(&p, "As it was written then");
-        store
-            .commit(vec![
-                Event::ProjectAdded { project: p.clone() },
-                Event::ThreadCreated { thread: t.clone() },
-            ])
-            .unwrap();
-        // An update logged whole, as every update used to be.
-        t.status = ThreadStatus::Running;
-        let whole = Event::ThreadUpdated { thread: t.clone() };
-        store
-            .conn
-            .execute(
-                "INSERT INTO events(thread_id, at_ms, type, payload) VALUES (?1, 5, 'thread_updated', ?2)",
-                params![t.id.as_str(), serde_json::to_string(&whole).unwrap()],
-            )
-            .unwrap();
-        // And one from now, on top of it.
-        apply(&store.conn, &whole).unwrap();
-        t.status = ThreadStatus::Idle;
-        let now = Event::ThreadUpdated { thread: t.clone() };
-        store.commit(vec![now.clone()]).unwrap();
-
-        let events: Vec<Event> = store
-            .events_after(2, None)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.event)
-            .collect();
-        assert_eq!(events, [whole, now]);
     }
 
     #[test]
@@ -1111,7 +985,239 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         assert_eq!(store.projects().unwrap().len(), 1);
-        store.backup_to(&dir.path().join("backup.sqlite")).unwrap();
+        assert_eq!(store.max_seq().unwrap(), 1);
+    }
+
+    /// The table of events, as it was before step 7.
+    const EVENTS: &str =
+        "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT);
+        INSERT INTO events(payload) VALUES ('a'), ('b');";
+
+    fn item(thread: &Thread, ordinal: u64, text: &str) -> Item {
+        Item {
+            id: ItemId::new(),
+            thread_id: thread.id.clone(),
+            turn_id: None,
+            parent_id: None,
+            ordinal,
+            status: ItemStatus::Completed,
+            body: ItemBody::AssistantMessage { text: text.into() },
+            started_at_ms: None,
+            updated_at_ms: 1,
+        }
+    }
+
+    /// Whether any file in `folder` holds `text`.
+    fn on_disk(folder: &Path, text: &str) -> bool {
+        std::fs::read_dir(folder).unwrap().any(|file| {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            bytes
+                .windows(text.len())
+                .any(|part| part == text.as_bytes())
+        })
+    }
+
+    #[test]
+    fn a_deleted_thread_is_gone_from_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let p = project();
+        let mut t = thread(&p);
+        t.draft = Some("a draft about zebras".into());
+        // A short one, and one that takes pages of its own; each as it was
+        // while it was being written, too.
+        let mut events = vec![
+            Event::ProjectAdded { project: p },
+            Event::ThreadCreated { thread: t.clone() },
+        ];
+        for (ordinal, length) in [(0, 1), (1, 2_000)] {
+            let mut said = item(&t, ordinal, &"a zebra ".repeat(length));
+            events.push(Event::ItemUpserted { item: said.clone() });
+            said.body = ItemBody::AssistantMessage {
+                text: "a zebra and more ".repeat(length),
+            };
+            events.push(Event::ItemUpserted { item: said });
+        }
+        store.commit(events).unwrap();
+        t.draft = None;
+        store
+            .commit(vec![Event::ThreadUpdated { thread: t.clone() }])
+            .unwrap();
+        assert!(on_disk(dir.path(), "zebra"));
+
+        // The copy from before an upgrade goes with it.
+        store.copy_to(store.copy.as_ref().unwrap()).unwrap();
+        store
+            .commit(vec![Event::ThreadDeleted { thread_id: t.id }])
+            .unwrap();
+        assert!(!on_disk(dir.path(), "zebra"));
+        assert!(on_disk(dir.path(), "/tmp/p"));
+    }
+
+    #[test]
+    fn nothing_brings_a_deleted_thread_back() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let t = thread(&p);
+        store
+            .commit(vec![
+                Event::ProjectAdded { project: p },
+                Event::ThreadCreated { thread: t.clone() },
+                Event::ThreadDeleted {
+                    thread_id: t.id.clone(),
+                },
+            ])
+            .unwrap();
+        let late = item(&t, 0, "late");
+        let made = store
+            .commit(vec![
+                Event::ThreadUpdated { thread: t.clone() },
+                Event::ItemUpserted { item: late.clone() },
+                Event::QueueUpdated {
+                    thread_id: t.id.clone(),
+                    queue: vec![QueuedMessage {
+                        id: 1,
+                        text: "late".into(),
+                        attachments: vec![],
+                        queued_at_ms: 1,
+                    }],
+                },
+            ])
+            .unwrap();
+        assert!(made.is_empty());
+        store.snapshot_item(&late).unwrap();
+        let state = serde_json::json!("late");
+        store.set_view_state(&t.id, &late.id, &state).unwrap();
+        assert!(store.threads().unwrap().is_empty());
+        assert!(store.items(&t.id).unwrap().is_empty());
+        assert!(store.queue(&t.id).unwrap().is_empty());
+        assert_eq!(store.view_state(&t.id, &late.id).unwrap(), None);
+        assert_eq!(store.max_seq().unwrap(), 3);
+    }
+
+    #[test]
+    fn a_newer_database_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let store = Store::open(&path).unwrap();
+        let newer = MIGRATIONS.len() as i64 + 1;
+        store
+            .conn
+            .pragma_update(None, "user_version", newer)
+            .unwrap();
+        drop(store);
+        let err = Store::open(&path).err().unwrap();
+        assert!(err.to_string().contains("newer version"), "{err}");
+    }
+
+    #[test]
+    fn a_row_that_cant_be_read_hides_no_other() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let (good, bad) = (thread(&p), thread(&p));
+        store
+            .commit(vec![
+                Event::ProjectAdded { project: p },
+                Event::ThreadCreated {
+                    thread: good.clone(),
+                },
+                Event::ThreadCreated {
+                    thread: bad.clone(),
+                },
+            ])
+            .unwrap();
+        store
+            .conn
+            .execute(
+                r#"UPDATE threads SET data = '{"id": 5}' WHERE id = ?1"#,
+                [bad.id.as_str()],
+            )
+            .unwrap();
+        assert_eq!(store.threads().unwrap(), [good]);
+    }
+
+    #[test]
+    fn an_upgrade_keeps_a_copy_until_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let copy = dir.path().join("db.sqlite.before-upgrade");
+        let mut store = Store::open(&path).unwrap();
+        store
+            .commit(vec![Event::ProjectAdded { project: project() }])
+            .unwrap();
+        assert!(!copy.exists(), "nothing to copy at first");
+        store
+            .conn
+            .execute_batch(&format!(
+                "DROP TABLE last_event; {EVENTS} PRAGMA user_version = 6;"
+            ))
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.max_seq().unwrap(), 2);
+        let before = Connection::open(&copy).unwrap();
+        let version: i64 = before
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        drop((store, before));
+
+        Store::open(&path).unwrap();
+        assert!(!copy.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_files_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        store
+            .commit(vec![Event::ProjectAdded { project: project() }])
+            .unwrap();
+        store.copy_to(store.copy.as_ref().unwrap()).unwrap();
+        let mut files = 0;
+        for file in std::fs::read_dir(dir.path()).unwrap() {
+            let file = file.unwrap();
+            let mode = file.metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{:?}", file.file_name());
+            files += 1;
+        }
+        assert!(files >= 3);
+    }
+
+    #[test]
+    fn a_search_gives_messages_in_order() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let t = thread(&p);
+        let mut events = vec![
+            Event::ProjectAdded { project: p },
+            Event::ThreadCreated { thread: t.clone() },
+        ];
+        for (ordinal, text) in ["100% done", "nothing", "\"100%\" again"]
+            .iter()
+            .enumerate()
+        {
+            let item = item(&t, ordinal as u64, text);
+            events.push(Event::ItemUpserted { item });
+        }
+        store.commit(events).unwrap();
+        let found = |text: &str| {
+            let mut found = Vec::new();
+            store
+                .messages_mentioning(text, |item| found.push(item.ordinal))
+                .unwrap();
+            found
+        };
+        assert_eq!(found("100%"), [0, 2]);
+        assert_eq!(found("DONE"), [0]);
+        assert_eq!(found("1_0"), [0u64; 0]);
+        assert_eq!(found(&"x".repeat(100_000)), [0u64; 0]);
     }
 
     #[test]
@@ -1172,15 +1278,6 @@ mod tests {
         let two = vec![message(1, "a"), message(2, "b")];
         store.commit(vec![update(two.clone())]).unwrap();
         assert_eq!(store.queue(&t.id).unwrap(), two);
-        // The log keeps the latest only: each says the whole queue.
-        let logged: Vec<Event> = store
-            .events_after(0, Some(&t.id))
-            .unwrap()
-            .into_iter()
-            .map(|e| e.event)
-            .filter(|e| matches!(e, Event::QueueUpdated { .. }))
-            .collect();
-        assert_eq!(logged, [update(two)]);
         store.commit(vec![update(vec![])]).unwrap();
         assert!(store.queue(&t.id).unwrap().is_empty());
         // Gone with its thread.

@@ -611,22 +611,20 @@ impl Core {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let (threads, items) =
-            self.with_store(|s| Ok((s.threads()?, s.messages_mentioning(query)?)))?;
         let mut hits: std::collections::HashMap<ThreadId, loft_protocol::SearchHit> =
             Default::default();
-        for item in items {
+        let mut look = |item: loft_protocol::Item| {
             let (text, from_user) = match &item.body {
                 ItemBody::UserMessage { text, .. } => (text, true),
                 ItemBody::AssistantMessage { text } => (text, false),
-                _ => continue,
+                _ => return,
             };
             let Some((start, end)) = find_ignoring_case(text, query) else {
-                continue;
+                return;
             };
             if let Some(hit) = hits.get_mut(&item.thread_id) {
                 hit.count += 1;
-                continue;
+                return;
             }
             let (snippet, start, end) = snippet(text, start, end);
             hits.insert(
@@ -641,7 +639,11 @@ impl Core {
                     count: 1,
                 },
             );
-        }
+        };
+        let threads = self.with_store(|s| {
+            s.messages_mentioning(query, &mut look)?;
+            s.threads()
+        })?;
         let mut out: Vec<_> = threads
             .into_iter()
             .filter_map(|t| hits.remove(&t.id).map(|h| (t.updated_at_ms, h)))
