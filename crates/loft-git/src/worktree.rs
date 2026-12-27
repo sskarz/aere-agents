@@ -1,9 +1,30 @@
+// Changed for Aere Agents.
 //! Per-thread worktrees (ADR-0008, PLAN §5.2): created on a new
 //! `agentloft/<slug>` branch, removed on archive, squash-merged back.
 
 use super::{git, run};
 use anyhow::{Result, bail};
 use std::path::Path;
+
+/// Refuses a branch, remote or commit name that git would take for
+/// something else: an option, a refspec, a range, a folder or an address.
+/// Such names come from requests and from other people's repositories, and
+/// git's own rules for a ref's name rule all of them out.
+pub fn plain(names: &[&str]) -> Result<()> {
+    for name in names {
+        let fits = !name.starts_with('-')
+            && !name.contains("..")
+            && !name.contains("@{")
+            && !name.contains(|c: char| c.is_control() || " ~^:?*[\\".contains(c))
+            && name
+                .split('/')
+                .all(|part| !part.is_empty() && !part.starts_with('.'));
+        if !fits {
+            bail!("`{}` is not a name git can use", name.escape_debug());
+        }
+    }
+    Ok(())
+}
 
 /// The checked-out branch, or `None` when HEAD is detached / unborn.
 pub fn current_branch(dir: &Path) -> Option<String> {
@@ -84,6 +105,7 @@ pub fn unique_branch(repo: &Path, prefix: &str, slug: &str) -> String {
 
 /// `git worktree add -b <branch> <path> <base>`.
 pub fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    plain(&[branch, base])?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -174,6 +196,7 @@ pub fn fetch(
     branch: &str,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
+    plain(&[remote, branch])?;
     let mut cmd = git(repo);
     cmd.envs(env)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -185,17 +208,33 @@ pub fn fetch(
 
 /// Whether `rev` names a commit (`main`, `origin/main`, a sha).
 pub fn rev_exists(repo: &Path, rev: &str) -> bool {
-    run(git(repo).args(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")])).is_ok()
+    plain(&[rev]).is_ok()
+        && run(git(repo).args(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]))
+            .is_ok()
 }
 
 /// `git worktree add <path> <branch>` for an existing branch (unarchive).
 pub fn add_existing(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    plain(&[branch])?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let path = path.to_string_lossy();
     run(git(repo).args(["worktree", "add", "-q", &path, branch]))?;
     Ok(())
+}
+
+/// Whether the folder `dir` of a checkout is really in it: not above it or
+/// elsewhere, by its name or by a link on the way.
+fn dir_inside(checkout: &Path, dir: &str) -> bool {
+    use std::path::Component;
+    Path::new(dir)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        && checkout
+            .canonicalize()
+            .and_then(|root| Ok(checkout.join(dir).canonicalize()?.starts_with(root)))
+            .unwrap_or(false)
 }
 
 /// Copy untracked files matching `patterns` (paths relative to the repo,
@@ -208,7 +247,7 @@ pub fn copy_untracked(from: &Path, to: &Path, patterns: &[String]) -> Vec<String
             Some((dir, name)) => (dir, name),
             None => ("", pattern.as_str()),
         };
-        if dir.split('/').any(|c| c == "..") {
+        if !dir_inside(from, dir) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(from.join(dir)) else {
@@ -222,13 +261,12 @@ pub fn copy_untracked(from: &Path, to: &Path, patterns: &[String]) -> Vec<String
             } else {
                 format!("{dir}/{file}")
             };
-            if !is_file || !wildcard(name, &file) || to.join(&rel).exists() {
+            // `symlink_metadata`: a link there that leads nowhere yet counts.
+            if !is_file || !wildcard(name, &file) || to.join(&rel).symlink_metadata().is_ok() {
                 continue;
             }
-            if let Some(parent) = to.join(&rel).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::copy(entry.path(), to.join(&rel)).is_ok() {
+            let _ = std::fs::create_dir_all(to.join(dir));
+            if dir_inside(to, dir) && std::fs::copy(entry.path(), to.join(&rel)).is_ok() {
                 copied.push(rel);
             }
         }
@@ -354,6 +392,7 @@ pub fn prune(repo: &Path) -> Result<()> {
 
 /// The commit a branch (or any rev) points at.
 pub fn tip(repo: &Path, rev: &str) -> Result<String> {
+    plain(&[rev])?;
     Ok(
         run(git(repo).args(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]))?
             .trim()
@@ -370,12 +409,14 @@ pub fn has_branch(repo: &Path, branch: &str) -> bool {
 /// ([`landed`]). A squash-merged branch is never "merged" to git, so `-d`
 /// would refuse it.
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
+    plain(&[branch])?;
     run(git(repo).args(["branch", "-D", branch]))?;
     Ok(())
 }
 
 /// Bring a deleted branch back at `commit`.
 pub fn restore_branch(repo: &Path, branch: &str, commit: &str) -> Result<()> {
+    plain(&[branch, commit])?;
     run(git(repo).args(["branch", branch, commit]))?;
     Ok(())
 }
@@ -403,6 +444,7 @@ fn created_at(repo: &Path, branch: &str) -> Option<String> {
 /// fast-forward or merge commit. A branch that never moved from where it
 /// was made (no work yet) is not counted.
 pub fn landed(repo: &Path, branch: &str, into: &str) -> Result<bool> {
+    plain(&[branch, into])?;
     let ahead = run(git(repo).args(["rev-list", "--count", &format!("{into}..{branch}")]))?;
     if ahead.trim() == "0" {
         // All of it is in `into`: landed if there was something.
@@ -533,6 +575,7 @@ pub fn delete_remote_branch(
     env: &std::collections::HashMap<String, String>,
     gh: Option<&Path>,
 ) -> Result<()> {
+    plain(&[remote, branch])?;
     let mut cmd = push_command(repo, env, gh);
     cmd.args(["-q", remote, "--delete", branch]);
     match run(&mut cmd) {
@@ -596,6 +639,7 @@ pub fn branches_under(repo: &Path, prefix: &str) -> Result<Vec<String>> {
 
 /// How many commits `branch` has that `into` doesn't.
 pub fn ahead(repo: &Path, branch: &str, into: &str) -> Result<u32> {
+    plain(&[branch, into])?;
     Ok(
         run(git(repo).args(["rev-list", "--count", &format!("{into}..{branch}")]))?
             .trim()
@@ -645,6 +689,7 @@ pub fn commit_and_push(
     env: &std::collections::HashMap<String, String>,
     gh: Option<&Path>,
 ) -> Result<String> {
+    plain(&[branch, base])?;
     if is_dirty(worktree)? {
         run(git(worktree).args(["add", "-A"]))?;
         run(git(worktree).args(["commit", "-q", "--no-verify", "-m", message]))?;
@@ -666,6 +711,7 @@ pub fn commit_and_push(
         .or_else(|| remotes.lines().find(|r| *r == "origin").map(str::to_owned))
         .or_else(|| remotes.lines().next().map(str::to_owned))
         .ok_or_else(|| anyhow::anyhow!("this repository has no remote to push to"))?;
+    plain(&[&remote])?;
     let mut cmd = push_command(worktree, env, gh);
     cmd.args(["-q", "-u", &remote, &format!("{branch}:{branch}")]);
     run(&mut cmd)?;
@@ -689,6 +735,7 @@ pub fn squash_merge(
     base: &str,
     message: &str,
 ) -> Result<MergeOutcome> {
+    plain(&[branch, base])?;
     if current_branch(repo).as_deref() != Some(base) {
         bail!("check out `{base}` in {} first", repo.display());
     }
@@ -777,6 +824,90 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(ASIDE))
             .collect()
+    }
+
+    /// Every way in from outside: a name is a name, or it is refused before
+    /// git sees it.
+    #[test]
+    fn only_names_reach_git() {
+        for good in [
+            "main",
+            "agentloft/fix-2",
+            "origin/main",
+            "HEAD",
+            "v1.0",
+            "a@b",
+            "ä",
+        ] {
+            plain(&[good]).unwrap();
+        }
+        let dir = repo();
+        let root = dir.path();
+        let env = std::env::vars().collect();
+        let wt = root.join("wt");
+        for bad in [
+            "", "-x", "--all", "a..b", "a:b", "+a:b", "a b", "a\nb", "@{-1}", "a^", "/tmp", "../x",
+            "a//b", "a/", "*",
+        ] {
+            assert!(plain(&["main", bad]).is_err(), "{bad:?}");
+            let refused = |result: Result<()>| {
+                let err = result.expect_err(bad).to_string();
+                assert!(err.contains("not a name git can use"), "{bad:?}: {err}");
+            };
+            assert!(!rev_exists(root, bad), "{bad:?}");
+            refused(add(root, &wt, "agentloft/x", bad));
+            refused(add(root, &wt, bad, "main"));
+            refused(add_existing(root, &wt, bad));
+            refused(fetch(root, bad, "main", &env));
+            refused(fetch(root, "origin", bad, &env));
+            refused(tip(root, bad).map(drop));
+            refused(delete_branch(root, bad));
+            refused(restore_branch(root, bad, "main"));
+            refused(restore_branch(root, "x", bad));
+            refused(landed(root, "main", bad).map(drop));
+            refused(landed(root, bad, "main").map(drop));
+            refused(ahead(root, bad, "main").map(drop));
+            refused(delete_remote_branch(root, "origin", bad, &env, None));
+            refused(delete_remote_branch(root, bad, "main", &env, None));
+            refused(commit_and_push(root, "main", bad, "m", &env, None).map(drop));
+            refused(commit_and_push(root, bad, "main", "m", &env, None).map(drop));
+            refused(squash_merge(root, root, bad, "main", "m").map(drop));
+        }
+        assert!(!wt.exists());
+        assert_eq!(branches(root).unwrap().local, ["main"]);
+    }
+
+    #[test]
+    fn copies_come_from_the_checkout_and_stay_in_the_worktree() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "s").unwrap();
+        let from = outside.path().join("from");
+        let to = outside.path().join("to");
+        std::fs::create_dir_all(from.join("conf")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("conf/local"), "l").unwrap();
+        let copy = |patterns: &[&str]| {
+            let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            copy_untracked(&from, &to, &patterns)
+        };
+        let absolute = format!("{}/*", outside.path().display());
+        assert!(copy(&["../*", "conf/../../*", &absolute]).is_empty());
+        assert_eq!(copy(&["conf/*"]), ["conf/local"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Read through a link that leaves the checkout.
+            symlink(outside.path(), from.join("link")).unwrap();
+            assert!(copy(&["link/*"]).is_empty());
+            // Written through one in the new worktree, as a folder or a file.
+            std::fs::create_dir(from.join("dir")).unwrap();
+            std::fs::write(from.join("dir/new"), "n").unwrap();
+            std::fs::write(from.join("dangling"), "n").unwrap();
+            symlink(outside.path(), to.join("dir")).unwrap();
+            symlink(outside.path().join("new"), to.join("dangling")).unwrap();
+            assert!(copy(&["dir/*", "dangling"]).is_empty());
+            assert!(!outside.path().join("new").exists());
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Git through the `git` CLI (ADR-0008): checkpoints captured into hidden
 //! refs without touching the user's index or branches, and diffs between
 //! them. All functions are blocking; call them from `spawn_blocking`.
@@ -23,8 +24,22 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
+/// [`git`] for a command that is given files' names. A name is only that
+/// file's: `*` and `:/x` are names an agent can give a file, and patterns to
+/// git otherwise. (Not for every command: a commit's hooks would inherit it.)
+fn git_paths(dir: &Path) -> Command {
+    let mut cmd = git(dir);
+    cmd.env("GIT_LITERAL_PATHSPECS", "1");
+    cmd
+}
+
 fn run(cmd: &mut Command) -> Result<String> {
     let out = cmd.output().context("run git")?;
+    checked(cmd, out)
+}
+
+/// What git printed, or why it failed.
+fn checked(cmd: &Command, out: std::process::Output) -> Result<String> {
     if !out.status.success() {
         // Some failures (`commit` with nothing to commit) explain on stdout.
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -41,6 +56,23 @@ fn run(cmd: &mut Command) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// [`run`] with `input` on git's stdin.
+fn run_with_input(cmd: &mut Command, input: &[u8]) -> Result<String> {
+    use std::io::Write as _;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run git")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Refused early, git stops reading; why is on stderr.
+        let _ = stdin.write_all(input);
+    }
+    let out = child.wait_with_output().context("run git")?;
+    checked(cmd, out)
 }
 
 /// Root of the work tree containing `dir`, if it is inside a git repo.
@@ -238,6 +270,9 @@ pub fn checkpoint(dir: &Path, ref_name: &str, message: &str) -> Result<String> {
 /// Make the work tree under `dir` match `commit` again (revert to a
 /// checkpoint): files added since are removed, changed or deleted ones are
 /// restored. The index and `HEAD` are untouched. Returns the paths changed.
+///
+/// Files are brought back before any is removed: if git can't bring them
+/// back, nothing was removed. Stopped half-way, doing it again finishes it.
 pub fn restore_worktree(dir: &Path, commit: &str) -> Result<Vec<String>> {
     let now = snapshot_tree(dir)?;
     let out = run(git(dir).args([
@@ -259,29 +294,46 @@ pub fn restore_worktree(dir: &Path, commit: &str) -> Result<Vec<String>> {
             _ => restore.push(path.to_owned()),
         }
     }
-    for path in &removed {
-        let file = dir.join(path);
-        if std::fs::remove_file(&file).is_ok() {
-            // Drop directories the agent created and left empty.
-            let mut parent = file.parent();
-            while let Some(p) = parent {
-                if p == dir || std::fs::remove_dir(p).is_err() {
-                    break;
-                }
-                parent = p.parent();
-            }
-        }
+    // A new file named like one to bring back but for its case: on most Macs
+    // and on Windows both are one file, so it goes first.
+    let back: std::collections::HashSet<String> =
+        restore.iter().map(|p: &String| p.to_lowercase()).collect();
+    let (first, last): (Vec<_>, Vec<_>) = removed
+        .iter()
+        .partition(|path| back.contains(&path.to_lowercase()));
+    for path in first {
+        remove_added(dir, path);
     }
     if !restore.is_empty() {
-        let mut cmd = git(dir);
-        cmd.args(["restore", "--worktree", "--source", commit, "--"])
-            .args(&restore);
-        run(&mut cmd)?;
+        // On stdin: a turn can change more files than a command line holds.
+        run_with_input(
+            git_paths(dir)
+                .args(["restore", "--worktree", "--source", commit])
+                .args(["--pathspec-from-file=-", "--pathspec-file-nul"]),
+            restore.join("\0").as_bytes(),
+        )?;
+    }
+    for path in last {
+        remove_added(dir, path);
     }
     let mut changed = removed;
     changed.extend(restore);
     changed.sort();
     Ok(changed)
+}
+
+/// Remove a file the agent added, and the folders it left empty.
+fn remove_added(dir: &Path, path: &str) {
+    let file = dir.join(path);
+    if std::fs::remove_file(&file).is_ok() {
+        let mut parent = file.parent();
+        while let Some(p) = parent {
+            if p == dir || std::fs::remove_dir(p).is_err() {
+                break;
+            }
+            parent = p.parent();
+        }
+    }
 }
 
 /// Delete all checkpoint refs under `prefix` (e.g. when a thread is deleted).
@@ -369,10 +421,10 @@ pub fn turn_diff(dir: &Path, from: &str, to: &str, with_patch: bool) -> Result<D
     if with_patch {
         // Only the kept files' patches, a batch of paths at a time.
         for batch in files.chunks(200) {
-            let mut cmd = git(dir);
+            let mut cmd = git_paths(dir);
             cmd.args(["diff", "--no-color", "--no-ext-diff", "-M", "--relative"])
                 .args([from, to, "--"])
-                .args(batch.iter().map(|f| format!(":(literal){}", f.path)));
+                .args(batch.iter().map(|f| &f.path));
             patch.push_str(&run(&mut cmd)?);
         }
     }
@@ -782,6 +834,94 @@ mod tests {
         );
     }
 
+    /// A file at a name in the way, and a folder at a file's.
+    #[test]
+    fn restoring_changes_files_into_folders_and_back() {
+        let dir = repo();
+        let d = dir.path();
+        std::fs::create_dir(d.join("was-folder")).unwrap();
+        std::fs::write(d.join("was-folder/x"), "x").unwrap();
+        std::fs::write(d.join("was-file"), "f").unwrap();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        std::fs::remove_dir_all(d.join("was-folder")).unwrap();
+        std::fs::write(d.join("was-folder"), "now a file").unwrap();
+        std::fs::remove_file(d.join("was-file")).unwrap();
+        std::fs::create_dir(d.join("was-file")).unwrap();
+        std::fs::write(d.join("was-file/y"), "y").unwrap();
+        restore_worktree(d, &before).unwrap();
+        assert_eq!(std::fs::read(d.join("was-folder/x")).unwrap(), b"x");
+        assert_eq!(std::fs::read(d.join("was-file")).unwrap(), b"f");
+        assert!(restore_worktree(d, &before).unwrap().is_empty());
+    }
+
+    /// The agent renamed a file only by its case. Where that is the same
+    /// file, the old one must not be brought back and then removed.
+    #[test]
+    fn restoring_a_name_of_another_case_keeps_the_file() {
+        let dir = repo();
+        let d = dir.path();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        std::fs::rename(d.join("a.txt"), d.join("A.txt")).unwrap();
+        // Git keeps the old name on such a disk unless it is told.
+        run(git(d).args(["rm", "-q", "--cached", "a.txt"])).unwrap();
+        commit_all(d, "renamed", None);
+        restore_worktree(d, &before).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        let names: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != ".git")
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+    }
+
+    /// Git can't bring the old file back (its content is gone from the
+    /// repository): the agent's files are all still there.
+    #[test]
+    fn a_restore_that_fails_removes_nothing() {
+        let dir = repo();
+        let d = dir.path();
+        std::fs::write(d.join("old.txt"), "only in the checkpoint\n").unwrap();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let blob = run(git(d).args(["rev-parse", &format!("{before}:old.txt")])).unwrap();
+        let (folder, rest) = blob.trim().split_at(2);
+        let object = git_dir(d).join("objects").join(folder).join(rest);
+        std::fs::write(d.join("old.txt"), "changed\n").unwrap();
+        std::fs::write(d.join("new.txt"), "the agent's\n").unwrap();
+        // Objects are read-only, which Windows takes for the file's removal.
+        std::fs::rename(&object, d.join(".git/taken-away")).unwrap();
+        assert!(restore_worktree(d, &before).is_err());
+        assert!(d.join("new.txt").exists());
+    }
+
+    #[test]
+    fn more_files_than_a_command_line_holds_are_restored() {
+        let dir = repo();
+        let d = dir.path();
+        // Over 2 MiB of names, more than Linux takes; Windows takes 32 KiB
+        // (and no long paths).
+        let (folder, count) = if cfg!(windows) {
+            (d.join("n".repeat(150)), 300)
+        } else {
+            let deep = "n".repeat(240);
+            (d.join(&deep).join(&deep).join(&deep).join(&deep), 2_300)
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let name = |i: usize| folder.join(format!("file-{i}"));
+        for i in 0..count {
+            std::fs::write(name(i), "").unwrap();
+        }
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        for i in 0..count {
+            std::fs::remove_file(name(i)).unwrap();
+        }
+        assert_eq!(restore_worktree(d, &before).unwrap().len(), count);
+        assert!((0..count).all(|i| name(i).exists()));
+    }
+
     #[test]
     fn checkpoints_and_diffs_without_touching_index() {
         let dir = repo();
@@ -1164,16 +1304,16 @@ fn which(bin: &str, env: &std::collections::HashMap<String, String>) -> bool {
 
 /// Stage a single path (added, modified, or deleted) into the git index.
 pub fn stage_file(dir: &Path, rel_path: &str) -> Result<()> {
-    run(git(dir).args(["add", "--", rel_path]))?;
+    run(git_paths(dir).args(["add", "--", rel_path]))?;
     Ok(())
 }
 
 /// Unstage a single path from the git index without modifying the working tree.
 pub fn unstage_file(dir: &Path, rel_path: &str) -> Result<()> {
     if head(dir).is_some() {
-        run(git(dir).args(["reset", "-q", "HEAD", "--", rel_path]))?;
+        run(git_paths(dir).args(["reset", "-q", "HEAD", "--", rel_path]))?;
     } else {
-        run(git(dir).args(["rm", "--cached", "-q", "--ignore-unmatch", "--", rel_path]))?;
+        run(git_paths(dir).args(["rm", "--cached", "-q", "--ignore-unmatch", "--", rel_path]))?;
     }
     Ok(())
 }
@@ -1182,14 +1322,14 @@ pub fn unstage_file(dir: &Path, rel_path: &str) -> Result<()> {
 /// files to `HEAD` and removes newly added / untracked files.
 pub fn discard_file(dir: &Path, rel_path: &str) -> Result<()> {
     let in_head = head(dir).is_some()
-        && run(git(dir).args(["ls-tree", "--name-only", "HEAD", "--", rel_path]))
+        && run(git_paths(dir).args(["ls-tree", "--name-only", "HEAD", "--", rel_path]))
             .is_ok_and(|out| !out.trim().is_empty());
     if in_head {
-        run(git(dir).args(["checkout", "HEAD", "--", rel_path]))?;
+        run(git_paths(dir).args(["checkout", "HEAD", "--", rel_path]))?;
         return Ok(());
     }
     // Staged new file or purely untracked file.
-    let _ = run(git(dir).args(["rm", "-f", "--ignore-unmatch", "--", rel_path]));
+    let _ = run(git_paths(dir).args(["rm", "-f", "--ignore-unmatch", "--", rel_path]));
     let root = repo_root(dir).unwrap_or_else(|| dir.to_path_buf());
     let full = root.join(rel_path);
     if let Ok(meta) = std::fs::symlink_metadata(&full) {
@@ -1328,6 +1468,31 @@ mod source_tests {
         std::fs::write(p.join("untracked.txt"), "temp\n").unwrap();
         super::discard_file(p, "untracked.txt").unwrap();
         assert!(!p.join("untracked.txt").exists());
+    }
+
+    /// Windows has no file of such a name.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_named_like_a_pattern_is_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        super::run(super::git(p).args(["init", "-q"])).unwrap();
+        super::run(super::git(p).args(["config", "user.email", "t@e.com"])).unwrap();
+        super::run(super::git(p).args(["config", "user.name", "Test"])).unwrap();
+        std::fs::write(p.join("kept.txt"), "v1\n").unwrap();
+        super::stage_file(p, "kept.txt").unwrap();
+        super::run(super::git(p).args(["commit", "-q", "-m", "init"])).unwrap();
+        std::fs::write(p.join("kept.txt"), "v2\n").unwrap();
+        std::fs::write(p.join("*"), "new\n").unwrap();
+
+        let staged = || super::run(super::git(p).args(["diff", "--cached", "--name-only"]));
+        super::stage_file(p, "*").unwrap();
+        assert_eq!(staged().unwrap().trim(), "*");
+        super::unstage_file(p, "*").unwrap();
+        assert_eq!(staged().unwrap().trim(), "");
+        super::discard_file(p, "*").unwrap();
+        assert!(!p.join("*").exists());
+        assert_eq!(std::fs::read(p.join("kept.txt")).unwrap(), b"v2\n");
     }
 
     #[test]
