@@ -32,8 +32,8 @@ use crate::{Core, CoreResult};
 use loft_harness::modes::{Picked, fitting};
 use loft_protocol::{
     AttachmentRef, ErrorBody, ErrorCode, HarnessId, Item, ItemBody, ItemStatus, LeftAgent,
-    LeftStage, LowUsage, NoticeLevel, OtherAgent, PermissionMode, Response, Thread, ThreadStatus,
-    Told, Turn, TurnStatus,
+    LeftStage, LimitStop, LowUsage, NoticeLevel, OtherAgent, PermissionMode, Response, Thread,
+    ThreadStatus, Told, Turn, TurnStatus,
 };
 use loft_store::now_ms;
 
@@ -354,7 +354,7 @@ impl ThreadActor {
     /// thread for idle before [`Self::say_if_changing`] knows.
     pub(super) fn may_change(&self, status: TurnStatus) {
         let next = status == TurnStatus::Completed && !self.queue.is_empty();
-        if next || (self.thread.limit.is_some() && self.when_low() != WhenLow::Ask) {
+        if next || (self.stopped_by().is_some() && self.when_low() != WhenLow::Ask) {
             self.core.plan_use.set_changing(&self.thread.id, true);
         }
     }
@@ -374,10 +374,16 @@ impl ThreadActor {
         changing
     }
 
+    /// The limit that stops the agent. One that has reset stops nobody, though
+    /// the thread keeps it until it has gone on.
+    fn stopped_by(&self) -> Option<LimitStop> {
+        self.thread.limit.filter(|_| !self.reset_waits)
+    }
+
     /// A turn ended as `status`: see whether the agent is nearly out.
     pub(super) fn turn_ended(&mut self, status: TurnStatus) {
         let harness = &self.thread.harness;
-        match self.thread.limit {
+        match self.stopped_by() {
             Some(limit) => self.core.plan_use.stopped(harness, limit.resets_at_ms),
             None if status == TurnStatus::Completed => self.core.plan_use.works(harness),
             None => {}
@@ -393,7 +399,7 @@ impl ThreadActor {
                     TurnStatus::Interrupted => stage != LeftStage::Began,
                     _ => false,
                 };
-                if ended && self.thread.limit.is_none() && self.nothing_done() && self.give_back() {
+                if ended && self.stopped_by().is_none() && self.nothing_done() && self.give_back() {
                     return;
                 }
                 self.thread.left = None;
@@ -469,7 +475,7 @@ impl ThreadActor {
             .session_model
             .clone()
             .or_else(|| self.thread.model.clone());
-        let stopped = self.thread.limit;
+        let stopped = self.stopped_by();
         if stopped.is_none() && self.stays() {
             #[cfg(test)]
             self.core.plan_use.looked();
