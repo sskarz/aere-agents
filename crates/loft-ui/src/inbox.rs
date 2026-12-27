@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Needs-Attention Inbox (Mission Control): aggregates every thread across all
 //! projects that needs a decision or review — pending approvals/questions,
 //! failing PR checks or changes requested, usage-limit pauses, failed turns,
@@ -195,8 +196,9 @@ impl InboxPage {
         }
     }
 
-    /// Pending simple approval request on a loaded thread, if any (questions
-    /// open the thread instead so the user can pick options).
+    /// Pending simple approval request on a loaded thread, if any, with all of
+    /// what it allows. Questions open the thread instead so the user can pick
+    /// options, and so does an approval that doesn't fit a line here.
     fn pending_approval(
         &self,
         thread_id: &ThreadId,
@@ -212,10 +214,14 @@ impl InboxPage {
         if matches!(
             req.kind,
             RequestKind::Question | RequestKind::Plan | RequestKind::Secret
-        ) {
+        ) || !req.options.contains(&DecisionKind::AllowOnce)
+        {
             return None;
         }
-        Some((req.id.clone(), req.title.clone()))
+        Some((
+            req.id.clone(),
+            crate::items::asked_in_a_line(req, &model.thread.cwd)?,
+        ))
     }
 }
 
@@ -415,9 +421,10 @@ impl Render for InboxPage {
                 } else {
                     None
                 };
+                let whole = approval.is_some();
                 let summary = approval
                     .as_ref()
-                    .map(|(_, title)| format!("Approve: {title}"))
+                    .map(|(_, what)| format!("Approve: {what}"))
                     .unwrap_or_else(|| entry.summary.clone());
                 let pr_opt: Option<PullRequest> = if entry.kind == Kind::PullRequest {
                     entry.thread.pull_request.clone()
@@ -436,7 +443,7 @@ impl Render for InboxPage {
                             div()
                                 .id(SharedString::from(format!(
                                     "inbox-approve-{}",
-                                    tid.as_str()
+                                    rid_a.as_str()
                                 )))
                                 .px_2p5()
                                 .py_1()
@@ -463,7 +470,7 @@ impl Render for InboxPage {
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("inbox-deny-{}", tid.as_str())))
+                                .id(SharedString::from(format!("inbox-deny-{}", rid_d.as_str())))
                                 .px_2()
                                 .py_1()
                                 .rounded(px(6.))
@@ -624,7 +631,8 @@ impl Render for InboxPage {
                         div()
                             .text_xs()
                             .text_color(p.muted_foreground)
-                            .truncate()
+                            // An approval is never cut short.
+                            .when(!whole, |d| d.truncate())
                             .child(summary),
                     );
                 if narrow {

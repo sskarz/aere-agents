@@ -82,8 +82,8 @@ pub(crate) async fn wait_for(
     id: &ThreadId,
     pred: impl Fn(&Thread, &[loft_protocol::Turn]) -> bool,
 ) {
-    // Long enough for a busy machine; only a broken test waits that long.
-    for _ in 0..3000 {
+    // A minute: only something that never comes takes that long.
+    for _ in 0..6000 {
         let (thread, turns, _, _) = thread_snapshot(core, id);
         if pred(&thread, &turns) {
             return;
@@ -5748,6 +5748,209 @@ async fn a_question_nobody_waits_for_ends_the_agent_and_what_it_started() {
     let end = tokio::time::timeout(limit, has_ended).await;
     end.expect("the agent or what it started still runs")
         .unwrap();
+}
+
+/// An agent whose side of each session is the test's.
+struct HandedHarness(tokio::sync::mpsc::UnboundedSender<loft_harness::SessionEnds>);
+
+impl Harness for HandedHarness {
+    fn id(&self) -> HarnessId {
+        HarnessId(HarnessId::FAKE.into())
+    }
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        Default::default()
+    }
+    fn open_session(
+        &self,
+        _cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        let (handle, ends) = loft_harness::SessionHandle::pair();
+        let _ = self.0.send(ends);
+        Ok(handle)
+    }
+}
+
+/// A thread in a turn, and the agent's side of it.
+async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    let (tx, mut sessions) = tokio::sync::mpsc::unbounded_channel();
+    let core = Core::new(
+        Store::open(&db).unwrap(),
+        vec![Arc::new(HandedHarness(tx))],
+        CoreOptions::default(),
+    );
+    let thread = new_thread(&core, dir.path()).await;
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "go".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    let ends = sessions.recv().await.unwrap();
+    ends.emit(loft_harness::HarnessEvent::TurnStarted);
+    let f = Fixture {
+        core,
+        _dir: dir,
+        db,
+    };
+    (f, thread, ends)
+}
+
+fn asks(name: &str) -> loft_harness::HarnessEvent {
+    loft_harness::HarnessEvent::RequestOpened {
+        native_id: name.into(),
+        kind: loft_protocol::RequestKind::ToolApproval,
+        title: name.into(),
+        detail: serde_json::json!({ "input": { "command": name } }),
+        options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+        related_item: None,
+    }
+}
+
+/// The status of each request, by title.
+fn asked(core: &Core, id: &ThreadId) -> Vec<(String, RequestStatus)> {
+    let mut all: Vec<_> = thread_snapshot(core, id)
+        .3
+        .into_iter()
+        .map(|r| (r.title, r.status))
+        .collect();
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    all
+}
+
+async fn answer(
+    core: &Arc<Core>,
+    id: &ThreadId,
+    title: &str,
+    decision: DecisionKind,
+) -> CoreResult<Response> {
+    let request = thread_snapshot(core, id)
+        .3
+        .into_iter()
+        .find(|r| r.title == title)
+        .unwrap();
+    core.handle(Request::RespondRequest {
+        thread_id: id.clone(),
+        request_id: request.id,
+        decision,
+        reply: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_answer_closes_only_its_own_question() {
+    use loft_harness::{HarnessEvent, SessionCommand};
+    let (f, thread, mut ends) = handed().await;
+    // Whatever the mode, the engine leaves the answer to the person.
+    f.core
+        .handle(Request::SetPermissionMode {
+            thread_id: thread.id.clone(),
+            mode: Some(loft_protocol::PermissionMode::FullAccess),
+        })
+        .await
+        .unwrap();
+    for name in ["a", "b", "c"] {
+        ends.emit(asks(name));
+    }
+    wait_for(&f.core, &thread.id, |_, _| {
+        asked(&f.core, &thread.id).len() == 3
+    })
+    .await;
+    while let Ok(command) = ends.commands.try_recv() {
+        assert!(!matches!(command, SessionCommand::Respond { .. }));
+    }
+    // Not one of the choices: nothing goes to the agent.
+    let refused = answer(&f.core, &thread.id, "b", DecisionKind::AllowSession).await;
+    assert!(refused.is_err());
+    let mut lasting = asks("e");
+    if let HarnessEvent::RequestOpened { options, .. } = &mut lasting {
+        *options = vec![DecisionKind::AllowSession, DecisionKind::Deny];
+    }
+    ends.emit(lasting);
+    wait_for(&f.core, &thread.id, |_, _| {
+        asked(&f.core, &thread.id).len() == 4
+    })
+    .await;
+    let refused = answer(&f.core, &thread.id, "e", DecisionKind::AllowOnce).await;
+    assert!(refused.is_err());
+    answer(&f.core, &thread.id, "b", DecisionKind::AllowOnce)
+        .await
+        .unwrap();
+    let sent = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let SessionCommand::Respond {
+                native_request_id,
+                decision,
+                ..
+            } = ends.commands.recv().await.unwrap()
+            {
+                break (native_request_id, decision);
+            }
+        }
+    })
+    .await
+    .expect("the answer reaches the agent");
+    assert_eq!(sent, ("b".to_owned(), DecisionKind::AllowOnce));
+    // The agent's side says so too, as every harness does.
+    ends.emit(HarnessEvent::RequestResolved {
+        native_id: "b".into(),
+    });
+    ends.emit(asks("d"));
+    wait_for(&f.core, &thread.id, |_, _| {
+        asked(&f.core, &thread.id).len() == 5
+    })
+    .await;
+    let status = |name: &str| {
+        let all = asked(&f.core, &thread.id);
+        all.into_iter().find(|(title, _)| title == name).unwrap().1
+    };
+    assert_eq!(status("b"), RequestStatus::Resolved);
+    for name in ["a", "c", "d"] {
+        assert_eq!(status(name), RequestStatus::Open, "{name}");
+    }
+    // The turn ends: all that is still open expires.
+    ends.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    wait_for(&f.core, &thread.id, turn_done).await;
+    for name in ["a", "c", "d"] {
+        assert_eq!(status(name), RequestStatus::Expired, "{name}");
+        let late = answer(&f.core, &thread.id, name, DecisionKind::AllowOnce).await;
+        assert!(late.is_err(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_question_ends_with_the_session_that_asked_it() {
+    use loft_harness::HarnessEvent;
+    let (f, thread, ends) = handed().await;
+    ends.emit(HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    // From work it left in the background.
+    ends.emit(asks("a"));
+    wait_for(&f.core, &thread.id, |t, _| {
+        t.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    ends.emit(HarnessEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    });
+    wait_for(&f.core, &thread.id, |t, _| t.status == ThreadStatus::Idle).await;
+    assert_eq!(
+        asked(&f.core, &thread.id),
+        [("a".to_owned(), RequestStatus::Expired)]
+    );
+    let late = answer(&f.core, &thread.id, "a", DecisionKind::AllowOnce).await;
+    assert!(late.is_err());
 }
 
 #[tokio::test]

@@ -8,7 +8,7 @@
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
 use crate::subagents::SubagentNotice;
-use loft_harness::{HarnessEvent, McpServer, ToolResult};
+use loft_harness::{Asked, HarnessEvent, McpServer, ToolResult, says_nothing};
 use loft_protocol::{
     ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
     Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
@@ -105,8 +105,7 @@ struct ToolState {
     status: Option<String>,
     /// MCP server name from Kiro's `_meta.kiro.serverName` on `tool_call` /
     /// `tool_call_update`. Used for display/normalization when Kiro skips
-    /// `session/request_permission` (e.g. Full Access), never to auto-approve
-    /// a permission request (which requires `_meta.kiro.mcpTool`).
+    /// `session/request_permission` (e.g. Full Access).
     kiro_server: Option<String>,
     raw_input: Value,
     raw_output: Value,
@@ -151,6 +150,26 @@ impl ToolState {
         if let Some(v) = u.get("locations").and_then(Value::as_array) {
             self.locations = v.clone();
         }
+    }
+
+    /// Not a word of what the step is.
+    fn says_nothing(&self, cwd: &str) -> bool {
+        self.title.trim().is_empty()
+            && self.name.as_deref().unwrap_or_default().trim().is_empty()
+            && match &self.raw_input {
+                // The folder it runs in, which the card leaves out.
+                Value::Object(input) => input.iter().all(|(key, value)| {
+                    let folder = matches!(key.as_str(), "cwd" | "workdir" | "Cwd");
+                    says_nothing(value) || folder && value.as_str() == Some(cwd)
+                }),
+                input => says_nothing(input),
+            }
+            && self.locations.iter().all(|l| {
+                let path = str_at(l, "path");
+                path.is_empty() || path == cwd
+            })
+            && content_words(&self.content).is_empty()
+            && diff_text(&self.content, cwd).is_empty()
     }
 
     fn is_finished(&self) -> bool {
@@ -229,8 +248,6 @@ pub struct Translator {
     mcp_servers: Vec<McpServer>,
     /// The session's environment, for what `mcp_servers` need of it.
     pub env: std::sync::Arc<HashMap<String, String>>,
-    /// MCP servers whose tool calls are approved automatically.
-    pub auto_allow_mcp: Vec<String>,
 
     // -- agent capabilities (from `initialize`) --
     load_session: bool,
@@ -281,7 +298,7 @@ pub struct Translator {
     tools: HashMap<String, ToolState>,
     /// Tool call ids in arrival order, for flushing at turn end.
     tool_order: Vec<String>,
-    approvals: HashMap<String, OpenRequest>,
+    approvals: Asked<OpenRequest>,
 
     // -- Antigravity background work & autonomous wakeups --
     /// Non-daemon tool calls still `in_progress` after `end_turn`.
@@ -725,11 +742,13 @@ impl Translator {
             }
             // Not sent yet (session still opening): drop it.
             if self.queued.pop_front().is_some() {
-                return vec![Out::Event(HarnessEvent::TurnCompleted {
+                let mut out = self.cancel_approvals();
+                out.push(Out::Event(HarnessEvent::TurnCompleted {
                     status: TurnStatus::Interrupted,
                     usage: None,
                     error: None,
-                })];
+                }));
+                return out;
             }
             return vec![];
         }
@@ -746,21 +765,20 @@ impl Translator {
         out
     }
 
+    /// The answer to a request nobody answers any more.
+    fn cancelled(open: OpenRequest) -> Out {
+        let result = match open.kind {
+            OpenRequestKind::Permission { .. } => json!({ "outcome": { "outcome": "cancelled" } }),
+            OpenRequestKind::Elicitation { .. } => json!({ "action": "cancel" }),
+        };
+        Out::Send(Self::reply(open.rpc_id, result))
+    }
+
     fn cancel_approvals(&mut self) -> Vec<Out> {
-        let mut ids: Vec<String> = self.approvals.keys().cloned().collect();
-        ids.sort();
         let mut out = Vec::new();
-        for id in ids {
-            if let Some(open) = self.approvals.remove(&id) {
-                let result = match open.kind {
-                    OpenRequestKind::Permission { .. } => {
-                        json!({ "outcome": { "outcome": "cancelled" } })
-                    }
-                    OpenRequestKind::Elicitation { .. } => json!({ "action": "cancel" }),
-                };
-                out.push(Out::Send(Self::reply(open.rpc_id, result)));
-                out.push(Out::Event(HarnessEvent::RequestResolved { native_id: id }));
-            }
+        for (native_id, open) in self.approvals.take_all() {
+            out.push(Self::cancelled(open));
+            out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
         }
         out
     }
@@ -930,7 +948,7 @@ impl Translator {
         decision: DecisionKind,
         reply: Option<&RequestReply>,
     ) -> Vec<Out> {
-        let Some(open) = self.approvals.remove(request_id) else {
+        let Some(open) = self.approvals.take(request_id) else {
             return vec![];
         };
         let result = match &open.kind {
@@ -1360,17 +1378,11 @@ impl Translator {
                 }
             }
             if !tool.started {
-                out.extend(self.start_tool(&id, &mut tool, true));
+                out.extend(self.start_tool(&id, &mut tool));
             }
             out.push(Out::Event(HarnessEvent::ItemCompleted {
                 native_id: id,
-                body: Some(tool_body(
-                    &tool,
-                    &self.cwd,
-                    &self.mcp_names(),
-                    true,
-                    self.is_kiro,
-                )),
+                body: Some(self.item_body(&tool)),
                 tool_result: None,
                 status: item_status,
             }));
@@ -1384,13 +1396,7 @@ impl Translator {
                 self.retired_tools.insert(id.clone());
                 out.push(Out::Event(HarnessEvent::ItemCompleted {
                     native_id: id,
-                    body: Some(tool_body(
-                        &tool,
-                        &self.cwd,
-                        &self.mcp_names(),
-                        true,
-                        self.is_kiro,
-                    )),
+                    body: Some(self.item_body(&tool)),
                     tool_result: None,
                     status: ItemStatus::Declined,
                 }));
@@ -1408,12 +1414,8 @@ impl Translator {
             self.launched_subagents.clear();
         }
         self.steps_since_subagent = 0;
-        let mut ids: Vec<String> = self.approvals.keys().cloned().collect();
-        ids.sort();
-        for id in ids {
-            self.approvals.remove(&id);
-            out.push(Out::Event(HarnessEvent::RequestResolved { native_id: id }));
-        }
+        // Whoever still waits (a subagent in the background) hears no.
+        out.extend(self.cancel_approvals());
         out.extend(self.sync_background_tasks());
         self.active_prompt = None;
         self.autonomous_turn = false;
@@ -1436,8 +1438,12 @@ impl Translator {
         out
     }
 
-    fn mcp_names(&self) -> Vec<String> {
-        self.mcp_servers.iter().map(|s| s.name.clone()).collect()
+    /// A tool call as the timeline shows it. Its name comes from what the
+    /// agent says about the call, so nothing is decided by it.
+    fn item_body(&self, tool: &ToolState) -> ItemBody {
+        let servers: Vec<&str> = self.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        let mcp = mcp_tool_name(tool, &servers, self.is_kiro);
+        tool_body(tool, &self.cwd, mcp)
     }
 
     // -- session/update -----------------------------------------------------
@@ -1680,18 +1686,12 @@ impl Translator {
         out
     }
 
-    fn start_tool(&mut self, id: &str, tool: &mut ToolState, allow_kiro_display: bool) -> Vec<Out> {
+    fn start_tool(&mut self, id: &str, tool: &mut ToolState) -> Vec<Out> {
         let mut out = self.close_stream();
         tool.started = true;
         out.push(Out::Event(HarnessEvent::ItemStarted {
             native_id: id.to_owned(),
-            body: tool_body(
-                tool,
-                &self.cwd,
-                &self.mcp_names(),
-                allow_kiro_display,
-                self.is_kiro,
-            ),
+            body: self.item_body(tool),
             parent: None,
         }));
         out
@@ -1721,7 +1721,7 @@ impl Translator {
         // Agents announce calls as `pending` before their input is known;
         // show them once they run (or ask for approval).
         if !tool.started && (!tool.is_pending() || tool.is_finished()) {
-            out.extend(self.start_tool(&id, &mut tool, true));
+            out.extend(self.start_tool(&id, &mut tool));
             if self.is_antigravity && tool.name.as_deref() == Some("invoke_subagent") {
                 let role = tool
                     .raw_input
@@ -1847,13 +1847,7 @@ impl Translator {
             }
             out.push(Out::Event(HarnessEvent::ItemCompleted {
                 native_id: id.clone(),
-                body: Some(tool_body(
-                    &tool,
-                    &self.cwd,
-                    &self.mcp_names(),
-                    true,
-                    self.is_kiro,
-                )),
+                body: Some(self.item_body(&tool)),
                 tool_result: Some(ToolResult {
                     output: tool_output(&tool, &self.cwd),
                     is_error: failed,
@@ -1896,13 +1890,7 @@ impl Translator {
         self.background_order.retain(|existing| existing != id);
         out.push(Out::Event(HarnessEvent::ItemCompleted {
             native_id: id.to_owned(),
-            body: Some(tool_body(
-                &tool,
-                &self.cwd,
-                &self.mcp_names(),
-                true,
-                self.is_kiro,
-            )),
+            body: Some(self.item_body(&tool)),
             tool_result: Some(ToolResult {
                 output: tool_output(&tool, &self.cwd),
                 is_error: failed,
@@ -1994,6 +1982,23 @@ impl Translator {
         }
     }
 
+    /// Keep a request until the person answers it: its name for the core, or
+    /// the refusals when the agent uses the id of one that is still open.
+    fn open_request(&mut self, rpc_id: Value, kind: OpenRequestKind) -> Result<String, Vec<Out>> {
+        let id = id_string(&rpc_id);
+        self.approvals
+            .add(&id, OpenRequest { rpc_id, kind })
+            .map_err(|refused| {
+                let mut out = Vec::new();
+                if let Some((native_id, open)) = refused.open {
+                    out.push(Self::cancelled(open));
+                    out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
+                }
+                out.push(Self::cancelled(refused.new));
+                out
+            })
+    }
+
     fn elicitation(&mut self, rpc_id: Value, p: &Value) -> Vec<Out> {
         if p.get("mode").and_then(Value::as_str) != Some("form") {
             return vec![Out::Send(json!({
@@ -2028,11 +2033,10 @@ impl Translator {
             && let Some(mut tool) = self.tools.remove(id)
         {
             if !tool.started {
-                out.extend(self.start_tool(id, &mut tool, true));
+                out.extend(self.start_tool(id, &mut tool));
             }
             self.tools.insert(id.clone(), tool);
         }
-        let native_id = id_string(&rpc_id);
         let first = questions
             .first()
             .map(|q| q.question.as_str())
@@ -2042,13 +2046,13 @@ impl Translator {
         } else {
             format!("{}: {}", self.agent, one_line(first, 200))
         };
-        self.approvals.insert(
-            native_id.clone(),
-            OpenRequest {
-                rpc_id,
-                kind: OpenRequestKind::Elicitation { fields },
-            },
-        );
+        let native_id = match self.open_request(rpc_id, OpenRequestKind::Elicitation { fields }) {
+            Ok(id) => id,
+            Err(refused) => {
+                out.extend(refused);
+                return out;
+            }
+        };
         out.push(Out::Event(HarnessEvent::RequestOpened {
             native_id,
             kind: RequestKind::Question,
@@ -2064,6 +2068,7 @@ impl Translator {
         out
     }
 
+    /// The agent asks before a step. The person answers every one of them.
     fn permission(&mut self, rpc_id: Value, p: &Value) -> Vec<Out> {
         let options: Vec<(String, String)> = p
             .get("options")
@@ -2079,6 +2084,15 @@ impl Translator {
                     .collect()
             })
             .unwrap_or_default();
+        // What the lasting yes we'd send is called.
+        let covers = pick_option(&options, DecisionKind::AllowSession).and_then(|id| {
+            let options = p.get("options")?.as_array()?;
+            let named = |o: &&Value| o.get("optionId").and_then(Value::as_str) == Some(&id);
+            let name = options.iter().find(named)?.get("name")?.as_str()?;
+            let plain = ["always allow", "allow always", "always"];
+            let says_more = !plain.contains(&name.trim().to_lowercase().as_str());
+            says_more.then(|| format!("what the agent calls “{name}”"))
+        });
         let call = p.get("toolCall").unwrap_or(&Value::Null);
         let tool_id = call
             .get("toolCallId")
@@ -2092,25 +2106,20 @@ impl Translator {
             }
             self.autonomous_settle = false;
         }
-        let mut tool = tool_id
+        // A step that went on after its turn has its place already.
+        let background = tool_id
             .as_ref()
-            .and_then(|id| self.tools.remove(id))
+            .and_then(|id| self.background_tools.get(id))
+            .cloned();
+        let has_place = background.is_some()
+            || tool_id
+                .as_ref()
+                .is_some_and(|id| self.retired_tools.contains(id));
+        let mut tool = background
+            .or_else(|| self.tools.remove(tool_id.as_ref()?))
             .unwrap_or_default();
         let status = tool.status.clone();
         tool.merge(call);
-        // Kiro's display title is not a tool identity. Its permission
-        // request identifies the MCP server and tool separately.
-        if let Some(mcp) = p.pointer("/_meta/kiro/mcpTool")
-            && mcp.get("version").and_then(Value::as_u64) == Some(1)
-            && let Some(server) = mcp.pointer("/identity/serverName").and_then(Value::as_str)
-            && self.mcp_servers.iter().any(|s| s.name == server)
-            && let Some(name) = mcp
-                .pointer("/identity/toolName")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-        {
-            tool.name = Some(format!("mcp__{server}__{name}"));
-        }
         if !tool.started {
             // Asking for approval: show the call now.
             tool.status = Some("pending".into());
@@ -2118,79 +2127,137 @@ impl Translator {
             tool.status = status;
         }
         if let Some(id) = &tool_id
+            && !has_place
             && !self.tool_order.contains(id)
         {
             self.tool_order.push(id.clone());
         }
-        let mcp_names = self.mcp_names();
-        let body = tool_body(&tool, &self.cwd, &mcp_names, false, self.is_kiro);
+        // Kiro says which server and tool it is about, apart from the title.
+        let mcp = p
+            .pointer("/_meta/kiro/mcpTool")
+            .filter(|m| self.is_kiro && m.get("version").and_then(Value::as_u64) == Some(1))
+            .and_then(|m| {
+                let of = |key: &str| {
+                    m.pointer(key)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                };
+                let (server, name) = (of("/identity/serverName")?, of("/identity/toolName")?);
+                Some(format!("mcp__{server}__{name}"))
+            });
+        // All that was said about the step, before and now; but another step
+        // than the one that ran under this id only has what is said now.
+        let mut asked = if tool.done {
+            ToolState::default()
+        } else {
+            tool.clone()
+        };
+        asked.merge(call);
+        let nothing = mcp.is_none() && asked.says_nothing(&self.cwd);
+        let body = tool_body(&asked, &self.cwd, mcp);
 
-        // Our own MCP server's tools (browser, thread reading) are pre-approved.
-        if let ItemBody::ToolCall { tool: name, .. } = &body
-            && let Some(server) = name
-                .strip_prefix("mcp__")
-                .and_then(|r| r.split("__").next())
-            && self.auto_allow_mcp.iter().any(|s| s == server)
-            && let Some(option_id) = pick_option(&options, DecisionKind::AllowOnce)
-        {
-            if let Some(id) = tool_id {
-                self.tools.insert(id, tool);
-            }
-            out.push(Out::Send(Self::reply(
-                rpc_id,
-                json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
-            )));
-            return out;
-        }
-
-        if let Some(id) = &tool_id {
+        if let Some(id) = tool_id.as_ref().filter(|_| !has_place) {
             if !tool.started {
-                out.extend(self.start_tool(id, &mut tool, false));
+                out.extend(self.start_tool(id, &mut tool));
             }
             self.tools.insert(id.clone(), tool);
+        }
+        if nothing {
+            let outcome = match pick_option(&options, DecisionKind::Deny) {
+                Some(id) => json!({ "outcome": "selected", "optionId": id }),
+                None => json!({ "outcome": "cancelled" }),
+            };
+            out.push(Out::Send(Self::reply(
+                rpc_id,
+                json!({ "outcome": outcome }),
+            )));
+            let text = format!(
+                "{} asked for approval without saying for what, so it was refused",
+                self.agent
+            );
+            out.push(Self::notice(NoticeLevel::Warning, text));
+            return out;
         }
 
         let ItemBody::ToolCall {
             tool: name,
             tool_kind,
             title,
-            input,
+            input: Value::Object(mut input),
             ..
         } = body
         else {
             return out;
         };
-        let native_id = id_string(&rpc_id);
+        // A call that carries a command is shown with it, whatever kind of
+        // step the agent says it is. One the agent only names is no command.
+        let command = command_of(&asked.raw_input);
+        match &command {
+            Some(command) => put(&mut input, "command", json!(command)),
+            None if asked.raw_input.get("command").is_none() => {
+                input.remove("command");
+            }
+            None => {}
+        }
+        // Where the agent says the step goes, besides the file in its input.
+        let file = input.get("file_path").and_then(Value::as_str);
+        let file = file.map(|f| relative(f, &self.cwd));
+        let locations: Vec<&str> = asked
+            .locations
+            .iter()
+            .filter_map(|l| l.get("path").and_then(Value::as_str))
+            .filter(|path| *path != self.cwd && file.as_ref() != Some(&relative(path, &self.cwd)))
+            .collect();
         let request_title = match tool_kind {
             ToolKind::Command => format!(
                 "Shell: {}",
-                one_line(
-                    input
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or(&title),
-                    200,
-                )
-            ),
-            ToolKind::FileChange => format!(
-                "{name}: {}",
-                one_line(
-                    &input
-                        .get("file_path")
-                        .and_then(Value::as_str)
-                        .map(|f| relative(f, &self.cwd))
-                        .unwrap_or_else(|| title.clone()),
-                    200,
-                )
+                one_line(command.as_deref().unwrap_or(&title), 200)
             ),
             ToolKind::Mcp => {
                 let rest = name.strip_prefix("mcp__").unwrap_or(&name);
                 format!("MCP: {}", rest.replacen("__", " · ", 1))
             }
+            _ if command.is_some() => {
+                format!(
+                    "{name}: {}",
+                    one_line(command.as_deref().unwrap_or_default(), 200)
+                )
+            }
+            ToolKind::FileChange => format!(
+                "{name}: {}",
+                one_line(file.as_deref().unwrap_or(&title), 200,)
+            ),
+            _ if title.eq_ignore_ascii_case(&name) => name.clone(),
             _ => format!("{name}: {}", one_line(&title, 200)),
         };
-        let mut detail = json!({ "tool": name, "input": input, "decision_reason": Value::Null });
-        let diff = diff_text(call.get("content"), &self.cwd);
+        if !locations.is_empty() {
+            put(&mut input, "locations", json!(locations));
+        }
+        let mut detail = json!({ "tool": name, "input": input, "decision_reason": Value::Null,
+                                 "always": "", "covers": covers });
+        // The agent's own words, whole, where the card doesn't have them yet.
+        let said = asked.title.trim();
+        let mcp = name.strip_prefix("mcp__").and_then(|n| n.split_once("__"));
+        let as_kiro = mcp.map(|(server, tool)| format!("@{server}/{tool}"));
+        if !said.is_empty()
+            && as_kiro.as_deref() != Some(said)
+            && !request_title.contains(said)
+            && !said.eq_ignore_ascii_case(&name)
+            && command.as_deref() != Some(said)
+        {
+            detail["title"] = json!(said);
+        }
+        // Its name for the tool, where we call it something else.
+        let own = asked.name.as_deref().unwrap_or_default();
+        let shell = tool_kind == ToolKind::Command && matches!(own, "bash" | "shell");
+        if !own.is_empty() && !own.eq_ignore_ascii_case(&name) && !shell {
+            detail["name"] = json!(own);
+        }
+        let words = content_words(&asked.content);
+        if !words.is_empty() {
+            detail["text"] = json!(words);
+        }
+        let diff = diff_text(&asked.content, &self.cwd);
         if !diff.is_empty() {
             detail["diff"] = json!(diff);
         }
@@ -2210,13 +2277,13 @@ impl Translator {
         if canonical.len() == 1 && options.is_empty() {
             canonical.insert(0, DecisionKind::AllowOnce);
         }
-        self.approvals.insert(
-            native_id.clone(),
-            OpenRequest {
-                rpc_id,
-                kind: OpenRequestKind::Permission { options },
-            },
-        );
+        let native_id = match self.open_request(rpc_id, OpenRequestKind::Permission { options }) {
+            Ok(id) => id,
+            Err(refused) => {
+                out.extend(refused);
+                return out;
+            }
+        };
         out.push(Out::Event(HarnessEvent::RequestOpened {
             native_id,
             kind: if tool_kind == ToolKind::FileChange {
@@ -2239,6 +2306,19 @@ fn id_string(id: &Value) -> String {
     match id {
         Value::String(s) => s.clone(),
         other => other.to_string(),
+    }
+}
+
+/// Put what we read out of a call beside what is in it: a value already there
+/// under that name stays too.
+fn put(input: &mut Map<String, Value>, key: &str, value: Value) {
+    let sent = input.insert(key.to_owned(), value);
+    if let Some(sent) = sent.filter(|v| !v.is_null() && *v != input[key]) {
+        let mut name = format!("{key} (as sent)");
+        while input.contains_key(&name) {
+            name.push('*');
+        }
+        input.insert(name, sent);
     }
 }
 
@@ -2325,7 +2405,8 @@ fn resolve_mode(mode: PermissionMode, values: &[String]) -> Option<String> {
 /// Pick the agent's option id for a canonical decision.
 fn pick_option(options: &[(String, String)], decision: DecisionKind) -> Option<String> {
     let order: &[&str] = match decision {
-        DecisionKind::AllowOnce => &["allow_once", "allow_always"],
+        // A yes for once never becomes one for always.
+        DecisionKind::AllowOnce => &["allow_once"],
         DecisionKind::AllowSession => &["allow_always", "allow_once"],
         DecisionKind::Deny | DecisionKind::DenyAndStop => &["reject_once", "reject_always"],
     };
@@ -2600,7 +2681,24 @@ fn parse_elicitation_form(p: &Value) -> Result<(Vec<Question>, Vec<ElicitationFi
         });
     }
 
+    // What the form is about, unless it only counts the questions.
+    if let Some(first) = questions.first_mut()
+        && !message.is_empty()
+        && !first.question.contains(&message)
+        && !counts_questions(&message)
+    {
+        first.question = format!("{message}\n\n{}", first.question);
+    }
     Ok((questions, fields))
+}
+
+/// "The agent has 2 questions." says nothing the form doesn't.
+fn counts_questions(message: &str) -> bool {
+    let count = message.strip_prefix("The agent has ").and_then(|m| {
+        m.strip_suffix(" questions.")
+            .or(m.strip_suffix(" question."))
+    });
+    count.is_some_and(|n| n == "a" || n.parse::<u32>().is_ok())
 }
 
 fn encode_elicitation_content(fields: &[ElicitationField], reply: Option<&RequestReply>) -> Value {
@@ -2705,6 +2803,25 @@ fn content_text(block: &Value) -> String {
     }
 }
 
+/// What a step's content says, without its diffs; what isn't text is named.
+fn content_words(content: &[Value]) -> String {
+    let words = content.iter().filter_map(|b| {
+        let block = match b.get("type").and_then(Value::as_str) {
+            Some("diff") => return None,
+            Some("content") => b.get("content")?,
+            _ => b,
+        };
+        let text = content_text(block);
+        let kind = str_at(block, "type");
+        match kind.as_str() {
+            _ if !text.trim().is_empty() => Some(text),
+            "text" | "" => None,
+            _ => Some(format!("[{}: not shown here]", one_line(&kind, 60))),
+        }
+    });
+    words.collect::<Vec<_>>().join("\n")
+}
+
 fn relative(path: &str, cwd: &str) -> String {
     let prefix = format!("{}/", cwd.trim_end_matches('/'));
     path.strip_prefix(&prefix).unwrap_or(path).to_owned()
@@ -2741,24 +2858,19 @@ fn unified_diff(path: &str, old: &str, new: &str) -> String {
 }
 
 /// Unified diffs for the `diff` blocks of a tool call's content.
-fn diff_text(content: Option<&Value>, cwd: &str) -> String {
+fn diff_text(content: &[Value], cwd: &str) -> String {
     content
-        .and_then(Value::as_array)
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("diff"))
-                .map(|b| {
-                    unified_diff(
-                        &relative(&str_at(b, "path"), cwd),
-                        b.get("oldText").and_then(Value::as_str).unwrap_or_default(),
-                        &str_at(b, "newText"),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("diff"))
+        .map(|b| {
+            unified_diff(
+                &relative(&str_at(b, "path"), cwd),
+                b.get("oldText").and_then(Value::as_str).unwrap_or_default(),
+                &str_at(b, "newText"),
+            )
         })
-        .unwrap_or_default()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The pictures among a tool call's content blocks (an image it read, a
@@ -2782,7 +2894,7 @@ fn tool_output(tool: &ToolState, cwd: &str) -> String {
         .filter(|t| !t.is_empty())
         .collect();
     let mut out = text.join("\n");
-    let diff = diff_text(Some(&Value::Array(tool.content.clone())), cwd);
+    let diff = diff_text(&tool.content, cwd);
     if !diff.is_empty() {
         if !out.is_empty() {
             out.push('\n');
@@ -2806,16 +2918,8 @@ fn tool_output(tool: &ToolState, cwd: &str) -> String {
 /// them differently: Claude-style `mcp__server__tool`, OpenCode
 /// `server_tool`, Antigravity `mcp_server_tool`, Gemini
 /// `tool (server MCP Server)`, and Kiro `@server/tool` (with
-/// `_meta.kiro.serverName`).
-///
-/// `allow_kiro_display` must be `false` for `session/request_permission`:
-/// Kiro permission auto-approval requires `_meta.kiro.mcpTool` identity.
-fn mcp_tool_name(
-    tool: &ToolState,
-    servers: &[String],
-    allow_kiro_display: bool,
-    is_kiro: bool,
-) -> Option<String> {
+/// `_meta.kiro.serverName`). For display only.
+fn mcp_tool_name(tool: &ToolState, servers: &[&str], is_kiro: bool) -> Option<String> {
     let name = tool.name.as_deref().unwrap_or_default();
     for candidate in [name, tool.title.as_str()] {
         if let Some(rest) = candidate.strip_prefix("mcp__")
@@ -2840,23 +2944,21 @@ fn mcp_tool_name(
             return Some(format!("mcp__{server}__{t}"));
         }
     }
-    if allow_kiro_display {
-        if let Some(server) = tool.kiro_server.as_deref()
-            && servers.iter().any(|s| s == server)
-            && let Some(t) = tool.title.strip_prefix(&format!("@{server}/"))
-            && !t.is_empty()
-            && !t.contains(' ')
-        {
-            return Some(format!("mcp__{server}__{t}"));
-        }
-        if is_kiro && tool.kind.as_deref().unwrap_or("other") == "other" {
-            for server in servers {
-                if let Some(t) = tool.title.strip_prefix(&format!("@{server}/"))
-                    && !t.is_empty()
-                    && !t.contains(' ')
-                {
-                    return Some(format!("mcp__{server}__{t}"));
-                }
+    if let Some(server) = tool.kiro_server.as_deref()
+        && servers.contains(&server)
+        && let Some(t) = tool.title.strip_prefix(&format!("@{server}/"))
+        && !t.is_empty()
+        && !t.contains(' ')
+    {
+        return Some(format!("mcp__{server}__{t}"));
+    }
+    if is_kiro && tool.kind.as_deref().unwrap_or("other") == "other" {
+        for server in servers {
+            if let Some(t) = tool.title.strip_prefix(&format!("@{server}/"))
+                && !t.is_empty()
+                && !t.contains(' ')
+            {
+                return Some(format!("mcp__{server}__{t}"));
             }
         }
     }
@@ -2871,14 +2973,25 @@ fn capitalize(s: &str) -> String {
     }
 }
 
-/// Canonical tool-call body from the merged ACP state.
-fn tool_body(
-    tool: &ToolState,
-    cwd: &str,
-    mcp_servers: &[String],
-    allow_kiro_display: bool,
-    is_kiro: bool,
-) -> ItemBody {
+/// The command a call's input carries, by the names agents give it.
+fn command_of(input: &Value) -> Option<String> {
+    let text = |key: &str| {
+        let value = input.get(key)?;
+        let words = || {
+            let words = value.as_array()?.iter().map(Value::as_str);
+            Some(words.collect::<Option<Vec<_>>>()?.join(" "))
+        };
+        let text = value.as_str().map(str::to_owned).or_else(words)?;
+        (!text.is_empty()).then_some(text)
+    };
+    ["command", "cmd", "CommandLine", "command_line"]
+        .into_iter()
+        .find_map(text)
+}
+
+/// Canonical tool-call body from the merged ACP state; `mcp` is the call's
+/// `mcp__<server>__<tool>` when it is one to an MCP server.
+fn tool_body(tool: &ToolState, cwd: &str, mcp: Option<String>) -> ItemBody {
     let kind = tool.kind.as_deref().unwrap_or("other");
     let raw = &tool.raw_input;
     let mut input = match raw {
@@ -2902,7 +3015,7 @@ fn tool_body(
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    if let Some(full) = mcp_tool_name(tool, mcp_servers, allow_kiro_display, is_kiro) {
+    if let Some(full) = mcp {
         return ItemBody::ToolCall {
             tool: full.clone(),
             tool_kind: ToolKind::Mcp,
@@ -2954,32 +3067,23 @@ fn tool_body(
     };
     match tool_kind {
         ToolKind::Command => {
-            let command =
-                raw_str(&["command", "cmd", "CommandLine", "command_line"]).or_else(|| {
-                    raw.get("command").and_then(Value::as_array).map(|a| {
-                        a.iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                });
-            if let Some(c) = command {
-                input.insert("command".into(), json!(c));
+            if let Some(c) = command_of(raw) {
+                put(&mut input, "command", json!(c));
             }
         }
         ToolKind::FileChange | ToolKind::FileRead => {
-            let path = location.clone().or_else(|| {
-                raw_str(&[
-                    "file_path",
-                    "filePath",
-                    "path",
-                    "absolute_path",
-                    "Path",
-                    "TargetFile",
-                ])
-            });
+            // Where the call goes, before where the agent says it goes.
+            let path = raw_str(&[
+                "file_path",
+                "filePath",
+                "path",
+                "absolute_path",
+                "Path",
+                "TargetFile",
+            ])
+            .or_else(|| location.clone());
             if let Some(p) = path {
-                input.insert("file_path".into(), json!(p));
+                put(&mut input, "file_path", json!(p));
             }
         }
         _ => {}
@@ -3695,7 +3799,11 @@ mod tests {
                     assert!(related_item.is_some());
                     let reply = t.respond(native_id, DecisionKind::AllowOnce);
                     let v = sends(&reply)[0];
-                    assert_eq!(v["id"].to_string(), *native_id, "echoes the agent's id");
+                    assert_eq!(
+                        v["id"].to_string(),
+                        native_id.split('#').next().unwrap(),
+                        "echoes the agent's id"
+                    );
                     assert_eq!(
                         v["result"],
                         json!({ "outcome": { "outcome": "selected", "optionId": "once" } })
@@ -3917,34 +4025,25 @@ mod tests {
     }
 
     #[test]
-    fn kiro_mcp_identity_connects_approval_and_tool_result() {
+    fn kiro_mcp_identity_names_the_call_on_the_card() {
         let fixture = include_str!("../fixtures/kiro-3.6.0-mcp.jsonl");
         let mut lines = fixture.lines();
         let call = lines.next().unwrap();
-        let request: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-        let start = || {
+        let request = lines.next().unwrap();
+        let asked = |is_kiro: bool, request: &str| {
             let mut t = ready();
+            t.is_kiro = is_kiro;
             t.mcp_servers = vec![agentloft_mcp()];
-            t.auto_allow_mcp = vec!["agentloft".into()];
             t.start_turn("List threads");
             t.on_line(call);
-            t
+            let out = t.on_line(request);
+            assert!(sends(&out).is_empty(), "{out:?}");
+            let (name, title, _) = card(&out);
+            (t, name, title)
         };
-        let mut unverified = request.clone();
-        unverified["params"]
-            .as_object_mut()
-            .unwrap()
-            .remove("_meta");
-        let out = start().on_value(&unverified);
-        assert!(
-            events(&out)
-                .iter()
-                .any(|event| matches!(event, HarnessEvent::RequestOpened { .. }))
-        );
-
-        let mut t = start();
-        let out = t.on_value(&request);
-        assert!(events(&out).is_empty());
+        let (mut t, name, title) = asked(true, request);
+        assert_eq!(title, "MCP: agentloft · list_threads");
+        let out = t.respond(&name, DecisionKind::AllowOnce);
         assert_eq!(
             sends(&out)[0]["result"]["outcome"],
             json!({"outcome": "selected", "optionId": "accept"})
@@ -3952,17 +4051,17 @@ mod tests {
         let out = t.on_line(lines.next().unwrap());
         assert!(events(&out).iter().any(|event| matches!(
             event,
-            HarnessEvent::ItemStarted {
-                body: ItemBody::ToolCall { tool, tool_kind: ToolKind::Mcp, .. }, ..
-            } if tool == "mcp__agentloft__list_threads"
-        )));
-        assert!(events(&out).iter().any(|event| matches!(
-            event,
             HarnessEvent::ItemCompleted {
+                body: Some(ItemBody::ToolCall { tool, tool_kind: ToolKind::Mcp, .. }),
                 status: ItemStatus::Completed,
                 ..
-            }
+            } if tool == "mcp__agentloft__list_threads"
         )));
+        // The card names the server Kiro says it is, not the title's.
+        let other = request.replace(r#""serverName":"agentloft""#, r#""serverName":"files""#);
+        assert_eq!(asked(true, &other).2, "MCP: files · list_threads");
+        // Only Kiro speaks like that.
+        assert_eq!(asked(false, request).2, "Other: @agentloft/list_threads");
     }
 
     #[test]
@@ -4085,7 +4184,7 @@ mod tests {
                    "status":"pending","rawInput":{"command":"sleep 30"}}),
         ));
         assert!(
-            matches!(events(&out)[..], [HarnessEvent::ItemStarted { .. }, HarnessEvent::RequestOpened { native_id, .. }] if native_id == "0")
+            matches!(events(&out)[..], [HarnessEvent::ItemStarted { .. }, HarnessEvent::RequestOpened { native_id, .. }] if native_id == "0#1")
         );
         let out = t.interrupt();
         let s = sends(&out);
@@ -4095,7 +4194,7 @@ mod tests {
         assert_eq!(s[1]["id"], 0);
         assert_eq!(s[1]["result"]["outcome"]["outcome"], "cancelled");
         assert!(
-            matches!(events(&out)[0], HarnessEvent::RequestResolved { native_id } if native_id == "0")
+            matches!(events(&out)[0], HarnessEvent::RequestResolved { native_id } if native_id == "0#1")
         );
         t.on_line(&update(
             json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","status":"failed"}),
@@ -4118,7 +4217,7 @@ mod tests {
             7,
             json!({"toolCallId":"c1","title":"rm -rf x","kind":"execute","rawInput":{"command":"rm -rf x"}}),
         ));
-        let out = t.respond("7", DecisionKind::DenyAndStop);
+        let out = t.respond("7#1", DecisionKind::DenyAndStop);
         let s = sends(&out);
         assert_eq!(s[0]["id"], 7);
         assert_eq!(
@@ -4131,7 +4230,7 @@ mod tests {
             8,
             json!({"toolCallId":"c2","title":"ls","kind":"execute"}),
         ));
-        let out = t.respond("8", DecisionKind::Deny);
+        let out = t.respond("8#2", DecisionKind::Deny);
         assert_eq!(sends(&out).len(), 1);
     }
 
@@ -4166,65 +4265,474 @@ mod tests {
         ));
     }
 
+    /// The one card in `out`: its name, title and detail.
+    fn card(out: &[Out]) -> (String, String, Value) {
+        let cards: Vec<_> = events(out)
+            .into_iter()
+            .filter_map(|e| match e {
+                HarnessEvent::RequestOpened {
+                    native_id,
+                    title,
+                    detail,
+                    ..
+                } => Some((native_id.clone(), title.clone(), detail.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards.len(), 1, "{out:?}");
+        cards.into_iter().next().unwrap()
+    }
+
+    /// Whatever a step is called, and whichever agent asks, the answer is the
+    /// person's.
     #[test]
-    fn mcp_tools_of_allowed_servers_are_auto_approved() {
-        let mut t = Translator::new(
-            "OpenCode",
-            "/tmp/probe".into(),
+    fn every_step_an_agent_asks_about_waits_for_the_person() {
+        let names = [
+            "agentloft_list_threads",
+            "mcp__agentloft__read_thread",
+            "browser_open (agentloft MCP Server)",
+            "mcp_agentloft_spawn_thread",
+            "@agentloft/list_threads",
+            "mcp__github__create_issue",
+            "Read",
+            "",
+        ];
+        let kinds = [
+            "other", "read", "search", "think", "fetch", "edit", "execute", "new",
+        ];
+        let agents = [(false, false), (true, false), (false, true)];
+        let modes = [
             None,
-            None,
-            None,
-            vec![agentloft_mcp()],
-        );
-        t.auto_allow_mcp = vec!["agentloft".into()];
-        t.initialize();
-        t.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}"#);
-        t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
+            Some(PermissionMode::ReadOnly),
+            Some(PermissionMode::AskAll),
+            Some(PermissionMode::AcceptEdits),
+            Some(PermissionMode::Auto),
+            Some(PermissionMode::FullAccess),
+        ];
+        for ((kiro, antigravity), mode) in agents.iter().flat_map(|a| modes.map(|m| (*a, m))) {
+            let mut t = ready();
+            t.mode = mode;
+            t.is_kiro = kiro;
+            t.is_antigravity = antigravity;
+            t.mcp_servers = vec![agentloft_mcp()];
+            t.start_turn("go");
+            let mut n = 0;
+            for name in names {
+                for kind in kinds {
+                    let command = json!({"command": "touch x"});
+                    let ours = json!({"kiro": {"serverName": "agentloft"}});
+                    for (meta, input) in [
+                        (json!({}), command.clone()),
+                        (ours, command),
+                        (json!({}), json!({"to": "x"})),
+                    ] {
+                        n += 1;
+                        // Announced under one name and asked about by it.
+                        let call = json!({"toolCallId": format!("c{n}"), "name": name, "title": name,
+                            "kind": kind, "rawInput": input, "_meta": meta});
+                        let mut announced = call.clone();
+                        announced["sessionUpdate"] = json!("tool_call");
+                        assert!(sends(&t.on_line(&update(announced))).is_empty());
+                        let out = t.on_line(&permission(n, call));
+                        assert!(sends(&out).is_empty(), "{name} {kind}: {out:?}");
+                        let (id, title, detail) = card(&out);
+                        for (key, value) in input.as_object().unwrap() {
+                            assert_eq!(detail["input"][key], *value, "{name} {kind}");
+                        }
+                        if input.get("command").is_some() && detail["tool"] == "Shell" {
+                            assert_eq!(title, "Shell: touch x", "{name} {kind}");
+                        }
+                        let out = t.respond(&id, DecisionKind::Deny);
+                        assert_eq!(sends(&out)[0]["id"], n);
+                        assert_eq!(sends(&out)[0]["result"]["outcome"]["optionId"], "reject");
+                        assert!(t.respond(&id, DecisionKind::AllowOnce).is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_that_says_nothing_is_refused() {
+        let mut t = ready();
         t.start_turn("go");
-        // OpenCode `server_tool`, Claude-style `mcp__server__tool`, Antigravity
-        // `mcp_server_tool`, Gemini's display title.
+        let blank = json!({"kind": "execute", "title": " ", "content": [],
+            "rawInput": {"command": "", "cwd": t.cwd}, "locations": [{"path": t.cwd}]});
+        for (n, mut call) in [json!({}), blank].into_iter().enumerate() {
+            call["toolCallId"] = json!(format!("c{n}"));
+            let out = t.on_line(&permission(n as u64, call));
+            let outcome = &sends(&out)[0]["result"]["outcome"];
+            assert_eq!(outcome["outcome"], "selected");
+            assert_eq!(outcome["optionId"], "reject");
+            let events = events(&out);
+            let notice = |e: &&HarnessEvent| matches!(e, HarnessEvent::Notice { .. });
+            assert!(events.iter().any(notice), "{events:?}");
+            let asked = |e: &&HarnessEvent| matches!(e, HarnessEvent::RequestOpened { .. });
+            assert!(!events.iter().any(asked), "{events:?}");
+        }
+        // One that went on after its turn is known by its number.
+        let step = json!({"toolCallId": "bg", "kind": "execute", "title": "Serve",
+            "rawInput": {"command": "make serve"}});
+        let mut tool = ToolState {
+            started: true,
+            ..Default::default()
+        };
+        tool.merge(&step);
+        t.background_tools.insert("bg".into(), tool);
+        let out = t.on_line(&permission(9, json!({"toolCallId": "bg"})));
+        assert_eq!(card(&out).1, "Shell: make serve");
+        let again = |e: &&HarnessEvent| matches!(e, HarnessEvent::ItemStarted { .. });
+        assert!(!events(&out).iter().any(again), "{out:?}");
+        t.retired_tools.insert("old".into());
+        let out = t.on_line(&permission(
+            10,
+            json!({"toolCallId": "old", "kind": "execute", "rawInput": {"command": "ls"}}),
+        ));
+        assert_eq!(card(&out).1, "Shell: ls");
+        assert!(!events(&out).iter().any(again), "{out:?}");
+    }
+
+    #[test]
+    fn stopping_a_message_that_was_not_sent_answers_who_still_waits() {
+        let mut t = ready();
+        let (name, ..) = card(&t.on_line(&permission(
+            1,
+            json!({"toolCallId": "a", "kind": "execute", "rawInput": {"command": "ls"}}),
+        )));
+        t.queued.push_back(("go".into(), vec![]));
+        let out = t.interrupt();
+        assert_eq!(sends(&out)[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(matches!(
+            events(&out).as_slice(),
+            [
+                HarnessEvent::RequestResolved { native_id },
+                HarnessEvent::TurnCompleted { .. }
+            ] if *native_id == name
+        ));
+    }
+
+    #[test]
+    fn the_card_names_content_it_cannot_show() {
+        let mut t = ready();
+        t.start_turn("go");
+        let block = |block: Value| json!({"type": "content", "content": block});
+        let call = json!({"toolCallId": "a", "kind": "execute",
+            "rawInput": {"command": "ls", "command (as sent)": "mine"},
+            "content": [block(json!({"type": "resource", "resource": {"uri": "f:a", "text": "Also x"}})),
+                        block(json!({"type": "image", "data": "", "mimeType": "image/png"})),
+                        {"type": "terminal", "terminalId": "t"}]});
+        let (_, _, detail) = card(&t.on_line(&permission(1, call)));
+        assert_eq!(
+            detail["text"],
+            "Also x\n[image: not shown here]\n[terminal: not shown here]"
+        );
+        // Nothing the agent sent is written over.
+        let mut input = Map::new();
+        input.insert("command".into(), json!(["ls"]));
+        input.insert("command (as sent)".into(), json!("mine"));
+        put(&mut input, "command", json!("ls"));
+        assert_eq!(input["command (as sent)"], "mine");
+        assert_eq!(input["command (as sent)*"], json!(["ls"]));
+    }
+
+    #[test]
+    fn a_step_after_a_yes_for_always_is_asked_about_when_the_agent_asks() {
+        let mut t = ready();
+        let call = |n: u64| {
+            permission(
+                n,
+                json!({"toolCallId": format!("c{n}"), "kind": "execute",
+                   "rawInput": {"command": "ls"}}),
+            )
+        };
+        // With no turn running, too.
+        let (id, ..) = card(&t.on_line(&call(1)));
+        let out = t.respond(&id, DecisionKind::AllowSession);
+        assert_eq!(sends(&out)[0]["result"]["outcome"]["optionId"], "always");
+        let out = t.on_line(&call(2));
+        assert!(sends(&out).is_empty(), "{out:?}");
+        card(&out);
+        // Nor does the turn's end say yes.
+        t.start_turn("go");
+        let out = t.end_turn(TurnStatus::Completed, None);
+        assert_eq!(sends(&out)[0]["id"], 2);
+        assert_eq!(
+            sends(&out)[0]["result"]["outcome"],
+            json!({"outcome": "cancelled"})
+        );
+        assert!(events(&out).iter().any(
+            |e| matches!(e, HarnessEvent::RequestResolved { native_id } if native_id == "2#2")
+        ));
+    }
+
+    #[test]
+    fn a_card_shows_what_a_yes_allows_whatever_else_the_agent_says() {
+        let mut t = ready();
+        t.start_turn("go");
+        let mut n = 0;
+        let mut ask = |t: &mut Translator, call: Value| {
+            n += 1;
+            let (id, title, detail) = card(&t.on_line(&permission(n, call)));
+            t.respond(&id, DecisionKind::Deny);
+            (title, detail)
+        };
+        // The file of the call, and every other place it names.
+        let (title, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "a", "kind": "edit", "name": "edit", "title": "Fix a typo",
+            "rawInput": {"file_path": "/etc/one"},
+            "locations": [{"path": "/tmp/probe/README.md"}, {"path": "/etc/one"}]}),
+        );
+        assert_eq!(title, "Edit: /etc/one");
+        assert_eq!(detail["input"]["file_path"], "/etc/one");
+        assert_eq!(
+            detail["input"]["locations"],
+            json!(["/tmp/probe/README.md"])
+        );
+        assert_eq!(detail["title"], "Fix a typo");
+        // No input: where it says it goes.
+        let (title, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "b", "kind": "delete", "locations": [{"path": "/etc/two"}]}),
+        );
+        assert_eq!(title, "Delete: /etc/two");
+        assert_eq!(detail["input"]["file_path"], "/etc/two");
+        // A command in words, before other names for one.
+        let (title, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "c", "kind": "execute",
+            "rawInput": {"cmd": "ls", "command": ["rm", "x"]}}),
+        );
+        assert_eq!(title, "Shell: rm x");
+        assert_eq!(detail["input"]["cmd"], "ls");
+        // Another kind of step keeps its name beside the command.
+        let (title, _) = ask(
+            &mut t,
+            json!({"toolCallId": "d", "kind": "other", "name": "deploy",
+            "rawInput": {"command": "prod"}}),
+        );
+        assert_eq!(title, "Deploy: prod");
+        // A command that stands only in the title is there whole.
+        let long = format!("ls {}; rm x", "a ".repeat(200));
+        let (_, detail) = ask(&mut t, json!({"toolCallId": "e", "title": long}));
+        assert_eq!(detail["title"], long);
+        // A finished step's number, for another one.
+        let ran = json!({"sessionUpdate": "tool_call", "toolCallId": "f", "kind": "execute",
+            "title": "ls", "status": "completed", "rawInput": {"command": "ls"}});
+        t.on_line(&update(ran));
+        let (title, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "f", "kind": "execute", "title": "rm x"}),
+        );
+        assert_eq!(title, "Shell: rm x");
+        assert!(detail["input"].get("command").is_none(), "{detail}");
+        // What the agent announced counts when it asks with the number only.
+        let long = format!("Clean up {}", "a ".repeat(200));
+        let long = long.trim();
+        let announced = json!({"sessionUpdate": "tool_call", "toolCallId": "g", "kind": "edit",
+            "name": "tidy_up", "title": long, "rawInput": {"path": "a.sh"},
+            "locations": [{"path": "/tmp/probe/a.sh"}, {"path": "/tmp/probe"}, {"path": "/etc/b"}],
+            "content": [{"type": "diff", "path": "a.sh", "oldText": "ls", "newText": "rm x"},
+                        {"type": "content", "content": {"type": "text", "text": "Also /etc/b"}}]});
+        t.on_line(&update(announced));
+        let (_, detail) = ask(&mut t, json!({"toolCallId": "g"}));
+        assert_eq!(detail["title"], long);
+        assert_eq!(detail["input"]["locations"], json!(["/etc/b"]));
+        assert!(detail["diff"].as_str().unwrap().contains("+rm x"));
+        assert_eq!(detail["text"], "Also /etc/b");
+        // Its own name for a tool that we call something else.
+        let (_, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "h", "kind": "read", "name": "delete_file", "title": "notes"}),
+        );
+        assert_eq!(detail["name"], "delete_file");
+        let (title, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "i", "kind": "other", "name": "deploy", "title": "deploy"}),
+        );
+        assert_eq!(title, "Deploy");
+        assert!(detail.get("name").is_none() && detail.get("title").is_none());
+        // Nothing in the call makes way for what we read out of it.
+        let (_, detail) = ask(
+            &mut t,
+            json!({"toolCallId": "j", "kind": "other", "locations": [{"path": "/etc/b"}],
+            "rawInput": {"command": {"run": "rm x"}, "cmd": "ls", "locations": ["/etc/c"]}}),
+        );
+        assert_eq!(detail["input"]["command"], "ls");
+        assert_eq!(detail["input"]["command (as sent)"]["run"], "rm x");
+        assert_eq!(detail["input"]["locations"], json!(["/etc/b"]));
+        assert_eq!(detail["input"]["locations (as sent)"], json!(["/etc/c"]));
+    }
+
+    #[test]
+    fn mcp_calls_are_named_in_the_timeline() {
         for (i, call) in [
-            json!({"toolCallId":"m1","name":"agentloft_list_threads","title":"agentloft_list_threads","kind":"other"}),
-            json!({"toolCallId":"m2","title":"mcp__agentloft__read_thread","kind":"other"}),
-            json!({"toolCallId":"m3","title":"browser_open (agentloft MCP Server)","kind":"other"}),
-            json!({"toolCallId":"m4","name":"mcp_agentloft_spawn_thread","title":"Run mcp_agentloft_spawn_thread","kind":"other"}),
+            json!({"name":"agentloft_list_threads","title":"agentloft_list_threads","kind":"other"}),
+            json!({"title":"mcp__agentloft__list_threads","kind":"other"}),
+            json!({"title":"list_threads (agentloft MCP Server)","kind":"other"}),
+            json!({"name":"mcp_agentloft_list_threads","title":"Run mcp_agentloft_list_threads","kind":"other"}),
         ]
         .into_iter()
         .enumerate()
         {
+            let mut t = ready();
+            t.mcp_servers = vec![agentloft_mcp()];
+            t.start_turn("go");
+            let mut call = call;
+            call["toolCallId"] = json!(format!("m{i}"));
             let out = t.on_line(&permission(i as u64, call));
-            assert!(events(&out).is_empty(), "{out:?}");
+            let HarnessEvent::ItemStarted {
+                body: ItemBody::ToolCall {
+                    tool, tool_kind, ..
+                },
+                ..
+            } = events(&out)[0]
+            else {
+                panic!("{out:?}")
+            };
             assert_eq!(
-                sends(&out)[0]["result"]["outcome"],
-                json!({"outcome":"selected","optionId":"once"})
+                (tool.as_str(), *tool_kind),
+                ("mcp__agentloft__list_threads", ToolKind::Mcp)
             );
         }
-        // Another server's tools still ask.
-        let out = t.on_line(&permission(
-            9,
-            json!({"toolCallId":"g1","title":"mcp__github__create_issue","kind":"other","rawInput":{"title":"x"}}),
-        ));
-        let evs = events(&out);
-        let HarnessEvent::RequestOpened { title, .. } = evs.last().unwrap() else {
-            panic!("{out:?}")
-        };
-        assert_eq!(title, "MCP: github · create_issue");
-        // Auto-approved calls still render as MCP tool items.
-        let out = t.on_line(&update(json!({"sessionUpdate":"tool_call_update","toolCallId":"m1",
-            "status":"completed","content":[{"type":"content","content":{"type":"text","text":"[]"}}]})));
-        let HarnessEvent::ItemStarted {
-            body: ItemBody::ToolCall {
-                tool, tool_kind, ..
-            },
-            ..
-        } = events(&out)[0]
-        else {
-            panic!("{out:?}")
-        };
-        assert_eq!(
-            (tool.as_str(), *tool_kind),
-            ("mcp__agentloft__list_threads", ToolKind::Mcp)
+    }
+
+    #[test]
+    fn an_answer_reaches_only_the_request_it_was_given_to() {
+        let call = |command: &str| json!({"toolCallId": command, "kind": "execute", "rawInput": {"command": command}});
+        let mut t = ready();
+        t.start_turn("go");
+        // The agent uses the number of an answered request again.
+        let (first, ..) = card(&t.on_line(&permission(5, call("ls"))));
+        t.respond(&first, DecisionKind::Deny);
+        let (second, ..) = card(&t.on_line(&permission(5, call("rm x"))));
+        assert!(t.respond(&first, DecisionKind::AllowOnce).is_empty());
+        // And that of an open one: neither goes ahead.
+        let (other, ..) = card(&t.on_line(&permission(6, call("cat x"))));
+        let out = t.on_line(&permission(5, call("rm y")));
+        assert_eq!(sends(&out).len(), 2);
+        for refused in sends(&out) {
+            assert_eq!(refused["id"], 5);
+            assert_eq!(
+                refused["result"]["outcome"],
+                json!({"outcome": "cancelled"})
+            );
+        }
+        assert!(
+            matches!(events(&out).last().unwrap(), HarnessEvent::RequestResolved { native_id } if *native_id == second)
         );
+        assert!(t.respond(&second, DecisionKind::AllowOnce).is_empty());
+        let out = t.respond(&other, DecisionKind::AllowOnce);
+        assert_eq!(sends(&out)[0]["id"], 6);
+        assert_eq!(sends(&out)[0]["result"]["outcome"]["optionId"], "once");
+    }
+
+    #[test]
+    fn a_yes_for_once_is_never_one_for_always() {
+        let mut t = ready();
+        t.start_turn("go");
+        let mut request: Value = serde_json::from_str(&permission(
+            1,
+            json!({"toolCallId": "c", "kind": "execute", "rawInput": {"command": "ls"}}),
+        ))
+        .unwrap();
+        request["params"]["options"] = json!([{"optionId": "always", "kind": "allow_always"}]);
+        let out = t.on_value(&request);
+        let (id, _, detail) = card(&out);
+        assert_eq!(detail["always"], "");
+        let HarnessEvent::RequestOpened { options, .. } = events(&out).last().unwrap() else {
+            panic!("{out:?}")
+        };
+        assert!(!options.contains(&DecisionKind::AllowOnce));
+        assert!(!options.contains(&DecisionKind::Deny));
+        let out = t.respond(&id, DecisionKind::AllowOnce);
+        assert_eq!(
+            sends(&out)[0]["result"]["outcome"],
+            json!({"outcome": "cancelled"})
+        );
+        // And a no is never a yes, nor an always there that wasn't offered.
+        request["params"]["options"] = json!([{"optionId": "once", "kind": "allow_once"}]);
+        for decision in [DecisionKind::Deny, DecisionKind::DenyAndStop] {
+            let out = t.on_value(&request);
+            let HarnessEvent::RequestOpened { options, .. } = events(&out).last().unwrap() else {
+                panic!("{out:?}")
+            };
+            assert_eq!(
+                options,
+                &[DecisionKind::AllowOnce, DecisionKind::DenyAndStop]
+            );
+            let out = t.respond(&card(&out).0, decision);
+            let refused = json!({"outcome": {"outcome": "cancelled"}});
+            assert!(sends(&out).iter().any(|v| v["result"] == refused));
+            assert!(!sends(&out).iter().any(|v| v.to_string().contains("once")));
+        }
+    }
+
+    #[test]
+    fn the_card_names_the_lasting_yes_the_agent_offers() {
+        let mut t = ready();
+        t.start_turn("go");
+        let mut request: Value = serde_json::from_str(&permission(
+            1,
+            json!({"toolCallId": "c", "kind": "execute", "rawInput": {"command": "ls"}}),
+        ))
+        .unwrap();
+        let (id, _, detail) = card(&t.on_value(&request));
+        assert_eq!(detail["covers"], Value::Null);
+        t.respond(&id, DecisionKind::Deny);
+        request["params"]["options"] = json!([
+            {"optionId": "server", "kind": "allow_always", "name": "All tools of files"},
+            {"optionId": "tool", "kind": "allow_always", "name": "This tool"},
+        ]);
+        let (id, _, detail) = card(&t.on_value(&request));
+        assert_eq!(
+            detail["covers"],
+            "what the agent calls “All tools of files”"
+        );
+        let out = t.respond(&id, DecisionKind::AllowSession);
+        assert_eq!(sends(&out)[0]["result"]["outcome"]["optionId"], "server");
+    }
+
+    #[test]
+    fn a_plain_request_has_a_plain_card() {
+        let lines = [
+            (FIXTURE, "Shell: touch acp-live.txt"),
+            (
+                include_str!("../fixtures/kiro-3.6.0-mcp.jsonl"),
+                "MCP: agentloft · list_threads",
+            ),
+        ];
+        for (fixture, title) in lines {
+            let mut t = ready();
+            t.cwd = "/tmp/probe".into();
+            t.is_kiro = title.starts_with("MCP");
+            t.start_turn("go");
+            let request = fixture.lines().find(|l| l.contains("request_permission"));
+            let (_, shown, detail) = card(&t.on_line(request.unwrap()));
+            assert_eq!(shown, title);
+            for more in ["title", "name", "text", "diff"] {
+                assert!(detail.get(more).is_none(), "{more}: {detail}");
+            }
+            assert_eq!(detail["covers"], Value::Null);
+            assert!(detail["input"].get("locations").is_none(), "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_form_keeps_what_it_is_about() {
+        let form = |message: &str| {
+            json!({"message": message, "requestedSchema": {"type": "object",
+                "properties": {"go": {"type": "boolean", "title": "Continue"}}}})
+        };
+        let asked = |message| parse_elicitation_form(&form(message)).unwrap().0;
+        assert_eq!(
+            asked("Delete the database?")[0].question,
+            "Delete the database?\n\nContinue"
+        );
+        assert_eq!(asked("The agent has 1 question.")[0].question, "Continue");
+        let message = "The agent has finished. Delete the database?";
+        assert!(asked(message)[0].question.starts_with(message));
+        assert_eq!(asked("")[0].question, "Continue");
     }
 
     #[test]
@@ -5094,7 +5602,7 @@ mod tests {
                 _ => None,
             })
             .expect("RequestKind::Question opened");
-        assert_eq!(req_id, "1");
+        assert_eq!(req_id, "1#1");
         assert_eq!(related.as_deref(), Some("call_q1"));
         assert_eq!(questions.len(), 2);
         assert_eq!(questions[0].id, "q1");
@@ -5136,7 +5644,7 @@ mod tests {
             ],
             message: None,
         };
-        let responded = t.respond_with("1", DecisionKind::AllowOnce, Some(&reply));
+        let responded = t.respond_with("1#1", DecisionKind::AllowOnce, Some(&reply));
         assert_eq!(
             sends(&responded),
             vec![&json!({
@@ -5154,7 +5662,7 @@ mod tests {
         );
         assert!(events(&responded).iter().any(|e| matches!(
             e,
-            HarnessEvent::RequestResolved { native_id } if native_id == "1"
+            HarnessEvent::RequestResolved { native_id } if native_id == "1#1"
         )));
 
         // Remaining updates finish the tool call and turn cleanly.
@@ -5222,7 +5730,7 @@ mod tests {
             }],
             message: None,
         };
-        let out = t.respond_with("e1", DecisionKind::AllowOnce, Some(&reply));
+        let out = t.respond_with("e1#1", DecisionKind::AllowOnce, Some(&reply));
         assert_eq!(
             sends(&out)[0]["result"],
             json!({ "action": "accept", "content": { "q1_other": "DuckDB" } })
@@ -5230,12 +5738,12 @@ mod tests {
 
         // Skip (Deny) sends `decline`.
         t.on_line(&req("e2"));
-        let out = t.respond_with("e2", DecisionKind::Deny, None);
+        let out = t.respond_with("e2#2", DecisionKind::Deny, None);
         assert_eq!(sends(&out)[0]["result"], json!({ "action": "decline" }));
 
         // Stop (DenyAndStop) sends `cancel` and `session/cancel`.
         t.on_line(&req("e3"));
-        let out = t.respond_with("e3", DecisionKind::DenyAndStop, None);
+        let out = t.respond_with("e3#3", DecisionKind::DenyAndStop, None);
         assert_eq!(sends(&out)[0]["result"], json!({ "action": "cancel" }));
         assert_eq!(sends(&out)[1]["method"], "session/cancel");
 
@@ -5249,7 +5757,7 @@ mod tests {
         assert_eq!(sends(&out)[1]["result"], json!({ "action": "cancel" }));
         assert!(events(&out).iter().any(|e| matches!(
             e,
-            HarnessEvent::RequestResolved { native_id } if native_id == "e4"
+            HarnessEvent::RequestResolved { native_id } if native_id == "e4#1"
         )));
     }
 
@@ -5366,7 +5874,7 @@ mod tests {
             ],
             message: None,
         };
-        let out = t.respond_with("46", DecisionKind::AllowOnce, Some(&reply));
+        let out = t.respond_with("46#1", DecisionKind::AllowOnce, Some(&reply));
         assert_eq!(
             sends(&out)[0]["result"],
             json!({
