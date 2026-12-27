@@ -18,6 +18,8 @@ const MAX_TITLE: usize = 1_000;
 const SHELLS: [&str; 3] = ["Bash", "Shell", "PowerShell"];
 /// How the engine ends a text it shows only the start of.
 const MORE: &str = " more characters)";
+const NOT_ALL_SEEN: &str =
+    "Not all of it can be shown here. It can be allowed on the computer it runs on.";
 const TOO_LONG: &str = "That answer is too long.";
 
 /// The questions that are open now, the oldest first in each chat.
@@ -87,15 +89,16 @@ impl Asks {
         self.0.retain(|thread, _| is_open(thread));
     }
 
-    /// What the engine has to be told. `Ok(None)`: the next question is shown first.
+    /// What the engine has to be told. `Ok(None)`: the next question is shown first. `item`: as for [`Waiting::ask`].
     pub fn answer(
         &mut self,
         thread: &ThreadId,
         ask: &str,
         answer: Answer<'_>,
         is_phone: bool,
+        item: Option<Tool>,
     ) -> Result<Option<Request>, String> {
-        self.first(thread, ask)?.answer(answer, is_phone)
+        self.first(thread, ask)?.answer(answer, is_phone, item)
     }
 
     /// Back to the question before, or on past one that was answered already.
@@ -332,8 +335,8 @@ impl Waiting {
         let brought = detail.get("project_files").map(|brought| {
             let one = |one: &Value| {
                 let (name, what) = (one.get(0)?.as_str()?, one.get(1)?.as_str()?);
-                let said = format!("{}: {}", line(name), line(what));
-                Some((said, what.ends_with(MORE)))
+                let is_all = one.get(2).and_then(Value::as_bool) == Some(true);
+                Some((format!("{}: {}", line(name), line(what)), !is_all))
             };
             let all: Option<Vec<_>> = brought.as_array()?.iter().map(one).collect();
             all
@@ -399,7 +402,12 @@ impl Waiting {
         detail.get("input")?.get("command")?.as_str()
     }
 
-    fn answer(&mut self, answer: Answer<'_>, is_phone: bool) -> Result<Option<Request>, String> {
+    fn answer(
+        &mut self,
+        answer: Answer<'_>,
+        is_phone: bool,
+        item: Option<Tool>,
+    ) -> Result<Option<Request>, String> {
         let is_question = match self.request.kind {
             RequestKind::Question => !self.questions.is_empty(),
             RequestKind::Secret => true,
@@ -414,6 +422,11 @@ impl Waiting {
                 if !is_question {
                     if is_phone && !phone_may_answer(&options[at].kind) {
                         return Err(ONLY_ON_THE_HOST.into());
+                    }
+                    // The app has no button for it either.
+                    let allows = options[at].kind.starts_with("allow");
+                    if is_phone && allows && self.ask(item).tool.is_cut == Some(true) {
+                        return Err(NOT_ALL_SEEN.into());
                     }
                     return Ok(Some(self.respond(self.request.options[at], None)));
                 }
@@ -664,8 +677,8 @@ mod tests {
             shown(RequestKind::ToolApproval, title, detail)
         };
         let tool = ask(json!([
-            [".mcp.json \u{b7} a", "npx a\nb: c"],
-            ["b\u{202E}", "d"]
+            [".mcp.json \u{b7} a", "npx a\nb: c", true],
+            ["b\u{202E}", "d", true]
         ]));
         let lines = ".mcp.json \u{b7} a: npx a \u{23CE} b: c\nb\u{FFFD}: d";
         assert_eq!(tool.input.as_deref(), Some(lines));
@@ -673,13 +686,48 @@ mod tests {
         assert_eq!(tool.is_cut, None);
         // Only the start of one, or something it can't tell.
         for brought in [
-            json!([["a", "x\u{2026} (1 more characters)"], ["b", "x"]]),
-            json!([["a", "x"], ["b"]]),
-            json!([["a", { "b": 1 }]]),
+            json!([
+                ["a", "x\u{2026} (1 more characters)", false],
+                ["b", "x", true]
+            ]),
+            json!([["a", "x", true], ["b"]]),
+            json!([["a", "x"]]),
+            json!([["a", { "b": 1 }, true]]),
             json!("a"),
         ] {
             assert_eq!(ask(brought.clone()).is_cut, Some(true), "{brought}");
         }
+    }
+
+    #[test]
+    fn a_phone_allows_only_what_it_was_shown_all_of() {
+        let answer = |request: &RuntimeRequest, option: DecisionKind, is_phone, item| {
+            let id = described(option).0;
+            Waiting::new(request.clone()).answer(Answer::Option(id), is_phone, item)
+        };
+        let (allow, deny) = (DecisionKind::AllowOnce, DecisionKind::Deny);
+        let brought = |is_all: bool| json!({ "project_files": [["a", "x", is_all]] });
+        let whole = request("r", RequestKind::ToolApproval, brought(true));
+        assert!(answer(&whole, allow, true, None).is_ok());
+        let cut = request("r", RequestKind::ToolApproval, brought(false));
+        let refused = Err(NOT_ALL_SEEN.into());
+        assert_eq!(answer(&cut, allow, true, None), refused);
+        assert!(answer(&cut, deny, true, None).is_ok());
+        assert!(answer(&cut, allow, false, None).is_ok());
+        // What it changes may stand only in the chat's step.
+        let edit = json!({ "tool": "Edit", "input": {} });
+        let edit = request("r", RequestKind::FileChangeApproval, edit);
+        assert_eq!(answer(&edit, allow, true, None), refused);
+        let step = Tool {
+            changes: Some(vec![FileChange {
+                path: "a".into(),
+                old: None,
+                new: "b".into(),
+                is_patch: None,
+            }]),
+            ..Tool::default()
+        };
+        assert!(answer(&edit, allow, true, Some(step)).is_ok());
     }
 
     #[test]
@@ -714,7 +762,7 @@ mod tests {
         assert!(asks.put(&request));
         let long = ["x".repeat(4 * aere_wire::MAX_MESSAGE_CHARACTERS + 1)];
         let answer = |asks: &mut Asks, ask: &str, words: &[String]| {
-            asks.answer(&thread, ask, Answer::Words(words), true)
+            asks.answer(&thread, ask, Answer::Words(words), true, None)
         };
         assert_eq!(answer(&mut asks, "r.0", &long), Err(TOO_LONG.into()));
         assert_eq!(answer(&mut asks, "r.0", &["hunter2".into()]), Ok(None));
@@ -750,9 +798,9 @@ mod tests {
             "Which?\n(3 more choices on the computer it runs on.)"
         );
         for beyond in ["choice.8", "choice.10"] {
-            assert!(waiting.answer(Answer::Option(beyond), true).is_err());
+            assert!(waiting.answer(Answer::Option(beyond), true, None).is_err());
         }
-        let skipped = waiting.answer(Answer::Option(SKIP), true);
+        let skipped = waiting.answer(Answer::Option(SKIP), true, None);
         let Ok(Some(Request::RespondRequest {
             decision, reply, ..
         })) = skipped

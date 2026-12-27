@@ -242,7 +242,10 @@ mod tests {
         let repo = Repo::new();
         std::fs::remove_file(repo.path("repo/.git")).unwrap();
         repo.write("repo/.codex/rules/a", "allow");
-        assert!(repo.found().is_empty());
+        // The temporary folder may be in one itself.
+        if repository(&repo.path("repo")).is_none() {
+            assert!(repo.found().is_empty());
+        }
         assert_eq!(repo.found_in("repo").len(), 1);
         // Codex may take this for one.
         std::fs::create_dir(repo.path("repo/.git")).unwrap();

@@ -130,7 +130,9 @@ pub(crate) fn request(
             } else {
                 format!("{} · {}", b.file, b.name)
             };
-            serde_json::json!([name, b.what])
+            // Whether that is all there is to see of it.
+            let is_all = b.whole.as_ref() == Some(&b.what);
+            serde_json::json!([name, b.what, is_all])
         })
         .collect();
     let without = harness.leaves_out(brought);
@@ -415,7 +417,7 @@ mod tests {
         assert_eq!(asked.title, "Project settings for Fake: agent.json");
         assert_eq!(
             asked.detail["project_files"],
-            serde_json::json!([["agent.json · db", "serve one"]])
+            serde_json::json!([["agent.json · db", "serve one", true]])
         );
         bench.answer(&first, DecisionKind::Deny).await;
         assert_eq!(bench.ended(&first).await, (done, 1));
