@@ -24,7 +24,6 @@ loft-harness-claude.workspace = true
 loft-harness-codex.workspace = true
 loft-harness-acp.workspace = true
 loft-client.workspace = true
-loft-view.workspace = true
 # Where the person's iPhone and other machines come in.
 aere-door.workspace = true
 aere-wire.workspace = true

@@ -557,6 +557,45 @@ fn old_versions_go_but_never_the_first() {
 }
 
 #[test]
+fn what_the_person_needs_stays() {
+    let mut s = Scratch::new();
+    let made = s.make("v1");
+    let agents = |s: &mut Scratch, from: u32, to: u32| {
+        for n in from..=to {
+            let at = NOW + i64::from(n) * MINUTE;
+            s.update(made.id, &format!("v{n}"), at).unwrap();
+        }
+    };
+    agents(&mut s, 2, 9);
+    // As often in a minute as they like, and an agent's own don't wait for that.
+    for n in 0..=limits::VERSIONS_PER_MINUTE as u32 {
+        let latest = s.store.make_latest(made.id, 7 + n % 2, NOW + 9 * MINUTE);
+        assert_eq!(latest.unwrap().artifact().latest, 10 + n);
+    }
+    let person = 10 + limits::VERSIONS_PER_MINUTE as u32;
+    s.update(made.id, "x", NOW + 9 * MINUTE).unwrap();
+    let at = |version| Artifact {
+        latest: version,
+        ..made.clone()
+    };
+    let comment = s.comment(&at(4), "Why?");
+    let gone = s.comment(&at(5), "Oh.");
+    s.store.remove_comments(&[gone], NOW).unwrap();
+    let last = 100;
+    agents(&mut s, person + 2, last);
+    let kept = s.versions(made.id);
+    assert_eq!(kept.len(), limits::VERSIONS_KEPT);
+    assert_eq!(kept[..4], [1, 4, person, last - 46]);
+    assert_eq!(s.text(made.id, 4).unwrap(), "v4");
+    // Once it is sent, the version goes as any.
+    s.store
+        .mark_sent(&[comment], "t3", None, false, NOW)
+        .unwrap();
+    agents(&mut s, last + 1, last + 1);
+    assert_eq!(s.versions(made.id)[..3], [1, person, last - 46]);
+}
+
+#[test]
 fn an_old_version_comes_forward_as_a_new_one() {
     let mut s = Scratch::new();
     let made = s.make("one");
@@ -643,6 +682,24 @@ fn another_name_is_no_change_of_the_artifact() {
     );
     assert_eq!(s.store.list(None).unwrap(), [other, named]);
     assert!(s.store.picture(made.id).unwrap().is_some());
+
+    // An agent gives it only so many in a minute.
+    let mut name = |title: &str, at: i64| {
+        let change = Change {
+            title: Some(title),
+            ..Change::default()
+        };
+        s.store.update(made.id, &change, &thread(), at)
+    };
+    for n in 0..limits::NAMES_PER_MINUTE {
+        name(&n.to_string(), NOW + n as i64).unwrap();
+    }
+    name("9", NOW + 20).unwrap();
+    let words = refusal(name("x", NOW + 20));
+    assert_eq!(words, "a1 already got 10 names this minute. Wait a minute.");
+    assert!(name("x", NOW + MINUTE).is_ok());
+    assert!(refusal(name("y", NOW + MINUTE)).contains("this minute"));
+    s.store.rename(made.id, "Mine").unwrap();
 }
 
 #[test]
@@ -775,8 +832,35 @@ fn a_place_holds_only_so_many() {
     let chat = maker(Place::Chats, 0xC2, "chat");
     assert!(s.try_make("", &chat, later).is_ok());
     let first = s.store.named("a1", &thread()).unwrap();
-    s.store.delete(first.id).unwrap();
-    assert_eq!(s.try_make("", &thread(), later).unwrap().number, 501);
+    let second = s.store.named("a500", &thread()).unwrap();
+    // The person still copies one.
+    let copy = s.id();
+    s.store.duplicate(first.id, 1, copy, later).unwrap();
+    s.try_make("", &thread(), later).unwrap_err();
+    for gone in [first.id, copy, second.id] {
+        s.store.delete(gone).unwrap();
+    }
+    assert_eq!(s.try_make("", &thread(), later).unwrap().number, 502);
+}
+
+#[test]
+fn a_chat_outside_projects_holds_fewer() {
+    let mut s = Scratch::new();
+    let chat = maker(Place::Chats, 0xC2, "chat");
+    let first = s.try_make("", &chat, NOW).unwrap();
+    for n in 1..limits::PER_CHAT as i64 {
+        s.try_make("", &chat, NOW + n * MINUTE).unwrap();
+    }
+    let later = NOW + 1_000 * MINUTE;
+    let words = refusal(s.try_make("", &chat, later));
+    assert!(
+        words.starts_with("This chat already has 100 artifacts"),
+        "{words}"
+    );
+    let other = maker(Place::Chats, 0xC3, "chat");
+    assert!(s.try_make("", &other, later).is_ok());
+    let copy = s.id();
+    assert!(s.store.duplicate(first.id, 1, copy, later).is_ok());
 }
 
 #[test]
@@ -1010,7 +1094,7 @@ impl Scratch {
     fn comment(&mut self, on: &Artifact, body: &str) -> Uuid {
         let id = self.id();
         self.store
-            .add_comment(id, on.id, 1, &heading("One"), body, NOW)
+            .add_comment(id, on.id, on.latest, &heading("One"), body, NOW)
             .unwrap();
         id
     }
@@ -1032,6 +1116,45 @@ fn answer(began_ms: i64) -> Update {
         began_ms,
         turn_began_ms: Some(began_ms),
     }
+}
+
+/// The engine ends while two are being sent: only the one whose message was in the chat by then stays sent.
+#[test]
+fn a_comment_that_got_there_stays_sent() {
+    let mut s = Scratch::new();
+    let made = s.make("one");
+    let (there, not_there, taken_out) = (
+        s.comment(&made, "a"),
+        s.comment(&made, "b"),
+        s.comment(&made, "c"),
+    );
+    s.store
+        .mark_sent(
+            &[there, not_there, taken_out],
+            "t3",
+            Some(RECIPIENT),
+            true,
+            NOW,
+        )
+        .unwrap();
+    s.store.got_there(&[there, taken_out]).unwrap();
+    let is_on_way = |one: &aere_artifacts::Comment| {
+        matches!(
+            one.state,
+            CommentState::Sent {
+                is_on_way: true,
+                ..
+            }
+        )
+    };
+    assert!(s.store.comments(made.id).unwrap().iter().all(is_on_way));
+    assert_eq!(s.store.settle_sent(&[taken_out], false).unwrap(), 1);
+    let s = s.reopened();
+    assert_eq!(
+        s.bodies(&made),
+        [("a".into(), true), ("b".into(), false), ("c".into(), false)]
+    );
+    assert!(!s.store.comments(made.id).unwrap().iter().any(is_on_way));
 }
 
 #[test]
@@ -1165,7 +1288,7 @@ fn an_undo_brings_a_comment_back_as_it_would_be_by_now() {
         "it isn't shown"
     );
     assert_eq!(s.store.agent_updated(made.id, &answer(NOW + 1)).unwrap(), 0);
-    s.store.restore_comments(&all).unwrap();
+    s.store.restore_comments(made.id, &all).unwrap();
     assert_eq!(
         s.bodies(&made),
         [("a".into(), false), ("c".into(), false)],
@@ -1174,7 +1297,7 @@ fn an_undo_brings_a_comment_back_as_it_would_be_by_now() {
 
     s.store.remove_comments(&[unsent], NOW).unwrap();
     s.store.remove_comments(&[], NOW + 9 * MINUTE).unwrap();
-    s.store.restore_comments(&[unsent]).unwrap();
+    s.store.restore_comments(made.id, &[unsent]).unwrap();
     assert_eq!(
         s.bodies(&made).len(),
         2,
@@ -1185,7 +1308,9 @@ fn an_undo_brings_a_comment_back_as_it_would_be_by_now() {
     s.store
         .remove_comments(&[on_way], NOW + 11 * MINUTE)
         .unwrap();
-    s.store.restore_comments(&[unsent, on_way]).unwrap();
+    s.store
+        .restore_comments(made.id, &[unsent, on_way])
+        .unwrap();
     assert_eq!(
         s.bodies(&made),
         [("c".into(), false)],
@@ -1193,7 +1318,7 @@ fn an_undo_brings_a_comment_back_as_it_would_be_by_now() {
     );
     s.store.remove_comments(&[on_way], NOW).unwrap();
     let mut s = s.reopened();
-    s.store.restore_comments(&[on_way]).unwrap();
+    s.store.restore_comments(made.id, &[on_way]).unwrap();
     assert!(s.bodies(&made).is_empty(), "nor over a quit");
 }
 
@@ -1229,7 +1354,7 @@ fn a_note_is_rewritten_but_not_one_that_was_sent() {
     let third = s.id();
     s.store.remove_comments(&[new], NOW).unwrap();
     assert_eq!(s.store.rewrite_comment(new, "d", third, NOW).unwrap(), None);
-    s.store.restore_comments(&[new]).unwrap();
+    s.store.restore_comments(made.id, &[new]).unwrap();
     assert_eq!(s.bodies(&made)[1], ("c".into(), false));
 }
 

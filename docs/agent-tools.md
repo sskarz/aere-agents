@@ -44,7 +44,7 @@ agentloft had 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat g
 | `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators. |
 | `stop_thread` | `resolve_thread` | ours | It stops a thread at work only after the person said so. |
 | `wait_for_threads`, `thread_status` | the coordinator's inbox, `list_threads` | neither of theirs | Aere wakes the coordinator when a thread is done. Waiting in a turn costs tokens and holds the chat. |
-| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. Theirs is there until the engine has ours. |
+| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. Chats that have a view of theirs still show it. |
 | `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn't set up is refused in words. |
 | `get_settings`, `change_setting`, `save_theme`, the project tools | none | neither | Settings and projects are the person's. |
 
@@ -55,9 +55,9 @@ These have nothing of ours beside them:
 
 ## In the engine
 
-`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory` and `read_chat`. `project_notes.rs` does the `memory` calls, and what the person asks of the notes.
+`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory`, `read_chat` and the artifacts. `project_notes.rs` does the `memory` calls, and what the person asks of the notes. `project_artifacts.rs` does the same for artifacts, and `pages/artifact.rs` shows them.
 
-- **Not there yet:** the artifacts, `propose_threads`, `update_status`, `earlier_chat` and the skills. They are left out of the list, and the agent is told so.
+- **Not there yet:** `propose_threads`, `update_status`, `earlier_chat` and the skills. They are left out of the list, and the agent is told so.
 - An agent asks for its tools once, when its session starts. The list doesn't change after that (`listChanged: false`): one that changes makes an agent read its whole conversation again.
 - What an agent of a project is told begins with the project's part, because agents show only the start of it.
 - A thread's first message is written down in the same stroke as the thread, a card in the chat in the same stroke as the number of the step that shows it. What is written down is done, and done once.
@@ -68,6 +68,12 @@ These have nothing of ours beside them:
 - The notes are in `<home>/private/notes`, one folder for each project and one for all chats outside projects (`threads.remember_chats`). A project's go with it. The background tidy isn't there yet.
 - A rule waits for the person's yes on a card in the chat of the agent that wants to make it. Its file is named after the person's words when they fit whole, and `note.md` otherwise, never by the agent. What the person pasted, or sent with a button on an agent's page, counts as their message: the card is where they see it.
 - A note can't be deleted for good yet: its earlier versions stay until the project goes.
+- The artifacts are in `<home>/private/artifacts.db`. One outlives the chat that made it and goes with its project, or 30 seconds after the person deleted it: until then they can take that back.
+- How much agents can make is in `aere_artifacts::limits`: for a place, for one chat outside projects and in a minute. Agents leave some of the room to the person. When an artifact has too many versions the oldest go, but never the first, the latest, the person's newest, or one with comments that weren't sent.
+- An artifact is shown by a Chrome that the daemon starts for artifacts alone, not the one with the agents' tabs. Each page has a context of its own there, which is gone when it closes. The daemon answers every address the page asks for. Out of the network it gets only the code libraries that `aere_artifacts::LIBRARIES` names. What goes wrong in it is told to the agent with its next `read_artifact`.
+- A page that hangs is closed and opened anew when somebody next asks for it. One that keeps leaving is closed.
+- Comments whose message never got to the chat, or that the person took back, are unsent comments again. Once it is in the chat it stays sent, also when the daemon ends: it may still be given to the agent. (Taken out of the line after that restart, it stays sent too.)
+- A click in an artifact never leaves it: a link is told to the app, which asks the person.
 - While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
 
 ## For whoever adds the rest

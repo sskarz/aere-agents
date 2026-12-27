@@ -674,6 +674,69 @@ async fn a_thread_whose_turn_failed_says_so() {
     assert_eq!(seen, [Running, Error, Running, Idle]);
 }
 
+/// What the person sees to in a failed thread doesn't undo that it failed, and
+/// one that is put away waits for nobody.
+#[tokio::test]
+async fn a_failed_thread_is_one_again_once_it_was_answered() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let fail = async || {
+        let fail = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "please fail".into(),
+            attachments: vec![],
+        };
+        f.core.handle(fail).await.unwrap();
+        let turns = thread_snapshot(&f.core, &thread.id).1.len();
+        wait_for(&f.core, &thread.id, |_, all| {
+            all.len() == turns && turn_done(&thread, all)
+        })
+        .await;
+    };
+    fail().await;
+    let is = async |status: ThreadStatus, waits: bool| {
+        wait_for(&f.core, &thread.id, |t, _| {
+            t.status == status && t.waits_for_person == waits
+        })
+        .await;
+    };
+    is(ThreadStatus::Error, true).await;
+    let handle = f.core.thread_handle(&thread.id).unwrap();
+    for reason in [Some("Sign in".to_owned()), None] {
+        let status = match reason {
+            Some(_) => ThreadStatus::WaitingApproval,
+            None => ThreadStatus::Error,
+        };
+        handle.send(ThreadCmd::Handover { reason }).unwrap();
+        is(status, true).await;
+    }
+    let ask = || {
+        let title = "delete the automation “x”".into();
+        f.core.ask_agent(&thread.id, title, "because".into())
+    };
+    let answer = answer_agent(&f.core, &thread.id, DecisionKind::Deny);
+    tokio::join!(ask(), answer).0.unwrap_err();
+    is(ThreadStatus::Error, true).await;
+    // One whose question goes with its agent, and one put away with a question.
+    let ends = async {
+        is(ThreadStatus::WaitingApproval, true).await;
+        f.core.stop_thread_actor(&thread.id).await.unwrap();
+    };
+    tokio::join!(ask(), ends).0.unwrap_err();
+    is(ThreadStatus::Error, true).await;
+    fail().await;
+    let put_away = async {
+        is(ThreadStatus::WaitingApproval, true).await;
+        let archive = Request::ArchiveThread {
+            thread_id: thread.id.clone(),
+            force: true,
+        };
+        f.core.handle(archive).await.unwrap();
+    };
+    tokio::join!(ask(), put_away).0.unwrap_err();
+    is(ThreadStatus::Archived, false).await;
+}
+
 #[tokio::test]
 async fn a_failed_turn_is_asked_again_as_a_new_turn() {
     let f = fixture();

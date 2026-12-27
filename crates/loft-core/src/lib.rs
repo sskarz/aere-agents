@@ -1795,7 +1795,10 @@ impl Core {
     /// which browser. A thread that isn't one of ours (a file looked at
     /// outside any) shares a profile with nothing in it.
     fn browser_setup(&self, thread: &ThreadId) -> CoreResult<(PathBuf, Option<String>)> {
-        let profile = self.browser_folder(thread)?;
+        self.browser_with(self.browser_folder(thread)?)
+    }
+
+    fn browser_with(&self, profile: PathBuf) -> CoreResult<(PathBuf, Option<String>)> {
         self.update_browser();
         Ok((profile, self.config().browser.executable))
     }
@@ -1903,7 +1906,7 @@ impl Core {
             Request::PageNavigate {
                 id,
                 nav: loft_protocol::PageNav::Url { url },
-            } if pages::is_file_url(&url) && !self.pages.is_view(&id) => {
+            } if pages::is_file_url(&url) && !self.pages.is_closed_off(&id) => {
                 self.pages.open_file(&id, &url).await?;
                 Ok(Response::Ok)
             }
@@ -2248,15 +2251,30 @@ impl Core {
                 self.send_artifact_comments(&artifact_id, &comment_ids, to.as_ref())
                     .await
             }
-            // They come with the page.
-            Request::ArtifactOpen { .. }
-            | Request::ArtifactPicture { .. }
-            | Request::SaveArtifact { .. }
-            | Request::ArtifactAt { .. }
-            | Request::ArtifactPins { .. } => Err(ErrorBody::new(
-                ErrorCode::Unsupported,
-                "this version of Aere can't show artifacts yet",
-            )),
+            Request::ArtifactOpen {
+                artifact_id,
+                version,
+                width,
+                height,
+                scale,
+                is_dark,
+            } => {
+                let size = (width, height, scale);
+                self.open_artifact(&artifact_id, version, size, is_dark)
+                    .await
+            }
+            Request::ArtifactPicture { artifact_id } => self.artifact_picture(&artifact_id).await,
+            Request::SaveArtifact {
+                artifact_id,
+                version,
+                format,
+                to,
+            } => {
+                self.save_artifact(&artifact_id, version, format, PathBuf::from(to))
+                    .await
+            }
+            Request::ArtifactAt { id, x, y, to } => self.artifact_at(&id, (x, y), to).await,
+            Request::ArtifactPins { id } => self.artifact_pins(&id).await,
             Request::AgentTools | Request::AgentToolCall { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
                 "only an agent has these tools",
@@ -3155,7 +3173,10 @@ impl Core {
             self.delete_thread(&t.id).await?;
         }
         self.forget_notes(&project).await?;
-        self.forget_artifacts(&project, false).await?;
+        // (Its chats are gone already: this is no reason to keep it.)
+        if let Err(err) = self.forget_artifacts(&project, false).await {
+            tracing::warn!(project = %id, err = %err.message, "its artifacts stay");
+        }
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;

@@ -431,6 +431,9 @@ impl Pages {
     pub async fn open_file(&self, id: &PageId, url: &str) -> Result<(), ErrorBody> {
         let url = check_file_url(url)?;
         let (browser, page) = self.page(id)?;
+        if page.is_closed_off() {
+            return Err(bad("That isn't a browser tab."));
+        }
         browser.used_by_person(&page);
         // It may be none the agent may open.
         let driver = browser.drivers.of(&browser, id);
