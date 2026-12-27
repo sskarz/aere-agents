@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Public with Cloudflare Tunnel (ADR-0019 §4): `cloudflared` carries this
 //! computer's own address on the internet (`[web] tunnel`, e.g.
 //! `agentloft-desk.example.com`) to the listener on 127.0.0.1. A phone
@@ -543,7 +544,11 @@ impl Tunnel {
         {
             let mut state = self.lock();
             if let Some(running) = state.running.as_mut() {
-                let alive = matches!(running.child.try_wait(), Ok(None));
+                // Its output ends a moment before the system says it has
+                // ended: taken for running then, it would stay stopped
+                // until the next minute's sync.
+                let exited = self.heard.lock().map(|h| h.exited).unwrap_or_default();
+                let alive = !exited && matches!(running.child.try_wait(), Ok(None));
                 if alive && running.target == want.target && running.tunnel_id == tunnel_id {
                     let heard = self.heard.lock().ok();
                     let connected = heard.as_ref().is_some_and(|h| h.connected && !h.exited);

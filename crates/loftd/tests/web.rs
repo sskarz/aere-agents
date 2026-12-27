@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Web access end to end (ADR-0016): a real daemon, its real listener on a
 //! loopback port, and hand-written HTTP so every header is ours to forge.
 // The tunnel tests need a shell-script `cloudflared`: Unix only.
@@ -2497,6 +2498,45 @@ async fn a_tunnel_made_before_is_reused() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!alive(&pid), "the daemon stopping stops cloudflared");
+}
+
+/// A `cloudflared` that takes a while to go: its output has ended, its
+/// process hasn't yet. It is started again all the same, not left for the
+/// next minute's check (the moment between the two is short for the real
+/// one, and long on a busy computer).
+#[cfg(unix)] // a shell script
+#[tokio::test]
+async fn a_tunnel_slow_to_stop_is_started_again() {
+    let cf = tempfile::tempdir().unwrap();
+    let cli = fake_cloudflared(cf.path());
+    let script = std::fs::read_to_string(&cli).unwrap();
+    let slow = script.replace(
+        "exec sleep 600 ;;",
+        "trap 'exec 2>&-; sleep 15; exit 0' TERM\n    \
+         while :; do sleep 0.1 2>/dev/null; done ;;",
+    );
+    assert_ne!(slow, script);
+    loft_config::write_program(&cli, slow).unwrap();
+    let fx = start_with(&format!(
+        "tunnel = \"{TUNNEL}\"\ncloudflared_cli = \"{}\"",
+        cli.display()
+    ))
+    .await;
+    let on = |s: &WebStatus| s.tunnel.as_ref().is_some_and(|t| t.state == "on");
+    until(&fx, "the tunnel", on).await;
+    let first = std::fs::read_to_string(cf.path().join("run.pid")).unwrap();
+    std::process::Command::new("kill")
+        .arg(first.trim())
+        .status()
+        .unwrap();
+    let pid = || std::fs::read_to_string(cf.path().join("run.pid")).unwrap();
+    until(&fx, "the tunnel started again", |_| {
+        let now = pid();
+        !now.trim().is_empty() && now != first
+    })
+    .await;
+    until(&fx, "the tunnel back", on).await;
+    fx.daemon.shutdown().await;
 }
 
 const QUICK_HOST: &str = "shiny-river-otter-lamp.trycloudflare.com";

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Agentloft core (PLAN §1.5): handles client requests, runs one actor per
 //! active thread that drives its harness session, persists domain events and
 //! fans them out on a broadcast bus together with ephemeral streaming deltas.
@@ -3077,7 +3078,7 @@ impl Core {
                 })?,
         };
         let kind = harness.clone();
-        let run = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+        let run = async move {
             use anyhow::Context as _;
             // An empty folder of the user's own: the CLI reads its project
             // settings (MCP servers, plugins, instructions) from where it
@@ -3086,7 +3087,11 @@ impl Core {
             let dir = loft_config::private_temp_dir("agentloft-ask")
                 .context("a private folder to ask in")?;
             let answer_file = dir.join(format!("agentloft-ask-{}.txt", uuid::Uuid::new_v4()));
-            let mut cmd = std::process::Command::new(&binary);
+            let mut cmd = tokio::process::Command::new(&binary);
+            loft_harness::process::configure_group(&mut cmd);
+            // `EndGroup` ends it. Were it killed first, Windows could no
+            // longer find what it started.
+            cmd.kill_on_drop(false);
             match kind.as_str() {
                 HarnessId::CLAUDE => {
                     cmd.args(["-p", "--output-format", "text"]);
@@ -3152,8 +3157,8 @@ impl Core {
                     anyhow::bail!("`{other}` can't answer one-off questions");
                 }
             }
-            use std::io::Write as _;
             use std::process::Stdio;
+            use tokio::io::AsyncWriteExt as _;
             let pass_on_stdin = kind.as_str() != HarnessId::ANTIGRAVITY;
             let mut child = cmd
                 .current_dir(&dir)
@@ -3169,23 +3174,21 @@ impl Core {
                 .stderr(Stdio::piped())
                 .spawn()
                 .with_context(|| format!("run {}", binary.display()))?;
-            let writer = if pass_on_stdin {
-                let mut stdin = child.stdin.take().context("the agent's stdin")?;
-                // Written beside reading its output: a long prompt fills the
-                // pipe before the CLI has read it all. A CLI that stops reading
-                // early (it failed) says why on stderr.
-                Some(std::thread::spawn(move || {
-                    let _ = stdin.write_all(prompt.as_bytes());
-                }))
-            } else {
-                None
+            // Given up on (too slow, or the engine ends), it goes with all it
+            // started.
+            let mut group = EndGroup(child.id());
+            let stdin = child.stdin.take();
+            // Written beside reading its output: a long prompt fills the
+            // pipe before the CLI has read it all. A CLI that stops reading
+            // early (it failed) says why on stderr.
+            let write = async move {
+                if let Some(mut stdin) = stdin {
+                    let _ = stdin.write_all(prompt.as_bytes()).await;
+                }
             };
-            let out = child
-                .wait_with_output()
-                .with_context(|| format!("run {}", binary.display()))?;
-            if let Some(w) = writer {
-                let _ = w.join();
-            }
+            let (out, ()) = tokio::join!(child.wait_with_output(), write);
+            let out = out.with_context(|| format!("run {}", binary.display()))?;
+            group.0 = None;
             anyhow::ensure!(
                 out.status.success(),
                 "{} failed: {}",
@@ -3200,13 +3203,23 @@ impl Core {
                 Err(_) => String::from_utf8_lossy(&out.stdout).into_owned(),
             };
             Ok(strip_ansi(&text))
-        });
+        };
         let text = tokio::time::timeout(std::time::Duration::from_secs(240), run)
             .await
             .map_err(|_| ErrorBody::new(ErrorCode::Harness, "The agent took too long"))?
-            .map_err(internal)?
-            .map_err(|e| ErrorBody::new(ErrorCode::Harness, format!("{e:#}")))?;
+            .map_err(|e: anyhow::Error| ErrorBody::new(ErrorCode::Harness, format!("{e:#}")))?;
         Ok(Response::Text { text })
+    }
+}
+
+/// Ends the process group of this pid when dropped, unless it was taken out.
+struct EndGroup(Option<u32>);
+
+impl Drop for EndGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
+        }
     }
 }
 

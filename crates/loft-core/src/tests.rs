@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 use super::*;
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{
@@ -1810,6 +1811,8 @@ fn agents_get_the_device_command_on_their_path() {
             "#!/bin/sh\nfor a in \"$@\"; do echo \"[$a]\"; done\n",
         )
         .unwrap();
+        // The same text, written so that it can be started at once.
+        loft_config::write_program(&script, &text).unwrap();
         let out = std::process::Command::new(&script)
             .args(["tap", "ios:X", "1 2"])
             .output()
@@ -5565,4 +5568,56 @@ async fn session_uses_updated_login_env_after_cold_boot() {
     let seen = seen_paths.lock().unwrap().clone();
     assert_eq!(seen, vec!["/fresh/login/bin:/usr/bin:/bin".to_owned()]);
     core.shutdown().await;
+}
+
+// The agent is a shell script and says through a FIFO whether anything of it
+// still runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_question_nobody_waits_for_ends_the_agent_and_what_it_started() {
+    use std::io::{BufRead as _, Read as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, alive) = (dir.path().join("claude"), dir.path().join("alive"));
+    let made = std::process::Command::new("mkfifo").arg(&alive).status();
+    assert!(made.unwrap().success());
+    let script = format!(
+        "#!/bin/sh\nexec 9> '{}'\nsleep 600 &\necho started >&9\nwait\n",
+        alive.display()
+    );
+    loft_config::write_program(&agent, script).unwrap();
+    let mut config = loft_config::Config::default();
+    config.harness.claude.path = agent.display().to_string();
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            env: Arc::new([("PATH".into(), "/usr/bin:/bin".into())].into()),
+            config,
+            ..Default::default()
+        },
+    );
+    let asker = core.clone();
+    let question = tokio::spawn(async move {
+        let claude = HarnessId(HarnessId::CLAUDE.into());
+        asker.ask_once("hello".into(), claude, None).await
+    });
+    // Read on a thread of its own: the test's end doesn't wait for it.
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (ended, has_ended) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut from = std::io::BufReader::new(std::fs::File::open(alive).unwrap());
+        let mut line = String::new();
+        from.read_line(&mut line).unwrap();
+        let _ = started.send(line);
+        // Its end comes when the last program that has the FIFO open is gone.
+        from.read_to_end(&mut Vec::new()).unwrap();
+        let _ = ended.send(());
+    });
+    let limit = Duration::from_secs(60);
+    let line = tokio::time::timeout(limit, has_started).await;
+    assert_eq!(line.expect("the agent never started").unwrap(), "started\n");
+    question.abort();
+    let end = tokio::time::timeout(limit, has_ended).await;
+    end.expect("the agent or what it started still runs")
+        .unwrap();
 }

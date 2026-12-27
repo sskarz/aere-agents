@@ -158,13 +158,15 @@ def own(one):
 
         usage = (ctypes.c_uint64 * 20)()  # struct rusage_info_v2
         if ctypes.CDLL(None).proc_pid_rusage(one.pid, 2, usage):
-            raise psutil.AccessDenied(one.pid)
+            raise psutil.NoSuchProcess(one.pid)
         return usage[9]  # ri_phys_footprint, as Activity Monitor shows it
     return one.memory_info().private
 
 
 def woken(one):
-    """How often each of its threads (elsewhere: all of them together) went to sleep."""
+    """How often each of its threads (on a Mac: all of them together) went to sleep. Windows forgets the threads that ended."""
+    if sys.platform == "win32":
+        return {}
     if sys.platform != "linux":
         return {(one, 0): one.num_ctx_switches().voluntary}
     count = {}
@@ -189,6 +191,8 @@ def cost(engine, seconds):
                 now = {one: times.user + times.system, **woken(one)}
                 size = own(one), one.memory_info().rss
             except (psutil.NoSuchProcess, FileNotFoundError, ProcessLookupError, StopIteration):
+                if one is engine:
+                    raise
                 continue
             for what, count in now.items():
                 first.setdefault(what, count if start else 0)
@@ -209,7 +213,7 @@ def cost(engine, seconds):
     return {
         "seconds": seconds,
         "cpu_percent": round(100 * used / took, 3),
-        "waits_per_second": round(waits / took, 1),
+        "waits_per_second": None if sys.platform == "win32" else round(waits / took, 1),
         "own_memory_mb": round(sum(size[0] for size in family) / 2**20, 1),
         "resident_mb": round(sum(size[1] for size in family) / 2**20, 1),
         "programs": len(family),
@@ -264,12 +268,14 @@ def main():
     line = Line()
     line.ask("send_message", thread_id=chats[0], text="please approve this")
     line.close()
-    time.sleep(3)
+    time.sleep(5)
+    back = time.time() * 1000
     line = Line()
     snapshot = line.thread(chats[0])
     waiting = [one for one in snapshot.get("requests", []) if one["status"] == "open"]
     RESULT["permission_waits"] = f"{len(waiting)}, chat is {snapshot['thread']['status']}"
     check(len(waiting) == 1 and snapshot["thread"]["status"] == "waiting_approval", "a permission doesn't wait", RESULT["permission_waits"])
+    check(all(one["opened_at_ms"] < back for one in waiting), "a permission was only asked for when somebody looked")
     if waiting:
         line.ask("respond_request", thread_id=chats[0], request_id=waiting[-1]["id"], decision="allow_once")
         RESULT["permission_answered"] = until(10, lambda: answers(line.thread(chats[0]))[-1:] == ["echo: please approve this"])
@@ -281,13 +287,15 @@ def main():
     before = [bodies(line.thread(chat)) for chat in chats]
     line.ask("send_message", thread_id=chats[1], text=long)
     line.ask("enqueue", thread_id=chats[1], text="after the crash")
+    # It says a word every 0.4 s; what it said is on the disk 0.25 s later.
+    until(10, lambda: answers(line.thread(chats[1]))[-1].startswith("echo: slow"))
     time.sleep(1)
     engine.kill()
     engine.wait()
     line.close()
     engine = start()
     line = Line()
-    time.sleep(3)
+    until(10, lambda: line.thread(chats[1])["thread"]["status"] == "idle")
     snapshot = line.thread(chats[1])
     RESULT["after_a_kill"] = {
         "earlier_answers_kept": answers(snapshot)[:4] == want,
@@ -300,6 +308,9 @@ def main():
     tail = after[1][len(before[1]) :]
     check([one["text"].strip() for one in tail if one["kind"] == "user_message"] == [long.strip()], "a kill lost the message being answered", tail)
     check(any(one["kind"] == "assistant_message" and one["text"].startswith("echo: slow") for one in tail), "a kill lost the answer so far", tail)
+    # Still waiting a while later: only the person sends it on.
+    time.sleep(3)
+    check([one["text"] for one in line.thread(chats[1])["queue"]] == ["after the crash"], "the message that waited went off by itself")
     kill = RESULT["after_a_kill"]
     check((kill["last_turn"], kill["still_waiting"], kill["status"]) == ("interrupted", ["after the crash"], "idle"), "after a kill", kill)
     for one in snapshot["queue"]:
@@ -308,7 +319,7 @@ def main():
     check(sent, "the message that waited over the kill can't be sent")
     # Its own way out.
     line.ask("shutdown", reason="user")
-    engine.wait(timeout=30)
+    engine.wait(timeout=60)
     RESULT["ends_cleanly"] = engine.returncode == 0
     check(RESULT["ends_cleanly"], "it ended with", engine.returncode)
     for name in ["idle_without_chats", "idle_after_8_chats"]:

@@ -11,11 +11,13 @@ on:
       - tools/probe/**
       - .github/workflows/light.yml
       - .github/actions/rust-toolchain/**
-      - Cargo.lock
+      - Cargo.*
+      - rust-toolchain.toml
       - crates/loftd/**
       - crates/loft-core/**
       - crates/loft-store/**
-      - crates/loft-harness/**
+      - crates/loft-harness*/**
+      - crates/loft-git/**
       - crates/loft-protocol/**
       - crates/loft-config/**
       - crates/loft-client/**

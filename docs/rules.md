@@ -39,6 +39,8 @@ A change is major when it adds a crate or a dependency, opens a socket or a file
 
 agentloft's crates keep their names and their Apache-2.0 licence, so its fixes can be merged: `git fetch https://github.com/agentloft/agentloft main && git merge FETCH_HEAD`, read like any other change first. Change them in place where that is the smallest change, and put what is new into a crate of our own (`aere-*`).
 
+The first change to a file of agentloft's puts `Changed for Aere Agents.` in a comment on its first line (its licence asks for that).
+
 A merge from agentloft takes nothing under `.github/`, and `release.yml` stays deleted: theirs publishes.
 
-A crate of ours writes `license = "GPL-3.0-only"`, `version = "0.0.0"` and our `repository` itself; what the workspace gives is agentloft's. `check.yml` looks.
+A crate of ours writes `license = "GPL-3.0-only"`, `version = "0.0.0"` and our `repository` itself; what the workspace gives is agentloft's. `check.yml` looks at the licence.
