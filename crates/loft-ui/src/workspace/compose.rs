@@ -342,6 +342,7 @@ impl WorkspaceView {
             }))
             .on_drop(
                 cx.listener(move |this, paths: &gpui_kit::ExternalPaths, _, cx| {
+                    this.cue.update(cx, |cue, cx| cue.swallowed(cx));
                     this.attach_paths(for_files.clone(), paths.paths().to_vec(), cx);
                 }),
             );

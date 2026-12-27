@@ -205,21 +205,6 @@ pieces! {
     /// The mark in the red stamp.
     pub BANG: 17.0 x 17.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17"><path d="M8.5 4.6V9M8.5 12.2v.1" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
-    /// Cue, looking over the edge of a box: his shadow.
-    pub CUE_SHADE: 82.0 x 52.0,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><defs><pattern id="c" width="4.6" height="4.6" patternUnits="userSpaceOnUse"><path d="M0 0h2.3v2.3H0zM2.3 2.3h2.3v2.3H2.3z"/></pattern></defs><path d="M-28 0H28C34.4 0 39.5 5.2 39.5 11.6V84.4C39.5 90.8 34.4 96 28 96H-28C-34.4 96-39.5 90.8-39.5 84.4V11.6C-39.5 5.2-34.4 0-28 0Z" transform="translate(4.5 4.5)" fill="url(#c)" stroke="url(#c)" stroke-width="5.8"/></g></svg>"##;
-    /// His paper.
-    pub CUE_PAPER: 82.0 x 52.0,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><path d="M-28 0H28C34.4 0 39.5 5.2 39.5 11.6V84.4C39.5 90.8 34.4 96 28 96H-28C-34.4 96-39.5 90.8-39.5 84.4V11.6C-39.5 5.2-34.4 0-28 0Z"/></g></svg>"##;
-    /// His red band.
-    pub CUE_BAND: 82.0 x 52.0,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><path d="M-37.5 18H37.5" stroke="#000" stroke-width="6.6"/></g></svg>"##;
-    /// His outline and eyes.
-    pub CUE_INK: 82.0 x 52.0,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><path d="M-28 0H28C34.4 0 39.5 5.2 39.5 11.6V84.4C39.5 90.8 34.4 96 28 96H-28C-34.4 96-39.5 90.8-39.5 84.4V11.6C-39.5 5.2-34.4 0-28 0Z" fill="none" stroke="#000" stroke-width="5.8"/><ellipse cx="-18.1" cy="46.0" rx="9.8" ry="12.6"/><ellipse cx="13.1" cy="46.0" rx="9.8" ry="12.6"/></g></svg>"##;
-    /// The light in his eyes.
-    pub CUE_GLINT: 82.0 x 52.0,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="82" height="52" viewBox="-62 -14 124 78.6"><g transform="rotate(5 0 56)"><circle cx="-16.8" cy="47.2" r="4.8"/><circle cx="14.4" cy="47.2" r="4.8"/></g></svg>"##;
 }
 
 #[cfg(test)]

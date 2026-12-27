@@ -18,6 +18,7 @@ mod btw;
 mod command_text;
 mod completion;
 mod context_inspector;
+mod cue;
 mod details;
 mod embed;
 mod file_icons;

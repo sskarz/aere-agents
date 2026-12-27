@@ -304,6 +304,8 @@ pub struct WorkspaceView {
     /// how much of the margin it takes, which the conversation keeps clear.
     /// Zero when it docks as a column beside the panes instead.
     details_inset: f32,
+    /// Cue, in the chat that has the focus.
+    cue: Entity<crate::cue::CueView>,
     /// The card floats over the conversation (one pane) rather than
     /// docking as a column. Apart from the inset, which may be zero while
     /// it floats: the card's own width must not change the room measured.
@@ -519,6 +521,10 @@ impl WorkspaceView {
             details_slide: Slide::default(),
             details_amount: 0.,
             details_inset: 0.,
+            cue: {
+                let p = Palette::of(cx);
+                cx.new(|_| crate::cue::CueView::new(&p))
+            },
             details_float: false,
             panel_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             details_card: None,
@@ -2743,6 +2749,7 @@ impl WorkspaceView {
         let text = parts.join("\n\n");
         composer.update(cx, |c, cx| c.set_value("", window, cx));
         let message = crate::store::Outgoing::new(text, images);
+        self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
         if self.is_running(thread_id, cx) {
             self.store.update(cx, |store, cx| {
@@ -5058,6 +5065,17 @@ impl WorkspaceView {
         // Room for all of its words under the message (0: not drawn yet).
         let column = tl_width.get();
         let roomy = column == 0. || column >= 620.;
+        let cue = self.rendering_focused.then(|| {
+            let there = self.store.read(cx).conn == crate::store::ConnState::Connected;
+            let typed = composer.read(cx).value().chars().count();
+            let now = chrono::Utc::now().timestamp_millis();
+            aere_cue::News {
+                below: !pinned.is_empty(),
+                ..crate::cue::news(model, empty, there, typed, now)
+            }
+        });
+        // Further up in a chat its words are where he would be.
+        let cue_aside = !empty && !following;
         // Clear of the details card floating over the right margin.
         let inset = self.details_inset;
         let side_pad = if narrow { 12. } else { 24. };
@@ -5151,6 +5169,12 @@ impl WorkspaceView {
                             .pl(px(0.))
                             .pr(px(inset)),
                     )
+                    // Under the last line: Cue's place.
+                    .with_list_style(gpui_kit::StyleRefinement::default().pb(px(if roomy {
+                        crate::cue::ROOM
+                    } else {
+                        0.
+                    })))
                     // The jump button's row spans the width; a right margin
                     // of the card's inset centres it on the rows instead.
                     .with_jump_button_style(gpui_kit::StyleRefinement::default().mr(px(inset)))
@@ -5306,6 +5330,8 @@ impl WorkspaceView {
                             // As wide as the words over it.
                             .max_w(p.content_width - px(2. * side_pad))
                             .gap_1()
+                            // Cue looks over whatever is on top here.
+                            .children(cue.is_some().then(|| self.cue.read(cx).edge()))
                             .when(!pinned.is_empty(), |d| {
                                 // A long one scrolls: its buttons and the box
                                 // below stay in the window.
@@ -5344,17 +5370,6 @@ impl WorkspaceView {
                                         })
                                     }),
                             )
-                            .when(empty && roomy, |d| {
-                                d.child(
-                                    div().relative().w_full().child(
-                                        div()
-                                            .absolute()
-                                            .right(px(32.))
-                                            .bottom(px(-5.))
-                                            .child(ink::cue(p)),
-                                    ),
-                                )
-                            })
                             .child(
                                 v_flex()
                                     .id("composer-card")
@@ -5467,6 +5482,7 @@ impl WorkspaceView {
                                         let id = thread_id.clone();
                                         cx.listener(
                                             move |this, paths: &gpui_kit::ExternalPaths, _, cx| {
+                                                this.cue.update(cx, |cue, cx| cue.swallowed(cx));
                                                 this.attach_paths(
                                                     id.clone(),
                                                     paths.paths().to_vec(),
@@ -5596,6 +5612,11 @@ impl WorkspaceView {
                 )
             })
             .children(preview)
+            .children(cue.map(|news| {
+                self.cue
+                    .update(cx, |cue, _| cue.tell(&news, roomy, cue_aside, p));
+                self.cue.clone()
+            }))
             .into_any_element()
     }
 
