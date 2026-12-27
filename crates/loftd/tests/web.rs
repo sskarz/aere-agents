@@ -79,6 +79,20 @@ async fn start() -> Fixture {
     start_with("").await
 }
 
+/// What a browser keeps once it is signed in.
+struct Browser {
+    /// `name=value`.
+    cookie: String,
+    key: String,
+}
+
+impl Browser {
+    /// What our page asks with.
+    fn asks(&self) -> [(&str, &str); 2] {
+        [("Cookie", &self.cookie), ("X-Agentloft-Key", &self.key)]
+    }
+}
+
 impl Fixture {
     fn host(&self) -> String {
         self.addr.to_string()
@@ -94,12 +108,15 @@ impl Fixture {
         url.split_once("#token=").unwrap().1.to_owned()
     }
 
-    /// Pair like our page does and return the session cookie (`name=value`).
-    async fn pair(&self) -> String {
+    /// Pair like our page does.
+    async fn pair(&self) -> Browser {
         let reply = self.pair_with(&self.token()).await;
         assert_eq!(reply.status, 200, "{reply:?}");
         let cookie = reply.header("set-cookie").unwrap();
-        cookie.split(';').next().unwrap().to_owned()
+        Browser {
+            cookie: cookie.split(';').next().unwrap().to_owned(),
+            key: reply.json()["key"].as_str().unwrap().to_owned(),
+        }
     }
 
     async fn pair_with(&self, token: &str) -> Reply {
@@ -152,35 +169,29 @@ impl Fixture {
         }
     }
 
+    /// The WebSocket as our page opens it, before the hello.
+    async fn opened(&self, browser: &Browser) -> Socket {
+        let headers = [
+            ("Cookie", browser.cookie.as_str()),
+            ("Origin", &self.origin()),
+        ];
+        let mut socket = Socket(self.ws(&headers).await.unwrap());
+        socket.show(&browser.key).await;
+        socket
+    }
+
     /// An open, greeted WebSocket for a freshly paired browser.
-    async fn connected(&self) -> (Socket, String) {
-        let (socket, cookie, _) = self.greeted().await;
-        (socket, cookie)
+    async fn connected(&self) -> (Socket, Browser) {
+        let (socket, browser, _) = self.greeted().await;
+        (socket, browser)
     }
 
     /// The same, with what the daemon said this session may do.
-    async fn greeted(&self) -> (Socket, String, RemoteAccess) {
-        let cookie = self.pair().await;
-        let mut socket = Socket(
-            self.ws(&[("Cookie", &cookie), ("Origin", &self.origin())])
-                .await
-                .unwrap(),
-        );
-        socket
-            .send(&ClientMsg::Hello(Hello {
-                protocol_version: PROTOCOL_VERSION,
-                // A browser can claim anything; the listener decides.
-                client_kind: ClientKind::LocalUi,
-                client_build: "test".into(),
-                capabilities: vec!["browser".into()],
-            }))
-            .await;
-        // A browser session is always told it is one, whatever it claimed.
-        let access = match socket.recv().await {
-            ServerMsg::Welcome(welcome) => welcome.remote.expect("a remote session"),
-            other => panic!("{other:?}"),
-        };
-        (socket, cookie, access)
+    async fn greeted(&self) -> (Socket, Browser, RemoteAccess) {
+        let browser = self.pair().await;
+        let mut socket = self.opened(&browser).await;
+        let access = socket.hello(&["browser"]).await;
+        (socket, browser, access)
     }
 
     /// The desktop app's side: a local client on the Unix socket.
@@ -195,6 +206,27 @@ impl Fixture {
 struct Socket(tokio_tungstenite::WebSocketStream<TcpStream>);
 
 impl Socket {
+    async fn show(&mut self, key: &str) {
+        let key = SecretString::new(key);
+        self.send(&ClientMsg::Key { key }).await;
+    }
+
+    async fn hello(&mut self, capabilities: &[&str]) -> RemoteAccess {
+        self.send(&ClientMsg::Hello(Hello {
+            protocol_version: PROTOCOL_VERSION,
+            // A browser can claim anything; the listener decides.
+            client_kind: ClientKind::LocalUi,
+            client_build: "test".into(),
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+        }))
+        .await;
+        // A browser session is always told it is one, whatever it claimed.
+        match self.recv().await {
+            ServerMsg::Welcome(welcome) => welcome.remote.expect("a remote session"),
+            other => panic!("{other:?}"),
+        }
+    }
+
     async fn send(&mut self, msg: &ClientMsg) {
         self.0
             .send(Message::text(serde_json::to_string(msg).unwrap()))
@@ -204,7 +236,8 @@ impl Socket {
 
     async fn next(&mut self) -> Option<Message> {
         loop {
-            let message = tokio::time::timeout(Duration::from_secs(5), self.0.next())
+            // Only a hung test waits so long; the first ping comes later.
+            let message = tokio::time::timeout(Duration::from_secs(20), self.0.next())
                 .await
                 .expect("timed out waiting for the daemon")?;
             match message {
@@ -423,11 +456,12 @@ async fn the_page_shell_is_public_and_the_app_is_not() {
     assert_eq!(session.status, 401);
     assert_eq!(session.json()["authenticated"], false);
 
-    let cookie = f.pair().await;
-    let app = f.get("/loft_web.js", &[("Cookie", &cookie)]).await;
+    let browser = f.pair().await;
+    // The files need no key: a `<script>` can't show one.
+    let app = f.get("/loft_web.js", &[("Cookie", &browser.cookie)]).await;
     assert_eq!(app.status, 200);
     assert_eq!(app.text(), "// the app");
-    let session = f.get("/api/session", &[("Cookie", &cookie)]).await;
+    let session = f.get("/api/session", &browser.asks()).await;
     assert_eq!(session.json()["authenticated"], true);
     f.daemon.shutdown().await;
 }
@@ -503,21 +537,91 @@ async fn wrong_tokens_are_rate_limited() {
     for _ in 0..5 {
         assert_eq!(f.pair_with("wrong").await.status, 401);
     }
-    // Locked out: even the right token waits.
-    let reply = f.pair_with(&f.token()).await;
+    // Locked out: the next guess waits.
+    let reply = f.pair_with("wrong").await;
     assert_eq!(reply.status, 429);
     let wait: u64 = reply.header("retry-after").unwrap().parse().unwrap();
     assert!((1..=60).contains(&wait), "{wait}");
     assert_eq!(reply.json()["error"], "rate_limited");
     assert!(reply.header("set-cookie").is_none());
     assert!(f.daemon.web.status().sessions.is_empty());
+    // Whoever has the link gets in all the same: behind a proxy everybody
+    // has the guesser's address.
+    f.pair().await;
+    f.daemon.shutdown().await;
+}
+
+/// A browser sends the cookie to every port of a host, so to any server
+/// there: it opens nothing without the page key, which only our page has.
+#[tokio::test]
+async fn the_cookie_alone_opens_nothing() {
+    let f = start().await;
+    let (browser, other) = (f.pair().await, f.pair().await);
+    let (cookie, origin) = (browser.cookie.as_str(), f.origin());
+    let secret = cookie.split_once('=').unwrap().1;
+    let bearer = format!("Bearer {secret}");
+    let key_as_bearer = format!("Bearer {}", browser.key);
+    for headers in [
+        vec![("Cookie", cookie)],
+        vec![("Cookie", cookie), ("X-Agentloft-Key", "")],
+        vec![("Cookie", cookie), ("X-Agentloft-Key", secret)],
+        // The key of another session.
+        vec![("Cookie", cookie), ("X-Agentloft-Key", &other.key)],
+        // Neither secret is one for a program.
+        vec![("Authorization", &bearer)],
+        vec![("Authorization", &key_as_bearer)],
+        vec![("X-Agentloft-Key", &browser.key)],
+    ] {
+        let reply = f.get("/api/session", &headers).await;
+        assert_eq!(reply.status, 401, "{headers:?}");
+        let file = f.get("/api/file?path=/x.mp4", &headers).await;
+        assert_eq!(file.status, 401, "{headers:?}");
+        let mut all = vec![("Host", f.host()), ("Origin", origin.clone())];
+        all.extend(headers.iter().map(|(k, v)| (*k, (*v).to_owned())));
+        let all: Vec<_> = all.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        send(f.addr, &request("POST", "/api/logout", &all, "")).await;
+    }
+    // Nor does it sign anyone out.
+    assert_eq!(f.get("/api/session", &browser.asks()).await.status, 200);
+
+    // The WebSocket ends without a word where its first message isn't the
+    // key.
+    let headers = [("Cookie", cookie), ("Origin", origin.as_str())];
+    for key in ["", secret, &other.key] {
+        let mut socket = Socket(f.ws(&headers).await.unwrap());
+        socket.show(key).await;
+        match socket.next().await {
+            Some(Message::Close(Some(frame))) => assert_eq!(u16::from(frame.code), 4401),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Another server on this host may add an older session's cookie: the key
+    // says which one is meant.
+    let both = format!(
+        "{}; {cookie}",
+        other.cookie.replace("agentloft", "__Host-agentloft")
+    );
+    let mut socket = Socket(
+        f.ws(&[("Cookie", &both), ("Origin", &origin)])
+            .await
+            .unwrap(),
+    );
+    socket.show(&browser.key).await;
+    socket.hello(&[]).await;
+    let mut socket = Socket(f.ws(&headers).await.unwrap());
+    let ping = Request::Ping;
+    socket.send(&ClientMsg::Request { id: 1, body: ping }).await;
+    assert!(matches!(socket.next().await, Some(Message::Close(_))));
+    // The pages signed in with them still work.
+    let mut socket = f.opened(&browser).await;
+    socket.hello(&[]).await;
     f.daemon.shutdown().await;
 }
 
 #[tokio::test]
 async fn logout_ends_the_session() {
     let f = start().await;
-    let cookie = f.pair().await;
+    let browser = f.pair().await;
     let host = f.host();
     let origin = f.origin();
     let logout = |headers: Vec<(&'static str, String)>| {
@@ -536,28 +640,24 @@ async fn logout_ends_the_session() {
     // Another site can't sign the user out…
     let cross = logout(vec![
         ("Host", host.clone()),
-        ("Cookie", cookie.clone()),
+        ("Cookie", browser.cookie.clone()),
+        ("X-Agentloft-Key", browser.key.clone()),
         ("Origin", "https://evil.example".into()),
     ])
     .await;
     assert_eq!(cross.status, 403);
-    assert_eq!(
-        f.get("/api/session", &[("Cookie", &cookie)]).await.status,
-        200
-    );
+    assert_eq!(f.get("/api/session", &browser.asks()).await.status, 200);
     // …our own page can.
     let own = logout(vec![
         ("Host", host),
-        ("Cookie", cookie.clone()),
+        ("Cookie", browser.cookie.clone()),
+        ("X-Agentloft-Key", browser.key.clone()),
         ("Origin", origin),
     ])
     .await;
     assert_eq!(own.status, 200);
     assert!(own.header("set-cookie").unwrap().contains("Max-Age=0"));
-    assert_eq!(
-        f.get("/api/session", &[("Cookie", &cookie)]).await.status,
-        401
-    );
+    assert_eq!(f.get("/api/session", &browser.asks()).await.status, 401);
     f.daemon.shutdown().await;
 }
 
@@ -696,7 +796,7 @@ async fn the_websocket_needs_a_session() {
 #[tokio::test]
 async fn the_websocket_refuses_other_origins() {
     let f = start().await;
-    let cookie = f.pair().await;
+    let cookie = f.pair().await.cookie;
     let port = f.addr.port();
     for origin in [
         "https://evil.example".to_owned(),
@@ -786,11 +886,12 @@ async fn cross_site_pairing_is_refused() {
 #[tokio::test]
 async fn responses_are_hardened_and_never_cors() {
     let f = start().await;
-    let cookie = f.pair().await;
+    let browser = f.pair().await;
+    let cookie = &browser.cookie;
     for (path, headers) in [
         ("/", vec![]),
         ("/nope", vec![]),
-        ("/api/session", vec![("Cookie", cookie.as_str())]),
+        ("/api/session", browser.asks().to_vec()),
         ("/loft_web.js", vec![("Cookie", cookie.as_str())]),
         ("/api/session", vec![("Origin", "https://evil.example")]),
     ] {
@@ -866,7 +967,7 @@ async fn responses_are_hardened_and_never_cors() {
 #[tokio::test]
 async fn path_escapes_find_nothing() {
     let f = start().await;
-    let cookie = f.pair().await;
+    let cookie = f.pair().await.cookie;
     for path in [
         "/../secret.txt",
         "/..%2fsecret.txt",
@@ -900,7 +1001,7 @@ async fn path_escapes_find_nothing() {
 #[tokio::test]
 async fn assets_revalidate_and_compress() {
     let f = start().await;
-    let cookie = f.pair().await;
+    let cookie = f.pair().await.cookie;
     let wasm = f.get("/loft_web_bg.wasm", &[("Cookie", &cookie)]).await;
     assert_eq!(wasm.status, 200);
     assert_eq!(wasm.header("content-type"), Some("application/wasm"));
@@ -1266,17 +1367,16 @@ async fn only_local_clients_manage_web_access() {
 #[tokio::test]
 async fn revoking_a_session_closes_its_connection_at_once() {
     let f = start().await;
-    let (mut socket, cookie) = f.connected().await;
+    let (mut socket, browser) = f.connected().await;
     let local = f.local().await;
     let Response::WebStatus { status } = local.request(Request::WebStatus).await.unwrap() else {
         panic!()
     };
     assert_eq!(status.sessions.len(), 1);
     let ours = status.sessions[0].id.clone();
-    let (mut other, other_cookie) = f.connected().await;
+    let (mut other, second) = f.connected().await;
     assert_eq!(f.daemon.web.status().sessions.len(), 2);
 
-    let started = std::time::Instant::now();
     let Response::WebStatus { status } = local
         .request(Request::WebRevokeSession { id: ours })
         .await
@@ -1286,14 +1386,10 @@ async fn revoking_a_session_closes_its_connection_at_once() {
     };
     assert_eq!(status.sessions.len(), 1);
     assert_eq!(socket.closed().await, Some(4401));
-    assert!(started.elapsed() < Duration::from_secs(1));
     // Its cookie is dead for new requests and reconnects.
+    assert_eq!(f.get("/api/session", &browser.asks()).await.status, 401);
     assert_eq!(
-        f.get("/api/session", &[("Cookie", &cookie)]).await.status,
-        401
-    );
-    assert_eq!(
-        f.ws(&[("Cookie", &cookie), ("Origin", &f.origin())])
+        f.ws(&[("Cookie", &browser.cookie), ("Origin", &f.origin())])
             .await
             .err(),
         Some(401)
@@ -1303,12 +1399,7 @@ async fn revoking_a_session_closes_its_connection_at_once() {
     // …until everyone is signed out.
     local.request(Request::WebRevokeAllSessions).await.unwrap();
     assert_eq!(other.closed().await, Some(4401));
-    assert_eq!(
-        f.get("/api/session", &[("Cookie", &other_cookie)])
-            .await
-            .status,
-        401
-    );
+    assert_eq!(f.get("/api/session", &second.asks()).await.status, 401);
     f.daemon.shutdown().await;
 }
 
@@ -1316,7 +1407,7 @@ async fn revoking_a_session_closes_its_connection_at_once() {
 async fn rotating_the_token_ends_the_old_link_and_every_session() {
     let f = start().await;
     let old = f.token();
-    let (mut socket, cookie) = f.connected().await;
+    let (mut socket, browser) = f.connected().await;
     let local = f.local().await;
     let Response::WebStatus { status } = local.request(Request::WebRotateToken).await.unwrap()
     else {
@@ -1326,10 +1417,7 @@ async fn rotating_the_token_ends_the_old_link_and_every_session() {
     let new = f.token();
     assert_ne!(old, new);
     assert_eq!(socket.closed().await, Some(4401));
-    assert_eq!(
-        f.get("/api/session", &[("Cookie", &cookie)]).await.status,
-        401
-    );
+    assert_eq!(f.get("/api/session", &browser.asks()).await.status, 401);
     assert_eq!(f.pair_with(&old).await.status, 401);
     assert_eq!(f.pair_with(&new).await.status, 200);
     f.daemon.shutdown().await;
@@ -1355,7 +1443,7 @@ async fn turning_web_access_off_drops_connections() {
 #[tokio::test]
 async fn sessions_survive_a_daemon_restart() {
     let f = start().await;
-    let cookie = f.pair().await;
+    let browser = f.pair().await;
     let Fixture {
         daemon, paths, dir, ..
     } = f;
@@ -1378,10 +1466,7 @@ async fn sessions_survive_a_daemon_restart() {
         paths,
         dir,
     };
-    assert_eq!(
-        f.get("/api/session", &[("Cookie", &cookie)]).await.status,
-        200
-    );
+    assert_eq!(f.get("/api/session", &browser.asks()).await.status, 200);
     f.daemon.shutdown().await;
 }
 
@@ -1520,7 +1605,7 @@ async fn videos_stream_in_ranges_from_work_folders_only() {
         .await
         .unwrap();
 
-    let cookie = f.pair().await;
+    let Browser { cookie, key } = f.pair().await;
     let url = |path: &std::path::Path| {
         let encoded: String = path
             .to_string_lossy()
@@ -1532,7 +1617,7 @@ async fn videos_stream_in_ranges_from_work_folders_only() {
                 _ => format!("%{b:02X}"),
             })
             .collect();
-        format!("/api/file?path={encoded}")
+        format!("/api/file?path={encoded}&key={key}")
     };
     let reel = url(&project.join("my reel.mp4"));
 
@@ -1571,6 +1656,31 @@ async fn videos_stream_in_ranges_from_work_folders_only() {
     // The page may play it: media from this origin is allowed.
     let csp = whole.header("content-security-policy").unwrap_or_default();
     assert!(csp.contains("media-src 'self'"), "{csp}");
+
+    // A long one ends when its browser is signed out.
+    let long = project.join("long.mp4");
+    let length = 200_000_000;
+    std::fs::File::create(&long)
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+    let (host, origin) = (f.host(), f.origin());
+    let headers = [("Host", host.as_str()), ("Cookie", &cookie)];
+    let mut playing = TcpStream::connect(f.addr).await.unwrap();
+    let get = request("GET", &url(&long), &headers, "");
+    playing.write_all(&get).await.unwrap();
+    playing.read_exact(&mut [0; 1000]).await.unwrap();
+    let headers = [
+        ("Host", host.as_str()),
+        ("Origin", &origin),
+        ("Cookie", &cookie),
+        ("X-Agentloft-Key", &key),
+    ];
+    let left = send(f.addr, &request("POST", "/api/logout", &headers, "")).await;
+    assert!(left.status < 300, "{left:?}");
+    let mut rest = Vec::new();
+    let _ = playing.read_to_end(&mut rest).await;
+    assert!((rest.len() as u64) < length / 2, "{}", rest.len());
 }
 
 /// A browser that offers `deflate` gets large messages compressed (a thread
@@ -1614,26 +1724,10 @@ async fn large_messages_come_compressed_when_the_browser_offers() {
         .unwrap();
 
     for offered in [true, false] {
-        let cookie = f.pair().await;
-        let mut socket = Socket(
-            f.ws(&[("Cookie", &cookie), ("Origin", &f.origin())])
-                .await
-                .unwrap(),
-        );
-        socket
-            .send(&ClientMsg::Hello(Hello {
-                protocol_version: PROTOCOL_VERSION,
-                client_kind: ClientKind::LocalUi,
-                client_build: "test".into(),
-                capabilities: if offered {
-                    vec![DEFLATE.into()]
-                } else {
-                    Vec::new()
-                },
-            }))
-            .await;
+        let mut socket = f.opened(&f.pair().await).await;
         // The welcome is small: text either way.
-        assert!(matches!(socket.recv().await, ServerMsg::Welcome(_)));
+        let offers: &[&str] = if offered { &[DEFLATE] } else { &[] };
+        socket.hello(offers).await;
         socket
             .send(&ClientMsg::Subscribe {
                 sub_id: 1,

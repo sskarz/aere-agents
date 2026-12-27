@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! WordprocessingML (`.docx`) → Markdown.
 
 use std::collections::{HashMap, HashSet};
@@ -87,6 +88,7 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<WordDoc> {
     if title.is_none() {
         title = cx.pkg.core_title();
     }
+    md::cut(&mut markdown, md::MAX_BYTES);
     Ok(WordDoc {
         title,
         markdown,
@@ -1234,9 +1236,16 @@ fn hyperlink_from_instr(instr: &str) -> Option<String> {
     None
 }
 
+/// A longer link isn't one a person follows, and a document can put the same
+/// one on every word.
+const MAX_URL_BYTES: usize = 4096;
+
 /// Only links a viewer can safely open: web, mail and phone links.
 pub fn safe_url(url: &str) -> Option<String> {
     let url = url.trim();
+    if url.len() > MAX_URL_BYTES || url.chars().any(char::is_control) {
+        return None;
+    }
     let lower = url.to_ascii_lowercase();
     let ok = ["http://", "https://", "mailto:", "ftp://", "tel:"]
         .iter()
@@ -1410,6 +1419,15 @@ fn flatten_blocks(blocks: &[Block], sep: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_a_person_would_not_follow_are_left_out() {
+        let of = |length: usize| "https://".to_owned() + &"a".repeat(length - 8);
+        assert!(safe_url(&of(MAX_URL_BYTES)).is_some());
+        assert!(safe_url(&of(MAX_URL_BYTES + 1)).is_none());
+        assert!(safe_url("https://x.y/a\nb").is_none());
+        assert!(safe_url("file:///a").is_none());
+    }
 
     #[test]
     fn field_instructions() {

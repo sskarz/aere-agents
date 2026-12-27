@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A video or audio file, played where it is shown: in a reply or a
 //! message (a Markdown image whose target is one), and in the file viewer.
 //! Either is streamed from its file, whatever its size; audio gets a bar of
@@ -363,6 +364,10 @@ mod imp {
                     }
                     _ => out.push_str(&format!("%{b:02X}")),
                 }
+            }
+            if let Some(key) = loft_client::web::page_key() {
+                out.push_str("&key=");
+                out.push_str(&key);
             }
             out
         }

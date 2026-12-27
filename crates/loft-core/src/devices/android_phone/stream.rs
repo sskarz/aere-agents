@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A phone's screen as pictures, with nothing installed on it: the system's
 //! own `screenrecord` streams H.264 through `adb exec-out`, decoded here by
 //! VideoToolbox (macOS), else by ffmpeg when it is installed; without
@@ -14,7 +15,7 @@ use super::adb::Adb;
 use super::h264::{Splitter, Unit};
 use super::touch::Rotation;
 use super::{PICTURE_MAX, fit, jpeg_size};
-use crate::devices::Picture;
+use crate::devices::{Picture, limits};
 use anyhow::{anyhow, bail};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -27,6 +28,8 @@ use tokio::time::Instant;
 /// At most this many pictures a second.
 const PICTURE_EVERY: Duration = Duration::from_millis(33);
 const JPEG_QUALITY: u8 = 80;
+/// The largest JPEG taken from ffmpeg.
+const MAX_JPEG: usize = 16 << 20;
 /// The recording's bit rate: plenty for a phone's screen at this size, and
 /// light on Wi-Fi.
 const BIT_RATE: &str = "8000000";
@@ -408,7 +411,14 @@ impl Drop for StopOnPhone {
     }
 }
 
-/// Read the stream through `splitter`: `on_units` gets the units it gives
+/// Some of the stream, and the units that are complete with it. No bytes:
+/// the stream paused.
+type Piece = (Vec<u8>, Vec<Unit>);
+
+/// How many pieces may wait for the decoder. Then the phone waits too.
+const PIECES: usize = 4;
+
+/// Read the stream through a [`Splitter`]: `decoder` gets the units it gives
 /// out, as they come and when the stream pauses (for as long as `quiet`
 /// says). A picture found to have come in parts asks for a new recording
 /// and makes the wait longer.
@@ -418,20 +428,24 @@ async fn read_stream(
     quiet: &Quiet,
     nth: u64,
     tx: &Tx,
-    mut on_units: impl FnMut(&[u8], Vec<Unit>) -> anyhow::Result<()>,
+    decoder: mpsc::Sender<Piece>,
 ) -> anyhow::Result<()> {
+    let send = async |piece: Piece| {
+        let sent = decoder.send(piece).await;
+        sent.map_err(|_| anyhow!("the decoder stopped"))
+    };
     let mut splitter = Splitter::default();
     let mut chunk = vec![0u8; 256 * 1024];
     let mut bytes = first;
     let mut pending = false;
     loop {
         if !bytes.is_empty() {
-            let units = splitter.push(&bytes);
+            let units = splitter.push(&bytes)?;
             if splitter.take_broken() {
                 quiet.longer();
                 let _ = tx.send((nth, Msg::Renew));
             }
-            on_units(&bytes, units)?;
+            send((std::mem::take(&mut bytes), units)).await?;
             pending = true;
         }
         let n = if pending {
@@ -440,8 +454,7 @@ async fn read_stream(
                 Ok(n) => n?,
                 Err(_) => {
                     pending = false;
-                    bytes.clear();
-                    on_units(&[], splitter.flush())?;
+                    send((Vec::new(), splitter.flush()?)).await?;
                     continue;
                 }
             }
@@ -449,11 +462,9 @@ async fn read_stream(
             out.read(&mut chunk).await?
         };
         if n == 0 {
-            on_units(&[], splitter.flush())?;
-            return Ok(());
+            return send((Vec::new(), splitter.flush()?)).await;
         }
-        bytes.clear();
-        bytes.extend_from_slice(&chunk[..n]);
+        bytes = chunk[..n].to_vec();
     }
 }
 
@@ -468,7 +479,7 @@ async fn videotoolbox(
     use super::videotoolbox::{Decoder, Pixels};
     let latest: Arc<std::sync::Mutex<Option<Pixels>>> = Arc::default();
     let ready = Arc::new(tokio::sync::Notify::new());
-    let (units_tx, units_rx) = std::sync::mpsc::channel::<Unit>();
+    let (units_tx, mut units_rx) = mpsc::channel::<Piece>(PIECES);
     let (failed_tx, mut failed) = watch::channel::<Option<String>>(None);
     // Decode every picture (each needs the one before), on a thread of its
     // own: VideoToolbox decodes synchronously.
@@ -479,37 +490,41 @@ async fn videotoolbox(
             .spawn(move || {
                 let mut decoder: Option<Decoder> = None;
                 let mut errors = 0;
-                while let Ok(unit) = units_rx.recv() {
-                    match unit {
-                        Unit::Params { sps, pps } => match Decoder::new(&sps, &pps, PICTURE_MAX) {
-                            Ok(d) => decoder = Some(d),
-                            Err(e) => {
-                                failed_tx.send_replace(Some(format!("{e:#}")));
-                                return;
-                            }
-                        },
-                        Unit::Frame { nals, .. } => {
-                            let Some(decoder) = decoder.as_mut() else {
-                                continue;
-                            };
-                            match decoder.decode(&nals) {
-                                Ok(Some(pixels)) => {
-                                    errors = 0;
-                                    *latest.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        Some(pixels);
-                                    ready.notify_one();
-                                }
-                                Ok(None) => {}
-                                Err(e) => {
-                                    // Pictures that refer to a broken one
-                                    // fail too: start from a keyframe.
-                                    errors += 1;
-                                    if errors == 3 {
-                                        let _ = tx.send((nth, Msg::Renew));
-                                    }
-                                    if errors >= 120 {
+                while let Some((_, units)) = units_rx.blocking_recv() {
+                    for unit in units {
+                        match unit {
+                            Unit::Params { sps, pps } => {
+                                match Decoder::new(&sps, &pps, PICTURE_MAX) {
+                                    Ok(d) => decoder = Some(d),
+                                    Err(e) => {
                                         failed_tx.send_replace(Some(format!("{e:#}")));
                                         return;
+                                    }
+                                }
+                            }
+                            Unit::Frame { nals, .. } => {
+                                let Some(decoder) = decoder.as_mut() else {
+                                    continue;
+                                };
+                                match decoder.decode(&nals) {
+                                    Ok(Some(pixels)) => {
+                                        errors = 0;
+                                        *latest.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some(pixels);
+                                        ready.notify_one();
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        // Pictures that refer to a broken one
+                                        // fail too: start from a keyframe.
+                                        errors += 1;
+                                        if errors == 3 {
+                                            let _ = tx.send((nth, Msg::Renew));
+                                        }
+                                        if errors >= 120 {
+                                            failed_tx.send_replace(Some(format!("{e:#}")));
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -552,14 +567,7 @@ async fn videotoolbox(
         })
     };
     let _encoding = AbortOnDrop(encoding.abort_handle());
-    let read = read_stream(out, first, quiet, nth, tx, |_, units| {
-        for unit in units {
-            units_tx
-                .send(unit)
-                .map_err(|_| anyhow!("the decoder stopped"))?;
-        }
-        Ok(())
-    });
+    let read = read_stream(out, first, quiet, nth, tx, units_tx);
     let result = tokio::select! {
         read = read => read,
         _ = failed.wait_for(Option::is_some) => Ok(()),
@@ -607,6 +615,9 @@ async fn through_ffmpeg(
             // before the first picture and refuses its colour range.
             "-flags",
             "low_delay",
+            // A recording has our size or, at first refused, the screen's.
+            "-max_pixels",
+            limits::MAX_PIXELS_TEXT,
             "-probesize",
             "32",
             "-analyzeduration",
@@ -634,21 +645,16 @@ async fn through_ffmpeg(
     let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no input"))?;
     let mut jpegs = child.stdout.take().ok_or_else(|| anyhow!("no output"))?;
     // H.264 in: pass it on as it comes, with a delimiter when it pauses.
-    let (bytes_tx, mut bytes_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (bytes_tx, mut bytes_rx) = mpsc::channel::<Piece>(PIECES);
     let feed = async move {
-        while let Some(bytes) = bytes_rx.recv().await {
-            stdin.write_all(&bytes).await?;
+        while let Some((bytes, _)) = bytes_rx.recv().await {
+            let bytes = if bytes.is_empty() { AUD } else { &bytes };
+            stdin.write_all(bytes).await?;
             stdin.flush().await?;
         }
         anyhow::Ok(())
     };
-    // The bytes as they come; a delimiter once the stream pauses.
-    let read = read_stream(out, first, quiet, nth, tx, |bytes, _| {
-        let bytes = if bytes.is_empty() { AUD } else { bytes };
-        bytes_tx
-            .send(bytes.to_vec())
-            .map_err(|_| anyhow!("ffmpeg stopped"))
-    });
+    let read = read_stream(out, first, quiet, nth, tx, bytes_tx);
     // JPEGs out: the newest, at most every PICTURE_EVERY.
     let pictures = async {
         let mut buf = Vec::new();
@@ -677,6 +683,9 @@ async fn through_ffmpeg(
             buf.extend_from_slice(&chunk[..n]);
             while let Some(jpeg) = next_jpeg(&mut buf) {
                 held = Some(jpeg);
+            }
+            if buf.len() > MAX_JPEG {
+                bail!("ffmpeg gave a picture that is too large");
             }
             if held.is_some() && last_sent.elapsed() >= PICTURE_EVERY {
                 send_jpeg(held.take().expect("checked"), nth, tx)?;
@@ -757,11 +766,10 @@ pub fn raw_picture(raw: &[u8]) -> anyhow::Result<Picture> {
         word(4).unwrap_or(0),
         word(8).unwrap_or(0),
     );
-    let pixels = (w as usize) * (h as usize) * 4;
-    if w == 0 || h == 0 || raw.len() < pixels + 12 {
+    let pixels = limits::size(w, h).map_or(usize::MAX, |(w, h)| (w * h * 4) as usize);
+    let Some(header) = raw.len().checked_sub(pixels) else {
         bail!("screencap gave {} bytes, not a picture", raw.len());
-    }
-    let header = raw.len() - pixels;
+    };
     if header != 12 && header != 16 {
         bail!("screencap's picture has a header of {header} bytes");
     }

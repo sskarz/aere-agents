@@ -15,10 +15,13 @@
 //! - A thread with full access isn't asked, as everywhere else.
 //!
 //! `pages::holds` holds back what a tab loads until the answer is there.
+//!
+//! The person's phones, and the apps on any device, are asked about in the
+//! same way ([`Wanted`], ADR-0020 §4).
 
 use crate::agent_limits::refused;
 use crate::{Core, CoreResult, lock};
-use loft_protocol::{DecisionKind, PermissionMode, ThreadId};
+use loft_protocol::{DecisionKind, DeviceId, PermissionMode, ThreadId};
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -145,6 +148,27 @@ impl std::fmt::Display for Site {
     }
 }
 
+/// What an agent has to be allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    Site(Site),
+    /// To see and use one of the person's own phones.
+    Phone(DeviceId),
+    /// To put apps on a device, take them off, and say what they may do
+    /// there. An app on an iOS simulator is a program of the person's on
+    /// this computer, which no agent's sandbox holds.
+    Apps(DeviceId),
+}
+
+impl Wanted {
+    fn covers(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Site(allowed), Self::Site(site)) => allowed.covers(site),
+            _ => self == other,
+        }
+    }
+}
+
 /// What the browser asks before an agent uses a site.
 pub trait Gate: Send + Sync + std::fmt::Debug {
     /// Whether the agent may use `site` as things are.
@@ -170,25 +194,25 @@ const MAX_CARDS: usize = 3;
 #[derive(Default)]
 struct Answers {
     /// Allowed until the engine stops, and until the turn ends.
-    session: Vec<Site>,
-    turn: Vec<Site>,
-    declined: Vec<Site>,
+    session: Vec<Wanted>,
+    turn: Vec<Wanted>,
+    declined: Vec<Wanted>,
     /// How many of its sessions run: for a moment two, where one begins
     /// while the last is still ending.
     sessions: usize,
     /// The last of them has ended or is being stopped, and no other began.
     left: bool,
     /// The cards that are up, with who waits for them.
-    asking: Vec<(Site, watch::Receiver<Option<bool>>)>,
-    /// Since when a card is up, and how long others were.
+    asking: Vec<(Wanted, watch::Receiver<Option<bool>>)>,
+    /// Since when a card about a site is up, and how long others were.
     since: Option<Instant>,
     waited: Duration,
 }
 
 impl Answers {
-    fn allow(&self, site: &Site) -> bool {
+    fn allow(&self, wanted: &Wanted) -> bool {
         let mut allowed = self.session.iter().chain(&self.turn);
-        allowed.any(|a| a.covers(site))
+        allowed.any(|allowed| allowed.covers(wanted))
     }
 }
 
@@ -196,7 +220,7 @@ impl Answers {
 #[derive(Default)]
 pub(crate) struct Sites(Mutex<HashMap<ThreadId, Answers>>);
 
-/// How a site stands, when an agent wants it.
+/// How something stands, when an agent wants it.
 enum Standing {
     Allowed,
     Declined,
@@ -209,44 +233,48 @@ enum Standing {
 }
 
 impl Sites {
-    fn allows(&self, thread: &ThreadId, site: &Site) -> bool {
-        lock(&self.0).get(thread).is_some_and(|a| a.allow(site))
+    pub(crate) fn allows(&self, thread: &ThreadId, wanted: &Wanted) -> bool {
+        lock(&self.0).get(thread).is_some_and(|a| a.allow(wanted))
     }
 
+    /// How long cards about sites were up: what a browser command waits for.
     fn waited(&self, thread: &ThreadId) -> Duration {
         lock(&self.0).get(thread).map_or(Duration::ZERO, |a| {
             a.waited + a.since.map_or(Duration::ZERO, |since| since.elapsed())
         })
     }
 
-    /// Where `site` stands; from now on a card is up if it was unasked.
-    fn want(&self, thread: &ThreadId, site: &Site) -> Standing {
+    /// Where `wanted` stands; from now on a card is up if it was unasked.
+    fn want(&self, thread: &ThreadId, wanted: &Wanted) -> Standing {
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
-        if answers.allow(site) {
+        if answers.allow(wanted) {
             return Standing::Allowed;
         }
-        if let Some((_, answer)) = answers.asking.iter().find(|(asked, _)| asked == site) {
+        if let Some((_, answer)) = answers.asking.iter().find(|(asked, _)| asked == wanted) {
             return Standing::Asked(answer.clone());
         }
-        if answers.declined.contains(site) {
+        if answers.declined.contains(wanted) {
             return Standing::Declined;
         }
         if answers.asking.len() >= MAX_CARDS {
             return Standing::TooMany;
         }
         let (say, answer) = watch::channel(None);
-        answers.asking.push((site.clone(), answer.clone()));
-        answers.since.get_or_insert_with(Instant::now);
+        answers.asking.push((wanted.clone(), answer.clone()));
+        if matches!(wanted, Wanted::Site(_)) {
+            answers.since.get_or_insert_with(Instant::now);
+        }
         Standing::Unasked(say, answer)
     }
 
-    /// The card for `site` was answered, or went away unanswered (`None`).
-    fn answered(&self, thread: &ThreadId, site: &Site, decision: Option<DecisionKind>) {
+    /// The card for `wanted` was answered, or went away unanswered (`None`).
+    fn answered(&self, thread: &ThreadId, wanted: &Wanted, decision: Option<DecisionKind>) {
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
-        answers.asking.retain(|(asked, _)| asked != site);
-        if answers.asking.is_empty()
+        answers.asking.retain(|(asked, _)| asked != wanted);
+        let of_a_site = |(asked, _): &(Wanted, _)| matches!(asked, Wanted::Site(_));
+        if !answers.asking.iter().any(of_a_site)
             && let Some(since) = answers.since.take()
         {
             answers.waited += since.elapsed();
@@ -257,7 +285,7 @@ impl Sites {
             Some(_) => &mut answers.declined,
             None => return,
         };
-        list.push(site.clone());
+        list.push(wanted.clone());
     }
 
     /// The thread's turn ended, and the answers that were for it. Whether
@@ -304,12 +332,13 @@ impl Sites {
         lock(&self.0).remove(thread);
     }
 
-    /// Every yes is taken back. Whose they were.
+    /// Every yes to a site is taken back. Whose they were.
     fn forget(&self) -> Vec<ThreadId> {
         let mut threads = lock(&self.0);
         for answers in threads.values_mut() {
-            answers.session.clear();
-            answers.turn.clear();
+            for allowed in [&mut answers.session, &mut answers.turn] {
+                allowed.retain(|a| !matches!(a, Wanted::Site(_)));
+            }
         }
         threads.keys().cloned().collect()
     }
@@ -348,7 +377,8 @@ impl std::fmt::Debug for ThreadGate {
 impl Gate for ThreadGate {
     fn allows(&self, site: &Site) -> bool {
         self.core.upgrade().is_some_and(|core| {
-            core.sites.allows(&self.thread, site) || core.has_full_access(&self.thread)
+            core.sites.allows(&self.thread, &Wanted::Site(site.clone()))
+                || core.has_full_access(&self.thread)
         })
     }
 
@@ -428,59 +458,68 @@ impl Core {
         site: Site,
         form: bool,
     ) -> CoreResult<()> {
-        let declined = || {
-            refused(format!(
-                "The user didn't allow {site} in the browser. Don't try another way to get \
-                 there; ask them what they want instead."
-            ))
+        let name = site.on_card();
+        let title = if form {
+            format!("send a form to {name}, and use it in this project's browser")
+        } else {
+            format!("use {name} in this project's browser")
         };
+        let reason = "The agent sees and does there what you can.".to_owned();
+        let declined = format!(
+            "The user didn't allow {site} in the browser. Don't try another way to get \
+             there; ask them what they want instead."
+        );
+        self.ask_for(thread, Wanted::Site(site), title, reason, &name, declined)
+            .await
+    }
+
+    /// Ask the person whether `thread`'s agent may have what is `wanted`,
+    /// unless they said already. `covers` is what the card says a yes that
+    /// lasts is for, `declined` what the agent is told when it may not.
+    pub(crate) async fn ask_for(
+        self: &Arc<Self>,
+        thread: &ThreadId,
+        wanted: Wanted,
+        title: String,
+        reason: String,
+        covers: &str,
+        declined: String,
+    ) -> CoreResult<()> {
         if self.has_full_access(thread) {
             return Ok(());
         }
-        let mut answer = match self.sites.want(thread, &site) {
+        let mut answer = match self.sites.want(thread, &wanted) {
             Standing::Allowed => return Ok(()),
-            Standing::Declined => return Err(declined()),
+            Standing::Declined => return Err(refused(declined)),
             Standing::TooMany => {
                 return Err(refused(format!(
-                    "The user is being asked about {MAX_CARDS} other sites already, so {site} \
-                     wasn't opened. Wait for their answers."
+                    "The user is being asked {MAX_CARDS} other things already, so they weren't \
+                     asked to let you {title}. Wait for their answers."
                 )));
             }
             Standing::Asked(answer) => answer,
             Standing::Unasked(say, answer) => {
                 // A task of its own: the card stays up, and its answer
                 // counts, whoever stops waiting for it.
-                let (core, thread, site) = (self.clone(), thread.clone(), site.clone());
-                let name = site.on_card();
+                let (core, thread) = (self.clone(), thread.clone());
+                let covers = format!("{covers} in this chat, until Aere stops");
                 tokio::spawn(async move {
                     let note = {
-                        let (core, thread, site) = (core.clone(), thread.clone(), site.clone());
-                        move |decision| core.sites.answered(&thread, &site, Some(decision))
+                        let (core, thread, wanted) = (core.clone(), thread.clone(), wanted.clone());
+                        move |decision| core.sites.answered(&thread, &wanted, Some(decision))
                     };
+                    let options = vec![
+                        DecisionKind::AllowOnce,
+                        DecisionKind::AllowSession,
+                        DecisionKind::Deny,
+                    ];
                     let decision = core
-                        .ask_agent_for(
-                            &thread,
-                            if form {
-                                format!(
-                                    "send a form to {name}, and use it in this project's browser"
-                                )
-                            } else {
-                                format!("use {name} in this project's browser")
-                            },
-                            "The agent sees and does there what you can.".to_owned(),
-                            Some(format!("{name} in this chat, until Aere stops")),
-                            vec![
-                                DecisionKind::AllowOnce,
-                                DecisionKind::AllowSession,
-                                DecisionKind::Deny,
-                            ],
-                            note,
-                        )
+                        .ask_agent_for(&thread, title, reason, Some(covers), options, note)
                         .await
                         .ok()
                         .flatten();
                     if decision.is_none() {
-                        core.sites.answered(&thread, &site, None);
+                        core.sites.answered(&thread, &wanted, None);
                     }
                     say.send_replace(Some(matches!(
                         decision,
@@ -494,7 +533,7 @@ impl Core {
         if allowed.is_ok_and(|a| *a == Some(true)) {
             Ok(())
         } else {
-            Err(declined())
+            Err(refused(declined))
         }
     }
 }
@@ -671,8 +710,12 @@ mod tests {
         assert!(!site("http://localhost:3000").covers(&site("http://localhost:3001")));
     }
 
-    fn unasked(sites: &Sites, thread: &ThreadId, site: &Site) -> bool {
-        matches!(sites.want(thread, site), Standing::Unasked(..))
+    fn unasked(sites: &Sites, thread: &ThreadId, wanted: &Wanted) -> bool {
+        matches!(sites.want(thread, wanted), Standing::Unasked(..))
+    }
+
+    fn wanted(url: &str) -> Wanted {
+        Wanted::Site(site(url))
     }
 
     #[test]
@@ -684,7 +727,7 @@ mod tests {
             "https://always.test",
             "https://no.test",
         ]
-        .map(site);
+        .map(wanted);
         for (site, decision) in [
             (&once, DecisionKind::AllowOnce),
             (&always, DecisionKind::AllowSession),
@@ -736,10 +779,26 @@ mod tests {
     }
 
     #[test]
+    fn a_yes_to_a_phone_is_not_one_to_its_apps() {
+        let sites = Sites::default();
+        let thread = ThreadId::new();
+        let [mine, other] = ["one", "two"].map(DeviceId::android_phone);
+        let yes = Some(DecisionKind::AllowSession);
+        sites.answered(&thread, &Wanted::Phone(mine.clone()), yes);
+        sites.answered(&thread, &wanted("https://here.test"), yes);
+        assert!(!sites.allows(&thread, &Wanted::Apps(mine.clone())));
+        assert!(!sites.allows(&thread, &Wanted::Phone(other)));
+        // The browser's cookies have nothing to do with it.
+        sites.forget();
+        assert!(sites.allows(&thread, &Wanted::Phone(mine)));
+        assert!(!sites.allows(&thread, &wanted("https://here.test")));
+    }
+
+    #[test]
     fn a_card_nobody_answered_is_no_answer() {
         let sites = Sites::default();
         let thread = ThreadId::new();
-        let here = site("https://here.test");
+        let here = wanted("https://here.test");
         assert!(unasked(&sites, &thread, &here));
         sites.answered(&thread, &here, None);
         assert!(!sites.allows(&thread, &here));
@@ -750,14 +809,14 @@ mod tests {
     fn only_the_time_a_card_is_up_counts_as_waiting() {
         let sites = Sites::default();
         let thread = ThreadId::new();
-        let here = site("https://here.test");
+        let here = wanted("https://here.test");
         assert_eq!(sites.waited(&thread), Duration::ZERO);
         let began = Instant::now();
         assert!(unasked(&sites, &thread, &here));
         std::thread::sleep(Duration::from_millis(5));
         // A second card at the same time adds nothing, and its answer
         // doesn't end the wait for the first.
-        let there = site("https://there.test");
+        let there = wanted("https://there.test");
         assert!(unasked(&sites, &thread, &there));
         sites.answered(&thread, &there, Some(DecisionKind::Deny));
         let first = sites.waited(&thread);
@@ -767,6 +826,9 @@ mod tests {
         sites.answered(&thread, &here, Some(DecisionKind::AllowOnce));
         let waited = sites.waited(&thread);
         assert!(waited >= first + Duration::from_millis(5) && waited <= began.elapsed());
+        // A card about something else keeps no browser command waiting.
+        let apps = Wanted::Apps(DeviceId::android("Pixel_8"));
+        assert!(unasked(&sites, &thread, &apps));
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(sites.waited(&thread), waited);
     }
@@ -776,7 +838,7 @@ mod tests {
         let sites = Sites::default();
         let thread = ThreadId::new();
         let some: Vec<_> = (0..=MAX_CARDS)
-            .map(|n| site(&format!("https://{n}.test")))
+            .map(|n| wanted(&format!("https://{n}.test")))
             .collect();
         let (last, first) = some.split_last().unwrap();
         for site in first {
@@ -858,7 +920,7 @@ mod tests {
     fn a_deleted_thread_leaves_no_answers() {
         let sites = Sites::default();
         let thread = ThreadId::new();
-        let here = site("https://here.test");
+        let here = wanted("https://here.test");
         sites.answered(&thread, &here, Some(DecisionKind::AllowSession));
         assert!(sites.allows(&thread, &here));
         sites.thread_deleted(&thread);

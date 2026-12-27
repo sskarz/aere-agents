@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Finding a project's icon on disk: its favicon in the usual places, the
 //! icon a page links to, else an icon-like image in an icon-ish folder.
 //! Shared by the desktop app (which looks itself) and the daemon (which
@@ -76,9 +77,21 @@ pub fn looks_like_image(path: &Path) -> bool {
             .is_some_and(|text| text.to_ascii_lowercase().contains("<svg"))
 }
 
+/// How much of a page is looked through.
+const MAX_PAGE: u64 = 1024 * 1024;
+
 /// The favicon a page links to (`<link rel="icon" href="/x.svg">`), if any.
 fn linked_icon(root: &Path, page: &str) -> Option<PathBuf> {
-    let html = std::fs::read_to_string(root.join(page)).ok()?;
+    use std::io::Read as _;
+    let page_file = root.join(page);
+    // A repository's page can be a link to a device or a pipe.
+    std::fs::metadata(&page_file)
+        .ok()
+        .filter(|file| file.is_file())?;
+    let mut html = Vec::new();
+    let file = std::fs::File::open(page_file).ok()?;
+    file.take(MAX_PAGE).read_to_end(&mut html).ok()?;
+    let html = String::from_utf8_lossy(&html);
     let lower = html.to_ascii_lowercase();
     let mut at = 0;
     while let Some(i) = lower[at..].find("<link") {
@@ -284,6 +297,34 @@ mod tests {
             find(dir.path()),
             Some(dir.path().join("public/favicon.png"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_that_is_no_file_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = dir.path().join("index.html");
+        std::os::unix::fs::symlink("/dev/zero", &page).unwrap();
+        assert_eq!(find(dir.path()), None);
+        std::fs::remove_file(&page).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&page).status();
+        assert!(made.unwrap().success());
+        assert_eq!(find(dir.path()), None);
+    }
+
+    #[test]
+    fn a_long_page_is_looked_through_at_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), PNG).unwrap();
+        let link = r#"<link rel="icon" href="x.png">"#;
+        let page = |before: usize| {
+            let html = format!("{}{link}", " ".repeat(before));
+            std::fs::write(dir.path().join("index.html"), html).unwrap();
+            find(dir.path()).is_some()
+        };
+        let most = usize::try_from(MAX_PAGE).unwrap();
+        assert!(page(most - link.len()));
+        assert!(!page(most));
     }
 
     #[test]

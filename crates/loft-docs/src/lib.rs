@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Pure-Rust reading of documents into models, and pictures, a UI can show.
 //!
 //! * Word (`.docx` and friends) becomes Markdown plus the embedded images.
@@ -16,6 +17,7 @@ use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context as _, bail};
+use serde::{Deserialize, Serialize};
 
 mod chart;
 mod docx;
@@ -23,6 +25,7 @@ mod dom;
 mod md;
 mod opc;
 pub mod pdf;
+pub mod pictures;
 mod pptx;
 pub mod scene;
 mod sheets;
@@ -37,7 +40,7 @@ pub const MAX_ROWS: usize = 10_000;
 pub const MAX_COLS: usize = 200;
 
 /// The broad family a file belongs to, decided by its extension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DocKind {
     /// `.docx` (also `.docm`, `.dotx`, `.dotm`).
     Word,
@@ -70,7 +73,7 @@ impl Document {
 }
 
 /// A Word document converted to GitHub-flavoured Markdown.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WordDoc {
     /// The text of the first `Title`-styled paragraph, falling back to the
     /// `dc:title` document property. The title paragraph is also part of
@@ -84,12 +87,13 @@ pub struct WordDoc {
 }
 
 /// An image stored inside a document package.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmbeddedImage {
     /// File name used as the Markdown image URL, unique within its document or slide.
     pub name: String,
     /// MIME type guessed from the file extension, such as `image/png`.
     pub mime: String,
+    #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
 }
 
@@ -104,14 +108,14 @@ impl fmt::Debug for EmbeddedImage {
 }
 
 /// All sheets of a spreadsheet, in workbook order.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Workbook {
     pub sheets: Vec<Sheet>,
 }
 
 /// One sheet. `rows` always starts at cell A1 and is rectangular: every row has
 /// the same number of cells (`min(total_cols, MAX_COLS)`).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Sheet {
     pub name: String,
     pub rows: Vec<Vec<Cell>>,
@@ -127,7 +131,7 @@ pub struct Sheet {
 
 /// A single cell value. `Display` renders it the way a viewer should show it:
 /// integers without `.0`, at most 15 significant digits, dates in ISO 8601.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum Cell {
     #[default]
     Empty,
@@ -154,7 +158,7 @@ impl fmt::Display for Cell {
 }
 
 /// A slide deck in presentation order.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Deck {
     pub slides: Vec<Slide>,
     /// Slide width and height in points.
@@ -202,7 +206,7 @@ impl Deck {
 }
 
 /// One slide.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Slide {
     /// 1-based position in the deck.
     pub index: usize,

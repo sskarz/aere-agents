@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Voice input requests (`Request::Voice*`): the speech models and their
 //! downloads, transcription, and transcript cleanup. The models run in
 //! `loft_voice`'s engine processes; cleanup by an agent goes through
@@ -187,7 +188,6 @@ impl Core {
                 .await
                 .map_err(|e| ErrorBody::new(ErrorCode::Internal, format!("{e:#}")))?,
             Cleanup::Agent(harness, model) => {
-                let model = model.or_else(|| cheap_model(&harness));
                 match self
                     .ask_once(format!("{system}\n\n{user}"), harness, model)
                     .await?
@@ -213,12 +213,6 @@ fn words(voice: &loft_config::VoiceConfig) -> Vec<String> {
         .filter(|w| !w.is_empty())
         .take(100)
         .collect()
-}
-
-/// The agent's small model when none is named: Claude's Haiku; the others'
-/// catalogs change too often to name one, so their default.
-fn cheap_model(harness: &HarnessId) -> Option<String> {
-    (harness.as_str() == HarnessId::CLAUDE).then(|| "haiku".to_owned())
 }
 
 fn bad_request(e: anyhow::Error) -> ErrorBody {

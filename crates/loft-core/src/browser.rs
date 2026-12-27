@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How much an agent may write to the person it hands a tab to, in letters.
+const MAX_REASON: usize = 4000;
+
 /// How long one `browser_handoff` call waits when not told, and at most.
 const HANDOFF_WAIT: Duration = Duration::from_secs(600);
 const HANDOFF_WAIT_MAX: Duration = Duration::from_secs(3600);
@@ -386,7 +389,7 @@ impl Core {
         reason: String,
         timeout_secs: Option<u64>,
     ) -> CoreResult<BrowserReply> {
-        let reason = reason.trim().to_owned();
+        let reason = crate::agent_limits::shorten(reason.trim(), MAX_REASON);
         if reason.is_empty() {
             return Err(bad(match kind {
                 HandoffKind::Handoff => "`reason` is required: say what the user should do.",

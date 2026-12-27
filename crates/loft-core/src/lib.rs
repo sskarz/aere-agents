@@ -6,6 +6,7 @@
 mod agent_limits;
 mod agent_role;
 mod agent_updates;
+mod allowed_commands;
 mod automations;
 mod browser;
 mod cleanup;
@@ -35,7 +36,7 @@ mod worktrees;
 
 pub use automations::{describe as describe_schedule, local_text, parse_local};
 
-pub use agent_role::AgentPass;
+pub use agent_role::{AgentPass, MAX_UNREAD};
 use anyhow::Result;
 use loft_harness::Harness;
 use loft_protocol::{
@@ -230,6 +231,9 @@ pub struct CoreOptions {
     /// Signals when background login-shell env capture has populated `Core`'s
     /// live env (`None` when env is already ready at construction time).
     pub env_ready: Option<tokio::sync::watch::Receiver<bool>>,
+    /// How long an agent may have nothing to do before its process is
+    /// ended, in place of `[harness.*] idle_timeout_minutes` (tests).
+    pub idle_timeout: Option<Duration>,
 }
 
 pub use agent_updates::Fetcher;
@@ -255,6 +259,7 @@ impl Default for CoreOptions {
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
             env_ready: None,
+            idle_timeout: None,
         }
     }
 }
@@ -303,6 +308,9 @@ pub struct Core {
     /// it, so a cloned repository (or an agent editing that file) must not
     /// get a command run outside any sandbox unasked.
     setup_approved: Mutex<HashMap<String, String>>,
+    /// The checks' and actions' commands the user allowed per project, kept
+    /// in `<private>/commands-allowed.json`.
+    allowed_commands: Mutex<allowed_commands::AllowedCommands>,
     /// For a thread whose worktree was just made again: a notice for the
     /// conversation and a note for the agent, with its next prompt.
     pending_notes: Mutex<HashMap<ThreadId, (String, String)>>,
@@ -528,6 +536,7 @@ impl Core {
             plan_limits: Mutex::new(HashMap::new()),
             pending_setup: Mutex::new(HashMap::new()),
             setup_approved: Mutex::new(HashMap::new()),
+            allowed_commands: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
@@ -626,12 +635,9 @@ impl Core {
         approved.insert(project.as_str().to_owned(), cmd.to_owned());
         if let Some(file) = self.setup_approvals_file()
             && let Ok(json) = serde_json::to_vec_pretty(&*approved)
+            && let Err(err) = loft_config::replace_private(&file, &json)
         {
-            let tmp = file.with_extension("json.tmp");
-            if let Err(err) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &file))
-            {
-                tracing::warn!(%err, "couldn't save the setup command's approval");
-            }
+            tracing::warn!(%err, "couldn't save the setup command's approval");
         }
     }
 
@@ -2609,9 +2615,16 @@ impl Core {
             Request::ListVerifyChecks { project_id } => Ok(Response::VerifyChecks {
                 checks: self.project_verify_checks(&project_id)?,
             }),
-            Request::RunVerify { thread_id, check } => Ok(Response::VerifyResults {
-                results: self.run_verify(&thread_id, check.as_deref()).await?,
-            }),
+            Request::RunVerify { thread_id, check } => {
+                self.run_verify(&thread_id, check.as_deref()).await
+            }
+            Request::AllowCommands {
+                project_id,
+                commands,
+            } => {
+                self.allow_commands(&project_id, commands)?;
+                Ok(Response::Ok)
+            }
         }
     }
 
@@ -3211,6 +3224,7 @@ pub(crate) fn harness_config(
         HarnessId::OPENCODE => config.harness.opencode.clone(),
         HarnessId::ANTIGRAVITY => config.harness.antigravity.clone(),
         HarnessId::KIRO => config.harness.kiro.clone(),
+        HarnessId::COPILOT => config.harness.copilot.clone(),
         other => {
             if let Some(custom) = config.harness.acp.iter().find(|a| a.id == other) {
                 loft_config::HarnessConfig {

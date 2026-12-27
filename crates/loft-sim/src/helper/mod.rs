@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `agentloftd simulator`: one running simulator's screen and input, over
 //! stdin and stdout ([`crate::wire`]).
 //!
@@ -431,7 +432,9 @@ fn requests(state: &State, inputs: mpsc::Sender<Request>, outlining: mpsc::Sende
         let request: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("simulator helper: bad request {line:?}: {e}");
+                // Without the request: it may hold what is typed.
+                let (what, column) = (e.classify(), e.column());
+                eprintln!("simulator helper: bad request ({what:?} at {column})");
                 continue;
             }
         };
@@ -745,7 +748,7 @@ struct Pasteboard {
 
 impl Pasteboard {
     fn copy(&self, text: &str) -> Result<()> {
-        let mut command = std::process::Command::new("xcrun");
+        let mut command = std::process::Command::new("/usr/bin/xcrun");
         command.arg("simctl");
         if let Some(set) = &self.set {
             command.arg("--set").arg(set);

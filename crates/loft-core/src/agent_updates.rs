@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Newer releases of the agents' CLIs, and installing them.
 //!
 //! Where a CLI was installed from decides both what "newer" means and how it
@@ -101,6 +102,7 @@ fn known_packages(harness: &str) -> &'static [&'static str] {
         "claude" => &["@anthropic-ai/claude-code"],
         "codex" => &["@openai/codex"],
         "opencode" => &["opencode-ai", "@opencode/cli"],
+        "copilot" => &["@github/copilot"],
         _ => &[],
     }
 }
@@ -366,6 +368,15 @@ mod tests {
         assert_eq!(
             found.command_line().as_deref(),
             Some("npm install -g @openai/codex@latest")
+        );
+
+        let package = root.join("node/lib/node_modules/@github/copilot/npm-loader.js");
+        file(&package);
+        link(&package, &node.join("bin/copilot"));
+        let found = locate("copilot", &node.join("bin/copilot"), &env(&root)).unwrap();
+        assert_eq!(
+            found.command_line().as_deref(),
+            Some("npm install -g @github/copilot@latest")
         );
 
         // A Homebrew cask.

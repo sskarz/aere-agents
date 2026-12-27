@@ -4,6 +4,17 @@
 - **Status:** Proposed
 - **Date:** 2026-11-08
 
+## Changed for Aere Agents (2026-12-27)
+Events are numbered and applied, but **not kept**: the log is gone, and the projections are all there is.
+- Nothing read the log. A client that reconnects gets a fresh snapshot.
+- It held every version of every thread (72 of a real database's 113 MB) and every draft, also of what was deleted since.
+
+What else is different from the text below:
+- A deleted thread is gone from the disk: SQLite overwrites it, and the write-ahead log is emptied after a deletion.
+- One copy is made before an upgrade, `agentloft.db.before-upgrade`. It goes after a week, or when something is deleted. The database is then written anew, so that nothing deleted earlier stays in its unused parts.
+- A database that a newer version has written isn't opened.
+- An event about a thread that isn't there (what an agent still said when its thread was deleted) is left out.
+
 ## Context
 We need durable storage for projects, threads, turns, items, approvals, checkpoints, processes and UI state. Several patterns exist:
 - **Full event sourcing** on SQLite: commands go through a decider and produce events, and the events, projections and outbox are written in one transaction. Such designs may prune the log and treat projections as the source of truth.
