@@ -22,7 +22,7 @@ use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
 use aere_inbox::{About, Chat, Do, Inbox, Origin, Press, Reply, Settled, Shown, TurnEnd, Typed};
 use aere_inbox::{NotForwarded, Report, Reported, Talk, Wants};
 use aere_tools::answer::Sender;
-use aere_wire::{CardKind, Choice, Id, PLAN_KIND};
+use aere_wire::{ArtifactCard, CardKind, Choice, Id, PLAN_KIND};
 use loft_protocol::{
     AttachmentRef, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId,
     ItemBody, ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage,
@@ -405,16 +405,26 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     };
     let detail = &request.detail;
     let command = detail.pointer("/input/command").and_then(|c| c.as_str());
+    let name = detail.get("tool").and_then(|t| t.as_str());
+    let is_shell = matches!(name, Some("Bash" | "Shell"));
     // Another tool's "command" can be anything.
-    let is_shell = matches!(
-        detail.get("tool").and_then(|t| t.as_str()),
-        Some("Bash" | "Shell")
-    );
     let command = command.filter(|_| is_shell);
-    let mut tool = match command {
-        Some(command) => format!("Run: {command}"),
-        None => request.title.clone(),
+    let (title, is_call) = (&request.title, request.kind == RequestKind::ToolApproval);
+    let mut tool = match (command, name.map(|n| n.strip_prefix("mcp__").unwrap_or(n))) {
+        (Some(command), _) => format!("Run: {command}"),
+        // The title can be a description that anyone wrote.
+        (None, Some(name)) if is_call && !is_name(title, name) => format!("{name}: {title}"),
+        (None, _) => title.clone(),
     };
+    // What only looks like a command has to be looked at in the thread.
+    let is_like_command = command.is_none()
+        && (is_shell
+            || tool
+                .split_once([':', '\u{ff1a}', '\u{2236}', '\u{a789}'])
+                .is_some_and(|(before, _)| {
+                    let before = before.trim().to_lowercase();
+                    ["run", "shell", "bash"].contains(&before.as_str())
+                }));
     let is_said = |key: &str, what: &serde_json::Value| match (key, command) {
         ("command", Some(_)) => true,
         // The agent's own words about the command, which allow nothing.
@@ -439,7 +449,8 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
     });
     // One that asks for a yes that lasts, and no other: that isn't on this card.
     let has_more = has_more || !request.options.contains(&DecisionKind::AllowOnce);
-    if !all_said || has_more || request.kind != RequestKind::ToolApproval {
+    let is_unclear = is_like_command || name.is_none();
+    if !all_said || has_more || is_unclear || !is_call {
         tool.push_str("\n(more)");
     }
     Wants::Permission {
@@ -447,6 +458,12 @@ fn permission(request: &RuntimeRequest, folder: &str) -> Wants {
         kind: kind.to_owned(),
         offers_always: false,
     }
+}
+
+/// Whether a call's title is its tool's name and nothing else.
+fn is_name(title: &str, tool: &str) -> bool {
+    let title = title.strip_prefix("MCP: ").unwrap_or(title);
+    title.replace(" \u{b7} ", "__") == tool
 }
 
 fn on_the_card(question: &Question, at: usize, of: usize) -> aere_wire::Question {
@@ -1190,7 +1207,19 @@ fn words_of(card: &Shown) -> String {
             answer,
             ..
         } => answered(format!("{thread_title} asks: {}", question.text), answer),
-        CardKind::Artifact { artifact } => format!("{}: {}", artifact.by, artifact.title),
+        CardKind::Artifact { artifact } => {
+            let did = if artifact.state == "saved" {
+                "made"
+            } else {
+                "updated"
+            };
+            let what = format!("{did} {} \u{b7} {}", artifact.handle, artifact.title);
+            if artifact.is_from_thread {
+                format!("{} {what}", artifact.by)
+            } else {
+                what
+            }
+        }
         _ => String::new(),
     }
 }
@@ -1204,6 +1233,26 @@ fn card_body(card: &Shown) -> CoreResult<ItemBody> {
         card: written.map_err(internal)?,
         words: words_of(card),
     })
+}
+
+/// The card, in the chat of its agent, about an artifact that it made.
+pub(crate) fn artifact_body(id: &ItemId, artifact: ArtifactCard) -> CoreResult<ItemBody> {
+    let id = wire(id.as_str()).ok_or_else(|| internal("a card without an id"))?;
+    let kind = CardKind::Artifact { artifact };
+    card_body(&Shown::Card(aere_wire::Card { id, kind }))
+}
+
+pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
+    let ItemBody::Card { card, .. } = body else {
+        return None;
+    };
+    match serde_json::from_value::<aere_wire::Card>(card.clone())
+        .ok()?
+        .kind
+    {
+        CardKind::Artifact { artifact } => Some(artifact),
+        _ => None,
+    }
 }
 
 /// The thread a card is about.
@@ -1571,6 +1620,25 @@ impl Core {
         heard
     }
 
+    /// The person wrote to thread `id` without its box: whatever it asks isn't
+    /// answered by that.
+    pub(crate) async fn person_wrote(self: &Arc<Self>, id: &ThreadId) {
+        let project = self.with_projects(|state| {
+            let now = state.clock.now();
+            let known = state.chats.get(id)?;
+            let (project, chat) = (known.project.clone(), known.chat());
+            let home = state.homes.get_mut(&project)?;
+            home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
+            if let Some(project) = wire(project.as_str()) {
+                state.talk.person_wrote(project);
+            }
+            Some(project)
+        });
+        if let Some(project) = project {
+            self.do_steps(&project).await;
+        }
+    }
+
     /// What the person typed didn't get to the chat after all.
     pub(crate) fn person_not_heard(&self, id: &ThreadId) {
         self.with_projects(|state| {
@@ -1804,6 +1872,18 @@ impl Core {
             };
             home.inbox.report(now, known.id, text, is_done, now_ms())
         })
+    }
+
+    /// The coordinator hears of an artifact that thread `id` made or changed.
+    pub(crate) fn thread_made_artifact(&self, id: &ThreadId, card: ArtifactCard) {
+        self.with_projects(|state| {
+            let now = state.clock.now();
+            if let Some((known, home)) = state.of_thread(id) {
+                let thread = known.id;
+                home.inbox
+                    .hear(now, aere_inbox::Event::Artifact { thread, card });
+            }
+        });
     }
 
     /// The last ones, for the coordinator's agent, which needs no note about

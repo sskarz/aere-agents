@@ -576,7 +576,26 @@ pub(crate) mod built {
     use loft_protocol::ThreadId;
     use std::{cell::RefCell, collections::HashMap};
 
-    thread_local!(static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default());
+    thread_local! {
+        static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default();
+        static SENT: RefCell<Vec<loft_protocol::Request>> = Default::default();
+    }
+
+    /// What earlier tests on this thread left.
+    pub(crate) fn clear() {
+        BUILT.take();
+        SENT.take();
+    }
+
+    /// The engine was asked for this, or would have been.
+    pub(crate) fn send(request: &loft_protocol::Request) {
+        SENT.with_borrow_mut(|sent| sent.push(request.clone()));
+    }
+
+    /// Since it was asked last.
+    pub(crate) fn sent() -> Vec<loft_protocol::Request> {
+        SENT.take()
+    }
 
     pub(crate) fn one(thread: &ThreadId, what: &'static str) {
         BUILT.with_borrow_mut(|built| *built.entry((thread.clone(), what)).or_default() += 1);
@@ -600,6 +619,7 @@ pub fn render_row(
     built::one(&thread.read(cx).id, "row");
     // A view's page is made the first time its row is drawn.
     crate::view::ensure(thread, store, ix, window, cx);
+    crate::project::cards::ensure(thread, store, ix, window, cx);
     // Lazily parse Markdown only when an assistant reply enters the viewport.
     if thread.read(cx).needs_markdown_for_row(ix) {
         thread.update(cx, |s, cx| s.ensure_markdown_for_row(ix, cx));
@@ -666,6 +686,9 @@ pub fn render_row(
                 )
                 .into_any_element()
         }
+        Row::Item(i) if matches!(model.items[*i].body, ItemBody::Card { .. }) => {
+            crate::project::cards::render(thread, store, state, model, &model.items[*i], p, cx)
+        }
         Row::Item(i) => render_item(thread, state, &model.items[*i], p),
         Row::ToolGroup { members } => {
             let items: Vec<&Item> = members.iter().map(|i| &model.items[*i]).collect();
@@ -699,7 +722,7 @@ pub fn render_row(
             let cfg = store.read(cx).worktrees_config.clone();
             render_worktree(&state.id, store, model, &cfg, p)
         }
-        Row::Queued(id) => render_queued(&state.id, store, model, *id, p, cx),
+        Row::Queued(id) => render_queued(thread, state, store, model, *id, p, cx),
         Row::TurnFooter { turn_ix } => {
             let agents = store.read(cx).available_harnesses();
             let changes = render_turn_changes(thread, store, state, model, *turn_ix, p);
@@ -1107,14 +1130,8 @@ fn render_item_spaced(
             render_doing(IconName::FoldVertical, text.clone(), p)
         }
 
-        // What happened in the project. One about a deleted thread is empty.
-        ItemBody::Card { words, .. } if words.is_empty() => div().into_any_element(),
-        ItemBody::Card { words, .. } => h_flex()
-            .justify_center()
-            .text_xs()
-            .text_color(p.muted_foreground)
-            .child(words.clone())
-            .into_any_element(),
+        // Drawn in the coordinator's chat (`project::cards`), and nowhere else.
+        ItemBody::Card { .. } => div().into_any_element(),
 
         ItemBody::Notice { level, text } => h_flex()
             .justify_center()
@@ -1172,6 +1189,9 @@ fn render_news(
     else {
         return div().into_any_element();
     };
+    if *from == MessageFrom::Updates {
+        return crate::project::cards::caught_up(thread, state, item, text, p);
+    }
     let sender = match from {
         MessageFrom::Thread { number } => {
             let threads = &store.read(cx).workspace.threads;
@@ -1179,31 +1199,71 @@ fn render_news(
         }
         _ => None,
     };
-    let title = sender.map(|t| plain(&t.title).trim().to_owned());
+    let title = sender.map(|t| command_text::words_on_a_line(&t.title, 200));
+    let title = title.map(|title| title.trim().to_owned());
     let title = title.filter(|t| !t.is_empty());
     let title = title.map_or_else(|| written_by(from), SharedString::from);
+    let who = Who {
+        name: format!("{title}:").into(),
+        opens: sender.map(|t| t.id.clone()),
+        cwd: sender.map(|t| t.cwd.clone()),
+    };
+    news_line(thread, store, state, model, item, who, text, p)
+}
+
+/// Whose news a line is.
+pub(crate) struct Who {
+    /// With no hidden characters in it.
+    pub name: SharedString,
+    /// The thread a press on the name shows.
+    pub opens: Option<loft_protocol::ThreadId>,
+    /// Where it works: the files it names are there.
+    pub cwd: Option<String>,
+}
+
+/// The name that news begin with.
+pub(crate) fn news_name(
+    who: Who,
+    item: &Item,
+    store: &Entity<AppStore>,
+    p: &Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     let name = div()
         .id(SharedString::from(format!("news-from-{}", item.id)))
-        .flex_none()
-        .max_w(relative(0.4))
         .truncate()
         .font_weight(gpui_kit::FontWeight::MEDIUM)
-        .child(SharedString::from(format!("{title}:")));
+        .child(who.name);
     #[cfg(all(test, feature = "test-support"))]
     let name = name.debug_selector(|| "news from".into());
-    let name = match sender.map(|t| t.id.clone()) {
-        Some(id) => {
-            let store = store.clone();
-            name.cursor_pointer()
-                .hover(|d| d.text_color(p.foreground).underline())
-                .on_click(move |_, _, cx| {
-                    let id = id.clone();
-                    store.update(cx, |s, cx| s.select_thread(id, cx));
-                })
-        }
-        None => name,
-    };
+    let Some(id) = who.opens else { return name };
+    let (store, color) = (store.clone(), p.foreground);
+    name.cursor_pointer()
+        .hover(move |d| d.text_color(color).underline())
+        .on_click(move |_, _, cx| {
+            let id = id.clone();
+            store.update(cx, |s, cx| s.select_thread(id, cx));
+        })
+}
 
+/// "Name: words". The words are an agent's Markdown.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn news_line(
+    thread: &Entity<ThreadState>,
+    store: &Entity<AppStore>,
+    state: &ThreadState,
+    model: &ThreadModel,
+    item: &Item,
+    who: Who,
+    text: &str,
+    p: &Palette,
+) -> AnyElement {
+    let (cwd, id) = match (&who.cwd, &who.opens) {
+        (Some(cwd), Some(id)) => (cwd.clone(), id.clone()),
+        _ => (model.thread.cwd.clone(), model.thread.id.clone()),
+    };
+    let name = news_name(who, item, store, p)
+        .flex_none()
+        .max_w(relative(0.4));
     let text = text.trim();
     let is_long = text.lines().count() > NEWS_LINES || text.chars().count() > NEWS_CHARS;
     let key = loft_protocol::ItemId(format!("fold:{}", item.id.0));
@@ -1223,9 +1283,13 @@ fn render_news(
     let words = words.debug_selector(|| "news".into());
     let words = if is_long && !is_open {
         // Only what can be seen of it is laid out.
-        let start: String = plain(text).chars().take(2 * NEWS_CHARS).collect();
+        let start: String = command_text::words(text)
+            .chars()
+            .take(2 * NEWS_CHARS)
+            .collect();
         words
             .line_clamp(NEWS_LINES)
+            .text_ellipsis()
             .cursor_pointer()
             .hover(|d| d.text_color(p.foreground))
             .on_click(toggle)
@@ -1239,7 +1303,6 @@ fn render_news(
             )
             .selectable(true),
         };
-        let (cwd, id) = (model.thread.cwd.clone(), model.thread.id.clone());
         words
             .child(reply_text_view(view, cwd, Some(id)))
             .when(is_long, |d| {
@@ -1285,14 +1348,18 @@ fn written_by(from: &MessageFrom) -> SharedString {
     match from {
         // What it said with it, the person never wrote.
         MessageFrom::Forwarded { note: Some(note) } => {
-            format!("Passed on by the coordinator, which adds: {}", plain(note)).into()
+            let note = command_text::words(note);
+            format!("Passed on by the coordinator, which adds: {note}").into()
         }
         MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
         MessageFrom::Updates => "News from the threads".into(),
         MessageFrom::Answer => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
         MessageFrom::Thread { number } => format!("Thread t{number}").into(),
-        MessageFrom::OtherProject { name } => format!("The coordinator of {name}").into(),
+        MessageFrom::OtherProject { name } => {
+            let name = command_text::words_on_a_line(name, 200);
+            format!("The coordinator of {name}").into()
+        }
         MessageFrom::Automation => "An agent's automation".into(),
     }
 }
@@ -1700,12 +1767,159 @@ fn render_doing(icon: IconName, what: String, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
+/// What a queued message's fold is kept under, before its id.
+pub(crate) const QUEUED: &str = "queued:";
+/// So much of an agent's message shows at first.
+const QUEUED_LINES: usize = 12;
+const QUEUED_CHARS: usize = 1200;
+
+/// A message in the queue that the person didn't write. Sent by their press, it may do all that the chat may, whatever the agent that wrote it
+/// may do. So it says who that was and why it waits, and is sent only from where all of it can be read.
+#[allow(clippy::too_many_arguments)]
+fn queued_by_an_agent(
+    thread: &Entity<ThreadState>,
+    state: &ThreadState,
+    store: &Entity<AppStore>,
+    model: &ThreadModel,
+    q: &loft_protocol::QueuedMessage,
+    waits: bool,
+    may_send: bool,
+    (thumbs, moves): (Option<gpui_kit::Div>, gpui_kit::Div),
+    p: &Palette,
+    cx: &App,
+) -> AnyElement {
+    let id = q.id;
+    let who: SharedString = match &q.from {
+        Some(MessageFrom::Thread { number }) => {
+            let threads = &store.read(cx).workspace.threads;
+            let title = sender(threads, &model.thread.project_id, *number).map(|t| {
+                let title = command_text::words_on_a_line(&t.title, 200);
+                format!("t{number} · {}", title.trim())
+            });
+            title.map_or_else(|| format!("Thread t{number}").into(), SharedString::from)
+        }
+        // What the coordinator adds stands with the rest, or it could be cut off unseen.
+        Some(MessageFrom::Forwarded { .. }) => "Passed on by the coordinator".into(),
+        Some(from) => written_by(from),
+        None => "An agent's work goes on".into(),
+    };
+    let why = match (q.is_held, waits) {
+        (true, _) => "Waits for you: this chat may do more than the agent that wrote it",
+        (false, true) => "Waits for you",
+        (false, false) => "Queued",
+    };
+    let mut text = q.text.trim().to_owned();
+    if let Some(MessageFrom::Forwarded { note: Some(note) }) = &q.from {
+        text.push_str(&format!("\n\nThe coordinator adds: {}", note.trim()));
+    }
+    let is_long = text.lines().count() > QUEUED_LINES || text.chars().count() > QUEUED_CHARS;
+    let key = loft_protocol::ItemId(format!("{QUEUED}{id}"));
+    let is_whole = !is_long || state.is_expanded(&key, false);
+    let shown = match is_whole {
+        true => command_text::words(&text),
+        false => {
+            let start: String = text.chars().take(QUEUED_CHARS).collect();
+            let lines: Vec<&str> = start.lines().take(QUEUED_LINES).collect();
+            format!("{}…", command_text::words(&lines.join("\n")))
+        }
+    };
+    let button = |what: &'static str| {
+        let button = Button::new(SharedString::from(format!("queued-{what}-{id}")));
+        #[cfg(all(test, feature = "test-support"))]
+        let button = button.debug_selector(move || format!("queued {what}"));
+        button.cursor_pointer().small().label(what)
+    };
+    let card = loft_protocol::RequestId(format!("queued-{}-{id}", state.id));
+    let press =
+        |act: fn(&mut AppStore, loft_protocol::ThreadId, u64, &mut gpui_kit::Context<AppStore>)| {
+            let (store, thread_id, card) = (store.clone(), state.id.clone(), card.clone());
+            move |e: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+                // The second press of a double-click was for the button that stood here before.
+                if e.click_count() > 1 || crate::just_came::ignores(&store, &card, e, cx) {
+                    return;
+                }
+                let thread_id = thread_id.clone();
+                store.update(cx, |s, cx| act(s, thread_id, id, cx));
+            }
+        };
+    let buttons = h_flex()
+        .gap_2()
+        .items_center()
+        .justify_end()
+        .text_color(p.muted_foreground)
+        .child(moves)
+        .child(
+            button("Remove")
+                .ghost()
+                .on_click(press(|s, thread, id, cx| s.dequeue(&thread, id, cx))),
+        )
+        .when(!is_whole, |d| {
+            let thread = thread.clone();
+            d.child(button("Show All").secondary().on_click(move |_, _, cx| {
+                let key = key.clone();
+                thread.update(cx, |t, cx| t.toggle(key, false, cx));
+            }))
+        })
+        .when(is_whole && may_send, |d| {
+            let send = button("Send")
+                .on_click(press(|s, thread, id, cx| s.send_queued_now(thread, id, cx)));
+            d.child(match waits {
+                true => send.primary(),
+                false => send.secondary(),
+            })
+        });
+    let (dropped, thread_id) = (store.clone(), state.id.clone());
+    let accent = p.accent;
+    let sheet = v_flex()
+        .id(SharedString::from(format!("queued-card-{id}")))
+        .relative()
+        .child(crate::just_came::guard(store, &card, cx))
+        .drag_over::<crate::workspace::DraggedQueued>(move |d, _, _, _| d.bg(accent.opacity(0.1)))
+        .on_drop(move |d: &crate::workspace::DraggedQueued, _, cx| {
+            if d.thread_id == thread_id {
+                dropped.update(cx, |s, cx| s.move_queued(&thread_id, d.id, id, cx));
+            }
+        })
+        .w_full()
+        .p(px(18.))
+        .gap(px(9.));
+    #[cfg(all(test, feature = "test-support"))]
+    let sheet = sheet.debug_selector(|| "queued by an agent".into());
+    sheet
+        .map(|d| match waits {
+            true => d.child(ink::sheet(p.red, p)),
+            false => (d.border_1().border_dashed())
+                .border_color(p.border)
+                .rounded(px(16.)),
+        })
+        .child(
+            v_flex()
+                .child(
+                    div()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(who),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(if waits { p.red } else { p.muted_foreground })
+                        .child(why),
+                ),
+        )
+        .children(thumbs)
+        .child(div().min_w_0().text_sm().child(shown))
+        .child(buttons)
+        .into_any_element()
+}
+
 /// A message waiting for the current turn to end, where it will land in
 /// the conversation: a dashed bubble you can send now (into the running
 /// turn), reorder (drag, or the arrows), take back to edit, or drop. The
 /// top one goes next.
 fn render_queued(
-    thread_id: &loft_protocol::ThreadId,
+    thread: &Entity<ThreadState>,
+    state: &ThreadState,
     store: &Entity<AppStore>,
     model: &ThreadModel,
     id: u64,
@@ -1720,6 +1934,7 @@ fn render_queued(
         return div().into_any_element();
     };
     let q = &queue[ix];
+    let thread_id = &state.id;
     let count = queue.len();
     // The queue moves on by itself only after a turn that completed.
     let running = model.running_turn().is_some();
@@ -1755,9 +1970,6 @@ fn render_queued(
                 ),
         );
     }
-    // Threads attached as context show as chips, as in a sent message.
-    let (said, threads) = crate::thread_ref::split(&q.text);
-    let preview: String = said.chars().take(400).collect();
     let action = |name: &str, icon: Option<IconName>, label: Option<&'static str>| {
         h_flex()
             .id(SharedString::from(format!("{name}-{id}")))
@@ -1778,6 +1990,62 @@ fn render_queued(
             gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
         }
     };
+    // Each button acts on this message in this thread's queue.
+    let on = |act: fn(
+        &mut AppStore,
+        loft_protocol::ThreadId,
+        u64,
+        u64,
+        &mut gpui_kit::Context<AppStore>,
+    ),
+              other: u64| {
+        let (store, thread_id) = (store.clone(), thread_id.clone());
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            let thread_id = thread_id.clone();
+            store.update(cx, |s, cx| act(s, thread_id, id, other, cx));
+        }
+    };
+    let moves = h_flex()
+        .when_some(prev_id, |d, prev_id| {
+            d.child(
+                action("queued-up", Some(IconName::ChevronUp), None)
+                    .tooltip(tip("Move up"))
+                    .on_click(on(
+                        |s, thread, id, to, cx| s.move_queued(&thread, id, to, cx),
+                        prev_id,
+                    )),
+            )
+        })
+        .when_some(next_id, |d, next_id| {
+            d.child(
+                action("queued-down", Some(IconName::ChevronDown), None)
+                    .tooltip(tip("Move down"))
+                    .on_click(on(
+                        |s, thread, id, to, cx| s.move_queued(&thread, id, to, cx),
+                        next_id,
+                    )),
+            )
+        });
+    let may_send = !running || crate::model_picker::can_steer(&model.thread.harness);
+    // What the person answered or had passed on is theirs, and may do what they may.
+    let is_theirs = match &q.from {
+        None | Some(MessageFrom::Answer | MessageFrom::Forwarded { note: None }) => {
+            q.most.is_none()
+        }
+        Some(_) => false,
+    };
+    if !is_theirs {
+        // The last turn was stopped or failed: nothing goes by itself.
+        let waits = q.is_held || (!running && ix == 0);
+        let thumbs = (!q.attachments.is_empty()).then_some(thumbs);
+        let parts = (thumbs, moves);
+        return queued_by_an_agent(
+            thread, state, store, model, q, waits, may_send, parts, p, cx,
+        );
+    }
+    // Threads attached as context show as chips, as in a sent message.
+    let (said, threads) = crate::thread_ref::split(&q.text);
+    let preview: String = said.chars().take(400).collect();
     let drag = DraggedQueued {
         thread_id: thread_id.clone(),
         id,
@@ -1796,21 +2064,6 @@ fn render_queued(
         _ if !running => "Send it now; the rest follow as each turn completes".to_owned(),
         k if k.is_empty() => "Send into the running turn now".to_owned(),
         k => format!("Send into the running turn now ({k} while typing)"),
-    };
-    // Each button acts on this message in this thread's queue.
-    let on = |act: fn(
-        &mut AppStore,
-        loft_protocol::ThreadId,
-        u64,
-        u64,
-        &mut gpui_kit::Context<AppStore>,
-    ),
-              other: u64| {
-        let (store, thread_id) = (store.clone(), thread_id.clone());
-        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
-            let thread_id = thread_id.clone();
-            store.update(cx, |s, cx| act(s, thread_id, id, other, cx));
-        }
     };
     let (drop_store, drop_thread) = (store.clone(), thread_id.clone());
     v_flex()
@@ -1874,42 +2127,20 @@ fn render_queued(
                             _ => "Queued",
                         }),
                 )
-                .when_some(prev_id, |d, prev_id| {
+                .child(moves)
+                .when(may_send, |d| {
                     d.child(
-                        action("queued-up", Some(IconName::ChevronUp), None)
-                            .tooltip(tip("Move up"))
+                        action("queued-send", Some(IconName::ArrowUp), Some("Send now"))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(steer_tip.clone())
+                                    .build(window, cx)
+                            })
                             .on_click(on(
-                                |s, thread, id, to, cx| s.move_queued(&thread, id, to, cx),
-                                prev_id,
+                                |s, thread, id, _, cx| s.send_queued_now(thread, id, cx),
+                                0,
                             )),
                     )
                 })
-                .when_some(next_id, |d, next_id| {
-                    d.child(
-                        action("queued-down", Some(IconName::ChevronDown), None)
-                            .tooltip(tip("Move down"))
-                            .on_click(on(
-                                |s, thread, id, to, cx| s.move_queued(&thread, id, to, cx),
-                                next_id,
-                            )),
-                    )
-                })
-                .when(
-                    !running || crate::model_picker::can_steer(&model.thread.harness),
-                    |d| {
-                        d.child(
-                            action("queued-send", Some(IconName::ArrowUp), Some("Send now"))
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(steer_tip.clone())
-                                        .build(window, cx)
-                                })
-                                .on_click(on(
-                                    |s, thread, id, _, cx| s.send_queued_now(thread, id, cx),
-                                    0,
-                                )),
-                        )
-                    },
-                )
                 .child(
                     action("queued-edit", Some(IconName::SquarePen), None)
                         .tooltip(tip("Edit"))
@@ -3110,13 +3341,16 @@ fn spawned_card(
     let (harness, title, subtitle, dot, running) = match &child {
         Some(t) => {
             let (what, dot, running) = match t.status {
-                _ if t.is_waiting() => ("Waiting on background work", p.accent, true),
+                _ if t.is_waiting() && !t.needs_person() => {
+                    ("Waiting on background work", p.accent, true)
+                }
                 ThreadStatus::Running => ("Working", p.accent, true),
                 ThreadStatus::WaitingApproval if t.handover.is_some() => {
                     ("Needs you in the browser", p.warning, false)
                 }
                 ThreadStatus::WaitingApproval => ("Needs your approval", p.warning, false),
                 ThreadStatus::Error => ("Failed", p.danger, false),
+                _ if t.needs_person() => ("Waits for you", p.warning, false),
                 _ => ("Done", p.success, false),
             };
             let mut subtitle = crate::workspace::harness_name(&t.harness).to_owned();
@@ -3255,7 +3489,7 @@ const ASKED_FIELDS: usize = 20;
 
 /// `text` with the characters that hide or reorder what stands around them
 /// spelled out.
-fn plain(text: &str) -> String {
+pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -3621,7 +3855,10 @@ pub(crate) fn approval_card(
         };
         #[cfg(all(test, feature = "test-support"))]
         let button = button.debug_selector(|| format!("{decision:?}"));
-        buttons = buttons.child(button.on_click(move |_, _, cx| {
+        buttons = buttons.child(button.on_click(move |e, _, cx| {
+            if crate::just_came::ignores(&store, &request_id, e, cx) {
+                return;
+            }
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
             store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
         }));
@@ -3871,7 +4108,9 @@ fn render_turn_footer(
             .map(crate::workspace::pretty_model)
             .unwrap_or_else(|| crate::workspace::harness_name(&turn_harness).to_owned())
     });
-    let fork = idle.then(|| {
+    // (A project has one coordinator.)
+    let may_fork = idle && !model.thread.is_coordinator();
+    let fork = may_fork.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
         let current = turn_harness.clone();
         Button::new(SharedString::from(format!("fork-turn-{}", turn.id)))

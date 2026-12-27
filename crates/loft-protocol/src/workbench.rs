@@ -360,6 +360,17 @@ pub struct HarnessStatus {
     /// Authentication / sign-in status for this agent CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<HarnessAuth>,
+    /// It is the one Aere downloaded, and goes with
+    /// [`AgentAction::Remove`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_ours: bool,
+    /// It isn't installed, and [`AgentAction::SetUp`] can change that.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub can_be_set_up: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 /// Sign-in state for an agent CLI (Settings → Agents).
@@ -373,6 +384,79 @@ pub struct HarnessAuth {
     pub login_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
+    /// [`AgentAction::SignIn`] does it, without a terminal.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_app: bool,
+}
+
+/// What `Request::SetUpAgent` asks for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum AgentAction {
+    /// Download the agent's own program into Aere's folder, or its newest
+    /// version. Answered at once; [`crate::Topic::AgentSetup`] says how far
+    /// it is.
+    SetUp,
+    /// Delete what was downloaded.
+    Remove,
+    /// Start the agent's own sign-in.
+    SignIn {
+        /// The person sits at another computer, so its own browser is of no
+        /// use to them.
+        #[serde(default)]
+        from_elsewhere: bool,
+    },
+    /// The code that the page gave the person.
+    Code { code: crate::SecretString },
+    /// Stop what goes on, or take note of what failed.
+    Cancel,
+}
+
+/// An agent that is being set up or signed in to, or that failed to be.
+/// Once it is done it is no longer named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSetup {
+    pub harness: crate::HarnessId,
+    #[serde(flatten)]
+    pub step: AgentStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum AgentStep {
+    /// `total` is 0 until it is known.
+    Downloading {
+        done: u64,
+        total: u64,
+    },
+    Unpacking,
+    /// Started once, to see that it runs.
+    Starting,
+    /// The person signs in on a page of the agent's maker.
+    SigningIn {
+        /// That page. The agent opened it, where it can.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<String>,
+        /// What to type there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// The page may give the person a code to bring back
+        /// ([`AgentAction::Code`]).
+        #[serde(default)]
+        takes_code: bool,
+    },
+    Failed {
+        reason: String,
+        /// Signing in failed, not setting it up.
+        #[serde(default)]
+        signing_in: bool,
+    },
+}
+
+impl AgentStep {
+    pub fn is_busy(&self) -> bool {
+        !matches!(self, Self::Failed { .. })
+    }
 }
 
 /// A newer release of an agent's CLI (`Request::UpdateHarness` installs it).

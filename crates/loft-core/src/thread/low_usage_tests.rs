@@ -1148,6 +1148,7 @@ async fn whoever_presses_stop_stops_a_switch_too() {
         d.core.plan_use.heard(&claude, &report(85.0));
         d.core.plan_use.grow_old();
         let shut = d.door.clone().acquire_owned().await.unwrap();
+        let mut events = d.core.subscribe();
         d.send(text).await;
         let asked = if text == "wait" {
             d.enqueue("next").await;
@@ -1159,12 +1160,20 @@ async fn whoever_presses_stop_stops_a_switch_too() {
         d.heard(asked).await;
         let status = || d.core.thread_outcome(&d.thread).unwrap()["status"].clone();
         assert_eq!(status(), "running");
+        // Somebody else may go on: it isn't called failed yet.
+        while let Ok(event) = events.try_recv() {
+            if let crate::BusMsg::Event(event) = event
+                && let loft_protocol::Event::ThreadUpdated { thread } = &event.event
+            {
+                assert_ne!(thread.status, ThreadStatus::Error);
+            }
+        }
         let thread_id = d.thread.clone();
         d.ask(Request::Interrupt { thread_id }).await.unwrap();
         d.until(|_, _| !d.core.is_busy()).await;
         drop(shut);
         d.looks(1).await;
-        assert_eq!(status(), "idle");
+        assert_eq!(status(), if text == "limit" { "error" } else { "idle" });
         assert_eq!(d.sent(), [format!("claude (null): {text}")]);
         assert_eq!(d.thread().harness.as_str(), CLAUDE);
     }
@@ -2301,8 +2310,11 @@ async fn an_agent_that_could_not_say_it_is_not_taken_to_have() {
                 d.stop().await;
             }
         }
-        d.until(|t, _| !t.is_waiting() && t.status == ThreadStatus::Idle)
-            .await;
+        let rests = match how {
+            "fails" => ThreadStatus::Error,
+            _ => ThreadStatus::Idle,
+        };
+        d.until(|t, _| !t.is_waiting() && t.status == rests).await;
         d.is_through().await;
         let said = d.said();
         let unsaid = "It may not have said how this ended: “a build”.";
@@ -2898,7 +2910,7 @@ async fn nobody_is_waited_for_for_ever_to_choose_an_agent() {
         if is_resolved {
             d.resolve(false).await.unwrap();
         } else {
-            let picked = d.thread().updated_at_ms;
+            let picked = d.thread().left.unwrap().picked_at_ms;
             while now_ms() < picked + 400 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2909,6 +2921,35 @@ async fn nobody_is_waited_for_for_ever_to_choose_an_agent() {
         assert!(!d.told("two", &by).await.unwrap());
         d.turns(2).await;
     }
+
+    // What runs for the chat is ended while they choose, and what came is in
+    // line.
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    let by = d.thread();
+    d.told("two", &by).await.unwrap();
+    d.core.stop_thread_actor(&d.thread).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    d.is_through().await;
+    d.turns(2).await;
+}
+
+/// Who is done choosing has said so for good, also when what runs for the
+/// chat is started anew.
+#[tokio::test]
+async fn who_is_done_choosing_is_not_waited_for_again() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    assert_ne!(d.thread().left.unwrap().picked_at_ms, 0);
+    d.hand_off(Some(CODEX)).await.unwrap();
+    let left = d.thread().left;
+    assert!(left.is_none_or(|left| left.picked_at_ms == 0));
+    d.turns(2).await;
 }
 
 /// Who stops a chat while they choose an agent for it has stopped it.
@@ -2932,6 +2973,11 @@ async fn a_stop_ends_the_choosing_too() {
     let thread_id = d.thread.clone();
     let again = d.ask(Request::Interrupt { thread_id }).await;
     assert_eq!(again.unwrap_err().code, ErrorCode::Conflict);
+    // It stays so when what runs for the chat is started anew.
+    d.core.stop_thread_actor(&d.thread).await.unwrap();
+    d.is_through().await;
+    d.is_through().await;
+    d.turns(1).await;
 }
 
 /// A picked agent that can't start leaves nothing waiting for it to go on.

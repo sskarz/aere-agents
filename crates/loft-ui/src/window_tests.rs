@@ -6,6 +6,9 @@
 //! A long chat opens and switches at once: only the rows on the screen are built, nothing is built twice, and nothing for a chat nobody sees.
 //! Counts, not times.
 
+#[path = "project/window_tests.rs"]
+mod project;
+
 use super::*;
 use crate::items::built;
 use crate::workspace::WorkspaceView;
@@ -24,6 +27,22 @@ struct Shown<'a> {
     store: Entity<AppStore>,
     view: Entity<WorkspaceView>,
     cx: &'a mut VisualTestContext,
+}
+
+#[test]
+fn only_what_ends_now_is_told() {
+    use loft_protocol::ThreadStatus::*;
+    let told = |before, after| has_finished(Some(before), after);
+    assert!(told((Running, false), (Idle, false)));
+    assert!(told((WaitingApproval, false), (Error, false)));
+    // Another agent goes on with it, or didn't.
+    assert!(!told((Running, false), (Idle, true)));
+    assert!(told((Idle, false), (Error, false)));
+    // It was put away, and is opened again.
+    assert!(!told((Idle, true), (Error, false)));
+    assert!(!told((Idle, true), (Error, true)));
+    assert!(!told((Error, false), (Idle, false)));
+    assert!(!has_finished(None, (Error, false)));
 }
 
 /// A chat with so many rows, the way the engine sends one: a question, an answer, and the line under them, over and over; an agent writes the
@@ -88,6 +107,7 @@ fn id(chat: &str) -> ThreadId {
 
 impl<'a> Shown<'a> {
     fn new(cx: &'a mut TestAppContext) -> Self {
+        built::clear();
         let home = tempfile::tempdir().unwrap();
         let paths = Paths::new(home.path());
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -700,3 +720,6 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
         .read_with(app.cx, |store, _| store.selected.clone());
     assert_eq!(shown, Some(id("helper")));
 }
+
+#[path = "setting_up_tests.rs"]
+mod setting_up;

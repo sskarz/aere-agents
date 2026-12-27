@@ -512,6 +512,13 @@ where
                         let door = hub.door.clone();
                         tokio::spawn(crate::door::forward(door, is_page, sub_id, out_tx.clone()))
                     }
+                    Topic::DoorAsks => {
+                        let door = hub.door.clone();
+                        tokio::spawn(crate::door::forward_asks(door, sub_id, out_tx.clone()))
+                    }
+                    Topic::AgentSetup => {
+                        tokio::spawn(forward_agents(core.clone(), sub_id, out_tx.clone()))
+                    }
                     topic => {
                         // A browser session that may not use the browser isn't
                         // told about pages.
@@ -610,7 +617,7 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             } else {
                 Err(ErrorBody::new(
                     ErrorCode::NotFound,
-                    "nobody with this code is asking any more",
+                    "It isn\u{2019}t asking any more.",
                 ))
             }
         }
@@ -624,7 +631,7 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             } else {
                 Err(ErrorBody::new(
                     ErrorCode::NotFound,
-                    "that machine can\u{2019}t be found any more",
+                    "That computer can\u{2019}t be found any more.",
                 ))
             }
         }
@@ -665,7 +672,7 @@ async fn forward(core: Arc<Core>, sub_id: u64, topic: Topic, out: Outbox, pages:
             | Snapshot::Terminal { seq, .. }
             | Snapshot::Page { seq, .. }
             | Snapshot::Device { seq, .. } => *seq,
-            Snapshot::Devices { .. } | Snapshot::Door { .. } => 0,
+            Snapshot::Devices { .. } | Snapshot::Door { .. } | Snapshot::AgentSetup { .. } => 0,
         };
         if out
             .send(ServerMsg::Snapshot { sub_id, snapshot })
@@ -1035,7 +1042,23 @@ fn matches_topic(topic: &Topic, event: &loft_protocol::Event) -> bool {
         | Topic::Devices
         | Topic::Device(_)
         | Topic::Door
-        | Topic::DoorPage => false,
+        | Topic::DoorPage
+        | Topic::DoorAsks
+        | Topic::AgentSetup => false,
+    }
+}
+
+/// A subscriber of the agents that are being set up: those now, then again
+/// whenever that changes.
+async fn forward_agents(core: Arc<Core>, sub_id: u64, out: Outbox) {
+    let mut setups = core.agent_setups();
+    loop {
+        let agents = setups.borrow_and_update().clone();
+        let snapshot = Snapshot::AgentSetup { agents };
+        let sent = out.send(ServerMsg::Snapshot { sub_id, snapshot }).await;
+        if sent.is_err() || setups.changed().await.is_err() {
+            return;
+        }
     }
 }
 

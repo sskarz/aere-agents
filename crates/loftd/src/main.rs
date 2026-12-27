@@ -151,6 +151,7 @@ fn main() -> Result<()> {
     }
     leave_agents_session();
     paths.ensure_dirs()?;
+    loft_config::set_asks_dir(paths.asks_dir());
     init_tracing(&paths, cli.foreground)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -87,13 +87,13 @@ impl SettingsView {
         let voice = self.config.voice.clone();
         let mut page = v_flex().child(heading(
             "Dictation",
-            "Press the microphone in the composer (or its shortcut), speak, and press it again, or hold it while you speak with Hold to talk: the text goes into your message to edit or send. Speech is turned into text on this computer by the model below; recordings aren't kept.",
+            "Speech is turned into text on this computer. Recordings aren't kept.",
             p,
         ));
         page = page.child(
             self.toggle_row(
                 "Show the microphone",
-                "The composer's microphone button. The shortcut works either way.",
+                "",
                 Switch::new("voice-enabled")
                     .cursor_pointer()
                     .checked(voice.enabled)
@@ -111,39 +111,43 @@ impl SettingsView {
         );
         let hold = voice.hold_to_talk();
         let view = cx.entity();
-        page = page.child(self.setting_row(
-            "Recording",
-            "How the microphone and its shortcut record. Toggle: press to start, press again to finish. Hold to talk: records while you hold them, and finishes when you let go.",
-            Button::new("voice-mode")
-                .cursor_pointer()
-                .outline()
-                .small()
-                .label(if hold { "Hold to talk" } else { "Toggle" })
-                .dropdown_menu(move |menu, _, _| {
-                    let (toggle, held) = (view.clone(), view.clone());
-                    menu.item(PopupMenuItem::new("Toggle").checked(!hold).on_click(
-                        move |_, _, cx| {
-                            toggle.update(cx, |this, cx| {
-                                this.write(&["voice", "mode"], SettingValue::Unset, false, cx)
-                            });
-                        },
-                    ))
-                    .item(PopupMenuItem::new("Hold to talk").checked(hold).on_click(
-                        move |_, _, cx| {
-                            held.update(cx, |this, cx| {
-                                this.write(
-                                    &["voice", "mode"],
-                                    SettingValue::Str("hold".into()),
-                                    false,
-                                    cx,
-                                )
-                            });
-                        },
-                    ))
-                })
-                .into_any_element(),
-            p,
-        ));
+        page = page.child(
+            self.setting_row(
+                "Recording",
+                "",
+                Button::new("voice-mode")
+                    .cursor_pointer()
+                    .outline()
+                    .small()
+                    .label(if hold { "Hold to talk" } else { "Toggle" })
+                    .dropdown_menu(move |menu, _, _| {
+                        let (toggle, held) = (view.clone(), view.clone());
+                        menu.item(PopupMenuItem::new("Toggle").checked(!hold).on_click(
+                            move |_, _, cx| {
+                                toggle.update(cx, |this, cx| {
+                                    this.write(&["voice", "mode"], SettingValue::Unset, false, cx)
+                                });
+                            },
+                        ))
+                        .item(
+                            PopupMenuItem::new("Hold to talk").checked(hold).on_click(
+                                move |_, _, cx| {
+                                    held.update(cx, |this, cx| {
+                                        this.write(
+                                            &["voice", "mode"],
+                                            SettingValue::Str("hold".into()),
+                                            false,
+                                            cx,
+                                        )
+                                    });
+                                },
+                            ),
+                        )
+                    })
+                    .into_any_element(),
+                p,
+            ),
+        );
         page = page.child(self.dictate_key_row(&voice, p, cx));
         let Some(status) = self.voice.status.clone() else {
             return page
@@ -168,11 +172,7 @@ impl SettingsView {
                 .into_any_element();
         }
 
-        page = page.child(heading(
-            "Speech model",
-            "Downloaded once to this computer. Live preview models show the text while you speak; the others when you stop. Word errors are the share of English words the model got wrong in its benchmark; speed is the time it takes for 30 seconds of speech on this Mac's GPU.",
-            p,
-        ));
+        page = page.child(heading("Speech model", "", p));
         let rows = status
             .models
             .iter()
@@ -196,51 +196,48 @@ impl SettingsView {
         let view = cx.entity();
         let current = voice.language.clone();
         page = page
-            .child(self.setting_row(
-                "Language",
-                "What you speak. Detect automatically works with models that know several languages; a model that knows one ignores this.",
-                Button::new("voice-language")
-                    .cursor_pointer()
-                    .outline()
-                    .small()
-                    .label(language_label)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for (code, name) in LANGUAGES {
-                            let view = view.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(*name)
-                                    .checked(*code == current)
-                                    .on_click(move |_, _, cx| {
-                                        let value = if *code == "auto" {
-                                            SettingValue::Unset
-                                        } else {
-                                            SettingValue::Str((*code).to_owned())
-                                        };
-                                        view.update(cx, |this, cx| {
-                                            this.write(&["voice", "language"], value, true, cx)
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    })
-                    .into_any_element(),
-                p,
-            ))
+            .child(
+                self.setting_row(
+                    "Language",
+                    "",
+                    Button::new("voice-language")
+                        .cursor_pointer()
+                        .outline()
+                        .small()
+                        .label(language_label)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for (code, name) in LANGUAGES {
+                                let view = view.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(*name)
+                                        .checked(*code == current)
+                                        .on_click(move |_, _, cx| {
+                                            let value = if *code == "auto" {
+                                                SettingValue::Unset
+                                            } else {
+                                                SettingValue::Str((*code).to_owned())
+                                            };
+                                            view.update(cx, |this, cx| {
+                                                this.write(&["voice", "language"], value, true, cx)
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .into_any_element(),
+                    p,
+                ),
+            )
             .child(self.setting_row(
                 "Words to spell right",
-                "Names and terms the model should get right, separated by commas (models that take hints use them).",
+                "Separated by commas.",
                 self.text_field(Field::VoiceWords),
                 p,
             ));
 
-        page = page
-            .child(heading(
-                "Memory",
-                "A model is loaded when you dictate and unloaded once it has gone unused for a while, giving its memory back.",
-                p,
-            ))
-            .child(self.setting_row(
+        page = page.child(heading("Memory", "", p)).child(
+            self.setting_row(
                 "Unload the model",
                 &loaded_hint(&status),
                 h_flex()
@@ -261,12 +258,13 @@ impl SettingsView {
                     .child(self.unload_picker(&voice, cx))
                     .into_any_element(),
                 p,
-            ));
+            ),
+        );
 
         page = page
             .child(heading(
                 "Cleanup",
-                "Tidies the transcript before it goes in: punctuation, numbers, filler words, and corrections like \"make it 42, sorry, 24\". Only text is sent, never the recording. If it fails, the text goes in as heard; Skip does the same without waiting.",
+                "Only text is sent, never the recording.",
                 p,
             ))
             .child(self.setting_row(

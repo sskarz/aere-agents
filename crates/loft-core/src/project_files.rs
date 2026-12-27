@@ -372,7 +372,8 @@ mod tests {
         /// How the latest turn of `thread` ended, and how often it asked.
         async fn ended(&self, thread: &Thread) -> (TurnStatus, usize) {
             let over = |t: &Thread, turns: &[loft_protocol::Turn]| {
-                t.status == ThreadStatus::Idle && turns.iter().all(|t| t.status.is_terminal())
+                matches!(t.status, ThreadStatus::Idle | ThreadStatus::Error)
+                    && turns.iter().all(|t| t.status.is_terminal())
             };
             wait_for(&self.core, &thread.id, over).await;
             let (_, turns, _, requests) = thread_snapshot(&self.core, &thread.id);

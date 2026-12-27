@@ -49,10 +49,7 @@ pub fn column_for(thread: &Thread) -> Option<Column> {
     if thread.status == ThreadStatus::Archived {
         return None;
     }
-    if thread.status == ThreadStatus::WaitingApproval
-        || thread.status == ThreadStatus::Error
-        || thread.limit.is_some()
-    {
+    if thread.needs_person() || thread.status == ThreadStatus::Error || thread.limit.is_some() {
         return Some(Column::NeedsInput);
     }
     if thread.status == ThreadStatus::Running || thread.is_waiting() {
@@ -283,10 +280,13 @@ impl Render for BoardPage {
                 for (thread, proj_name, unread) in items.iter().take(40) {
                     let tid = thread.id.clone();
                     let tid_open = tid.clone();
+                    let title = self.store.read(cx).title_of(thread);
                     let tid_arch = tid.clone();
                     let running = thread.status == ThreadStatus::Running || thread.is_waiting();
                     let status_note = if thread.status == ThreadStatus::WaitingApproval {
                         Some(("Approval needed", p.warning))
+                    } else if thread.needs_person() && thread.status != ThreadStatus::Error {
+                        Some(("Waits for you", p.warning))
                     } else if thread.limit.is_some() {
                         Some(("Usage limit", p.warning))
                     } else if thread.status == ThreadStatus::Error {
@@ -347,9 +347,10 @@ impl Render for BoardPage {
                                             .min_w_0()
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(thread.title.clone()),
+                                            .child(title),
                                     )
-                                    .child(
+                                    // (A project keeps its own chat.)
+                                    .children((!thread.is_coordinator()).then(|| {
                                         div()
                                             .id(SharedString::from(format!(
                                                 "board-arch-{}",
@@ -370,10 +371,10 @@ impl Render for BoardPage {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.store.update(cx, |s, cx| {
-                                                    s.archive_thread(tid_arch.clone(), false, cx)
+                                                    s.set_done(tid_arch.clone(), true, cx)
                                                 });
-                                            })),
-                                    ),
+                                            }))
+                                    })),
                             )
                             .child(
                                 h_flex()
@@ -490,6 +491,7 @@ pub(crate) mod tests {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: None,
             pull_request: None,
             landed: false,

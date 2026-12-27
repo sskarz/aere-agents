@@ -10,7 +10,9 @@ publish.workspace = true
 [dependencies]
 # A Chrome of our own where there is none (browser_app.rs).
 aere-chrome.workspace = true
+aere-programs.workspace = true
 # Projects (projects.rs): what a coordinator hears, and its agents' tools.
+aere-artifacts.workspace = true
 aere-inbox.workspace = true
 aere-notes.workspace = true
 aere-tools.workspace = true
@@ -48,8 +50,9 @@ sha2 = "0.10"
 base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Agents' capture tools (pages/capture): screenshots with labels and diffs,
-# and recordings kept at one size.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# and recordings kept at one size. Agents also look at artifacts that are
+# pictures (project_artifacts.rs).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 regex = "1"
 # Android emulators' gRPC control service (devices/android/grpc.rs): plain
 # HTTP/2 on localhost, messages written by hand.
@@ -62,6 +65,9 @@ prost = { version = "0.14", default-features = false, features = ["derive", "std
 loft-store = { workspace = true, features = ["test-support"] }
 # The zip file a browser comes in (browser_app_tests.rs).
 zip.workspace = true
+# And the .tar.gz file an agent comes in (agent_setup_tests.rs).
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]

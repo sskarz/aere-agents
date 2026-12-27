@@ -107,6 +107,11 @@ struct With {
 }
 
 pub(crate) enum ThreadCmd {
+    /// If `agent`'s process has nothing to do, end it now.
+    Rest {
+        agent: HarnessId,
+        done: oneshot::Sender<()>,
+    },
     /// Try again to write down that a turn ended.
     WriteEnd,
     /// The agent asks to do something that deletes or lasts beyond its
@@ -147,6 +152,11 @@ pub(crate) enum ThreadCmd {
         id: ItemId,
         body: ItemBody,
         step: StepDone,
+        reply: Reply,
+    },
+    /// The agent made or changed an artifact: its card, one for a turn.
+    ArtifactCard {
+        card: aere_wire::ArtifactCard,
         reply: Reply,
     },
     /// The agent is about to do something with a project's tool.
@@ -398,6 +408,19 @@ impl ThreadCmd {
     }
 }
 
+/// What `thread` is while no turn runs: failed, if its latest turn did and
+/// nothing goes on without a word of the person's.
+pub(crate) fn at_rest(thread: &Thread, has_failed: bool) -> ThreadStatus {
+    let goes_on = thread.limit.is_some_and(|limit| limit.resume)
+        || thread.starts_again
+        || !thread.waiting_on.is_empty();
+    if has_failed && !goes_on && !thread.is_resolved() {
+        ThreadStatus::Error
+    } else {
+        ThreadStatus::Idle
+    }
+}
+
 pub(crate) type ThreadHandle = mpsc::UnboundedSender<ThreadCmd>;
 
 pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
@@ -407,12 +430,15 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         .parent
         .as_ref()
         .is_some_and(|p| p.kind == ForkKind::Handoff);
+    let has_failed = (core.with_store(|s| s.last_turn(&thread.id)))
+        .is_ok_and(|last| last.is_some_and(|turn| turn.status == TurnStatus::Failed));
     let actor = ThreadActor {
         queue,
         handoff_pending,
         limit_hit: None,
         resumed: false,
         look: low_usage::Look::default(),
+        has_failed,
         carries_on: false,
         needs_mode: false,
         send_next: false,
@@ -482,6 +508,8 @@ struct ThreadActor {
     resumed: bool,
     /// The look at how much of its plan the agent has used.
     look: low_usage::Look,
+    /// The latest turn failed. The thread says so while nobody goes on with it.
+    has_failed: bool,
     /// Another agent took over a turn that a limit ended (`CarryOn`).
     carries_on: bool,
     /// The running turn can't go out in the mode that was picked.
@@ -654,6 +682,12 @@ impl ThreadActor {
                         let _ = done.send(());
                         return;
                     }
+                    Some(ThreadCmd::Rest { agent, done }) => {
+                        if self.can_rest() && self.session_harness.as_ref() == Some(&agent) {
+                            self.stop_session().await;
+                        }
+                        let _ = done.send(());
+                    }
                     Some(cmd) => {
                         if matches!(cmd, ThreadCmd::AgentInfo { .. }) {
                             // It has been of use: count from now.
@@ -767,6 +801,7 @@ impl ThreadActor {
             }
             self.say_if_changing();
             self.say_if_starts_again();
+            self.say_if_failed();
             if !self.can_rest() {
                 self.rest_at = None;
             } else if self.rest_at.is_none() {
@@ -891,6 +926,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.put_card(id, body, step));
+            }
+            ThreadCmd::ArtifactCard { card, reply } => {
+                let _ = reply.send(self.artifact_card(card));
             }
             ThreadCmd::Acts { reply } => {
                 let _ = reply.send(self.write_down_that_it_acts());
@@ -1272,7 +1310,9 @@ impl ThreadActor {
             ThreadCmd::Settle { reply } => {
                 let _ = reply.send(self.write_end().map(|()| Response::Ok));
             }
-            ThreadCmd::Shutdown { .. } => unreachable!("handled in run loop"),
+            ThreadCmd::Shutdown { .. } | ThreadCmd::Rest { .. } => {
+                unreachable!("handled in run loop")
+            }
         }
     }
 
@@ -1529,6 +1569,34 @@ impl ThreadActor {
         }
     }
 
+    fn is_resting(&self) -> bool {
+        matches!(self.thread.status, ThreadStatus::Idle | ThreadStatus::Error)
+    }
+
+    /// What the thread is while no turn runs: failed, if its latest turn did
+    /// and neither it nor another agent goes on without a word of the person's.
+    fn at_rest(&self) -> ThreadStatus {
+        match self.is_changing() {
+            true => ThreadStatus::Idle,
+            false => at_rest(&self.thread, self.has_failed),
+        }
+    }
+
+    /// Who goes on may have changed since the turn ended.
+    fn say_if_failed(&mut self) {
+        let (is, was) = (self.at_rest(), self.thread.status);
+        if self.turn.is_some() || !self.is_resting() || is == was {
+            return;
+        }
+        self.thread.status = is;
+        if let Err(err) = self.save_quietly() {
+            // As in the store, until it can be written.
+            self.thread.status = was;
+            self.write_end_later();
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "save whether a thread failed");
+        }
+    }
+
     pub(super) fn stay_at_limit(&mut self, stays: bool) {
         if let Some(limit) = &mut self.thread.limit {
             limit.resume &= !stays;
@@ -1571,6 +1639,9 @@ impl ThreadActor {
             self.set_resolved(resolved);
             // Nor does it go on at the reset.
             self.stay_at_limit(resolved);
+            if self.is_resting() {
+                self.thread.status = self.at_rest();
+            }
             self.thread.updated_at_ms = now_ms();
             let saved = self.core.commit_step(
                 vec![Event::ThreadUpdated {
@@ -1588,6 +1659,7 @@ impl ThreadActor {
                 if let Err(err) = self.nothing_goes_on() {
                     // It doesn't in a thread that is put away, whatever is written.
                     (self.reset_waits, self.reset_again) = (false, None);
+                    (self.look.choosing, self.line_waits) = (None, false);
                     tracing::warn!(thread = %self.thread.id, err = %err.message, "forget a limit");
                 }
             }
@@ -1636,6 +1708,16 @@ impl ThreadActor {
     fn nothing_goes_on(&mut self) -> CoreResult<bool> {
         let was_changing = self.stop_changing();
         let was_choosing = self.is_choosing();
+        if was_choosing && let Some(left) = &mut self.thread.left {
+            let at = std::mem::take(&mut left.picked_at_ms);
+            if let Err(err) = self.save_quietly() {
+                // As below.
+                if let Some(left) = &mut self.thread.left {
+                    left.picked_at_ms = at;
+                }
+                return Err(err);
+            }
+        }
         self.look.choosing = None;
         // What agents wrote waits for the person now, or for the next that
         // comes, also in a thread that is put away and opened again.
@@ -1676,6 +1758,45 @@ impl ThreadActor {
         };
         self.core
             .commit_step(vec![Event::ItemUpserted { item }], Some(step))?;
+        Ok(Response::Ok)
+    }
+
+    /// Several changes of one artifact in a turn are one card, where the first
+    /// was.
+    fn artifact_card(&mut self, mut card: aere_wire::ArtifactCard) -> CoreResult<Response> {
+        let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+        // The turn's own are the newest.
+        let earlier = self.core.with_store(|s| {
+            s.find_item_newest_first(&self.thread.id, |item| {
+                if turn.is_none() || item.turn_id != turn {
+                    return Some(None);
+                }
+                let there = projects::artifact_on(&item.body)?;
+                (there.artifact == card.artifact).then_some(Some((item, there)))
+            })
+        })?;
+        let item = match earlier.flatten() {
+            Some((item, there)) => {
+                if there.state == "saved" {
+                    card.state = there.state;
+                }
+                Item {
+                    body: projects::artifact_body(&item.id, card)?,
+                    updated_at_ms: now_ms(),
+                    ..item
+                }
+            }
+            None => {
+                let nothing = ItemBody::Card {
+                    card: serde_json::Value::Null,
+                    words: String::new(),
+                };
+                let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
+                item.body = projects::artifact_body(&item.id, card)?;
+                item
+            }
+        };
+        self.core.commit(vec![Event::ItemUpserted { item }])?;
         Ok(Response::Ok)
     }
 
@@ -2515,6 +2636,7 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, None);
             self.limit_tries = 0;
         }
+        self.has_failed = false;
         self.reset_waits = false;
         self.carries_on = false;
         self.needs_mode = false;
@@ -4454,7 +4576,7 @@ impl ThreadActor {
                 Err(err) => tracing::error!(%err, "failed to expire what the session asked"),
             }
             if self.handovers == 0 && self.thread.status == ThreadStatus::WaitingApproval {
-                self.thread.status = ThreadStatus::Idle;
+                self.thread.status = self.at_rest();
                 self.thread.updated_at_ms = now_ms();
                 events.push(Event::ThreadUpdated {
                     thread: self.thread.clone(),
@@ -4464,6 +4586,9 @@ impl ThreadActor {
         if !self.thread.waiting_on.is_empty() || self.thread.starts_again {
             self.thread.waiting_on.clear();
             self.thread.starts_again = false;
+            if self.turn.is_none() && self.is_resting() {
+                self.thread.status = self.at_rest();
+            }
             events.push(Event::ThreadUpdated {
                 thread: self.thread.clone(),
             });
@@ -4648,7 +4773,7 @@ impl ThreadActor {
             finished = Some(turn.clone());
             events.push(Event::TurnUpdated { turn });
         }
-        self.thread.status = ThreadStatus::Idle;
+        self.has_failed = status == TurnStatus::Failed;
         self.thread.updated_at_ms = now_ms();
         // Stopped by the usage limit: say so on the thread, and carry on at
         // the reset if that is wanted (the setting, or a turn that was
@@ -4679,7 +4804,11 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, None);
             self.restart_session = true;
         }
-        self.may_change(status);
+        // Else it would be called failed until it is known who goes on.
+        self.thread.status = match self.may_change(status) {
+            true => ThreadStatus::Idle,
+            false => self.at_rest(),
+        };
         if std::mem::take(&mut self.goes_back) {
             events.push(self.queue_now());
         }
@@ -5015,7 +5144,7 @@ impl ThreadActor {
             self.thread.status = if self.turn.is_some() {
                 ThreadStatus::Running
             } else {
-                ThreadStatus::Idle
+                self.at_rest()
             };
             self.thread.updated_at_ms = now_ms();
             events.push(Event::ThreadUpdated {
@@ -5051,7 +5180,7 @@ impl ThreadActor {
                     self.thread.status = if self.turn.is_some() {
                         ThreadStatus::Running
                     } else {
-                        ThreadStatus::Idle
+                        self.at_rest()
                     };
                 }
             }

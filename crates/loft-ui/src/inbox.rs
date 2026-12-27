@@ -84,6 +84,9 @@ pub fn classify(thread: &Thread, unread: &HashSet<ThreadId>) -> Option<(Kind, St
     if thread.status == ThreadStatus::WaitingApproval {
         return Some((Kind::Approval, "Waiting for approval or answer".into()));
     }
+    if thread.needs_person() && thread.status != ThreadStatus::Error {
+        return Some((Kind::Approval, "Waits for you".into()));
+    }
     if let Some(pr) = &thread.pull_request
         && pr.is_open()
     {
@@ -122,10 +125,7 @@ fn needs_attention(thread: &Thread, unread: &HashSet<ThreadId>) -> bool {
     if thread.status == ThreadStatus::Archived {
         return false;
     }
-    if thread.status == ThreadStatus::WaitingApproval
-        || thread.status == ThreadStatus::Error
-        || thread.limit.is_some()
-    {
+    if thread.needs_person() || thread.status == ThreadStatus::Error || thread.limit.is_some() {
         return true;
     }
     if let Some(pr) = &thread.pull_request
@@ -410,6 +410,7 @@ impl Render for InboxPage {
             for entry in shown {
                 let tid = entry.thread.id.clone();
                 let tid_open = tid.clone();
+                let title = self.store.read(cx).title_of(&entry.thread);
                 let (badge_icon, badge_col, badge_text) = match entry.kind {
                     Kind::Approval => (IconName::ShieldAlert, p.warning, "Approval"),
                     Kind::PullRequest => (IconName::GitPullRequest, p.danger, "Pull request"),
@@ -610,7 +611,7 @@ impl Render for InboxPage {
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate()
-                                    .child(entry.thread.title.clone()),
+                                    .child(title),
                             )
                             .when(!entry.project_name.is_empty(), |d| {
                                 d.child(
@@ -738,6 +739,7 @@ mod tests {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: None,
             pull_request: None,
             landed: false,

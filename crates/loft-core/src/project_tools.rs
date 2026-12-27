@@ -30,9 +30,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// Those that are done here. The others come with the artifacts and the
-/// plans.
-const READY: [Name; 10] = [
+/// Those that are done here. The others come with the plans.
+const READY: [Name; 15] = [
     Name::ListThreads,
     Name::ReadThread,
     Name::StartThread,
@@ -43,10 +42,15 @@ const READY: [Name; 10] = [
     Name::Report,
     Name::AskPerson,
     Name::Memory,
+    Name::CreateArtifact,
+    Name::UpdateArtifact,
+    Name::EditArtifact,
+    Name::ListArtifacts,
+    Name::ReadArtifact,
 ];
 const NOT_READY: &str =
-    "(No artifacts, propose_threads or aere-projects skill in this version yet.)";
-const NO_CHAT_SKILL: &str = "(No artifacts or aere-memory skill in this version yet.)";
+    "(No propose_threads, aere-projects or aere-artifacts skill in this version yet.)";
+const NO_CHAT_SKILLS: &str = "(No aere-memory or aere-artifacts skill in this version yet.)";
 /// Rows of `list_threads`.
 const LISTED: usize = 40;
 
@@ -199,11 +203,7 @@ impl Core {
         let instructions = if seat.role == Role::Chat {
             let has_notes = seat.remembers && self.has_chat_notes().await;
             let told = seat.instructions("", None, has_notes);
-            if seat.remembers {
-                format!("{told}\n\n{NO_CHAT_SKILL}")
-            } else {
-                told
-            }
+            format!("{told}\n\n{NO_CHAT_SKILLS}")
         } else {
             let place = self.caller(&me.id)?.place(&me);
             let told = seat.instructions("", Some(&place), false);
@@ -234,6 +234,8 @@ impl Core {
                         | Call::ReadThread { .. }
                         | Call::ReadReports { .. }
                         | Call::Memory(Command::View(_))
+                        | Call::ListArtifacts { .. }
+                        | Call::ReadArtifact { .. }
                 );
                 if !only_reads {
                     if self.is_stopped_coordinator(agent.thread()) {
@@ -269,6 +271,14 @@ impl Core {
             Call::Report { text, done } => self.report(&caller, &text, done).await,
             Call::Memory(command) => {
                 self.memory_for_agent(&caller.me, &caller.project, command)
+                    .await
+            }
+            call @ (Call::CreateArtifact { .. }
+            | Call::UpdateArtifact { .. }
+            | Call::EditArtifact { .. }
+            | Call::ListArtifacts { .. }
+            | Call::ReadArtifact { .. }) => {
+                self.artifacts_for_agent(&caller.me, &caller.project, call)
                     .await
             }
             Call::AskPerson(question) => self.ask_the_person(&caller, question).await,
@@ -334,7 +344,9 @@ impl Core {
                 }
             }
             let uncommitted = match &thread.workspace {
-                ThreadWorkspace::Worktree { path, .. } if thread.status == ThreadStatus::Idle => {
+                ThreadWorkspace::Worktree { path, .. }
+                    if matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Error) =>
+                {
                     !uncommitted(path).await.is_empty()
                 }
                 _ => false,

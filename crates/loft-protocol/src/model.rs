@@ -206,6 +206,12 @@ pub struct Thread {
     /// what came of them, and takes no message before. `Request::Interrupt` ends them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starts_again: bool,
+    /// Something in it waits for the person, whether its agent works or not:
+    /// a request, a message that is held, a browser tab they were handed, or
+    /// that its latest turn failed. The store sees to it, whatever is here,
+    /// so it goes by what the thread was last written with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_person: bool,
     /// The last turn was stopped by the agent's usage limit. Gone when the
     /// next turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +321,12 @@ impl Thread {
         (!self.waiting_on.is_empty() || self.starts_again)
             && matches!(self.status, ThreadStatus::Idle)
     }
+
+    /// The person has to do something here before it goes on.
+    pub fn needs_person(&self) -> bool {
+        self.status == ThreadStatus::WaitingApproval
+            || (self.waits_for_person && self.status != ThreadStatus::Archived)
+    }
 }
 
 impl Thread {
@@ -376,6 +388,7 @@ impl Thread {
             draft,
             waiting_on,
             starts_again,
+            waits_for_person,
             limit,
             low,
             ran_low,
@@ -412,6 +425,7 @@ impl Thread {
             draft: draft.clone(),
             waiting_on: waiting_on.clone(),
             starts_again: *starts_again,
+            waits_for_person: *waits_for_person,
             limit: *limit,
             low: low.clone(),
             ran_low: *ran_low,
@@ -590,6 +604,10 @@ pub struct LeftAgent {
     pub limit: Option<LimitStop>,
     #[serde(default)]
     pub stage: LeftStage,
+    /// When the agent after it was picked last. 0: nobody waits for the
+    /// person to be done choosing, they have stopped it.
+    #[serde(default)]
+    pub picked_at_ms: i64,
 }
 
 /// How far the agent after it has come.

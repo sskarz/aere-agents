@@ -652,6 +652,22 @@ impl Core {
             | Request::SaveNote { .. }
             | Request::DeleteNote { .. }
             | Request::RestoreNote { .. }
+            | Request::ListArtifacts { .. }
+            | Request::ReadArtifact { .. }
+            | Request::ArtifactOpen { .. }
+            | Request::ArtifactPicture { .. }
+            | Request::RenameArtifact { .. }
+            | Request::MakeArtifactLatest { .. }
+            | Request::DuplicateArtifact { .. }
+            | Request::DeleteArtifact { .. }
+            | Request::RestoreArtifact { .. }
+            | Request::ArtifactAt { .. }
+            | Request::ArtifactPins { .. }
+            | Request::AddArtifactComment { .. }
+            | Request::EditArtifactComment { .. }
+            | Request::RemoveArtifactComments { .. }
+            | Request::RestoreArtifactComments { .. }
+            | Request::SendArtifactComments { .. }
             | Request::GitHubLogin
             // Reads scoped to a project or thread folder by `FsRoot`.
             | Request::ListDir { .. }
@@ -780,16 +796,27 @@ impl Core {
                 Err(forbidden("An agent's own tools"))
             }
 
-            // A view is a page that can reach nothing: it comes with the
-            // thread it is in, whether or not the browser is on.
+            // A view or an artifact is a page that can reach nothing: it comes
+            // with the thread it is in, whether or not the browser is on.
             Request::ViewOpen { .. } | Request::ViewTheme { .. } => Ok(()),
             Request::PageInput { id, .. }
             | Request::PageResize { id, .. }
             | Request::PageSelection { id }
-                if self.pages.is_view(id) =>
+                if self.pages.is_closed_off(id) =>
             {
                 Ok(())
             }
+            // To load it anew, make it larger and put it away. It goes
+            // nowhere else (`navigate_artifact`).
+            Request::PageNavigate { id, .. }
+            | Request::PageZoom { id, .. }
+            | Request::PageClose { id }
+                if self.pages.artifact_shown(id).is_ok() =>
+            {
+                Ok(())
+            }
+            // It takes a path on the daemon's computer.
+            Request::SaveArtifact { .. } => Err(forbidden("Saving an artifact there")),
             // Only an agent's own bridge says what an agent showed.
             Request::ShowView { .. } => Err(forbidden("Showing a view")),
             // A browser is shown the daemon's own page of a view, which
@@ -839,6 +866,7 @@ impl Core {
             Request::Shutdown { .. } => Err(forbidden("Stopping Agentloft")),
             // Runs a package manager on the daemon's computer.
             Request::UpdateHarness { .. } => Err(forbidden("Updating an agent")),
+            Request::SetUpAgent { .. } => Err(forbidden("Setting up an agent")),
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
@@ -935,11 +963,15 @@ impl Core {
             Topic::Workspace | Topic::Thread(_) => Ok(()),
             Topic::Terminal(_) if policy.allow_terminal => Ok(()),
             Topic::Terminal(_) => Err(terminals_off()),
-            Topic::Page(id) if policy.allow_browser || self.pages.is_view(id) => Ok(()),
+            Topic::Page(id) if policy.allow_browser || self.pages.is_closed_off(id) => Ok(()),
             Topic::Page(_) => Err(browser_off()),
             Topic::Devices | Topic::Device(_) if policy.allow_browser => Ok(()),
             Topic::Devices | Topic::Device(_) => Err(browser_off()),
-            Topic::Door | Topic::DoorPage => Err(forbidden("Letting other machines in")),
+            Topic::Door | Topic::DoorPage | Topic::DoorAsks => {
+                Err(forbidden("Letting other machines in"))
+            }
+            // It names pages and codes for signing in.
+            Topic::AgentSetup => Err(forbidden("Setting up an agent")),
         }
     }
 }
@@ -1616,7 +1648,12 @@ mod tests {
                 .is_ok()
         );
 
-        for topic in [Topic::Door, Topic::DoorPage] {
+        for topic in [
+            Topic::Door,
+            Topic::DoorPage,
+            Topic::DoorAsks,
+            Topic::AgentSetup,
+        ] {
             let r = f.core.check_remote_topic(&topic, &with_terminal);
             assert!(is_forbidden(&r), "{topic:?}");
         }

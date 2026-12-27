@@ -133,6 +133,31 @@ pub(crate) async fn forward(door: Doorway, is_page: bool, sub_id: u64, out: Outb
     }
 }
 
+/// Only what is asked, whenever that changes. It holds nothing open.
+pub(crate) async fn forward_asks(door: Doorway, sub_id: u64, out: Outbox) {
+    // (Why there is no door, its page says.)
+    let Ok(door) = door else { return };
+    let mut status = door.status();
+    let mut said = None;
+    loop {
+        let asking = status.borrow_and_update().asking.clone();
+        if asking != said {
+            said = asking.clone();
+            let status = DoorStatus {
+                asking,
+                ..DoorStatus::default()
+            };
+            let snapshot = Snapshot::Door { status };
+            if (out.send(ServerMsg::Snapshot { sub_id, snapshot }).await).is_err() {
+                return;
+            }
+        }
+        if status.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 struct OnCore {
     core: Arc<Core>,
     /// Where a device's files wait for their message.

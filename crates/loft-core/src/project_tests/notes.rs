@@ -20,15 +20,15 @@ fn rule(words: &str) -> String {
 }
 
 /// Any chat's agent.
-struct Mate {
-    core: Arc<Core>,
-    chat: ThreadId,
-    agent: crate::AgentPass,
+pub(super) struct Mate {
+    pub(super) core: Arc<Core>,
+    pub(super) chat: ThreadId,
+    pub(super) agent: crate::AgentPass,
     _key: SessionKey,
 }
 
 impl Mate {
-    fn of(core: &Arc<Core>, chat: &ThreadId) -> Self {
+    pub(super) fn of(core: &Arc<Core>, chat: &ThreadId) -> Self {
         let (key, agent) = crate::tests::agent_of(core, chat);
         Self {
             core: core.clone(),
@@ -98,7 +98,7 @@ impl Mate {
     }
 }
 
-async fn new_chat(core: &Arc<Core>) -> Mate {
+pub(super) async fn new_chat(core: &Arc<Core>) -> Mate {
     let harness = HarnessId(LEAD.into());
     match core.handle(Request::CreateChat { harness }).await.unwrap() {
         Response::Thread { thread } => Mate::of(core, &thread.id),
@@ -111,7 +111,7 @@ fn remembers(core: &Core, does: bool) {
 }
 
 impl Lead {
-    fn mate(&self) -> Mate {
+    pub(super) fn mate(&self) -> Mate {
         Mate::of(self.core(), &self.chat)
     }
 
@@ -591,7 +591,8 @@ async fn chats_outside_projects_remember_while_the_person_wants_it() {
         let tools = tools["tools"].as_array().unwrap().iter();
         tools.map(|t| t["name"].to_string()).collect::<Vec<_>>()
     };
-    assert_eq!(names(&tools), ["\"memory\""]);
+    let remembers_with = |tools: &Value| names(tools).contains(&"\"memory\"".to_owned());
+    assert!(remembers_with(&tools));
     let told = |tools: &Value| tools["instructions"].as_str().unwrap().to_owned();
     assert!(told(&tools).contains("It is empty so far"));
     let kelvin = "---\nname: Temperatures\ndescription: In Kelvin\n---\nAlways in Kelvin.\n";
@@ -610,7 +611,9 @@ async fn chats_outside_projects_remember_while_the_person_wants_it() {
 
     remembers(core, false);
     let third = new_chat(core).await;
-    assert!(names(&third.tools().await).is_empty());
+    let tools = third.tools().await;
+    // What it makes for the person has nothing to do with that.
+    assert!(!remembers_with(&tools) && !names(&tools).is_empty());
     let refused = first
         .memory(json!({ "command": "view", "path": "/memories" }))
         .await;

@@ -161,6 +161,12 @@ impl Paths {
         self.home.join("attachments")
     }
 
+    /// The agents' own programs, those Aere downloaded: a folder for each.
+    /// Agents may read it, or they couldn't run.
+    pub fn agents_dir(&self) -> PathBuf {
+        self.home.join("agents")
+    }
+
     /// Colour themes the user (or an agent) added.
     pub fn themes_dir(&self) -> PathBuf {
         self.home.join("themes")
@@ -176,6 +182,17 @@ impl Paths {
     /// `crates/aere-notes`).
     pub fn notes_dir(&self) -> PathBuf {
         self.private_dir().join("notes")
+    }
+
+    /// What agents made for the person, with their comments (private;
+    /// `crates/aere-artifacts`).
+    pub fn artifacts_file(&self) -> PathBuf {
+        self.private_dir().join("artifacts.db")
+    }
+
+    /// Where agents' programs are asked something for no thread (private).
+    pub fn asks_dir(&self) -> PathBuf {
+        self.private_dir().join("ask")
     }
 
     /// Other machines and the person's iPhone: this machine's key and who was
@@ -234,6 +251,68 @@ pub fn private_temp_dir(name: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(name);
     private_dir(&dir)?;
     Ok(dir)
+}
+
+/// What the files begin with that an agent's program answers in.
+pub const ANSWER_FILE: &str = "agentloft-ask-";
+
+static ASKS_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Where [`ask_dir`] is from now on: the daemon says it once, as it starts.
+pub fn set_asks_dir(dir: PathBuf) {
+    let _ = ASKS_DIR.set(dir);
+}
+
+/// The empty folder an agent's program is asked something in that belongs to
+/// no thread (its models, a chat's title). The program takes project settings
+/// from where it runs, and those can start others: so it is none that an
+/// agent may write in without a question, as the temporary folder is
+/// (Codex's sandbox leaves that open). Always the same one, because some
+/// programs keep a list of the folders they ran in. (Tests, which never say
+/// where it is, have one in the temporary folder.)
+pub fn ask_dir() -> std::io::Result<PathBuf> {
+    let dir = match ASKS_DIR.get() {
+        Some(dir) => dir.clone(),
+        None => std::env::temp_dir().join("agentloft-ask"),
+    };
+    private_dir(&dir)?;
+    empty_but_answers(&dir);
+    Ok(dir)
+}
+
+/// Takes out all but the answers, which another question may wait for. What
+/// can't go stays: another question's program may be writing it.
+fn empty_but_answers(dir: &Path) {
+    // An answer nobody came for.
+    const OLD: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    // (On Windows a link in its place may lead anywhere.)
+    let Some(entries) = std::fs::symlink_metadata(dir)
+        .ok()
+        .filter(|meta| meta.is_dir())
+        .and_then(|_| std::fs::read_dir(dir).ok())
+    else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_answer = entry.file_name().to_string_lossy().starts_with(ANSWER_FILE);
+        let meta = entry.metadata().ok();
+        let is_old = (meta.as_ref())
+            .and_then(|meta| meta.modified().ok()?.elapsed().ok())
+            .is_some_and(|age| age > OLD);
+        if is_answer && !is_old {
+            continue;
+        }
+        let path = entry.path();
+        let gone = if meta.is_some_and(|meta| meta.is_dir()) {
+            std::fs::remove_dir_all(&path)
+        } else {
+            // On Windows a link to a folder goes as a folder.
+            std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path))
+        };
+        if gone.is_err() && std::fs::symlink_metadata(&path).is_ok() {
+            tracing::warn!("{} stays in the folder to ask in", path.display());
+        }
+    }
 }
 
 /// Writes a program (a script, for the tests' stand-ins) that can be started
@@ -1603,6 +1682,28 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn what_was_put_into_the_folder_to_ask_in_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at(".claude")).unwrap();
+        std::fs::write(at(".claude/settings.json"), "{}").unwrap();
+        std::fs::write(at(".mcp.json"), "{}").unwrap();
+        let answer = at(&format!("{ANSWER_FILE}1.txt"));
+        std::fs::write(&answer, "yes").unwrap();
+        // A link goes, not what it leads to.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("kept"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(elsewhere.path(), at(".opencode")).unwrap();
+        empty_but_answers(dir.path());
+        let left: Vec<_> = (std::fs::read_dir(dir.path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(left, [answer]);
+        assert!(elsewhere.path().join("kept").exists());
+    }
 
     #[cfg(unix)]
     #[test]

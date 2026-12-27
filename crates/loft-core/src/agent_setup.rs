@@ -1,0 +1,542 @@
+//! Setting up an agent that isn't installed, and signing in to one, without
+//! a terminal.
+//!
+//! The person presses a button in the app on this computer; nothing here
+//! starts by itself. An agent's own program comes from npm into
+//! `<home>/agents/<agent>` (`aere-programs`). Its folder goes at the end of
+//! the `PATH` that agents and terminals get ([`Setups::with_own`]), so that
+//! it is found wherever an installed one would be, and an installed one
+//! comes before it. Signing in is the agent's own (`sign_in.rs`).
+
+use crate::browser_app::Stop;
+use crate::sign_in::{self, Way};
+use crate::thread::ThreadCmd;
+use crate::{Core, CoreResult, agent_env, harness_config, lock};
+use aere_programs::{Computer, Copies, Error, Job, Program, Source, Step};
+use loft_protocol::{
+    AgentAction, AgentSetup, AgentStep, ErrorBody, ErrorCode, HarnessId, Response, SecretString,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, watch};
+
+/// The agents npm has a program of.
+const KNOWN: [&str; 4] = [
+    HarnessId::CLAUDE,
+    HarnessId::CODEX,
+    HarnessId::OPENCODE,
+    HarnessId::COPILOT,
+];
+/// How long a program that was just unpacked gets to say its version. A Mac
+/// looks through all of it first.
+const FIRST_START: Duration = Duration::from_secs(120);
+/// No code that a page gives is longer.
+const LONGEST_CODE: usize = 4096;
+
+/// What setting up agents needs of this computer.
+#[derive(Clone)]
+pub struct AgentParts {
+    /// The way to npm. `None`: nothing is downloaded (tests).
+    pub source: Option<Arc<dyn Source>>,
+    pub computer: Computer,
+    /// How long the person has to sign in.
+    pub sign_in_within: Duration,
+}
+
+impl Default for AgentParts {
+    fn default() -> Self {
+        Self {
+            source: None,
+            computer: Computer::here(),
+            sign_in_within: Duration::from_secs(10 * 60),
+        }
+    }
+}
+
+pub(crate) struct Setups {
+    source: Option<Arc<dyn Source>>,
+    copies: HashMap<&'static str, Arc<Copies>>,
+    dir: Option<PathBuf>,
+    /// What goes on, by agent: one thing for each.
+    runs: Mutex<HashMap<HarnessId, Run>>,
+    stands: watch::Sender<Vec<AgentSetup>>,
+    /// The sign-ins whose agents still run, also those that were stopped.
+    signing_in: Mutex<tokio::task::JoinSet<()>>,
+    /// The login shell's environment, without what [`Self::with_own`] adds.
+    login: Mutex<Env>,
+}
+
+type Env = Arc<HashMap<String, String>>;
+
+struct Run {
+    stop: Arc<Stop>,
+    /// Takes the code that the page gave the person.
+    code: Option<mpsc::Sender<SecretString>>,
+}
+
+impl Setups {
+    /// `dir`: where the agents' programs go.
+    pub fn new(parts: &AgentParts, dir: Option<PathBuf>, login: Env) -> Self {
+        let copies: HashMap<_, _> = dir
+            .iter()
+            .flat_map(|dir| {
+                KNOWN.into_iter().filter_map(|agent| {
+                    let program = Program::of(agent, parts.computer)?;
+                    let copies = Copies::new(dir.join(agent), program);
+                    Some((agent, Arc::new(copies)))
+                })
+            })
+            .collect();
+        let all: Vec<_> = copies.values().cloned().collect();
+        // Usually a look at four folders.
+        std::thread::spawn(move || all.iter().for_each(|copies| copies.tidy()));
+        Self {
+            source: parts.source.clone(),
+            copies,
+            dir,
+            runs: Mutex::default(),
+            stands: watch::channel(Vec::new()).0,
+            signing_in: Mutex::default(),
+            login: Mutex::new(login),
+        }
+    }
+
+    /// Whether `program` was downloaded by us.
+    pub fn holds(&self, program: &Path) -> bool {
+        self.dir
+            .as_ref()
+            .is_some_and(|dir| program.starts_with(dir))
+    }
+
+    /// Whether something goes on that would end with the engine.
+    pub fn is_busy(&self) -> bool {
+        !lock(&self.runs).is_empty()
+    }
+
+    pub fn can_set_up(&self, agent: &HarnessId) -> bool {
+        self.source.is_some() && self.copies.contains_key(agent.as_str())
+    }
+
+    /// The environment for agents, now that the login shell's is `login`.
+    pub fn login(&self, login: Env) -> Env {
+        *lock(&self.login) = login;
+        self.with_own()
+    }
+
+    /// The login shell's environment, with the programs that are here at the
+    /// end of its `PATH`.
+    pub fn with_own(&self) -> Env {
+        let login = lock(&self.login).clone();
+        let mut dirs: Vec<String> = self
+            .copies
+            .values()
+            .filter_map(|copies| {
+                let program = copies.current()?.program;
+                let dir = program.parent()?.to_str()?;
+                // It would be two folders.
+                (!dir.contains(loft_config::PATH_SEPARATOR)).then(|| dir.to_owned())
+            })
+            .collect();
+        if dirs.is_empty() {
+            return login;
+        }
+        dirs.sort();
+        let mut env = HashMap::clone(&login);
+        let path = env.entry("PATH".into()).or_default();
+        for dir in dirs {
+            if !path.is_empty() {
+                path.push(loft_config::PATH_SEPARATOR);
+            }
+            path.push_str(&dir);
+        }
+        Arc::new(env)
+    }
+
+    /// Something new goes on with `agent`. What went on before ends.
+    fn begin(
+        &self,
+        agent: &HarnessId,
+        step: AgentStep,
+        code: Option<mpsc::Sender<SecretString>>,
+    ) -> Arc<Stop> {
+        let stop = Arc::new(Stop::default());
+        let run = Run {
+            stop: stop.clone(),
+            code,
+        };
+        let mut runs = lock(&self.runs);
+        if let Some(before) = runs.insert(agent.clone(), run) {
+            before.stop.stop();
+        }
+        self.show(agent, Some(step));
+        stop
+    }
+
+    /// `runs` is held, so that what is shown is of the run that is there.
+    fn show(&self, agent: &HarnessId, step: Option<AgentStep>) {
+        self.stands.send_if_modified(|all| {
+            let at = all.iter().position(|one| one.harness == *agent);
+            match (at, step) {
+                (Some(at), Some(step)) => {
+                    let changed = !looks_like(&all[at].step, &step);
+                    all[at].step = step;
+                    return changed;
+                }
+                (Some(at), None) => drop(all.remove(at)),
+                (None, Some(step)) => all.push(AgentSetup {
+                    harness: agent.clone(),
+                    step,
+                }),
+                (None, None) => return false,
+            }
+            true
+        });
+    }
+
+    fn say(&self, agent: &HarnessId, stop: &Arc<Stop>, step: AgentStep) {
+        let runs = lock(&self.runs);
+        if runs
+            .get(agent)
+            .is_some_and(|on| Arc::ptr_eq(&on.stop, stop))
+        {
+            self.show(agent, Some(step));
+        }
+    }
+
+    /// `failed`: why, as the person reads it.
+    fn ended(&self, agent: &HarnessId, stop: &Arc<Stop>, failed: Option<AgentStep>) {
+        let mut runs = lock(&self.runs);
+        // Not one that began since, or that the person has stopped.
+        if runs
+            .get(agent)
+            .is_some_and(|on| Arc::ptr_eq(&on.stop, stop))
+        {
+            runs.remove(agent);
+            self.show(agent, failed);
+        }
+    }
+
+    /// Stop all of it. What is given back is over once no agent runs any more
+    /// that somebody would sign in with.
+    pub fn shutdown(&self) -> tokio::task::JoinSet<()> {
+        for (_, run) in lock(&self.runs).drain() {
+            run.stop.stop();
+        }
+        std::mem::take(&mut *lock(&self.signing_in))
+    }
+
+    fn cancel(&self, agent: &HarnessId) {
+        let mut runs = lock(&self.runs);
+        if let Some(run) = runs.remove(agent) {
+            run.stop.stop();
+        }
+        self.show(agent, None);
+    }
+}
+
+/// Whether the person sees no difference: a download says how far it is
+/// several hundred times.
+fn looks_like(before: &AgentStep, now: &AgentStep) -> bool {
+    let percent = |step: &AgentStep| match *step {
+        AgentStep::Downloading { done, total } if total > 0 => Some(done * 100 / total),
+        _ => None,
+    };
+    before == now || percent(before).is_some_and(|before| Some(before) == percent(now))
+}
+
+impl Core {
+    /// The agents that are being set up, as it changes.
+    pub fn agent_setups(&self) -> watch::Receiver<Vec<AgentSetup>> {
+        self.setups.stands.subscribe()
+    }
+
+    /// `Request::SetUpAgent`.
+    pub(crate) async fn set_up_agent(
+        self: &Arc<Self>,
+        agent: &HarnessId,
+        action: AgentAction,
+    ) -> CoreResult<Response> {
+        let refused = |why: &str| ErrorBody::new(ErrorCode::Conflict, why);
+        match action {
+            AgentAction::SetUp => {
+                self.env_async().await;
+                if self
+                    .harness_bin(agent)
+                    .is_ok_and(|program| !self.setups.holds(&program))
+                {
+                    // (Since somebody looked.)
+                    self.forget_agent(agent);
+                    return Err(refused("It is installed already."));
+                }
+                self.download_agent(agent)?;
+            }
+            AgentAction::Remove => {
+                if self.is_at_work(agent)? {
+                    return Err(refused("It is at work in a chat."));
+                }
+                let Some(copies) = self.setups.copies.get(agent.as_str()).cloned() else {
+                    return Ok(Response::Ok);
+                };
+                self.setups.cancel(agent);
+                // What has nothing to do still runs from there.
+                self.rest_all(agent).await;
+                let removed = tokio::task::spawn_blocking(move || copies.remove())
+                    .await
+                    .map_err(crate::internal)?;
+                self.programs_changed(agent);
+                removed.map_err(|err| crate::internal(format!("It couldn't be deleted: {err}")))?;
+            }
+            AgentAction::SignIn { from_elsewhere } => {
+                self.sign_in_agent(agent, from_elsewhere).await?;
+            }
+            AgentAction::Code { code } => {
+                let typed = code.expose().trim();
+                if typed.is_empty()
+                    || typed.len() > LONGEST_CODE
+                    || typed.contains(char::is_control)
+                {
+                    return Err(ErrorBody::new(ErrorCode::BadRequest, "That isn't a code."));
+                }
+                let runs = lock(&self.setups.runs);
+                let to = runs.get(agent).and_then(|run| run.code.as_ref());
+                to.and_then(|to| to.try_send(SecretString::new(typed)).ok())
+                    .ok_or_else(|| refused("Nobody is signing in any more."))?;
+            }
+            AgentAction::Cancel => self.setups.cancel(agent),
+        }
+        Ok(Response::Ok)
+    }
+
+    /// Whether a chat with `agent` has something under way.
+    fn is_at_work(&self, agent: &HarnessId) -> CoreResult<bool> {
+        self.with_store(|s| {
+            let running = s.running_turns()?;
+            Ok(s.threads()?.iter().any(|thread| {
+                thread.harness == *agent
+                    && (running.iter().any(|turn| turn.thread_id == thread.id)
+                        || !thread.waiting_on.is_empty())
+            }))
+        })
+    }
+
+    /// End the processes of `agent` that have nothing to do, now. The next
+    /// message starts one again.
+    pub(crate) async fn rest_all(&self, agent: &HarnessId) {
+        let threads: Vec<_> = lock(&self.threads).values().cloned().collect();
+        let mut waits = Vec::new();
+        for thread in threads {
+            let (done, over) = tokio::sync::oneshot::channel();
+            let agent = agent.clone();
+            if thread.send(ThreadCmd::Rest { agent, done }).is_ok() {
+                waits.push(over);
+            }
+        }
+        for over in waits {
+            let _ = over.await;
+        }
+    }
+
+    /// Programs came or went: where agents are looked for changes, and
+    /// what was known of this one is no longer true.
+    fn programs_changed(&self, agent: &HarnessId) {
+        *self.env.write().unwrap_or_else(|e| e.into_inner()) = self.setups.with_own();
+        self.forget_agent(agent);
+    }
+
+    /// Fetch the newest version of `agent`'s program, unless it is being
+    /// fetched. Gives what stops that.
+    pub(crate) fn download_agent(self: &Arc<Self>, agent: &HarnessId) -> CoreResult<Arc<Stop>> {
+        let setups = &self.setups;
+        let (Some(source), Some(copies)) = (
+            setups.source.clone(),
+            setups.copies.get(agent.as_str()).cloned(),
+        ) else {
+            return Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "It can't be downloaded for this computer.",
+            ));
+        };
+        let is_on = setups.stands.borrow().iter().any(|one| {
+            one.harness == *agent
+                && matches!(
+                    one.step,
+                    AgentStep::Downloading { .. } | AgentStep::Unpacking | AgentStep::Starting
+                )
+        });
+        let on = || lock(&setups.runs).get(agent).map(|run| run.stop.clone());
+        if let Some(on) = is_on.then(on).flatten() {
+            return Ok(on);
+        }
+        let stop = setups.begin(agent, AgentStep::Downloading { done: 0, total: 0 }, None);
+        let (core, runtime) = (self.clone(), tokio::runtime::Handle::current());
+        let (of, stopped) = (agent.clone(), stop.clone());
+        // A thread of its own: the daemon doesn't wait for it to end.
+        let started = std::thread::Builder::new()
+            .name("agent-setup".into())
+            .spawn(move || {
+                let done = core.fetch_agent(&of, &copies, &*source, &stopped, &runtime);
+                core.agent_fetched(&of, &stopped, done);
+            });
+        if let Err(err) = started {
+            self.agent_fetched(agent, &stop, Err(err.into()));
+        }
+        Ok(stop)
+    }
+
+    fn fetch_agent(
+        &self,
+        agent: &HarnessId,
+        copies: &Copies,
+        source: &dyn Source,
+        stop: &Arc<Stop>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<aere_programs::Copy, Error> {
+        let env = agent_env(&self.env(), &harness_config(&self.config(), agent));
+        copies.set_up(&Job {
+            source,
+            stop: stop.flag(),
+            heard: &|step| {
+                let step = match step {
+                    Step::Fetching { done, size } => AgentStep::Downloading { done, total: size },
+                    Step::Unpacking => AgentStep::Unpacking,
+                    Step::Starting => AgentStep::Starting,
+                };
+                self.setups.say(agent, stop, step);
+            },
+            start: &|program| runtime.block_on(says_its_version(program, &env, stop)),
+        })
+    }
+
+    fn agent_fetched(
+        &self,
+        agent: &HarnessId,
+        stop: &Arc<Stop>,
+        done: Result<aere_programs::Copy, Error>,
+    ) {
+        let failed = match done {
+            Ok(copy) => {
+                tracing::info!(agent = agent.as_str(), version = %copy.version, "an agent was set up");
+                // What npm said hours ago may be older than what it gave now.
+                self.latest_releases.forget();
+                None
+            }
+            Err(Error::Stopped) => None,
+            Err(err) => {
+                tracing::warn!(agent = agent.as_str(), %err, "an agent wasn't set up");
+                Some(AgentStep::Failed {
+                    reason: err.to_string(),
+                    signing_in: false,
+                })
+            }
+        };
+        // Before anyone hears that it is over, and looks.
+        self.programs_changed(agent);
+        self.setups.ended(agent, stop, failed);
+    }
+
+    async fn sign_in_agent(
+        self: &Arc<Self>,
+        agent: &HarnessId,
+        from_elsewhere: bool,
+    ) -> CoreResult<()> {
+        let way = Way::of(agent, from_elsewhere).ok_or_else(|| {
+            ErrorBody::new(ErrorCode::Unsupported, "It is signed in to in a terminal.")
+        })?;
+        let env = self.env_async().await;
+        let program = self.harness_bin(agent).map_err(|name| {
+            ErrorBody::new(ErrorCode::Harness, format!("`{name}` isn't installed"))
+        })?;
+        let env = agent_env(&env, &harness_config(&self.config(), agent));
+        let (to, codes) = mpsc::channel(1);
+        let step = move |page, code| AgentStep::SigningIn {
+            page,
+            code,
+            takes_code: way.takes_code,
+        };
+        let stop = self
+            .setups
+            .begin(agent, step(None, None), way.takes_code.then_some(to));
+        let within = self.opts.agents.sign_in_within;
+        let (core, agent) = (self.clone(), agent.clone());
+        let mut signing_in = lock(&self.setups.signing_in);
+        while signing_in.try_join_next().is_some() {}
+        signing_in.spawn(async move {
+            let done = {
+                let said = |page, code| core.setups.say(&agent, &stop, step(page, code));
+                let over = async {
+                    let told = tokio::time::timeout(within, stop.told()).await;
+                    told.map_err(|_| "It took too long.".to_owned())
+                };
+                sign_in::run(&program, &way, &env, codes, said, over).await
+            };
+            let failed = done.err().map(|reason| AgentStep::Failed {
+                reason,
+                signing_in: true,
+            });
+            // Who is signed in, and what that account may use.
+            core.forget_agent(&agent);
+            core.setups.ended(&agent, &stop, failed);
+        });
+        Ok(())
+    }
+
+    /// Once `agent` is no longer being set up: why that failed, or whether
+    /// it is there and nobody pressed `stop`.
+    pub(crate) async fn agent_stood(&self, agent: &HarnessId, stop: &Stop) -> CoreResult<bool> {
+        let mut stands = self.agent_setups();
+        let is_over = |all: &Vec<AgentSetup>| {
+            !all.iter()
+                .any(|one| one.harness == *agent && one.step.is_busy())
+        };
+        let all = stands.wait_for(is_over).await.map_err(crate::internal)?;
+        match all.iter().find(|one| one.harness == *agent) {
+            Some(AgentSetup {
+                step: AgentStep::Failed { reason, .. },
+                ..
+            }) => Err(ErrorBody::new(ErrorCode::Internal, reason.clone())),
+            _ => Ok(!stop.flag().load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Start `program` once. What it says when it doesn't run is for the person.
+async fn says_its_version(
+    program: &Path,
+    env: &HashMap<String, String>,
+    stop: &Stop,
+) -> Result<(), String> {
+    let ask = async || {
+        let mut command = tokio::process::Command::new(program);
+        command.arg("--version").env_clear().envs(env);
+        crate::in_no_project(command.as_std_mut(), env);
+        command.stdin(std::process::Stdio::null());
+        loft_harness::process::output_within(&mut command, FIRST_START).await
+    };
+    let said = async {
+        // While it was written, another thread may have started a program,
+        // which holds the file open for a moment.
+        for _ in 0..40 {
+            match ask().await {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                said => return said,
+            }
+        }
+        ask().await
+    };
+    let said = tokio::select! {
+        said = said => said,
+        // What is said then doesn't matter.
+        () = stop.told() => return Err(String::new()),
+    };
+    match said {
+        Err(err) => Err(format!("{err}.")),
+        Ok(None) => Err("It didn't answer.".into()),
+        Ok(Some(said)) if said.status.success() => Ok(()),
+        Ok(Some(said)) => Err(sign_in::last_line(&String::from_utf8_lossy(&said.stderr))),
+    }
+}

@@ -15,8 +15,8 @@ fn scratch_paths(dir: &std::path::Path) -> Paths {
     paths
 }
 
-struct Fixture {
-    core: Arc<Core>,
+pub(crate) struct Fixture {
+    pub(crate) core: Arc<Core>,
     _dir: tempfile::TempDir,
     db: PathBuf,
 }
@@ -578,6 +578,163 @@ async fn failed_turn_records_error_item() {
             .iter()
             .any(|i| matches!(i.body, ItemBody::Error { .. }))
     );
+}
+
+/// What its agent left running goes on, so it isn't called failed before that
+/// is over. If the daemon ends first, it is one all the same.
+#[tokio::test]
+async fn a_failed_thread_whose_agent_goes_on_fails_later() {
+    for ends in ["by itself", "with its agent", "with the daemon"] {
+        let f = fixture();
+        let thread = new_thread(&f.core, f._dir.path()).await;
+        let mut events = f.core.subscribe();
+        let quick = ends == "by itself";
+        let send = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: format!("bgagents {} fail", if quick { "quick" } else { "" }),
+            attachments: vec![],
+        };
+        f.core.handle(send).await.unwrap();
+        wait_for(&f.core, &thread.id, turn_done).await;
+        match ends {
+            "by itself" => {}
+            "with its agent" => f.core.stop_thread_actor(&thread.id).await.unwrap(),
+            _ => {
+                wait_for(&f.core, &thread.id, |t, _| t.is_waiting()).await;
+                f.core.recover().unwrap();
+                let status = f.core.load_thread(&thread.id).unwrap().status;
+                assert_eq!(status, ThreadStatus::Error, "{ends}");
+            }
+        }
+        wait_for(&f.core, &thread.id, |t, _| t.status == ThreadStatus::Error).await;
+        while let Ok(event) = events.try_recv() {
+            if let BusMsg::Event(event) = event
+                && let Event::ThreadUpdated { thread } = &event.event
+            {
+                let is_failed = thread.status == ThreadStatus::Error;
+                assert!(!is_failed || thread.waiting_on.is_empty(), "{ends}");
+            }
+        }
+    }
+}
+
+/// The lists show a failed thread as one, from the end of that turn until the
+/// next begins, also after a restart.
+#[tokio::test]
+async fn a_thread_whose_turn_failed_says_so() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let mut events = f.core.subscribe();
+    let send = async |text: &str, turns: usize| {
+        let before = thread_snapshot(&f.core, &thread.id).0.status;
+        let text = text.into();
+        let send = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text,
+            attachments: vec![],
+        };
+        f.core.handle(send).await.unwrap();
+        wait_for(&f.core, &thread.id, |_, all| {
+            all.len() == turns && all.iter().all(|t| t.status.is_terminal())
+        })
+        .await;
+        before
+    };
+    let status = || f.core.load_thread(&thread.id).unwrap().status;
+    assert_eq!(send("please fail", 1).await, ThreadStatus::Idle);
+    assert_eq!(status(), ThreadStatus::Error);
+    f.core.stop_thread_actor(&thread.id).await.unwrap();
+    f.core.recover().unwrap();
+    assert_eq!(status(), ThreadStatus::Error);
+    // Nor does it forget that with the first thing it is asked.
+    let mode = Request::SetPermissionMode {
+        thread_id: thread.id.clone(),
+        mode: Some(PermissionMode::AskAll),
+        id: None,
+        agent: None,
+    };
+    f.core.handle(mode).await.unwrap();
+    f.core.stop_thread_actor(&thread.id).await.unwrap();
+    assert_eq!(status(), ThreadStatus::Error);
+    assert_eq!(send("and now", 2).await, ThreadStatus::Error);
+    assert_eq!(status(), ThreadStatus::Idle);
+    // Never idle first, which would be told as done.
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let BusMsg::Event(event) = event
+            && let Event::ThreadUpdated { thread } = &event.event
+            && seen.last() != Some(&thread.status)
+        {
+            seen.push(thread.status);
+        }
+    }
+    use ThreadStatus::{Error, Idle, Running};
+    let first = seen.iter().position(|status| *status == Running);
+    let seen = seen.split_off(first.unwrap());
+    assert_eq!(seen, [Running, Error, Running, Idle]);
+}
+
+/// What the person sees to in a failed thread doesn't undo that it failed, and
+/// one that is put away waits for nobody.
+#[tokio::test]
+async fn a_failed_thread_is_one_again_once_it_was_answered() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let fail = async || {
+        let fail = Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "please fail".into(),
+            attachments: vec![],
+        };
+        f.core.handle(fail).await.unwrap();
+        let turns = thread_snapshot(&f.core, &thread.id).1.len();
+        wait_for(&f.core, &thread.id, |_, all| {
+            all.len() == turns && turn_done(&thread, all)
+        })
+        .await;
+    };
+    fail().await;
+    let is = async |status: ThreadStatus, waits: bool| {
+        wait_for(&f.core, &thread.id, |t, _| {
+            t.status == status && t.waits_for_person == waits
+        })
+        .await;
+    };
+    is(ThreadStatus::Error, true).await;
+    let handle = f.core.thread_handle(&thread.id).unwrap();
+    for reason in [Some("Sign in".to_owned()), None] {
+        let status = match reason {
+            Some(_) => ThreadStatus::WaitingApproval,
+            None => ThreadStatus::Error,
+        };
+        handle.send(ThreadCmd::Handover { reason }).unwrap();
+        is(status, true).await;
+    }
+    let ask = || {
+        let title = "delete the automation “x”".into();
+        f.core.ask_agent(&thread.id, title, "because".into())
+    };
+    let answer = answer_agent(&f.core, &thread.id, DecisionKind::Deny);
+    tokio::join!(ask(), answer).0.unwrap_err();
+    is(ThreadStatus::Error, true).await;
+    // One whose question goes with its agent, and one put away with a question.
+    let ends = async {
+        is(ThreadStatus::WaitingApproval, true).await;
+        f.core.stop_thread_actor(&thread.id).await.unwrap();
+    };
+    tokio::join!(ask(), ends).0.unwrap_err();
+    is(ThreadStatus::Error, true).await;
+    fail().await;
+    let put_away = async {
+        is(ThreadStatus::WaitingApproval, true).await;
+        let archive = Request::ArchiveThread {
+            thread_id: thread.id.clone(),
+            force: true,
+        };
+        f.core.handle(archive).await.unwrap();
+    };
+    tokio::join!(ask(), put_away).0.unwrap_err();
+    is(ThreadStatus::Archived, false).await;
 }
 
 #[tokio::test]
@@ -3321,6 +3478,14 @@ async fn a_limit_stop_shows_on_the_thread_and_carries_on_at_the_reset() {
     let resets = limit.resets_at_ms.unwrap();
     assert!((before + 3_600_000..=now_ms() + 3_600_000).contains(&resets));
     assert!(!limit.resume, "off unless asked for");
+
+    // Failed, for whoever has to see to it, unless it goes on by itself.
+    let is = async |status| wait_for(&f.core, &thread.id, |t, _| t.status == status).await;
+    is(ThreadStatus::Error).await;
+    resume(true).await.unwrap();
+    is(ThreadStatus::Idle).await;
+    resume(false).await.unwrap();
+    is(ThreadStatus::Error).await;
 
     // Before the reset nothing happens; after it (and a margin) it goes on.
     resume(true).await.unwrap();
@@ -8229,7 +8394,7 @@ impl Harness for HandedHarness {
 }
 
 /// A thread in a turn, and the agent's side of it.
-async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
+pub(crate) async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
     let (f, thread, ends, _) = handed_on().await;
     (f, thread, ends)
 }

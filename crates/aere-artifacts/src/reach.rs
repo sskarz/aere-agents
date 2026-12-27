@@ -4,7 +4,7 @@
 //! may use is opened once, what is in it is opened through that handle, and the checks are made on what was opened.
 
 use std::collections::BTreeMap;
-use std::io::{self, Read as _};
+use std::io::{self, ErrorKind, Read as _};
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use cap_fs_ext::{
@@ -33,6 +33,8 @@ pub struct Reach<'a> {
     pub home: Option<&'a Path>,
     /// The folders it may read in. The first is the one a refusal names.
     pub roots: &'a [Folder],
+    /// Never read from, though it is in one of `roots`: Aere's own folder, in a project that is the person's whole home folder.
+    pub closed: Option<&'a Folder>,
 }
 
 /// A folder that a chat's agent may read in. Made when the person chooses it, before the agent runs: where it really is, is settled then. A
@@ -156,10 +158,7 @@ impl<'a> Reach<'a> {
             .is_dir();
         between();
         if is_folder {
-            let dir = root
-                .dir
-                .open_dir_nofollow(inside)
-                .map_err(|error| couldnt_read(&name, &error))?;
+            let dir = down(&root.dir, inside).map_err(|error| couldnt_read(&name, &error))?;
             return self.folder(&dir, &place, kind, between);
         }
         file(&root.dir, inside, &name, kind)
@@ -216,10 +215,16 @@ impl<'a> Reach<'a> {
         Problem::Refused(format!("path is outside your working folder{shown}."))
     }
 
+    fn is_closed(&self, place: &Path) -> bool {
+        self.closed
+            .is_some_and(|closed| place.starts_with(closed.path()))
+    }
+
     /// The root that `place` (its links followed) is in.
     fn root_of(&self, place: &Path) -> Option<&'a Folder> {
         self.roots
             .iter()
+            .filter(|_| !self.is_closed(place))
             .find(|root| place.starts_with(root.path()))
     }
 
@@ -326,6 +331,9 @@ impl<'a> Reach<'a> {
             }
             let is = entry.file_type().map_err(failed)?;
             if is.is_dir() {
+                if self.is_closed(&place.join(&file_name)) {
+                    continue;
+                }
                 if depth == limits::FOLDER_DEPTH {
                     return Problem::refused(format!(
                         "{} is too many folders deep.",
@@ -436,18 +444,40 @@ fn file(root: &Dir, inside: &Path, name: &str, kind: Kind) -> Result<Payload, Pr
     }
 }
 
+/// The folder `inside` the open folder `dir`, gone to one folder at a time, so that none on the way is a link: one that was put there since it
+/// was checked could lead to [`Reach::closed`].
+fn down(dir: &Dir, inside: &Path) -> io::Result<Dir> {
+    let mut dir = dir.try_clone()?;
+    for part in inside.components() {
+        dir = dir.open_dir_nofollow(part.as_os_str())?;
+    }
+    Ok(dir)
+}
+
+/// Whether something on the way to `inside`, or that itself, is a link now.
+fn has_link(root: &Dir, inside: &Path) -> bool {
+    inside.ancestors().any(|part| {
+        !part.as_os_str().is_empty()
+            && root
+                .symlink_metadata(part)
+                .is_ok_and(|facts| facts.is_symlink())
+    })
+}
+
 /// All of the file `inside` the open folder `root`: a plain file, not a link, nowhere else, and at most `limit` bytes.
 fn bytes(root: &Dir, inside: &Path, name: &str, limit: usize) -> Result<Vec<u8>, Problem> {
     let mut options = OpenOptions::new();
     // (Not blocking: opening a pipe that nobody writes to would wait for ever.)
     options.read(true).follow(FollowSymlinks::No).nonblock(true);
-    let opened = match root.open_with(inside, &options) {
+    let opened = inside
+        .file_name()
+        .ok_or_else(|| ErrorKind::InvalidInput.into())
+        .and_then(|last| {
+            down(root, inside.parent().unwrap_or(Path::new("")))?.open_with(last, &options)
+        });
+    let opened = match opened {
         Ok(opened) => opened,
-        Err(_)
-            if root
-                .symlink_metadata(inside)
-                .is_ok_and(|facts| facts.is_symlink()) =>
-        {
+        Err(_) if has_link(root, inside) => {
             return Problem::refused(format!(
                 "{} changed while Aere read it. Try again.",
                 shown_name(name)
@@ -555,6 +585,7 @@ mod tests {
                 base: Some(&self.work),
                 home: Some(&self.out),
                 roots: &roots,
+                closed: None,
             }
             .read_with(path, kind, between)
         }
@@ -666,6 +697,7 @@ mod tests {
             base: None,
             home: None,
             roots: &roots,
+            closed: None,
         };
         assert!(refusal(reach.read("a.html", Kind::Page)).contains("must be absolute"));
         assert!(refusal(reach.read("~/a.html", Kind::Page)).contains("must be absolute"));
@@ -674,6 +706,7 @@ mod tests {
             base: Some(&s.work),
             home: None,
             roots: &[],
+            closed: None,
         };
         assert_eq!(
             refusal(nowhere.read("a.html", Kind::Page)),
@@ -778,6 +811,7 @@ mod tests {
             base: None,
             home: None,
             roots: &roots,
+            closed: None,
         };
         let after = |seen: usize| {
             let mut walk = Walk {
@@ -883,6 +917,7 @@ mod tests {
             base: Some(&other),
             home: None,
             roots: &roots,
+            closed: None,
         };
         assert!(reach.read("a.html", Kind::Page).is_ok());
         assert!(
@@ -903,6 +938,68 @@ mod tests {
             s.refusal("site", Kind::Page)
                 .contains("a.html isn't a plain file")
         );
+    }
+
+    /// A project that is the person's home folder has Aere's own in it.
+    #[test]
+    fn a_closed_folder_inside_a_root_is_not_read_from() {
+        let s = Scratch::new();
+        s.put("aere/private/index.html", "secret");
+        s.put("aere/private/in/index.html", "secret");
+        s.put("aere/index.html", "mine");
+        s.put("index.html", "mine");
+        let roots = [Folder::chosen(&s.work).unwrap()];
+        let closed = Folder::chosen(&s.work.join("aere/private")).unwrap();
+        let read = |path: &str, between: &mut dyn FnMut()| {
+            Reach {
+                base: Some(roots[0].path()),
+                home: None,
+                roots: &roots,
+                closed: Some(&closed),
+            }
+            .read_with(path, Kind::Page, between)
+        };
+        let secret = s.out.join("secret.html");
+        let outside = refusal(read(secret.to_str().unwrap(), &mut || {}));
+        for path in [
+            "aere/private",
+            "aere/private/index.html",
+            "aere/private/in/index.html",
+            "aere/private/nothing.html",
+            "aere/private/../private/index.html",
+        ] {
+            assert_eq!(refusal(read(path, &mut || {})), outside, "{path}");
+        }
+        // It is left out of a folder around it.
+        let all = read("aere", &mut || {}).unwrap();
+        assert_eq!(all.files().keys().collect::<Vec<_>>(), ["index.html"]);
+        #[cfg(unix)]
+        {
+            link(s.work.join("aere/private"), s.work.join("way"));
+            assert_eq!(refusal(read("way/index.html", &mut || {})), outside);
+            fs::remove_file(s.work.join("way")).unwrap();
+            // A link that comes once the path was looked at.
+            for (path, moments) in [("way/in/index.html", 1..=2), ("way/in", 1..=3)] {
+                for moment in moments {
+                    let was = s.work.join(format!("was{moment}{}", path.len()));
+                    s.put("way/in/index.html", "mine");
+                    let mut at = 0;
+                    let said = read(path, &mut || {
+                        at += 1;
+                        if at == moment {
+                            fs::rename(s.work.join("way"), &was).unwrap();
+                            link(s.work.join("aere/private"), s.work.join("way"));
+                        }
+                    });
+                    assert!(at >= moment, "{path} has no moment {moment}");
+                    // (An open folder goes on being the one it was.)
+                    if let Ok(read) = said {
+                        assert_eq!(read.files()["index.html"], b"mine", "{path} at {moment}");
+                    }
+                    fs::remove_file(s.work.join("way")).unwrap();
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -941,6 +1038,7 @@ mod tests {
             base: None,
             home: None,
             roots: &roots,
+            closed: None,
         };
         assert_eq!(
             refusal(reach.read("/dev/zero", Kind::Image)),
@@ -970,7 +1068,10 @@ mod tests {
             );
         }
         // A folder above it.
-        for moment in 1..=2 {
+        for (moment, words) in [
+            (1, "secret.html is outside your working folder."),
+            (2, "secret.html changed while Aere read it. Try again."),
+        ] {
             let s = Scratch::new();
             s.put("in/secret.html", "mine");
             let mut at = 0;
@@ -981,11 +1082,7 @@ mod tests {
                     link(&s.out, s.work.join("in"));
                 }
             });
-            assert_eq!(
-                refusal(result),
-                "secret.html is outside your working folder.",
-                "at {moment}"
-            );
+            assert_eq!(refusal(result), words, "at {moment}");
         }
         // The folder that is handed over, a folder in it, a file in it, and what a link in it leads to.
         for (moment, swapped) in (1..=3).flat_map(|moment| {
@@ -1071,6 +1168,7 @@ mod tests {
                 base: None,
                 home: None,
                 roots,
+                closed: None,
             };
             let local = [Folder(s.work.clone())];
             assert!(!reach(&local).is_on_a_disk(Path::new(path)));
@@ -1084,6 +1182,7 @@ mod tests {
                     base: None,
                     home: None,
                     roots: &[Folder(root.into())],
+                    closed: None,
                 }
                 .is_on_a_disk(Path::new(path))
             };
@@ -1103,6 +1202,7 @@ mod tests {
             base: Some(&s.work),
             home: None,
             roots,
+            closed: None,
         };
         assert!(reach(&roots).read("tree", Kind::Page).is_err());
         assert!(reach(&roots).read("tree/in", Kind::Page).is_ok());
@@ -1145,6 +1245,7 @@ mod tests {
             base: None,
             home: Some(&s.out),
             roots: &roots,
+            closed: None,
         };
         assert!(reach.read("~/secret.html", Kind::Page).is_ok());
     }

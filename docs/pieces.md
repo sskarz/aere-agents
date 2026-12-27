@@ -141,9 +141,23 @@ The Context tab shows tools and skills as pictures (picked 2026-12-26): the inst
 
 On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).
 
+**In:** the first start (`first_start.rs`), setting up and signing in to an agent (`agent_setup.rs`; the engine's part is `crates/loft-core/src/agent_setup.rs` and `sign_in.rs`, on `crates/aere-programs`), and Settings ▸ Your machines (`settings/machines.rs`). Another computer that is connected may open this one, and this one it; its chats aren't shown here yet.
+
+### 19. What a chat used: `crates/aere-wire`, `loft-core/src/usage.rs`, `loft-ui/src/settings/usage.rs`
+
+On 17. Only what an agent reports itself is shown, never an estimate, and what it doesn't report is left out. So the costs and savings that agentloft works out from models.dev's prices go, with the prices (`loft-config/src/pricing.rs`, `loftd/src/prices.rs`) and their connection in [network.md](network.md).
+
+The usage card then says what the Mac app's and the iPhone app's say (**Spec:** `RemoteUsage.swift` in aere-browser, once [its pull request 439](https://github.com/sskarz/aere-browser/pull/439) is merged): the last reply and the whole chat, each with its total, what was read from and written to the cache, new input, answer, thinking and models; what was spent; the account's days. All fields are optional, in `aere-wire` too. Where they come from:
+
+- Claude Code: `usage_update.cumulativeUsage` of its adapter after 0.119.2, the whole chat with its subagents, by model. (Here Claude Code runs without that adapter: look for the same in what it says itself.) The adapter's `session.tokenUsage` stays off, it takes the usage out of the prompt's answer.
+- Codex: what `thread/tokenUsage/updated`'s total gained in the turn; `account/usage/read` for the account's days, with a ChatGPT sign-in only. Its price for a chat is an estimate of its own, and left out.
+- OpenCode and Antigravity: the usage in the prompt's answer.
+
+**Done when** each agent's recorded lines give these numbers, one that reports nothing shows nothing, and the engine asks nobody for prices.
+
 ### 18. Installers and updates: `packaging/`, `xtask`
 
-Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB). Publishing anything needs Sanskar's yes, each time.
+Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB), and `agents`, the agents' programs it may have downloaded (250 to 420 MB each). Publishing anything needs Sanskar's yes, each time.
 
 ## Later
 

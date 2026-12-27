@@ -448,7 +448,7 @@ impl Core {
                 };
             }
         }
-        thread.status = ThreadStatus::Idle;
+        thread.status = self.status_at_rest(&thread)?;
         thread.updated_at_ms = now_ms();
         self.save_thread(&thread)?;
         // Its limit may have reset meanwhile: nobody waits for that of an
