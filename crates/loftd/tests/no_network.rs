@@ -1,7 +1,7 @@
 // Changed for Aere Agents.
 //! The engine as it ships, a chat with the stand-in agent, and nothing that
-//! tries to reach another computer. The one thing it may ask for by itself,
-//! model prices, it asks for when they are shown.
+//! tries to reach another computer until the person asks for something that is
+//! there.
 //!
 //! What this covers is the start and one chat in a folder without git, for as
 //! long as the chat takes. What the engine does later or for a project with a
@@ -210,14 +210,25 @@ impl Engine {
     }
 
     /// What opening Settings ▸ Usage asks for.
-    async fn usage(&self) -> Result<Response, ErrorBody> {
-        self.client
-            .request(Request::UsageReport {
-                utc_offset_min: 0,
-                from_day: None,
-                to_day: None,
-            })
-            .await
+    async fn usage(&self) {
+        let report = Request::UsageReport {
+            utc_offset_min: 0,
+            from_day: None,
+            to_day: None,
+        };
+        self.client.request(report).await.unwrap();
+    }
+
+    /// The person has it get an agent that isn't there, which comes from
+    /// npm.
+    async fn sets_up_an_agent(&self) {
+        let _ = std::fs::remove_file(self.dir.path().join("bin/codex"));
+        let codex = Request::SetUpAgent {
+            harness: HarnessId(HarnessId::CODEX.into()),
+            action: AgentAction::SetUp,
+        };
+        // It may be gone before it answers.
+        let _ = self.client.request(codex).await;
     }
 
     /// Asks it to stop, and says how it ended.
@@ -288,40 +299,13 @@ fn through(proxy: &str) -> impl FnOnce(&mut Command) {
     }
 }
 
+/// The settings are those that once meant a list of prices, a website and a
+/// tunnel while the engine serves its page to this computer.
 #[tokio::test]
-async fn it_asks_the_internet_for_prices_when_they_are_shown_and_for_nothing_else() {
-    let (address, asked) = proxy();
-    let mut engine = Engine::start("", through(&address)).await;
-    engine.chat().await;
-    assert_eq!(*asked.lock().unwrap(), [""; 0], "after a chat");
-    engine.usage().await.unwrap();
-    // The report may not have waited for it.
-    let models_dev = async {
-        while !asked
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|a| a.starts_with("CONNECT models.dev:443"))
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(60), models_dev)
-        .await
-        .expect("the prices were never asked for");
-    engine.usage().await.unwrap();
-    assert!(engine.stop().await.success());
-    assert_eq!(asked.lock().unwrap().len(), 1);
-    assert_eq!(engine.programs_started(), [""; 0]);
-}
-
-/// Prices turned off, and the settings that once meant a website and a tunnel
-/// while the engine serves its page to this computer.
-#[tokio::test]
-async fn it_asks_the_internet_for_nothing_with_prices_off() {
+async fn it_asks_the_internet_for_nothing_by_itself() {
     const CONFIG: &str = r#"
 [usage]
-price_catalog = ""
+price_catalog = "https://example.com"
 [web]
 enabled = true
 port = 0
@@ -341,10 +325,22 @@ cloudflare_cert = "cert.pem"
     };
     assert!(status.running && !status.remote, "{status:?}");
     engine.chat().await;
-    engine.usage().await.unwrap();
-    assert!(engine.stop().await.success());
+    engine.usage().await;
     assert_eq!(*asked.lock().unwrap(), [""; 0]);
     assert_eq!(engine.programs_started(), [""; 0]);
+
+    // The trap works: what the person asks for goes into it.
+    engine.sets_up_an_agent().await;
+    let npm = async {
+        let is_npm = |line: &String| line.starts_with("CONNECT registry.npmjs.org:443");
+        while !asked.lock().unwrap().iter().any(is_npm) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), npm)
+        .await
+        .expect("npm was never asked");
+    assert!(engine.stop().await.success());
 }
 
 /// The same without trusting anybody to use a proxy: Linux ends the engine
@@ -405,16 +401,14 @@ mod sockets {
     async fn a_chat_opens_no_socket_to_the_internet() {
         let mut engine = Engine::start("", no_internet).await;
         engine.chat().await;
+        engine.usage().await;
         let status = engine.stop().await;
         assert!(status.success(), "{status:?}");
         assert_eq!(engine.programs_started(), [""; 0]);
 
-        // The rule holds: asking for prices ends it. (An address of numbers:
-        // nobody else is asked for its name.)
-        let prices = "[usage]\nprice_catalog = \"http://127.0.0.1:1/\"\n";
-        let mut engine = Engine::start(prices, no_internet).await;
-        engine.chat().await;
-        let _ = engine.usage().await;
+        // The rule holds: getting an agent ends it, before a word is said.
+        let mut engine = Engine::start("", no_internet).await;
+        engine.sets_up_an_agent().await;
         assert_eq!(engine.ended().await.signal(), Some(libc::SIGSYS));
     }
 }

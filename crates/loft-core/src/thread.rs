@@ -4744,7 +4744,6 @@ impl ThreadActor {
         let mut finished = None;
         if let Some(mut turn) = self.turn.take() {
             turn.status = status;
-            turn.usage = usage;
             turn.error = error;
             turn.model = self
                 .session_model
@@ -4752,6 +4751,18 @@ impl ThreadActor {
                 .or_else(|| self.thread.model.clone());
             if turn.harness.is_none() {
                 turn.harness = Some(self.thread.harness.clone());
+            }
+            turn.usage = usage;
+            if let Some((usage, harness)) = turn.usage.as_mut().zip(turn.harness.as_ref()) {
+                let id = &self.thread.id;
+                match self.core.with_store(|s| s.last_counted_turn(id)) {
+                    Ok(earlier) => crate::usage::settle(usage, harness, earlier.as_ref()),
+                    // Whether the count is the whole chat's isn't known.
+                    Err(err) => {
+                        unread(&err);
+                        usage.whole = None;
+                    }
+                }
             }
             turn.ended_at_ms = Some(now_ms());
             if handoff_succeeded {

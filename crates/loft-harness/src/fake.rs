@@ -676,11 +676,7 @@ async fn run_turn(
         } else {
             TurnStatus::Completed
         },
-        usage: Some(Usage {
-            input_tokens: 10,
-            output_tokens: reply.len() as u64,
-            ..Default::default()
-        }),
+        usage: Some(fake_usage(&script, reply.len() as u64)),
         error: failed.then(|| match limit {
             Some(_) => "You've hit your usage limit (fake).".into(),
             None => "fake failure".into(),
@@ -693,6 +689,24 @@ async fn run_turn(
         }
     }
     true
+}
+
+/// `used:{"reply":{"total":7},"at_rates":true}`: what the turn says it used.
+fn fake_usage(text: &str, output_tokens: u64) -> Usage {
+    let usage = Usage {
+        input_tokens: 10,
+        output_tokens,
+        ..Default::default()
+    };
+    let said = text.split_once("used:").and_then(|(_, rest)| {
+        let mut said = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
+        said.next()?.ok()
+    });
+    let mut all = serde_json::to_value(&usage).unwrap_or_default();
+    if let (Some(all), Some(serde_json::Value::Object(said))) = (all.as_object_mut(), said) {
+        all.extend(said);
+    }
+    serde_json::from_value(all).unwrap_or(usage)
 }
 
 fn now_ms() -> i64 {

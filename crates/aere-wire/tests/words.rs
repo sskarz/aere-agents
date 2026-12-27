@@ -290,3 +290,16 @@ fn what_people_say_is_never_printed() {
         assert!(!shown.contains(secret), "{shown}");
     }
 }
+
+/// As Swift writes and reads it.
+#[test]
+fn what_a_chat_used_has_the_names_the_phone_reads() {
+    let said = r#"{"agent":"codex","chat":"AB12CD34-0000-4000-8000-000000000001","limits":[],"reply":{"total":100,"cacheRead":60,"cacheWrite":1,"newInput":19,"answer":15,"thinking":5,"models":[{"name":"m","total":100}]},"whole":{"total":7,"input":3},"spent":"$0.06","atRates":"$0.07","days":[{"date":"2026-12-25","tokens":9}]}"#;
+    let usage: aere_wire::Usage = read(said.as_bytes()).unwrap();
+    let reply = usage.reply.as_ref().unwrap();
+    assert_eq!((reply.cache_read, reply.input), (Some(60), None));
+    assert_eq!(serde_json::to_string(&usage).unwrap(), said);
+    // A machine from before this.
+    let old: aere_wire::Usage = read(br#"{"agent":"codex","limits":[]}"#).unwrap();
+    assert_eq!((old.reply, old.days), (None, None));
+}

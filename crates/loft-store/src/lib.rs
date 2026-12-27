@@ -657,6 +657,16 @@ impl Store {
         )
     }
 
+    /// The thread's latest turn whose agent counted what it used.
+    pub fn last_counted_turn(&self, thread: &ThreadId) -> Result<Option<Turn>> {
+        self.query_one(
+            "SELECT data FROM turns WHERE thread_id = ?1 \
+             AND coalesce(json_extract(data, '$.usage.reply'), json_extract(data, '$.usage.whole')) \
+             IS NOT NULL ORDER BY ordinal DESC LIMIT 1",
+            [thread.as_str()],
+        )
+    }
+
     /// Every automation, oldest first.
     pub fn automations(&self) -> Result<Vec<Automation>> {
         self.query_data("SELECT data FROM automations ORDER BY created_at_ms", [])

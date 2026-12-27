@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use aere_wire::{Card, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool};
 use loft_protocol::{
-    Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
-    RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus,
+    ChatUse, Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
+    RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus, Usage,
 };
 use serde::Deserialize as _;
 use serde_json::{Value, json};
@@ -27,6 +27,8 @@ pub(crate) struct LiveChat {
     pub thread: Thread,
     seq: u64,
     turn: Option<Turn>,
+    /// Of the last turn whose agent said what it used.
+    used: Option<Usage>,
     items: BTreeMap<u64, Item>,
     queue: Vec<QueuedMessage>,
     is_cut: bool,
@@ -42,6 +44,10 @@ struct Line {
     last: u64,
     entry: Entry,
     bytes: usize,
+}
+
+fn says_use(turn: &Turn) -> bool {
+    turn.usage.as_ref().is_some_and(Usage::is_of_chat)
 }
 
 impl LiveChat {
@@ -60,7 +66,9 @@ impl LiveChat {
         else {
             return None;
         };
+        let of_turns = turns.iter().filter(|turn| says_use(turn));
         let mut chat = Self {
+            used: (of_turns.max_by_key(|turn| turn.ordinal)).and_then(|turn| turn.usage.clone()),
             thread,
             seq,
             turn: turns.into_iter().max_by_key(|turn| turn.ordinal),
@@ -94,6 +102,9 @@ impl LiveChat {
                     .is_some_and(|now| now.ordinal > turn.ordinal)
                 {
                     return false;
+                }
+                if says_use(turn) {
+                    self.used.clone_from(&turn.usage);
                 }
                 self.turn = Some(turn.clone());
             }
@@ -175,6 +186,13 @@ impl LiveChat {
         let context = self.turn.as_ref()?.context?;
         let window = context.window.filter(|window| *window > 0)?;
         Some((context.tokens as f64 / window as f64).clamp(0.0, 1.0))
+    }
+
+    /// What it used, as its agent says it.
+    pub fn used(&self) -> ChatUse<'_> {
+        self.used
+            .as_ref()
+            .map_or_else(ChatUse::default, ChatUse::said)
     }
 
     /// The step that `ask` is about.

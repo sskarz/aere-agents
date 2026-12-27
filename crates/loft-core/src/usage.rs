@@ -3,130 +3,127 @@
 //! in total, per day, per agent, model, project and thread (the Usage page).
 
 use crate::{Core, CoreResult};
-use loft_config::pricing::{Catalog, Price, canonical, price};
-use loft_protocol::{Response, Turn, Usage};
+use loft_protocol::{ChatCount, HarnessId, Response, Turn, Usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 const DAY_MS: i64 = 86_400_000;
 /// Longer ranges are charted by the week.
 const DAILY_UP_TO: i64 = 120;
 
-/// Tokens, cost and turns, added up. Cost is the agent's own figure where
-/// it gave one, else the tokens at the model's API price; the split by
-/// token kind and the cache savings are always at API prices.
+/// Tokens, cost and turns, added up: only what the agents said themselves.
 #[derive(Default, Clone)]
 struct Sum {
+    /// As each agent counted them; the parts below needn't be all of it.
+    tokens: u64,
     input: u64,
     output: u64,
     cache_read: u64,
     cache_write: u64,
-    cost: f64,
-    /// Turns whose cost the agent reported / that were priced from tokens /
-    /// that couldn't be priced (no known model).
-    reported: u32,
-    estimated: u32,
-    unpriced: u32,
-    /// At API prices, by token kind: input, cache read, cache write, output.
-    by_kind: [f64; 4],
-    /// What reading from the cache saved over sending it as fresh input.
-    savings: f64,
+    /// `None`: no agent said what its turns cost.
+    cost: Option<f64>,
+    /// Some of the cost is what it would be at API rates (`Usage::at_rates`).
+    at_rates: bool,
     turns: u32,
     duration_ms: u64,
 }
 
 impl Sum {
-    fn add(&mut self, u: &Usage, price: Option<Price>) {
-        self.input += u.input_tokens;
-        self.output += u.output_tokens;
-        self.cache_read += u.cache_read_tokens;
-        self.cache_write += u.cache_write_tokens;
-        let m = |tokens: u64, per_million: f64| tokens as f64 * per_million / 1e6;
-        if let Some(p) = price {
-            let kinds = [
-                m(u.input_tokens, p.input),
-                m(u.cache_read_tokens, p.cache_read),
-                m(u.cache_write_tokens, p.cache_write),
-                m(u.output_tokens, p.output),
-            ];
-            for (sum, k) in self.by_kind.iter_mut().zip(kinds) {
-                *sum += k;
-            }
-            self.savings += m(u.cache_read_tokens, p.input - p.cache_read);
-            if u.cost_usd.is_none() {
-                self.cost += kinds.iter().sum::<f64>();
-                self.estimated += 1;
-            }
-        }
-        match u.cost_usd {
-            Some(c) => {
-                self.cost += c;
-                self.reported += 1;
-            }
-            None if price.is_none() => self.unpriced += 1,
-            None => {}
-        }
-        self.turns += 1;
-        self.duration_ms += u.duration_ms.unwrap_or(0);
+    fn add(&mut self, u: &Usage) {
+        let parts = [
+            u.input_tokens,
+            u.output_tokens,
+            u.cache_read_tokens,
+            u.cache_write_tokens,
+        ];
+        self.merge(&Sum {
+            tokens: match &u.reply {
+                Some(reply) => reply.total,
+                None => parts.into_iter().sum(),
+            },
+            input: u.input_tokens,
+            output: u.output_tokens,
+            cache_read: u.cache_read_tokens,
+            cache_write: u.cache_write_tokens,
+            cost: u.cost_usd,
+            at_rates: u.at_rates && u.cost_usd.is_some(),
+            turns: 1,
+            duration_ms: u.duration_ms.unwrap_or(0),
+        });
     }
 
     fn merge(&mut self, o: &Sum) {
+        self.tokens += o.tokens;
         self.input += o.input;
         self.output += o.output;
         self.cache_read += o.cache_read;
         self.cache_write += o.cache_write;
-        self.cost += o.cost;
-        self.reported += o.reported;
-        self.estimated += o.estimated;
-        self.unpriced += o.unpriced;
-        for (a, b) in self.by_kind.iter_mut().zip(o.by_kind) {
-            *a += b;
+        if let Some(cost) = o.cost {
+            *self.cost.get_or_insert(0.) += cost;
         }
-        self.savings += o.savings;
+        self.at_rates |= o.at_rates;
         self.turns += o.turns;
         self.duration_ms += o.duration_ms;
     }
 
-    fn tokens(&self) -> u64 {
-        self.input + self.output + self.cache_read + self.cache_write
-    }
-
     fn json(&self) -> Value {
-        let cents = |x: f64| (x * 100.).round() / 100.;
-        let priced = self.reported + self.estimated > 0;
         json!({
-            "tokens": self.tokens(),
+            "tokens": self.tokens,
             "input": self.input,
             "output": self.output,
             "cache_read": self.cache_read,
             "cache_write": self.cache_write,
-            "cost": priced.then(|| cents(self.cost)),
-            "cost_reported": self.reported,
-            "cost_estimated": self.estimated,
-            "unpriced": self.unpriced,
-            "cost_by_kind": {
-                "input": cents(self.by_kind[0]),
-                "cache_read": cents(self.by_kind[1]),
-                "cache_write": cents(self.by_kind[2]),
-                "output": cents(self.by_kind[3]),
-            },
-            "savings": cents(self.savings),
+            "cost": self.cost,
+            "at_rates": self.at_rates,
             "turns": self.turns,
             "duration_ms": self.duration_ms,
         })
     }
 }
 
-/// Groups by key, biggest first (by cost, then tokens), each with `extra`.
+/// Make sure that what `usage` says of the whole chat is that: an agent counts
+/// its own conversation, and knows nothing of another one the chat had before.
+/// `earlier` is the chat's latest turn before this one that said anything.
+pub(crate) fn settle(usage: &mut Usage, harness: &HarnessId, earlier: Option<&Turn>) {
+    // Once a count isn't the chat's it never is again: an empty one says so.
+    let not_the_chat_s = ChatCount::default();
+    let Some(earlier) = earlier else { return };
+    let was = earlier.usage.as_ref().and_then(|u| u.whole.as_ref());
+    let is_less = |now: &ChatCount, was: &ChatCount| {
+        let total = |count: &ChatCount| count.tokens.as_ref().map(|t| t.total);
+        let tokens = total(now).zip(total(was));
+        let cost = now.cost_usd.zip(was.cost_usd);
+        tokens.is_some_and(|(now, was)| now < was) || cost.is_some_and(|(now, was)| now < was)
+    };
+    if earlier.harness.as_ref() != Some(harness)
+        || was == Some(&not_the_chat_s)
+        || usage
+            .whole
+            .as_ref()
+            .zip(was)
+            .is_some_and(|(now, was)| is_less(now, was))
+    {
+        usage.whole = Some(not_the_chat_s);
+    } else if usage.reply.is_none() && usage.whole.as_ref() == was {
+        // A command that took no tokens: the reply before is still the last.
+        usage.whole = None;
+    }
+}
+
+/// The model as it is named here: without a context size (`[1m]`) or a
+/// provider in front (`openai/`).
+fn model_name(model: &str) -> String {
+    let name = model.trim().to_ascii_lowercase();
+    let name = name.split('[').next().unwrap_or_default().trim();
+    name.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+/// Groups by key, most tokens first, each with `extra`.
 fn ranked(groups: HashMap<String, (Sum, Value)>, limit: usize) -> Vec<Value> {
     let mut rows: Vec<(String, (Sum, Value))> = groups.into_iter().collect();
-    rows.sort_by(|a, b| {
-        b.1.0
-            .cost
-            .total_cmp(&a.1.0.cost)
-            .then(b.1.0.tokens().cmp(&a.1.0.tokens()))
+    rows.sort_by(|(a_key, (a, _)), (b_key, (b, _))| {
+        let by_tokens = b.tokens.cmp(&a.tokens);
+        by_tokens.then_with(|| a_key.cmp(b_key))
     });
     rows.into_iter()
         .take(limit)
@@ -152,10 +149,6 @@ fn report(
     now: i64,
     offset_min: i32,
     (from, to): (Option<i64>, Option<i64>),
-    (prices, catalog): (
-        &std::collections::BTreeMap<String, loft_config::ModelPrice>,
-        Option<&loft_config::pricing::Catalog>,
-    ),
 ) -> Value {
     use std::collections::HashSet;
     let offset = i64::from(offset_min) * 60_000;
@@ -193,17 +186,13 @@ fn report(
             .model
             .clone()
             .or_else(|| thread.and_then(|t| t.model.clone()))
-            .map(|m| canonical(&m));
-        let context = turn.context.map(|c| c.tokens);
-        let cost = model
-            .as_deref()
-            .and_then(|m| price(m, context, prices, catalog));
-        total.add(u, cost);
+            .map(|m| model_name(&m));
+        total.add(u);
         let day = day_of(at);
         if day < first || day > last {
             continue;
         }
-        range.add(u, cost);
+        range.add(u);
         range_threads.insert(turn.thread_id.as_str());
         active_days.insert(day);
         let agent = turn
@@ -218,12 +207,12 @@ fn report(
             .or_default()
             .entry(agent.clone())
             .or_default()
-            .add(u, cost);
+            .add(u);
         agents
             .entry(agent.clone())
             .or_insert_with(|| (Sum::default(), json!({})))
             .0
-            .add(u, cost);
+            .add(u);
         agent_threads
             .entry(agent.clone())
             .or_default()
@@ -234,7 +223,7 @@ fn report(
             .entry(format!("{agent}/{model}"))
             .or_insert_with(|| (Sum::default(), json!({ "agent": agent, "model": model })))
             .0
-            .add(u, cost);
+            .add(u);
         if let Some(t) = thread {
             let pid = t.project_id.as_str().to_owned();
             let name = projects.get(&pid).cloned().unwrap_or_default();
@@ -242,7 +231,7 @@ fn report(
                 .entry(pid)
                 .or_insert_with(|| (Sum::default(), json!({ "name": name })))
                 .0
-                .add(u, cost);
+                .add(u);
             by_thread
                 .entry(t.id.as_str().to_owned())
                 .or_insert_with(|| {
@@ -252,7 +241,7 @@ fn report(
                     )
                 })
                 .0
-                .add(u, cost);
+                .add(u);
         }
     }
     for (agent, (_, extra)) in agents.iter_mut() {
@@ -290,65 +279,15 @@ fn report(
     })
 }
 
-/// Fetches the model prices at an address and keeps them for the app and
-/// the next start (blocking).
-pub type PriceFetcher = Arc<dyn Fn(&str) -> anyhow::Result<Catalog> + Send + Sync>;
-
-/// Prices older than this are fetched again.
-const PRICES_FRESH_MS: i64 = 86_400_000;
-/// How long to leave it after asking for prices.
-const PRICES_ASK_AGAIN: Duration = Duration::from_secs(3600);
-/// How long a report waits for the prices; they are used once they arrive.
-const PRICES_WAIT: Duration = Duration::from_secs(5);
-
 impl Core {
-    /// Bring the model prices up to date, now that they are to be shown.
-    /// Nothing else asks for them, and nothing does once they are turned off.
-    async fn refresh_prices(self: &Arc<Self>) {
-        let Some(fetch) = self.opts.fetch_prices.clone() else {
-            return;
-        };
-        // Held while asking: a second report waits for the same answer.
-        let mut asked = self.prices_asked.lock().await;
-        let Some(url) = self.config().usage.price_catalog_url().map(str::to_owned) else {
-            return;
-        };
-        let fresh = self
-            .price_catalog()
-            // Not from a day to come either: the clock was wrong then.
-            .is_some_and(|c| {
-                (0..PRICES_FRESH_MS).contains(&(loft_store::now_ms() - c.fetched_at_ms))
-            });
-        if fresh || asked.is_some_and(|at| at.elapsed() < PRICES_ASK_AGAIN) {
-            return;
-        }
-        *asked = Some(Instant::now());
-        let core = Arc::downgrade(self);
-        let fetched = tokio::task::spawn_blocking(move || match fetch(&url) {
-            Ok(catalog) => {
-                tracing::info!(models = catalog.models.len(), "model prices updated");
-                if let Some(core) = core.upgrade() {
-                    core.set_price_catalog(catalog);
-                }
-            }
-            Err(err) => tracing::warn!(%err, "couldn't fetch model prices"),
-        });
-        let _ = tokio::time::timeout(PRICES_WAIT, fetched).await;
-    }
-
-    pub(crate) async fn usage_report(
-        self: &Arc<Self>,
+    pub(crate) fn usage_report(
+        &self,
         utc_offset_min: i32,
         from_day: Option<i64>,
         to_day: Option<i64>,
     ) -> CoreResult<Response> {
         let (turns, threads, projects) =
             self.with_store(|s| Ok((s.turns_with_usage()?, s.threads()?, s.projects()?)))?;
-        if !turns.is_empty() {
-            self.refresh_prices().await;
-        }
-        let prices = self.config().pricing;
-        let catalog = self.price_catalog();
         let threads = threads
             .into_iter()
             .map(|t| (t.id.as_str().to_owned(), t))
@@ -364,7 +303,6 @@ impl Core {
             loft_store::now_ms(),
             utc_offset_min,
             (from_day, to_day),
-            (&prices, catalog.as_deref()),
         );
         Ok(Response::Json { value })
     }
@@ -373,7 +311,7 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loft_protocol::{HarnessId, ProjectId, ThreadId, TurnId, TurnStatus};
+    use loft_protocol::{ProjectId, ThreadId, Tokens, TurnId, TurnStatus};
 
     fn turn(thread: &ThreadId, at: i64, tokens: u64, cost: Option<f64>) -> Turn {
         Turn {
@@ -390,6 +328,8 @@ mod tests {
                 cache_write_tokens: 0,
                 cost_usd: cost,
                 duration_ms: Some(1000),
+                at_rates: cost.is_some(),
+                ..Usage::default()
             }),
             error: None,
             checkpoint_before: None,
@@ -420,9 +360,8 @@ mod tests {
         };
         let a = mk("claude", "A");
         let mut b = mk("codex", "B");
-        // Codex reports no cost: priced from its model.
-        b.model = Some("gpt-5.5".into());
-        let none = std::collections::BTreeMap::new();
+        // Codex reports no cost: its turns have none, whatever the model.
+        b.model = Some("openai/GPT-5.5[1m]".into());
         let now = 100 * DAY_MS + 3_600_000;
         let turns = vec![
             turn(&a.id, now - 2 * DAY_MS, 100, Some(0.5)),
@@ -436,63 +375,124 @@ mod tests {
             .map(|t| (t.id.as_str().to_owned(), (*t).clone()))
             .collect();
         let projects = [(project.as_str().to_owned(), "proj".to_owned())].into();
-        let r = report(
-            &turns,
-            &threads,
-            &projects,
-            now,
-            0,
-            (Some(100 - 6), None),
-            (&none, None),
-        );
+        let r = report(&turns, &threads, &projects, now, 0, (Some(100 - 6), None));
         assert_eq!(r["total"]["turns"], 4);
         assert_eq!(r["total"]["tokens"], 100 + 200 + 1000 + 5 + 40);
-        assert_eq!(r["total"]["cost"], 0.76);
+        assert_eq!(r["total"]["cost"], 0.75);
         assert_eq!(r["range"]["turns"], 3);
         assert_eq!(r["days"][6]["agents"]["codex"]["tokens"], 1010);
         assert_eq!(r["agents"][0]["threads"], 1);
         assert_eq!(r["days"].as_array().unwrap().len(), 7);
         assert_eq!(r["days"][6]["tokens"], 200 + 1000 + 20);
         assert_eq!(r["days"][4]["tokens"], 110);
-        // Cost first: Claude's thread leads though Codex used more tokens.
-        assert_eq!(r["agents"][0]["key"], "claude");
-        assert_eq!(r["top_threads"][0]["title"], "A");
-        let codex = &r["top_threads"][1];
-        assert_eq!(codex["cost_estimated"], 1);
-        // 1,000 input at $5/M and 10 output at $30/M: half a cent.
-        assert_eq!(codex["cost_by_kind"]["input"], 0.01);
-        assert_eq!(r["range"]["cost_reported"], 2);
-        assert_eq!(r["models"][1]["model"], "gpt-5.5");
+        // Codex says no cost, and leads: it used more tokens.
+        assert_eq!(r["agents"][0]["key"], "codex");
+        assert_eq!(r["top_threads"][1]["title"], "A");
+        let codex = &r["top_threads"][0];
+        assert_eq!(codex["cost"], Value::Null);
+        assert_eq!(
+            (&codex["at_rates"], &r["agents"][1]["at_rates"]),
+            (&json!(false), &json!(true))
+        );
+        assert_eq!(r["models"][0]["model"], "gpt-5.5");
         assert_eq!(r["projects"][0]["name"], "proj");
         assert_eq!(r["active_days"], 2);
         assert_eq!(r["threads"], 2);
         // All time starts at the first turn, a bar a day up to 120 days…
-        let all = report(
-            &turns,
-            &threads,
-            &projects,
-            now,
-            0,
-            (None, None),
-            (&none, None),
-        );
+        let all = report(&turns, &threads, &projects, now, 0, (None, None));
         assert_eq!(all["from_day"], 10);
         assert_eq!(all["days"].as_array().unwrap().len(), 91);
-        assert_eq!(all["agents"][1]["turns"], 2);
+        assert_eq!(all["agents"][0]["turns"], 2);
         // …and a bar a week past that.
         let mut longer = turns.clone();
         longer.push(turn(&b.id, now - 200 * DAY_MS, 5, None));
-        let weekly = report(
-            &longer,
-            &threads,
-            &projects,
-            now,
-            0,
-            (Some(-5000), None),
-            (&none, None),
-        );
+        let weekly = report(&longer, &threads, &projects, now, 0, (Some(-5000), None));
         assert_eq!(weekly["from_day"], -100);
         assert_eq!(weekly["days"][0]["span"], 7);
         assert_eq!(weekly["days"].as_array().unwrap().len(), 29);
+    }
+
+    /// What `harness` said it counted, as the engine keeps it, after `before`.
+    fn settled(
+        before: &[Turn],
+        harness: &str,
+        reply: Option<u64>,
+        whole: Option<ChatCount>,
+    ) -> Option<ChatCount> {
+        let mut usage = Usage {
+            reply: reply.map(all),
+            whole,
+            ..Usage::default()
+        };
+        settle(&mut usage, &HarnessId(harness.into()), before.last());
+        usage.whole
+    }
+
+    fn all(total: u64) -> Tokens {
+        Tokens {
+            total,
+            ..Tokens::default()
+        }
+    }
+
+    fn whole(total: u64, cost: Option<f64>) -> Option<ChatCount> {
+        Some(ChatCount {
+            tokens: Some(all(total)),
+            cost_usd: cost,
+        })
+    }
+
+    #[test]
+    fn a_count_is_the_whole_chat_s_only_while_one_agent_had_all_of_it() {
+        let nothing = Some(ChatCount::default());
+        let then = |harness: &str, whole: Option<ChatCount>| {
+            let mut turn = turn(&ThreadId::new(), 0, 0, None);
+            turn.harness = Some(HarnessId(harness.into()));
+            turn.usage = Some(Usage {
+                reply: Some(all(5)),
+                whole,
+                ..Usage::default()
+            });
+            [turn]
+        };
+        // The chat's first turn, and more of it.
+        let first = whole(10, Some(0.5));
+        assert_eq!(settled(&[], "claude", Some(10), first.clone()), first);
+        let claude = then("claude", first);
+        let more = whole(30, Some(0.7));
+        assert_eq!(settled(&claude, "claude", Some(20), more.clone()), more);
+        // Stopped before it said how much: the count after that has it.
+        let stopped = then("claude", None);
+        assert_eq!(settled(&stopped, "claude", Some(20), more.clone()), more);
+        // Another agent goes on, and then the first one again.
+        assert_eq!(settled(&claude, "codex", Some(20), more.clone()), nothing);
+        let apart = then("codex", nothing.clone());
+        assert_eq!(settled(&apart, "codex", Some(9), whole(99, None)), nothing);
+        assert_eq!(settled(&apart, "codex", Some(9), None), nothing);
+        assert_eq!(settled(&apart, "claude", Some(9), more.clone()), nothing);
+        // One that says nothing of the whole chat was there first.
+        let opencode = then("opencode", None);
+        assert_eq!(settled(&opencode, "claude", Some(9), more), nothing);
+        // It counts from the beginning again: another conversation.
+        for less in [whole(9, Some(0.6)), whole(11, Some(0.1))] {
+            assert_eq!(settled(&claude, "claude", Some(3), less), nothing);
+        }
+    }
+
+    #[test]
+    fn a_command_that_took_no_tokens_is_no_reply() {
+        let mut turn = turn(&ThreadId::new(), 0, 0, None);
+        turn.harness = Some(HarnessId("claude".into()));
+        turn.usage = Some(Usage {
+            reply: Some(all(10)),
+            whole: whole(10, None),
+            ..Usage::default()
+        });
+        let before = [turn];
+        let same = whole(10, None);
+        assert_eq!(settled(&before, "claude", None, same.clone()), None);
+        // Not known how much it took, but it did.
+        let more = whole(11, None);
+        assert_eq!(settled(&before, "claude", None, more.clone()), more);
     }
 }

@@ -8,12 +8,13 @@
 //! tolerant: unknown updates, fields and content blocks are ignored.
 
 use crate::subagents::SubagentNotice;
+use loft_harness::counts::{Counts, model};
 use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, HarnessEvent, McpServer, ToolResult, says_nothing};
 use loft_protocol::{
-    ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, ModeInfo, NoticeLevel,
-    PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus,
-    Usage,
+    ChatCount, ContextUse, DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, ModeInfo,
+    NoticeLevel, PermissionMode, Question, QuestionOption, RequestKind, RequestReply, Tokens,
+    ToolKind, TurnStatus, Usage,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -343,11 +344,17 @@ pub struct Translator {
     /// The latest prompt owns completion. Antigravity ends superseded RPCs
     /// as it takes steering messages, before the final assistant reply.
     active_prompt: Option<u64>,
-    turn_usage: Option<Usage>,
+    turn_counts: Option<Counts>,
     interrupted: bool,
-    /// Cumulative session cost when the turn started (`usage_update.cost`).
+    /// The session's cost as the agent last said it (`usage_update.cost`),
+    /// and when the turn started: zero in a new session, unknown in a resumed
+    /// one until the first update.
     cost_at_start: Option<f64>,
     cost_now: Option<f64>,
+    costs_from_zero: bool,
+    /// The whole session's tokens, from an agent that counts them
+    /// (`usage_update.cumulativeUsage`).
+    whole_tokens: Option<Tokens>,
     stream: Option<OpenStream>,
     seq: u64,
     tools: HashMap<String, ToolState>,
@@ -1560,9 +1567,9 @@ impl Translator {
                         resumed: kind != Pending::NewSession,
                     });
                 }
-                // A fresh session's cumulative cost starts at zero; a resumed
-                // one's is unknown until the first update.
-                self.cost_now = (kind == Pending::NewSession).then_some(0.0);
+                self.cost_now = None;
+                self.costs_from_zero = kind == Pending::NewSession;
+                self.whole_tokens = None;
                 self.read_settings(result);
                 if kind == Pending::NewSession {
                     self.is_new = true;
@@ -1841,34 +1848,40 @@ impl Translator {
     }
 
     fn record_prompt_usage(&mut self, usage: &Value) {
-        let tokens = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let total = self.turn_usage.get_or_insert_with(Usage::default);
-        total.input_tokens = total.input_tokens.saturating_add(tokens("inputTokens"));
-        total.output_tokens = total.output_tokens.saturating_add(tokens("outputTokens"));
-        total.cache_read_tokens = total
-            .cache_read_tokens
-            .saturating_add(tokens("cachedReadTokens"));
-        total.cache_write_tokens = total
-            .cache_write_tokens
-            .saturating_add(tokens("cachedWriteTokens"));
+        let Some(counts) = Counts::acp(usage) else {
+            return;
+        };
+        match &mut self.turn_counts {
+            // A message sent into the turn has an answer of its own.
+            Some(all) => all.add(&counts),
+            none => *none = Some(counts),
+        }
+    }
+
+    /// What the turn that ends used, and the whole session. `None`: the agent
+    /// doesn't say.
+    fn turn_used(&mut self) -> Option<Usage> {
+        let counts = self.turn_counts.take();
+        let at_start = self.cost_at_start.take();
+        let at_start = at_start.or(self.costs_from_zero.then_some(0.0));
+        let cost = at_start.zip(self.cost_now).map(|(from, to)| to - from);
+        let whole = ChatCount {
+            tokens: self.whole_tokens.clone(),
+            cost_usd: self.cost_now,
+        };
+        let whole = Some(whole).filter(|w| *w != ChatCount::default());
+        if counts.is_none() && whole.is_none() {
+            return None;
+        }
+        Some(Usage {
+            cost_usd: cost.filter(|cost| *cost >= 0.0),
+            whole,
+            ..counts.unwrap_or_default().usage(vec![])
+        })
     }
 
     fn end_turn(&mut self, status: TurnStatus, error: Option<String>) -> Vec<Out> {
-        let cost = match (self.cost_at_start, self.cost_now) {
-            (Some(a), Some(b)) if b >= a => Some(b - a),
-            _ => None,
-        };
-        let usage = match (self.turn_usage.take(), cost) {
-            (Some(mut u), cost) => {
-                u.cost_usd = cost;
-                Some(u)
-            }
-            (None, Some(cost)) => Some(Usage {
-                cost_usd: Some(cost),
-                ..Usage::default()
-            }),
-            (None, None) => None,
-        };
+        let usage = self.turn_used();
         let mut out = self.close_stream();
         // Whoever still waits hears no, and so does its step.
         out.extend(self.cancel_approvals());
@@ -2177,7 +2190,17 @@ impl Translator {
             }
             Some("usage_update") => {
                 if u.pointer("/cost/currency").and_then(Value::as_str) == Some("USD") {
-                    self.cost_now = u.pointer("/cost/amount").and_then(Value::as_f64);
+                    let amount = u.pointer("/cost/amount").and_then(Value::as_f64);
+                    self.cost_now = amount.filter(|amount| *amount >= 0.0);
+                }
+                // (It is told of what changed: left out, it still counts.)
+                if let Some(whole) = u.get("cumulativeUsage") {
+                    let models = whole.get("models").and_then(Value::as_array);
+                    let models = models.into_iter().flatten().filter_map(|row| {
+                        let counts = Counts::acp(row.get("usage")?)?;
+                        Some(model(row.get("model")?.as_str()?, counts.total))
+                    });
+                    self.whole_tokens = Counts::acp(whole).and_then(|c| c.tokens(models.collect()));
                 }
                 if self.is_antigravity {
                     // Antigravity emits `usage_update` once at the end of an
@@ -4354,6 +4377,68 @@ mod tests {
         assert!(matches!(done.as_slice(), [HarnessEvent::TurnCompleted {
             status: TurnStatus::Completed, usage: Some(usage), ..
         }] if usage.input_tokens == 13_570 && usage.output_tokens == 1_667));
+        let [
+            HarnessEvent::TurnCompleted {
+                usage: Some(usage), ..
+            },
+        ] = done[..]
+        else {
+            unreachable!()
+        };
+        // Of both answers: Antigravity counts the thinking in the output, and
+        // the cache beside the input.
+        let reply = Tokens {
+            total: 8_911 + 21_471,
+            cache_read: Some(15_145),
+            cache_write: Some(0),
+            new_input: Some(13_570),
+            answer: Some(1_667 - 178 - 1_431),
+            thinking: Some(178 + 1_431),
+            ..Tokens::default()
+        };
+        assert_eq!(usage.reply, Some(reply));
+        // It says nothing of money, nor of the whole chat.
+        assert_eq!((usage.cost_usd, &usage.whole), (None, &None));
+    }
+
+    #[test]
+    fn an_agent_that_counts_the_whole_chat_is_heard() {
+        let mut t = ready();
+        let mut turn = |updates: &[Value]| {
+            t.start_turn("x");
+            for u in updates {
+                t.on_line(&update(u.clone()));
+            }
+            let id = t.active_prompt.unwrap();
+            let end = json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}});
+            let out = t.on_line(&end.to_string());
+            let ended = events(&out).into_iter().find_map(|e| match e {
+                HarnessEvent::TurnCompleted { usage, .. } => Some(usage.clone()),
+                _ => None,
+            });
+            ended.expect("the turn ends")
+        };
+        // Not a word: nothing to show, and no cost of nothing either.
+        assert_eq!(turn(&[]), None);
+        let count = json!({"sessionUpdate": "usage_update", "used": 1, "size": 10,
+            "cost": {"amount": 0.5, "currency": "USD"},
+            "cumulativeUsage": {"totalTokens": 30, "inputTokens": 20, "outputTokens": 10,
+                "models": [{"model": "a", "usage": {"totalTokens": 9}},
+                    {"model": "b", "usage": {"totalTokens": 21}}, {"model": "c"}]}});
+        let usage = turn(&[count]).unwrap();
+        assert_eq!((usage.reply, usage.cost_usd), (None, Some(0.5)));
+        let whole = usage.whole.unwrap();
+        assert_eq!(whole.cost_usd, Some(0.5));
+        let tokens = whole.tokens.clone().unwrap();
+        assert_eq!((tokens.total, tokens.new_input), (30, Some(20)));
+        assert_eq!(tokens.models, [model("b", 21), model("a", 9)]);
+        // An update that says less leaves the rest as it was.
+        let less = json!({"sessionUpdate": "usage_update", "used": 2, "size": 10});
+        assert_eq!(turn(&[less]).unwrap().whole, Some(whole));
+        // Until the agent takes it back.
+        let back = json!({"sessionUpdate": "usage_update", "used": 2, "size": 10,
+            "cumulativeUsage": null});
+        assert_eq!(turn(&[back]).unwrap().whole.unwrap().tokens, None);
     }
 
     #[test]
@@ -4617,9 +4702,22 @@ mod tests {
                 let u = usage.as_ref().expect("usage");
                 assert_eq!(
                     (u.input_tokens, u.output_tokens, u.cache_read_tokens),
-                    (7813, 74, 13312)
+                    (7813, 74 + 209, 13312)
                 );
                 assert_eq!(u.cost_usd, Some(0.0));
+                // OpenCode counts the thinking beside the answer.
+                let reply = Tokens {
+                    total: 21_408,
+                    cache_read: Some(13_312),
+                    new_input: Some(7_813),
+                    answer: Some(74),
+                    thinking: Some(209),
+                    ..Tokens::default()
+                };
+                assert_eq!(u.reply.as_ref(), Some(&reply));
+                // It has no count of the whole chat, only its cost.
+                let whole = u.whole.as_ref().unwrap();
+                assert_eq!((&whole.tokens, whole.cost_usd), (&None, Some(0.0)));
             }
             other => panic!("{other:?}"),
         }

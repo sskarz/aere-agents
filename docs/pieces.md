@@ -155,6 +155,8 @@ The usage card then says what the Mac app's and the iPhone app's say (**Spec:** 
 
 **Done when** each agent's recorded lines give these numbers, one that reports nothing shows nothing, and the engine asks nobody for prices.
 
+**Built.** Each agent's own counts: `loft-harness/src/counts.rs` and its harness. The card: `loft-ui/src/usage_card.rs`. For phones: `wire_use` in `aere-door/src/agents.rs`. Still to do: compare with pull request 439 once it is merged.
+
 ### 18. Installers and updates: `packaging/`, `xtask`
 
 Signed updates, and packages for Linux, Windows and Mac made as test files by GitHub's machines, each with `LICENSE`, `LICENSE-APACHE` and `THIRD_PARTY_NOTICES.md` inside. A package that is taken off again also deletes `private/chrome` of the home folder, the browser the app may have set up (about 400 MB), and `agents`, the agents' programs it may have downloaded (250 to 420 MB each). Publishing anything needs Sanskar's yes, each time.

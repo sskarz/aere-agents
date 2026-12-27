@@ -980,6 +980,131 @@ pub struct Usage {
     pub cache_write_tokens: u64,
     pub cost_usd: Option<f64>,
     pub duration_ms: Option<u64>,
+    /// The turn's tokens, only as the agent counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Tokens>,
+    /// The agent's own count of the whole chat, as the turn ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<ChatCount>,
+    /// The costs are what the work would cost at API rates: the account is
+    /// on a plan that doesn't charge them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_rates: bool,
+}
+
+impl Usage {
+    /// Whether it is what [`ChatUse`] is made of.
+    pub fn is_of_chat(&self) -> bool {
+        self.reply.is_some() || self.whole.is_some()
+    }
+}
+
+/// What an agent counted for a whole chat.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChatCount {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+/// What tokens went to, as the agent counts them. A part it doesn't report
+/// is `None`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Tokens {
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_input: Option<u64>,
+    /// In place of `new_input` from an agent whose counts don't add up in a
+    /// known way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<u64>,
+    /// The most used first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelTokens>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelTokens {
+    pub name: String,
+    pub total: u64,
+}
+
+/// What an account used on one day, in all its chats.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DayTokens {
+    /// "2026-12-25".
+    pub date: String,
+    pub tokens: u64,
+}
+
+impl DayTokens {
+    /// The last days in an agent's report about its plan, the oldest first.
+    /// Empty: it says nothing of them.
+    pub fn in_report(report: &serde_json::Value) -> Vec<Self> {
+        let days = report.get("days").cloned().unwrap_or_default();
+        serde_json::from_value(days).unwrap_or_default()
+    }
+}
+
+/// What a chat used, as its agent says it. What it doesn't say is `None`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChatUse<'a> {
+    pub reply: Option<&'a Tokens>,
+    pub whole: Option<&'a Tokens>,
+    pub cost_usd: Option<f64>,
+    /// As [`Usage::at_rates`].
+    pub at_rates: bool,
+}
+
+impl<'a> ChatUse<'a> {
+    /// Of the chat with these turns, the oldest first.
+    pub fn of(turns: &'a [Turn]) -> Self {
+        let mut said = turns.iter().rev().filter_map(|turn| turn.usage.as_ref());
+        let last = said.find(|usage| usage.is_of_chat());
+        last.map_or_else(Self::default, Self::said)
+    }
+
+    /// As it was when a turn with this usage ended.
+    pub fn said(usage: &'a Usage) -> Self {
+        let whole = usage.whole.as_ref();
+        Self {
+            reply: usage.reply.as_ref(),
+            whole: whole.and_then(|w| w.tokens.as_ref()),
+            cost_usd: whole.and_then(|w| w.cost_usd),
+            at_rates: usage.at_rates,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.reply.is_none() && self.whole.is_none() && self.cost_usd.is_none()
+    }
+}
+
+/// "$1,234.56", "$0.008".
+pub fn dollars(amount: f64) -> String {
+    let digits = if amount > 0. && amount < 0.01 { 4 } else { 2 };
+    let scale = 10_u64.pow(digits);
+    // (A float too big for it, or below nothing, stays within bounds.)
+    let all = (amount * scale as f64).round() as u64;
+    let mut whole = (all / scale).to_string();
+    let count = whole.len();
+    for threes in 1..count.div_ceil(3) {
+        whole.insert(count - 3 * threes, ',');
+    }
+    let mut rest = format!("{:0width$}", all % scale, width = digits as usize);
+    while rest.len() > 2 && rest.ends_with('0') {
+        rest.pop();
+    }
+    format!("${whole}.{rest}")
 }
 
 /// An earlier turn a thread's snapshot left out, as its outline shows it.

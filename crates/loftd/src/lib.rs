@@ -15,7 +15,6 @@ mod mcp_automations;
 mod mcp_devices;
 mod mcp_tabs;
 mod outbox;
-mod prices;
 mod reaper;
 pub mod web;
 
@@ -42,9 +41,9 @@ pub struct DaemonOptions {
     pub paths: Paths,
     pub harnesses: Vec<Arc<dyn Harness>>,
     pub capture_login_env: bool,
-    /// Ask npm and Homebrew for the agents' latest releases, and models.dev
-    /// for prices, when an app shows them; and Google for a browser when the
-    /// person sets one up (off in tests).
+    /// Ask npm and Homebrew for the agents' latest releases, when an app
+    /// shows them, and Google for a browser when the person sets one up (off
+    /// in tests).
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
     pub mcp_bridge: Option<loft_core::McpBridge>,
@@ -160,18 +159,10 @@ impl Daemon {
                 } else {
                     Default::default()
                 },
-                fetch_prices: opts.check_agent_updates.then(|| {
-                    let paths = paths.clone();
-                    Arc::new(move |url: &str| prices::fetch_and_save(&paths, url))
-                        as loft_core::PriceFetcher
-                }),
                 env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },
         );
-        if let Some(catalog) = prices::saved(&paths) {
-            core.set_price_catalog(catalog);
-        }
         let recovered = core.recover().map_err(|e| anyhow::anyhow!(e))?;
         if recovered > 0 {
             tracing::warn!(recovered, "marked turns interrupted after unclean shutdown");

@@ -12,7 +12,7 @@ use aere_wire::{
     About, AlertOffer, Artifact, ArtifactState, ChatEdit, DeviceKind, Ending, Event, FileState,
     Greeting, Id, Mark, Media, MediaState, Notes, Numbered, ONLY_ON_THE_HOST, PortMessage,
     PortProblem, Presses, ProjectChange, Projects, QueueEdit, Refusal, Request as Asked, Route,
-    Stream, Thread as Row, Usage, phone_may_press,
+    Stream, Thread as Row, phone_may_press,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -819,6 +819,7 @@ impl Host {
                     // One that couldn't say it now may have said it before.
                     if let Some(info) = info {
                         agent.limits = Some(agents::limits(&kind, &info));
+                        agent.days = agents::days(&info);
                     }
                 }
                 self.say_agents();
@@ -1108,16 +1109,7 @@ impl Host {
         let usual = self.engine.usual_mode(kind);
         let options = agent.wire_options(kind, Some((thread, chat)), usual);
         let commands = agent.wire_commands(kind, Some((thread, chat)));
-        let usage = live.chat.full().map(|full| Usage {
-            agent: kind.to_string(),
-            chat: Some(chat),
-            // In hundredths: it needn't be said again for each word.
-            full: Some((full * 100.0).round() / 100.0),
-            plan: None,
-            limits: Vec::new(),
-            is_coming: None,
-            needs_sign_in: None,
-        });
+        let usage = agent.wire_use(kind, chat, live.chat.full(), live.chat.used());
         let of = |said| (said, kind.to_string(), Some(chat));
         let (of_options, of_commands, of_usage) =
             (of(Said::Options), of(Said::Commands), of(Said::Usage));

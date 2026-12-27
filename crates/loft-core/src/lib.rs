@@ -253,8 +253,6 @@ pub struct CoreOptions {
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
-    /// Asks the web for model prices (`None`: never asks).
-    pub fetch_prices: Option<PriceFetcher>,
     /// The browsers of this computer, and the way to one where there is none.
     pub browser: BrowserParts,
     /// The way to agents that aren't installed.
@@ -282,7 +280,6 @@ pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 pub use pages::Installed;
-pub use usage::PriceFetcher;
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -304,7 +301,6 @@ impl Default for CoreOptions {
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
-            fetch_prices: None,
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
             device_backends: Vec::new(),
@@ -390,10 +386,6 @@ pub struct Core {
     file_walk: tokio::sync::Mutex<()>,
     /// Bumped whenever the live config is replaced.
     config_rev: tokio::sync::watch::Sender<u64>,
-    /// Model prices fetched from models.dev (`Core::usage_report`).
-    price_catalog: std::sync::RwLock<Option<Arc<loft_config::pricing::Catalog>>>,
-    /// When they were last asked for.
-    prices_asked: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// Wakes the automation scheduler when an automation changes.
     automation_wake: Arc<tokio::sync::Notify>,
     /// Threads to carry on when their usage limit resets, and when that is
@@ -622,8 +614,6 @@ impl Core {
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
             config_rev: tokio::sync::watch::channel(0).0,
-            price_catalog: std::sync::RwLock::new(None),
-            prices_asked: tokio::sync::Mutex::new(None),
             automation_wake: Arc::new(tokio::sync::Notify::new()),
             limit_resumes: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
@@ -724,22 +714,6 @@ impl Core {
         from: u64,
     ) -> CoreResult<Option<(Vec<u8>, u64)>> {
         self.terminals.read_since(id, from)
-    }
-
-    /// The model prices fetched last, if any (none once they are turned off).
-    pub fn price_catalog(&self) -> Option<Arc<loft_config::pricing::Catalog>> {
-        self.config().usage.price_catalog_url()?;
-        self.price_catalog
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn set_price_catalog(&self, catalog: loft_config::pricing::Catalog) {
-        *self
-            .price_catalog
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(catalog));
     }
 
     /// The current config (reloaded by the settings window).
@@ -2067,7 +2041,7 @@ impl Core {
                 utc_offset_min,
                 from_day,
                 to_day,
-            } => self.usage_report(utc_offset_min, from_day, to_day).await,
+            } => self.usage_report(utc_offset_min, from_day, to_day),
             Request::ChangeSetting { key, value } => self.change_setting(&key, &value),
             Request::SaveTheme { toml, select, id } => {
                 self.save_theme(&toml, select, id.as_deref())

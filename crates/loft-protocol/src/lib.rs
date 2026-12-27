@@ -1968,6 +1968,67 @@ pub enum DeltaChannel {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn money_is_said_shortly() {
+        for (amount, said) in [
+            (0., "$0.00"),
+            (0.008, "$0.008"),
+            (0.00123, "$0.0012"),
+            (0.06, "$0.06"),
+            (12.3, "$12.30"),
+            (999.999, "$1,000.00"),
+            (1_234_567.891, "$1,234,567.89"),
+            (-3., "$0.00"),
+            (f64::NAN, "$0.00"),
+        ] {
+            assert_eq!(super::dollars(amount), said);
+        }
+        assert!(super::dollars(f64::MAX).len() < 30);
+    }
+
+    #[test]
+    fn a_chat_used_what_its_last_turn_that_says_so_says() {
+        use super::{ChatCount, ChatUse, Tokens, Turn, Usage};
+        let turn = |n: u32, usage: Option<Usage>| -> Turn {
+            let turn = serde_json::json!({ "id": n.to_string(), "thread_id": "t", "ordinal": n,
+                "status": "completed", "started_at_ms": 0, "ended_at_ms": null,
+                "usage": usage, "error": null });
+            serde_json::from_value(turn).unwrap()
+        };
+        let tokens = |total| Tokens {
+            total,
+            ..Tokens::default()
+        };
+        let said = |reply: u64, whole: Option<ChatCount>| {
+            Some(Usage {
+                reply: Some(tokens(reply)),
+                whole,
+                at_rates: true,
+                ..Usage::default()
+            })
+        };
+        let whole = |total: u64| ChatCount {
+            tokens: Some(tokens(total)),
+            cost_usd: Some(0.5),
+        };
+        assert!(ChatUse::of(&[]).is_empty());
+        // One from before agents' own counts were kept says nothing.
+        assert!(ChatUse::of(&[turn(1, Some(Usage::default()))]).is_empty());
+        let mut turns = vec![turn(1, said(10, Some(whole(10)))), turn(2, None)];
+        let expected = ChatUse {
+            reply: Some(&tokens(10)),
+            whole: Some(&tokens(10)),
+            cost_usd: Some(0.5),
+            at_rates: true,
+        };
+        assert_eq!(ChatUse::of(&turns), expected);
+        // Its whole count is not the chat's any more: none is shown.
+        turns.push(turn(3, said(7, Some(ChatCount::default()))));
+        let used = ChatUse::of(&turns);
+        assert_eq!((used.reply, used.whole), (Some(&tokens(7)), None));
+        assert_eq!(used.cost_usd, None);
+    }
+
     use super::*;
 
     #[test]

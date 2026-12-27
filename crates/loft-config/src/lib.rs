@@ -4,7 +4,6 @@
 
 pub mod icons;
 mod logs;
-pub mod pricing;
 
 pub use logs::LogFile;
 
@@ -421,10 +420,6 @@ pub struct Config {
     pub browser: BrowserConfig,
     pub titles: TitlesConfig,
     pub threads: ThreadsConfig,
-    /// `[pricing."<model>"]`: API prices to estimate cost with, in USD per
-    /// million tokens, over the built-in ones (a model id or its prefix).
-    pub pricing: std::collections::BTreeMap<String, ModelPrice>,
-    pub usage: UsageConfig,
     pub voice: VoiceConfig,
 }
 
@@ -509,42 +504,6 @@ impl VoiceConfig {
             _ => mins(5),
         }
     }
-}
-
-/// `[usage]` in config.toml: the Usage page's cost estimates.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct UsageConfig {
-    /// Where the daemon gets model prices (models.dev's format) when they
-    /// are shown, at most once a day; empty: only the built-in prices and
-    /// `[pricing]`.
-    pub price_catalog: String,
-}
-
-impl UsageConfig {
-    /// `price_catalog`, unless it is turned off.
-    pub fn price_catalog_url(&self) -> Option<&str> {
-        Some(self.price_catalog.trim()).filter(|url| !url.is_empty())
-    }
-}
-
-impl Default for UsageConfig {
-    fn default() -> Self {
-        Self {
-            price_catalog: "https://models.dev/api.json".into(),
-        }
-    }
-}
-
-/// A model's API price, USD per million tokens. Unset cache prices follow
-/// the usual ratios (reads 10% of input, writes 125%).
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct ModelPrice {
-    pub input: f64,
-    pub output: f64,
-    pub cache_read: Option<f64>,
-    pub cache_write: Option<f64>,
 }
 
 /// `[threads]` in config.toml: housekeeping for threads.

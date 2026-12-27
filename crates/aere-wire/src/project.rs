@@ -312,8 +312,8 @@ impl Folders {
     pub const MAX: usize = 500;
 }
 
-/// What an agent says about its plan and how full a chat is.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// What an agent says about its plan, and about a chat: how full it is and what it used.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
     pub agent: String,
@@ -334,6 +334,56 @@ pub struct Usage {
     /// Its person has to sign in on that machine first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_sign_in: Option<bool>,
+    // Only of a chat. What its agent doesn't report is `None`, and so is all of it from a machine before this.
+    /// The last reply's tokens, and the whole chat's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply: Option<Tokens>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Tokens>,
+    /// What the chat cost ("$0.06"), or would at API rates on a plan that doesn't charge it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at_rates: Option<String>,
+    /// The account's last days, the oldest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub days: Option<Vec<DayTokens>>,
+}
+
+/// What tokens went to, as the agent counts them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tokens {
+    pub total: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_input: Option<i64>,
+    /// In place of `new_input` from an agent whose counts don't add up in a known way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<i64>,
+    /// The most used first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<ModelTokens>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelTokens {
+    pub name: String,
+    pub total: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DayTokens {
+    /// "2026-12-25".
+    pub date: String,
+    pub tokens: i64,
 }
 
 /// One allowance: the plan's, or that of one model.
