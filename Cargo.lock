@@ -5631,6 +5631,7 @@ dependencies = [
  "cpal",
  "futures",
  "gpui-kit",
+ "gpui-pre",
  "gpui-pre-macos",
  "image",
  "imagesize 0.14.0",

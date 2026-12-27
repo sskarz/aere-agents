@@ -11,9 +11,12 @@ publish.workspace = true
 # `doc_preview --shot` (examples/): the window's own frame as a picture, which
 # needs GPUI's test support, in GPUI and in its macOS backend. Off otherwise,
 # for the reason loft-terminal gives.
+# The tests that open a window (`long_chat_tests.rs`), for the reason loft-terminal gives: not for every `cargo test`.
+test-support = ["dep:gpui", "loft-terminal/test-support"]
 shots = ["loft-terminal/test-support", "dep:gpui-macos-shots"]
 
 [dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.11", features = ["test-support"], optional = true }
 # Local times ("Resets Sat 6:00 AM").
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Image dimensions from file headers (reply images keep their proportions).

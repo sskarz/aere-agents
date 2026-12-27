@@ -495,6 +495,24 @@ pub(crate) fn plain_markdown(text: &str) -> String {
     out
 }
 
+/// How many rows, and ticks beside them, were built for each chat.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) mod built {
+    use loft_protocol::ThreadId;
+    use std::{cell::RefCell, collections::HashMap};
+
+    thread_local!(static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default());
+
+    pub(crate) fn one(thread: &ThreadId, what: &'static str) {
+        BUILT.with_borrow_mut(|built| *built.entry((thread.clone(), what)).or_default() += 1);
+    }
+
+    /// Since it was asked last.
+    pub(crate) fn take(thread: &ThreadId, what: &'static str) -> usize {
+        BUILT.with_borrow_mut(|built| built.remove(&(thread.clone(), what)).unwrap_or(0))
+    }
+}
+
 pub fn render_row(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
@@ -503,6 +521,8 @@ pub fn render_row(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    #[cfg(all(test, feature = "test-support"))]
+    built::one(&thread.read(cx).id, "row");
     // A view's page is made the first time its row is drawn.
     crate::view::ensure(thread, store, ix, window, cx);
     // Lazily parse Markdown only when an assistant reply enters the viewport.

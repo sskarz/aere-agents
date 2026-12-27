@@ -336,6 +336,15 @@ pub struct WorkspaceView {
     _subs: Vec<Subscription>,
 }
 
+/// The most ticks beside a chat, one for each message of yours: about as many as fit.
+const TICKS: usize = 90;
+
+/// Which of so many ticks are drawn: those around the one that is lit.
+fn ticks_shown(count: usize, lit: usize) -> std::ops::Range<usize> {
+    let first = lit.saturating_sub(TICKS / 2).min(count.saturating_sub(TICKS));
+    first..count.min(first + TICKS)
+}
+
 impl WorkspaceView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
@@ -1693,6 +1702,11 @@ impl WorkspaceView {
                     let t = thread_id.clone();
                     self.float_device(&t, None, window, cx);
                 }
+                // As if less motion were set in the system.
+                "lessmotion" => {
+                    self.panel_open = false;
+                    cx.set_reduce_motion(true);
+                }
                 // Another browser tab, as the panel's + menu opens one.
                 "browsertab" => {
                     self.panel_open = true;
@@ -2879,7 +2893,13 @@ impl WorkspaceView {
                 };
                 Some((*ix, peek))
             });
-        for (ix, mark) in marks.into_iter().enumerate() {
+        let shown = ticks_shown(marks.len(), lit.first().copied().unwrap_or(0));
+        for (ix, mark) in (marks.into_iter().enumerate())
+            .skip(shown.start)
+            .take(shown.len())
+        {
+            #[cfg(all(test, feature = "test-support"))]
+            crate::items::built::one(&tid, "tick");
             let peek = peeked.as_ref().filter(|(peeked, _)| *peeked == ix);
             let hovered = peek.is_some();
             let is_current = lit.contains(&ix);
@@ -4945,8 +4965,12 @@ impl WorkspaceView {
         // Open approvals whose card isn't on screen (a background subagent's
         // step, or a step inside folded work) are pinned above the composer.
         // Only these two kinds of rows draw one.
-        let shown_items: std::collections::HashSet<usize> = state
-            .rows
+        // (A walk through the whole chat: only when something is open.)
+        let rows = match model.open_requests().next() {
+            Some(_) => state.rows.as_slice(),
+            None => &[],
+        };
+        let shown_items: std::collections::HashSet<usize> = rows
             .iter()
             .flat_map(|r| match r {
                 crate::store::Row::ToolGroup { members } => members.clone(),

@@ -8,8 +8,8 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) first: commands, build speed, architectu
 ## Before you say a change is done
 
 - `cargo fmt`
-- `cargo clippy --workspace --all-targets --features loft-terminal/test-support -- -D warnings`
-- `cargo test --workspace --features loft-terminal/test-support`
+- `cargo clippy --workspace --all-targets --features loft-ui/test-support -- -D warnings`
+- `cargo test --workspace --features loft-ui/test-support`
 - Browser-only code (`cfg(target_arch = "wasm32")`) is invisible to native clippy: `RUSTC_BOOTSTRAP=wasm_thread CLIPPY_CONF_DIR=.config/clippy-wasm cargo clippy -p loft-web --target wasm32-unknown-unknown -- -D warnings`. That config forbids `std::time::{Instant, SystemTime}::now`: they panic in the browser, which freezes the whole web client. Use `web_time`.
 - After touching dependencies or their features: `cargo hakari generate`.
 

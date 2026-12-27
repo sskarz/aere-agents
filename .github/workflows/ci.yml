@@ -54,12 +54,12 @@ jobs:
         run: zig fetch "git+https://github.com/Vexu/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b"
       - name: Format
         run: cargo fmt --all --check
-      # `loft-terminal/test-support`: its view tests run on GPUI's test
+      # `loft-ui/test-support`: the tests that open a window run on GPUI's test
       # platform, which is a feature (crates/loft-terminal/Cargo.toml).
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --features loft-terminal/test-support -- -D warnings
+        run: cargo clippy --workspace --all-targets --features loft-ui/test-support -- -D warnings
       - name: Test
-        run: cargo test --workspace --features loft-terminal/test-support
+        run: cargo test --workspace --features loft-ui/test-support
       # A test that fails once in 25 runs is broken (docs/rules.md).
       - name: The same tests in a release build, on one thread, and 25 times over
         run: |

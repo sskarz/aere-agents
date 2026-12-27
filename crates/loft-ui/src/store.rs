@@ -1034,6 +1034,35 @@ impl AppStore {
         remote: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::unconnected(runtime, paths, remote, cx);
+        this.connect(cx);
+        this.watch_settings(cx);
+        // Agents' new releases: the daemon asks npm or Homebrew at most
+        // every six hours, so a long-open window asks it that often too.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(6 * 60 * 60))
+                    .await;
+                if this
+                    .update(cx, |store, cx| store.probe_harnesses(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        this
+    }
+
+    /// Without a daemon, and without looking for one.
+    fn unconnected(
+        runtime: crate::host::Runtime,
+        paths: Paths,
+        remote: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let unfolded_projects = load_list::<ProjectId>(&paths, "unfolded_projects");
         let set_aside = load_list::<ThreadId>(&paths, "set_aside");
         let folded_threads = load_folded_threads(&paths);
@@ -1109,24 +1138,6 @@ impl AppStore {
             daemon_pid: None,
         };
         this.reload_agent_prefs(cx);
-        this.connect(cx);
-        this.watch_settings(cx);
-        // Agents' new releases: the daemon asks npm or Homebrew at most
-        // every six hours, so a long-open window asks it that often too.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(6 * 60 * 60))
-                    .await;
-                if this
-                    .update(cx, |store, cx| store.probe_harnesses(cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
         this
     }
 
@@ -5643,3 +5654,7 @@ pub(crate) fn push_runs(rows: &mut Vec<Row>, items: &[loft_protocol::Item], ixs:
         }
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "long_chat_tests.rs"]
+mod long_chat_tests;
