@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `loft-terminal`: a GPUI terminal widget backed by Ghostty's VT engine
 //! (libghostty-vt).
 //!
@@ -13,6 +14,7 @@
 //!     TerminalEvent::Resize { cols, rows, pixel_width, pixel_height } => pty.resize(..),
 //!     TerminalEvent::TitleChanged(title) => { /* tab title */ }
 //!     TerminalEvent::Bell => { /* attention */ }
+//!     TerminalEvent::CopyOffered(text) => { /* ask, then copy */ }
 //! });
 //! terminal.update(cx, |t, cx| t.feed(&output, cx));
 //! ```

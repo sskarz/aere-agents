@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Markdown building blocks shared by the Word and slide converters: inline
 //! runs with formatting, escaping, list indentation and GitHub tables.
 
@@ -407,6 +408,24 @@ fn code_span(text: &str, in_table: bool) -> String {
     }
 }
 
+/// The most Markdown shown of one document. A thick book has a million letters.
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Keep the whole blocks that fit in `most` bytes, and say that there is more.
+/// True if something was left out.
+pub fn cut(markdown: &mut String, most: usize) -> bool {
+    if markdown.len() <= most {
+        return false;
+    }
+    let mut end = most;
+    while !markdown.is_char_boundary(end) {
+        end -= 1;
+    }
+    markdown.truncate(markdown[..end].rfind("\n\n").unwrap_or(end));
+    markdown.push_str("\n\n…");
+    true
+}
+
 /// A link or image destination, wrapped in `<…>` when it contains characters
 /// that would end a bare destination.
 pub fn link_destination(url: &str) -> String {
@@ -418,7 +437,11 @@ pub fn link_destination(url: &str) -> String {
         .chars()
         .any(|c| c.is_whitespace() || c == '(' || c == ')' || c == '<' || c == '>');
     if needs_angle {
-        let escaped = url.replace('<', "%3C").replace('>', "%3E");
+        // A line's end would end the destination, and the rest be Markdown.
+        let escaped = url
+            .replace(char::is_control, " ")
+            .replace('<', "%3C")
+            .replace('>', "%3E");
         format!("<{escaped}>")
     } else {
         url.to_string()
@@ -598,6 +621,31 @@ mod tests {
         b.push_text(" b ", bold(), None);
         b.push_text("c", Marks::default(), None);
         assert_eq!(b.render(RenderOpts::default()), "a **b** c");
+    }
+
+    #[test]
+    fn long_markdown_is_cut_between_blocks() {
+        let whole = "one\n\ntwo\n\nthrée";
+        for (most, kept) in [
+            (whole.len(), whole),
+            (whole.len() - 1, "one\n\ntwo\n\n…"),
+            // In the middle of a letter.
+            (14, "one\n\ntwo\n\n…"),
+            (6, "one\n\n…"),
+            (2, "on\n\n…"),
+        ] {
+            let mut text = whole.to_owned();
+            assert_eq!(cut(&mut text, most), most < whole.len());
+            assert_eq!(text, kept, "{most}");
+        }
+    }
+
+    #[test]
+    fn a_destination_stays_on_its_line() {
+        assert_eq!(
+            link_destination("https://x.y/a\n# b"),
+            "<https://x.y/a # b>"
+        );
     }
 
     #[test]

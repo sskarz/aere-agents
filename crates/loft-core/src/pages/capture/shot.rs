@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `screenshot` with options, and `screenshot_diff`.
 //!
 //! A screenshot is of the viewport (what it always was), the whole page,
@@ -123,7 +124,7 @@ fn round3(n: f64) -> f64 {
     (n * 1000.0).round() / 1000.0
 }
 
-/// The viewport, as `Page.getLayoutMetrics` says, and the page's density.
+/// The viewport, scroll bars and all, and the page's density.
 #[derive(Debug, Clone, Copy)]
 struct Viewport {
     page_x: f64,
@@ -136,14 +137,27 @@ struct Viewport {
 }
 
 impl Viewport {
-    fn of(metrics: &Value, dpr: f64) -> Self {
+    /// `metrics` are what `Page.getLayoutMetrics` says. They leave out the
+    /// scroll bars, which take up room on Linux, on Windows and on a Mac
+    /// set to show them always, and which are in the picture. So a page
+    /// that isn't shown as a phone, whose bars lie over it, has the `size`
+    /// it was given.
+    fn of(metrics: &Value, size: Option<(u32, u32)>, dpr: f64) -> Self {
         let visual = metrics
             .get("cssVisualViewport")
             .or_else(|| metrics.get("visualViewport"))
             .unwrap_or(&Value::Null);
         let number = |v: &Value, key: &str, default: f64| v[key].as_f64().unwrap_or(default);
-        let width = number(visual, "clientWidth", 1280.0);
-        let height = number(visual, "clientHeight", 800.0);
+        let (width, height) = match size {
+            Some((width, height)) => {
+                let zoomed = number(visual, "scale", 1.0).max(1.0);
+                (f64::from(width) / zoomed, f64::from(height) / zoomed)
+            }
+            None => (
+                number(visual, "clientWidth", 1280.0),
+                number(visual, "clientHeight", 800.0),
+            ),
+        };
         let content = metrics
             .get("cssContentSize")
             .or_else(|| metrics.get("contentSize"))
@@ -153,8 +167,9 @@ impl Viewport {
             page_y: number(visual, "pageY", 0.0),
             width,
             height,
-            content_width: number(content, "width", width).max(1.0),
-            content_height: number(content, "height", height).max(1.0),
+            // The whole page is laid out as large as it is: with no bars.
+            content_width: number(content, "width", width).max(width),
+            content_height: number(content, "height", height).max(height),
             dpr: if dpr.is_finite() && dpr > 0.0 {
                 dpr
             } else {
@@ -543,8 +558,13 @@ impl Agent<'_> {
                 "measuring the page",
             )
             .await?;
-        let dpr = f64::from(lock(&self.page.state).info.scale);
-        let viewport = Viewport::of(&metrics, dpr);
+        let (size, dpr) = {
+            let info = &lock(&self.page.state).info;
+            let phone = info.device.as_ref().is_some_and(|d| d.mobile);
+            let size = (!phone).then_some((info.width, info.height));
+            (size, f64::from(info.scale))
+        };
+        let viewport = Viewport::of(&metrics, size, dpr);
         let area = if let Some([x, y, width, height]) = element {
             Area::clip(&viewport, x, y, width, height)
         } else if let Some(clip) = region.clip {
@@ -896,18 +916,35 @@ mod tests {
             "cssVisualViewport": { "pageX": 0, "pageY": 100, "clientWidth": 1280, "clientHeight": 800 },
             "cssContentSize": { "width": 1280, "height": 3000 },
         });
-        let v = Viewport::of(&metrics, 2.0);
+        let v = Viewport::of(&metrics, None, 2.0);
         assert_eq!(v.dpr, 2.0);
         assert!(Area::full_page(&v).beyond);
         let inside = Area::clip(&v, 10.0, 10.0, 100.0, 100.0);
         assert!(!inside.beyond);
         assert_eq!(inside.y, 110.0, "in document coordinates");
         assert!(Area::clip(&v, 10.0, 750.0, 100.0, 100.0).beyond);
-        let fallback = Viewport::of(&json!({}), f64::NAN);
+        let fallback = Viewport::of(&json!({}), None, f64::NAN);
         assert_eq!(
             (fallback.width, fallback.height, fallback.dpr),
             (1280.0, 800.0, 1.0)
         );
+    }
+
+    #[test]
+    fn scroll_bars_are_part_of_the_viewport() {
+        let metrics = json!({
+            "cssVisualViewport": { "clientWidth": 1265, "clientHeight": 785, "scale": 1 },
+            "cssContentSize": { "width": 1265, "height": 3000 },
+        });
+        let v = Viewport::of(&metrics, Some((1280, 800)), 2.0);
+        let (seen, whole) = (Area::viewport(&v), Area::full_page(&v));
+        assert_eq!((seen.width, seen.height), (1280.0, 800.0));
+        assert_eq!((whole.width, whole.height), (1280.0, 3000.0));
+        assert!(!Area::clip(&v, 1200.0, 700.0, 80.0, 100.0).beyond);
+        // Zoomed in, less of the page is seen.
+        let zoomed = json!({ "cssVisualViewport": { "scale": 2 } });
+        let v = Viewport::of(&zoomed, Some((1280, 800)), 2.0);
+        assert_eq!((v.width, v.height), (640.0, 400.0));
     }
 
     /// Big pictures are made smaller with a note; elements in shadow roots

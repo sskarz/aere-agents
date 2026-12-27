@@ -84,9 +84,6 @@ impl Paths {
     pub fn db_file(&self) -> PathBuf {
         self.private_dir().join("agentloft.db")
     }
-    pub fn backups_dir(&self) -> PathBuf {
-        self.private_dir().join("backups")
-    }
     pub fn run_dir(&self) -> PathBuf {
         self.home.join("run")
     }
@@ -184,7 +181,7 @@ impl Paths {
     /// Create the directory layout. `private/` and `run/` are the person's
     /// alone (0700).
     pub fn ensure_dirs(&self) -> Result<()> {
-        for dir in [&self.home, &self.logs_dir(), &self.backups_dir()] {
+        for dir in [&self.home, &self.logs_dir()] {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         // The user's only: it holds every conversation, agents' API keys
@@ -243,11 +240,27 @@ pub fn write_program(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()>
     written.unwrap_or(Ok(()))
 }
 
+/// Whether `dir` is there, a real folder and this user's.
+#[cfg(unix)]
+pub fn is_own_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid has no preconditions and can't fail.
+    #[allow(unsafe_code)]
+    let me = unsafe { libc::geteuid() };
+    std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && meta.uid() == me)
+}
+
+/// Where files have no such owner, their folder's rights count.
+#[cfg(not(unix))]
+pub fn is_own_dir(dir: &Path) -> bool {
+    dir.is_dir()
+}
+
 /// [`private_temp_dir`] for any folder whose parent is safe.
 pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
         if let Some(parent) = dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -257,10 +270,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
         let meta = std::fs::symlink_metadata(dir)?;
-        // SAFETY: geteuid has no preconditions and can't fail.
-        #[allow(unsafe_code)]
-        let me = unsafe { libc::geteuid() };
-        if !meta.is_dir() || meta.uid() != me {
+        if !is_own_dir(dir) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
@@ -269,7 +279,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
                 ),
             ));
         }
-        if meta.mode() & 0o077 != 0 {
+        if meta.permissions().mode() & 0o077 != 0 {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
         Ok(())
@@ -465,7 +475,8 @@ pub struct ThreadsConfig {
     /// A message to a thread that has sat idle for `compact_idle_minutes`
     /// with at least `compact_min_tokens` in its context compacts the
     /// conversation first: the agent's prompt cache has expired by then, so
-    /// the whole context would otherwise be read again at full price.
+    /// the whole context would otherwise be read again at full price. Off
+    /// unless asked for: the agent decides when it compacts.
     pub compact_when_idle: bool,
     pub compact_idle_minutes: u32,
     pub compact_min_tokens: u64,
@@ -479,20 +490,27 @@ pub struct ThreadsConfig {
     pub when_low: String,
     /// After each turn, offer the agent's guess at the next message in the
     /// empty composer (Tab takes it). The agent is asked once, the way
-    /// thread titles are written.
+    /// thread titles are written. Off unless asked for: it is a request
+    /// to the agent that nobody made.
     pub suggest_next: bool,
+    /// Tell Codex, as a standing instruction, when to use Agentloft's own
+    /// tools: it keeps the notes they come with from its model. Off unless
+    /// asked for: it takes the place of the user's own
+    /// `developer_instructions`.
+    pub codex_note: bool,
 }
 
 impl Default for ThreadsConfig {
     fn default() -> Self {
         Self {
             delete_archived_after_days: 0,
-            compact_when_idle: true,
+            compact_when_idle: false,
             compact_idle_minutes: 60,
             compact_min_tokens: 100_000,
             resume_at_reset: false,
             when_low: "ask".into(),
-            suggest_next: true,
+            suggest_next: false,
+            codex_note: false,
         }
     }
 }
@@ -502,12 +520,12 @@ impl Default for ThreadsConfig {
 #[serde(default)]
 pub struct TitlesConfig {
     /// Ask an agent for a short title after the first message; off = the
-    /// first line of the message is the title.
+    /// agent's own title, or the first line of the message. Off unless
+    /// asked for: it is a request to the agent that nobody made.
     pub generate: bool,
     /// Which agent writes it: `thread` (the thread's own) or a harness id.
     pub agent: String,
-    /// Its model; `auto` = a small one (Claude: haiku), else the agent's
-    /// default.
+    /// Its model; `auto` = the agent's default.
     pub model: String,
     /// Added to the prompt (style, language, …).
     pub instructions: String,
@@ -516,7 +534,7 @@ pub struct TitlesConfig {
 impl Default for TitlesConfig {
     fn default() -> Self {
         Self {
-            generate: true,
+            generate: false,
             agent: "thread".into(),
             model: "auto".into(),
             instructions: String::new(),
@@ -979,6 +997,7 @@ pub struct HarnessConfigs {
     pub opencode: HarnessConfig,
     pub antigravity: HarnessConfig,
     pub kiro: HarnessConfig,
+    pub copilot: HarnessConfig,
     /// User-defined ACP agents (`[[harness.acp]]` in `config.toml`).
     #[serde(default)]
     pub acp: Vec<CustomAcpConfig>,
@@ -1011,6 +1030,9 @@ pub struct HarnessConfig {
     pub default_permission_mode: String,
     /// Reasoning effort for new threads; `"auto"` = the model's default.
     pub default_effort: String,
+    /// The agent's process is ended once its thread has had nothing to do
+    /// for this long, and started again, with the same conversation, by the
+    /// next message; 0 = never.
     pub idle_timeout_minutes: u64,
     pub extra_args: Vec<String>,
     /// Off: the agent is hidden from pickers (its threads keep working).
@@ -1028,7 +1050,7 @@ impl Default for HarnessConfig {
             default_model: "auto".into(),
             default_permission_mode: "harness-default".into(),
             default_effort: "auto".into(),
-            idle_timeout_minutes: 15,
+            idle_timeout_minutes: 10,
             extra_args: Vec::new(),
             enabled: true,
             env: Default::default(),
@@ -1142,12 +1164,17 @@ impl ProjectConfig {
             .actions
             .into_iter()
             .filter_map(|a| {
-                let (name, command) = (a.name.trim(), a.command.trim());
-                let keep =
-                    !name.is_empty() && !command.is_empty() && seen.insert(name.to_lowercase());
+                // Typed into a live shell, where a tab or another control
+                // character is a key: a tab is typed as a space, and a
+                // command with any other but a line's end is left out.
+                let (name, command) = (a.name.trim(), a.command.trim().replace('\t', " "));
+                let keep = !name.is_empty()
+                    && !command.is_empty()
+                    && !command.chars().any(|c| c.is_control() && c != '\n')
+                    && seen.insert(name.to_lowercase());
                 keep.then(|| ProjectAction {
                     name: name.to_owned(),
-                    command: command.to_owned(),
+                    command,
                     icon: filled(a.icon),
                     preview_url: filled(a.preview_url),
                 })
@@ -1197,6 +1224,19 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)?.write_all(bytes)
+}
+
+/// Replace `path` with a file only this user can read, whole or not at all.
+/// One writer at a time: the caller holds a lock.
+pub fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let written = write_private(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Set one key in `config.toml` (e.g. `["ui", "theme"]`), keeping the rest
@@ -1961,6 +2001,18 @@ name = "No command"
     }
 
     #[test]
+    fn an_actions_command_holds_no_keys() {
+        let c = ProjectConfig::parse(
+            "[[actions]]\nname = 'Tab'\ncommand = \"ls\\tsrc\"\n\
+             [[actions]]\nname = 'Escape'\ncommand = \"ls\\u001b[A\"\n\
+             [[actions]]\nname = 'Lines'\ncommand = \"one\\ntwo\"\n",
+        )
+        .unwrap();
+        let commands: Vec<_> = c.actions.iter().map(|a| a.command.as_str()).collect();
+        assert_eq!(commands, ["ls src", "one\ntwo"]);
+    }
+
+    #[test]
     fn project_actions_come_from_the_file_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".agentloft")).unwrap();
@@ -2166,7 +2218,12 @@ name = "No command"
         .unwrap();
         let cfg = Config::load(&paths).unwrap();
         assert_eq!(cfg.harness.claude.path, "/x/claude");
-        assert_eq!(cfg.harness.claude.idle_timeout_minutes, 15);
+        assert_eq!(cfg.harness.claude.idle_timeout_minutes, 10);
+        // What asks or tells an agent something is off until turned on.
+        assert!(!cfg.threads.compact_when_idle);
+        assert!(!cfg.threads.suggest_next);
+        assert!(!cfg.threads.codex_note);
+        assert!(!cfg.titles.generate);
     }
 
     #[test]

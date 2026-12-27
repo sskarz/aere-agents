@@ -93,6 +93,7 @@
     {"op": "list_ports", "thread_id": "$THREAD"},
     {"op": "list_verify_checks", "project_id": "$PROJECT"},
     {"op": "run_verify", "thread_id": "$THREAD", "check": "none"},
+    {"op": "allow_commands", "project_id": "$PROJECT", "commands": []},
     {"op": "terminal_open", "root": {"kind": "thread", "id": "$THREAD"}, "cols": 80, "rows": 24},
     {"op": "terminal_input", "id": "00000000-0000-4000-8000-000000000000", "data": ""},
     {"op": "terminal_resize", "id": "00000000-0000-4000-8000-000000000000", "cols": 80, "rows": 24},

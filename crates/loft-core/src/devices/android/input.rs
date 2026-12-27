@@ -1,6 +1,8 @@
+// Changed for Aere Agents.
 //! Turning the panel's input (fractions of the picture, DOM key names) into
 //! what the emulator takes (pixels of its display as built, W3C key names).
 
+use crate::devices::limits::pixel;
 use loft_protocol::{DeviceButton, page_modifiers};
 
 /// How the device is turned, as the emulator reports it with each picture
@@ -65,9 +67,7 @@ impl Turn {
             Self::UpsideDown => (1.0 - x, 1.0 - y),
             Self::Right => (y, 1.0 - x),
         };
-        let px =
-            |f: f32, n: u32| ((f * n as f32).round() as i32).clamp(0, n.saturating_sub(1) as i32);
-        (px(nx, width), px(ny, height))
+        (pixel(nx, width), pixel(ny, height))
     }
 
     /// The emulator's rotation sensor (degrees about z) for this turn.

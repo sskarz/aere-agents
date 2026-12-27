@@ -1,16 +1,18 @@
+// Changed for Aere Agents.
 //! The browser transport (ADR-0016): a WebSocket to the daemon's web
 //! listener, on the page's own origin. Each WebSocket message is one
 //! `ClientMsg` / `ServerMsg` as JSON: text, or (large ones, since the hello
 //! offers [`DEFLATE`]) binary holding the JSON raw-deflated.
 //!
 //! The browser attaches the session cookie to the upgrade request itself;
-//! this code never sees it (it is HttpOnly).
+//! this code never sees it (it is HttpOnly). The first message is the page
+//! key that goes with it ([`page_key`]).
 
 use crate::{Client, ClientEvent, Pending, disconnect, dispatch};
 use anyhow::{Result, anyhow, bail};
 use loft_protocol::{
-    ClientKind, ClientMsg, DEFLATE, Hello, MAX_REMOTE_FRAME_LEN, PROTOCOL_VERSION, ServerMsg,
-    Welcome,
+    ClientKind, ClientMsg, DEFLATE, Hello, MAX_REMOTE_FRAME_LEN, PROTOCOL_VERSION, SecretString,
+    ServerMsg, Welcome,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -23,6 +25,13 @@ use web_sys::{CloseEvent, MessageEvent, WebSocket};
 /// The daemon closes with this code when the session is over (revoked or
 /// expired): pair again rather than reconnect.
 pub const CLOSE_SIGNED_OUT: u16 = 4401;
+
+/// The secret this page got with its session cookie when it signed in
+/// (`loft-web/static/boot.js`): the daemon wants both.
+pub fn page_key() -> Option<String> {
+    let storage = web_sys::window()?.local_storage().ok()??;
+    storage.get_item("agentloft-page-key").ok()?
+}
 
 /// `ws(s)://<this page's host>/ws`.
 fn socket_url() -> Result<String> {
@@ -69,6 +78,9 @@ pub async fn connect(
     let welcome_tx = Rc::new(RefCell::new(Some(welcome_tx)));
     let handlers = Rc::new(RefCell::new(Handlers::default()));
 
+    let key = serde_json::to_string(&ClientMsg::Key {
+        key: SecretString::new(page_key().unwrap_or_default()),
+    })?;
     let hello = serde_json::to_string(&ClientMsg::Hello(Hello {
         protocol_version: PROTOCOL_VERSION,
         client_kind: kind,
@@ -78,6 +90,7 @@ pub async fn connect(
     let on_open = {
         let socket = socket.clone();
         Closure::<dyn FnMut()>::new(move || {
+            let _ = socket.send_with_str(&key);
             let _ = socket.send_with_str(&hello);
         })
     };

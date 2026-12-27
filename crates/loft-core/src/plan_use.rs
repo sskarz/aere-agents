@@ -7,7 +7,7 @@
 //! program started for the question (`Harness::plan_limits`), which costs no
 //! tokens and wakes no agent that rests.
 
-use crate::{Core, agent_env, harness_config, lock, probe_harness_auth, thread_defaults};
+use crate::{Core, agent_env, harness_config, lock, probe_harness_auth};
 use aere_limits::Limit;
 use loft_harness::SessionCommand;
 use loft_protocol::{HarnessId, Thread, ThreadId};
@@ -224,7 +224,7 @@ impl Core {
             .get(harness.as_str())
             .and_then(|s| s.model.clone());
         used_here
-            .or_else(|| thread_defaults(&self.config(), harness).0)
+            .or_else(|| self.defaults_for(thread, harness).0)
             .or_else(|| {
                 let models = lock(&self.models);
                 let own = models

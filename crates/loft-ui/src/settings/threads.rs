@@ -1,7 +1,7 @@
 // Changed for Aere Agents.
-//! Settings ▸ Threads: how a new thread gets its title (`[titles]`). After
-//! the first message an agent writes a short one; until then, or with this
-//! off, the message's first line is the title. And when archived threads
+//! Settings ▸ Threads: how a new thread gets its title (`[titles]`): the
+//! agent's own, the message's first line until there is one, or, turned on
+//! here, one an agent is asked for. And when archived threads
 //! are deleted for good (`[threads] delete_archived_after_days`), and
 //! whether threads a usage limit stopped carry on at its reset
 //! (`[threads] resume_at_reset`). And whether the empty composer offers
@@ -120,15 +120,15 @@ impl SettingsView {
 
         let mut page = v_flex().child(self.toggle_row(
             "Generate titles",
-            "After your first message, an agent names the thread in a few words. Off: the first line of the message is the title.",
+            "After your first message, an agent is asked to name the thread in a few words. Off: the agent's own title, or the first line of the message.",
             Switch::new("titles-generate")
                 .checked(generate)
                 .on_click(cx.listener(|this, on: &bool, _, cx| {
-                    // On is the default.
+                    // Off is the default.
                     let value = if *on {
-                        SettingValue::Unset
+                        SettingValue::Bool(true)
                     } else {
-                        SettingValue::Bool(false)
+                        SettingValue::Unset
                     };
                     this.write(&["titles", "generate"], value, true, cx);
                 }))
@@ -145,7 +145,7 @@ impl SettingsView {
                 ))
                 .child(self.setting_row(
                     "Title model",
-                    "Leave empty for a small, fast model: Haiku for Claude Code, the agent's default for the others.",
+                    "Leave empty for the agent's default.",
                     self.text_field(Field::TitleModel),
                     p,
                 ))
@@ -164,16 +164,16 @@ impl SettingsView {
             ))
             .child(self.toggle_row(
                 "Suggest the next message",
-                "The thread's agent is asked once after each turn, a small request: Claude on Haiku, others on the thread's model.",
+                "The thread's agent is asked once after each turn, on the thread's model. It counts toward your plan.",
                 Switch::new("threads-suggest-next")
                     .cursor_pointer()
                     .checked(self.config.threads.suggest_next)
                     .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        // On is the default.
+                        // Off is the default.
                         let value = if *on {
-                            SettingValue::Unset
+                            SettingValue::Bool(true)
                         } else {
-                            SettingValue::Bool(false)
+                            SettingValue::Unset
                         };
                         this.write(&["threads", "suggest_next"], value, true, cx);
                     }))

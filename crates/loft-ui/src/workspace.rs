@@ -3093,6 +3093,8 @@ impl WorkspaceView {
                 *there = moved;
             }
         }
+        // Somebody is here, again or still: what comes for it stays.
+        self.went.remove(to);
         let moved = self.store.update(cx, |s, _| {
             let here = s.moved.as_ref().is_some_and(|(_, place)| place == to);
             here.then(|| s.moved.take()).flatten()
@@ -3126,18 +3128,20 @@ impl WorkspaceView {
             d.thread_id = to.clone();
         }
         self.went.insert(from.clone(), to.clone());
-        self.store.update(cx, |s, cx| s.moved_over(from, to, cx));
+        let shown = self.panel.read(cx).existing_browser(&from, cx);
+        let shown = shown.and_then(|view| view.read(cx).tab_id().cloned());
+        self.store
+            .update(cx, |s, cx| s.moved_over(from, to, shown, cx));
     }
 
     /// Where files picked in the chat `id` belong once they are read: it may
     /// have moved meanwhile.
     fn place_of(&self, mut id: ThreadId, cx: &App) -> ThreadId {
-        // Somebody came back to it.
-        if self.store.read(cx).selected.as_ref() != Some(&id) {
-            // It never moves into one that was there before: no circles.
-            while let Some(to) = self.went.get(&id) {
-                id = to.clone();
-            }
+        let store = self.store.read(cx);
+        let begun = |id: &ThreadId| store.workspace.thread(id).is_some_and(|t| t.is_started());
+        // It never moves into one that was there before: no circles.
+        while let Some(to) = self.went.get(&id).filter(|_| !begun(&id)) {
+            id = to.clone();
         }
         id
     }
@@ -5916,17 +5920,23 @@ impl WorkspaceView {
         let store = self.store.clone();
         let id = thread_id.clone();
         let picker = cx.new(|cx| crate::model_picker::ModelPicker::new(store, id, window, cx));
-        let sub = cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
-            crate::model_picker::PickerEvent::Close => {
-                this.picker_open = false;
-                if let Some(id) = this.store.read(cx).selected.clone()
-                    && let Some(composer) = this.composers.get(&id)
-                {
-                    composer.update(cx, |c, cx| c.focus(window, cx));
+        let sub = cx.subscribe_in(
+            &picker,
+            window,
+            |this, picker, event, window, cx| match event {
+                crate::model_picker::PickerEvent::Close => {
+                    this.picker_open = false;
+                    let id = picker.read(cx).thread_id().clone();
+                    this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
+                    if let Some(id) = this.store.read(cx).selected.clone()
+                        && let Some(composer) = this.composers.get(&id)
+                    {
+                        composer.update(cx, |c, cx| c.focus(window, cx));
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        });
+            },
+        );
         // Only threads still shown keep theirs.
         let layout = &self.store.read(cx).layout;
         self.model_pickers
@@ -6021,6 +6031,9 @@ impl WorkspaceView {
                     this.picker_open = *open;
                     if *open {
                         picker.update(cx, |p, cx| p.reset(window, cx));
+                    } else {
+                        let id = picker.read(cx).thread_id().clone();
+                        this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
                     }
                     cx.notify();
                 }
@@ -7206,6 +7219,7 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
         HarnessId::OPENCODE => "OpenCode",
         HarnessId::ANTIGRAVITY => "Antigravity",
         HarnessId::KIRO => "Kiro",
+        HarnessId::COPILOT => "Copilot",
         HarnessId::FAKE => "Echo",
         _ => "Agent",
     }
@@ -7585,7 +7599,6 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::dialog::{DialogClose, DialogFooter};
-    use gpui_kit::component::text::TextView;
     let lines = text.lines().count();
     let size = human_bytes(text.len());
     let body = crate::items::plain_markdown(&text);
@@ -7606,7 +7619,7 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
                     .bg(p.muted)
                     .font_family(p.mono.clone())
                     .text_sm()
-                    .child(TextView::markdown("pasted-text", body.clone()).selectable(true)),
+                    .child(crate::text::markdown("pasted-text", body.clone()).selectable(true)),
             )
             .footer(
                 DialogFooter::new().child(

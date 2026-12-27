@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Cutting `screenrecord`'s H.264 (an Annex B byte stream: NAL units after
 //! `00 00 01` start codes) into what a decoder takes: the parameter sets,
 //! and one access unit (a whole picture's slices) at a time.
@@ -9,6 +10,16 @@
 //! still come in two parts with a pause between, the second part shows it:
 //! [`Splitter::take_broken`] says so, and the caller starts afresh from a
 //! new keyframe.
+
+/// The most one picture takes, in bytes: many times what `screenrecord`
+/// makes at our bit rate.
+const MAX_PICTURE: usize = 8 << 20;
+/// The most slices of a picture, and bytes of a parameter set.
+const MAX_SLICES: usize = 1024;
+const MAX_PARAMS: usize = 64 << 10;
+/// How often a phone's parameters may change in one piece of its stream.
+const MAX_CHANGES: usize = 8;
+const TOO_LARGE: &str = "the phone's video has a picture that is too large";
 
 /// What the decoder gets, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,8 +70,9 @@ fn trim_zeros(mut nal: &[u8]) -> &[u8] {
 }
 
 impl Splitter {
-    /// Bytes of the stream; returns the units now complete.
-    pub fn push(&mut self, data: &[u8]) -> Vec<Unit> {
+    /// Bytes of the stream; returns the units now complete. An error once
+    /// more came for one picture than a phone's screen can need.
+    pub fn push(&mut self, data: &[u8]) -> anyhow::Result<Vec<Unit>> {
         let mut out = Vec::new();
         if self.flushed_tail {
             let mut seen = self.buf.clone();
@@ -76,7 +88,7 @@ impl Splitter {
             if self.buf[i] == 0 && self.buf[i + 1] == 0 && self.buf[i + 2] == 1 {
                 if let Some(s) = self.start {
                     let nal = trim_zeros(&self.buf[s..i]).to_vec();
-                    self.nal(nal, &mut out);
+                    self.nal(nal, &mut out)?;
                 }
                 self.start = Some(i + 3);
                 i += 3;
@@ -93,7 +105,10 @@ impl Splitter {
             self.start = self.start.map(|s| s - cut);
             self.scanned -= cut;
         }
-        out
+        let picture: usize = self.au.iter().map(Vec::len).sum();
+        let too_large = self.buf.len() + picture > MAX_PICTURE || self.au.len() > MAX_SLICES;
+        anyhow::ensure!(!too_large, TOO_LARGE);
+        Ok(out)
     }
 
     /// What is waiting for the flush belongs to a keyframe (large, so
@@ -112,17 +127,17 @@ impl Splitter {
     }
 
     /// The stream paused: what was read last is complete.
-    pub fn flush(&mut self) -> Vec<Unit> {
+    pub fn flush(&mut self) -> anyhow::Result<Vec<Unit>> {
         let mut out = Vec::new();
         if let Some(s) = self.start.take() {
             let nal = trim_zeros(&self.buf[s..]).to_vec();
             self.flushed_tail = !nal.is_empty();
-            self.nal(nal, &mut out);
+            self.nal(nal, &mut out)?;
         }
         self.buf.clear();
         self.scanned = 0;
         self.end_picture(&mut out);
-        out
+        Ok(out)
     }
 
     fn end_picture(&mut self, out: &mut Vec<Unit>) {
@@ -134,8 +149,18 @@ impl Splitter {
         }
     }
 
-    fn nal(&mut self, nal: Vec<u8>, out: &mut Vec<Unit>) {
-        let Some(&header) = nal.first() else { return };
+    fn nal(&mut self, nal: Vec<u8>, out: &mut Vec<Unit>) -> anyhow::Result<()> {
+        let Some(&header) = nal.first() else {
+            return Ok(());
+        };
+        if matches!(header & 0x1f, 7 | 8) {
+            // Each change of a set is given on with both.
+            let changes = out.iter().filter(|u| matches!(u, Unit::Params { .. }));
+            anyhow::ensure!(
+                nal.len() <= MAX_PARAMS && changes.count() < MAX_CHANGES,
+                TOO_LARGE
+            );
+        }
         match header & 0x1f {
             // A slice: the first of a picture (first_mb_in_slice = 0, a
             // single 1 bit) ends the picture before it.
@@ -168,5 +193,6 @@ impl Splitter {
             6 | 9 => self.end_picture(out),
             _ => {}
         }
+        Ok(())
     }
 }

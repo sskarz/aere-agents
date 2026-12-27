@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A chart (`c:chartSpace`) worked out into plain shapes: bars, lines,
 //! slices, axes, gridlines, labels and a legend, each placed in the chart's
 //! frame on the slide. A renderer that draws shapes draws charts.
@@ -119,7 +120,8 @@ fn numbers(node: Option<&Node>) -> Vec<Option<f64>> {
         .into_iter()
         .map(|v| {
             v.and_then(|s| s.parse::<f64>().ok())
-                .filter(|n| n.is_finite())
+                // Also when a chart adds them up.
+                .filter(|n| n.abs() <= 1e100)
         })
         .collect()
 }

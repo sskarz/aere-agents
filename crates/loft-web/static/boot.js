@@ -4,7 +4,9 @@
 // The pairing link carries the token in the URL fragment, which browsers
 // never send to a server. It is read here, removed from the address bar,
 // and traded once (in a POST body) for an HttpOnly session cookie that
-// scripts, this one included, cannot read. A file, not an inline script,
+// scripts, this one included, cannot read. Browsers send that cookie to
+// every port of this host, so it comes with a page key, kept in this page's
+// own storage: nothing opens without both. A file, not an inline script,
 // so the page works under a strict Content-Security-Policy.
 
 const boot = document.getElementById("boot");
@@ -27,9 +29,17 @@ function tokenFromText(text) {
   return (match ? match[1] : text).trim();
 }
 
+/** Where the page key is kept; the app reads it there too
+ *  (`loft-client/src/web.rs`). */
+const PAGE_KEY = "agentloft-page-key";
+
+function pageKey() {
+  return { "X-Agentloft-Key": localStorage.getItem(PAGE_KEY) ?? "" };
+}
+
 /** Whether this browser is signed in. */
 async function signedIn() {
-  return (await fetch("api/session", { cache: "no-store" })).ok;
+  return (await fetch("api/session", { cache: "no-store", headers: pageKey() })).ok;
 }
 
 async function pair(token) {
@@ -38,7 +48,10 @@ async function pair(token) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
   });
-  if (reply.ok) return null;
+  if (reply.ok) {
+    localStorage.setItem(PAGE_KEY, (await reply.json()).key);
+    return null;
+  }
   if (reply.status === 429) {
     const wait = Number(reply.headers.get("Retry-After")) || 60;
     return `Too many tries. Wait ${wait} seconds, then try again.`;
@@ -125,8 +138,9 @@ async function startApp() {
 // The app asks to be signed out (Settings ▸ Sign out of this browser).
 addEventListener("agentloft-sign-out", async () => {
   try {
-    await fetch("api/logout", { method: "POST" });
+    await fetch("api/logout", { method: "POST", headers: pageKey() });
   } finally {
+    localStorage.removeItem(PAGE_KEY);
     location.reload();
   }
 });

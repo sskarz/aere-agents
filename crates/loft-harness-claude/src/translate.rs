@@ -129,7 +129,22 @@ pub struct Translator {
     /// `/compact` turn first): kept until the answer, so the turn ends
     /// knowing how full the context is.
     held_result: Option<Value>,
+    /// Calls of Claude's scheduling tools without a result yet → the tool.
+    scheduling: HashMap<String, String>,
+    /// Jobs Claude set for itself that live in this process, by id, with
+    /// when each runs (ms) if it runs only once and Claude said when.
+    jobs: HashMap<String, Option<i64>>,
+    /// Our question for a name for the conversation.
+    name_query: Option<String>,
 }
+
+/// The tools Claude sets itself to work again with, and [`WAKEUP_JOB`] for
+/// the one that has no id of its own.
+const SCHEDULING_TOOLS: [&str; 3] = ["CronCreate", "CronDelete", "ScheduleWakeup"];
+const WAKEUP_JOB: &str = "wakeup";
+
+/// How much of the first message a name is asked for with.
+const MAX_NAME_CHARS: usize = 4_000;
 
 impl Translator {
     pub fn new() -> Self {
@@ -258,6 +273,22 @@ impl Translator {
         vec![Out::Send(json!({
             "type": "user",
             "message": {"role": "user", "content": content},
+        }))]
+    }
+
+    /// Ask Claude Code to name the conversation that `text` begins, as its
+    /// own terminal app does. A command says nothing about the subject.
+    pub fn ask_name(&mut self, text: &str) -> Vec<Out> {
+        let text = text.trim();
+        if text.is_empty() || text.starts_with('/') {
+            return vec![];
+        }
+        let description: String = text.chars().take(MAX_NAME_CHARS).collect();
+        let id = self.next_request_id();
+        self.name_query = Some(id.clone());
+        vec![Out::Send(json!({
+            "type": "control_request", "request_id": id,
+            "request": {"subtype": "generate_session_title", "description": description, "persist": true}
         }))]
     }
 
@@ -714,6 +745,47 @@ impl Translator {
         }
     }
 
+    /// What a scheduling tool of Claude's did (its structured result): jobs
+    /// kept in this process would be lost with it.
+    fn scheduled(&mut self, tool: &str, result: Option<&Value>) -> Vec<Out> {
+        let had = !self.jobs.is_empty();
+        let text = |key: &str| str_at(result?, key);
+        let time = |key: &str| result?.get(key)?.as_i64();
+        let flag =
+            |key: &str| result.and_then(|r| r.get(key)).and_then(Value::as_bool) == Some(true);
+        match tool {
+            "CronDelete" => {
+                if let Some(id) = text("id") {
+                    self.jobs.remove(id);
+                }
+            }
+            "ScheduleWakeup" if flag("stopped") => {
+                self.jobs.remove(WAKEUP_JOB);
+            }
+            "ScheduleWakeup" => {
+                self.jobs
+                    .insert(WAKEUP_JOB.to_owned(), time("scheduledFor"));
+            }
+            _ => {
+                let once = result.and_then(|r| r.get("recurring")) == Some(&Value::Bool(false));
+                self.jobs.insert(
+                    text("id").unwrap_or("job").to_owned(),
+                    time("nextFireAt").filter(|_| once),
+                );
+            }
+        }
+        self.wakes(had)
+    }
+
+    /// Says so when Claude has jobs ahead of it, or none any more.
+    fn wakes(&self, had: bool) -> Vec<Out> {
+        let has = !self.jobs.is_empty();
+        if has == had {
+            return vec![];
+        }
+        vec![Out::Event(HarnessEvent::Holds(has))]
+    }
+
     /// How a compaction went: in place of its "Compacting…" line when
     /// there is one, a notice of its own otherwise.
     fn compacted(&mut self, level: NoticeLevel, text: String, status: ItemStatus) -> Vec<Out> {
@@ -1005,6 +1077,9 @@ impl Translator {
                     if tool_kind(&name) == ToolKind::Subagent {
                         self.agents.insert(id.to_owned());
                     }
+                    if SCHEDULING_TOOLS.contains(&name.as_str()) {
+                        self.scheduling.insert(id.to_owned(), name.clone());
+                    }
                     let input = block.get("input").cloned().unwrap_or(Value::Null);
                     out.push(Out::Event(HarnessEvent::ItemStarted {
                         parent: parent.clone(),
@@ -1077,6 +1152,11 @@ impl Translator {
                 is_error,
                 images: tool_result_images(block.get("content")),
             };
+            if let Some(tool) = self.scheduling.remove(tool_id)
+                && !is_error
+            {
+                out.extend(self.scheduled(&tool, v.get("tool_use_result")));
+            }
             // A subagent launched in the background: this is its receipt,
             // and it works on until Claude says its task ended.
             let works_on = !is_error
@@ -1266,6 +1346,17 @@ impl Translator {
                     .and_then(Value::as_f64);
             }
             return vec![];
+        }
+        if id.is_some() && id == self.name_query.as_deref() {
+            // A CLI too old to answer leaves the first line as the name.
+            self.name_query = None;
+            return v
+                .pointer("/response/response/title")
+                .and_then(Value::as_str)
+                .filter(|title| !title.trim().is_empty())
+                .map(|title| Out::Event(HarnessEvent::Title(title.to_owned())))
+                .into_iter()
+                .collect();
         }
         if let Some((_, before)) = self
             .compact_query
@@ -1491,6 +1582,10 @@ impl Translator {
         }
         self.turn_active = false;
         self.interrupt_requested = false;
+        // Jobs that were to run once and have.
+        let had = !self.jobs.is_empty();
+        self.jobs.retain(|_, at| at.is_none_or(|at| at > now_ms()));
+        out.extend(self.wakes(had));
         let limit = self.limit_hit(now_ms());
         if status == TurnStatus::Failed
             && let Some(limit) = limit
@@ -1871,6 +1966,136 @@ mod tests {
         let events = turn(&mut t, &[reply, failed("")]);
         assert_eq!(replies(&events), 1);
         assert_eq!(error(&events).as_deref(), Some("success"));
+    }
+
+    /// A tool of Claude's ran and answered `result` (its structured form);
+    /// whether Claude then said it will, or won't, wake by itself.
+    fn ran(t: &mut Translator, id: &str, tool: &str, result: Value, is_error: bool) -> Vec<bool> {
+        let call = json!({"type": "assistant", "message": {"id": id,
+            "content": [{"type": "tool_use", "id": id, "name": tool, "input": {}}]}});
+        let answer = json!({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": id, "content": "ok", "is_error": is_error}]},
+            "tool_use_result": result});
+        wakes(&turn_events(t, &[call, answer]))
+    }
+
+    fn turn_events(t: &mut Translator, lines: &[Value]) -> Vec<HarnessEvent> {
+        lines
+            .iter()
+            .flat_map(|v| t.on_line(&v.to_string()))
+            .filter_map(|out| match out {
+                Out::Event(e) => Some(e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wakes(events: &[HarnessEvent]) -> Vec<bool> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                HarnessEvent::Holds(on) => Some(*on),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last moment there is, and one long gone.
+    const NEVER: i64 = i64::MAX;
+    const PAST: i64 = 1;
+    const NONE: [bool; 0] = [];
+
+    #[test]
+    fn jobs_claude_set_itself_keep_it_until_they_are_gone() {
+        let done = json!({"type": "result", "subtype": "success", "is_error": false, "result": ""});
+        let mut t = Translator::new();
+        // One that failed sets nothing.
+        let refused = ran(&mut t, "c0", "CronCreate", json!("Error"), true);
+        assert_eq!(refused, NONE);
+        let hourly =
+            json!({"id": "a", "humanSchedule": "hourly", "recurring": true, "nextFireAt": PAST});
+        assert_eq!(ran(&mut t, "c1", "CronCreate", hourly, false), [true]);
+        // One that repeats stays however often it has run.
+        assert_eq!(
+            wakes(&turn_events(&mut t, std::slice::from_ref(&done))),
+            NONE
+        );
+        let once =
+            json!({"id": "b", "humanSchedule": "once", "recurring": false, "nextFireAt": NEVER});
+        assert_eq!(ran(&mut t, "c2", "CronCreate", once, false), NONE);
+        assert_eq!(
+            ran(&mut t, "d1", "CronDelete", json!({"id": "a"}), false),
+            NONE
+        );
+        assert_eq!(
+            ran(&mut t, "d2", "CronDelete", json!({"id": "b"}), false),
+            [false]
+        );
+        // One that runs once is over at the end of the turn it began.
+        let now =
+            json!({"id": "c", "humanSchedule": "once", "recurring": false, "nextFireAt": PAST});
+        assert_eq!(ran(&mut t, "c3", "CronCreate", now, false), [true]);
+        assert_eq!(wakes(&turn_events(&mut t, &[done])), [false]);
+    }
+
+    #[test]
+    fn a_wakeup_claude_set_itself_keeps_it_until_it_is_stopped() {
+        let mut t = Translator::new();
+        let later = json!({"scheduledFor": NEVER, "clampedDelaySeconds": 600, "wasClamped": false});
+        assert_eq!(
+            ran(&mut t, "w1", "ScheduleWakeup", later.clone(), false),
+            [true]
+        );
+        // The next one takes its place.
+        assert_eq!(ran(&mut t, "w2", "ScheduleWakeup", later, false), NONE);
+        let stop = json!({"scheduledFor": 0, "stopped": true});
+        assert_eq!(ran(&mut t, "w3", "ScheduleWakeup", stop, false), [false]);
+        // A CLI that doesn't say what it set: kept.
+        assert_eq!(
+            ran(&mut t, "w4", "ScheduleWakeup", Value::Null, false),
+            [true]
+        );
+        // One whose time has come is over with the turn it began.
+        let mut t = Translator::new();
+        let now = json!({"scheduledFor": PAST, "clampedDelaySeconds": 60, "wasClamped": false});
+        assert_eq!(ran(&mut t, "w5", "ScheduleWakeup", now, false), [true]);
+        let done = json!({"type": "result", "subtype": "success", "is_error": false, "result": ""});
+        assert_eq!(wakes(&turn_events(&mut t, &[done])), [false]);
+        // Another tool sets nothing.
+        let mut t = Translator::new();
+        assert_eq!(ran(&mut t, "b1", "Bash", json!({"id": "a"}), false), NONE);
+    }
+
+    #[test]
+    fn claude_is_asked_for_a_name_and_its_answer_is_one() {
+        let mut t = Translator::new();
+        assert!(t.ask_name("/compact").is_empty());
+        assert!(t.ask_name("  ").is_empty());
+        let long = format!("fix it{}", "x".repeat(MAX_NAME_CHARS));
+        let asked = t.ask_name(&long);
+        let [Out::Send(request)] = asked.as_slice() else {
+            panic!("{asked:?}");
+        };
+        assert_eq!(request["request"]["subtype"], "generate_session_title");
+        let description = request["request"]["description"].as_str().unwrap();
+        assert_eq!(description.len(), MAX_NAME_CHARS);
+        let answer = |response: Value| {
+            json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": request["request_id"], "response": response}})
+        };
+        let named = answer(json!({"title": "Fix it"}));
+        let events = turn_events(&mut t, std::slice::from_ref(&named));
+        assert!(matches!(&events[..], [HarnessEvent::Title(name)] if name == "Fix it"));
+        // Asked once, answered once.
+        assert!(turn_events(&mut t, &[named]).is_empty());
+        // No name, or a refusal: nothing is said about it.
+        let asked = t.ask_name("fix it");
+        let [Out::Send(request)] = asked.as_slice() else {
+            panic!("{asked:?}");
+        };
+        let refused = json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": request["request_id"], "error": "unknown"}});
+        assert!(turn_events(&mut t, &[refused]).is_empty());
     }
 
     fn limit_of(events: &[HarnessEvent]) -> Option<loft_harness::LimitHit> {

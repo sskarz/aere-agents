@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Project actions: the commands a project names in its
 //! `.agentloft/config.toml` (`[[actions]]`: Dev, Test, Lint…). A thread
 //! shows them as one control in its header and as "Run: …" entries in the
@@ -12,16 +13,17 @@
 //! have); running an action asks once more and runs what the file says
 //! then.
 
+use crate::command_text;
 use crate::press::ClaimsPress as _;
 use crate::store::AppStore;
 use crate::theme::Palette;
 use crate::workspace::WorkspaceView;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, h_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AssetSource as _, Bounds, Context, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    canvas, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AssetSource as _, Bounds, Context, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
+    WeakEntity, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{ErrorBody, ProjectAction, ProjectId, Request, Response, ThreadId, TurnId};
 use std::cell::Cell;
@@ -36,6 +38,8 @@ pub(crate) struct Action {
     pub command: String,
     pub preview_url: Option<String>,
     pub icon: IconName,
+    /// Whether the person allowed this very command in this project.
+    pub allowed: bool,
 }
 
 impl From<ProjectAction> for Action {
@@ -45,6 +49,7 @@ impl From<ProjectAction> for Action {
             name: action.name,
             command: action.command,
             preview_url: action.preview_url,
+            allowed: action.allowed,
         }
     }
 }
@@ -322,7 +327,8 @@ impl WorkspaceView {
 
     /// Run the action called `name` in `thread_id`: its command as the
     /// project's config has it now, not as it was when the button was
-    /// drawn.
+    /// drawn. The person is asked first if they haven't allowed that very
+    /// command in this project.
     pub(crate) fn run_action(
         &mut self,
         thread_id: ThreadId,
@@ -341,6 +347,7 @@ impl WorkspaceView {
             return;
         };
         let fetched = fetch(store, project_id.clone());
+        let project = project_id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let fetched = fetched.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -351,7 +358,14 @@ impl WorkspaceView {
                     action
                 });
                 match found {
-                    Ok(Some(action)) => this.start_action(&thread_id, &action, window, cx),
+                    Ok(Some(action)) if action.allowed => {
+                        this.start_action(&thread_id, &action, window, cx)
+                    }
+                    // Left while the daemon answered: nothing would start.
+                    Ok(Some(_)) if this.store.read(cx).selected.as_ref() != Some(&thread_id) => {}
+                    Ok(Some(action)) => {
+                        confirm_action(cx.weak_entity(), thread_id, project, action, window, cx)
+                    }
                     Ok(None) => this.store.update(cx, |s, cx| {
                         s.fail(
                             format!("“{name}” is no longer in .agentloft/config.toml"),
@@ -360,6 +374,34 @@ impl WorkspaceView {
                     }),
                     Err(err) => this.store.update(cx, |s, cx| s.fail(err.message, cx)),
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// The person allowed `action`'s command: remember it, then run it.
+    fn allow_action(
+        &mut self,
+        thread_id: ThreadId,
+        project_id: ProjectId,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.store.read(cx).client() else {
+            self.store
+                .update(cx, |s, cx| s.fail("Not connected.".to_owned(), cx));
+            return;
+        };
+        let allowed = client.request(Request::AllowCommands {
+            project_id,
+            commands: vec![action.command.clone()],
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let allowed = allowed.await;
+            let _ = this.update_in(cx, |this, window, cx| match allowed {
+                Ok(_) => this.start_action(&thread_id, &action, window, cx),
+                Err(err) => this.store.update(cx, |s, cx| s.fail(err.message, cx)),
             });
         })
         .detach();
@@ -411,6 +453,75 @@ impl WorkspaceView {
     }
 }
 
+/// Show the command of an action that wasn't allowed yet, and run it once
+/// the person says so.
+fn confirm_action(
+    view: WeakEntity<WorkspaceView>,
+    thread_id: ThreadId,
+    project_id: ProjectId,
+    action: Action,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    // Asked already (a second click), or something else is.
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let p = Palette::of(cx);
+        let (view, thread_id, project_id, action) = (
+            view.clone(),
+            thread_id.clone(),
+            project_id.clone(),
+            action.clone(),
+        );
+        let code = |text: &str| {
+            div()
+                .p_2()
+                .rounded(px(6.))
+                .bg(p.hover)
+                .text_xs()
+                .font_family(p.mono.clone())
+                .child(command_text::shown(text))
+        };
+        dialog
+            .centered()
+            .title(format!("Run “{}”?", command_text::line(&action.name, 60)))
+            .child(
+                // The button comes after all there is to read, in what
+                // scrolls: a long command can't be allowed unseen.
+                v_flex()
+                    .id("action-command")
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .gap_2()
+                    .child(code(&action.command))
+                    .children(action.preview_url.as_deref().map(code))
+                    .child(
+                        h_flex().child(
+                            Button::new("action-allow")
+                                .cursor_pointer()
+                                .primary()
+                                .label("Always allow and run")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let (thread_id, project_id, action) =
+                                        (thread_id.clone(), project_id.clone(), action.clone());
+                                    let _ = view.update(cx, |v, cx| {
+                                        v.allow_action(thread_id, project_id, action, window, cx)
+                                    });
+                                }),
+                        ),
+                    ),
+            )
+            // Enter would answer it, and may have been meant for whatever
+            // had the keyboard before.
+            .on_ok(|_, _, _| false)
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,6 +532,7 @@ mod tests {
             command: "true".into(),
             icon: icon.map(str::to_owned),
             preview_url: None,
+            allowed: false,
         }
         .into()
     }

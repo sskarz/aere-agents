@@ -115,10 +115,10 @@ fn cuts_h264_into_pictures() {
     let mut splitter = Splitter::default();
     let mut units = Vec::new();
     for b in &stream {
-        units.extend(splitter.push(std::slice::from_ref(b)));
+        units.extend(splitter.push(std::slice::from_ref(b)).unwrap());
     }
     assert!(!splitter.pending_key());
-    units.extend(splitter.flush());
+    units.extend(splitter.flush().unwrap());
     assert_eq!(
         units,
         vec![
@@ -143,10 +143,10 @@ fn cuts_h264_into_pictures() {
     // In one go: a picture is complete once the next one starts, or the
     // stream pauses.
     let mut splitter = Splitter::default();
-    let units = splitter.push(&stream);
+    let units = splitter.push(&stream).unwrap();
     assert_eq!(units.len(), 2);
     assert_eq!(
-        splitter.flush(),
+        splitter.flush().unwrap(),
         vec![
             Unit::Frame {
                 nals: vec![p1.to_vec(), p1b.to_vec()],
@@ -165,29 +165,63 @@ fn cuts_h264_into_pictures() {
     again.extend_from_slice(&[0, 0, 1]);
     again.extend_from_slice(&pps);
     again.extend_from_slice(&[0, 0, 1, 0x65, 0x88]);
-    let units = splitter.push(&again);
+    let units = splitter.push(&again).unwrap();
     assert!(units.is_empty(), "{units:?}");
-    let units = splitter.flush();
+    let units = splitter.flush().unwrap();
     assert!(matches!(&units[..], [Unit::Frame { key: true, .. }]));
     assert!(!splitter.take_broken());
 
     // A picture in two parts with a pause between: given out at the pause,
     // then found broken when the rest comes.
-    splitter.push(&[0, 0, 0, 1, 0x41, 0x9a, 0x10]);
-    assert_eq!(splitter.flush().len(), 1);
-    splitter.push(&[0x22, 0x33]);
+    splitter.push(&[0, 0, 0, 1, 0x41, 0x9a, 0x10]).unwrap();
+    assert_eq!(splitter.flush().unwrap().len(), 1);
+    splitter.push(&[0x22, 0x33]).unwrap();
     assert!(splitter.take_broken());
     assert!(!splitter.take_broken());
     // The next picture after a pause is not.
-    splitter.push(&[0, 0, 1, 0x41, 0x9a]);
-    splitter.flush();
-    splitter.push(&[0]);
-    splitter.push(&[0, 0, 1, 0x41, 0x9a]);
+    splitter.push(&[0, 0, 1, 0x41, 0x9a]).unwrap();
+    splitter.flush().unwrap();
+    splitter.push(&[0]).unwrap();
+    splitter.push(&[0, 0, 1, 0x41, 0x9a]).unwrap();
     assert!(!splitter.take_broken());
     assert_eq!(h264::continues_unit(&[0, 0]), None);
     assert_eq!(h264::continues_unit(&[0, 0, 1, 0x41]), Some(false));
     assert_eq!(h264::continues_unit(&[0, 1, 0x41]), Some(true));
     assert_eq!(h264::continues_unit(&[0x41]), Some(true));
+}
+
+#[test]
+fn a_picture_without_an_end_is_refused() {
+    // One slice that never ends, and slices that never end the picture.
+    let slice = [&[0, 0, 1, 0x41, 0x40][..], &[7; 60_000]].concat();
+    for more in [&slice[5..], &slice, &slice[..6]] {
+        let mut splitter = Splitter::default();
+        splitter.push(&[0, 0, 1, 0x41, 0x9a]).unwrap();
+        let pushes = (0..200_000).take_while(|_| splitter.push(more).is_ok());
+        assert!(pushes.count() < 2000);
+    }
+    // Parameters that are too long, and that change all the time.
+    let long = [&[0, 0, 1, 0x67][..], &[7; 65 << 10], &[0, 0, 1]].concat();
+    assert!(Splitter::default().push(&long).is_err());
+    let mut many = vec![0, 0, 1, 0x67, 7];
+    for i in 0..100 {
+        many.extend([0, 0, 1, 0x68, 1 + i % 2]);
+    }
+    assert!(Splitter::default().push(&many).is_err());
+    assert!(Splitter::default().push(&many[..30]).is_ok());
+}
+
+#[test]
+fn a_phone_that_exaggerates_is_not_believed() {
+    let about = adb::parse_about(&format!(
+        "model={}\nPhysical size: 4294967295x4294967295\n",
+        "é".repeat(100_000)
+    ));
+    assert_eq!(about.name, "é".repeat(100));
+    assert_eq!((about.width, about.height), (0, 0));
+    let mut raw = vec![0xff; 8];
+    raw.extend([1, 0, 0, 0]);
+    assert!(stream::raw_picture(&raw).is_err());
 }
 
 #[test]

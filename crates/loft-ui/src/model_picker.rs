@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The model picker: one popover for the agent, its model and how hard it
 //! thinks. Search on top with the agents as tabs, the models on the left,
 //! a reasoning-effort ladder for the highlighted model on the right.
@@ -81,6 +82,10 @@ impl ModelPicker {
             scroll: ScrollHandle::new(),
             _subs: subs,
         }
+    }
+
+    pub fn thread_id(&self) -> &ThreadId {
+        &self.thread_id
     }
 
     pub fn search_focus(&self, cx: &App) -> FocusHandle {
@@ -292,7 +297,7 @@ impl ModelPicker {
             let locked = snap.running && !active;
             let waiting_bg = snap.waiting_bg;
             let handoff_tip = !active && !locked && snap.started;
-            let tip_name = name.clone();
+            let tip = crate::picks_up::reads(id, name);
             let click_id = id.clone();
             row = row.child(
                 h_flex()
@@ -316,10 +321,8 @@ impl ModelPicker {
                     })
                     .when(handoff_tip, |d| {
                         d.tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(format!(
-                                "Switch to {tip_name} (hands off conversation context)"
-                            ))
-                            .build(window, cx)
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                .build(window, cx)
                         })
                     })
                     .when(locked, |d| {
@@ -788,6 +791,19 @@ impl Render for ModelPicker {
                     )
                     .child(self.render_agents(&snap, &p, cx)),
             )
+            .when(
+                snap.started && !snap.running && snap.agents.len() > 1,
+                |d| {
+                    d.child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child("The agent you pick reads this chat"),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex()
@@ -823,6 +839,8 @@ pub fn can_steer(harness: &HarnessId) -> bool {
             | HarnessId::CODEX
             | HarnessId::ANTIGRAVITY
             | HarnessId::KIRO
+            | HarnessId::OPENCODE
+            | HarnessId::COPILOT
             | HarnessId::FAKE
     )
 }

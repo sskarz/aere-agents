@@ -29,6 +29,62 @@ pub(crate) fn waits(model: &ThreadModel) -> Option<&HarnessId> {
     (last != &model.thread.harness).then_some(last)
 }
 
+/// Another agent is picked for a running chat, in a list where its model and
+/// mode are picked too. It goes on once the list is closed and all of that is
+/// set.
+#[derive(Debug, Default)]
+pub(crate) struct Choosing {
+    to: Option<HarnessId>,
+    open_requests: usize,
+    closed: bool,
+}
+
+impl Choosing {
+    pub(crate) fn pick(&mut self, to: HarnessId) {
+        self.to = Some(to);
+        self.closed = false;
+    }
+
+    pub(crate) fn asked(&mut self) {
+        self.open_requests += 1;
+    }
+
+    pub(crate) fn answered(&mut self) {
+        self.open_requests = self.open_requests.saturating_sub(1);
+    }
+
+    pub(crate) fn closed(&mut self) {
+        self.closed = true;
+    }
+
+    pub(crate) fn goes_on(&self) -> Option<HarnessId> {
+        (self.closed && self.open_requests == 0)
+            .then(|| self.to.clone())
+            .flatten()
+    }
+}
+
+/// Who makes an agent, for the person who lets it read a chat.
+fn maker(agent: &str) -> Option<&'static str> {
+    Some(match agent {
+        HarnessId::CLAUDE => "Anthropic",
+        HarnessId::CODEX => "OpenAI",
+        HarnessId::ANTIGRAVITY => "Google",
+        HarnessId::KIRO => "Amazon",
+        HarnessId::COPILOT => "GitHub",
+        HarnessId::OPENCODE => "your provider",
+        _ => return None,
+    })
+}
+
+/// What picking `agent` (called `name`) means for the chat.
+pub(crate) fn reads(agent: &str, name: &str) -> String {
+    match maker(agent) {
+        Some(maker) => format!("{name} reads this chat · {maker}"),
+        None => format!("{name} reads this chat"),
+    }
+}
+
 /// The start of a turn without what the engine said in the person's place, to
 /// have the new agent go on by itself.
 pub(crate) fn said(items: &[Item], lead: &[usize]) -> Vec<usize> {
@@ -56,7 +112,7 @@ pub(crate) fn went_on(model: &ThreadModel, turn_ix: usize) -> bool {
                 matches!(
                     i.body,
                     ItemBody::Handoff {
-                        carries_on: true,
+                        after_limit: true,
                         ..
                     }
                 )
@@ -344,7 +400,7 @@ mod tests {
         .expect("an item")
     }
 
-    fn handoff(carries_on: bool) -> Item {
+    fn handoff(carries_on: bool, after_limit: bool) -> Item {
         item(ItemBody::Handoff {
             from_harness: HarnessId::claude(),
             from_model: None,
@@ -358,19 +414,47 @@ mod tests {
             told: None,
             ran_low: false,
             carries_on,
+            after_limit,
         })
     }
 
     #[test]
+    fn a_picked_agent_goes_on_once_all_is_set() {
+        let mut c = Choosing::default();
+        c.pick(HarnessId(CODEX.into()));
+        c.asked();
+        // Its model, and the list closes with that.
+        c.asked();
+        c.closed();
+        assert_eq!(c.goes_on(), None);
+        c.answered();
+        assert_eq!(c.goes_on(), None);
+        c.answered();
+        assert_eq!(c.goes_on(), Some(HarnessId(CODEX.into())));
+        // The list is open again: nobody goes on yet.
+        c.pick(HarnessId::claude());
+        assert_eq!(c.goes_on(), None);
+        c.closed();
+        assert_eq!(c.goes_on(), Some(HarnessId::claude()));
+    }
+
+    #[test]
+    fn the_list_says_who_reads_the_chat_and_who_makes_it() {
+        assert_eq!(reads(CODEX, "Codex"), "Codex reads this chat · OpenAI");
+        assert_eq!(reads("my-own", "Mine"), "Mine reads this chat");
+    }
+
+    #[test]
     fn a_turn_another_agent_went_on_with_has_not_failed() {
-        for carries_on in [true, false] {
+        // After a mistake or a stop, the chat still says so.
+        for after_limit in [true, false] {
             let mut model = chat(CODEX, &[CLAUDE, CODEX], json!({}));
             assert!(!went_on(&model, 0));
-            for (turn, item) in [(0, message("one")), (1, handoff(carries_on))] {
+            for (turn, item) in [(0, message("one")), (1, handoff(true, after_limit))] {
                 let turn_id = Some(model.turns[turn].id.clone());
                 model.items.push(Item { turn_id, ..item });
             }
-            assert_eq!(went_on(&model, 0), carries_on);
+            assert_eq!(went_on(&model, 0), after_limit);
             assert!(!went_on(&model, 1));
         }
     }
@@ -403,10 +487,10 @@ mod tests {
 
     #[test]
     fn what_the_engine_said_for_the_person_is_not_shown_as_theirs() {
-        let by_itself = [handoff(true), message("go on"), message("and hurry")];
+        let by_itself = [handoff(true, true), message("go on"), message("and hurry")];
         assert_eq!(said(&by_itself, &[0, 1, 2]), [0, 2]);
         // With the person's own next message, it is theirs.
-        let by_hand = [handoff(false), message("now the third")];
+        let by_hand = [handoff(false, false), message("now the third")];
         assert_eq!(said(&by_hand, &[0, 1]), [0, 1]);
         assert_eq!(said(&by_hand, &[1]), [1]);
     }

@@ -13,6 +13,7 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 - The key is the first message, alone, with 10 seconds to arrive and 1 KB at most. A wrong one gets the same answer as none.
 - What the caller says about itself after that (`from`, a thread's id, the kind of client) gives it nothing: who it is comes from the key.
 - When a session ends, its key opens nothing any more, and the connections made with it are closed.
+- All connections with one key together: 64 open, 64 requests running, 32 MB of messages being sent or read, and 64 MB of answers that weren't read yet (and 16 KB more for each connection, for short ones). Past that an answer says only that there was no room for it. Whoever takes nothing for 30 seconds is hung up on, the app too: it connects again.
 - Another computer over SSH signs in to this one as the person. `agentloftd bridge` reads the app's key there; it never travels.
 
 ## What each may do
@@ -34,8 +35,8 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - It gives nothing more than it has: a thread it starts, an automation it saves and the thread that one goes on in get no more than its own mode. Should the person give that thread more later, an automation an agent saved last starts a new one.
 - For a thread it starts in a new worktree, the project's setup command is asked about each time, below full access.
 - At most eight threads it started run at once, those it writes to again among them.
-- A phone of the person's plugged in to this computer is asked about, below full access. A yes holds for the session.
-- What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most. One runs until its answer is read; a program that leaves one unread for 30 seconds is cut off.
+- A phone of the person's plugged in to this computer is asked about before it is used, and any device, a simulator too, before an app is installed or removed there or its permissions change (what it taps on a simulator isn't asked about); below full access. A yes holds as one to a site does, for that device.
+- What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most. They have 64 connections at most, and 64 MB of answers waiting to be read. A program that takes nothing of its answers for 30 seconds is cut off.
 - A web site is asked about before its browser uses it, below full access. A yes holds until the turn ends or until the engine stops, as the person chooses, for that thread only (ADR-0017 §11).
 - The browser it drives doesn't reach the engine's own web page at its port or names, unless a proxy set for the whole computer takes it there; it would still have to pair. When web access is turned on or changed, that browser starts again and its tabs close.
 - Each project has a browser of its own, so its agents don't have the sign-ins the person made in another project's. All chats without a project share one.
@@ -71,7 +72,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - An agent's program holds its key and can hand it on, or print it. Whoever has it is that agent until the session ends, another agent included.
 - What was asked for while the session ran may still finish after it: a script in the browser (on sites the person allows that thread, also later), a thread it started.
 - The person's account on this computer, and its administrator, can look into the engine's memory.
-- How many connections an agent's programs hold open isn't limited, only what runs on them.
+- Programs that show no key, or a wrong one, may hold connections open for ten seconds each. How many isn't limited.
 - Simulators and phones belong to the computer, a browser's sign-ins to its project, not to a thread. An agent that uses them sees what another left there. A simulator or a phone may also reach what this computer serves, the engine's web page among it when that is turned on; it still has to pair there.
 
 ## A new request
@@ -192,6 +193,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |
 | `run_verify` | no | terminal | |
+| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions |
 | `terminal_open` | no | terminal | |
 | `terminal_input` | no | terminal | |
 | `terminal_resize` | no | terminal | |
@@ -223,13 +225,13 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `view_theme` | no | yes | |
 | `view_state` | no | no | |
 | `view_keep` | no | no | |
-| `device_list` | yes | browser | Devices are the computer's, not a thread's. An agent: the person's phones once asked, here and below |
+| `device_list` | yes | browser | Devices are the computer's, not a thread's. An agent: it sees which there are; the person's phones, below, once asked |
 | `device_boot` | own | browser | |
 | `device_shutdown` | yes | browser | |
 | `device_input` | own | browser | |
 | `device_capture` | own | browser | |
-| `device_app` | own | browser | Elsewhere: installs nothing |
-| `device_set` | yes | browser | |
+| `device_app` | own | browser | An agent: installing and removing once asked. Elsewhere: installs nothing |
+| `device_set` | yes | browser | An agent: an app's permissions once asked |
 | `device_settings` | yes | browser | |
 
 ### Web access and dictation

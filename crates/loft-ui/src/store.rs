@@ -420,6 +420,49 @@ mod steer_tests {
     }
 
     #[test]
+    fn threads_set_aside_by_another_window_stay_so() {
+        let ids: Vec<ThreadId> = (0..300).map(|n| ThreadId(format!("{n:03}"))).collect();
+        let there = vec![ids[2].clone(), ids[0].clone()];
+        let here = HashSet::from([ids[1].clone(), ids[2].clone()]);
+        // Not known in this window is no reason to drop one.
+        assert_eq!(still_aside(there.clone(), &here, |_| false), ids[..3]);
+        assert_eq!(still_aside(there, &here, |id| *id == ids[2]), ids[..2]);
+        assert_eq!(still_aside(ids.clone(), &here, |_| false), ids[100..]);
+    }
+
+    #[test]
+    fn a_browser_tab_goes_along_unless_it_is_empty() {
+        let page = |url: &str| -> loft_protocol::PageInfo {
+            serde_json::from_value(serde_json::json!({
+                "id": "p1", "thread_id": "old", "url": url, "title": "", "loading": false,
+                "can_go_back": false, "can_go_forward": false,
+                "width": 800, "height": 600, "scale": 2.0,
+            }))
+            .expect("a page")
+        };
+        let to = ThreadId("new".into());
+        for empty in ["", "about:blank", "chrome-error://chromewebdata/"] {
+            assert!(same_page(&page(empty), &to).is_none());
+        }
+        let Some(Request::PageOpen {
+            thread_id,
+            url,
+            width: 800,
+            height: 600,
+            tab: None,
+            new_tab: true,
+            ..
+        }) = same_page(&page("http://shop.example/a"), &to)
+        else {
+            panic!("opens as a tab of its own");
+        };
+        assert_eq!(
+            (thread_id, url.as_deref()),
+            (to, Some("http://shop.example/a"))
+        );
+    }
+
+    #[test]
     fn a_folder_gives_an_agent_no_more_than_the_chat_showed() {
         let with = |mode| blank(HarnessId::claude(), mode);
         let none = Picked::default();
@@ -806,6 +849,38 @@ fn is_blank(t: &Thread, set_aside: &HashSet<ThreadId>) -> bool {
         && !set_aside.contains(&t.id)
 }
 
+/// The threads set aside that are written down: those there and those of this
+/// window, the newest ones, without what is known to have begun since.
+fn still_aside(
+    mut all: Vec<ThreadId>,
+    here: &HashSet<ThreadId>,
+    begun: impl Fn(&ThreadId) -> bool,
+) -> Vec<ThreadId> {
+    const KEPT: usize = 200;
+    all.extend(here.iter().cloned());
+    all.retain(|id| !begun(id));
+    // Their ids are in the order they were made.
+    all.sort();
+    all.dedup();
+    all.split_off(all.len().saturating_sub(KEPT))
+}
+
+/// What opens a browser tab of another thread in `to`; nothing for one that
+/// is empty or shows that its page couldn't be loaded.
+fn same_page(page: &loft_protocol::PageInfo, to: &ThreadId) -> Option<Request> {
+    let empty =
+        ["", "about:blank"].contains(&page.url.as_str()) || page.url.starts_with("chrome-error:");
+    (!empty).then(|| Request::PageOpen {
+        thread_id: to.clone(),
+        url: Some(page.url.clone()),
+        width: page.width,
+        height: page.height,
+        scale: page.scale,
+        tab: None,
+        new_tab: true,
+    })
+}
+
 /// How much a mode lets an agent do without asking, in order. Unset is
 /// asking.
 fn freedom(mode: Option<PermissionMode>) -> u8 {
@@ -821,6 +896,8 @@ fn freedom(mode: Option<PermissionMode>) -> u8 {
 pub struct AppStore {
     /// What was picked under the box of a chat with no message yet.
     pub picked: HashMap<ThreadId, Picked>,
+    /// Running chats that another agent was picked for, until it goes on.
+    choosing: HashMap<ThreadId, crate::picks_up::Choosing>,
     /// A chat was given another folder: what is typed in the first goes to
     /// the second, which took its place.
     pub moved: Option<(ThreadId, ThreadId)>,
@@ -1014,6 +1091,7 @@ impl AppStore {
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
             picked: HashMap::new(),
+            choosing: HashMap::new(),
             moved: None,
             set_aside: set_aside.into_iter().collect(),
             automations_open: false,
@@ -1368,6 +1446,7 @@ impl AppStore {
             (HarnessId::OPENCODE, &config.harness.opencode),
             (HarnessId::ANTIGRAVITY, &config.harness.antigravity),
             (HarnessId::KIRO, &config.harness.kiro),
+            (HarnessId::COPILOT, &config.harness.copilot),
         ] {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
@@ -1390,6 +1469,7 @@ impl AppStore {
             (HarnessId::OPENCODE, "OpenCode"),
             (HarnessId::ANTIGRAVITY, "Antigravity"),
             (HarnessId::KIRO, "Kiro"),
+            (HarnessId::COPILOT, "GitHub Copilot"),
         ] {
             if self
                 .harness_status
@@ -1439,6 +1519,7 @@ impl AppStore {
             HarnessId::OPENCODE,
             HarnessId::ANTIGRAVITY,
             HarnessId::KIRO,
+            HarnessId::COPILOT,
         ]
         .into_iter()
         .map(|h| HarnessId(h.into()))
@@ -2154,6 +2235,12 @@ impl AppStore {
         // Somewhere else than where it was going: it stays where it is.
         if let Some((_, to)) = self.moved.take_if(|(_, to)| *to != id) {
             self.set_aside.insert(to);
+            self.save_sidebar();
+        }
+        // A list of agents that was left open is done with too.
+        let others = self.choosing.keys().filter(|k| **k != id).cloned();
+        for other in others.collect::<Vec<_>>() {
+            self.agent_chosen(other, cx);
         }
         self.automations_open = false;
         self.inbox_open = false;
@@ -2298,10 +2385,11 @@ impl AppStore {
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
-        let set_aside: Vec<&str> = (self.set_aside.iter())
-            .filter(|id| self.is_unstarted(id))
-            .map(|id| id.as_str())
-            .collect();
+        // Other windows write the same file.
+        let there = load_list::<ThreadId>(&self.paths, "set_aside");
+        let set_aside = still_aside(there, &self.set_aside, |id| {
+            self.workspace.thread(id).is_some_and(|t| t.is_started())
+        });
         let inbox_read: HashMap<&str, i64> = self
             .inbox_read
             .iter()
@@ -2738,6 +2826,7 @@ impl AppStore {
             .map(|p| p.id.clone())
             .collect();
         let from = from.filter(|from| self.is_unstarted(from));
+        self.hear_of_set_aside();
         let blank = self
             .workspace
             .threads
@@ -2784,6 +2873,7 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let from = from.filter(|from| self.is_unstarted(from));
+        self.hear_of_set_aside();
         let blank = self
             .workspace
             .threads
@@ -2821,6 +2911,12 @@ impl AppStore {
         );
     }
 
+    /// Another window may have set some aside meanwhile.
+    fn hear_of_set_aside(&mut self) {
+        let there = load_list::<ThreadId>(&self.paths, "set_aside");
+        self.set_aside.extend(there);
+    }
+
     fn is_unstarted(&self, id: &ThreadId) -> bool {
         self.workspace.thread(id).is_some_and(|t| !t.is_started())
     }
@@ -2837,6 +2933,7 @@ impl AppStore {
         };
         let revision = self.selection_revision;
         self.set_aside.insert(to.id.clone());
+        self.save_sidebar();
         self.one_by_one(steps.into_iter(), cx, move |store, cx| {
             if store.selection_revision != revision || !store.is_unstarted(&from) {
                 return;
@@ -2849,7 +2946,14 @@ impl AppStore {
     }
 
     /// What was begun in `from` is in `to` now.
-    pub fn moved_over(&mut self, from: ThreadId, to: &ThreadId, cx: &mut Context<Self>) {
+    /// `shown`: the browser tab it showed.
+    pub fn moved_over(
+        &mut self,
+        from: ThreadId,
+        to: &ThreadId,
+        shown: Option<loft_protocol::PageId>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(picked) = self.picked.remove(&from) {
             self.picked.insert(to.clone(), picked);
         }
@@ -2857,8 +2961,66 @@ impl AppStore {
         if thread.is_some_and(|t| t.draft_text().is_some()) {
             self.set_draft(from.clone(), String::new(), cx);
         }
-        self.set_aside.insert(from);
+        self.set_aside.insert(from.clone());
         self.save_sidebar();
+        self.move_pages(from, to.clone(), shown, cx);
+    }
+
+    /// The browser tabs of `from` open in `to` and close where they were:
+    /// each project has a browser of its own, which runs while it has a tab.
+    /// They load anew there, signed in to what that project is.
+    fn move_pages(
+        &mut self,
+        from: ThreadId,
+        to: ThreadId,
+        shown: Option<loft_protocol::PageId>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pages_allowed() {
+            return;
+        }
+        let list = Request::PageList {
+            thread_id: from.clone(),
+        };
+        self.request_result(list, cx, move |store, answer, cx| {
+            let Ok(Response::Pages { mut pages }) = answer else {
+                return;
+            };
+            // A message was on its way there: its agent may be using them.
+            if store.is_unstarted(&from) {
+                // The last one opened is the one an agent is asked about.
+                pages.sort_by_key(|p| Some(&p.id) == shown.as_ref());
+                store.next_page(pages.into_iter(), to, cx);
+            }
+        });
+    }
+
+    fn next_page(
+        &mut self,
+        mut pages: std::vec::IntoIter<loft_protocol::PageInfo>,
+        to: ThreadId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = pages.next() else {
+            return;
+        };
+        let close = Request::PageClose {
+            id: page.id.clone(),
+        };
+        let Some(open) = same_page(&page, &to) else {
+            // On its way to an address that isn't known yet: it stays.
+            if !page.loading {
+                self.request_result(close, cx, |_, _, _| {});
+            }
+            return self.next_page(pages, to, cx);
+        };
+        self.request_result(open, cx, move |store, opened, cx| {
+            // One that can't open there stays.
+            if opened.is_ok() {
+                store.request_result(close, cx, |_, _, _| {});
+            }
+            store.next_page(pages, to, cx);
+        });
     }
 
     /// Each once the one before is done; `then`, if none failed.
@@ -2901,22 +3063,60 @@ impl AppStore {
             .is_some_and(|m| !m.turns.is_empty());
         if !started {
             self.default_harness = harness.clone();
+        } else {
+            self.choosing
+                .entry(thread_id.clone())
+                .or_default()
+                .pick(harness.clone());
         }
         let picked = self.picked.get(&thread_id).and_then(|p| p.harness.as_ref());
         let now = picked.or_else(|| self.workspace.thread(&thread_id).map(|t| &t.harness));
         if now != Some(&harness) {
             self.pick(&thread_id, |p| p.switch_agent(harness.clone()));
         }
-        self.request(
-            Request::SetThreadHarness {
-                thread_id,
-                harness,
-                model: None,
-                effort: None,
-            },
-            cx,
-            |_, _, _| {},
-        );
+        let set = Request::SetThreadHarness {
+            thread_id: thread_id.clone(),
+            harness,
+            model: None,
+            effort: None,
+        };
+        self.choose(thread_id, set, cx);
+    }
+
+    /// Set something of the agent that is being picked for a thread.
+    fn choose(&mut self, thread_id: ThreadId, set: Request, cx: &mut Context<Self>) {
+        let Some(choosing) = self.choosing.get_mut(&thread_id) else {
+            return self.request(set, cx, |_, _, _| {});
+        };
+        choosing.asked();
+        self.request_result(set, cx, move |store, set, cx| {
+            if let Err(err) = set {
+                store.choosing.remove(&thread_id);
+                return store.fail(err.message, cx);
+            }
+            if let Some(choosing) = store.choosing.get_mut(&thread_id) {
+                choosing.answered();
+            }
+            store.goes_on(thread_id, cx);
+        });
+    }
+
+    /// The list of agents was closed: whoever was picked in it goes on, if the
+    /// one before was cut off.
+    pub fn agent_chosen(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if let Some(choosing) = self.choosing.get_mut(&thread_id) {
+            choosing.closed();
+            self.goes_on(thread_id, cx);
+        }
+    }
+
+    /// With the model and the mode picked for it, not before.
+    fn goes_on(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        let to = (self.choosing.get(&thread_id)).and_then(crate::picks_up::Choosing::goes_on);
+        if to.is_some() {
+            self.choosing.remove(&thread_id);
+            self.hand_off(thread_id, to, cx);
+        }
     }
 
     /// Like [`Self::request`], but the callback also gets errors.
@@ -3466,21 +3666,21 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.mode = Some(mode));
-        self.request(
-            Request::SetPermissionMode { thread_id, mode },
-            cx,
-            |_, _, _| {},
-        );
+        let set = Request::SetPermissionMode {
+            thread_id: thread_id.clone(),
+            mode,
+        };
+        self.choose(thread_id, set, cx);
     }
 
     /// Compact idle threads before a message (`threads.compact_when_idle`,
     /// for every thread); the daemon reads it at the next message.
     pub fn set_compact_when_idle(&mut self, on: bool, cx: &mut Context<Self>) {
-        // On is the default.
+        // Off is the default.
         let value = if on {
-            loft_config::SettingValue::Unset
+            loft_config::SettingValue::Bool(true)
         } else {
-            loft_config::SettingValue::Bool(false)
+            loft_config::SettingValue::Unset
         };
         if let Err(err) =
             crate::host::write_setting(&self.paths, &["threads", "compact_when_idle"], value)
@@ -3500,7 +3700,11 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.model = Some(model.clone()));
-        self.request(Request::SetModel { thread_id, model }, cx, |_, _, _| {});
+        let set = Request::SetModel {
+            thread_id: thread_id.clone(),
+            model,
+        };
+        self.choose(thread_id, set, cx);
     }
 
     pub fn set_effort(
@@ -3510,7 +3714,11 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.effort = Some(effort.clone()));
-        self.request(Request::SetEffort { thread_id, effort }, cx, |_, _, _| {});
+        let set = Request::SetEffort {
+            thread_id: thread_id.clone(),
+            effort,
+        };
+        self.choose(thread_id, set, cx);
     }
 
     /// Save a thread's unsent composer text (empty clears it).

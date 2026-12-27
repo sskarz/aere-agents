@@ -27,7 +27,7 @@ pub enum Out {
     QueryReply(Result<Value, String>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Initialize,
     NewSession,
@@ -40,6 +40,8 @@ enum Pending {
     ContextQuery,
     /// Kiro's `_session/steer` extension RPC.
     Steer,
+    /// ACP's `_session/steering` with this message (`Translator::steering`).
+    Steering(String, Vec<(String, String)>),
     /// A model switch can replace the advertised effort options.
     SetModel,
     Setting,
@@ -254,6 +256,9 @@ pub struct Translator {
     resume_session: bool,
     pub(crate) is_antigravity: bool,
     pub(crate) is_kiro: bool,
+    /// The agent takes a message into a running turn by
+    /// `_session/steering` (`_meta.steering.supported`).
+    steering: bool,
     agent_version: Option<String>,
     pub(crate) auth_hint: Option<String>,
     /// The session could not be opened; every turn fails with this.
@@ -299,13 +304,19 @@ pub struct Translator {
     /// Tool call ids in arrival order, for flushing at turn end.
     tool_order: Vec<String>,
     approvals: Asked<OpenRequest>,
+    /// Messages for the running turn the agent didn't take into it: they
+    /// are its next prompt.
+    unsteered: Vec<(String, Vec<(String, String)>)>,
+    /// Calls that were still running as their turn completed (a server left
+    /// running, say): they'd end with the agent's process.
+    left_running: HashSet<String>,
 
     // -- Antigravity background work & autonomous wakeups --
     /// Non-daemon tool calls still `in_progress` after `end_turn`.
     background_tools: HashMap<String, ToolState>,
     /// Arrival order of `background_tools`.
     background_order: Vec<String>,
-    /// Daemon/cancelled tool ids already closed whose late update is ignored.
+    /// Cancelled tool ids already closed whose late update is ignored.
     retired_tools: HashSet<String>,
     /// Subagents launched in the current turn (`agy < 1.5.16` returns
     /// `end_turn` before they reply).
@@ -482,12 +493,7 @@ impl Translator {
             ));
             Vec::new()
         };
-        let mut prompt = vec![json!({ "type": "text", "text": text })];
-        prompt.extend(
-            images
-                .iter()
-                .map(|(mime, data)| json!({ "type": "image", "mimeType": mime, "data": data })),
-        );
+        let prompt = prompt_blocks(text, &images);
         if self.active_prompt.is_none() {
             self.cost_at_start = self.cost_now;
         }
@@ -708,6 +714,9 @@ impl Translator {
                 out.push(Out::Send(request));
                 return out;
             }
+            if !self.is_antigravity {
+                return self.steering(text, images, &session);
+            }
             self.autonomous_turn = false;
             self.autonomous_spoke = false;
             self.autonomous_settle = false;
@@ -722,6 +731,48 @@ impl Translator {
         }
         // The reply can arrive as the client sends the steering message.
         self.start_turn_with(text, images)
+    }
+
+    /// A message for the running turn, by `_session/steering`. An agent
+    /// without it gets the message as its next prompt.
+    fn steering(&mut self, text: &str, images: Vec<(String, String)>, session: &str) -> Vec<Out> {
+        if !self.steering || self.interrupted {
+            return self.not_steered(text.to_owned(), images);
+        }
+        let prompt = prompt_blocks(text, if self.images_ok { &images } else { &[] });
+        vec![Out::Send(self.request(
+            Pending::Steering(text.to_owned(), images),
+            "_session/steering",
+            json!({
+                "sessionId": session,
+                "prompt": prompt,
+                // Asked, not started, if no turn runs any more.
+                "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+            }),
+        ))]
+    }
+
+    /// The agent didn't take a message into its turn: it is the next prompt,
+    /// now if that turn is over.
+    fn not_steered(&mut self, text: String, images: Vec<(String, String)>) -> Vec<Out> {
+        self.unsteered.push((text, images));
+        if self.active_prompt.is_some() {
+            return vec![];
+        }
+        self.send_unsteered()
+    }
+
+    fn send_unsteered(&mut self) -> Vec<Out> {
+        let mut waiting = std::mem::take(&mut self.unsteered).into_iter();
+        let Some((mut text, mut images)) = waiting.next() else {
+            return vec![];
+        };
+        for (more, pictures) in waiting {
+            text.push_str("\n\n");
+            text.push_str(&more);
+            images.extend(pictures);
+        }
+        self.start_turn_with(&text, images)
     }
 
     pub fn interrupt(&mut self) -> Vec<Out> {
@@ -740,17 +791,24 @@ impl Translator {
                 out.extend(self.end_turn(TurnStatus::Interrupted, None));
                 return out;
             }
-            // Not sent yet (session still opening): drop it.
-            if self.queued.pop_front().is_some() {
-                let mut out = self.cancel_approvals();
-                out.push(Out::Event(HarnessEvent::TurnCompleted {
-                    status: TurnStatus::Interrupted,
-                    usage: None,
-                    error: None,
-                }));
-                return out;
+            // Not sent yet (session still opening): drop it, and what waits
+            // behind it.
+            let mut dropped = std::mem::take(&mut self.queued).into_iter();
+            if dropped.next().is_none() {
+                return vec![];
             }
-            return vec![];
+            let mut out = self.cancel_approvals();
+            out.push(Out::Event(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                usage: None,
+                error: None,
+            }));
+            out.extend(
+                dropped.map(|(text, _)| {
+                    Self::notice(NoticeLevel::Warning, format!("Not sent: {text}"))
+                }),
+            );
+            return out;
         }
         let Some(session) = self.session_id.clone() else {
             return vec![];
@@ -1038,6 +1096,10 @@ impl Translator {
                 self.resume_session = caps
                     .pointer("/sessionCapabilities/resume")
                     .is_some_and(|v| !v.is_null());
+                self.steering = result
+                    .pointer("/_meta/steering/supported")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if self.auth_hint.is_none() {
                     self.auth_hint = result
                         .pointer("/authMethods/0/description")
@@ -1064,7 +1126,12 @@ impl Translator {
                     resume = self.resume_session,
                     "ACP agent initialized"
                 );
-                self.open_session()
+                let mut out = Vec::new();
+                if !self.load_session && !self.resume_session {
+                    out.push(Out::Event(HarnessEvent::CannotResume));
+                }
+                out.extend(self.open_session());
+                out
             }
             Pending::NewSession | Pending::LoadSession | Pending::ResumeSession => {
                 self.replaying = false;
@@ -1108,6 +1175,12 @@ impl Translator {
                     return vec![Out::QueryReply(Ok(info))];
                 }
                 vec![]
+            }
+            Pending::Steering(text, images) => {
+                match result.get("outcome").and_then(Value::as_str) {
+                    Some("injected") => vec![],
+                    _ => self.not_steered(text, images),
+                }
             }
             Pending::Steer => {
                 if result.get("queued").and_then(Value::as_bool) == Some(false) {
@@ -1194,6 +1267,7 @@ impl Translator {
                 }
                 vec![]
             }
+            Pending::Steering(text, images) => self.not_steered(text, images),
             Pending::Steer => vec![Self::notice(
                 NoticeLevel::Warning,
                 format!("{} couldn't steer the turn: {msg}", self.agent),
@@ -1352,6 +1426,7 @@ impl Translator {
             (None, None) => None,
         };
         let mut out = self.close_stream();
+        let held = !self.left_running.is_empty();
         // Tool calls the agent never ran (still pending) or never finished.
         let item_status = match status {
             TurnStatus::Completed | TurnStatus::Running => ItemStatus::Completed,
@@ -1365,16 +1440,17 @@ impl Translator {
             if tool.done {
                 continue;
             }
-            if self.is_antigravity
-                && status == TurnStatus::Completed
+            if status == TurnStatus::Completed
                 && tool.started
                 && tool.status.as_deref() == Some("in_progress")
             {
-                if is_daemon_tool(&tool) {
+                if !self.is_antigravity || is_daemon_tool(&tool) {
                     // Long-running daemons (dev servers, watchers) aren't
                     // blocking work; close the item and remember its id so a
                     // late exit update doesn't create a duplicate row.
-                    self.retired_tools.insert(id.clone());
+                    if self.left_running.len() < MAX_LEFT_RUNNING {
+                        self.left_running.insert(id.clone());
+                    }
                 } else {
                     if !self.background_tools.contains_key(&id) {
                         self.background_order.push(id.clone());
@@ -1423,12 +1499,15 @@ impl Translator {
         // Whoever still waits (a subagent in the background) hears no.
         out.extend(self.cancel_approvals());
         out.extend(self.sync_background_tasks());
+        if !held && !self.left_running.is_empty() {
+            out.push(Out::Event(HarnessEvent::Holds(true)));
+        }
         self.active_prompt = None;
         self.autonomous_turn = false;
         self.autonomous_spoke = false;
         self.autonomous_settle = false;
         self.pending.retain(|_, kind| *kind != Pending::Prompt);
-        self.interrupted = false;
+        let stopped = std::mem::take(&mut self.interrupted);
         if self.is_antigravity {
             self.subagent_notices.push(SubagentNotice::TurnEnded {
                 waits_for_subagents: !self.antigravity_returns_early_on_subagent()
@@ -1440,6 +1519,48 @@ impl Translator {
             usage,
             error,
         }));
+        let mut begun = false;
+        if status == TurnStatus::Completed && !stopped {
+            begun = !self.unsteered.is_empty();
+            out.extend(self.send_unsteered());
+        } else {
+            // The person stopped it, or it failed: they decide what is next,
+            // and an answer about a message sent into it no longer starts
+            // anything.
+            for (text, _) in std::mem::take(&mut self.unsteered) {
+                out.push(Self::notice(
+                    NoticeLevel::Warning,
+                    format!("Not sent: {text}"),
+                ));
+            }
+            let mut asked: Vec<_> = self
+                .pending
+                .extract_if(|_, kind| matches!(kind, Pending::Steering(..)))
+                .collect();
+            asked.sort_by_key(|(id, _)| *id);
+            for (_, kind) in asked {
+                if let Pending::Steering(text, _) = kind {
+                    out.push(Self::notice(
+                        NoticeLevel::Warning,
+                        format!("The agent may not have read: {text}"),
+                    ));
+                }
+            }
+        }
+        if stopped {
+            // The turn that was to run it is the one the person stopped.
+            for (text, _) in std::mem::take(&mut self.queued) {
+                out.push(Self::notice(
+                    NoticeLevel::Warning,
+                    format!("Not sent: {text}"),
+                ));
+            }
+        }
+        if !self.queued.is_empty() && !begun {
+            // The turn it was sent for ended with this one. It may still
+            // wait for a setting.
+            out.push(Out::Event(HarnessEvent::TurnStarted));
+        }
         out.extend(self.flush_queue());
         out
     }
@@ -1474,9 +1595,17 @@ impl Translator {
                 vec![Out::Event(HarnessEvent::CommandsAvailable(commands))]
             };
         }
+        // The agent's own name for the conversation (also while its history
+        // is replayed, which a rename may have come after).
+        let mut out: Vec<Out> = (update_kind == Some("session_info_update"))
+            .then(|| u.get("title").and_then(Value::as_str))
+            .flatten()
+            .filter(|title| !title.trim().is_empty())
+            .map(|title| Out::Event(HarnessEvent::Title(title.to_owned())))
+            .into_iter()
+            .collect();
         if update_kind == Some("session_info_update") && self.is_kiro {
             if let Some((context_use, info)) = kiro_context_info(u) {
-                let mut out = Vec::new();
                 if context_use.tokens > 0 {
                     out.push(Out::Event(HarnessEvent::ContextUsed(context_use)));
                 }
@@ -1492,12 +1621,31 @@ impl Translator {
                 && u.pointer("/_meta/kiro/kind").and_then(Value::as_str)
                     == Some("steering_injected")
             {
-                return self.close_stream();
+                out.extend(self.close_stream());
             }
-            return vec![];
+            return out;
+        }
+        if !out.is_empty() {
+            return out;
         }
         if self.replaying {
             return vec![]; // history the thread already has
+        }
+        if matches!(update_kind, Some("tool_call" | "tool_call_update"))
+            && let Some(id) = u.get("toolCallId").and_then(Value::as_str)
+            && self.left_running.contains(id)
+        {
+            // A call by the same id is another one.
+            let again = update_kind == Some("tool_call");
+            if again || matches!(str_at(u, "status").as_str(), "completed" | "failed") {
+                self.left_running.remove(id);
+                if self.left_running.is_empty() {
+                    out.push(Out::Event(HarnessEvent::Holds(false)));
+                }
+            }
+            if !again {
+                return out;
+            }
         }
         if self.is_antigravity
             && matches!(update_kind, Some("tool_call" | "tool_call_update"))
@@ -1516,7 +1664,6 @@ impl Translator {
                 return self.background_tool_update(id, u);
             }
         }
-        let mut out = Vec::new();
         if self.is_antigravity && self.active_prompt.is_none() && !self.autonomous_turn {
             let wakes = match update_kind {
                 Some("agent_message_chunk" | "agent_thought_chunk") => {
@@ -2118,9 +2265,9 @@ impl Translator {
             .and_then(|id| self.background_tools.get(id))
             .cloned();
         let has_place = background.is_some()
-            || tool_id
-                .as_ref()
-                .is_some_and(|id| self.retired_tools.contains(id));
+            || tool_id.as_ref().is_some_and(|id| {
+                self.retired_tools.contains(id) || self.left_running.contains(id)
+            });
         let mut tool = background
             .or_else(|| self.tools.remove(tool_id.as_ref()?))
             .unwrap_or_default();
@@ -2366,6 +2513,21 @@ fn config_select(opt: &Value) -> Option<Setting> {
     })
 }
 
+/// More calls left running than this aren't told apart: one of them keeps
+/// the agent as well as all of them.
+const MAX_LEFT_RUNNING: usize = 256;
+
+/// A prompt's content blocks, its images as `(mime, base64)`.
+fn prompt_blocks(text: &str, images: &[(String, String)]) -> Vec<Value> {
+    let mut blocks = vec![json!({ "type": "text", "text": text })];
+    blocks.extend(
+        images
+            .iter()
+            .map(|(mime, data)| json!({ "type": "image", "mimeType": mime, "data": data })),
+    );
+    blocks
+}
+
 /// Exact id, or `provider/<id>` when the user named a bare model.
 fn resolve_model(wanted: &str, values: &[String]) -> Option<String> {
     if values.is_empty() || values.iter().any(|v| v == wanted) {
@@ -2377,8 +2539,13 @@ fn resolve_model(wanted: &str, values: &[String]) -> Option<String> {
         .cloned()
 }
 
+/// A mode's id as it is compared: letters and digits, of the last part when
+/// it is an address (Copilot's `https://…/session-modes#plan`).
 fn norm(s: &str) -> String {
-    s.chars()
+    s.rsplit('#')
+        .next()
+        .unwrap_or(s)
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect()
@@ -3645,6 +3812,7 @@ mod tests {
     #[test]
     fn antigravity_steering_finishes_with_the_latest_prompt() {
         let mut t = ready();
+        t.is_antigravity = true;
         t.start_turn("original");
         for (id, text) in [(4, "steered"), (5, "steered twice")] {
             let out = t.steer_with(text, Vec::new());
@@ -4193,8 +4361,350 @@ mod tests {
         let mut t = translator(Some("ses_old"));
         t.initialize();
         let out = t.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{}}}"#);
-        assert!(matches!(events(&out)[0], HarnessEvent::Notice { .. }));
+        assert!(matches!(
+            events(&out)[..],
+            [HarnessEvent::CannotResume, HarnessEvent::Notice { .. }]
+        ));
         assert_eq!(sends(&out)[0]["method"], "session/new");
+    }
+
+    /// `t1` went on as the turn ended, and `status` was heard of it since.
+    fn left_running(t: &mut Translator, status: &str) -> Vec<Out> {
+        t.on_line(&update(json!({"sessionUpdate": "tool_call_update",
+            "toolCallId": "t1", "status": status})))
+    }
+
+    #[test]
+    fn a_call_that_outlives_its_turn_keeps_the_agent() {
+        let mut t = ready();
+        t.start_turn("serve it");
+        for id in ["t1", "t2", "t3"] {
+            t.on_line(&update(
+                json!({"sessionUpdate": "tool_call", "toolCallId": id,
+                "title": "npm start", "kind": "execute", "status": "in_progress"}),
+            ));
+        }
+        t.on_line(&update(json!({"sessionUpdate": "tool_call_update",
+            "toolCallId": "t2", "status": "completed"})));
+        let ended = r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#;
+        let out = t.on_line(ended);
+        assert!(
+            events(&out)
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::Holds(true)))
+        );
+        // It is closed in the thread already: no second row for it.
+        assert!(left_running(&mut t, "in_progress").is_empty());
+        // Nor when it asks for something.
+        let ask =
+            json!({"toolCallId": "t1", "kind": "execute", "rawInput": {"command": "npm start"}});
+        let out = t.on_line(&permission(9, ask));
+        let (name, title, ..) = card(&out);
+        assert_eq!(title, "Shell: npm start");
+        let row = |e: &&HarnessEvent| matches!(e, HarnessEvent::ItemStarted { .. });
+        assert!(!events(&out).iter().any(row), "{out:?}");
+        t.respond(&name, DecisionKind::AllowOnce);
+        // One of the two is over, then the other, each in its way.
+        assert!(left_running(&mut t, "failed").is_empty());
+        let out = t.on_line(&update(json!({"sessionUpdate": "tool_call_update",
+            "toolCallId": "t3", "status": "completed"})));
+        assert!(matches!(events(&out)[..], [HarnessEvent::Holds(false)]));
+
+        // Another call by the id of one left running is shown.
+        t.start_turn("serve it again");
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "t1",
+            "title": "npm start", "kind": "execute", "status": "in_progress"});
+        t.on_line(&update(call.clone()));
+        t.on_line(r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#);
+        t.start_turn("and again");
+        let out = t.on_line(&update(call));
+        assert!(matches!(
+            events(&out)[..],
+            [
+                HarnessEvent::Holds(false),
+                HarnessEvent::ItemStarted { .. },
+                ..
+            ]
+        ));
+
+        // One the person stopped with its turn isn't waited for.
+        let mut t = ready();
+        t.start_turn("serve it");
+        t.on_line(&update(
+            json!({"sessionUpdate": "tool_call", "toolCallId": "t1",
+            "title": "npm start", "kind": "execute", "status": "in_progress"}),
+        ));
+        t.interrupt();
+        let out = t.on_line(r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}"#);
+        assert!(
+            !events(&out)
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::Holds(_)))
+        );
+    }
+
+    #[test]
+    fn the_agents_own_title_is_passed_on() {
+        for kiro in [false, true] {
+            let mut t = ready();
+            t.is_kiro = kiro;
+            let titled = |title: Value| {
+                update(json!({"sessionUpdate": "session_info_update", "title": title}))
+            };
+            let out = t.on_line(&titled(json!("Fix the login")));
+            assert!(matches!(&events(&out)[..], [HarnessEvent::Title(n)] if n == "Fix the login"));
+            assert!(t.on_line(&titled(json!(" "))).is_empty());
+            assert!(t.on_line(&titled(Value::Null)).is_empty());
+            // Also as its history is played back to a new process.
+            t.replaying = true;
+            let out = t.on_line(&titled(json!("Fix the login")));
+            assert!(matches!(&events(&out)[..], [HarnessEvent::Title(_)]));
+        }
+    }
+
+    /// An agent with `_session/steering`, its first prompt (request 3) out.
+    fn steerable() -> Translator {
+        let mut t = translator(None);
+        t.initialize();
+        t.on_line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true},"_meta":{"steering":{"supported":true}}}}"#);
+        t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
+        t.start_turn("first");
+        t
+    }
+
+    fn answer(id: u64, result: Value) -> String {
+        json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+    }
+
+    #[test]
+    fn a_message_goes_into_the_running_turn() {
+        let mut t = steerable();
+        let out = t.steer_with("also this", vec![]);
+        assert!(events(&out).is_empty());
+        assert_eq!(
+            sends(&out),
+            [
+                &json!({"jsonrpc": "2.0", "id": 4, "method": "_session/steering", "params": {
+                "sessionId": "S", "prompt": [{"type": "text", "text": "also this"}],
+                "_meta": {"steering": {"idleBehavior": "promptRequired"}}}})
+            ]
+        );
+        assert!(
+            t.on_line(&answer(4, json!({"outcome": "injected"})))
+                .is_empty()
+        );
+        let out = t.on_line(&answer(3, json!({"stopReason": "end_turn"})));
+        assert!(sends(&out).is_empty(), "nothing is left to send");
+    }
+
+    /// The prompt that `out` sends, if it starts a turn with one.
+    fn next_prompt(out: &[Out]) -> Option<String> {
+        let begins = matches!(events(out).last(), Some(HarnessEvent::TurnStarted));
+        let sent = sends(out);
+        let prompt = sent.iter().find(|v| v["method"] == "session/prompt")?;
+        begins.then(|| {
+            prompt["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    }
+
+    #[test]
+    fn a_message_the_turn_did_not_take_is_the_next_prompt() {
+        // Refused, or an answer nobody knows: they wait for the turn's end.
+        let mut t = steerable();
+        t.steer_with("one", vec![]);
+        t.steer_with("two", vec![]);
+        let refused = r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"no"}}"#;
+        assert!(t.on_line(refused).is_empty());
+        assert!(
+            t.on_line(&answer(5, json!({"outcome": "later"})))
+                .is_empty()
+        );
+        let out = t.on_line(&answer(3, json!({"stopReason": "end_turn"})));
+        assert_eq!(next_prompt(&out).as_deref(), Some("one\n\ntwo"));
+
+        // The turn ended before the agent looked: it is sent right away.
+        let mut t = steerable();
+        t.steer_with("one", vec![]);
+        let out = t.on_line(&answer(3, json!({"stopReason": "end_turn"})));
+        assert!(sends(&out).is_empty());
+        let out = t.on_line(&answer(4, json!({"outcome": "promptRequired"})));
+        assert_eq!(next_prompt(&out).as_deref(), Some("one"));
+
+        // An agent that doesn't offer it isn't asked.
+        let mut t = ready();
+        t.start_turn("first");
+        assert!(t.steer_with("one", vec![]).is_empty());
+        let out = t.on_line(&answer(3, json!({"stopReason": "end_turn"})));
+        assert_eq!(next_prompt(&out).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn stopping_the_turn_starts_nothing_with_what_it_did_not_take() {
+        let mut t = steerable();
+        t.steer_with("refused", vec![]);
+        t.steer_with("unanswered", vec![]);
+        t.on_line(&answer(4, json!({"outcome": "later"})));
+        t.interrupt();
+        // Asked after the stop: not even offered to the turn.
+        assert!(t.steer_with("late", vec![]).is_empty());
+        let out = t.on_line(&answer(3, json!({"stopReason": "cancelled"})));
+        assert!(sends(&out).is_empty());
+        let told = [
+            "Not sent: refused",
+            "Not sent: late",
+            "The agent may not have read: unanswered",
+        ];
+        assert_eq!(notices(&out), told);
+        let out = t.on_line(&answer(5, json!({"outcome": "promptRequired"})));
+        assert!(out.is_empty());
+
+        // An agent that calls a stopped turn done, and a turn that failed.
+        for (stop, end) in [
+            (true, json!({"result": {"stopReason": "end_turn"}})),
+            (false, json!({"error": {"code": 1, "message": "no"}})),
+        ] {
+            let mut t = steerable();
+            t.steer_with("refused", vec![]);
+            t.on_line(&answer(4, json!({"outcome": "later"})));
+            if stop {
+                t.interrupt();
+            }
+            let mut end = end;
+            end["id"] = json!(3);
+            let out = t.on_line(&end.to_string());
+            assert!(sends(&out).is_empty(), "{out:?}");
+            assert_eq!(notices(&out), ["Not sent: refused"]);
+        }
+    }
+
+    fn notices(out: &[Out]) -> Vec<String> {
+        events(out)
+            .into_iter()
+            .filter_map(|e| match e {
+                HarnessEvent::Notice { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A message the turn didn't take and one the thread had waiting: two
+    /// prompts, and a turn for each.
+    #[test]
+    fn a_waiting_message_gets_a_turn_after_the_one_not_taken() {
+        let untaken = || {
+            let mut t = steerable();
+            t.steer_with("steered", vec![]);
+            t.on_line(&answer(4, json!({"outcome": "later"})));
+            let out = t.on_line(&answer(3, json!({"stopReason": "end_turn"})));
+            assert_eq!(next_prompt(&out).as_deref(), Some("steered"));
+            assert!(sends(&t.start_turn("waiting")).is_empty());
+            t
+        };
+        let mut t = untaken();
+        let out = t.on_line(&answer(5, json!({"stopReason": "end_turn"})));
+        assert_eq!(next_prompt(&out).as_deref(), Some("waiting"));
+        // Stopped instead: neither goes on.
+        let mut t = untaken();
+        t.interrupt();
+        let out = t.on_line(&answer(5, json!({"stopReason": "cancelled"})));
+        assert!(sends(&out).is_empty());
+        assert_eq!(notices(&out), ["Not sent: waiting"]);
+
+        // While the agent still takes a setting: a turn has begun all the
+        // same, and stopping it drops what waits.
+        for stop in [false, true] {
+            let mut t = untaken();
+            t.settings_in_flight = 1;
+            t.pending.insert(99, Pending::Setting);
+            let out = t.on_line(&answer(5, json!({"stopReason": "end_turn"})));
+            assert!(sends(&out).is_empty());
+            assert!(matches!(
+                events(&out).last(),
+                Some(HarnessEvent::TurnStarted)
+            ));
+            if stop {
+                t.queued.push_back(("another".into(), vec![]));
+                let out = t.interrupt();
+                assert!(matches!(
+                    events(&out)[0],
+                    HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Interrupted,
+                        ..
+                    }
+                ));
+                assert_eq!(notices(&out), ["Not sent: another"]);
+            }
+            let out = t.on_line(&answer(99, json!({})));
+            assert_eq!(sends(&out).len(), usize::from(!stop));
+        }
+    }
+
+    #[test]
+    fn pictures_go_with_a_message_for_the_running_turn() {
+        let picture = || vec![("image/png".to_owned(), "AAAA".to_owned())];
+        let sent = |out: &[Out]| sends(out)[0]["params"]["prompt"].clone();
+        for takes in [true, false] {
+            let mut t = translator(None);
+            t.initialize();
+            t.on_line(
+                &json!({"jsonrpc": "2.0", "id": 1, "result": {
+                    "agentCapabilities": {"promptCapabilities": {"image": takes}},
+                    "_meta": {"steering": {"supported": true}}}})
+                .to_string(),
+            );
+            t.on_line(r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#);
+            t.start_turn("first");
+            let blocks = if takes { 2 } else { 1 };
+            let out = t.steer_with("look", picture());
+            assert_eq!(sent(&out).as_array().unwrap().len(), blocks);
+            t.steer_with("and this", picture());
+            // Not taken: they go with the next prompt.
+            t.on_line(&answer(4, json!({"outcome": "later"})));
+            t.on_line(&answer(5, json!({"outcome": "later"})));
+            let out = t.on_line(&answer(3, json!({"stopReason": "end_turn"})));
+            let blocks = if takes { 3 } else { 1 };
+            assert_eq!(sent(&out).as_array().unwrap().len(), blocks);
+        }
+    }
+
+    #[test]
+    fn an_agent_that_can_pick_up_a_conversation_is_not_said_not_to() {
+        for (can, capabilities) in [
+            (true, json!({"loadSession": true})),
+            (true, json!({"sessionCapabilities": {"resume": {}}})),
+            (false, json!({})),
+        ] {
+            let mut t = translator(None);
+            t.initialize();
+            let hello = json!({"agentCapabilities": capabilities});
+            let out = t.on_line(&answer(1, hello));
+            let said = events(&out)
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::CannotResume));
+            assert_eq!(said, !can);
+        }
+    }
+
+    /// Copilot's modes are addresses; the ids are those of 1.0.129.
+    #[test]
+    fn modes_named_by_an_address_are_found() {
+        let at =
+            |name: &str| format!("https://agentclientprotocol.com/protocol/session-modes#{name}");
+        let modes = ["agent", "plan", "autopilot"].map(at);
+        let of = |mode| resolve_mode(mode, &modes);
+        assert_eq!(of(PermissionMode::ReadOnly), Some(at("plan")));
+        // Never the one that asks nothing.
+        for mode in [
+            PermissionMode::AskAll,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::FullAccess,
+        ] {
+            assert_eq!(of(mode), Some(at("agent")));
+        }
     }
 
     #[test]
@@ -5093,6 +5603,7 @@ mod tests {
                 "delta acp:msg:3 c",
                 "done acp:msg:3",
                 "done t1",
+                "Holds(true)",
                 "turn",
             ]
         );
@@ -5477,7 +5988,11 @@ mod tests {
 
         // Late exit update for the retired daemon produces no duplicate item or turn.
         let daemon_exit = t.on_line(lines.next().unwrap());
-        assert!(events(&daemon_exit).is_empty());
+        // Only that nothing it left running keeps the agent any more.
+        assert!(matches!(
+            events(&daemon_exit)[..],
+            [HarnessEvent::Holds(false)]
+        ));
 
         // Leading usage_update does not start a turn; the wakeup tool call does.
         t.on_line(lines.next().unwrap());

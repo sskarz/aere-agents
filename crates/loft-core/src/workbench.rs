@@ -5,8 +5,8 @@
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     DiffFileStat, DiffResult, DiffScope, DirEntry, ErrorBody, ErrorCode, FileContent, FsRoot,
-    GitFileActionKind, ItemBody, ItemStatus, ProjectId, ReadDetail, ThreadId, Turn, TurnStatus,
-    VerifyCheckResult, VerifyCheckSpec,
+    GitFileActionKind, ItemBody, ItemStatus, ProjectId, ReadDetail, Response, ThreadId, Turn,
+    TurnStatus, VerifyCheckResult, VerifyCheckSpec,
 };
 use std::path::{Component, Path, PathBuf};
 
@@ -253,6 +253,7 @@ impl Core {
             .actions
             .into_iter()
             .map(|a| loft_protocol::ProjectAction {
+                allowed: self.command_allowed(id, &a.command),
                 name: a.name,
                 command: a.command,
                 icon: a.icon,
@@ -277,12 +278,14 @@ impl Core {
             .collect())
     }
 
-    /// Run one or all `[[verify]]` checks in a thread's working directory.
+    /// Run one or all `[[verify]]` checks in a thread's working directory
+    /// (`Response::VerifyResults`), or say which of them the person has to
+    /// allow first (`Response::VerifyAsk`): then none has run.
     pub(crate) async fn run_verify(
         &self,
         thread_id: &ThreadId,
         check: Option<&str>,
-    ) -> CoreResult<Vec<VerifyCheckResult>> {
+    ) -> CoreResult<Response> {
         let thread = self
             .with_store(|s| s.thread(thread_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
@@ -304,6 +307,17 @@ impl Core {
                     format!("verification check `{name}` not found"),
                 ));
             }
+        }
+        let ask: Vec<_> = checks
+            .iter()
+            .filter(|c| !self.command_allowed(&project.id, &c.command))
+            .map(|c| VerifyCheckSpec {
+                name: c.name.clone(),
+                command: c.command.clone(),
+            })
+            .collect();
+        if !ask.is_empty() {
+            return Ok(Response::VerifyAsk { checks: ask });
         }
         let env = self.env_async().await;
         let mut results = Vec::with_capacity(checks.len());
@@ -356,7 +370,7 @@ impl Core {
                 output,
             });
         }
-        Ok(results)
+        Ok(Response::VerifyResults { results })
     }
 
     /// Read `path` (already checked by the caller) from `offset` on, as much
@@ -597,22 +611,20 @@ impl Core {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let (threads, items) =
-            self.with_store(|s| Ok((s.threads()?, s.messages_mentioning(query)?)))?;
         let mut hits: std::collections::HashMap<ThreadId, loft_protocol::SearchHit> =
             Default::default();
-        for item in items {
+        let mut look = |item: loft_protocol::Item| {
             let (text, from_user) = match &item.body {
                 ItemBody::UserMessage { text, .. } => (text, true),
                 ItemBody::AssistantMessage { text } => (text, false),
-                _ => continue,
+                _ => return,
             };
             let Some((start, end)) = find_ignoring_case(text, query) else {
-                continue;
+                return;
             };
             if let Some(hit) = hits.get_mut(&item.thread_id) {
                 hit.count += 1;
-                continue;
+                return;
             }
             let (snippet, start, end) = snippet(text, start, end);
             hits.insert(
@@ -627,7 +639,11 @@ impl Core {
                     count: 1,
                 },
             );
-        }
+        };
+        let threads = self.with_store(|s| {
+            s.messages_mentioning(query, &mut look)?;
+            s.threads()
+        })?;
         let mut out: Vec<_> = threads
             .into_iter()
             .filter_map(|t| hits.remove(&t.id).map(|h| (t.updated_at_ms, h)))
