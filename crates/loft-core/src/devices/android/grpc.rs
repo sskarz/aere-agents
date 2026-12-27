@@ -258,6 +258,11 @@ impl Replies {
     }
 }
 
+/// Whether [`Sender::send`] gave up waiting.
+pub fn took_too_long(err: &anyhow::Error) -> bool {
+    err.is::<tokio::time::error::Elapsed>()
+}
+
 fn check_status(method: &str, headers: &http::HeaderMap) -> anyhow::Result<()> {
     let Some(status) = headers.get("grpc-status") else {
         return Ok(());

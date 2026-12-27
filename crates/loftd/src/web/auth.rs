@@ -167,6 +167,12 @@ pub(crate) struct Authed {
     pub expires_ms: i64,
 }
 
+/// See [`Auth::over`].
+pub(crate) enum Over {
+    SignedOut,
+    Expired,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PairError {
     /// Wrong token.
@@ -564,6 +570,34 @@ impl Auth {
     /// Hear about revocations (to close a revoked session's connections).
     pub(crate) fn revocations(&self) -> broadcast::Receiver<Revoked> {
         self.revoked.subscribe()
+    }
+
+    /// Done when the session is: signed out, or expired. `revocations` from before it was
+    /// authenticated.
+    pub(crate) async fn over(
+        &self,
+        mut revocations: broadcast::Receiver<Revoked>,
+        session: &Authed,
+    ) -> Over {
+        let left = session.expires_ms.saturating_sub(now_ms()).max(0);
+        let expires = tokio::time::sleep(Duration::from_millis(left.unsigned_abs()));
+        tokio::pin!(expires);
+        loop {
+            let revoked = tokio::select! {
+                revoked = revocations.recv() => revoked,
+                () = &mut expires => return Over::Expired,
+            };
+            let ended = match revoked {
+                Ok(Revoked::All) => true,
+                Ok(Revoked::One(id)) => id == session.id,
+                // Missed some: ask directly.
+                Err(broadcast::error::RecvError::Lagged(_)) => !self.is_live(&session.id),
+                Err(broadcast::error::RecvError::Closed) => true,
+            };
+            if ended {
+                return Over::SignedOut;
+            }
+        }
     }
 
     /// Count a connection against session `id` while the guard lives.

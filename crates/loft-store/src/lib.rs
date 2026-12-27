@@ -141,6 +141,8 @@ const MIGRATIONS: &[&str] = &[
     );
     INSERT INTO last_event SELECT 0, COALESCE(MAX(seq), 0) FROM events;
     DROP TABLE events;
+    -- There until the file has been written anew (`Store::rewrite`).
+    CREATE TABLE to_rewrite (only INTEGER);
     "#,
 ];
 
@@ -203,6 +205,7 @@ impl Store {
             "a newer version of the app has written here: update the app to open it"
         );
         if version == MIGRATIONS.len() {
+            self.rewrite();
             if self.copy.as_deref().is_some_and(is_old) {
                 self.drop_copy();
             }
@@ -222,13 +225,27 @@ impl Store {
             tx.commit()?;
             tracing::info!(version = i + 1, "applied migration");
         }
-        if version > 0 {
-            // What was deleted before `secure_delete` is still in the unused
-            // parts of the file.
-            self.conn.execute_batch("VACUUM")?;
-        }
+        self.rewrite();
         self.empty_log();
         Ok(())
+    }
+
+    /// Write the file anew after an upgrade from before `secure_delete`: what
+    /// was deleted then is still in its unused parts. If that can't be done
+    /// (a full disk), the next start tries again.
+    fn rewrite(&self) {
+        let left = "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'to_rewrite')";
+        if !matches!(self.conn.query_row(left, [], |r| r.get(0)), Ok(true)) {
+            return;
+        }
+        // Not in memory: it is as large as the file.
+        let done = self
+            .conn
+            .execute_batch("PRAGMA temp_store=FILE; VACUUM; DROP TABLE to_rewrite;");
+        if let Err(err) = done {
+            tracing::warn!(%err, "the database couldn't be written anew yet");
+        }
+        let _ = self.conn.execute_batch("PRAGMA temp_store=MEMORY");
     }
 
     /// Write everything to a new file at `dest`, in place of an older one.
@@ -1231,7 +1248,17 @@ mod tests {
         assert_eq!(version, 6);
         drop((store, before));
 
-        Store::open(&path).unwrap();
+        // Once that couldn't be done, it is done at the next start.
+        let store = Store::open(&path).unwrap();
+        let left = "PRAGMA secure_delete=OFF; CREATE TABLE to_rewrite (only INTEGER);
+            INSERT INTO said VALUES ('a zebra'); DELETE FROM said;";
+        store.conn.execute_batch(left).unwrap();
+        drop(store);
+        assert!(on_disk(dir.path(), "a zebra"));
+        let store = Store::open(&path).unwrap();
+        assert!(!store.conn.table_exists(None, "to_rewrite").unwrap());
+        drop(store);
+        assert!(!on_disk(dir.path(), "a zebra"));
         assert!(copy.exists());
         let file = std::fs::File::options().write(true).open(&copy).unwrap();
         file.set_modified(SystemTime::now() - KEEP_COPY - Duration::from_secs(60))

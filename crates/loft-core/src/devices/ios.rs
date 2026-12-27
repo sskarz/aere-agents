@@ -1411,6 +1411,8 @@ struct IosScreen {
     /// Accessibility frames are outlined in its pictures.
     outlining: Mutex<bool>,
     requests: mpsc::Sender<String>,
+    /// The last request to begin or stop watching: only that one counts.
+    watching: watch::Sender<String>,
     waiting: Waiting,
     next_id: AtomicU64,
     stop: Mutex<Option<oneshot::Sender<()>>>,
@@ -1465,6 +1467,7 @@ impl IosScreen {
         let screen_id = Arc::new(Mutex::new(None));
         let waiting: Waiting = Arc::default();
         let (requests, mut requests_rx) = mpsc::channel::<String>(MAX_REQUESTS);
+        let (watching, mut watched) = watch::channel(String::new());
         let (stop, mut stopped) = oneshot::channel::<()>();
         let (ready_tx, ready_rx) = oneshot::channel::<std::result::Result<(), String>>();
 
@@ -1493,6 +1496,12 @@ impl IosScreen {
                 tokio::select! {
                     line = requests_rx.recv() => {
                         let Some(line) = line else { break };
+                        if stdin.write_all(line.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(()) = watched.changed() => {
+                        let line = watched.borrow_and_update().clone();
                         if stdin.write_all(line.as_bytes()).await.is_err() {
                             break;
                         }
@@ -1599,6 +1608,7 @@ impl IosScreen {
             screen_id,
             outlining: Mutex::new(false),
             requests,
+            watching,
             waiting,
             next_id: AtomicU64::new(1),
             stop: Mutex::new(Some(stop)),
@@ -1723,7 +1733,7 @@ impl Screen for IosScreen {
             command: Command::Watch { on },
         }) {
             line.push('\n');
-            let _ = self.requests.try_send(line);
+            self.watching.send_replace(line);
         }
     }
 

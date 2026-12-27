@@ -554,9 +554,10 @@ fn byte_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> 
 async fn file(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let headers = request.headers();
     let query = request.uri().query();
-    if session(ctx, headers, page_key(headers, query)).is_none() {
+    let revocations = ctx.web.auth.revocations();
+    let Some((authed, _)) = session(ctx, headers, page_key(headers, query)) else {
         return text(StatusCode::UNAUTHORIZED, "Sign in first.\n");
-    }
+    };
     // Another site can't make a browser fetch it with our cookie (it is
     // SameSite=Strict), but say no outright when the browser says who asks.
     if !from_our_origin(headers, host, false) {
@@ -621,6 +622,12 @@ async fn file(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bod
         return text(StatusCode::NOT_FOUND, "Not found.\n");
     }
     let stream = tokio_util::io::ReaderStream::with_capacity(file.take(count), 256 * 1024);
+    // A long one ends with its session.
+    let auth = ctx.web.auth.clone();
+    let over = async move {
+        auth.over(revocations, &authed).await;
+    };
+    let stream = futures::StreamExt::take_until(stream, Box::pin(over));
     *response.body_mut() = StreamBody::new(stream.map_ok(Frame::data)).boxed();
     response
 }

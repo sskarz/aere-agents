@@ -29,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// The longest side of a streamed picture, in pixels.
@@ -887,7 +887,12 @@ struct InputState {
     /// Where several fingers are down (`DeviceInput::Touches`).
     fingers: Vec<(f32, f32)>,
     scroll: ScrollDrag,
+    /// When the emulator last didn't take an event.
+    stuck: Option<Instant>,
 }
+
+/// For so long after that, events are dropped.
+const STUCK: Duration = Duration::from_secs(2);
 
 /// The finger that touches, the one that scrolls, and the first of
 /// several touching together.
@@ -904,17 +909,26 @@ async fn send_events(
     state: &mut InputState,
     events: Vec<grpc::Input>,
 ) -> anyhow::Result<()> {
+    // What waited behind an event that wasn't taken goes with it.
+    if state.stuck.is_some_and(|at| at.elapsed() < STUCK) {
+        bail!("the emulator takes no input");
+    }
     for event in events {
         let message = grpc::InputEvent { input: Some(event) };
-        let sent = match state.sender.as_mut() {
-            Some(sender) => sender.send(&message).await.is_ok(),
-            None => false,
+        let mut sender = match state.sender.take() {
+            Some(sender) => sender,
+            None => conn.client_stream("streamInputEvent").await?,
         };
-        if !sent {
-            let mut sender = conn.client_stream("streamInputEvent").await?;
-            sender.send(&message).await?;
-            state.sender = Some(sender);
+        let mut sent = sender.send(&message).await;
+        if sent.as_ref().is_err_and(|err| !grpc::took_too_long(err)) {
+            sender = conn.client_stream("streamInputEvent").await?;
+            sent = sender.send(&message).await;
         }
+        if let Err(err) = sent {
+            state.stuck = grpc::took_too_long(&err).then(Instant::now);
+            return Err(err);
+        }
+        state.sender = Some(sender);
     }
     Ok(())
 }

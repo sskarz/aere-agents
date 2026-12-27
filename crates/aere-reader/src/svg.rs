@@ -6,6 +6,7 @@
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Context as _;
+use loft_docs::pictures::{self, PictureKind};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{self, fontdb};
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,7 @@ pub(crate) fn draw_plain(svg: &[u8]) -> anyhow::Result<Drawing> {
         is_plain(&data)
             .then(|| resolve(mime, data, options))
             .flatten()
+            .filter(is_small)
     });
     draw_with(svg, &options)
 }
@@ -50,6 +52,18 @@ pub(crate) fn draw_plain(svg: &[u8]) -> anyhow::Result<Drawing> {
 /// Not compressed, and without entities: one can stand for a lot of text.
 fn is_plain(svg: &[u8]) -> bool {
     !svg.starts_with(&[0x1f, 0x8b]) && !svg.windows(8).any(|text| text == b"<!ENTITY")
+}
+
+/// Whether a picture in an SVG is no larger than one drawn from it.
+fn is_small(picture: &usvg::ImageKind) -> bool {
+    let (kind, bytes) = match picture {
+        usvg::ImageKind::PNG(bytes) => (PictureKind::Png, bytes),
+        usvg::ImageKind::JPEG(bytes) => (PictureKind::Jpeg, bytes),
+        usvg::ImageKind::GIF(bytes) => (PictureKind::Gif, bytes),
+        usvg::ImageKind::WEBP(bytes) => (PictureKind::Webp, bytes),
+        usvg::ImageKind::SVG(_) => return true,
+    };
+    pictures::check(kind, bytes, u64::MAX).is_ok_and(|pixels| pixels <= MAX_PIXELS as u64)
 }
 
 fn draw_with(svg: &[u8], options: &usvg::Options) -> anyhow::Result<Drawing> {
@@ -239,6 +253,19 @@ mod tests {
         let hidden = around(&with_entity);
         assert!(is_red(&draw(hidden.as_bytes()).unwrap()));
         assert!(!is_red(&draw_plain(hidden.as_bytes()).unwrap()));
+
+        // A picture in it, and one that is mostly its size.
+        let picture = |side: u32| {
+            let mut red = Pixmap::new(side, side).unwrap();
+            red.fill(resvg::tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+            let png = red.encode_png().unwrap();
+            let link: String = png.iter().map(|byte| format!("%{byte:02X}")).collect();
+            let link = format!("data:image/png,{link}");
+            let image = format!(r#"<image width="4" height="4" href="{link}"/>"#);
+            draw_plain(svg(size, &image).as_bytes()).unwrap()
+        };
+        assert!(is_red(&picture(20)));
+        assert!(!is_red(&picture(4_100)));
     }
 
     #[test]

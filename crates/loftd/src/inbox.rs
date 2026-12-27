@@ -14,8 +14,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// How long an agent's message may take from its first byte to its last.
 const MESSAGE_TIME: Duration = Duration::from_secs(30);
 /// The most values an agent's message may hold. Each takes many times the
-/// room of the two bytes it may be written with.
-const MAX_VALUES: usize = 1_000_000;
+/// room of the byte or two it may be written with.
+const MAX_VALUES: usize = 100_000;
 
 /// Read one message, `longest` bytes at most.
 pub(crate) async fn message<R: AsyncRead + Unpin>(
@@ -95,18 +95,15 @@ impl<R: AsyncRead + Unpin> Inbox<R> {
 }
 
 /// Whether `json` has more than [`MAX_VALUES`]. All but the first come after
-/// a comma that isn't in a text.
+/// a comma, or first in a list or an object: none of these in a text.
 fn holds_too_much(json: &[u8]) -> bool {
-    if json.len() <= MAX_VALUES {
-        return false;
-    }
     let (mut in_text, mut escaped, mut values) = (false, false, 1);
     for byte in json {
         match byte {
             _ if escaped => escaped = false,
             b'\\' => escaped = in_text,
             b'"' => in_text = !in_text,
-            b',' if !in_text => values += 1,
+            b',' | b'[' | b'{' if !in_text => values += 1,
             _ => {}
         }
     }
@@ -175,8 +172,11 @@ mod tests {
 
     #[test]
     fn values_are_counted_outside_of_texts() {
-        let many = format!("[0{}]", ",0".repeat(MAX_VALUES));
+        let many = format!("[0{}]", ",0".repeat(MAX_VALUES - 1));
         assert!(holds_too_much(many.as_bytes()));
+        let deep = [r#"[[["#, r#"]]],"#].concat().repeat(MAX_VALUES / 4);
+        assert!(holds_too_much(format!("[{deep}0]").as_bytes()));
+        assert!(holds_too_much(r#"{"":"#.repeat(MAX_VALUES).as_bytes()));
         assert!(!holds_too_much(many.replacen(",0", "", 1).as_bytes()));
         let text = serde_json::to_string(&many).unwrap();
         assert!(!holds_too_much(text.as_bytes()));

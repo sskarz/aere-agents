@@ -356,6 +356,8 @@ where
                     let (core, out, agent) = (core.clone(), out_tx.clone(), agent.clone());
                     let op = peek_op(&frame);
                     tokio::spawn(async move {
+                        // Its place is taken until what it asks for is done.
+                        let _frame = frame;
                         let result = core.handle_agent(body, &agent).await;
                         if let Err(err) = &result
                             && err.code == ErrorCode::Forbidden

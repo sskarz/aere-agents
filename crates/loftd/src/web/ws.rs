@@ -9,10 +9,10 @@
 //! session is revoked or expires, the listener stops, or the browser stops
 //! answering pings.
 
-use super::auth::{Authed, Revoked, Shown};
+use super::auth::{Authed, Over, Shown};
 use super::http::{Body, Ctx, WsCaller};
 use crate::conn::{self, Peer};
-use crate::outbox::{Outbox, Stalled, WRITE_TIMEOUT};
+use crate::outbox::Outbox;
 use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Empty};
@@ -23,7 +23,7 @@ use hyper_util::rt::TokioIo;
 use loft_core::RemotePolicy;
 use loft_protocol::{ClientMsg, DEFLATE, DEFLATE_FROM, MAX_FRAME_LEN, MAX_REMOTE_FRAME_LEN};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -111,7 +111,7 @@ pub(crate) fn upgrade(mut request: Request<Incoming>, ctx: &Ctx, host: &str) -> 
                 config.max_message_size = Some(MAX_REMOTE_FRAME_LEN);
                 config.max_frame_size = Some(MAX_REMOTE_FRAME_LEN);
                 let socket = WebSocketStream::from_raw_socket(
-                    Stalled::new(TokioIo::new(upgraded), WRITE_TIMEOUT),
+                    TokioIo::new(upgraded),
                     Role::Server,
                     Some(config),
                 )
@@ -172,7 +172,7 @@ where
         let _ = socket.send(close(1013, "too many connections")).await;
         return;
     }
-    let mut revocations = ctx.web.auth.revocations();
+    let revocations = ctx.web.auth.revocations();
     // The cookie alone may come from another server on this host.
     let authed = match caller {
         WsCaller::Known(authed) => Some(authed),
@@ -208,10 +208,6 @@ where
 
     let mut stop = ctx.stop.clone();
     let mut shutdown = hub.shutdown.subscribe();
-    let expires = {
-        let left = authed.expires_ms.saturating_sub(super::now_ms()).max(0);
-        Instant::now() + Duration::from_millis(u64::try_from(left).unwrap_or(0))
-    };
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut heard = Instant::now();
     // Settled by the browser's first message, its hello.
@@ -289,26 +285,13 @@ where
     };
     // Heard of while a large message is on its way, too.
     let over = async {
-        loop {
-            tokio::select! {
-                revoked = revocations.recv() => {
-                    let ended = match revoked {
-                        Ok(Revoked::All) => true,
-                        Ok(Revoked::One(id)) => id == authed.id,
-                        // Missed some: ask directly.
-                        Err(broadcast::error::RecvError::Lagged(_)) => !ctx.web.auth.is_live(&authed.id),
-                        Err(broadcast::error::RecvError::Closed) => true,
-                    };
-                    if ended {
-                        break close(CLOSE_SIGNED_OUT, "signed out");
-                    }
-                }
-                _ = tokio::time::sleep_until(expires) => {
-                    break close(CLOSE_SIGNED_OUT, "session expired");
-                }
-                _ = super::raised(&mut stop) => break close(1001, "web access turned off"),
-                _ = super::raised(&mut shutdown) => break close(1001, "restarting"),
-            }
+        tokio::select! {
+            over = ctx.web.auth.over(revocations, &authed) => close(CLOSE_SIGNED_OUT, match over {
+                Over::SignedOut => "signed out",
+                Over::Expired => "session expired",
+            }),
+            _ = super::raised(&mut stop) => close(1001, "web access turned off"),
+            _ = super::raised(&mut shutdown) => close(1001, "restarting"),
         }
     };
     let farewell = tokio::select! {

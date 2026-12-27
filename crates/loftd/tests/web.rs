@@ -1656,6 +1656,31 @@ async fn videos_stream_in_ranges_from_work_folders_only() {
     // The page may play it: media from this origin is allowed.
     let csp = whole.header("content-security-policy").unwrap_or_default();
     assert!(csp.contains("media-src 'self'"), "{csp}");
+
+    // A long one ends when its browser is signed out.
+    let long = project.join("long.mp4");
+    let length = 200_000_000;
+    std::fs::File::create(&long)
+        .unwrap()
+        .set_len(length)
+        .unwrap();
+    let (host, origin) = (f.host(), f.origin());
+    let headers = [("Host", host.as_str()), ("Cookie", &cookie)];
+    let mut playing = TcpStream::connect(f.addr).await.unwrap();
+    let get = request("GET", &url(&long), &headers, "");
+    playing.write_all(&get).await.unwrap();
+    playing.read_exact(&mut [0; 1000]).await.unwrap();
+    let headers = [
+        ("Host", host.as_str()),
+        ("Origin", &origin),
+        ("Cookie", &cookie),
+        ("X-Agentloft-Key", &key),
+    ];
+    let left = send(f.addr, &request("POST", "/api/logout", &headers, "")).await;
+    assert!(left.status < 300, "{left:?}");
+    let mut rest = Vec::new();
+    let _ = playing.read_to_end(&mut rest).await;
+    assert!((rest.len() as u64) < length / 2, "{}", rest.len());
 }
 
 /// A browser that offers `deflate` gets large messages compressed (a thread
