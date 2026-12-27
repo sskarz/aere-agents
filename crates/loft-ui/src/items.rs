@@ -304,6 +304,55 @@ pub(crate) fn code_blocks(view: TextView) -> TextView {
 /// without a size at text height).
 const REPLY_IMAGE_WIDTH: u32 = 360;
 
+/// As much of a reply that is still being written as can be read: without the
+/// link or picture its last line ends in the middle of. `[name](</a long/pa`
+/// would stand there as it is until the rest has come.
+pub(crate) fn arrived(text: &str) -> &str {
+    /// Longer than any link: more isn't kept back.
+    const MOST: usize = 2000;
+    let line = &text[text.rfind('\n').map_or(0, |at| at + 1)..];
+    let start = match line.rfind("](") {
+        Some(at) if link_end(&line[at + 2..]).is_none() => {
+            let mut open = 1;
+            line[..at].rfind(|c| {
+                open += i32::from(c == ']') - i32::from(c == '[');
+                open == 0
+            })
+        }
+        _ => {
+            let at = line.rfind('[');
+            at.filter(|&at| {
+                line[at..]
+                    .find(']')
+                    .is_none_or(|end| at + end + 1 == line.len())
+            })
+        }
+    };
+    let Some(start) = start.filter(|at| line.len() - at <= MOST) else {
+        return text;
+    };
+    let before = &line[..start];
+    let before = before.strip_suffix('!').unwrap_or(before);
+    // The mark of a list alone would make a heading of the line above it.
+    let shown = if before.trim() == "-" {
+        0
+    } else {
+        before.len()
+    };
+    &text[..text.len() - line.len() + shown]
+}
+
+/// Where a link's address ends (its `)`), `rest` being what follows `](`.
+/// Codex writes the address between `<` and `>`, so that it can have spaces.
+fn link_end(rest: &str) -> Option<usize> {
+    let from = if rest.starts_with('<') {
+        rest.find('>')?
+    } else {
+        0
+    };
+    rest[from..].find(')').map(|at| from + at)
+}
+
 /// Give each Markdown image in a reply a line of its own and a width, so
 /// it shows as a picture rather than a text-sized glyph. Code is left alone.
 pub(crate) fn sized_images(text: &str) -> std::borrow::Cow<'_, str> {
@@ -338,13 +387,14 @@ pub(crate) fn sized_images(text: &str) -> std::borrow::Cow<'_, str> {
             if !in_code
                 && rest.starts_with("![")
                 && let Some(close) = rest.find("](")
-                && let Some(end) = rest[close + 2..].find(')')
+                && let Some(end) = link_end(&rest[close + 2..])
             {
                 let alt = &rest[2..close];
-                let url = rest[close + 2..close + 2 + end]
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("");
+                let address = &rest[close + 2..close + 2 + end];
+                let url = match address.strip_prefix('<').and_then(|a| a.split_once('>')) {
+                    Some((url, _)) => url,
+                    None => address.split_whitespace().next().unwrap_or(""),
+                };
                 if !alt.contains(']') && !url.is_empty() {
                     let len = out.trim_end_matches([' ', '\t']).len();
                     out.truncate(len);
@@ -3920,6 +3970,43 @@ mod tests {
         assert_eq!(sized_images("`![x](y)`"), "`![x](y)`");
         assert_eq!(sized_images("```\n![x](y)\n```\n"), "```\n![x](y)\n```\n");
         assert_eq!(sized_images("no images"), "no images");
+        // As Codex writes a path with spaces.
+        assert_eq!(
+            sized_images("![x](</my (own)/a b.png>)"),
+            sized_images("![x](/A)").replace("/A", "/my (own)/a b.png")
+        );
+    }
+
+    #[test]
+    fn a_link_shows_once_it_is_whole() {
+        let whole = "See [a](/b), [the \u{e4} page](</my (own) site/index.html>)";
+        let shown = |upto: usize| arrived(&whole[..upto]);
+        for upto in (0..whole.len()).filter(|&at| whole.is_char_boundary(at)) {
+            let expected = match upto {
+                0..=4 => &whole[..upto],
+                5..=10 => "See ",
+                11..=13 => &whole[..upto],
+                _ => "See [a](/b), ",
+            };
+            assert_eq!(shown(upto), expected, "{upto}");
+        }
+        assert_eq!(arrived(whole), whole);
+        for (text, expected) in [
+            ("Look: ![x](/a.p", "Look: "),
+            ("Files:\n- [a](</b", "Files:\n"),
+            ("1. [a](</b", "1. "),
+            ("[![x](/a.png)](https://a.exa", ""),
+            ("- [ ] to do", "- [ ] to do"),
+            ("a [1] b", "a [1] b"),
+            ("a[0", "a"),
+            ("a] (b", "a] (b"),
+            ("a](b", "a](b"),
+            ("[open\nnext", "[open\nnext"),
+        ] {
+            assert_eq!(arrived(text), expected);
+        }
+        let long = format!("[{}", "a".repeat(3000));
+        assert_eq!(arrived(&long), long);
     }
 
     #[test]

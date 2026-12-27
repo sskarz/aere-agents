@@ -7318,6 +7318,70 @@ async fn an_agents_own_mode_is_picked_by_its_name() {
     assert_eq!(now(&p), (Some(PermissionMode::Auto), None));
 }
 
+/// What a step gave can come after its turn, or in a later one.
+#[tokio::test]
+async fn a_step_that_ends_after_its_turn_keeps_what_it_gave() {
+    use loft_harness::{HarnessEvent, ToolResult};
+    let step = |id: &str| HarnessEvent::ItemStarted {
+        native_id: id.into(),
+        body: ItemBody::ToolCall {
+            tool: "Shell".into(),
+            tool_kind: loft_protocol::ToolKind::Command,
+            title: "serve".into(),
+            input: serde_json::json!({}),
+            output: None,
+            is_error: false,
+            images: vec![],
+        },
+        parent: None,
+    };
+    let end = |id: &str, output: &str| HarnessEvent::ItemCompleted {
+        native_id: id.into(),
+        body: None,
+        tool_result: Some(ToolResult {
+            output: output.into(),
+            is_error: false,
+            images: vec![],
+        }),
+        status: ItemStatus::Completed,
+    };
+    let gave = |p: &Played| -> Vec<Option<String>> {
+        let (_, _, items, _) = thread_snapshot(&p.core, &p.thread.id);
+        let of = |item: loft_protocol::Item| match item.body {
+            ItemBody::ToolCall { output, .. } => {
+                assert_eq!(item.status, ItemStatus::Completed);
+                Some(output)
+            }
+            _ => None,
+        };
+        items.into_iter().filter_map(of).collect()
+    };
+    let title = |s: &str| HarnessEvent::Title(s.into());
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    let gone = HarnessEvent::ItemCompleted {
+        native_id: "b".into(),
+        body: None,
+        tool_result: None,
+        status: ItemStatus::Completed,
+    };
+    s.turn(vec![step("a"), step("b"), gone]).await;
+    p.until(turn_done).await;
+    assert_eq!(gave(&p), [None, None]);
+    s.says(vec![end("a", "one"), title("said")]);
+    p.until(|t, _| t.title == "said").await;
+    assert_eq!(gave(&p), [Some("one".into()), None]);
+    // An id used again is the new step's.
+    p.send("more").await;
+    s.turn(vec![step("a"), end("a", "new"), end("b", "two")])
+        .await;
+    s.says(vec![title("more")]);
+    p.until(|t, _| t.title == "more").await;
+    let now = ["one", "two", "new"].map(|o| Some(o.to_owned()));
+    assert_eq!(gave(&p), now);
+}
+
 /// `PlayedHarness`, but its list of modes takes until the test says so.
 struct ListsLate {
     played: PlayedHarness,

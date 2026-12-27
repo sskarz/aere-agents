@@ -207,8 +207,24 @@ async fn run(
     if write_json(&stdin, &init).is_err() {
         return RunEnd::Eof;
     }
+    let mut look_at: Option<tokio::time::Instant> = None;
     loop {
+        look_at = t.next_look().map(|wait| {
+            let next = tokio::time::Instant::now() + wait;
+            look_at.map_or(next, |at| at.min(next))
+        });
         tokio::select! {
+            () = async {
+                match look_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                look_at = None;
+                if dispatch(&events, &stdin, &mut waiting, t.look()).is_err() {
+                    return RunEnd::Eof;
+                }
+            }
             line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
@@ -775,6 +791,50 @@ mod tests {
         was_told(&log, &[r#""permissions":"another""#]).await;
         let _ = session.commands.send(SessionCommand::Shutdown);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A command that Codex has passed, and no longer runs, ends for us too.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_no_longer_runs_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.cwd = dir.path().to_owned();
+        c.binary = Some(dir.path().join("codex"));
+        let script = r#"#!/bin/sh
+started() { printf '{"method":"item/started","params":{"threadId":"T","item":%s}}\n' "$1"; }
+while read -r line; do
+id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+case "$line" in
+*'"initialize"'*) echo "{\"id\":$id,\"result\":{}}";;
+*'"thread/start"'*) echo "{\"id\":$id,\"result\":{\"thread\":{\"id\":\"T\"}}}";;
+*'"turn/start"'*)
+started '{"type":"commandExecution","id":"c","command":"x","processId":"1"}'
+started '{"type":"agentMessage","id":"m"}';;
+*backgroundTerminals*) echo "{\"id\":$id,\"result\":{\"data\":[],\"nextCursor\":null}}";;
+esac
+done
+"#;
+        loft_config::write_program(c.binary.as_ref().unwrap(), script).unwrap();
+        let mut session = CodexHarness.open_session(c).unwrap();
+        let start = SessionCommand::StartTurn(loft_harness::TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+            handoff: None,
+            name_for: None,
+        });
+        session.commands.send(start).unwrap();
+        let ended = async {
+            while let Some(event) = session.events.recv().await {
+                if let HarnessEvent::ItemCompleted { native_id, .. } = event {
+                    return native_id;
+                }
+            }
+            panic!("the agent is gone")
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+        assert_eq!(ended.unwrap(), "c");
+        let _ = session.commands.send(SessionCommand::Shutdown);
     }
 
     /// One too old to list its profiles still gives its models, and what

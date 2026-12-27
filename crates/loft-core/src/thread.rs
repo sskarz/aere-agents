@@ -25,6 +25,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
+/// So many open steps of earlier turns are remembered at most.
+const MAX_LEFT_OPEN: usize = 1000;
 /// What an agent is sent to go on with a turn that was cut off.
 const CARRY_ON: &str = "Continue where you left off.";
 
@@ -265,6 +267,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         active_handoff: None,
         pending_handoff_ctx: None,
         items: HashMap::new(),
+        left_open: HashMap::new(),
         subagents: HashMap::new(),
         requests: HashMap::new(),
         setup_asked: None,
@@ -351,6 +354,10 @@ struct ThreadActor {
     pending_handoff_ctx: Option<HandoffContext>,
     /// native item id → app item id (current session).
     items: HashMap<String, ItemId>,
+    /// The same for steps that ended without what they gave, by a turn's end
+    /// or by themselves: it can come later (Codex, when a command leaves
+    /// something running).
+    left_open: HashMap<String, ItemId>,
     /// Subagents (native id → item) for the whole session: background ones
     /// keep working after their turn ends, and their steps must still find
     /// their parent.
@@ -2959,6 +2966,7 @@ impl ThreadActor {
                 {
                     self.subagents.insert(native_id.clone(), item.id.clone());
                 }
+                self.left_open.remove(&native_id);
                 self.items.insert(native_id, item.id.clone());
                 self.core.live().insert(item.id.clone(), item.clone());
                 self.core.commit(vec![Event::ItemUpserted { item }])?;
@@ -3057,9 +3065,10 @@ impl ThreadActor {
                 tool_result,
                 status,
             } => {
-                let item_id = match self.items.get(&native_id) {
-                    Some(id) => id.clone(),
-                    None => return Ok(()),
+                let known = self.items.get(&native_id);
+                let Some(item_id) = known.or_else(|| self.left_open.get(&native_id)).cloned()
+                else {
+                    return Ok(());
                 };
                 let mut item = match self.core.live().remove(&item_id) {
                     Some(item) => item,
@@ -3092,6 +3101,11 @@ impl ThreadActor {
                     *output = Some(result.output);
                     *is_error = result.is_error;
                     *images = if stored.is_empty() { kept } else { stored };
+                    self.left_open.remove(&native_id);
+                } else if matches!(item.body, ItemBody::ToolCall { output: None, .. }) {
+                    // What it gave can still come (Codex, whose command was
+                    // found to run no more).
+                    self.leave_open(native_id, item_id);
                 }
                 item.status = status;
                 item.updated_at_ms = now_ms();
@@ -3241,6 +3255,13 @@ impl ThreadActor {
         });
     }
 
+    fn leave_open(&mut self, native_id: String, item: ItemId) {
+        if self.left_open.len() >= MAX_LEFT_OPEN {
+            self.left_open.clear();
+        }
+        self.left_open.insert(native_id, item);
+    }
+
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
         self.session = None;
         let harness = self.session_harness.take();
@@ -3264,6 +3285,7 @@ impl ThreadActor {
             if let Err(err) = self.finish_turn(TurnStatus::Failed, None, Some(msg)) {
                 tracing::error!(%err, "failed to record session loss");
             }
+            self.left_open.clear();
         }
     }
 
@@ -3302,6 +3324,7 @@ impl ThreadActor {
             self.items.clear();
             self.dirty.clear();
         }
+        self.left_open.clear();
         self.subagents.clear();
         // What it asked outside a turn; a turn's end sees to its own.
         if self.turn.is_none() && !self.requests.is_empty() {
@@ -3402,11 +3425,15 @@ impl ThreadActor {
                 .collect()
         };
         // Close anything else still streaming.
-        for item_id in self.items.values() {
-            if keep.values().any(|k| k == item_id) {
+        let mut left_open = Vec::new();
+        for (native, item_id) in &self.items {
+            if keep.contains_key(native) {
                 continue;
             }
             if let Some(mut item) = self.core.live().remove(item_id) {
+                if matches!(item.body, ItemBody::ToolCall { .. }) {
+                    left_open.push((native.clone(), item_id.clone()));
+                }
                 item.status = if status == TurnStatus::Failed {
                     ItemStatus::Failed
                 } else {
@@ -3417,6 +3444,9 @@ impl ThreadActor {
         }
         self.dirty.retain(|id| keep.values().any(|k| k == id));
         self.items = keep;
+        for (native_id, item_id) in left_open {
+            self.leave_open(native_id, item_id);
+        }
         // First, so that a store that fails can't leave the turn's yeses standing.
         self.core.sites_turn_ended(&self.thread.id);
         events.extend(self.expire_requests()?);

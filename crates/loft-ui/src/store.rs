@@ -5235,7 +5235,8 @@ impl ThreadState {
         // and over as it grows.
         if let ItemBody::AssistantMessage { text } = &item.body {
             // `set_text` appends incrementally when the new text extends the old.
-            Self::sync_markdown_text(&mut self.markdown, &item.id, text, cx);
+            let shown = crate::items::arrived(text);
+            Self::sync_markdown_text(&mut self.markdown, &item.id, shown, cx);
             // A chunk that may close an inline code span, on a daemon
             // elsewhere: what is in it might be a file there.
             if self.elsewhere && delta.text.contains('`') {

@@ -10,6 +10,7 @@ use loft_protocol::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub enum Out {
@@ -24,6 +25,30 @@ pub enum Out {
 
 /// A mode Codex was told: its level, and the profile it is.
 type Mode = (Option<PermissionMode>, Option<String>);
+
+/// A command of the running turn that hasn't been said to have ended.
+#[derive(Debug, Default)]
+struct OpenCommand {
+    /// It ran: Codex named its process or listed it, it wrote something, or
+    /// the question about it was answered.
+    ran: bool,
+    /// Our name for the question about it, while that is open.
+    asked: Option<String>,
+    /// Codex has gone on to something else since.
+    passed: bool,
+    /// The last look didn't find it.
+    missed: bool,
+}
+
+/// How soon Codex is asked whether a command it has passed still runs. Each
+/// look that finds it is followed by one twice as late.
+const FIRST_LOOK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
+const LAST_LOOK: Duration = Duration::from_secs(60);
+/// The same for commands left running, once the turn is over: their end is
+/// said, but should it be lost, the agent would never rest.
+const LEFT_RUNNING_LOOK: Duration = Duration::from_secs(600);
+/// More are never open at once: their ends were lost.
+const MAX_OPEN: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
@@ -213,6 +238,10 @@ pub struct Translator {
     goal_active: bool,
     /// Commands Codex left running (its background terminals).
     terminals: bool,
+    commands: HashMap<String, OpenCommand>,
+    look_in: Duration,
+    /// The request that looks for them.
+    look: Option<u64>,
     /// The last `Holds` said.
     holds: bool,
     next_note: u64,
@@ -991,6 +1020,84 @@ impl Translator {
         vec![Out::Event(HarnessEvent::Holds(now))]
     }
 
+    /// When to [`Self::look`], if nothing else is said. The end of a command
+    /// can come late or never (openai/codex#64531): then it would seem to run
+    /// until its turn is over, and Codex to hold something for ever.
+    pub fn next_look(&self) -> Option<Duration> {
+        let mut open = self.commands.values();
+        if open.any(|c| c.passed && c.asked.is_none()) {
+            return Some(self.look_in);
+        }
+        self.terminals.then_some(LEFT_RUNNING_LOOK)
+    }
+
+    /// The question of that name is closed: what it was about runs now, or
+    /// its end is due.
+    fn answered(&mut self, name: &str) {
+        for command in self.commands.values_mut() {
+            if command.asked.as_deref() == Some(name) {
+                command.asked = None;
+                command.ran = true;
+                self.look_in = FIRST_LOOK;
+            }
+        }
+    }
+
+    pub fn look(&mut self) -> Vec<Out> {
+        self.look_in = (self.look_in * 2).min(LAST_LOOK);
+        let ask = self.ask_terminals();
+        self.look = ask.is_some().then_some(self.next_id);
+        ask.into_iter().collect()
+    }
+
+    /// `running`: what Codex lists. A command that is missing twice in a row
+    /// has ended; the first time its end may still be on its way.
+    fn looked(&mut self, running: &[Value]) -> Vec<Out> {
+        let listed: HashSet<&str> = (running.iter())
+            .filter_map(|c| c.get("itemId").and_then(Value::as_str))
+            .collect();
+        let mut ended = Vec::new();
+        for (id, command) in &mut self.commands {
+            let is_there = listed.contains(id.as_str());
+            command.ran |= is_there;
+            if is_there || !command.ran {
+                command.missed = false;
+            } else if std::mem::replace(&mut command.missed, true) {
+                ended.push(id.clone());
+            } else {
+                self.look_in = FIRST_LOOK;
+            }
+        }
+        let end = |native_id: String| {
+            self.commands.remove(&native_id);
+            Out::Event(HarnessEvent::ItemCompleted {
+                native_id,
+                body: None,
+                tool_result: None,
+                status: ItemStatus::Completed,
+            })
+        };
+        ended.into_iter().map(end).collect()
+    }
+
+    /// Codex begins with `item`: the commands still open were passed.
+    fn passes(&mut self, item: &Value) {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+        for (_, command) in self.commands.iter_mut().filter(|(open, _)| *open != id) {
+            if !std::mem::replace(&mut command.passed, true) {
+                self.look_in = FIRST_LOOK;
+            }
+        }
+        if item.get("type").and_then(Value::as_str) != Some("commandExecution") {
+            return;
+        }
+        if self.commands.len() >= MAX_OPEN {
+            self.commands.clear();
+        }
+        let command = self.commands.entry(id.to_owned()).or_default();
+        command.ran |= item.get("processId").is_some_and(Value::is_string);
+    }
+
     /// Ask which commands Codex left running.
     fn ask_terminals(&mut self) -> Option<Out> {
         let thread = self.thread_id.clone()?;
@@ -1375,6 +1482,7 @@ impl Translator {
         let Some(open) = self.approvals.take(request_id) else {
             return vec![];
         };
+        self.answered(request_id);
         if decision == DecisionKind::DenyAndStop {
             self.interrupted = true;
         }
@@ -1533,11 +1641,16 @@ impl Translator {
                 if self.pending.values().any(|p| *p == Pending::Terminals) {
                     return vec![]; // a later answer is on its way
                 }
-                self.terminals = v
-                    .pointer("/result/data")
-                    .and_then(Value::as_array)
-                    .is_some_and(|running| !running.is_empty());
-                return self.holds();
+                let running = v.pointer("/result/data").and_then(Value::as_array);
+                self.terminals = running.is_some_and(|running| !running.is_empty());
+                let mut out = self.holds();
+                let is_whole = v.pointer("/result/nextCursor").is_none_or(Value::is_null);
+                if self.look.take() == Some(id)
+                    && let Some(running) = running.filter(|_| is_whole)
+                {
+                    out.extend(self.looked(running));
+                }
+                return out;
             }
             // Codex's turn toward the goal has begun already, as ours.
             Pending::GoalStart if v.get("error").is_none() && !self.own_turn_pending => {
@@ -1811,6 +1924,9 @@ impl Translator {
         if method == "serverRequest/resolved" {
             let id = p.get("requestId").map(id_string).unwrap_or_default();
             let withdrawn = self.approvals.withdraw(&id);
+            if let Some(name) = &withdrawn {
+                self.answered(name);
+            }
             return withdrawn
                 .map(|native_id| Out::Event(HarnessEvent::RequestResolved { native_id }))
                 .into_iter()
@@ -1863,6 +1979,7 @@ impl Translator {
                 if item.get("type").and_then(Value::as_str) == Some("contextCompaction") {
                     self.compacting = item.get("id").and_then(Value::as_str).map(str::to_owned);
                 }
+                self.passes(item);
                 item_started(item, &self.cwd)
                     .map(|e| vec![Out::Event(e)])
                     .unwrap_or_default()
@@ -1890,6 +2007,9 @@ impl Translator {
             }
             "item/completed" => {
                 let item = p.get("item").unwrap_or(&Value::Null);
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    self.commands.remove(id);
+                }
                 let mut out: Vec<Out> = item_completed(item, &self.cwd)
                     .map(Out::Event)
                     .into_iter()
@@ -1907,6 +2027,10 @@ impl Translator {
                 delta(p, DeltaChannel::Reasoning)
             }
             "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                let id = p.get("itemId").and_then(Value::as_str);
+                if let Some(command) = id.and_then(|id| self.commands.get_mut(id)) {
+                    command.ran = true;
+                }
                 delta(p, DeltaChannel::Output)
             }
             "account/rateLimits/updated" => {
@@ -1973,6 +2097,8 @@ impl Translator {
                 self.turn_id = None;
                 self.turn_modes.clear();
                 self.interrupted = false;
+                // With the turn their steps are over, whatever still runs.
+                self.commands.clear();
                 out.extend(marker);
                 if status == TurnStatus::Failed
                     && matches!(
@@ -2043,7 +2169,7 @@ impl Translator {
         let mut shown = true;
         let (kind, request_kind, title, detail) = match method {
             "item/commandExecution/requestApproval" => {
-                let cmd = asked_command(p);
+                let cmd = whole_command(p);
                 command = p
                     .get("proposedExecpolicyAmendment")
                     .and_then(Value::as_array)
@@ -2210,21 +2336,24 @@ impl Translator {
                     "id": id,
                     "error": { "code": -32600, "message": "This request could not be shown to the user" }
                 }))];
-                out.extend(
-                    refused.open.map(|(native_id, _)| {
-                        Out::Event(HarnessEvent::RequestResolved { native_id })
-                    }),
-                );
+                out.extend(refused.open.map(|(native_id, _)| {
+                    self.answered(&native_id);
+                    Out::Event(HarnessEvent::RequestResolved { native_id })
+                }));
                 return out;
             }
         };
+        let related_item = p.get("itemId").and_then(Value::as_str).map(str::to_owned);
+        if let Some(command) = related_item.as_ref().and_then(|i| self.commands.get_mut(i)) {
+            command.asked = Some(native_id.clone());
+        }
         vec![Out::Event(HarnessEvent::RequestOpened {
             native_id,
             kind: request_kind,
             title,
             detail,
             options,
-            related_item: p.get("itemId").and_then(Value::as_str).map(str::to_owned),
+            related_item,
         })]
     }
 }
@@ -2278,29 +2407,30 @@ fn delta(p: &Value, channel: DeltaChannel) -> Vec<Out> {
     })]
 }
 
-/// The command a request is about, whole. `commandActions` is Codex's short
-/// form for display and leaves parts out.
-fn asked_command(p: &Value) -> String {
-    let raw = p.get("command").and_then(Value::as_str).unwrap_or_default();
-    for shell in [
-        "/bin/zsh -lc '",
-        "/bin/bash -lc '",
-        "bash -lc '",
-        "zsh -lc '",
-    ] {
-        // Only when all of it is one quoted text; else the line as it is.
-        if let Some(inner) = raw
-            .strip_prefix(shell)
-            .and_then(|rest| rest.strip_suffix('\''))
-            && !inner.contains('\'')
-        {
-            return inner.to_owned();
-        }
+/// The command `v` is about, whole: what the login shell Codex wraps it in is
+/// given (`/bin/zsh -lc "echo 'a b'"` is `echo 'a b'`). Only when that is all
+/// there is, else the line as it came. `commandActions` is Codex's short form
+/// for display and leaves parts out.
+fn whole_command(v: &Value) -> String {
+    let raw = v.get("command").and_then(Value::as_str).unwrap_or_default();
+    // No more of a long line than it takes to know.
+    let words: Vec<String> = shlex::Shlex::new(raw).take(4).collect();
+    if let [shell, flag, script] = words.as_slice()
+        // From elsewhere, the person had better see which one it is.
+        && ["", "/bin/", "/usr/bin/"].iter().any(|dir| {
+            let name = shell.strip_prefix(dir);
+            matches!(name, Some("bash" | "zsh" | "sh"))
+        })
+        && flag == "-lc"
+        // Codex put it together so; a comment, say, would be lost.
+        && shlex::try_join(words.iter().map(String::as_str)).is_ok_and(|line| line == raw)
+    {
+        return script.clone();
     }
     raw.to_owned()
 }
 
-/// `/bin/zsh -lc 'touch x'` → `touch x` (prefer Codex's parsed actions).
+/// A command in few words: what Codex says it does, else all of it.
 fn display_command(item: &Value) -> String {
     let actions: Vec<&str> = item
         .get("commandActions")
@@ -2311,19 +2441,11 @@ fn display_command(item: &Value) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    if !actions.is_empty() {
-        return actions.join(" && ");
+    if actions.is_empty() {
+        whole_command(item)
+    } else {
+        actions.join(" && ")
     }
-    let raw = item
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    for prefix in ["/bin/zsh -lc ", "/bin/bash -lc ", "bash -lc ", "zsh -lc "] {
-        if let Some(rest) = raw.strip_prefix(prefix) {
-            return rest.trim_matches('\'').to_owned();
-        }
-    }
-    raw.to_owned()
 }
 
 fn change_paths(item: &Value, cwd: &str) -> Vec<String> {
@@ -2380,15 +2502,12 @@ fn tool_body(item: &Value, cwd: &str) -> Option<ItemBody> {
         images: Vec::new(),
     };
     Some(match item.get("type").and_then(Value::as_str)? {
-        "commandExecution" => {
-            let cmd = display_command(item);
-            tool(
-                "Shell",
-                ToolKind::Command,
-                one_line(&cmd, 200),
-                json!({ "command": cmd }),
-            )
-        }
+        "commandExecution" => tool(
+            "Shell",
+            ToolKind::Command,
+            one_line(&display_command(item), 200),
+            json!({ "command": whole_command(item) }),
+        ),
         "fileChange" => {
             let paths = change_paths(item, cwd);
             let first = paths.first().cloned().unwrap_or_default();
@@ -3698,6 +3817,176 @@ mod tests {
             matches!(&out[1], Out::Event(HarnessEvent::RequestResolved { native_id }) if *native_id == fourth)
         );
         assert!(t.respond(&fourth, DecisionKind::AllowOnce, None).is_empty());
+    }
+
+    /// As Codex 0.180.0 wrote them.
+    #[test]
+    fn a_command_comes_whole_out_of_its_shell() {
+        for (raw, command) in [
+            (
+                r###"/bin/bash -lc "rg -n 'Paper, |Ink' docs""###,
+                r###"rg -n 'Paper, |Ink' docs"###,
+            ),
+            (
+                r###"/bin/bash -lc "echo \"it's\" # note""###,
+                r###"echo "it's" # note"###,
+            ),
+            (
+                r###"/bin/bash -lc "echo a && cat 'b c.txt' | head -3""###,
+                r###"echo a && cat 'b c.txt' | head -3"###,
+            ),
+            (
+                r###"/bin/bash -lc 'echo $HOME `date` "x'"\\ny\"
+echo two""###,
+                r###"echo $HOME `date` "x\ny"
+echo two"###,
+            ),
+            (
+                r###"/bin/bash -lc "echo '"'!x'"' \"a'b\\\"c\"""###,
+                r###"echo '!x' "a'b\"c""###,
+            ),
+        ] {
+            assert_eq!(whole_command(&json!({ "command": raw })), command);
+        }
+        for raw in [
+            "bash -lc 'a' # b",
+            "bash -lc a b",
+            "/tmp/bash -lc 'a b'",
+            "/usrbash -lc 'a b'",
+            "bash -c 'a'",
+            "python -lc 'a b'",
+            "bash -lc 'a",
+            "npm  test",
+        ] {
+            assert_eq!(whole_command(&json!({ "command": raw })), raw);
+        }
+        // A step is called by its short form, and has all of it.
+        let step = json!({"type": "commandExecution", "id": "i",
+            "command": "/bin/bash -lc 'cd docs && cat a.txt'",
+            "commandActions": [{"type": "read", "command": "cat a.txt"}]});
+        let Some(HarnessEvent::ItemStarted {
+            body: ItemBody::ToolCall { title, input, .. },
+            ..
+        }) = item_started(&step, "/w")
+        else {
+            panic!()
+        };
+        assert_eq!(title, "cat a.txt");
+        assert_eq!(input["command"], "cd docs && cat a.txt");
+    }
+
+    /// What an end that never came leaves open is looked for, and ended once
+    /// it is missing twice in a row.
+    #[test]
+    fn a_command_whose_end_never_comes_is_looked_for() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T".into());
+        let item = |method: &str, kind: &str, id: &str, process: Value| {
+            json!({"method": method, "params": {"threadId": "T", "item": {
+                "type": kind, "id": id, "command": "x", "processId": process}}})
+        };
+        let started = |id: &str, process| item("item/started", "commandExecution", id, process);
+        // Whom a look ends, with `data` for an answer.
+        let look = |t: &mut Translator, rest: Value| -> Vec<String> {
+            let asked = t.look();
+            let [Out::Send(ask)] = asked.as_slice() else {
+                panic!("{asked:?}")
+            };
+            assert_eq!(ask["method"], "thread/backgroundTerminals/list");
+            let mut answer = json!({"id": ask["id"]});
+            answer
+                .as_object_mut()
+                .unwrap()
+                .extend(rest.as_object().unwrap().clone());
+            let out = t.on_value(&answer);
+            let ended = |e: &HarnessEvent| match e {
+                HarnessEvent::ItemCompleted { native_id, .. } => Some(native_id.clone()),
+                _ => None,
+            };
+            events(&out).into_iter().filter_map(ended).collect()
+        };
+        let lists = |ids: &[&str]| {
+            let data: Vec<_> = ids.iter().map(|id| json!({"itemId": id})).collect();
+            json!({"result": {"data": data, "nextCursor": null}})
+        };
+        assert_eq!(t.next_look(), None);
+        t.on_value(&started("a", json!("1")));
+        assert_eq!(t.next_look(), None, "it is what Codex is at");
+        // This one waits for the person.
+        t.on_value(&started("b", Value::Null));
+        assert_eq!(t.next_look(), Some(FIRST_LOOK));
+        assert!(look(&mut t, lists(&["a"])).is_empty());
+        assert_eq!(t.next_look(), Some(FIRST_LOOK * 2), "less and less often");
+        for _ in 0..12 {
+            assert!(look(&mut t, lists(&["a"])).is_empty());
+        }
+        assert_eq!(t.next_look(), Some(LAST_LOOK));
+
+        assert!(look(&mut t, lists(&[])).is_empty());
+        assert_eq!(t.next_look(), Some(FIRST_LOOK));
+        // No answer is none.
+        for nothing in [
+            json!({"error": {"code": -32600, "message": "unknown"}}),
+            json!({"result": {}}),
+            json!({"result": {"data": [], "nextCursor": "more"}}),
+        ] {
+            assert!(look(&mut t, nothing).is_empty());
+        }
+        assert!(look(&mut t, lists(&["a"])).is_empty());
+        assert!(look(&mut t, lists(&[])).is_empty(), "not twice in a row");
+        assert_eq!(look(&mut t, lists(&[])), ["a"]);
+        assert!(look(&mut t, lists(&[])).is_empty(), "b never ran");
+        // Once it has, it is as good as any.
+        assert!(look(&mut t, lists(&["b"])).is_empty());
+        assert!(look(&mut t, lists(&[])).is_empty());
+        t.on_value(&item("item/completed", "commandExecution", "b", json!("2")));
+        assert!(look(&mut t, lists(&[])).is_empty(), "its end came");
+
+        // Nothing of a turn that is over is looked for, but what still runs
+        // is, seldom: the agent doesn't rest as long.
+        t.on_value(&started("c", json!("3")));
+        t.on_value(&item("item/started", "agentMessage", "m", Value::Null));
+        assert!(t.next_look().is_some());
+        let over = json!({"method": "turn/completed",
+            "params": {"threadId": "T", "turn": {"id": "U", "status": "completed"}}});
+        let out = t.on_value(&over);
+        let Some(Out::Send(ask)) = out.last() else {
+            panic!("{out:?}")
+        };
+        assert_eq!(t.next_look(), None);
+        t.on_value(&json!({"id": ask["id"], "result": {"data": [{"itemId": "c"}]}}));
+        assert_eq!(t.next_look(), Some(LEFT_RUNNING_LOOK));
+        assert!(look(&mut t, lists(&[])).is_empty());
+        assert_eq!(t.next_look(), None);
+        // An end that comes now still counts.
+        let end = item("item/completed", "commandExecution", "c", json!("3"));
+        let out = t.on_value(&end);
+        assert!(matches!(
+            events(&out)[..],
+            [HarnessEvent::ItemCompleted { .. }]
+        ));
+
+        // One the person is asked about can wait as long as they like. Once
+        // they have answered, it ran, whatever its process.
+        t.on_value(&started("d", Value::Null));
+        let question = json!({"id": 90, "method": "item/commandExecution/requestApproval",
+            "params": {"threadId": "T", "itemId": "d", "command": "x"}});
+        let out = t.on_value(&question);
+        let [HarnessEvent::RequestOpened { native_id, .. }] = events(&out)[..] else {
+            panic!("{out:?}")
+        };
+        t.on_value(&item("item/started", "agentMessage", "n", Value::Null));
+        assert_eq!(t.next_look(), None);
+        t.respond(native_id, DecisionKind::AllowOnce, None);
+        assert_eq!(t.next_look(), Some(FIRST_LOOK));
+        assert!(look(&mut t, lists(&[])).is_empty());
+        assert_eq!(look(&mut t, lists(&[])), ["d"]);
+        // So has one that wrote something.
+        t.on_value(&started("e", Value::Null));
+        t.on_value(&json!({"method": "item/commandExecution/outputDelta",
+            "params": {"threadId": "T", "itemId": "e", "delta": "x"}}));
+        assert!(look(&mut t, lists(&[])).is_empty());
+        assert_eq!(look(&mut t, lists(&[])), ["e"]);
     }
 
     #[test]

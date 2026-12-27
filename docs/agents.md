@@ -59,6 +59,14 @@ Changing the agent, or a setting it takes only from its start, ends it at once a
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
 
+## Codex's commands
+
+Codex can say late, or never, that a command has ended ([openai/codex#64531](https://github.com/openai/codex/issues/64531); seen on a Mac when the command leaves something running that holds its output). So an end counts also after its turn, and in a later one. While a command stands open that Codex has gone on from, Codex is asked what still runs (`thread/backgroundTerminals/list`, after 5 seconds, then less and less often), and a command that is missing twice in a row has ended. While the person is asked about one, it isn't looked for: it hasn't run (its `processId` is null). What still runs after the turn is asked for once in 10 minutes, or an agent whose command ended unsaid would never rest.
+
+A command comes wrapped in the login shell, in quotes of several kinds (`/bin/zsh -lc "rg -n 'a |b' docs"`). It is taken out with `shlex`, and only when wrapping it again gives the same line; else the line is shown as it came. A step is called by Codex's short form (`commandActions`) and has the whole command in it; a question shows the whole command.
+
+Its links have the address in angle brackets, so that it can have spaces: `[name](</my site/index.html>)`. A link or picture that is still arriving isn't shown until it is whole (`items::arrived`).
+
 ## The agents
 
 | Agent | How it is run | A message into the running turn | Its own title |
