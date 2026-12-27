@@ -320,9 +320,16 @@ fn a_chat_nobody_sees_is_not_built_and_comes_back_as_it_was(cx: &mut TestAppCont
     let (top, read) = (app.top("long"), app.read("long"));
     assert_eq!(top, LONG / 2);
 
+    // Leaving it builds nothing of it either.
     app.opens("other");
-    app.built("long");
+    assert_eq!(app.built("long"), [0, 0]);
+    app.built("other");
     app.writes("long", 20);
+    assert_eq!(
+        app.built("other"),
+        [0, 0],
+        "nor the one that is on the screen"
+    );
     app.draws();
     assert_eq!(app.built("long"), [0, 0]);
 

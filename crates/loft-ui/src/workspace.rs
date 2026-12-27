@@ -2457,7 +2457,13 @@ impl WorkspaceView {
     ) -> Entity<TextareaState> {
         let id = thread.read(cx).id.clone();
         if !self.observed.contains_key(&id) {
-            let sub = cx.observe(thread, |_, _, cx| cx.notify());
+            // (An agent may write in a chat that isn't on the screen any more. The inbox shows something of every chat.)
+            let sub = cx.observe(thread, |this, thread, cx| {
+                let store = this.store.read(cx);
+                if store.inbox_open || store.panes().contains(&thread.read(cx).id) {
+                    cx.notify();
+                }
+            });
             self.observed.insert(id.clone(), sub);
         }
         let placeholder_now = thread

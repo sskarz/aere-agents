@@ -41,19 +41,43 @@ const MOST_BYTES: u64 = 4 * 1024 * 1024;
 const MOST_ENTRIES: usize = 20_000;
 const MOST_DEEP: usize = 32;
 const MOST_LINKS: usize = 40;
+/// How much is read for one agent altogether, what a file that is only seen
+/// counts, and how many things are brought at most.
+const MOST_ALTOGETHER: usize = 16 * 1024 * 1024;
+const A_LOOK: usize = 200;
+const MOST_THINGS: usize = 1000;
 /// How much of one thing the person is shown.
 const MOST_SHOWN: usize = 2000;
 
-/// `cwd` and the folders above it: all of them, or up to the repository's.
-pub fn folders_up(cwd: &Path, all: bool) -> Vec<PathBuf> {
-    let up = || cwd.ancestors().map(Path::to_path_buf);
-    if all {
-        return up().collect();
-    }
-    match up().position(|dir| dir.join(".git").exists()) {
-        Some(root) => up().take(root + 1).collect(),
-        None => vec![cwd.to_path_buf()],
-    }
+/// The root of the repository `cwd` is in.
+pub fn repository(cwd: &Path) -> Option<&Path> {
+    // Git passes over a folder of that name without anything in it.
+    let is_root = |dir: &&Path| {
+        let git = dir.join(".git");
+        git.is_file() || git.join("HEAD").symlink_metadata().is_ok()
+    };
+    cwd.ancestors().find(is_root)
+}
+
+/// `cwd` and the folders above it, up to the repository's; without one all
+/// of them.
+pub fn folders_up(cwd: &Path) -> Vec<PathBuf> {
+    let root = repository(cwd);
+    let within = |dir: &&Path| root.is_none_or(|root| dir.starts_with(root));
+    let folders = cwd.ancestors().take_while(within);
+    folders.map(Path::to_path_buf).collect()
+}
+
+/// The checkout that the one with this root was added to by
+/// `git worktree add`.
+fn main_checkout(root: &Path) -> Option<PathBuf> {
+    let line = |file: &Path| Some(read(file)?.ok()?.trim_end().to_owned());
+    let own = line(&root.join(".git"))?;
+    let own = root.join(own.strip_prefix("gitdir:")?.trim_start());
+    let shared = own.join(line(&own.join("commondir"))?);
+    let main = loft_config::canonicalize(shared).ok()?;
+    let main = main.parent()?;
+    (loft_config::canonicalize(root).ok()? != main).then(|| main.to_path_buf())
 }
 
 /// `path` as the person knows it, from `cwd`.
@@ -142,7 +166,7 @@ const ELSEWHERE: &str = "a link that leads elsewhere for each program";
 
 /// The text of a settings file, or why it can't be read; `None` when there
 /// is none.
-pub fn read(path: &Path) -> Option<Result<String, Unread>> {
+fn read(path: &Path) -> Option<Result<String, Unread>> {
     use std::io::Read as _;
     if unclear(path) {
         return Some(Err(Unread::new(ELSEWHERE)));
@@ -171,19 +195,12 @@ pub fn read(path: &Path) -> Option<Result<String, Unread>> {
     })
 }
 
-/// The JSON of a settings file, with comments or without. `None` when there
-/// is none, or it can't be made sense of.
-pub fn parsed(path: &Path) -> Option<Value> {
-    from_text(&read(path)?.ok()?)
-}
-
 const FILLED_IN: [&str; 2] = ["{env:", "{file:"];
 
-/// As [`parsed`], of a file whose text the agent fills in first: `{env:A}`
-/// and `{file:a}` stand for something else, wherever they are. That says the
-/// same to all only within a text, so not in a file with comments.
-pub fn parsed_when_filled_in(path: &Path) -> Option<Value> {
-    let text = read(path)?.ok()?;
+/// As [`from_text`], of a text the agent fills in first: `{env:A}` and
+/// `{file:a}` stand for something else, wherever they are. That says the
+/// same to all only within a text, so not in one with comments.
+fn from_filled_in(text: &str) -> Option<Value> {
     let plain = |c: char| c.is_alphanumeric() || " _-./~\\:".contains(c);
     let clear = FILLED_IN.iter().all(|start| {
         let mut places = text.split(start).skip(1);
@@ -193,11 +210,12 @@ pub fn parsed_when_filled_in(path: &Path) -> Option<Value> {
         })
     });
     if FILLED_IN.iter().any(|start| text.contains(start)) {
-        return serde_json::from_str(&text).ok().filter(|_| clear);
+        return serde_json::from_str(text).ok().filter(|_| clear);
     }
-    from_text(&text)
+    from_text(text)
 }
 
+/// JSON with comments or without. `None` when it can't be made sense of.
 fn from_text(text: &str) -> Option<Value> {
     let strict = serde_json::from_str(text).ok();
     strict.or_else(|| serde_json::from_str(&without_comments(text)?).ok())
@@ -271,34 +289,96 @@ impl Walk<'_> {
 }
 
 /// The files in `dir` with one of `extensions` (all of them when that is
-/// empty), those of folders in it too, in order; and why these may not be
-/// all.
-fn files_in(dir: &Path, extensions: &[&str]) -> (Vec<PathBuf>, Option<&'static str>) {
-    if unclear(dir) {
-        return (Vec::new(), Some(ELSEWHERE));
-    }
+/// empty), those of folders in it too, in order.
+fn files_in<'a>(dir: &Path, extensions: &'a [&'a str]) -> Walk<'a> {
     let mut walk = Walk {
         extensions,
         files: Vec::new(),
         looked_at: 0,
         more: None,
     };
-    walk.folder(dir, &mut Vec::new());
-    (walk.files, walk.more)
+    if unclear(dir) {
+        walk.more = Some(ELSEWHERE);
+    } else {
+        walk.folder(dir, &mut Vec::new());
+    }
+    walk
 }
 
 /// Collects what is brought to an agent that works in `cwd`.
 pub struct Finder<'a> {
     cwd: &'a Path,
+    /// The main checkout, when `cwd` is in another one, and this one's root.
+    main: Option<(PathBuf, &'a Path)>,
     found: Vec<Brought>,
+    /// How much more is read.
+    left: usize,
+    /// There is more than is looked at: that was said, and no more is.
+    is_full: bool,
 }
 
 impl<'a> Finder<'a> {
     pub fn new(cwd: &'a Path) -> Self {
+        let main = |root| Some((main_checkout(root)?, root));
         Self {
             cwd,
+            main: repository(cwd).and_then(main),
             found: Vec::new(),
+            left: MOST_ALTOGETHER,
+            is_full: false,
         }
+    }
+
+    /// The main checkout's folders that `cwd` and those above it are in this
+    /// one, its root last. Some agents take settings from there, too.
+    pub fn in_main_checkout(&self) -> Vec<PathBuf> {
+        let Some((main, root)) = &self.main else {
+            return Vec::new();
+        };
+        let folders = folders_up(self.cwd);
+        let there = |dir: &PathBuf| Some(main.join(dir.strip_prefix(root).ok()?));
+        folders.iter().filter_map(there).collect()
+    }
+
+    fn spend(&mut self, bytes: usize) {
+        self.left = self.left.saturating_sub(bytes);
+        if self.left == 0 {
+            self.no_more();
+        }
+    }
+
+    fn no_more(&mut self) {
+        if !std::mem::replace(&mut self.is_full, true) {
+            self.found.push(Brought {
+                file: "everything else".into(),
+                name: String::new(),
+                what: "more settings than are looked at".into(),
+                whole: None,
+            });
+        }
+    }
+
+    /// The text of a settings file, or why it can't be read; `None` when
+    /// there is none, or no more is looked at.
+    pub fn read(&mut self, path: &Path) -> Option<Result<String, Unread>> {
+        if self.is_full {
+            return None;
+        }
+        let size = path.metadata().map_or(0, |found| found.len());
+        self.spend(size.min(MOST_BYTES) as usize);
+        read(path).filter(|_| !self.is_full)
+    }
+
+    /// The JSON of a settings file, with comments or without. `None` when
+    /// there is none, or it can't be made sense of.
+    pub fn parsed(&mut self, path: &Path) -> Option<Value> {
+        from_text(&self.read(path)?.ok()?)
+    }
+
+    /// As [`Self::parsed`], for an agent that fills in `{env:A}` and
+    /// `{file:a}`.
+    pub fn parsed_when_filled_in(&mut self, path: &Path) -> Option<Value> {
+        from_filled_in(&self.read(path)?.ok()?)
     }
 
     pub fn found(self) -> Vec<Brought> {
@@ -335,6 +415,18 @@ impl<'a> Finder<'a> {
     }
 
     fn push(&mut self, path: &Path, name: &str, what: String, whole: Option<String>) {
+        if self.is_full || self.found.len() >= MOST_THINGS {
+            return self.no_more();
+        }
+        // The same in the main checkout: said once.
+        let here = self.main.as_ref().and_then(|(main, root)| {
+            let path = path.strip_prefix(main).ok()?;
+            Some(shown(&root.join(path), self.cwd))
+        });
+        let same = |b: &Brought| Some(&b.file) == here.as_ref() && b.name == name;
+        if whole.is_some() && self.found.iter().any(|b| same(b) && b.whole == whole) {
+            return;
+        }
         self.found.push(Brought {
             file: shown(path, self.cwd),
             name: name.to_owned(),
@@ -345,7 +437,7 @@ impl<'a> Finder<'a> {
 
     /// All of a file, whatever it says.
     pub fn whole(&mut self, path: &Path) {
-        match read(path) {
+        match self.read(path) {
             Some(Ok(text)) if !text.trim().is_empty() => {
                 self.add(path, "", text.trim().to_owned());
             }
@@ -356,18 +448,22 @@ impl<'a> Finder<'a> {
 
     /// Hands each file in `dir` with one of `extensions` to `look`.
     pub fn each(&mut self, dir: &Path, extensions: &[&str], look: impl Fn(&mut Self, &Path)) {
-        let (files, more) = files_in(dir, extensions);
-        for file in files {
+        if self.is_full {
+            return;
+        }
+        let walk = files_in(dir, extensions);
+        self.spend(walk.looked_at * A_LOOK);
+        for file in walk.files {
             look(self, &file);
         }
-        if let Some(why) = more {
+        if let Some(why) = walk.more {
             self.push(dir, "", why.into(), None);
         }
     }
 
     /// A program the agent loads: that it does says enough.
     pub fn program(&mut self, path: &Path) {
-        if let Some(text) = read(path) {
+        if let Some(text) = self.read(path) {
             let whole = text.map_or_else(|unread| unread.whole, Some);
             self.push(path, "", "runs in the agent".into(), whole);
         }
@@ -377,7 +473,7 @@ impl<'a> Finder<'a> {
     /// allow nothing; the ones in `lists` entry by entry. A file that can't
     /// be made sense of is brought whole: the agent may see more in it.
     pub fn settings(&mut self, path: &Path, plain: &[&str], lists: &[&str]) {
-        match parsed(path) {
+        match self.parsed(path) {
             Some(value) => self.value(path, &value, plain, lists),
             None => self.whole(path),
         }
@@ -408,7 +504,7 @@ impl<'a> Finder<'a> {
     /// they do is say no or ask ([`MAY_REFUSE`]). Agents differ in what they
     /// read there, so it is passed over only when each line of it is plain.
     pub fn front_matter(&mut self, path: &Path, keys: &[&str]) {
-        let text = match read(path) {
+        let text = match self.read(path) {
             Some(Ok(text)) => text.replace("\r\n", "\n"),
             Some(Err(_)) => return self.whole(path),
             None => return,
@@ -625,6 +721,11 @@ fn without_comments(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn found_in(dir: &Path, extensions: &[&str]) -> (Vec<PathBuf>, Option<&'static str>) {
+        let walk = files_in(dir, extensions);
+        (walk.files, walk.more)
+    }
+
     fn brought(file: &str, name: &str, what: &str) -> Brought {
         let own = str::to_owned;
         Brought {
@@ -770,17 +871,18 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("a.json");
         let write = |text: &str| std::fs::write(&file, text).unwrap();
+        let parsed = || Finder::new(temp.path()).parsed(&file);
         for text in [
             "{\"a\": 1 // b\r\n}",
             "{\"a\": 1, /* b\r */ // \tc\n}",
             "{\"a\": 1 //",
         ] {
             write(text);
-            assert_eq!(parsed(&file).is_some(), text.contains('}'), "{text:?}");
+            assert_eq!(parsed().is_some(), text.contains('}'), "{text:?}");
         }
         for end in ['\r', '\u{b}', '\u{85}', '\u{2028}', '\u{2029}'] {
             write(&format!("{{\"a\": 1 // x{end}, \"b\": 2\n}}"));
-            assert_eq!(parsed(&file), None, "{end:?}");
+            assert_eq!(parsed(), None, "{end:?}");
         }
         for (text, clear) in [
             (r#"{"a": "{env:HOME}", "b": "{file:~/a b.txt}"}"#, true),
@@ -790,8 +892,9 @@ mod tests {
             ("{\"a\": 1 /* {fi{env:x}le:y} */}", false),
         ] {
             write(text);
-            assert!(parsed(&file).is_some());
-            assert_eq!(parsed_when_filled_in(&file).is_some(), clear, "{text}");
+            assert!(parsed().is_some());
+            let filled_in = Finder::new(temp.path()).parsed_when_filled_in(&file);
+            assert_eq!(filled_in.is_some(), clear, "{text}");
         }
     }
 
@@ -802,15 +905,123 @@ mod tests {
         let deep = dir.join("a/b");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(dir.join(".git"), "gitdir: x").unwrap();
-        let up = folders_up(&deep, false);
-        assert_eq!(up, [deep.clone(), dir.join("a"), dir.clone()]);
-        assert!(folders_up(&deep, true).len() > up.len());
+        let up = [deep.clone(), dir.join("a"), dir.clone()];
+        assert_eq!(folders_up(&deep), up);
+        assert_eq!(repository(&deep), Some(&*dir));
+        // One with nothing in it is none.
+        std::fs::create_dir(dir.join("a/.git")).unwrap();
+        assert_eq!(folders_up(&deep), up);
+        std::fs::write(dir.join("a/.git/HEAD"), "").unwrap();
+        assert_eq!(folders_up(&deep), up[..2]);
+        std::fs::remove_dir_all(dir.join("a/.git")).unwrap();
         assert_eq!(shown(&dir.join("x"), &deep), "../../x");
         assert_eq!(shown(&deep.join("c/x"), &deep), "c/x");
         std::fs::write(deep.join("x.md"), "").unwrap();
         std::fs::write(deep.join("y.txt"), "").unwrap();
-        assert_eq!(files_in(&dir, &["md"]), (vec![deep.join("x.md")], None));
-        assert_eq!(files_in(&dir.join("none"), &[]), (vec![], None));
+        assert_eq!(found_in(&dir, &["md"]), (vec![deep.join("x.md")], None));
+        assert_eq!(found_in(&dir.join("none"), &[]), (vec![], None));
+        // Without a repository, all of them.
+        std::fs::remove_file(dir.join(".git")).unwrap();
+        if repository(&dir).is_none() {
+            assert_eq!(folders_up(&deep).len(), deep.ancestors().count());
+        }
+    }
+
+    /// `main` with a linked worktree beside it and a folder `app` in both.
+    fn worktree(dir: &Path) -> (PathBuf, PathBuf) {
+        let (main, linked) = (dir.join("main"), dir.join("linked"));
+        let own = main.join(".git/worktrees/linked");
+        for folder in [&own, &main.join("app"), &linked.join("app")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(own.join("commondir"), "../..\n").unwrap();
+        let line = format!("gitdir: {}\n", own.display());
+        std::fs::write(linked.join(".git"), line).unwrap();
+        (main, linked)
+    }
+
+    #[test]
+    fn a_linked_worktree_knows_its_main_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(temp.path()).unwrap();
+        let (main, linked) = worktree(&dir);
+        let from = |cwd: &Path| Finder::new(cwd).in_main_checkout();
+        assert_eq!(from(&linked), std::slice::from_ref(&main));
+        let app = linked.join("app");
+        assert_eq!(from(&app), [main.join("app"), main.clone()]);
+        assert!(from(&main).is_empty());
+        // As `git worktree add --relative-paths` has it.
+        let line = "gitdir: ../main/.git/worktrees/linked\n";
+        std::fs::write(linked.join(".git"), line).unwrap();
+        assert_eq!(from(&linked), std::slice::from_ref(&main));
+        // A submodule has no other checkout.
+        std::fs::remove_file(main.join(".git/worktrees/linked/commondir")).unwrap();
+        assert!(from(&linked).is_empty());
+    }
+
+    #[test]
+    fn what_both_checkouts_have_is_said_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = loft_config::canonicalize(temp.path()).unwrap();
+        let (main, linked) = worktree(&dir);
+        let look = |here: &str, there: &str| {
+            std::fs::write(linked.join("a.md"), here).unwrap();
+            std::fs::write(main.join("a.md"), there).unwrap();
+            let mut finder = Finder::new(&linked);
+            for dir in [&linked, &main] {
+                finder.whole(&dir.join("a.md"));
+            }
+            let found = finder.found();
+            let files = found.into_iter().map(|b| b.file);
+            files.collect::<Vec<_>>()
+        };
+        assert_eq!(look("x", "x"), ["a.md"]);
+        assert_eq!(look("x", "y"), ["a.md", "../main/a.md"]);
+        assert_eq!(look("", "x"), ["../main/a.md"]);
+    }
+
+    #[test]
+    fn only_so_much_is_looked_at_altogether() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let look = |look: &dyn Fn(&mut Finder)| {
+            let mut finder = Finder::new(dir);
+            look(&mut finder);
+            finder.whole(&dir.join("last.md"));
+            finder.found()
+        };
+        let ends = |found: &[Brought]| {
+            let last = found.last().unwrap();
+            assert_eq!(last.file, "everything else");
+            assert_eq!(last.whole, None);
+            found.iter().filter(|b| b.whole.is_none()).count() == 1
+        };
+        std::fs::write(dir.join("last.md"), "x").unwrap();
+        std::fs::write(dir.join("a.md"), "x".repeat(MOST_BYTES as usize)).unwrap();
+        // The same one again and again, whether it brings something or not.
+        let found = look(&|f| (0..100).for_each(|_| f.whole(&dir.join("a.md"))));
+        assert!(ends(&found));
+        let kept = found.iter().filter_map(|b| b.whole.as_ref());
+        assert!(kept.map(String::len).sum::<usize>() < MOST_ALTOGETHER);
+        let front = |f: &mut Finder| f.front_matter(&dir.join("a.md"), &["hooks"]);
+        assert_eq!(look(&|f| (0..100).for_each(|_| front(f))).len(), 1);
+        assert_eq!(look(&|f| (0..2).for_each(|_| front(f)))[0].file, "last.md");
+        // Many small things, and many files that are only seen.
+        let many: Vec<String> = (0..2000).map(|n| format!("\"k{n}\": 1")).collect();
+        let many = format!("{{{}}}", many.join(","));
+        std::fs::write(dir.join("many.json"), many).unwrap();
+        let found = look(&|f| f.settings(&dir.join("many.json"), &[], &[]));
+        assert!(ends(&found));
+        assert_eq!(found.len(), MOST_THINGS + 1);
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for n in 0..100 {
+            std::fs::write(folder.join(n.to_string()), "").unwrap();
+        }
+        let all = MOST_ALTOGETHER / A_LOOK / 100 + 1;
+        let each = |f: &mut Finder| f.each(&folder, &["md"], |_, _| {});
+        assert_eq!(look(&|f| (0..all).for_each(|_| each(f))).len(), 1);
+        assert_eq!(look(&|f| each(f))[0].file, "last.md");
     }
 
     #[test]
@@ -851,8 +1062,8 @@ mod tests {
             std::fs::write(want.last().unwrap(), "").unwrap();
             std::fs::write(folder.join(".DS_Store"), "\0").unwrap();
         }
-        assert_eq!(files_in(temp.path(), &["md"]), (want.clone(), None));
-        assert_eq!(files_in(temp.path(), &[]), (want, None));
+        assert_eq!(found_in(temp.path(), &["md"]), (want.clone(), None));
+        assert_eq!(found_in(temp.path(), &[]), (want, None));
         // As far as is reasonable.
         let deep = temp.path().join(vec!["d"; MOST_DEEP + 1].join("/"));
         std::fs::create_dir_all(deep).unwrap();
@@ -875,7 +1086,7 @@ mod tests {
         std::os::unix::fs::symlink(&first, &short).unwrap();
         std::fs::create_dir_all(short.join(&half)).unwrap();
         std::fs::write(short.join(&half).join("a.md"), "x").unwrap();
-        let (files, why) = files_in(&short, &["md"]);
+        let (files, why) = found_in(&short, &["md"]);
         assert_eq!((files, why), (vec![], Some("a folder that can't be read")));
         // One whose name here is too long.
         let long = "x".repeat(250);
@@ -887,7 +1098,7 @@ mod tests {
             std::os::unix::fs::symlink(&to, at.join(&long)).unwrap();
             at = to;
         }
-        let why = files_in(&temp.path().join("d"), &["md"]).1;
+        let why = found_in(&temp.path().join("d"), &["md"]).1;
         assert_eq!(why, Some("a file that can't be read"));
     }
 
@@ -913,7 +1124,7 @@ mod tests {
             let name = |f: &PathBuf| shown(f, &dir);
             found.iter().map(name).collect()
         };
-        let (files, why) = files_in(&dir, &["md"]);
+        let (files, why) = found_in(&dir, &["md"]);
         assert_eq!(
             (names(files), why),
             (vec!["good/a.md".into(), "real/a.md".into()], None)
@@ -925,10 +1136,10 @@ mod tests {
             assert!(!cfg!(target_os = "linux") || read(&path).unwrap().is_err());
         }
         if cfg!(target_os = "linux") {
-            let (files, why) = files_in(&dir, &["md"]);
+            let (files, why) = found_in(&dir, &["md"]);
             assert_eq!(names(files), ["good/a.md", "own", "real/a.md"]);
             assert_eq!(why, None);
-            assert_eq!(files_in(&dir.join("own"), &["md"]).1, Some(ELSEWHERE));
+            assert_eq!(found_in(&dir.join("own"), &["md"]).1, Some(ELSEWHERE));
         }
     }
 }
