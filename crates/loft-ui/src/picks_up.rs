@@ -45,6 +45,25 @@ pub(crate) fn said(items: &[Item], lead: &[usize]) -> Vec<usize> {
     said
 }
 
+/// Whether another agent went on with this turn, which a limit had ended: then
+/// the line says why it stopped, and it hasn't failed.
+pub(crate) fn went_on(model: &ThreadModel, turn_ix: usize) -> bool {
+    let next = model.turns.get(turn_ix + 1);
+    next.is_some_and(|next| {
+        (model.items.iter())
+            .find(|i| i.turn_id.as_ref() == Some(&next.id))
+            .is_some_and(|i| {
+                matches!(
+                    i.body,
+                    ItemBody::Handoff {
+                        carries_on: true,
+                        ..
+                    }
+                )
+            })
+    })
+}
+
 /// "Codex picks up", and why.
 fn words(
     from: &HarnessId,
@@ -340,6 +359,20 @@ mod tests {
             ran_low: false,
             carries_on,
         })
+    }
+
+    #[test]
+    fn a_turn_another_agent_went_on_with_has_not_failed() {
+        for carries_on in [true, false] {
+            let mut model = chat(CODEX, &[CLAUDE, CODEX], json!({}));
+            assert!(!went_on(&model, 0));
+            for (turn, item) in [(0, message("one")), (1, handoff(carries_on))] {
+                let turn_id = Some(model.turns[turn].id.clone());
+                model.items.push(Item { turn_id, ..item });
+            }
+            assert_eq!(went_on(&model, 0), carries_on);
+            assert!(!went_on(&model, 1));
+        }
     }
 
     fn message(text: &str) -> Item {

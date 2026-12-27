@@ -585,12 +585,13 @@ impl ThreadActor {
                 let _ = reply.send(self.show_view(title, html, make));
             }
             ThreadCmd::Interrupt { reply } => {
-                let res = match (&self.session, &self.turn) {
-                    (Some(s), Some(_)) => {
-                        let _ = s.commands.send(SessionCommand::Interrupt);
-                        Ok(Response::Ok)
-                    }
-                    _ => Err(ErrorBody::new(ErrorCode::Conflict, "no running turn")),
+                let res = if let (Some(s), Some(_)) = (&self.session, &self.turn) {
+                    let _ = s.commands.send(SessionCommand::Interrupt);
+                    Ok(Response::Ok)
+                } else if self.stop_changing() {
+                    Ok(Response::Ok)
+                } else {
+                    Err(ErrorBody::new(ErrorCode::Conflict, "no running turn"))
                 };
                 let _ = reply.send(res);
             }
@@ -1303,7 +1304,7 @@ impl ThreadActor {
                     omitted_items: plan.prepared.omitted_items,
                     delivery: None,
                     text: plan.prepared.context.inline.clone(),
-                    told: Some(plan.told),
+                    told: Some(Box::new(plan.told)),
                     ran_low: self.thread.ran_low,
                     carries_on: self.carries_on && text == CARRY_ON,
                 },
@@ -2926,6 +2927,7 @@ impl ThreadActor {
             self.thread.limit = limit;
             self.core.limit_changed(&self.thread.id, limit);
         }
+        self.may_change(status);
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
         });

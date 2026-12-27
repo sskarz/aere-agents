@@ -72,7 +72,12 @@ pub fn is_steer(items: &[loft_protocol::Item], ix: usize) -> bool {
         .iter()
         .rev()
         .take_while(|earlier| earlier.turn_id.as_ref() == Some(turn))
-        .any(|earlier| earlier.parent_id.is_none() && !is_said(earlier))
+        .any(|earlier| {
+            earlier.parent_id.is_none()
+                && !is_said(earlier)
+                // It opens the turn: the agent that takes over is told first.
+                && !matches!(earlier.body, ItemBody::Handoff { .. })
+        })
 }
 
 #[cfg(test)]
@@ -143,6 +148,23 @@ mod steer_tests {
             note(&turn, "ok"),
         ];
         assert!(!is_steer(&items, 0) && !is_steer(&items, 1));
+    }
+
+    #[test]
+    fn the_first_message_to_another_agent_is_no_steer() {
+        let turn = TurnId::new();
+        let handoff = serde_json::json!({
+            "kind": "handoff", "from_harness": "claude", "from_model": null, "to_harness": "codex",
+            "strategy": "full", "selected_items": 2, "omitted_items": 0, "delivery": "injected",
+            "text": "",
+        });
+        let items = vec![
+            item(&turn, serde_json::from_value(handoff).unwrap()),
+            said(&turn, "go on"),
+            note(&turn, "ok"),
+            said(&turn, "wait"),
+        ];
+        assert!(!is_steer(&items, 1) && is_steer(&items, 3));
     }
 
     fn thought(turn: &TurnId, text: &str, status: ItemStatus) -> Item {
@@ -4355,12 +4377,17 @@ impl ThreadState {
             if !done {
                 continue;
             }
-            let visible: Vec<usize> = rest[..answer_at]
+            let mut visible: Vec<usize> = rest[..answer_at]
                 .iter()
                 .copied()
                 .filter(|&i| is_error(i))
                 .chain(rest[answer_at..].iter().copied())
                 .collect();
+            if visible.last().is_some_and(|&i| is_error(i))
+                && crate::picks_up::went_on(model, turn_ix)
+            {
+                visible.pop();
+            }
             push_runs(&mut rows, items, &visible);
             rows.push(Row::TurnFooter { turn_ix });
         }

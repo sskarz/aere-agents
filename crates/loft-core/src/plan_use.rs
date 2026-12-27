@@ -324,6 +324,10 @@ mod tests {
             let plans = plans.clone();
             async move { plans.ask(&codex(), None).await.is_some() }
         });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!second.is_finished());
         plans.heard(&codex(), &report(30));
         drop(asks);
         assert!(!second.await.unwrap());

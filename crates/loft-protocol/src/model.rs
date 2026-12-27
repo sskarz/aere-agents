@@ -834,7 +834,7 @@ pub enum ItemBody {
         text: String,
         /// `text` in short, for the person.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        told: Option<Told>,
+        told: Option<Box<Told>>,
         /// The person's setting changed the agent, because the one before
         /// ran low (`[threads] when_low`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

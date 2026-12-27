@@ -17,10 +17,10 @@
 //!   many times without a word from the person.
 
 use super::{ThreadActor, ThreadCmd};
+use crate::CoreResult;
 use crate::agent_limits::{label, rank};
 use crate::forks::harness_display;
 use crate::plan_use::Other;
-use crate::{CoreResult, internal};
 use loft_protocol::{
     AttachmentRef, ErrorBody, ErrorCode, HarnessId, Item, ItemBody, ItemStatus, LowUsage,
     NoticeLevel, OtherAgent, PermissionMode, Response, ThreadStatus, Told, TurnStatus,
@@ -145,10 +145,32 @@ impl ThreadActor {
         Ok(())
     }
 
-    /// Whether the thread is between two agents, for who waits for it.
+    /// Whether the thread is between two agents, or between two messages
+    /// until it's known who gets the next, for who waits for it.
     pub(super) fn say_if_changing(&self) {
-        let changing = self.look.decides || self.carries_on;
+        let changing = self.look.decides || self.look.holds_queue || self.carries_on;
         self.core.plan_use.set_changing(&self.thread.id, changing);
+    }
+
+    /// A turn is over as `status`, which nobody was told yet: nobody takes the
+    /// thread for idle before [`Self::say_if_changing`] knows.
+    pub(super) fn may_change(&self, status: TurnStatus) {
+        let next = status == TurnStatus::Completed && !self.queue.is_empty();
+        if next || (self.thread.limit.is_some() && self.when_low() != WhenLow::Ask) {
+            self.core.plan_use.set_changing(&self.thread.id, true);
+        }
+    }
+
+    /// The person stopped it before another agent went on. What is in line
+    /// stays there, as when they stop a turn.
+    pub(super) fn stop_changing(&mut self) -> bool {
+        let changing = self.look.decides || self.look.holds_queue || self.carries_on;
+        if changing {
+            self.look.holds_queue = false;
+            self.carries_on = false;
+            self.look_is_moot();
+        }
+        changing
     }
 
     /// A turn ended as `status`: see whether the agent is nearly out.
@@ -359,15 +381,12 @@ impl ThreadActor {
         // The timeline says who took over with the next message, which is when
         // the new agent hears of the thread.
         self.thread.ran_low = by_itself;
-        self.save_quietly()?;
-        if self.carries_on {
-            let tx = self
-                .self_tx
-                .upgrade()
-                .ok_or_else(|| internal("the thread is closing"))?;
+        if self.carries_on
+            && let Some(tx) = self.self_tx.upgrade()
+        {
             let _ = tx.send(ThreadCmd::CarryOn);
         }
-        Ok(())
+        self.save_quietly()
     }
 
     /// The new agent goes on with the turn a limit ended, once the old one has
@@ -479,16 +498,35 @@ pub(super) fn told<'a>(items: impl Iterator<Item = &'a Item>) -> Told {
 /// A message as one line of at most [`MAX_LINE`] letters.
 fn short(text: &str) -> String {
     let mut out = String::new();
-    // Not all of a long one is looked at.
-    for word in text.split_whitespace().take(MAX_LINE) {
-        if !out.is_empty() {
-            out.push(' ');
+    let mut words = 0;
+    let mut in_list = false;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // One line has no lists, headings or bold.
+        let item = ["- ", "* ", "• "].iter().find_map(|m| line.strip_prefix(m));
+        if in_list && item.is_some() {
+            out.push_str(" ·");
         }
-        out.extend(word.chars().take(MAX_LINE + 1));
-        if out.chars().count() > MAX_LINE {
-            out = out.chars().take(MAX_LINE).collect();
-            out.push('…');
-            break;
+        in_list = item.is_some();
+        let line = item.unwrap_or(line);
+        let heading = line.trim_start_matches('#');
+        let line = if heading.starts_with(' ') {
+            heading
+        } else {
+            line
+        };
+        for word in line.split_whitespace() {
+            // Not all of a long one is looked at.
+            words += 1;
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let word = word.trim_start_matches("**").trim_end_matches("**");
+            out.extend(word.chars().take(MAX_LINE + 1));
+            if words > MAX_LINE || out.chars().count() > MAX_LINE {
+                out = out.chars().take(MAX_LINE).collect();
+                out.push('…');
+                return out;
+            }
         }
     }
     out

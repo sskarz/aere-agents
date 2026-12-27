@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Workbench services on the core: scoped file access, diffs from
 //! checkpoints, and agent-facing thread queries (ADR-0013).
 
@@ -637,6 +638,8 @@ impl Core {
 
     /// Where a thread stands, for the agent orchestrating it.
     pub(crate) fn thread_outcome(&self, id: &ThreadId) -> CoreResult<serde_json::Value> {
+        // Before the rest, or a turn that begins meanwhile is missed.
+        let changing = self.plan_use.is_changing(id);
         // Asked once a second for every thread an agent is waiting on, so
         // the items are not read whole: only back to the latest answer.
         let (thread, turns, reply, last_activity) = self.with_store(|s| {
@@ -672,9 +675,9 @@ impl Core {
         });
         let status = match thread.status {
             _ if thread.is_waiting() => "waiting_on_background_work",
-            // A limit ended its turn, and another agent may go on with it.
             loft_protocol::ThreadStatus::Archived => "archived",
-            _ if self.plan_use.is_changing(id) => "running",
+            // Another agent may go on with it, or a message is in line.
+            _ if changing => "running",
             loft_protocol::ThreadStatus::Running => "running",
             loft_protocol::ThreadStatus::WaitingApproval => "waiting_for_approval",
             loft_protocol::ThreadStatus::Error => "error",

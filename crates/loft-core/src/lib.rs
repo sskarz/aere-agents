@@ -1911,6 +1911,16 @@ impl Core {
                     .await
             }
             Request::HandOff { thread_id, to } => {
+                if to.is_some() {
+                    if self.load_thread(&thread_id)?.status == ThreadStatus::Archived {
+                        return Err(ErrorBody::new(
+                            ErrorCode::Conflict,
+                            "the thread is archived",
+                        ));
+                    }
+                    let _ = self.env_async().await;
+                    self.ensure_workspace(&thread_id, "").await?;
+                }
                 self.thread_call(&thread_id, |reply| ThreadCmd::HandOff { to, reply })
                     .await
             }
@@ -2905,7 +2915,8 @@ impl Core {
                 if matches!(
                     child.status,
                     ThreadStatus::Running | ThreadStatus::WaitingApproval
-                ) {
+                ) || self.plan_use.is_changing(&child.id)
+                {
                     stopped |= self
                         .thread_call(&child.id, |reply| ThreadCmd::Interrupt { reply })
                         .await

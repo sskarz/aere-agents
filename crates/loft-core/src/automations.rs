@@ -233,7 +233,8 @@ impl Core {
                         && (matches!(
                             t.status,
                             ThreadStatus::Running | ThreadStatus::WaitingApproval
-                        ) || t.is_waiting())
+                        ) || t.is_waiting()
+                            || self.plan_use.is_changing(id))
                 })
             });
             if busy {

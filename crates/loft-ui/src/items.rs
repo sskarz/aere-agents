@@ -3501,6 +3501,7 @@ fn render_turn_footer(
     let ended = match turn.status {
         TurnStatus::Completed => None,
         TurnStatus::Interrupted => Some((IconName::CircleStop, "Stopped", p.muted_foreground)),
+        TurnStatus::Failed if crate::picks_up::went_on(model, turn_ix) => None,
         TurnStatus::Failed => Some((IconName::CircleX, "Failed", p.danger)),
         TurnStatus::Running => return div().into_any_element(),
     };

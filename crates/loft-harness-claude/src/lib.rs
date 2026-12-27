@@ -755,8 +755,6 @@ mod tests {
         );
     }
 
-    /// Claude Code as the engine starts it, with our own tools allowed.
-    #[cfg(unix)]
     #[cfg(unix)]
     #[tokio::test]
     async fn a_running_agent_says_what_is_left_of_its_plan() {
@@ -779,6 +777,8 @@ esac; done
         let _ = session.commands.send(SessionCommand::Shutdown);
     }
 
+    /// Claude Code as the engine starts it, with our own tools allowed.
+    #[cfg(unix)]
     #[tokio::test]
     async fn every_question_of_a_running_agent_reaches_the_person() {
         use serde_json::json;

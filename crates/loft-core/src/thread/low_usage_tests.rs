@@ -772,6 +772,7 @@ async fn a_message_in_line_is_never_left_behind() {
         d.go.notify_one();
         d.heard("claude: asked").await;
         assert_eq!(d.sent(), ["claude (null): wait"]);
+        assert!(d.core.is_busy());
         let to = if let Some(pick) = pick {
             // By hand meanwhile: what the look finds is moot.
             d.pick(pick).await;
@@ -789,6 +790,39 @@ async fn a_message_in_line_is_never_left_behind() {
         let now = d.thread();
         assert_eq!((now.low, now.ran_low), (None, false));
         assert_eq!(now.harness.as_str(), pick.unwrap_or(CLAUDE));
+    }
+}
+
+/// Stop is Stop, also between two agents: neither goes on, and what is in line
+/// stays there.
+#[tokio::test]
+async fn whoever_presses_stop_stops_a_switch_too() {
+    let agents = [(CLAUDE, Some(85.0)), (CODEX, Some(28.0))];
+    for text in ["limit", "wait"] {
+        let d = desk("most_left", &agents, |_| {}).await;
+        let claude = HarnessId(CLAUDE.into());
+        d.core.plan_use.heard(&claude, &report(85.0));
+        d.core.plan_use.grow_old();
+        let shut = d.door.clone().acquire_owned().await.unwrap();
+        d.send(text).await;
+        let asked = if text == "wait" {
+            d.enqueue("next").await;
+            d.go.notify_one();
+            "claude: asked"
+        } else {
+            "codex: asked from outside"
+        };
+        d.heard(asked).await;
+        let status = || d.core.thread_outcome(&d.thread).unwrap()["status"].clone();
+        assert_eq!(status(), "running");
+        let thread_id = d.thread.clone();
+        d.ask(Request::Interrupt { thread_id }).await.unwrap();
+        d.until(|_, _| !d.core.is_busy()).await;
+        drop(shut);
+        d.looks(1).await;
+        assert_eq!(status(), "idle");
+        assert_eq!(d.sent(), [format!("claude (null): {text}")]);
+        assert_eq!(d.thread().harness.as_str(), CLAUDE);
     }
 }
 
@@ -991,6 +1025,12 @@ fn what_the_new_agent_is_told_fits_a_few_lines() {
     };
     assert_eq!(told(&items), expected);
     assert_eq!(told(&[]), Told::default());
+    let list =
+        said("## Layouts\n**Two** are ready:\n\n- One wide - with a story\n- A shelf\n\nBye #2");
+    assert_eq!(
+        told(&[list]).got_to,
+        "Layouts Two are ready: One wide - with a story · A shelf Bye #2"
+    );
     let long = told(&[asked(&"é".repeat(100_000)), asked(&"word ".repeat(100_000))]);
     assert_eq!(long.asked.chars().count(), 241);
     assert_eq!(long.last.chars().count(), 241);
