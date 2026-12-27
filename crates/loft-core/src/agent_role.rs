@@ -165,7 +165,7 @@ fn not_an_agents(what: &str) -> ErrorBody {
     )
 }
 
-fn over() -> ErrorBody {
+pub(crate) fn over() -> ErrorBody {
     ErrorBody::new(ErrorCode::Forbidden, "this agent's session has ended")
 }
 
@@ -543,11 +543,13 @@ impl Core {
             return Ok(());
         }
         let device = self.device_asked_about(id).await?;
+        let phone = named(&device);
         self.ask_about_device(
             agent,
             Wanted::Phone(id.clone()),
-            format!("use {}", named(&device)),
+            format!("use {phone}"),
             "The agent sees and does there what you can.",
+            &phone,
         )
         .await
     }
@@ -562,14 +564,13 @@ impl Core {
             }
             _ => "Removing an app deletes what it has stored.",
         };
+        let device = named(&device);
         self.ask_about_device(
             agent,
             Wanted::Apps(id.clone()),
-            format!(
-                "install and remove apps on {}, and set what they may do there",
-                named(&device)
-            ),
+            format!("install and remove apps on {device}, and set what they may do there"),
             reason,
+            &format!("apps on {device}"),
         )
         .await
     }
@@ -580,12 +581,20 @@ impl Core {
         wanted: Wanted,
         title: String,
         reason: &str,
+        covers: &str,
     ) -> CoreResult<()> {
         let declined = format!(
             "The user declined: {title}. Don't try another way to do it; ask them what they want instead."
         );
-        self.ask_for(agent.thread(), wanted, title, reason.into(), declined)
-            .await?;
+        self.ask_for(
+            agent.thread(),
+            wanted,
+            title,
+            reason.into(),
+            covers,
+            declined,
+        )
+        .await?;
         // An answer that comes after its session ended allows it nothing.
         if agent.is_over() { Err(over()) } else { Ok(()) }
     }

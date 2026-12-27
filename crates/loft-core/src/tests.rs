@@ -3800,6 +3800,26 @@ async fn an_agents_ask_waits_for_the_person() {
     allowed.unwrap();
     let (denied, _) = tokio::join!(ask(), answer_agent(&f.core, &thread.id, DecisionKind::Deny));
     assert_eq!(denied.unwrap_err().code, ErrorCode::Forbidden);
+    // The answer is written down before the thread goes on, however long
+    // whoever asked takes to look.
+    let (noted, heard) = std::sync::mpsc::channel();
+    let asked = f.core.ask_agent_for(
+        &thread.id,
+        "x".into(),
+        "because".into(),
+        None,
+        vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+        move |decision| noted.send(decision).unwrap(),
+    );
+    tokio::pin!(asked);
+    tokio::select! {
+        biased;
+        _ = &mut asked => panic!("nobody answered"),
+        () = std::future::ready(()) => {}
+    }
+    answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce).await;
+    assert_eq!(heard.try_recv(), Ok(DecisionKind::AllowOnce));
+    assert_eq!(asked.await.unwrap(), Some(DecisionKind::AllowOnce));
     let (_, _, _, requests) = thread_snapshot(&f.core, &thread.id);
     assert!(requests.iter().all(|r| r.status == RequestStatus::Resolved));
     assert_eq!(
@@ -3870,6 +3890,14 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
         assert_eq!(
             open[0].title,
             "Agentloft: use bank.example in this project's browser"
+        );
+        assert_eq!(
+            open[0].detail["ask"],
+            "Use bank.example in this project's browser?"
+        );
+        assert_eq!(
+            open[0].detail["covers"],
+            "bank.example in this chat, until Aere stops"
         );
         assert_eq!(
             open[0].options,
@@ -3948,6 +3976,24 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
     f.core.forget_sites();
     assert!(!gate.allows(&bank));
 
+    // Nobody is asked while no agent is there, and somebody is once one
+    // came again.
+    let id = || thread.id.clone();
+    let away = Request::ArchiveThread {
+        thread_id: id(),
+        force: true,
+    };
+    f.core.handle(away).await.unwrap();
+    let back = Request::UnarchiveThread { thread_id: id() };
+    f.core.handle(back).await.unwrap();
+    gate.ask(bank.clone(), false).await.unwrap_err();
+    turn("four").await;
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    yes.unwrap();
+
     // An agent that may do anything on this computer isn't asked.
     f.core
         .handle(Request::SetPermissionMode {
@@ -3980,6 +4026,140 @@ async fn a_yes_for_a_site_ends_with_its_turn() {
     });
     wait_for(&f.core, &thread.id, turn_done).await;
     assert!(!gate.allows(&bank));
+}
+
+/// So does one given between two turns when the agent's session ends, and
+/// one given in a turn when the chat is put away in the middle of it. What
+/// was asked there and not answered isn't open any more either.
+#[tokio::test]
+async fn a_yes_for_a_site_ends_with_its_session() {
+    let (f, thread, ends) = handed().await;
+    let gate = f.core.site_gate(&thread.id);
+    let bank = crate::sites::Site::of("https://bank.example/").unwrap();
+    let allow = async || {
+        let (yes, ()) = tokio::join!(
+            gate.ask(bank.clone(), false),
+            answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+        );
+        yes.unwrap();
+        assert!(gate.allows(&bank));
+    };
+    ends.emit(loft_harness::HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    wait_for(&f.core, &thread.id, turn_done).await;
+    allow().await;
+    ends.emit(loft_harness::HarnessEvent::Exited {
+        code: Some(0),
+        stderr_tail: String::new(),
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while gate.allows(&bank) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the yes outlived the session");
+    // Nobody is asked for an agent that has gone.
+    let asked = thread_snapshot(&f.core, &thread.id).3.len();
+    gate.ask(bank.clone(), false).await.unwrap_err();
+    assert_eq!(thread_snapshot(&f.core, &thread.id).3.len(), asked);
+
+    let (f, thread, ends) = handed().await;
+    let gate = f.core.site_gate(&thread.id);
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    yes.unwrap();
+    ends.emit(asks("rm"));
+    wait_for(&f.core, &thread.id, |t, _| {
+        t.status == ThreadStatus::WaitingApproval
+    })
+    .await;
+    assert!(gate.allows(&bank));
+    // It ends when it is told to, and not before.
+    let mut ends = ends;
+    tokio::spawn(async move {
+        while !matches!(
+            ends.commands.recv().await,
+            Some(loft_harness::SessionCommand::Shutdown) | None
+        ) {}
+        drop(ends);
+    });
+    f.core
+        .handle(Request::ArchiveThread {
+            thread_id: thread.id.clone(),
+            force: true,
+        })
+        .await
+        .unwrap();
+    assert!(!gate.allows(&bank));
+    // Nor for one whose chat was put away: it stays where it is, also when
+    // a script the agent left behind calls the person.
+    gate.ask(bank.clone(), false).await.unwrap_err();
+    let come = loft_page_script::BrowserCommand::Handoff {
+        reason: "come".into(),
+        timeout_secs: Some(1),
+    };
+    let over = f.core.browser_call(&thread.id, None, come).await;
+    assert_eq!(over.unwrap_err().code, ErrorCode::Forbidden);
+    let (t, _, _, requests) = thread_snapshot(&f.core, &thread.id);
+    assert_eq!(t.status, ThreadStatus::Archived);
+    assert!(
+        requests.iter().all(|r| r.status != RequestStatus::Open),
+        "{requests:?}"
+    );
+}
+
+/// A thread's new session may begin before its old one has ended, and that
+/// end takes nothing from it. A thread that is being stopped has no agent
+/// from the first moment on.
+#[tokio::test]
+async fn an_old_sessions_late_end_is_not_the_new_ones() {
+    let (f, thread, mut old, mut sessions) = handed_on().await;
+    let gate = f.core.site_gate(&thread.id);
+    let bank = crate::sites::Site::of("https://bank.example/").unwrap();
+    old.emit(loft_harness::HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    wait_for(&f.core, &thread.id, turn_done).await;
+    // As when the thread moves to another folder, but slower to end.
+    let actor = crate::lock(&f.core.threads).remove(&thread.id).unwrap();
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "on".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    let _new = sessions.recv().await.unwrap();
+    drop(actor);
+    while !matches!(
+        old.commands.recv().await.expect("the old session is told"),
+        loft_harness::SessionCommand::Shutdown
+    ) {}
+    drop(old);
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    yes.unwrap();
+    assert!(gate.allows(&bank));
+
+    let stop = f.core.stop_thread_actor(&thread.id);
+    tokio::pin!(stop);
+    tokio::select! {
+        biased;
+        () = &mut stop => panic!("it ended before it was told"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(f.core.sites.agent_left(&thread.id));
 }
 
 /// A project's browser keeps its sign-ins in a folder of its own, which
@@ -6967,6 +7147,17 @@ impl Harness for HandedHarness {
 
 /// A thread in a turn, and the agent's side of it.
 async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
+    let (f, thread, ends, _) = handed_on().await;
+    (f, thread, ends)
+}
+
+/// The same, with the sessions that come after.
+async fn handed_on() -> (
+    Fixture,
+    Thread,
+    loft_harness::SessionEnds,
+    tokio::sync::mpsc::UnboundedReceiver<loft_harness::SessionEnds>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("db.sqlite");
     let (tx, mut sessions) = tokio::sync::mpsc::unbounded_channel();
@@ -6990,7 +7181,7 @@ async fn handed() -> (Fixture, Thread, loft_harness::SessionEnds) {
         _dir: dir,
         db,
     };
-    (f, thread, ends)
+    (f, thread, ends, sessions)
 }
 
 fn asks(name: &str) -> loft_harness::HarnessEvent {

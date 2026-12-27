@@ -1246,6 +1246,8 @@ async fn every_use_of_a_phone_is_asked_about() {
     for card in cards {
         // An emulator may have the same name.
         assert!(card.title.contains("use your phone “"), "{}", card.title);
+        let covers = card.detail["covers"].as_str().unwrap();
+        assert!(covers.starts_with("your phone “"), "{covers}");
     }
 }
 
@@ -1308,6 +1310,10 @@ async fn an_agent_asks_before_it_changes_a_devices_apps() {
         let title = "Agentloft: install and remove apps on the simulator “Fake Phone” (iOS 0.0), \
                      and set what they may do there";
         assert_eq!(card.title, title);
+        assert_eq!(
+            card.detail["covers"],
+            "apps on the simulator “Fake Phone” (iOS 0.0) in this chat, until Aere stops"
+        );
     }
     // Starting one that is there isn't asked about.
     let launch = core.handle_agent(app(DeviceApp::Launch { app: name() }), &agent);

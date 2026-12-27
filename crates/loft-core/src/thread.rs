@@ -20,15 +20,21 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) type Reply = oneshot::Sender<CoreResult<Response>>;
 
+/// What is done with the person's answer to an agent's ask.
+pub(crate) type Decided = Box<dyn FnOnce(DecisionKind) + Send>;
+
 pub(crate) enum ThreadCmd {
     /// The agent asks to do something that deletes or lasts beyond its
     /// turn (`Core::ask_agent`): ask the person; `decided` gets their
-    /// answer, one of `options` (dropped unanswered if the turn ends first).
+    /// answer, one of `options`, before anything else happens in the thread
+    /// (dropped unanswered if the turn ends first).
     AskAgent {
         title: String,
         reason: String,
+        /// What a yes that lasts covers, if one is among the options.
+        covers: Option<String>,
         options: Vec<DecisionKind>,
-        decided: oneshot::Sender<DecisionKind>,
+        decided: Decided,
     },
     SendMessage {
         text: String,
@@ -217,6 +223,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         thread,
         session: None,
         session_key: None,
+        agent_there: None,
         session_harness: None,
         session_pid: None,
         restart_session: false,
@@ -274,6 +281,8 @@ struct ThreadActor {
     session: Option<SessionHandle>,
     /// What `session`'s own programs show the daemon; goes when it does.
     session_key: Option<crate::agent_role::SessionKey>,
+    /// Kept as long as `session` is.
+    agent_there: Option<crate::sites::AgentThere>,
     /// Which harness owns `self.session` (may differ from `self.thread.harness`
     /// while the thread is idle after switching harnesses before sending).
     session_harness: Option<HarnessId>,
@@ -308,7 +317,7 @@ struct ThreadActor {
     /// What the agent asked to do through Agentloft's own tools, by the
     /// key its request is filed under in `requests`: who waits for the
     /// answer.
-    agent_asked: HashMap<String, oneshot::Sender<DecisionKind>>,
+    agent_asked: HashMap<String, Decided>,
     /// Pending out-of-band secret requests (`request_secret` MCP tool), by
     /// their key in `requests`.
     secret_asked: HashMap<
@@ -342,6 +351,13 @@ struct ThreadActor {
     rest_at: Option<tokio::time::Instant>,
 }
 
+/// "use this" as a question of its own: "Use this?".
+fn question(what: &str) -> String {
+    let mut chars = what.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars).chain(['?']).collect()
+}
+
 impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
@@ -355,6 +371,13 @@ impl ThreadActor {
                         // The thread may be going too: nothing to say in it.
                         self.holds = false;
                         self.stop_session().await;
+                        // What was asked in a turn that nothing ends now.
+                        if let Err(err) = self
+                            .expire_requests()
+                            .and_then(|expired| self.core.commit(expired))
+                        {
+                            tracing::error!(?err, "failed to expire what was asked");
+                        }
                         let _ = done.send(());
                         return;
                     }
@@ -487,10 +510,11 @@ impl ThreadActor {
             ThreadCmd::AskAgent {
                 title,
                 reason,
+                covers,
                 options,
                 decided,
             } => {
-                if let Err(err) = self.ask_agent(title, reason, options, decided) {
+                if let Err(err) = self.ask_agent(title, reason, covers, options, decided) {
                     tracing::warn!(?err, "ask about an agent's action");
                 }
             }
@@ -1534,9 +1558,13 @@ impl ThreadActor {
         &mut self,
         title: String,
         reason: String,
+        covers: Option<String>,
         options: Vec<DecisionKind>,
-        decided: oneshot::Sender<DecisionKind>,
+        decided: Decided,
     ) -> CoreResult<()> {
+        if self.core.sites.agent_left(&self.thread.id) {
+            return Ok(());
+        }
         let key = format!("agentloft-ask-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
             id: RequestId::new(),
@@ -1545,23 +1573,29 @@ impl ThreadActor {
             item_id: None,
             kind: RequestKind::ToolApproval,
             title: format!("Agentloft: {title}"),
-            detail: serde_json::json!({ "decision_reason": reason }),
+            detail: serde_json::json!({
+                "ask": question(&title), "decision_reason": reason, "covers": covers,
+            }),
             options,
             status: RequestStatus::Open,
             decision: None,
             opened_at_ms: now_ms(),
             reply: None,
         };
-        self.requests.insert(request.id.clone(), key.clone());
-        self.agent_asked.insert(key, decided);
-        self.thread.status = ThreadStatus::WaitingApproval;
-        self.thread.updated_at_ms = now_ms();
+        let id = request.id.clone();
+        let mut thread = self.thread.clone();
+        thread.status = ThreadStatus::WaitingApproval;
+        thread.updated_at_ms = now_ms();
+        // A card that can't be put up isn't waited for: `decided` goes.
         self.core.commit(vec![
             Event::RequestOpened { request },
             Event::ThreadUpdated {
-                thread: self.thread.clone(),
+                thread: thread.clone(),
             },
         ])?;
+        self.thread = thread;
+        self.requests.insert(id, key.clone());
+        self.agent_asked.insert(key, decided);
         Ok(())
     }
 
@@ -1571,6 +1605,9 @@ impl ThreadActor {
         prompt: loft_protocol::SecretPrompt,
         decided: oneshot::Sender<CoreResult<serde_json::Value>>,
     ) -> CoreResult<()> {
+        if self.core.sites.agent_left(&self.thread.id) {
+            return Ok(());
+        }
         let key = format!("agentloft-secret-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
             id: RequestId::new(),
@@ -2099,7 +2136,7 @@ impl ThreadActor {
         }
         if let Some(decided) = self.agent_asked.remove(&native) {
             self.resolve_request(&native, Some(decision))?;
-            let _ = decided.send(decision);
+            decided(decision);
             return Ok(Response::Ok);
         }
         if self.secret_asked.contains_key(&native) {
@@ -2296,6 +2333,7 @@ impl ThreadActor {
         }
         self.session = Some(session);
         self.session_key = key;
+        self.agent_there = Some(self.core.agent_came(&self.thread.id));
         self.session_harness = Some(self.thread.harness.clone());
         self.unprompted = begins;
         if let Some(id) = new_session_id {
@@ -2310,6 +2348,7 @@ impl ThreadActor {
         self.flush_dirty();
         let harness = self.session_harness.take();
         self.session_key = None;
+        self.agent_there = None;
         if let Some(session) = self.session.take() {
             let _ = session.commands.send(SessionCommand::Shutdown);
             // Give the adapter a moment to close stdin and stop the child.
@@ -2821,6 +2860,7 @@ impl ThreadActor {
         self.session = None;
         let harness = self.session_harness.take();
         self.session_key = None;
+        self.agent_there = None;
         self.background_work_gone();
         self.forget_unprompted(harness);
         if let Some(pid) = self.session_pid.take() {
