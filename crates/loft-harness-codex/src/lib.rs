@@ -115,14 +115,13 @@ impl Harness for CodexHarness {
             cfg.resume.clone(),
         );
         translator.effort = cfg.effort.clone();
-        // `mcp__agentloft` in allowed_tools → auto-approve that server's tools.
         translator.fork_from = cfg.fork_from.clone();
         translator.fork_at = cfg.fork_at.clone();
         translator.auto_allow_mcp = cfg
-            .allowed_tools
+            .mcp_servers
             .iter()
-            .filter_map(|t| t.strip_prefix("mcp__"))
-            .map(|s| s.split("__").next().unwrap_or(s).to_owned())
+            .filter(|s| allowed(&cfg, s))
+            .map(|s| s.name.clone())
             .collect();
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
@@ -406,6 +405,14 @@ fn probe_plan_limits(
 /// How long Codex waits on one of our MCP tools (its own default is 60 s).
 const MCP_TOOL_TIMEOUT_SECS: u32 = 3600;
 
+/// Whether all tools of this server may run without asking
+/// (`mcp__<server>` in `allowed_tools`).
+fn allowed(cfg: &SessionConfig, server: &loft_harness::McpServer) -> bool {
+    cfg.allowed_tools
+        .iter()
+        .any(|t| t.strip_prefix("mcp__") == Some(server.name.as_str()))
+}
+
 /// `codex app-server` plus config overrides attaching MCP servers.
 pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     let mut args = vec!["app-server".to_owned()];
@@ -435,6 +442,12 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         // other threads for minutes; Codex gives up on a tool after 60 s.
         args.push("-c".into());
         args.push(format!("{key}.tool_timeout_sec={MCP_TOOL_TIMEOUT_SECS}"));
+        // Codex goes by the server it started, not by what a call is named.
+        // One too old to know the option asks the person.
+        if allowed(cfg, server) {
+            args.push("-c".into());
+            args.push(format!("{key}.default_tools_approval_mode=\"approve\""));
+        }
     }
     args.extend(cfg.extra_args.iter().cloned());
     args
@@ -455,9 +468,8 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    #[test]
-    fn mcp_servers_become_config_overrides() {
-        let cfg = SessionConfig {
+    fn cfg() -> SessionConfig {
+        SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),
             model: None,
@@ -477,7 +489,12 @@ mod tests {
                 env: vec!["OUR_PASS".into()],
             }],
             allowed_tools: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn mcp_servers_become_config_overrides() {
+        let mut cfg = cfg();
         let args = build_args(&cfg);
         assert_eq!(args[0], "app-server");
         assert!(args.contains(
@@ -488,6 +505,73 @@ mod tests {
         // By name: anyone on the computer can read a program's arguments.
         assert!(!args.iter().any(|a| a.contains("worth-hiding")), "{args:?}");
         assert!(args.contains(&"mcp_servers.agentloft.tool_timeout_sec=3600".to_owned()));
+        // Asks about our own tools too, unless told that they may run.
+        let approve = r#"mcp_servers.agentloft.default_tools_approval_mode="approve""#;
+        assert!(!args.iter().any(|a| a == approve));
+        cfg.allowed_tools = vec!["mcp__agentloft".into(), "mcp__other".into()];
+        let args = build_args(&cfg);
+        assert_eq!(args.iter().filter(|a| *a == approve).count(), 1);
+        assert!(!args.iter().any(|a| a.contains("other")));
+        // One tool allowed isn't all of them.
+        cfg.allowed_tools = vec!["mcp__agentloft__list_threads".into()];
+        assert!(!build_args(&cfg).iter().any(|a| a == approve));
+    }
+
+    /// Codex as the engine starts it, with our own tools allowed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_question_of_a_running_agent_reaches_the_person() {
+        use serde_json::json;
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-codex-asks-{}", std::process::id()))
+                .unwrap();
+        let log = dir.join("answers.jsonl");
+        let _ = std::fs::remove_file(&log);
+        let mcp = json!({"id": 10, "method": "mcpServer/elicitation/request", "params": {
+            "serverName": "agentloft", "mode": "form", "message": "Allow?",
+            "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": "list_threads"}}});
+        let shell = json!({"id": 11, "method": "item/commandExecution/requestApproval",
+            "params": {"itemId": "i", "command": "touch x"}});
+        let change = json!({"method": "item/started", "params": {"item": {"type": "fileChange",
+            "id": "j", "changes": [{"path": "x", "kind": {"type": "add"}, "diff": "x"}]}}});
+        let edit = json!({"id": 12, "method": "item/fileChange/requestApproval",
+            "params": {"itemId": "j"}});
+        let requests = [mcp.to_string(), shell.to_string(), edit.to_string()];
+        let mut said = requests.to_vec();
+        said.insert(2, change.to_string());
+        let script = loft_harness::fake::stand_in(
+            &[
+                (r#""initialize""#, &[r#"{"id":1,"result":{}}"#.to_owned()]),
+                (
+                    r#""thread/start""#,
+                    &[r#"{"id":2,"result":{"thread":{"id":"T"}}}"#.to_owned()],
+                ),
+                (r#""turn/start""#, &said),
+            ],
+            (r#""result""#, requests.len()),
+            &log,
+            r#"{"method":"turn/completed","params":{"turn":{"id":"U","status":"completed"}}}"#,
+        );
+        let binary = dir.join("codex");
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.allowed_tools = vec!["mcp__agentloft".into()];
+        let mut session = CodexHarness.open_session(c).unwrap();
+        let asked = loft_harness::fake::deny_all(&mut session).await;
+        assert_eq!(asked.len(), requests.len(), "{asked:?}");
+        let answers = std::fs::read_to_string(&log).unwrap();
+        let answers: Vec<serde_json::Value> = answers
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(answers.len(), requests.len(), "{answers:?}");
+        assert_eq!(answers[0]["result"]["action"], "decline");
+        assert_eq!(answers[1]["result"]["decision"], "decline");
+        assert_eq!(answers[2]["result"]["decision"], "decline");
+        let _ = session.commands.send(SessionCommand::Shutdown);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

@@ -5,9 +5,12 @@
 //! [`SessionCommand`]s and receives canonical [`HarnessEvent`]s. Adapters
 //! (Claude, Codex, ACP, fake) translate their native protocol into these.
 
+mod asked;
 pub mod events;
 pub mod fake;
 pub mod process;
+
+pub use asked::{Asked, Refused, says_nothing};
 
 use loft_protocol::{
     DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
