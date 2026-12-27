@@ -1,4 +1,3 @@
-// Changed for Aere Agents.
 // Added for Aere Agents.
 //! What an agent may ask the daemon for (`docs/who-may.md`).
 //!
@@ -355,8 +354,8 @@ impl Core {
             // Answering for the person: approvals, questions, secrets, a tab
             // handed to them, a project's commands.
             Request::RespondRequest { .. }
-            | Request::AllowCommands { .. }
             | Request::SubmitSecret { .. }
+            | Request::AllowCommands { .. }
             | Request::PageHandoffDone { .. } => return Err(not_an_agents("Answering a question")),
 
             // What agents may do, and with what.

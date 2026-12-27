@@ -31,7 +31,29 @@ pub struct Drawing {
 }
 
 pub(crate) fn draw(svg: &[u8]) -> anyhow::Result<Drawing> {
-    let tree = usvg::Tree::from_data(svg, &options()).context("the SVG can't be read")?;
+    draw_with(svg, &options())
+}
+
+/// Draw an SVG that is no larger than it looks, and neither is one inside it.
+pub(crate) fn draw_plain(svg: &[u8]) -> anyhow::Result<Drawing> {
+    anyhow::ensure!(is_plain(svg), "this SVG isn't drawn in a browser");
+    let mut options = options();
+    let resolve = usvg::ImageHrefResolver::default_data_resolver();
+    options.image_href_resolver.resolve_data = Box::new(move |mime, data, options| {
+        is_plain(&data)
+            .then(|| resolve(mime, data, options))
+            .flatten()
+    });
+    draw_with(svg, &options)
+}
+
+/// Not compressed, and without entities: one can stand for a lot of text.
+fn is_plain(svg: &[u8]) -> bool {
+    !svg.starts_with(&[0x1f, 0x8b]) && !svg.windows(8).any(|text| text == b"<!ENTITY")
+}
+
+fn draw_with(svg: &[u8], options: &usvg::Options) -> anyhow::Result<Drawing> {
+    let tree = usvg::Tree::from_data(svg, options).context("the SVG can't be read")?;
     let (width, height) = (tree.size().width(), tree.size().height());
     let sharpness = if width * height * 4. <= MAX_SHARP && width.max(height) * 2. <= MAX_SIDE {
         2
@@ -190,6 +212,33 @@ mod tests {
             r#"<image href="data:image/svg+xml,{inner}"/>"#
         )));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_browser_draws_plain_ones_only() {
+        let red = r#"<rect width="4" height="4" fill="red"/>"#;
+        let size = r#"width="4" height="4""#;
+        let with_entity = format!(
+            "<!DOCTYPE svg [<!ENTITY x 'red'>]>{}",
+            svg(size, &red.replace("red", "&x;"))
+        );
+        let is_red = |drawing: &Drawing| drawing.rgba.starts_with(&[255, 0, 0, 255]);
+        assert!(is_red(&draw(with_entity.as_bytes()).unwrap()));
+        assert!(draw_plain(with_entity.as_bytes()).is_err());
+        assert!(draw_plain(&[0x1f, 0x8b, 8, 0]).is_err());
+        let around = |inner: &str| {
+            let link: String = inner.bytes().map(|b| format!("%{b:02X}")).collect();
+            svg(
+                size,
+                &format!(r#"<image href="data:image/svg+xml,{link}"/>"#),
+            )
+        };
+        assert!(is_red(
+            &draw_plain(around(&svg(size, red)).as_bytes()).unwrap()
+        ));
+        let hidden = around(&with_entity);
+        assert!(is_red(&draw(hidden.as_bytes()).unwrap()));
+        assert!(!is_red(&draw_plain(hidden.as_bytes()).unwrap()));
     }
 
     #[test]

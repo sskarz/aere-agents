@@ -371,6 +371,18 @@ mod as_an_app {
             .is_ok_and(|stat| !stat.rsplit(')').next().unwrap().starts_with(" Z"))
     }
 
+    /// How long it has used the processor, in hundredths of a second.
+    fn worked(id: u32) -> u64 {
+        let stat = std::fs::read_to_string(format!("/proc/{id}/stat")).unwrap();
+        let after_name = stat.rsplit(')').next().unwrap();
+        after_name
+            .split_whitespace()
+            .nth(11)
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
     fn wait_for(what: impl Fn() -> bool) {
         let start = std::time::Instant::now();
         while !what() {
@@ -384,9 +396,8 @@ mod as_an_app {
         let app = app("own", endless_svg());
         wait_for(|| !app.started().is_empty());
         let reader = app.started()[0];
-        // It is drawing by now, or about to.
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(runs(reader));
+        // It is drawing by then: starting takes no such time.
+        wait_for(|| worked(reader) > 20);
         drop(app);
         wait_for(|| !runs(reader));
     }

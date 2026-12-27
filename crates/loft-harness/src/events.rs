@@ -1,4 +1,4 @@
-// Changed for Aere Agents.
+// Added for Aere Agents.
 //! What a session tells the core, in order, and how much of it may wait.
 
 use crate::HarnessEvent;

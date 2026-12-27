@@ -125,11 +125,10 @@ pub async fn draw(svg: Vec<u8>) -> anyhow::Result<Drawing> {
     if let Some(program) = process::program() {
         return program.draw(svg).await;
     }
-    // Nothing limits the page's memory, and an entity can stand for a lot of text.
-    #[cfg(target_family = "wasm")]
-    anyhow::ensure!(
-        !svg.windows(8).any(|text| text == b"<!ENTITY"),
-        "this SVG isn't drawn in a browser"
-    );
-    svg::draw(&svg)
+    // In a browser nothing limits the page's memory.
+    if cfg!(target_family = "wasm") {
+        svg::draw_plain(&svg)
+    } else {
+        svg::draw(&svg)
+    }
 }

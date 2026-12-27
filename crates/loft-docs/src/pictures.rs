@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Looks a picture over before it is decoded, and decodes it within limits.
 //!
 //! Pictures come from agents, repositories, documents and other computers. A
@@ -428,8 +429,32 @@ mod tests {
         assert!(check(PictureKind::Bmp, &with_side(9_000), MOST).is_ok());
         assert!(is_large(PictureKind::Bmp, &with_side(9_000)));
         assert!(!is_large(PictureKind::Bmp, &with_side(4)));
-        assert!(check(PictureKind::Bmp, &with_side(30_000), MOST).is_err());
+        for side in [11_000, 30_000] {
+            let err = check(PictureKind::Bmp, &with_side(side), MOST).unwrap_err();
+            assert!(err.to_string().contains("too large to show"), "{err}");
+        }
+        // Few enough pixels, of eight bytes each.
+        let mut tiff = written(DynamicImage::new_rgba16(4, 4), image::ImageFormat::Tiff);
+        for (tag, side) in [(256u16, 11_000u32), (257, 10_000)] {
+            let entry = [tag.to_le_bytes(), 4u16.to_le_bytes()].concat();
+            let at = tiff.windows(4).position(|here| here == entry).unwrap();
+            tiff[at + 8..at + 12].copy_from_slice(&side.to_le_bytes());
+        }
+        let err = check(PictureKind::Tiff, &tiff, MOST).unwrap_err();
+        assert!(err.to_string().contains("too large to show"), "{err}");
         assert!(check(PictureKind::Svg, &vec![0; MAX_SVG_BYTES + 1], MOST).is_err());
+    }
+
+    #[test]
+    fn a_photo_taken_sideways_stands_upright() {
+        let mut photo = written(DynamicImage::new_rgb8(30, 20), image::ImageFormat::Jpeg);
+        // One entry: turned a quarter to the right.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend([0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let length = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
+        photo.splice(2..2, [&[0xff, 0xe1][..], &length, &exif].concat());
+        let frames = decode(PictureKind::Jpeg, &photo, MOST).unwrap();
+        assert_eq!(frames[0].buffer().dimensions(), (20, 30));
     }
 
     #[test]

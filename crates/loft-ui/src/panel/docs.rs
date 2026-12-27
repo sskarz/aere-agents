@@ -225,6 +225,16 @@ fn find_on_page(spans: &[loft_docs::pdf::TextSpan], query: &str, page: usize) ->
         .collect()
 }
 
+/// Puts what was `found` on a page to the other matches, in the pages' order.
+/// The match in turn stays the same one.
+fn add_matches(matches: &mut Vec<Found>, current: &mut usize, found: Vec<Found>, page: usize) {
+    let at = matches.partition_point(|m| m.page < page);
+    if at < matches.len() && at <= *current {
+        *current += found.len();
+    }
+    matches.splice(at..at, found);
+}
+
 /// Where `query` occurs in `text`, whatever the case of either.
 fn occurrences(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     let (hay, needle) = (text.to_lowercase(), query.to_lowercase());
@@ -1110,13 +1120,19 @@ impl DocPreview {
             return;
         };
         for (ix, text) in texts {
-            if let Some(slot) = pages.get_mut(ix) {
-                slot.reading = false;
-                slot.text = Some(Arc::new(text));
+            let Some(slot) = pages.get_mut(ix) else {
+                continue;
+            };
+            slot.reading = false;
+            // Only this page: a long document's come a few at a time.
+            if let Some(find) = &mut self.find
+                && !find.query.trim().is_empty()
+                && slot.text.is_none()
+            {
+                let found = find_on_page(&text.spans, &find.query, ix);
+                add_matches(&mut find.matches, &mut find.current, found, ix);
             }
-        }
-        if let Some(query) = self.find.as_ref().map(|f| f.query.clone()) {
-            self.look_for(query, cx);
+            slot.text = Some(Arc::new(text));
         }
         cx.notify();
     }
@@ -2554,6 +2570,24 @@ impl Render for DocPreview {
 #[cfg(test)]
 mod tests {
     use super::column_name;
+
+    #[test]
+    fn a_page_read_late_keeps_the_match_in_turn() {
+        let found = |page, span| Found {
+            page,
+            parts: vec![(span, 0..1)],
+        };
+        let (mut matches, mut current) = (Vec::new(), 0);
+        for (page, spans) in [(3, 2), (5, 1), (4, 0), (1, 2), (7, 1)] {
+            let new = (0..spans).map(|span| found(page, span)).collect();
+            add_matches(&mut matches, &mut current, new, page);
+            if !matches.is_empty() {
+                assert_eq!(matches[current], found(3, 0));
+            }
+        }
+        let pages: Vec<usize> = matches.iter().map(|m| m.page).collect();
+        assert_eq!(pages, [1, 1, 3, 3, 5, 7]);
+    }
 
     #[test]
     fn text_is_found_whatever_its_case() {

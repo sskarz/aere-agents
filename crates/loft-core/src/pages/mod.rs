@@ -14,7 +14,7 @@
 
 mod agents;
 mod automation;
-mod capture;
+pub(crate) mod capture;
 mod cdp;
 mod chrome;
 mod demonstrate;

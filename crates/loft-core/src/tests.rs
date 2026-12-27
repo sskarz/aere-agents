@@ -206,12 +206,18 @@ async fn delete_thread_erases_it() {
         .await
         .unwrap();
     wait_for(&f.core, &thread.id, turn_done).await;
+    // What its tabs' tools saved.
+    let captures = loft_config::private_temp_dir("agentloft-browser").unwrap();
+    let captures = captures.join(thread.id.as_str());
+    std::fs::create_dir(&captures).unwrap();
+    std::fs::write(captures.join("page.png"), "").unwrap();
     f.core
         .handle(Request::DeleteThread {
             thread_id: thread.id.clone(),
         })
         .await
         .unwrap();
+    assert!(!captures.exists());
     let threads = f.core.with_store(|s| s.threads()).unwrap();
     assert!(threads.iter().all(|t| t.id != thread.id));
     let (turns, items) = f
@@ -4321,7 +4327,7 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
     use tokio::sync::Mutex;
 
     struct BgToolHarness {
-        events: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<HarnessEvent>>>>,
+        events: Arc<Mutex<Option<loft_harness::events::EventSender>>>,
     }
 
     impl Harness for BgToolHarness {
@@ -4339,8 +4345,8 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
                 while let Some(cmd) = ends.commands.recv().await {
                     match cmd {
                         SessionCommand::StartTurn(_) => {
-                            let _ = ends.events.send(HarnessEvent::TurnStarted);
-                            let _ = ends.events.send(HarnessEvent::ItemStarted {
+                            ends.events.send(HarnessEvent::TurnStarted);
+                            ends.events.send(HarnessEvent::ItemStarted {
                                 native_id: "bg1".into(),
                                 body: ItemBody::ToolCall {
                                     tool: "Shell".into(),
@@ -4353,10 +4359,10 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
                                 },
                                 parent: None,
                             });
-                            let _ = ends.events.send(HarnessEvent::BackgroundTasks(vec![
+                            ends.events.send(HarnessEvent::BackgroundTasks(vec![
                                 "sleep 4 && echo BG_DONE".into(),
                             ]));
-                            let _ = ends.events.send(HarnessEvent::TurnCompleted {
+                            ends.events.send(HarnessEvent::TurnCompleted {
                                 status: TurnStatus::Completed,
                                 usage: None,
                                 error: None,
@@ -4372,8 +4378,7 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let tx_slot: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<HarnessEvent>>>> =
-        Arc::new(Mutex::new(None));
+    let tx_slot: Arc<Mutex<Option<loft_harness::events::EventSender>>> = Arc::new(Mutex::new(None));
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(BgToolHarness {
@@ -4432,9 +4437,8 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
             images: Vec::new(),
         }),
         status: ItemStatus::Completed,
-    })
-    .unwrap();
-    tx.send(HarnessEvent::BackgroundTasks(vec![])).unwrap();
+    });
+    tx.send(HarnessEvent::BackgroundTasks(vec![]));
     wait_for(&core, &thread.id, |t, _| t.waiting_on.is_empty()).await;
 
     let (_, _, items, _) = thread_snapshot(&core, &thread.id);
@@ -4445,7 +4449,7 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
         ItemBody::ToolCall { output: Some(o), .. } if o == "BG_DONE"
     ));
 
-    tx.send(HarnessEvent::TurnStarted).unwrap();
+    tx.send(HarnessEvent::TurnStarted);
     wait_for(&core, &thread.id, |t, turns| {
         t.status == ThreadStatus::Running && turns.len() == 2
     })
@@ -4456,21 +4460,18 @@ async fn a_background_tool_outlives_its_turn_and_wakes_an_autonomous_turn() {
             text: "BG finished!".into(),
         },
         parent: None,
-    })
-    .unwrap();
+    });
     tx.send(HarnessEvent::ItemCompleted {
         native_id: "m2".into(),
         body: None,
         tool_result: None,
         status: ItemStatus::Completed,
-    })
-    .unwrap();
+    });
     tx.send(HarnessEvent::TurnCompleted {
         status: TurnStatus::Completed,
         usage: None,
         error: None,
-    })
-    .unwrap();
+    });
     wait_for(&core, &thread.id, |t, turns| {
         turns.len() == 2 && turn_done(t, turns)
     })

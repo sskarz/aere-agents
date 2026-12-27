@@ -941,6 +941,10 @@ mod tests {
         assert_eq!((seen.width, seen.height), (1280.0, 800.0));
         assert_eq!((whole.width, whole.height), (1280.0, 3000.0));
         assert!(!Area::clip(&v, 1200.0, 700.0, 80.0, 100.0).beyond);
+        // Zoomed in, less of the page is seen.
+        let zoomed = json!({ "cssVisualViewport": { "scale": 2 } });
+        let v = Viewport::of(&zoomed, Some((1280, 800)), 2.0);
+        assert_eq!((v.width, v.height), (640.0, 400.0));
     }
 
     /// Big pictures are made smaller with a note; elements in shadow roots

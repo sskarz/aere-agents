@@ -598,3 +598,34 @@ impl Worker {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn what_nobody_waits_for_is_not_worked_out() {
+        let program = Program::new(std::env::current_exe().unwrap());
+        let reader = Reader::new(program, None).unwrap();
+        let mut context = Context::from_waker(Waker::noop());
+        let (go, wait) = mpsc::channel::<()>();
+        let mut first = std::pin::pin!(reader.work(move |_| Ok(wait.recv()?)));
+        assert!(first.as_mut().poll(&mut context).is_pending());
+        let ran = Arc::new(Mutex::new(false));
+        let runs = ran.clone();
+        {
+            let given_up = std::pin::pin!(reader.work(move |_| {
+                *runs.lock().unwrap() = true;
+                Ok(())
+            }));
+            assert!(matches!(given_up.poll(&mut context), Poll::Pending));
+        }
+        let (done, last) = mpsc::channel();
+        let mut after = std::pin::pin!(reader.work(move |_| Ok(done.send(())?)));
+        assert!(after.as_mut().poll(&mut context).is_pending());
+        go.send(()).unwrap();
+        last.recv().unwrap();
+        assert!(!*ran.lock().unwrap());
+    }
+}

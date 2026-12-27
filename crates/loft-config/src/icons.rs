@@ -303,8 +303,28 @@ mod tests {
     #[test]
     fn a_page_that_is_no_file_is_not_read() {
         let dir = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink("/dev/zero", dir.path().join("index.html")).unwrap();
+        let page = dir.path().join("index.html");
+        std::os::unix::fs::symlink("/dev/zero", &page).unwrap();
         assert_eq!(find(dir.path()), None);
+        std::fs::remove_file(&page).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&page).status();
+        assert!(made.unwrap().success());
+        assert_eq!(find(dir.path()), None);
+    }
+
+    #[test]
+    fn a_long_page_is_looked_through_at_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x.png"), PNG).unwrap();
+        let link = r#"<link rel="icon" href="x.png">"#;
+        let page = |before: usize| {
+            let html = format!("{}{link}", " ".repeat(before));
+            std::fs::write(dir.path().join("index.html"), html).unwrap();
+            find(dir.path()).is_some()
+        };
+        let most = usize::try_from(MAX_PAGE).unwrap();
+        assert!(page(most - link.len()));
+        assert!(!page(most));
     }
 
     #[test]

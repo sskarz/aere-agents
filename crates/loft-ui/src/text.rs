@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Every Markdown view starts here. The text can be an agent's, a
 //! repository's or another computer's, so by itself a view shows no picture
 //! and opens only web and mail links. One that knows better says so with
@@ -8,12 +9,12 @@
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::{ElementId, Entity, SharedString};
 
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods, reason = "what `careful` is for")]
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
     careful(TextView::markdown(id, text))
 }
 
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods, reason = "what `careful` is for")]
 pub fn view(state: &Entity<TextViewState>) -> TextView {
     careful(TextView::new(state))
 }
