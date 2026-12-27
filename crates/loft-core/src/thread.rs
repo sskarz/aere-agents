@@ -1765,16 +1765,17 @@ impl ThreadActor {
     /// was.
     fn artifact_card(&mut self, mut card: aere_wire::ArtifactCard) -> CoreResult<Response> {
         let turn = self.turn.as_ref().map(|turn| turn.id.clone());
-        let items = self.core.with_store(|s| s.items(&self.thread.id))?;
-        let of_turn = items
-            .into_iter()
-            .rev()
-            .take_while(|item| turn.is_some() && item.turn_id == turn);
-        let mut earlier = of_turn.filter_map(|item| {
-            let there = projects::artifact_on(&item.body)?;
-            (there.artifact == card.artifact).then_some((item, there))
-        });
-        let item = match earlier.next() {
+        // The turn's own are the newest.
+        let earlier = self.core.with_store(|s| {
+            s.find_item_newest_first(&self.thread.id, |item| {
+                if turn.is_none() || item.turn_id != turn {
+                    return Some(None);
+                }
+                let there = projects::artifact_on(&item.body)?;
+                (there.artifact == card.artifact).then_some(Some((item, there)))
+            })
+        })?;
+        let item = match earlier.flatten() {
             Some((item, there)) => {
                 if there.state == "saved" {
                     card.state = there.state;

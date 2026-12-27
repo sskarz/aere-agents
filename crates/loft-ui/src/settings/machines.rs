@@ -297,10 +297,17 @@ impl MachinesView {
     ) -> AnyElement {
         let name = &new.name;
         let shown = new.code.clone().unwrap_or_default();
+        let what = match (&new.problem, &new.code, new.has_said_yes) {
+            (Some(_), _, _) => "over",
+            (None, Some(_), false) => "code",
+            (None, Some(_), true) => "there",
+            (None, None, _) => "reaching",
+        };
+        let card = format!("{what}{shown}");
         let answer = |allow: bool| {
-            let code = shown.clone();
+            let (card, code) = (card.clone(), shown.clone());
             cx.listener(move |this, pressed, _, cx| {
-                if this.ignores(&code, pressed, cx) {
+                if this.ignores(&card, pressed, cx) {
                     return;
                 }
                 let code = code.clone();
@@ -320,16 +327,14 @@ impl MachinesView {
                 .child(Self::title(words))
         };
         let content = v_flex();
-        let (what, content) = match (&new.problem, &new.code, new.has_said_yes) {
-            (Some(why), _, _) => (
-                "over",
+        let content = match (&new.problem, &new.code, new.has_said_yes) {
+            (Some(why), _, _) => {
                 content
                     .child(Self::title(format!("{name} isn\u{2019}t connected")))
                     .child(quiet(why.clone(), p))
-                    .child(h_flex().child(no("OK"))),
-            ),
-            (None, Some(code), false) => (
-                "code",
+                    .child(h_flex().child(no("OK")))
+            }
+            (None, Some(code), false) => {
                 content
                     .child(Self::title(format!("Does {name} show this number?")))
                     .child(digits(code, p))
@@ -343,23 +348,21 @@ impl MachinesView {
                             .gap_2()
                             .child(no("Don\u{2019}t Allow"))
                             .child(self.button("machine-yes", "Allow").primary().on_click(answer(true))),
-                    ),
-            ),
-            (None, Some(code), true) => (
-                "there",
+                    )
+            }
+            (None, Some(code), true) => {
                 content
                     .child(waits(format!("Now press Allow on {name}")))
                     .child(digits(code, p))
-                    .child(h_flex().child(no("Cancel"))),
-            ),
-            (None, None, _) => (
-                "reaching",
+                    .child(h_flex().child(no("Cancel")))
+            }
+            (None, None, _) => {
                 content
                     .child(waits(format!("Connecting to {name}\u{2026}")))
-                    .child(h_flex().child(no("Cancel"))),
-            ),
+                    .child(h_flex().child(no("Cancel")))
+            }
         };
-        self.card(&format!("{what}{shown}"), content, p)
+        self.card(&card, content, p)
     }
 
     fn button(&self, id: &'static str, label: &'static str) -> Button {

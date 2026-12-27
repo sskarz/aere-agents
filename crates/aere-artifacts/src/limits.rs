@@ -1,4 +1,4 @@
-//! How much an agent may make. Each refusal names the limit it hit.
+//! How much an agent may make. Each refusal names the limit it hit. The person has more room, and no limit per minute.
 
 /// UTF-8 bytes of `content`.
 pub const CONTENT_BYTES: usize = 2_000_000;
@@ -8,16 +8,29 @@ pub const FILE_BYTES: usize = 20 * 1_024 * 1_024;
 pub const SVG_BYTES: usize = 2 * 1_024 * 1_024;
 /// A document or a diagram's text, which is read whole to be drawn.
 pub const TEXT_BYTES: usize = 2 * 1_024 * 1_024;
-/// The first version always stays; of the others the oldest go first.
+/// Beyond this many versions of one artifact, or this many bytes, the oldest go. The first, the latest, the person's newest and those with
+/// comments that weren't sent stay.
 pub const VERSIONS_KEPT: usize = 50;
+pub const VERSIONS_BYTES: u64 = 256 * 1_024 * 1_024;
 /// In a project, or in all chats outside projects together.
 pub const PER_PLACE: usize = 500;
+/// Of one chat outside projects.
+pub const PER_CHAT: usize = 100;
+/// More that only the person can make in a place, when agents have filled it.
+pub const PERSONS_OWN: usize = 100;
 /// By one chat. The person's own copies don't count.
 pub const CREATES_PER_MINUTE: usize = 20;
 /// Of one artifact.
 pub const VERSIONS_PER_MINUTE: usize = 10;
+/// Another title or summary of one artifact, without a new version.
+pub const NAMES_PER_MINUTE: usize = 10;
+/// What agents made in a place, and in one chat outside projects.
+pub const PLACE_BYTES: u64 = 1_024 * 1_024 * 1_024;
+pub const CHAT_BYTES: u64 = 512 * 1_024 * 1_024;
 /// All versions of all artifacts together.
 pub const STORE_BYTES: u64 = 2 * 1_024 * 1_024 * 1_024;
+/// The part of it that agents leave to the person.
+pub const PERSONS_BYTES: u64 = 256 * 1_024 * 1_024;
 
 pub const TITLE_CHARACTERS: usize = 80;
 pub const SUMMARY_CHARACTERS: usize = 200;

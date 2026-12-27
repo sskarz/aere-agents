@@ -15,8 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 
 /// How long a command may take before the browser counts as stuck.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
-/// No single message is this big; a browser that sends one is broken.
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// What a page can make a message of has no end: one that is longer isn't
+/// kept, and whoever asked for it hears so.
+/// The longest message that is taken.
+pub(super) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
 #[cfg(unix)]
 type OwnedPipe = std::os::fd::OwnedFd;
@@ -126,6 +128,16 @@ pub struct Event {
     pub params: Value,
     /// The page session it belongs to; `None` for the browser itself.
     pub session: Option<String>,
+    /// How long its message was. One longer than [`MAX_MESSAGE`] was dropped: it
+    /// comes without its `params`.
+    pub bytes: usize,
+}
+
+impl Event {
+    /// It was too long, and only counts.
+    pub(super) fn is_cut(&self) -> bool {
+        self.bytes > MAX_MESSAGE
+    }
 }
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
@@ -180,33 +192,26 @@ impl Cdp {
         let (events, events_rx) = mpsc::unbounded_channel();
         let waiting = pending.clone();
         tokio::spawn(async move {
-            let mut buffer: Vec<u8> = Vec::new();
+            let mut messages = Messages::new(MAX_MESSAGE);
             let mut chunk = vec![0u8; 256 * 1024];
             'read: loop {
                 let n = match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => n,
                 };
-                buffer.extend_from_slice(&chunk[..n]);
-                while let Some(end) = buffer.iter().position(|b| *b == 0) {
-                    let message: Vec<u8> = buffer.drain(..=end).collect();
-                    match parse(&message[..end]) {
-                        Some(Incoming::Reply { id, result }) => {
+                for message in messages.take(&chunk[..n]) {
+                    match message {
+                        Incoming::Reply { id, result } => {
                             if let Some(tx) = lock(&waiting).remove(&id) {
                                 let _ = tx.send(result);
                             }
                         }
-                        Some(Incoming::Event(event)) => {
+                        Incoming::Event(event) => {
                             if events.send(event).is_err() {
                                 break 'read;
                             }
                         }
-                        None => {}
                     }
-                }
-                if buffer.len() > MAX_MESSAGE {
-                    tracing::error!("the browser sent an oversized message; dropping it");
-                    break;
                 }
             }
             // Whoever is still waiting learns the browser is gone.
@@ -369,6 +374,121 @@ enum Incoming {
     Event(Event),
 }
 
+/// Cuts what the browser writes into messages.
+struct Messages {
+    most: usize,
+    /// The start of the next one.
+    begun: Vec<u8>,
+    /// That one is too long, and only its end is waited for.
+    drops: Option<Dropped>,
+}
+
+/// What is kept of a message that is too long.
+struct Dropped {
+    /// What it tells of, if it answers nobody.
+    method: Option<String>,
+    bytes: usize,
+    end: Vec<u8>,
+}
+
+impl Dropped {
+    /// Enough to say whose it is.
+    const END: usize = 200;
+
+    fn goes_on(&mut self, more: &[u8]) {
+        self.bytes += more.len();
+        let more = &more[more.len().saturating_sub(Self::END)..];
+        self.end.extend_from_slice(more);
+        let too_many = self.end.len().saturating_sub(Self::END);
+        self.end.drain(..too_many);
+    }
+
+    /// That there was one, for who counts what a page says.
+    fn event(self) -> Option<Incoming> {
+        Some(Incoming::Event(Event {
+            method: self.method?,
+            params: Value::Null,
+            session: session_of(&self.end),
+            bytes: self.bytes,
+        }))
+    }
+}
+
+impl Messages {
+    fn new(most: usize) -> Self {
+        Self {
+            most,
+            begun: Vec::new(),
+            drops: None,
+        }
+    }
+
+    fn take(&mut self, mut written: &[u8]) -> Vec<Incoming> {
+        let mut whole = Vec::new();
+        while let Some(end) = written.iter().position(|b| *b == 0) {
+            whole.extend(self.keep(&written[..end]));
+            whole.extend(match self.drops.take() {
+                Some(dropped) => dropped.event(),
+                None => parse(&self.begun),
+            });
+            // (A long one's room isn't kept for the short ones.)
+            self.begun = Vec::new();
+            written = &written[end + 1..];
+        }
+        whole.extend(self.keep(written));
+        whole
+    }
+
+    /// `None`, or what to tell of a message that just got too long.
+    fn keep(&mut self, more: &[u8]) -> Option<Incoming> {
+        if let Some(dropped) = &mut self.drops {
+            dropped.goes_on(more);
+            return None;
+        }
+        self.begun.extend_from_slice(more);
+        if self.begun.len() <= self.most {
+            return None;
+        }
+        tracing::error!("the browser sent an oversized message; dropping it");
+        let begun = std::mem::take(&mut self.begun);
+        let mut dropped = Dropped {
+            method: method_of(&begun),
+            bytes: 0,
+            end: Vec::new(),
+        };
+        dropped.goes_on(&begun);
+        self.drops = Some(dropped);
+        Some(Incoming::Reply {
+            id: id_of(&begun)?,
+            result: Err("the browser's answer is too long".to_owned()),
+        })
+    }
+}
+
+/// What a message tells of, by its start.
+fn method_of(begun: &[u8]) -> Option<String> {
+    let rest = begun.strip_prefix(br#"{"method":"#)?.strip_prefix(b"\"")?;
+    let end = rest.iter().take(100).position(|b| *b == b'"')?;
+    Some(std::str::from_utf8(&rest[..end]).ok()?.to_owned())
+}
+
+/// Which page a message is of, by its end: Chrome writes that last. (What a
+/// page says can't look like it: a quote in it is written as `\"`.)
+fn session_of(end: &[u8]) -> Option<String> {
+    // (The first letter may be cut in two.)
+    let rest = String::from_utf8_lossy(end.strip_suffix(b"\"}")?);
+    let (_, session) = rest.rsplit_once(r#","sessionId":""#)?;
+    let is_one = !session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric());
+    is_one.then(|| session.to_owned())
+}
+
+/// Which command a message answers, by its start: Chrome writes that first.
+fn id_of(begun: &[u8]) -> Option<u64> {
+    let rest = begun.strip_prefix(br#"{"id":"#)?;
+    let end = rest.iter().position(|b| !b.is_ascii_digit())?;
+    std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+}
+
 fn parse(bytes: &[u8]) -> Option<Incoming> {
     let mut value: Value = serde_json::from_slice(bytes).ok()?;
     if let Some(id) = value.get("id").and_then(Value::as_u64) {
@@ -390,6 +510,7 @@ fn parse(bytes: &[u8]) -> Option<Incoming> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         params: value.get_mut("params").map(Value::take).unwrap_or_default(),
+        bytes: bytes.len(),
     }))
 }
 
@@ -418,6 +539,44 @@ mod tests {
         assert_eq!(event.method, "Page.frameNavigated");
         assert_eq!(event.session.as_deref(), Some("s1"));
         assert!(parse(b"not json").is_none());
+    }
+
+    /// One that is too long fails who asked for it, and nobody else.
+    #[test]
+    fn a_message_has_a_length() {
+        let long = "x".repeat(200);
+        let written = [
+            r#"{"id":1,"result":{}}"#.to_owned(),
+            format!(r#"{{"id":2,"result":"{long}"}}"#),
+            format!(r#"{{"method":"Long","params":"{long}é","sessionId":"A1"}}"#),
+            r#"{"id":3,"result":7}"#.to_owned(),
+            String::new(),
+            r#"{"method":"Short"}"#.to_owned(),
+            format!(r#"{{"id":4,"result":"{}"}}"#, "y".repeat(60)),
+        ];
+        let written = written.join("\0") + "\0";
+        // However it comes.
+        for size in [1, 7, 90, 100, 101, 10_000] {
+            let mut messages = Messages::new(100);
+            let mut told = Vec::new();
+            for piece in written.as_bytes().chunks(size) {
+                for message in messages.take(piece) {
+                    told.push(match message {
+                        Incoming::Reply { id, result } => format!("{id} {}", result.is_ok()),
+                        Incoming::Event(event) if event.bytes > 100 => {
+                            assert_eq!(event.params, Value::Null);
+                            assert_eq!(event.bytes, written.split('\0').nth(2).unwrap().len());
+                            format!("{} of {:?}", event.method, event.session)
+                        }
+                        Incoming::Event(event) => event.method,
+                    });
+                }
+                assert!(messages.begun.len() <= 100);
+            }
+            let long = r#"Long of Some("A1")"#;
+            let expected = ["1 true", "2 false", long, "3 true", "Short", "4 true"];
+            assert_eq!(told, expected, "{size}");
+        }
     }
 
     /// A browser that never answers, as while the person is asked.

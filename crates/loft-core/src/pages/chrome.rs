@@ -125,6 +125,15 @@ pub fn prepare(profile: &Path) -> std::io::Result<()> {
     std::fs::rename(&next, &file)
 }
 
+/// What the pages of a browser are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum For {
+    /// A project's tabs, and views.
+    Tabs,
+    /// Artifacts, and nothing else (`artifact.rs`).
+    Artifacts,
+}
+
 /// The command line for a headless browser that speaks the DevTools
 /// protocol on file descriptors 3 and 4 and nowhere else: no debugging
 /// port that another program on the machine could connect to.
@@ -136,7 +145,9 @@ pub fn prepare(profile: &Path) -> std::io::Result<()> {
 ///
 /// `kept_from`: hosts (`*:4780`, `desk.example`) nothing in it reaches, by
 /// whatever name or number, redirects and web sockets included.
-pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
+///
+/// `is_for`: what its pages are.
+pub fn args(profile: &Path, sound: bool, kept_from: &[String], is_for: For) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--headless=new".into(),
         "--remote-debugging-pipe".into(),
@@ -146,7 +157,6 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
         // Its own cookie store key, so macOS never asks for the keychain.
         "--use-mock-keychain".into(),
         "--password-store=basic".into(),
-        "--disable-features=Translate,MediaRouter,OptimizationHints".into(),
         "--disable-background-networking".into(),
         "--disable-sync".into(),
         "--disable-component-update".into(),
@@ -181,6 +191,16 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
         // YouTube stops a video after about 40 seconds for one that says so.
         "--disable-blink-features=AutomationControlled".into(),
     ];
+    let mut off = String::from("--disable-features=Translate,MediaRouter,OptimizationHints");
+    if is_for == For::Artifacts {
+        // A sandboxed frame in a process of its own runs before DevTools can
+        // put anything in it (ADR-0018, "What's left"). These pages come
+        // from nowhere but here, so they need no process each; and with no
+        // proxy that is there, WebRTC has no way out.
+        off += ",IsolateSandboxedIframes";
+        args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
+    }
+    args.push(off);
     args.push(if sound {
         "--enable-unsafe-extension-debugging".into()
     } else {
@@ -253,7 +273,7 @@ mod tests {
     #[test]
     fn the_browser_listens_on_a_pipe_only() {
         for sound in [true, false] {
-            let args = args(Path::new("/tmp/profile"), sound, &[]);
+            let args = args(Path::new("/tmp/profile"), sound, &[], For::Tabs);
             assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
             assert!(!args.iter().any(|a| a.contains("remote-debugging-port")));
             assert!(args.iter().any(|a| a == "--user-data-dir=/tmp/profile"));
@@ -266,6 +286,20 @@ mod tests {
                 args.iter()
                     .any(|a| a == "--disable-blink-features=AutomationControlled")
             );
+        }
+    }
+
+    /// Only the browser of artifacts gives sandboxed frames no process of
+    /// their own.
+    #[test]
+    fn features_are_turned_off_in_one_argument() {
+        for (is_for, isolates) in [(For::Tabs, true), (For::Artifacts, false)] {
+            let args = args(Path::new("/tmp/profile"), true, &[], is_for);
+            let mut off = args.iter().filter(|a| a.starts_with("--disable-features="));
+            let first = off.next().unwrap();
+            assert!(off.next().is_none(), "only the last one would count");
+            assert!(first.contains("MediaRouter"));
+            assert_eq!(!first.contains("IsolateSandboxedIframes"), isolates);
         }
     }
 }

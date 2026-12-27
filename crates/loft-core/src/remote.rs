@@ -796,13 +796,22 @@ impl Core {
                 Err(forbidden("An agent's own tools"))
             }
 
-            // A view is a page that can reach nothing: it comes with the
-            // thread it is in, whether or not the browser is on.
+            // A view or an artifact is a page that can reach nothing: it comes
+            // with the thread it is in, whether or not the browser is on.
             Request::ViewOpen { .. } | Request::ViewTheme { .. } => Ok(()),
             Request::PageInput { id, .. }
             | Request::PageResize { id, .. }
             | Request::PageSelection { id }
-                if self.pages.is_view(id) =>
+                if self.pages.is_closed_off(id) =>
+            {
+                Ok(())
+            }
+            // To load it anew, make it larger and put it away. It goes
+            // nowhere else (`navigate_artifact`).
+            Request::PageNavigate { id, .. }
+            | Request::PageZoom { id, .. }
+            | Request::PageClose { id }
+                if self.pages.artifact_shown(id).is_ok() =>
             {
                 Ok(())
             }
@@ -954,7 +963,7 @@ impl Core {
             Topic::Workspace | Topic::Thread(_) => Ok(()),
             Topic::Terminal(_) if policy.allow_terminal => Ok(()),
             Topic::Terminal(_) => Err(terminals_off()),
-            Topic::Page(id) if policy.allow_browser || self.pages.is_view(id) => Ok(()),
+            Topic::Page(id) if policy.allow_browser || self.pages.is_closed_off(id) => Ok(()),
             Topic::Page(_) => Err(browser_off()),
             Topic::Devices | Topic::Device(_) if policy.allow_browser => Ok(()),
             Topic::Devices | Topic::Device(_) => Err(browser_off()),

@@ -1202,7 +1202,7 @@ pub enum Request {
         artifact_id: ArtifactId,
     },
     /// Show a version (`None`: the latest) in a page of the daemon's browser
-    /// that reaches nothing. Answers `Response::Page`: subscribe to
+    /// that reaches nothing but the library sites. Answers `Response::Page`: subscribe to
     /// [`Topic::Page`] and send it input as any page. Asked for again, the
     /// version keeps its page and takes the new size and look. A new version
     /// is another page. The page closes a while after its last viewer left.

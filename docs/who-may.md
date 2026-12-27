@@ -49,6 +49,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - is named, by the engine, as the one who wrote, in the chat and at the top of what the other agent gets: nothing it writes arrives as the person's, also when an automation it saved sends it. Where the person's message is passed on, the engine takes it from the chat.
 - fills the person's composer with a button on a page it made, and sends nothing with it. In a chat outside projects the words of such a button are sent as the person's next message, once they click it.
 - reads and writes the project's notes, whatever its mode is: all its agents and the person share them. A chat outside projects does that with the notes of those chats, while the person has *Remember across chats* on, and with no project's. Each note says who saved it, known from the key. It is given to an agent as text that somebody else wrote. The last 20 versions of a note can be put back, also of a deleted one, and always the last one the person wrote. An agent never changes a rule of the person's. It makes one only out of one whole message sent in the person's name in these chats, and only once they say yes to those words on a card, in full access too.
+- makes artifacts, changes and reads those of its project, whatever its mode is; in a chat outside projects, those of that chat. It hands over files of the folders it works in and of nowhere else, never Aere's own. Each version says who made it, known from the key. An agent deletes none and can't undo a change of the person's for good: that version stays. It hears of the person's comments only when they send them.
 - can send so much in a minute, and two agents write to and fro only so often before the person writes. All lengths have limits (`aere_tools::limits`).
 
 A coordinator can ask another project's something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats.
@@ -158,7 +159,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `restore_note` | no | yes | |
 | `list_artifacts` | no | yes | An agent has its artifact tools |
 | `read_artifact` | no | yes | |
-| `artifact_open` | no | yes | A page that reaches nothing |
+| `artifact_open` | no | yes | A page that reaches nothing but the library sites |
 | `artifact_picture` | no | yes | |
 | `rename_artifact` | no | yes | |
 | `make_artifact_latest` | no | yes | |
@@ -293,12 +294,12 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_open` | no | browser | |
 | `page_open_file` | no | browser | |
 | `page_list` | no | browser | |
-| `page_navigate` | no | browser | |
-| `page_input` | no | browser | Elsewhere: a view's always |
+| `page_navigate` | no | browser | Elsewhere: an artifact's always |
+| `page_input` | no | browser | Elsewhere: a view's and an artifact's always |
 | `page_resize` | no | browser | The same |
 | `page_selection` | no | browser | The same |
-| `page_close` | no | browser | |
-| `page_zoom` | no | browser | |
+| `page_close` | no | browser | Elsewhere: an artifact's always |
+| `page_zoom` | no | browser | Elsewhere: an artifact's always |
 | `page_emulate` | no | browser | |
 | `page_clear_data` | no | browser | |
 | `page_capture` | no | browser | |
@@ -306,7 +307,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_unpin` | no | browser | |
 | `browser_app` | no | no | Which browser the pages run in; downloading one, and deleting it |
 | `page_handoff_done` | no | browser | The person is done with a tab an agent handed them |
-| `show_view` | own | no | |
+| `show_view` | no | no | |
 | `view_open` | no | yes | |
 | `view_theme` | no | yes | |
 | `view_state` | no | no | |

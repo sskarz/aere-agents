@@ -53,7 +53,7 @@ pub use problem::Problem;
 pub use reach::{Folder, Reach};
 pub use render::{doc_html, view_html};
 pub use serve::{
-    Answer, KIT_FILE, LIBRARIES, MERMAID_FILE, Origin, Response, SCRIPT_FILE, Served, Shown,
-    VIEW_FILE, guard_script, opens_outside, webkit_rules,
+    Answer, EYES_TELL, EYES_WORLD, KIT_FILE, LIBRARIES, MERMAID_FILE, Origin, Response,
+    SCRIPT_FILE, Served, Shown, VIEW_FILE, eyes_script, guard_script, opens_outside, webkit_rules,
 };
 pub use store::Artifacts;

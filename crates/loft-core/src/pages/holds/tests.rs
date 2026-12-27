@@ -1588,7 +1588,9 @@ async fn live_a_browser_nobody_waited_for_is_not_left_over() {
     let thread = ThreadId::new();
     let bus = tokio::sync::broadcast::channel(1024).0;
     let exe = pages.programs().current(None).unwrap();
-    let half = Browser::start(&exe, &profile, &[], bus).await.unwrap();
+    let half = Browser::start(super::super::For::Tabs, &exe, &profile, &[], bus)
+        .await
+        .unwrap();
     lock(&pages.browsers).insert(profile.clone(), half.clone());
     drop(Unready(Some(half.clone())));
 

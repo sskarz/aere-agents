@@ -37,9 +37,10 @@ fn only_what_ends_now_is_told() {
     assert!(told((WaitingApproval, false), (Error, false)));
     // Another agent goes on with it, or didn't.
     assert!(!told((Running, false), (Idle, true)));
-    assert!(told((Idle, true), (Error, false)));
-    // It failed long ago, and was opened again.
-    assert!(!told((Idle, false), (Error, false)));
+    assert!(told((Idle, false), (Error, false)));
+    // It was put away, and is opened again.
+    assert!(!told((Idle, true), (Error, false)));
+    assert!(!told((Idle, true), (Error, true)));
     assert!(!told((Error, false), (Idle, false)));
     assert!(!has_finished(None, (Error, false)));
 }

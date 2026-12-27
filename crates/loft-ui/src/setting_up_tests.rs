@@ -579,6 +579,62 @@ fn a_machine_is_connected_once_both_showed_the_same(cx: &mut TestAppContext) {
     assert!(!app.sees("machine-yes") && app.sees("machine-no"));
 }
 
+/// Presses Enter on one control after the other: the yes to a machine that
+/// the engine gets, if any.
+fn yes_by_key(app: &mut Shown<'_>, engine: &Rc<RefCell<Engine>>) -> Option<Request> {
+    for _ in 0..12 {
+        app.cx.update(|window, cx| window.focus_next(cx));
+        app.draws();
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        app.cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        app.cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        app.draws();
+        let yes = asked(engine).into_iter().find(|body| {
+            matches!(
+                body,
+                Request::DoorAnswer { allow: true, .. } | Request::DoorConfirm { allow: true, .. }
+            )
+        });
+        if yes.is_some() {
+            return yes;
+        }
+    }
+    None
+}
+
+#[gpui::test]
+fn a_key_says_yes_to_a_machine_too_but_not_at_once(cx: &mut TestAppContext) {
+    let (mut app, engine) = new_app(cx);
+    app.machines(door());
+    let (allow, code) = (true, "123 456".to_owned());
+    let connects = DoorStatus {
+        connecting: connecting(Some(&code), false),
+        ..door()
+    };
+    let asks = DoorStatus {
+        asking: asking(&code),
+        ..door()
+    };
+    let confirm = Request::DoorConfirm {
+        allow,
+        code: code.clone(),
+    };
+    for (status, yes) in [
+        (connects, confirm),
+        (asks, Request::DoorAnswer { allow, code }),
+    ] {
+        app.hears_of_machines(PAGE, status);
+        assert_eq!(yes_by_key(&mut app, &engine), None, "it only just came");
+        app.waits(800);
+        assert_eq!(yes_by_key(&mut app, &engine), Some(yes));
+        app.hears_of_machines(PAGE, door());
+    }
+}
+
 #[gpui::test]
 fn who_comes_in_along_with_a_yes_is_named_before_it(cx: &mut TestAppContext) {
     let (mut app, _engine) = new_app(cx);

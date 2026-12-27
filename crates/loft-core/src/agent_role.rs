@@ -235,10 +235,9 @@ impl Core {
         }
         let me = agent.thread();
         match &mut req {
-            // Its own thread: the browser and devices it uses there, what it
-            // shows there, a secret it asks the person for there.
+            // Its own thread: the browser and devices it uses there, a secret
+            // it asks the person for there.
             Request::BrowserCall { thread_id, .. }
-            | Request::ShowView { thread_id, .. }
             | Request::RequestSecret { thread_id, .. } => own(me, thread_id)?,
             Request::DeviceBoot { id, thread_id, .. }
             | Request::DeviceInput { id, thread_id, .. }
@@ -450,6 +449,7 @@ impl Core {
             | Request::PageCapture { .. }
             | Request::PageAnnotate { .. }
             | Request::PageUnpin { .. }
+            | Request::ShowView { .. }
             | Request::ViewOpen { .. }
             | Request::ViewTheme { .. }
             | Request::ViewState { .. }

@@ -29,7 +29,7 @@ Without a press of a button, once there is a reason:
 
 ## When asked
 
-A message to an agent; an agent's update and sign-in; an agent's own program, where it isn't installed and the person presses Set up (`registry.npmjs.org` says which version and has the file); cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; Google's Chrome, where there is no browser and the person presses Set up browser (`googlechromelabs.github.io` says which version, `storage.googleapis.com` has the file); a library that a view drawn by an agent loads from one of the code sites in `loft-view`.
+A message to an agent; an agent's update and sign-in; an agent's own program, where it isn't installed and the person presses Set up (`registry.npmjs.org` says which version and has the file); cloning, pushing, pull requests and the list of issues; the models for speech and for cleaning up what was said (`huggingface.co`); a page in the built-in browser; Google's Chrome, where there is no browser and the person presses Set up browser (`googlechromelabs.github.io` says which version, `storage.googleapis.com` has the file); a library that an artifact, or a view drawn by an agent, loads from one of the code sites in `aere-artifacts` and `loft-view`, while the app shows it or its small picture.
 
 ## Not ours to say
 
