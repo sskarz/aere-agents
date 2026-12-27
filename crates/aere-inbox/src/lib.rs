@@ -34,6 +34,11 @@
 //!
 //! - A press and typed words come from an app of the person's, never from an agent. A permission is allowed for what the agent really
 //!   asked, not for the words on the card.
+//! - A permission whose card can't show all of it (a long command, characters that can't be seen, a plan) can only be denied in the
+//!   coordinator's chat: [`Inbox::pressed`] sends nothing for an Allow there. Until a card can say so (piece 13, with the iPhone's side),
+//!   show no Allow on it and point to the thread, where all of it is shown and Allow works.
+//! - A request's id is one the engine makes new for each request, never the agent's own number: agents count from 1 again. The engine
+//!   keeps the way back to that number (piece 12).
 //! - An answer goes only to the request with that id. After a restart most of them are gone: such an answer is dropped.
 //! - An answer to a question that hides it is in memory only. When the engine is killed before it went out, it is lost.
 //! - What [`Inbox::may_forward`] allows is the person's newest message to the coordinator, the one that was [`Typed::Message`]. An
