@@ -1112,7 +1112,15 @@ async fn a_question_waits_for_the_person_and_is_answered_once() {
             },
         };
         let core = daemon.core.clone();
-        presses.spawn(async move { (picked, core.handle(press).await) });
+        let received = machine.path("received");
+        // One presses here, the other on a phone.
+        presses.spawn(async move {
+            let pressed = match picked {
+                0 => core.handle(press).await,
+                _ => core.handle_device(press, received.as_ref()).await,
+            };
+            (picked, pressed)
+        });
     }
     let pressed = presses.join_all().await;
     let taken: Vec<_> = pressed.iter().filter(|(_, p)| p.is_ok()).collect();

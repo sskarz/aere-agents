@@ -336,15 +336,19 @@ async fn one_that_was_written_to_stays_as_it_is() {
 async fn one_that_was_only_opened_asks_first_too() {
     use PermissionMode::{AskAll, FullAccess};
     // A mode that somebody picked and nobody knows may never ask either.
-    for (mode, is_unsure, asks_first) in [
-        (FullAccess, false, true),
-        (AskAll, true, true),
-        (AskAll, false, false),
+    // Nor may an agent as it is by itself, unless that is the usual one here.
+    for (mode, is_unsure, usual, asks_first) in [
+        (Some(FullAccess), false, Some(AskAll), true),
+        (Some(AskAll), true, Some(AskAll), true),
+        (Some(AskAll), false, Some(FullAccess), false),
+        (None, false, Some(AskAll), true),
+        (None, false, None, false),
     ] {
         let mut room = with_coordinator();
+        room.engine.state().usual_mode = Some(usual);
         {
             let own = &mut room.engine.state().threads[2];
-            own.permission_mode = Some(mode);
+            own.permission_mode = mode;
             own.mode_unsure = is_unsure;
             own.started_at_ms = None;
         }
@@ -672,12 +676,17 @@ async fn a_card_that_cant_be_pressed_does_nothing() {
     assert_eq!(problem.as_deref(), Some(ONLY_ON_THE_HOST));
 
     // The engine doesn't take it.
-    for (n, code, why) in [
+    use loft_protocol::RequestStatus::{Open, Resolved};
+    for (n, code, status, why) in [
         // The card doesn't show all of it.
-        (2, ErrorCode::Unsupported, "answer it there"),
+        (2, ErrorCode::Conflict, Open, "answer it there"),
         // It was answered meanwhile.
-        (12, ErrorCode::Conflict, NOT_WAITING),
+        (12, ErrorCode::Conflict, Resolved, NOT_WAITING),
+        (13, ErrorCode::NotFound, Open, "answer it there"),
     ] {
+        let mut waiting = request(ASK, RequestKind::ToolApproval, Value::Null);
+        waiting.status = status;
+        room.engine.state().requests = vec![waiting];
         let no = ErrorBody::new(code, "a secret place");
         room.engine.state().refuses = Some(("PressCard", no));
         let yes = press(n, COORDINATOR, button("allowOnce"));

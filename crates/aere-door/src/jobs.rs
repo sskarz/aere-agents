@@ -13,8 +13,8 @@ use aere_wire::{
 };
 use loft_protocol::{
     CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ModeInfo, ModelInfo, PermissionMode,
-    ProjectId, Request, RequestId, Response, Snapshot, Thread, ThreadId, ThreadStatus, Topic,
-    TurnStatus,
+    ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
+    ThreadStatus, Topic, TurnStatus,
 };
 
 use crate::agents::{self, Agent, MODE, OWN};
@@ -138,9 +138,14 @@ pub(crate) async fn send_to_coordinator(
     };
     // As with every other chat that a phone begins.
     if is_phone && !thread.is_started() {
-        // Its mode is the usual one, or was picked here already.
-        let never_asks = thread.permission_mode == Some(PermissionMode::FullAccess)
-            || thread.mode_unsure && !thread.mode_open;
+        // Its mode is the usual one, or was picked here already. As it is by itself, the agent may never ask.
+        let is_usual = || engine.usual_mode(&thread.harness).is_none();
+        let never_asks = match thread.permission_mode {
+            None => !is_usual(),
+            Some(mode) => {
+                mode == PermissionMode::FullAccess || thread.mode_unsure && !thread.mode_open
+            }
+        };
         let ask_first = agents::level_value(PermissionMode::AskAll);
         if never_asks
             && let Some(request) = agents::set(&thread, MODE, &ask_first)
@@ -234,18 +239,24 @@ pub(crate) async fn press_card(
     let Some(press) = press.filter(|_| chat.is_coordinator()) else {
         return Some(otherwise.into());
     };
+    let thread_id = ThreadId(engine_id(thread));
+    let request_id = RequestId(request.to_lowercase());
     let request = Request::PressCard {
         project_id: chat.project_id,
-        thread_id: ThreadId(engine_id(thread)),
-        request_id: RequestId(request.to_lowercase()),
+        thread_id: thread_id.clone(),
+        request_id: request_id.clone(),
         press,
     };
-    let took = engine.ask(request).await;
-    took.err().map(|error| {
-        // Somebody was faster.
-        let is_answered = error.code == ErrorCode::Conflict;
-        if is_answered { NOT_WAITING } else { otherwise }.to_owned()
-    })
+    let error = engine.ask(request).await.err()?;
+    // Somebody was faster, or it can't be answered on its card.
+    let is_answered = error.code == ErrorCode::Conflict
+        && match engine.look(Topic::Thread(thread_id)).await {
+            Ok(Snapshot::Thread { requests, .. }) => !requests
+                .iter()
+                .any(|one| one.id == request_id && one.status == RequestStatus::Open),
+            _ => true,
+        };
+    Some(if is_answered { NOT_WAITING } else { otherwise }.into())
 }
 
 fn answer_on_card(
