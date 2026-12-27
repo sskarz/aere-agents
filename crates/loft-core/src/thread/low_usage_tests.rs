@@ -32,6 +32,16 @@ struct StandIn {
     events: Arc<Mutex<Option<loft_harness::events::EventSender>>>,
     /// Answers only while there is a permit.
     door: Arc<Semaphore>,
+    fails: Arc<Mutex<Option<Fails>>>,
+}
+
+/// What goes wrong with an agent, whatever it is told.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fails {
+    ToStart,
+    /// It takes the message, and that's all.
+    AtOnce,
+    AfterAWord,
 }
 
 /// When every plan here resets.
@@ -98,6 +108,8 @@ impl Harness for StandIn {
     }
 
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+        let fails = *lock(&self.fails);
+        anyhow::ensure!(fails != Some(Fails::ToStart), "nobody is signed in");
         let (handle, mut ends) = SessionHandle::pair();
         let (id, log, go) = (self.id, self.log.clone(), self.go.clone());
         let (used, door) = (self.used.clone(), self.door.clone());
@@ -127,6 +139,21 @@ impl Harness for StandIn {
                         };
                         lock(&log).push(format!("{id} ({mode}{told}{files}): {text}"));
                         ends.emit(HarnessEvent::TurnStarted);
+                        if fails == Some(Fails::AfterAWord) {
+                            ends.emit(HarnessEvent::ItemStarted {
+                                native_id: "a word".into(),
+                                body: ItemBody::AssistantMessage { text: "So".into() },
+                                parent: None,
+                            });
+                        }
+                        if fails.is_some() {
+                            ends.emit(HarnessEvent::TurnCompleted {
+                                status: TurnStatus::Failed,
+                                usage: None,
+                                error: Some("nobody is signed in".into()),
+                            });
+                            continue;
+                        }
                         if input.text.contains("wait") {
                             go.notified().await;
                         }
@@ -185,6 +212,7 @@ struct Desk {
     door: Arc<Semaphore>,
     used: HashMap<&'static str, Arc<Mutex<Option<f64>>>>,
     events: HashMap<&'static str, Arc<Mutex<Option<loft_harness::events::EventSender>>>>,
+    fails: HashMap<&'static str, Arc<Mutex<Option<Fails>>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -227,7 +255,7 @@ async fn desk_resting(
     change(&mut config);
     let (log, go) = (Log::default(), Arc::new(Notify::new()));
     let door = Arc::new(Semaphore::new(1));
-    let (mut used, mut events) = (HashMap::new(), HashMap::new());
+    let (mut used, mut events, mut fails) = (HashMap::new(), HashMap::new(), HashMap::new());
     let mut harnesses: Vec<Arc<dyn Harness>> = vec![Arc::new(loft_harness::fake::FakeHarness)];
     for (id, percent) in agents {
         let stand_in = StandIn {
@@ -237,9 +265,11 @@ async fn desk_resting(
             go: go.clone(),
             events: Arc::default(),
             door: door.clone(),
+            fails: Arc::default(),
         };
         used.insert(*id, stand_in.used.clone());
         events.insert(*id, stand_in.events.clone());
+        fails.insert(*id, stand_in.fails.clone());
         harnesses.push(Arc::new(stand_in));
     }
     let home = dir.path().to_string_lossy();
@@ -276,6 +306,7 @@ async fn desk_resting(
         door,
         used,
         events,
+        fails,
         _dir: dir,
     };
     desk.ask(Request::SetThreadHarness {
@@ -404,6 +435,10 @@ impl Desk {
     fn uses(&self, agent: &str, percent: f64) {
         *lock(&self.used[agent]) = Some(percent);
         self.core.plan_use.forget();
+    }
+
+    fn fails(&self, agent: &str, how: Option<Fails>) {
+        *lock(&self.fails[agent]) = how;
     }
 
     fn emit(&self, agent: &str, event: HarnessEvent) {
@@ -800,6 +835,7 @@ async fn agents_whose_limits_stop_them_do_not_pass_a_chat_around() {
             go: Arc::default(),
             events: Arc::default(),
             door: Arc::new(Semaphore::new(1)),
+            fails: Arc::default(),
         }))
     };
     let core = Core::new(
@@ -839,9 +875,13 @@ async fn agents_whose_limits_stop_them_do_not_pass_a_chat_around() {
         1,
         "from here the person says"
     );
-    // A word from them, and it goes on as before.
+    // A word from them, here or on their phone, and it goes on as before.
     d.send("two").await;
     let all = 2 * (1 + usize::from(MAX_IN_A_ROW));
+    d.until(|t, turns| turns.len() == all && t.low.is_some())
+        .await;
+    d.enqueue("three").await;
+    let all = 3 * (1 + usize::from(MAX_IN_A_ROW));
     d.until(|t, turns| turns.len() == all && t.low.is_some())
         .await;
 }
@@ -1236,6 +1276,137 @@ async fn another_agent_goes_on_for_one_that_was_ended() {
         d.turns(3).await;
         assert_eq!(d.sent(), [r#"codex ("ask-all"): two"#]);
     }
+}
+
+/// It is the old one's chat again, with its mode and its wait for the reset,
+/// and the person says what now.
+#[tokio::test]
+async fn an_agent_that_cannot_begin_gives_the_chat_back() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0)), (OPENCODE, None)];
+    for how in [Fails::ToStart, Fails::AtOnce] {
+        for when_low in ["most_left", "ask"] {
+            let d = desk(when_low, &agents, |c| c.threads.resume_at_reset = true).await;
+            d.mode(PermissionMode::Auto).await;
+            d.fails(CODEX, Some(how));
+            d.send("limit").await;
+            if when_low == "ask" {
+                d.until(|t, _| t.low.is_some()).await;
+                d.hand_off(Some(CODEX)).await.unwrap();
+            }
+            let turns = if how == Fails::ToStart { 1 } else { 2 };
+            let is_back = |t: &Thread| t.harness.as_str() == CLAUDE && t.low.is_some();
+            let said = || {
+                let (_, _, items, _) = thread_snapshot(&d.core, &d.thread);
+                let mut texts = items.into_iter().filter_map(|i| match i.body {
+                    ItemBody::Error { text } | ItemBody::Notice { text, .. } => Some(text),
+                    _ => None,
+                });
+                texts.any(|t| t.contains("nobody is signed in"))
+            };
+            d.until(|t, all| all.len() == turns && is_back(t) && said())
+                .await;
+            d.until(|_, _| !d.core.is_busy()).await;
+            let now = d.thread();
+            assert_eq!(now.permission_mode, Some(PermissionMode::Auto));
+            assert!(now.limit.unwrap().resume);
+            // Nobody was tried after it, and nothing goes on by itself.
+            let low = now.low.unwrap();
+            assert!(!low.staying);
+            assert_eq!(low.others, [other(CODEX, Some(72)), other(OPENCODE, None)]);
+            d.sent();
+
+            // The same one, once it can: with all of the conversation.
+            d.fails(CODEX, None);
+            d.hand_off(Some(CODEX)).await.unwrap();
+            d.turns(turns + 1).await;
+            assert_eq!(
+                d.sent(),
+                [format!(r#"codex ("ask-all", told): {CARRY_ON}"#)]
+            );
+        }
+    }
+}
+
+/// Who had the chat back goes on at the reset, as if nobody had tried.
+#[tokio::test]
+async fn a_chat_that_was_given_back_goes_on_at_the_reset() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.fails(CODEX, Some(Fails::AtOnce));
+    d.send("limit").await;
+    d.until(|t, turns| turns.len() == 2 && t.harness.as_str() == CLAUDE && t.low.is_some())
+        .await;
+    // Another one picked and left again changes nothing.
+    d.pick(CODEX).await;
+    d.pick(CLAUDE).await;
+    d.picked(CLAUDE).await;
+    assert!(!d.core.is_busy());
+    d.sent();
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.turns(3).await;
+    let sent = d.sent();
+    assert!(sent[0].starts_with("claude (null") && sent[0].ends_with(CARRY_ON));
+    assert_eq!((sent.len(), d.thread().limit), (1, None));
+}
+
+/// Its work is in the chat: the old one doesn't get it back for a mistake.
+#[tokio::test]
+async fn an_agent_that_has_begun_keeps_the_chat() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.fails(CODEX, Some(Fails::AfterAWord));
+    d.send("limit").await;
+    d.turns(2).await;
+    d.looks(2).await;
+    let now = d.thread();
+    assert_eq!((now.harness.as_str(), now.limit), (CODEX, None));
+}
+
+/// A command that a limit ended was for that agent alone.
+#[tokio::test]
+async fn a_command_a_limit_ended_is_not_gone_on_with() {
+    for when_low in ["most_left", "ask"] {
+        let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+        let d = desk(when_low, &agents, |_| {}).await;
+        d.send("one").await;
+        d.turns(1).await;
+        d.send("/compact limit").await;
+        if when_low == "ask" {
+            d.until(|t, _| t.low.is_some()).await;
+            d.hand_off(Some(CODEX)).await.unwrap();
+        }
+        d.until(|t, _| t.harness.as_str() == CODEX).await;
+        d.until(|_, _| !d.core.is_busy()).await;
+        d.sent();
+        d.send("two").await;
+        d.turns(3).await;
+        assert_eq!(d.sent(), [r#"codex ("ask-all", told): two"#]);
+    }
+}
+
+/// A phone puts every message in line: that is a word from the person too.
+#[tokio::test]
+async fn a_message_put_in_line_is_an_answer() {
+    let agents = [(CLAUDE, Some(96.0)), (CODEX, Some(28.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("one").await;
+    d.until(|t, _| t.low.is_some()).await;
+    d.enqueue("wait").await;
+    assert!(d.thread().low.unwrap().staying);
+    d.go.notify_one();
+    d.turns(2).await;
+
+    // Also behind another one, while an automation's turn runs.
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("one").await;
+    d.until(|t, _| t.low.is_some()).await;
+    let sent = d.core.send_message(&d.thread, "wait".into(), vec![], false);
+    sent.await.unwrap();
+    assert!(!d.thread().low.unwrap().staying);
+    d.enqueue("two").await;
+    assert!(d.thread().low.unwrap().staying);
+    d.go.notify_one();
+    d.turns(3).await;
 }
 
 /// A job for later would end with the agent: only the person says so.

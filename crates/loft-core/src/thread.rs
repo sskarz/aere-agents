@@ -610,6 +610,8 @@ impl ThreadActor {
                 attachments,
                 reply,
             } => {
+                // Only the person, here or on their phone, puts one in line.
+                self.person_goes_on();
                 let _ = reply.send(self.enqueue(text, attachments));
             }
             ThreadCmd::Dequeue { id, reply } => {
@@ -824,9 +826,7 @@ impl ThreadActor {
                 }
                 let previous = self.picked();
                 self.set_picked(picked.clone());
-                if let Some(left) = &mut self.left {
-                    left.mode_is_old = true;
-                }
+                self.person_picked_mode();
                 if (previous.level.is_some() || previous.open) && mode.is_none() {
                     self.thread
                         .harness_sessions
@@ -1541,8 +1541,8 @@ impl ThreadActor {
         self.thread.landed = false;
         self.limit_hit = None;
         self.look_is_moot();
-        self.carries_on = false;
-        self.left = None;
+        let carries_on = std::mem::take(&mut self.carries_on) && text == CARRY_ON;
+        self.look.goes_on_for = self.left.take().filter(|_| carries_on);
         self.thread.ran_low = false;
         if self.thread.limit.take().is_some() {
             self.thread.low = None;
