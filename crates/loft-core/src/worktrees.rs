@@ -478,7 +478,7 @@ impl Core {
         let cfg = self.config().worktrees.clone();
         let drop_branch = cfg.cleans_up() && cfg.delete_branch && !shared;
         // Stop the agent session, then the thread's shell.
-        self.stop_thread_actor(id).await;
+        self.stop_thread_actor(id).await?;
         let mut thread = self.load_thread(id)?;
         if let ThreadWorkspace::Worktree { path, branch, base } = thread.workspace.clone()
             && !shared

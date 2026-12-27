@@ -175,7 +175,10 @@ pub(crate) enum ThreadCmd {
         reply: Reply,
     },
     /// Internal: the usage limit that stopped this thread has reset.
-    LimitReset,
+    LimitReset {
+        /// When it was to reset: another limit may have come since.
+        at: i64,
+    },
     /// The agent's `show_ui` call, as its bridge saw it: answer with the
     /// item that holds it (`{ item_id }`). `make`: if the harness reported
     /// no call of its own (it ran inside some other tool), add an item for
@@ -260,6 +263,10 @@ pub(crate) enum ThreadCmd {
         files: usize,
         reply: Reply,
     },
+    /// Write down what couldn't be so far, before its actor may go.
+    Settle {
+        reply: oneshot::Sender<CoreResult<Response>>,
+    },
     Shutdown {
         done: oneshot::Sender<()>,
     },
@@ -320,7 +327,7 @@ impl ThreadCmd {
                 | Self::Respond { .. }
                 | Self::AgentInfo { .. }
                 | Self::SendQueued { .. }
-                | Self::LimitReset
+                | Self::LimitReset { .. }
         )
     }
 
@@ -490,6 +497,9 @@ impl ThreadActor {
                     Some(ThreadCmd::Shutdown { done }) => {
                         self.agent_asked.clear();
                         self.secret_asked.clear();
+                        if let Err(err) = self.write_end() {
+                            tracing::warn!(thread = %self.thread.id, err = %err.message, "write the end of a turn");
+                        }
                         self.stop_session().await;
                         let _ = done.send(());
                         return;
@@ -644,7 +654,7 @@ impl ThreadActor {
             ThreadCmd::ResumeAtReset { on, reply } => {
                 let _ = reply.send(self.resume_at_reset(on));
             }
-            ThreadCmd::LimitReset => self.on_limit_reset(),
+            ThreadCmd::LimitReset { at } => self.on_limit_reset(at),
             ThreadCmd::WriteEnd => {
                 if self.write_end().is_err() {
                     self.write_end_later();
@@ -899,6 +909,9 @@ impl ThreadActor {
                 };
                 let _ = reply.send(res);
             }
+            ThreadCmd::Settle { reply } => {
+                let _ = reply.send(self.write_end().map(|()| Response::Ok));
+            }
             ThreadCmd::Shutdown { .. } => unreachable!("handled in run loop"),
         }
     }
@@ -911,14 +924,18 @@ impl ThreadActor {
     }
 
     fn queue_now(&self) -> Event {
+        let mut queue = self.queue.clone();
+        for message in &mut queue {
+            message.is_held = self.is_too_much(message.most);
+        }
         Event::QueueUpdated {
             thread_id: self.thread.id.clone(),
-            queue: self.queue.clone(),
+            queue,
         }
     }
 
     /// The thread may have other permissions now: say which messages that
-    /// holds, and send what it doesn't any more.
+    /// holds, and have what it doesn't any more sent.
     fn holds_others(&mut self) {
         let held: Vec<bool> = (self.queue.iter())
             .map(|m| self.is_too_much(m.most))
@@ -926,16 +943,24 @@ impl ThreadActor {
         if held.iter().eq(self.queue.iter().map(|m| &m.is_held)) {
             return;
         }
+        if let Err(err) = self.save_queue() {
+            // Seen again the next time.
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "save the queue");
+            return;
+        }
         let mut is_released = false;
         for (message, is_held) in self.queue.iter_mut().zip(held) {
             is_released |= message.is_held && !is_held;
             message.is_held = is_held;
         }
-        if let Err(err) = self.save_queue() {
-            tracing::warn!(thread = %self.thread.id, err = %err.message, "save the queue");
+        // Not where the queue waits for the person anyway.
+        if is_released
+            && self.turn.is_none()
+            && self.queue.iter().all(|m| m.from.is_some())
+            && self.core.ended_well(&self.thread.id)
+        {
+            self.core.start_later(&self.thread.id);
         }
-        let is_free = self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some());
-        self.send_next |= is_released && is_free;
     }
 
     /// No message is in line that may go.
@@ -985,6 +1010,8 @@ impl ThreadActor {
         if self.is_too_much(message.most) {
             return Err(too_much());
         }
+        // How the last turn ended says what comes now.
+        self.write_end()?;
         let core = self.core.clone();
         // Counted before it opens this one again.
         let _room = (self.turn.is_none() && self.thread.is_resolved())
@@ -1016,9 +1043,6 @@ impl ThreadActor {
         // starts it again. (What the person wrote waits for the person.)
         if self.turn.is_none() && !is_stopped && self.queue.iter().all(|m| m.from.is_some()) {
             self.send_next_queued();
-            if self.turn.is_none() {
-                core.start_later(&self.thread.id);
-            }
             return waits(!self.is_clear());
         }
         waits(true)
@@ -1074,6 +1098,7 @@ impl ThreadActor {
     /// this thread more than that agent has waits for the person, as do all
     /// that agents wrote to a coordinator the person stopped.
     fn send_first_queued(&mut self) -> CoreResult<Response> {
+        self.write_end()?;
         let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
         let is_persons = |m: &QueuedMessage| matches!(m.from, None | Some(MessageFrom::Answer));
         let may_go =
@@ -1093,6 +1118,10 @@ impl ThreadActor {
         }
         if let Err(err) = self.send_first_queued() {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "queued message not sent");
+            // The person sends their own again.
+            if self.turn.is_none() && self.queue.iter().all(|m| m.from.is_some()) {
+                self.core.start_later(&self.thread.id);
+            }
         }
     }
 
@@ -1330,8 +1359,9 @@ impl ThreadActor {
 
     /// The limit reset and the thread was to carry on: do, unless the user
     /// got there first (a turn since clears the limit).
-    fn on_limit_reset(&mut self) {
-        if self.turn.is_some() || !self.thread.limit.is_some_and(|l| l.resume) {
+    fn on_limit_reset(&mut self, at: i64) {
+        let limit = self.thread.limit.filter(|l| l.resume);
+        if self.turn.is_some() || limit.and_then(|l| l.resets_at_ms) != Some(at) {
             return;
         }
         self.resumed = true;
@@ -1344,11 +1374,9 @@ impl ThreadActor {
             self.resumed = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "resume after limit reset");
             // Later and later: from a minute to an hour.
-            if self.limit_tries < 7 {
-                let wait = self.core.soon() * (30 << self.limit_tries);
-                self.limit_tries += 1;
-                self.tell_later(wait, ThreadCmd::LimitReset);
-            }
+            let wait = self.core.soon() * (30 << self.limit_tries.min(6));
+            self.limit_tries += 1;
+            self.tell_later(wait, ThreadCmd::LimitReset { at });
         }
     }
 
@@ -1876,11 +1904,27 @@ impl ThreadActor {
         // A new worktree's setup runs first, so the turn's checkpoint (and
         // diff) start after it.
         match self.core.take_pending_setup(&self.thread.id) {
-            Some(cmd) if self.setup_needs_asking(&cmd) => self.ask_setup(turn, cmd)?,
-            Some(cmd) => self.run_setup(turn, cmd)?,
-            None => self.capture_checkpoint(turn, true),
+            Some(cmd) if self.setup_needs_asking(&cmd) => {
+                let asked = self.ask_setup(turn, cmd.clone());
+                self.or_sets_up_later(cmd, asked)
+            }
+            Some(cmd) => {
+                let runs = self.run_setup(turn, cmd.clone());
+                self.or_sets_up_later(cmd, runs)
+            }
+            None => {
+                self.capture_checkpoint(turn, true);
+                Ok(())
+            }
         }
-        Ok(())
+    }
+
+    /// The setup didn't begin: it comes before the next turn.
+    fn or_sets_up_later(&self, cmd: String, begun: CoreResult<()>) -> CoreResult<()> {
+        if begun.is_err() {
+            self.core.put_pending_setup(&self.thread.id, cmd);
+        }
+        begun
     }
 
     /// A message into the running turn, without stopping it: it shows in
@@ -2014,16 +2058,29 @@ impl ThreadActor {
             opened_at_ms: now_ms(),
             reply: None,
         };
-        self.requests.insert(request.id.clone(), key.clone());
+        self.open_card(request, key.clone())?;
         self.agent_asked.insert(key, decided);
+        Ok(())
+    }
+
+    /// The person is asked, or nothing has changed.
+    fn open_card(&mut self, request: RuntimeRequest, native: String) -> CoreResult<()> {
+        let before = (self.thread.status, self.thread.updated_at_ms);
+        let id = request.id.clone();
+        self.requests.insert(id.clone(), native);
         self.thread.status = ThreadStatus::WaitingApproval;
         self.thread.updated_at_ms = now_ms();
-        self.core.commit(vec![
+        let opened = self.core.commit(vec![
             Event::RequestOpened { request },
             Event::ThreadUpdated {
                 thread: self.thread.clone(),
             },
-        ])?;
+        ]);
+        if let Err(err) = opened {
+            self.requests.remove(&id);
+            (self.thread.status, self.thread.updated_at_ms) = before;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -2048,16 +2105,8 @@ impl ThreadActor {
             opened_at_ms: now_ms(),
             reply: None,
         };
-        self.requests.insert(request.id.clone(), key.clone());
+        self.open_card(request, key.clone())?;
         self.secret_asked.insert(key, (prompt, decided));
-        self.thread.status = ThreadStatus::WaitingApproval;
-        self.thread.updated_at_ms = now_ms();
-        self.core.commit(vec![
-            Event::RequestOpened { request },
-            Event::ThreadUpdated {
-                thread: self.thread.clone(),
-            },
-        ])?;
         Ok(())
     }
 
@@ -2144,17 +2193,9 @@ impl ThreadActor {
             opened_at_ms: now_ms(),
             reply: None,
         };
-        self.requests
-            .insert(request.id.clone(), Self::SETUP_REQUEST.to_owned());
-        self.setup_asked = Some((request.id.clone(), cmd));
-        self.thread.status = ThreadStatus::WaitingApproval;
-        self.thread.updated_at_ms = now_ms();
-        self.core.commit(vec![
-            Event::RequestOpened { request },
-            Event::ThreadUpdated {
-                thread: self.thread.clone(),
-            },
-        ])?;
+        let id = request.id.clone();
+        self.open_card(request, Self::SETUP_REQUEST.to_owned())?;
+        self.setup_asked = Some((id, cmd));
         Ok(())
     }
 
@@ -2188,7 +2229,8 @@ impl ThreadActor {
                 if !self.started_by_an_agent() {
                     self.core.approve_setup(&self.thread.project_id, &cmd);
                 }
-                self.run_setup(turn, cmd)?;
+                let runs = self.run_setup(turn, cmd.clone());
+                self.or_sets_up_later(cmd, runs)?;
             }
             DecisionKind::Deny => {
                 let notice = self.new_item(
@@ -2199,13 +2241,13 @@ impl ThreadActor {
                     },
                     ItemStatus::Completed,
                 )?;
-                self.core
-                    .commit(vec![Event::ItemUpserted { item: notice }])?;
                 self.pending_note = Some(
                     "[Agentloft: the person chose not to run this project's worktree setup \
                      command, so dependencies may be missing.]"
                         .to_owned(),
                 );
+                self.core
+                    .commit(vec![Event::ItemUpserted { item: notice }])?;
                 self.capture_checkpoint(turn, true);
             }
             DecisionKind::DenyAndStop => {
@@ -2523,22 +2565,22 @@ impl ThreadActor {
         error: Option<String>,
         text: String,
         attachments: Vec<AttachmentRef>,
-    ) -> CoreResult<()> {
+    ) {
         if status != TurnStatus::Completed {
             let why = error.unwrap_or_else(|| "the agent didn't say why".into());
-            let item = self.new_item(
-                self.turn_id(),
-                ItemBody::Notice {
-                    level: loft_protocol::NoticeLevel::Warning,
-                    text: format!("Couldn't compact ({why}); sending the message as it is"),
-                },
-                ItemStatus::Completed,
-            )?;
-            self.core.commit(vec![Event::ItemUpserted { item }])?;
+            let text = format!("Couldn't compact ({why}); sending the message as it is");
+            let level = loft_protocol::NoticeLevel::Warning;
+            let notice = ItemBody::Notice { level, text };
+            let written = self
+                .new_item(self.turn_id(), notice, ItemStatus::Completed)
+                .and_then(|item| self.core.commit(vec![Event::ItemUpserted { item }]));
+            if let Err(err) = written {
+                // The message goes all the same.
+                tracing::warn!(thread = %self.thread.id, err = %err.message, "say that it wasn't compacted");
+            }
         }
         let note = self.pending_note.take();
         self.start_prompt(text, attachments, note);
-        Ok(())
     }
 
     fn respond(
@@ -2626,6 +2668,7 @@ impl ThreadActor {
             if let Some(mode) = mode.filter(|_| !keep) {
                 self.thread.permission_mode = Some(mode);
                 self.save_thread()?;
+                self.holds_others();
             }
             // The agent leaves plan mode for the thread's mode (one it
             // entered planning from on its own, e.g. Full access, stays).
@@ -3156,15 +3199,17 @@ impl ThreadActor {
                     opened_at_ms: now_ms(),
                     reply: None,
                 };
-                self.requests.insert(request.id.clone(), native_id);
-                self.thread.status = ThreadStatus::WaitingApproval;
-                self.thread.updated_at_ms = now_ms();
-                self.core.commit(vec![
-                    Event::RequestOpened { request },
-                    Event::ThreadUpdated {
-                        thread: self.thread.clone(),
-                    },
-                ])?;
+                if let Err(err) = self.open_card(request, native_id.clone()) {
+                    // Nobody will see it, and the agent waits for an answer.
+                    if let Some(s) = &self.session {
+                        let _ = s.commands.send(SessionCommand::Respond {
+                            native_request_id: native_id,
+                            decision: DecisionKind::Deny,
+                            reply: None,
+                        });
+                    }
+                    return Err(err);
+                }
             }
             HarnessEvent::RequestResolved { native_id } => {
                 self.resolve_request(&native_id, None)?;
@@ -3174,7 +3219,7 @@ impl ThreadActor {
                 if status != TurnStatus::Interrupted && self.after_compact.is_some() =>
             {
                 let (text, attachments) = self.after_compact.take().unwrap_or_default();
-                self.after_compaction(status, error, text, attachments)?;
+                self.after_compaction(status, error, text, attachments);
             }
             HarnessEvent::TurnCompleted {
                 status,

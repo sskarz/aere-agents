@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::projects::{AfterCutOff, Notice};
+use crate::thread::ThreadCmd;
 use loft_protocol::{
     AutomationSpec, Event, RequestId, RequestStatus, Schedule, StartedBy, ThreadRole,
     ThreadWorkspace,
@@ -51,6 +52,29 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 me.life.ends_after(usize::MAX);
                 return ENDED.to_owned();
+            }
+            // The same, and it stays so.
+            "stuck" => {
+                me.life.ends_after(0);
+                me.ends(TurnStatus::Completed);
+                return ENDED.to_owned();
+            }
+            // It asks for what nobody will see.
+            "unseen" => {
+                me.life.ends_after(0);
+                let _ = me.events.send(HarnessEvent::RequestOpened {
+                    native_id: "unseen".to_owned(),
+                    kind: loft_protocol::RequestKind::ToolApproval,
+                    title: "Something".to_owned(),
+                    detail: json!({}),
+                    options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+                    related_item: None,
+                });
+                until("it was told", || {
+                    crate::lock(&me.log).decided.contains_key("unseen")
+                })
+                .await;
+                me.life.ends_after(usize::MAX);
             }
             // Something it left running has it begin a turn by itself.
             "later" => {
@@ -841,6 +865,55 @@ async fn a_message_that_waits_gets_no_more_rights() {
     assert_eq!(lead.told(&thread.id).len(), 4);
 }
 
+/// Fewer rights let it go, but begin nothing the person stopped or put away.
+#[tokio::test]
+async fn fewer_rights_begin_nothing_that_is_over() {
+    let lead = Lead::with(rest, obey).await;
+    lead.mode(&lead.chat, PermissionMode::AskAll).await;
+    lead.log(|log| log.holds = true);
+    let mut threads = Vec::new();
+    for _ in 0..3 {
+        let thread = lead.thread("do: wait").await;
+        let told = lead.message(&thread, "Look too.").await;
+        assert!(!told.is_error, "{}", told.text);
+        lead.mode(&thread.id, PermissionMode::FullAccess).await;
+        threads.push(thread.id);
+    }
+    until("all work", || lead.log(|log| log.heard.len() >= 3)).await;
+    let [goes_on, stopped, put_away] = &threads[..] else {
+        unreachable!()
+    };
+    let stop = Request::Interrupt {
+        thread_id: stopped.clone(),
+    };
+    lead.core().handle(stop).await.unwrap();
+    lead.log(|log| log.holds = false);
+    for thread in &threads {
+        until("it is free", || is_free(lead.core(), thread)).await;
+        assert_eq!(lead.waiting(thread), ["Look too."]);
+    }
+    let put = |reply| ThreadCmd::Resolve {
+        resolved: true,
+        stop: true,
+        by_agent: false,
+        step: None,
+        reply,
+    };
+    lead.core().thread_call(put_away, put).await.unwrap();
+    // The last one is what the others would have been before.
+    for thread in [put_away, stopped, goes_on] {
+        lead.mode(thread, PermissionMode::AskAll).await;
+    }
+    lead.rests(goes_on).await;
+    assert_eq!(lead.told(goes_on).len(), 2);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    for thread in [put_away, stopped] {
+        assert_eq!(lead.told(thread).len(), 1);
+    }
+    let away = lead.core().load_thread(put_away).unwrap();
+    assert!(away.is_resolved());
+}
+
 /// Nor does one that is given again after a restart.
 #[tokio::test]
 async fn a_message_that_was_cut_off_gets_no_more_rights() {
@@ -1081,7 +1154,7 @@ async fn news_waits_for_a_program_that_doesnt_start() {
     })
     .await;
     // Its program starts again with its next message.
-    lead.core().stop_thread_actor(&lead.chat).await;
+    lead.core().stop_thread_actor(&lead.chat).await.unwrap();
     lead.log(|log| log.is_broken = true);
     let (_key, agent) = crate::tests::agent_of(lead.core(), &thread.id);
     let report = json!({ "text": "All is well.", "done": false });
@@ -1275,6 +1348,81 @@ async fn a_turn_ends_also_when_that_cant_be_written_down() {
     .await;
 }
 
+/// How a turn ended goes nowhere with its thread's program.
+#[tokio::test]
+async fn a_thread_isnt_put_away_before_its_end_is_written_down() {
+    let lead = Lead::with(rest, obey).await;
+    lead.person_writes("Begin.").await;
+    lead.rests(&lead.chat).await;
+    let thread = lead.thread("do: stuck").await;
+    until("it said so", || {
+        lead.log(|log| log.heard.iter().any(|m| m.contains("do: stuck")))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let archive = || {
+        let archive = Request::ArchiveThread {
+            thread_id: thread.id.clone(),
+            force: true,
+        };
+        lead.core().handle(archive)
+    };
+    assert!(archive().await.is_err());
+    lead.daemon.life.ends_after(usize::MAX);
+    archive().await.unwrap();
+    assert_eq!(lead.turns(&thread.id)[0].status, TurnStatus::Completed);
+}
+
+/// What the person can't be asked is refused, or the agent waits for ever.
+#[tokio::test]
+async fn what_nobody_can_see_is_refused() {
+    let lead = Lead::with(obey, obey).await;
+    lead.person_writes("do: unseen").await;
+    lead.rests(&lead.chat).await;
+    let decided = lead.log(|log| log.decided.get("unseen").copied());
+    assert_eq!(decided, Some(DecisionKind::Deny));
+    let turns = lead.turns(&lead.chat);
+    assert_eq!(turns[0].status, TurnStatus::Completed);
+    let chat = lead.core().load_thread(&lead.chat).unwrap();
+    assert_eq!(chat.status, ThreadStatus::Idle);
+}
+
+/// A worktree's setup that couldn't begin comes before the next turn.
+#[tokio::test]
+async fn a_setup_that_did_not_begin_isnt_left_out() {
+    let lead = Lead::new(rest).await;
+    lead.person_writes("Begin.").await;
+    lead.rests(&lead.chat).await;
+    let is_pending = || crate::lock(&lead.core().pending_setup).contains_key(&lead.chat);
+    let mut failed = 0;
+    for mode in [PermissionMode::AskAll, PermissionMode::FullAccess] {
+        lead.mode(&lead.chat, mode).await;
+        for skip in 1..4 {
+            let setup = "exit 0".to_owned();
+            lead.core().put_pending_setup(&lead.chat, setup);
+            lead.daemon.life.fails_once(skip);
+            let send = Request::SendMessage {
+                thread_id: lead.chat.clone(),
+                text: "Go on.".into(),
+                attachments: vec![],
+            };
+            let sent = lead.core().handle(send).await;
+            let turn = lead.turns(&lead.chat).pop().unwrap();
+            if sent.is_ok() && turn.status == TurnStatus::Failed {
+                assert!(is_pending());
+                failed += 1;
+            }
+            lead.daemon.life.ends_after(usize::MAX);
+            let stop = Request::Interrupt {
+                thread_id: lead.chat.clone(),
+            };
+            let _ = lead.core().handle(stop).await;
+            until("it is free", || is_free(lead.core(), &lead.chat)).await;
+        }
+    }
+    assert!(failed >= 2, "{failed}");
+}
+
 fn aere_reports(lead: &Lead, thread: &ThreadId, text: &str) -> bool {
     let reported = lead.core().take_report(thread, text, false);
     reported == aere_inbox::Reported::Taken
@@ -1373,7 +1521,7 @@ async fn an_old_thread_gets_a_number() {
     let lead = Lead::new(rest).await;
     let mut old = lead.thread("Look.").await;
     lead.rests(&old.id).await;
-    lead.core().stop_thread_actor(&old.id).await;
+    lead.core().stop_thread_actor(&old.id).await.unwrap();
     old = lead.core().load_thread(&old.id).unwrap();
     old.role = None;
     let updated = Event::ThreadUpdated {
@@ -1479,7 +1627,7 @@ async fn an_answer_waits_for_a_program_that_doesnt_start() {
     let ask = json!({ "question": "Oak or pine?" });
     let asked = call(lead.core(), &agent, "ask_person", ask).await;
     assert!(!asked.is_error, "{}", asked.text);
-    lead.core().stop_thread_actor(&thread).await;
+    lead.core().stop_thread_actor(&thread).await.unwrap();
     lead.log(|log| log.is_broken = true);
     let words = CardPress::Words { text: "Oak".into() };
     assert!(lead.press(&thread, words).await);
@@ -1541,7 +1689,7 @@ async fn a_line_of_messages_waits_for_a_program_that_doesnt_start() {
     };
     lead.core().handle(stop).await.unwrap();
     until("it is stopped", || lead.is_free(&thread.id)).await;
-    lead.core().stop_thread_actor(&thread.id).await;
+    lead.core().stop_thread_actor(&thread.id).await.unwrap();
     lead.log(|log| log.is_broken = true);
     assert!(!lead.message(&thread, "Two.").await.is_error);
     until("it was tried", || lead.log(|log| log.failed_starts > 1)).await;
@@ -1555,7 +1703,7 @@ async fn a_program_that_doesnt_start_leaves_nothing_behind() {
     let lead = Lead::new(rest).await;
     let thread = lead.thread("Look.").await;
     lead.rests(&thread.id).await;
-    lead.core().stop_thread_actor(&thread.id).await;
+    lead.core().stop_thread_actor(&thread.id).await.unwrap();
     lead.log(|log| log.is_broken = true);
     let started = lead.start("Another").await;
     assert!(started.is_error, "{}", started.text);
@@ -1597,6 +1745,15 @@ async fn going_on_after_a_limit_isnt_the_person() {
         on: true,
     };
     lead.core().handle(resume).await.unwrap();
+    // One that was planned for another limit.
+    let handle = lead.core().thread_handle(&lead.chat).unwrap();
+    assert!(handle.send(ThreadCmd::LimitReset { at: 1 }).is_ok());
+    let rename = Request::RenameThread {
+        thread_id: lead.chat.clone(),
+        title: "Coordinator".into(),
+    };
+    lead.core().handle(rename).await.unwrap();
+    assert_eq!(lead.told(&lead.chat).len(), 1);
     // Not at once again, if it doesn't work.
     lead.daemon.life.ends_after(0);
     lead.core().resume_due(loft_store::now_ms() + 3_700_000);

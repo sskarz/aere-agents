@@ -616,6 +616,10 @@ impl Core {
         lock(&self.pending_setup).remove(thread)
     }
 
+    pub(crate) fn put_pending_setup(&self, thread: &ThreadId, cmd: String) {
+        lock(&self.pending_setup).insert(thread.clone(), cmd);
+    }
+
     fn setup_approvals_file(&self) -> Option<PathBuf> {
         let private = self.opts().paths.as_ref()?.private_dir();
         Some(private.join("setup-approved.json"))

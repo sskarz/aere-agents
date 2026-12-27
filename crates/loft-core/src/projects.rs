@@ -1837,8 +1837,10 @@ impl Core {
                 }
                 // It can't be done, or was done without its number.
                 tracing::debug!(%project, step = step.number, err = %err.message, "step skipped");
-                if let Err(err) = self.commit_step(Vec::new(), Some(done)) {
+                if let Err(err) = self.commit_step(Vec::new(), Some(done.clone())) {
                     tracing::error!(%project, err = %err.message, "couldn't write down a step");
+                    self.is_done_later(&done);
+                    return;
                 }
             }
         }
@@ -2209,6 +2211,12 @@ impl Core {
                 .is_some_and(Known::waits)
     }
 
+    /// Its last turn, if any, neither failed nor was stopped.
+    pub(crate) fn ended_well(&self, id: &ThreadId) -> bool {
+        let last = self.with_store(|s| Ok(s.turns(id)?.pop()));
+        last.is_ok_and(|turn| turn.as_ref().and_then(Rest::after).is_none())
+    }
+
     /// A little later, for what is tried again soon.
     pub(crate) fn soon(&self) -> Duration {
         STEP_TRIES[0] / self.projects.state().clock.speed
@@ -2219,11 +2227,11 @@ impl Core {
     pub(crate) fn start_later(self: &Arc<Self>, id: &ThreadId) {
         let (core, id) = (self.clone(), id.clone());
         let speed = self.projects.state().clock.speed;
+        let Ok(last) = self.with_store(|s| Ok(s.turns(&id)?.pop())) else {
+            return;
+        };
+        let last = last.map(|turn| turn.id);
         tokio::spawn(async move {
-            let Ok(last) = core.with_store(|s| Ok(s.turns(&id)?.pop())) else {
-                return;
-            };
-            let last = last.map(|turn| turn.id);
             let mut why = None;
             for wait in TELL_TRIES {
                 tokio::time::sleep(*wait / speed).await;
