@@ -1,28 +1,35 @@
 // Changed for Aere Agents.
 //! ACP harnesses (PLAN §2.6, M6): agents that speak the Agent Client Protocol
 //! (JSON-RPC 2.0 over newline-delimited stdio) — OpenCode (`opencode acp`),
-//! Antigravity (`agy acp`) and Kiro (`kiro-cli acp`).
+//! Antigravity (`agy acp`), Kiro (`kiro-cli acp`) and GitHub Copilot
+//! (`copilot --acp --stdio`).
 //! One agent process per active thread, with the Agentloft MCP server attached
 //! through the session's `mcpServers`.
 //!
 //! The client advertises no `fs/*` or `terminal/*` capabilities, so agents use
 //! their own file and shell tools; Agentloft only renders and approves them.
 
+mod project_files;
 mod subagents;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
+use loft_harness::events::Input;
+use loft_harness::process::{
+    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child, text_lines,
+};
 use loft_harness::{
-    Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
+    Brought, Capabilities, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
+    SessionEnds, SessionHandle,
 };
 use loft_protocol::{HarnessId, PermissionMode};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
 
@@ -93,6 +100,19 @@ impl AcpHarness {
         }
     }
 
+    /// GitHub Copilot CLI (checked against 1.0.129).
+    pub fn copilot() -> Self {
+        Self {
+            auth_hint: Some("Run `copilot login` in a terminal on the machine running Agentloft"),
+            ..Self::new(
+                HarnessId::COPILOT,
+                "GitHub Copilot",
+                "copilot",
+                vec!["--acp".into(), "--stdio".into()],
+            )
+        }
+    }
+
     fn resolve_binary(&self, cfg: &SessionConfig) -> Result<PathBuf> {
         match &cfg.binary {
             Some(bin) => Ok(bin.clone()),
@@ -127,6 +147,21 @@ impl AcpHarness {
                 }
             })
             .clone()
+    }
+
+    /// The environment of an agent that is to do `files` with its project's
+    /// files.
+    fn session_env<'a>(
+        &self,
+        env: &'a HashMap<String, String>,
+        files: ProjectFiles,
+    ) -> Cow<'a, HashMap<String, String>> {
+        let mut env = Cow::Borrowed(env);
+        if files == ProjectFiles::LeftOut && self.id == HarnessId::OPENCODE {
+            let (name, value) = project_files::OPENCODE_WITHOUT;
+            env.to_mut().insert(name.into(), value.into());
+        }
+        env
     }
 
     pub fn build_args(&self, binary: &Path, cfg: &SessionConfig) -> Vec<String> {
@@ -202,7 +237,11 @@ fn opencode_permission(folder: &Path, cwd: &Path, theirs: &str) -> String {
     }
 }
 
+/// The most a CLI may print when it is asked for its help or its usage.
+const MAX_REPORT: u64 = 1024 * 1024;
+
 /// `<binary> --help` output (stdout + stderr), bounded by a timeout.
+#[allow(clippy::disallowed_methods)]
 fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("--help")
@@ -211,13 +250,26 @@ fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(cmd.output());
-    });
-    let output = rx.recv_timeout(Duration::from_secs(15)).ok()?.ok()?;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let mut child = Asked::spawn(&mut cmd).ok()?;
+    let read = |from: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut said = Vec::new();
+            if let Some(from) = from {
+                let _ = from.take(MAX_REPORT).read_to_end(&mut said);
+            }
+            let _ = tx.send(said);
+        });
+        rx
+    };
+    let stdout = read(child.stdout.take().map(|out| Box::new(out) as _));
+    let stderr = read(child.stderr.take().map(|err| Box::new(err) as _));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut text = String::new();
+    for said in [stdout, stderr] {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        text.push_str(&String::from_utf8_lossy(&said.recv_timeout(left).ok()?));
+    }
     Some(text)
 }
 
@@ -240,7 +292,6 @@ impl<'a> AcpProbe<'a> {
         cwd: &Path,
         auth_hint: Option<&'a str>,
     ) -> Result<Self> {
-        use std::io::BufRead as _;
         let mut cmd = std::process::Command::new(binary);
         cmd.args(args)
             .current_dir(cwd)
@@ -254,19 +305,7 @@ impl<'a> AcpProbe<'a> {
         let stdin = child.stdin.take().context("ACP agent stdin")?;
         let stdout = child.stdout.take().context("ACP agent stdout")?;
         // Read on a thread so a stuck agent can't hang us past the deadline.
-        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout)
-                .lines()
-                .map_while(Result::ok)
-            {
-                if let Ok(v) = serde_json::from_str(&line)
-                    && tx.send(v).is_err()
-                {
-                    break;
-                }
-            }
-        });
+        let rx = answers(stdout);
         Ok(Self {
             child,
             stdin: Some(stdin),
@@ -564,8 +603,12 @@ impl Harness for AcpHarness {
         Capabilities {
             client_session_id: false,
             // Antigravity handles a second ACP prompt while one is running;
-            // Kiro accepts mid-turn steering through `_session/steer`.
-            steer: matches!(self.id.as_str(), HarnessId::ANTIGRAVITY | HarnessId::KIRO),
+            // Kiro accepts mid-turn steering through `_session/steer`,
+            // OpenCode and Copilot through `_session/steering`.
+            steer: matches!(
+                self.id.as_str(),
+                HarnessId::ANTIGRAVITY | HarnessId::KIRO | HarnessId::OPENCODE | HarnessId::COPILOT
+            ),
             native_fork: false,
             // Effort is a session config option (`thought_level`) where the
             // agent offers one, set on the live session.
@@ -622,7 +665,9 @@ impl Harness for AcpHarness {
         env: &HashMap<String, String>,
         binary: Option<PathBuf>,
         cwd: &str,
+        files: ProjectFiles,
     ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
+        let env = &self.session_env(env, files);
         let binary = match binary {
             Some(b) => b,
             None => self.which(env)?,
@@ -653,13 +698,29 @@ impl Harness for AcpHarness {
         probe_antigravity_usage(&binary, env, self.auth_hint).map(Some)
     }
 
+    fn project_files(&self, cwd: &Path, env: &HashMap<String, String>) -> Vec<Brought> {
+        project_files::find(&self.id, cwd, env)
+    }
+
+    fn leaves_out(&self, brought: &[Brought]) -> bool {
+        project_files::leaves_out(&self.id, brought)
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
+        if cfg.project_files == ProjectFiles::LeftOut
+            && !self.leaves_out(&self.project_files(&cfg.cwd, &cfg.env))
+        {
+            anyhow::bail!(
+                "{} can't be started without the project's files",
+                self.display
+            );
+        }
         let binary = self.resolve_binary(&cfg)?;
         let mut cmd = Command::new(&binary);
         cmd.args(self.build_args(&binary, &cfg))
             .current_dir(&cfg.cwd)
             .env_clear()
-            .envs(cfg.env.iter())
+            .envs(self.session_env(&cfg.env, cfg.project_files).iter())
             .envs(self.keep_out(&cfg))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -720,8 +781,10 @@ impl Harness for AcpHarness {
                     tracing::info!(%agent, "ACP agent stopped");
                 }
                 RunEnd::Eof => {
+                    // It may only have closed its output.
+                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
                     let status = child.wait().await.ok();
-                    let _ = events.send(HarnessEvent::Exited {
+                    events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
                         stderr_tail: tail.snapshot(),
                     });
@@ -742,7 +805,6 @@ fn probe_antigravity_usage(
     env: &HashMap<String, String>,
     auth_hint: Option<&str>,
 ) -> Result<serde_json::Value> {
-    use std::io::BufRead as _;
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
     let mut cmd = std::process::Command::new(binary);
     cmd.args(["--print", "/usage", "--output-format", "json"])
@@ -765,12 +827,9 @@ fn probe_antigravity_usage(
     }
     let (tx, rx) = std::sync::mpsc::channel::<Line>();
     let spawn_reader =
-        |stream: Box<dyn std::io::Read + Send>, is_err: bool, tx: std::sync::mpsc::Sender<Line>| {
+        |stream: Box<dyn Read + Send>, is_err: bool, tx: std::sync::mpsc::Sender<Line>| {
             std::thread::spawn(move || {
-                for line in std::io::BufReader::new(stream)
-                    .lines()
-                    .map_while(Result::ok)
-                {
+                for line in text_lines(stream.take(MAX_REPORT)) {
                     let msg = if is_err {
                         Line::Err(line)
                     } else {
@@ -863,7 +922,7 @@ type AntigravityUsageProbe = (
 );
 
 enum RunEnd {
-    Shutdown(ChildStdin),
+    Shutdown(Input),
     Eof,
 }
 
@@ -896,15 +955,16 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
 async fn run(
     mut ends: SessionEnds,
     mut t: Translator,
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
     usage_probe: Option<AntigravityUsageProbe>,
     mut subagent_watcher: Option<subagents::SubagentWatcher>,
 ) -> RunEnd {
+    let stdin = Input::new(stdin);
     let events = ends.events.clone();
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = Lines::new(stdout, MAX_LINE);
     let init = t.initialize();
-    if write_json(&mut stdin, &init, &t).await.is_err() {
+    if write_json(&stdin, &init, &t).is_err() {
         return RunEnd::Eof;
     }
     let mut settle_deadline: Option<tokio::time::Instant> = None;
@@ -913,17 +973,29 @@ async fn run(
     let mut context_waiters: Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>> =
         Vec::new();
     loop {
+        let mut read = None;
         let outs = tokio::select! {
-            line = lines.next_line() => {
+            line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => return RunEnd::Eof,
+                    Ok(None) => return RunEnd::Eof,
+                    Err(err) => {
+                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
+                        return RunEnd::Eof;
+                    }
                 };
                 if line.trim().is_empty() {
                     continue;
                 }
                 tracing::trace!(target: "harness.acp", "<< {}", t.for_log(&line));
+                read = Some(line.len());
                 t.on_line(&line)
+            }
+            // While the core is behind, the agent isn't quiet, only not heard.
+            () = events.room(), if !events.has_room() => {
+                settle_deadline = None;
+                model_deadline = None;
+                vec![]
             }
             cmd = ends.commands.recv() => {
                 match cmd {
@@ -966,12 +1038,12 @@ async fn run(
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }
-            () = sleep_until_opt(settle_deadline) => {
+            () = sleep_until_opt(settle_deadline), if events.has_room() => {
                 settle_deadline = None;
                 t.finish_autonomous_turn()
             }
-            () = sleep_until_opt(model_deadline) => t.finish_model_wait(),
-            () = sleep_until_opt(subagent_deadline) => {
+            () = sleep_until_opt(model_deadline), if events.has_room() => t.finish_model_wait(),
+            () = sleep_until_opt(subagent_deadline), if events.has_room() => {
                 subagent_deadline = None;
                 subagent_watcher
                     .as_mut()
@@ -996,18 +1068,22 @@ async fn run(
             && outs
                 .iter()
                 .any(|out| matches!(out, Out::Event(HarnessEvent::TurnCompleted { .. })));
-        if dispatch(&events, &mut stdin, &mut context_waiters, outs, &t)
-            .await
-            .is_err()
-        {
+        if dispatch(&events, &stdin, &mut context_waiters, outs, &t).is_err() {
             return RunEnd::Eof;
+        }
+        if let Some(length) = read {
+            events.end_of_line(length);
         }
         let notices = t.take_subagent_notices();
         if let Some(watcher) = subagent_watcher.as_mut() {
             for notice in notices {
                 for ev in watcher.on_notice(notice) {
-                    let _ = events.send(ev);
+                    events.send(ev);
                 }
+            }
+            match watcher.take_read() {
+                0 => {}
+                length => events.end_of_line(length),
             }
             subagent_deadline = watcher.needs_poll().then(|| {
                 subagent_deadline.unwrap_or_else(|| tokio::time::Instant::now() + SUBAGENT_POLL)
@@ -1019,9 +1095,9 @@ async fn run(
     }
 }
 
-async fn dispatch(
-    events: &tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
-    stdin: &mut ChildStdin,
+fn dispatch(
+    events: &loft_harness::events::EventSender,
+    stdin: &Input,
     context_waiters: &mut Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>,
     outs: Vec<Out>,
     t: &Translator,
@@ -1029,9 +1105,9 @@ async fn dispatch(
     for out in outs {
         match out {
             Out::Event(e) => {
-                let _ = events.send(e);
+                events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v, t).await?,
+            Out::Send(v) => write_json(stdin, &v, t)?,
             Out::QueryReply(res) => {
                 for tx in context_waiters.drain(..) {
                     let _ = tx.send(res.clone());
@@ -1042,16 +1118,11 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(
-    stdin: &mut ChildStdin,
-    v: &serde_json::Value,
-    t: &Translator,
-) -> std::io::Result<()> {
+fn write_json(stdin: &Input, v: &serde_json::Value, t: &Translator) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
     tracing::trace!(target: "harness.acp", ">> {}", t.for_log(&String::from_utf8_lossy(&line)));
     line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
+    stdin.send(line)
 }
 
 /// Attached images as `(mime, base64)` for ACP image content blocks.
@@ -1075,6 +1146,74 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    #[test]
+    fn what_a_project_brings_stays_out_or_the_agent_does_not_start() {
+        let env = HashMap::from([("A".to_owned(), "b".to_owned())]);
+        let (name, value) = project_files::OPENCODE_WITHOUT;
+        let opencode = AcpHarness::opencode();
+        let out = opencode.session_env(&env, ProjectFiles::LeftOut);
+        assert_eq!(out.get(name).map(String::as_str), Some(value));
+        assert_eq!(out.len(), 2);
+        assert_eq!(*opencode.session_env(&env, ProjectFiles::Allowed), env);
+
+        for other in [AcpHarness::kiro(), AcpHarness::antigravity()] {
+            assert_eq!(*other.session_env(&env, ProjectFiles::LeftOut), env);
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let servers = r#"{"mcpServers": {"a": {"command": "b"}}}"#;
+        for (harness, file) in [
+            (AcpHarness::kiro(), ".kiro/settings/mcp.json"),
+            (AcpHarness::antigravity(), ".agents/mcp_config.json"),
+            (opencode, ".opencode/plugins/a.js"),
+        ] {
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, servers).unwrap();
+            let mut config = cfg(Vec::new());
+            config.cwd = dir.clone();
+            config.binary = Some(dir.join("not there"));
+            config.project_files = ProjectFiles::LeftOut;
+            let refused = harness.open_session(config).err().unwrap().to_string();
+            assert!(refused.contains("without the project's files"), "{refused}");
+        }
+    }
+
+    /// What the started program itself was told, by a stand-in that keeps it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_is_told_to_leave_out_what_a_project_brings() {
+        let temp = tempfile::tempdir().unwrap();
+        let (binary, log) = (temp.path().join("opencode"), temp.path().join("told"));
+        let name = project_files::OPENCODE_WITHOUT.0;
+        let script = format!("#!/bin/sh\necho \"<${name}>\" >> '{}'\n", log.display());
+        loft_config::write_program(&binary, script).unwrap();
+        let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap())]);
+        for (files, told) in [
+            (ProjectFiles::LeftOut, "<1>"),
+            (ProjectFiles::Allowed, "<>"),
+        ] {
+            let (program, cwd, env) = (binary.clone(), temp.path().to_path_buf(), env.clone());
+            let mut config = cfg(Vec::new());
+            config.cwd = cwd.clone();
+            config.env = env.clone().into();
+            config.binary = Some(program.clone());
+            config.project_files = files;
+            // It ends before it answers: only what it was told counts.
+            let list = move || {
+                let cwd = cwd.to_string_lossy();
+                let _ = AcpHarness::opencode().list_commands(&env, Some(program), &cwd, files);
+            };
+            tokio::task::spawn_blocking(list).await.unwrap();
+            let mut session = AcpHarness::opencode().open_session(config).unwrap();
+            while session.events.recv().await.is_some() {}
+            let lines = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(lines.lines().collect::<Vec<_>>(), [told; 2]);
+            std::fs::remove_file(&log).unwrap();
+        }
+    }
+
     fn cfg(extra: Vec<String>) -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
@@ -1091,6 +1230,9 @@ mod tests {
             extra_args: extra,
             mcp_servers: vec![],
             allowed_tools: vec![],
+            project_files: ProjectFiles::BringNothing,
+            standing_note: None,
+            left_mode: false,
             private_dir: None,
         }
     }
@@ -1158,7 +1300,7 @@ mod tests {
     fn presets() {
         let oc = AcpHarness::opencode();
         assert_eq!(oc.id().as_str(), "opencode");
-        assert!(!oc.capabilities().steer);
+        assert!(oc.capabilities().steer);
         let args = oc.build_args(Path::new("/nonexistent/opencode"), &cfg(vec!["-x".into()]));
         assert_eq!(args, vec!["acp", "-x"]);
         let agy = AcpHarness::antigravity();
@@ -1182,6 +1324,13 @@ mod tests {
         assert!(agy.permission_mode_requires_restart(full.permission_mode, None));
         assert!(!agy.permission_mode_requires_restart(full.permission_mode, full.permission_mode));
         assert!(!agy.permission_mode_requires_restart(None, Some(PermissionMode::AcceptEdits)));
+        let copilot = AcpHarness::copilot();
+        assert_eq!(copilot.id().as_str(), "copilot");
+        assert!(copilot.capabilities().steer);
+        assert_eq!(
+            copilot.build_args(Path::new("/nonexistent/copilot"), &full),
+            ["--acp", "--stdio"]
+        );
         let kiro = AcpHarness::kiro();
         assert_eq!(kiro.id().as_str(), "kiro");
         assert_eq!(kiro.binary_name, "kiro-cli");
@@ -1246,6 +1395,7 @@ mod tests {
                 text: "Hello".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_for: None,
             }))
             .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1268,6 +1418,133 @@ mod tests {
         assert!(error.contains("agy acp --login"), "{error}");
         assert!(session.commands.is_closed());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stand-in for Copilot that answers each line it reads with the
+    /// next of `answers` (an empty one: nothing), and its session.
+    #[cfg(unix)]
+    fn copilot_stand_in(dir: &Path, answers: &[&str]) -> SessionHandle {
+        let binary = dir.join("copilot");
+        let mut script = String::from("#!/bin/sh\n[ \"$*\" = '--acp --stdio' ] || exit 1\n");
+        for answer in answers {
+            script.push_str("read -r request || exit 1\n");
+            if !answer.is_empty() {
+                script.push_str(&format!("printf '%s\\n' '{answer}'\n"));
+            }
+        }
+        script.push_str("read -r request\n");
+        loft_config::write_program(&binary, script).unwrap();
+        let mut config = cfg(Vec::new());
+        config.cwd = dir.to_owned();
+        config.binary = Some(binary);
+        AcpHarness::copilot().open_session(config).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn says(text: &str) -> loft_harness::TurnInput {
+        loft_harness::TurnInput {
+            text: text.into(),
+            images: Vec::new(),
+            handoff: None,
+            name_for: None,
+        }
+    }
+
+    /// What `session` said until it ended a turn (included).
+    #[cfg(unix)]
+    async fn until_turn_ends(session: &mut SessionHandle) -> Vec<HarnessEvent> {
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = session.events.recv().await {
+                let ended = matches!(event, HarnessEvent::TurnCompleted { .. });
+                seen.push(event);
+                if ended {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the turn never ended");
+        seen
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_says_how_to_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorded: Vec<&str> = include_str!("../fixtures/copilot-1.0.129-auth-required.jsonl")
+            .lines()
+            .collect();
+        let mut session = copilot_stand_in(dir.path(), &recorded);
+        session
+            .commands
+            .send(SessionCommand::StartTurn(says("Hello")))
+            .unwrap();
+        let seen = until_turn_ends(&mut session).await;
+        assert!(
+            matches!(seen.last(), Some(HarnessEvent::TurnCompleted {
+                status: loft_protocol::TurnStatus::Failed, error: Some(error), ..
+            }) if error.contains("Authentication required") && error.contains("copilot login")),
+            "{seen:?}"
+        );
+    }
+
+    /// A whole turn, with a message put into it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_works_through_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = include_str!("../fixtures/copilot-1.0.129-auth-required.jsonl")
+            .lines()
+            .next()
+            .unwrap();
+        let mut session = copilot_stand_in(
+            dir.path(),
+            &[
+                hello,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#,
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}}"#,
+                concat!(
+                    r#"{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#
+                ),
+            ],
+        );
+        session
+            .commands
+            .send(SessionCommand::StartTurn(says("Hello")))
+            .unwrap();
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(HarnessEvent::ItemDelta { text, .. }) if text == "Hi") {
+            let next = tokio::time::timeout(Duration::from_secs(30), session.events.recv());
+            seen.push(next.await.expect("no answer").expect("it ended"));
+        }
+        assert!(seen.iter().any(|e| matches!(e,
+            HarnessEvent::SessionReady { native_session_id, .. } if native_session_id == "S")));
+        session
+            .commands
+            .send(SessionCommand::Steer(says("and this")))
+            .unwrap();
+        let seen = until_turn_ends(&mut session).await;
+        assert!(
+            matches!(
+                seen.last(),
+                Some(HarnessEvent::TurnCompleted {
+                    status: loft_protocol::TurnStatus::Completed,
+                    ..
+                })
+            ),
+            "{seen:?}"
+        );
+        // The agent took it: it isn't sent a second time.
+        session.commands.send(SessionCommand::Shutdown).unwrap();
+        while let Some(event) = tokio::time::timeout(Duration::from_secs(30), session.events.recv())
+            .await
+            .expect("it never ended")
+        {
+            assert!(!matches!(event, HarnessEvent::TurnStarted));
+        }
     }
 
     /// A stand-in ACP agent: answers `initialize` and `session/new` with
@@ -1438,6 +1715,7 @@ read l
                 text: "Start daemon".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_for: None,
             }))
             .unwrap();
         let seen = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1585,6 +1863,7 @@ read l
                 text: "Ask me two questions".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_for: None,
             }))
             .unwrap();
         let completed = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1674,6 +1953,7 @@ read l
                 text: "Call ask_question with 1 single-select question 'Which fruit?' with options 'Apple', 'Mango'. After I answer, reply with only my chosen fruit.".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_for: None,
             }))
             .unwrap();
         let (saw_question, reply_text) = tokio::time::timeout(Duration::from_secs(60), async {
@@ -1769,7 +2049,12 @@ done
 
         let env = HashMap::new();
         let cmds = AcpHarness::opencode()
-            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .list_commands(
+                &env,
+                Some(binary),
+                &dir.to_string_lossy(),
+                ProjectFiles::Allowed,
+            )
             .unwrap();
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["init", "compact"]);
@@ -1814,7 +2099,12 @@ done
 
         let env = HashMap::new();
         let cmds = AcpHarness::antigravity()
-            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .list_commands(
+                &env,
+                Some(binary),
+                &dir.to_string_lossy(),
+                ProjectFiles::Allowed,
+            )
             .unwrap();
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["plan", "usage"]);
@@ -1856,7 +2146,12 @@ done
 
         let env = HashMap::new();
         let cmds = AcpHarness::kiro()
-            .list_commands(&env, Some(binary), &dir.to_string_lossy())
+            .list_commands(
+                &env,
+                Some(binary),
+                &dir.to_string_lossy(),
+                ProjectFiles::Allowed,
+            )
             .unwrap();
         let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(
@@ -1884,7 +2179,9 @@ done
             AcpHarness::antigravity(),
             AcpHarness::kiro(),
         ] {
-            let cmds = harness.list_commands(&env, None, &cwd).unwrap();
+            let cmds = harness
+                .list_commands(&env, None, &cwd, ProjectFiles::Allowed)
+                .unwrap();
             let names: Vec<&str> = cmds.iter().map(|c| c.name.as_str()).collect();
             eprintln!("{} ({}): {:?}", harness.id, cmds.len(), names);
             assert!(!cmds.is_empty(), "{} returned no commands", harness.id);
@@ -1945,6 +2242,7 @@ done
                 text: "draw".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_for: None,
             }))
             .unwrap();
 
@@ -2029,6 +2327,7 @@ done
                 text: "Invoke a single subagent (TypeName: \"self\", Role: \"Live Ping Helper\", Model: \"flash_lite\") with prompt \"Run `echo LIVE_SUB_PING` and reply LIVE_SUB_PONG.\" Wait for it to finish, then reply DONE.".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_for: None,
             }))
             .unwrap();
 

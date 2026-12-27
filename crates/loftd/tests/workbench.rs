@@ -67,6 +67,7 @@ async fn setup_with(devices: Vec<Arc<dyn loft_core::devices::Backend>>) -> Env {
         check_agent_updates: false,
         mcp_bridge: Agents::bridge(&paths),
         web_bundle: None,
+        door: None,
         device_backends: Some(devices),
     })
     .await
@@ -555,6 +556,15 @@ async fn fake_thread(env: &Env) -> Thread {
     thread
 }
 
+/// Its agent isn't asked about anything.
+async fn give_full_access(env: &Env, thread: &Thread) {
+    let mode = Request::SetPermissionMode {
+        thread_id: thread.id.clone(),
+        mode: Some(PermissionMode::FullAccess),
+    };
+    env.client.request(mode).await.unwrap();
+}
+
 /// The real MCP bridge binary, as an agent CLI runs it.
 struct Bridge {
     child: tokio::process::Child,
@@ -949,6 +959,7 @@ async fn agents_pinch_fold_and_change_settings_through_the_mcp_bridge() {
     let fold = Arc::new(FakeBackend::foldable(Duration::from_millis(50)));
     let env = setup_with(vec![phone.clone(), fold.clone()]).await;
     let thread = fake_thread(&env).await;
+    give_full_access(&env, &thread).await;
     let mut bridge = Bridge::start(&env, &thread.id).await;
     let text = |v: &serde_json::Value| -> String {
         v["content"]
@@ -1201,6 +1212,7 @@ async fn agent_device_runs_the_device_tools_from_a_shell() {
     let fold = Arc::new(FakeBackend::foldable(Duration::from_millis(50)));
     let env = setup_with(vec![phone.clone(), fold.clone()]).await;
     let thread = fake_thread(&env).await;
+    give_full_access(&env, &thread).await;
     let home = env.paths.home.clone();
     let thread_id = thread.id.clone();
     let key = env.agents.key(&env.paths, &thread.id).await;

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Images anywhere in the app: click for a large preview, right-click to
 //! copy, save or open them.
 
@@ -13,13 +14,12 @@ use gpui_kit::{
     Styled as _, StyledImage as _, Window, div, img, px,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
 
 /// An image to show: already in memory, or a file on disk.
 #[derive(Clone)]
 pub enum Pic {
     Loaded {
-        image: Arc<Image>,
+        image: crate::pictures::SafeImage,
         name: String,
     },
     /// `thread`: the thread whose image it is (one on another computer
@@ -50,19 +50,19 @@ impl Pic {
     fn bytes(&self) -> Option<Vec<u8>> {
         match self {
             Pic::Loaded { image, .. } => Some(image.bytes().to_vec()),
-            Pic::File { path, .. } => std::fs::read(path).ok(),
+            Pic::File { path, .. } => loft_docs::pictures::read(path).ok(),
         }
     }
 
-    fn image(&self) -> Option<Arc<Image>> {
+    fn image(&self) -> Option<Image> {
         match self {
-            Pic::Loaded { image, .. } => Some(image.clone()),
+            Pic::Loaded { image, .. } => Some(image.image().clone()),
             Pic::File { path, .. } => {
                 let format = crate::attachments::format_for_path(path)?;
-                Some(Arc::new(Image::from_bytes(
+                Some(Image::from_bytes(
                     format,
-                    std::fs::read(path).ok()?,
-                )))
+                    loft_docs::pictures::read(path).ok()?,
+                ))
             }
         }
     }

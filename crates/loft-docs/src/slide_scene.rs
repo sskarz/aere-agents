@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! PresentationML → [`Scene`]: every shape of a slide with its place, fill,
 //! outline and styled text, after following what it inherits.
 //!
@@ -19,6 +20,7 @@ use std::rc::Rc;
 use crate::dom::Node;
 use crate::opc::{ImageSet, Package, Rels};
 use crate::scene::*;
+use crate::xml::number;
 
 const EMU_PER_PT: f64 = 12_700.;
 /// Groups nested deeper than this are not followed.
@@ -356,8 +358,8 @@ fn spacing(node: &Node) -> Option<Spacing> {
         // Either thousandths of a percent ("90000") or a percentage ("90%").
         let raw = p.attr("val")?.trim();
         let v = match raw.strip_suffix('%') {
-            Some(pct) => pct.parse::<f32>().ok()? / 100.,
-            None => raw.parse::<f32>().ok()? / 100_000.,
+            Some(pct) => number(pct)? as f32 / 100.,
+            None => number(raw)? as f32 / 100_000.,
         };
         return Some(Spacing::Pct(v));
     }
@@ -1424,7 +1426,8 @@ impl SceneBuilder {
                     .and_then(|l| l.child("gd"))
                     .and_then(|gd| gd.attr("fmla"))
                     .and_then(|f| f.trim().strip_prefix("val "))
-                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .and_then(number)
+                    .map(|v| v as f32)
                     .map(|v| v / 100_000.);
                 let prst = g.attr("prst").unwrap_or("rect");
                 return flip(
@@ -1947,17 +1950,13 @@ impl SceneBuilder {
             body_props.to_vec()
         };
         let attr = |name: &str| props.iter().find_map(|p| p.attr(name));
-        let inset = |name: &str, default: f64| {
-            pt(attr(name)
-                .and_then(|v| v.trim().parse::<f64>().ok())
-                .unwrap_or(default))
-        };
+        let inset = |name: &str, default: f64| pt(attr(name).and_then(number).unwrap_or(default));
         let fit = own.and_then(|b| b.child("normAutofit"));
         let pct = |n: &Node, name: &str| {
             let raw = n.attr(name)?.trim();
             Some(match raw.strip_suffix('%') {
-                Some(p) => p.parse::<f32>().ok()? / 100.,
-                None => raw.parse::<f32>().ok()? / 100_000.,
+                Some(p) => number(p)? as f32 / 100.,
+                None => number(raw)? as f32 / 100_000.,
             })
         };
         let font_scale = fit.and_then(|f| pct(f, "fontScale")).unwrap_or(1.);
@@ -2115,8 +2114,8 @@ impl SceneBuilder {
                 Some("vert270" | "wordArtVertRtl") => 270.,
                 _ => 0.,
             } + attr("rot")
-                .and_then(|r| r.trim().parse::<f32>().ok())
-                .map(|r| r / 60_000.)
+                .and_then(number)
+                .map(|r| r as f32 / 60_000.)
                 .unwrap_or(0.),
             paragraphs,
         })

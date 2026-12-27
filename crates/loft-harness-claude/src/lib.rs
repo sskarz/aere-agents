@@ -2,18 +2,22 @@
 //! Claude Code harness (ADR-0003): one `claude -p` process per active thread,
 //! speaking stream-json with the bidirectional control protocol.
 
+mod project_files;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
-use loft_harness::{
-    Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
+use loft_harness::events::Input;
+use loft_harness::process::{
+    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
-use loft_protocol::HarnessId;
+use loft_harness::{
+    Brought, Capabilities, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
+    SessionEnds, SessionHandle,
+};
+use loft_protocol::{HarnessId, PermissionMode};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator, permission_mode_arg};
 
@@ -47,6 +51,18 @@ impl Harness for ClaudeHarness {
         }
     }
 
+    /// Claude Code takes every mode while it runs, but for two. Full access
+    /// (`bypassPermissions`) is refused unless it was started with it, or
+    /// with a flag that offers it to every session. And "its own default"
+    /// is whatever the user's settings say, which only a start reads.
+    fn permission_mode_requires_restart(
+        &self,
+        previous: Option<PermissionMode>,
+        next: Option<PermissionMode>,
+    ) -> bool {
+        previous != next && matches!(next, None | Some(PermissionMode::FullAccess))
+    }
+
     fn list_models(
         &self,
         env: &std::collections::HashMap<String, String>,
@@ -57,10 +73,7 @@ impl Harness for ClaudeHarness {
             None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
                 .context("`claude` not found on PATH")?,
         };
-        probe_models(&binary, env).or_else(|err| {
-            tracing::warn!("claude model probe failed, using aliases: {err:#}");
-            Ok(alias_models())
-        })
+        probe_models(&binary, env)
     }
 
     fn list_commands(
@@ -68,13 +81,19 @@ impl Harness for ClaudeHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
         cwd: &str,
+        files: ProjectFiles,
     ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
                 .context("`claude` not found on PATH")?,
         };
-        let v = probe_initialize(&binary, env, std::path::Path::new(cwd))?;
+        let cwd = std::path::Path::new(cwd);
+        let extra: &[&str] = match files {
+            ProjectFiles::LeftOut => project_files::left_out_of_a_list(cwd, env),
+            _ => &[],
+        };
+        let v = probe_initialize(&binary, env, cwd, extra)?;
         Ok(translate::commands(&v))
     }
 
@@ -89,6 +108,14 @@ impl Harness for ClaudeHarness {
                 .context("`claude` not found on PATH")?,
         };
         probe_plan_limits(&binary, env).map(Some)
+    }
+
+    fn project_files(
+        &self,
+        cwd: &std::path::Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::find(cwd, env)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -129,9 +156,11 @@ impl Harness for ClaudeHarness {
                     tracing::info!("claude session stopped");
                 }
                 RunEnd::Eof => {
+                    // It may only have closed its output.
+                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
                     let status = child.wait().await.ok();
                     tracing::info!(?status, "claude session exited");
-                    let _ = events.send(HarnessEvent::Exited {
+                    events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
                         stderr_tail: tail.snapshot(),
                     });
@@ -144,51 +173,70 @@ impl Harness for ClaudeHarness {
 
 enum RunEnd {
     /// Core asked to stop; stdin is handed back so it can be closed first.
-    Shutdown(ChildStdin),
+    Shutdown(Input),
     /// The CLI closed stdout (exited or crashed).
     Eof,
 }
 
+/// A message, and the question for a name if the conversation has none.
+fn start_turn(
+    t: &mut Translator,
+    input: &loft_harness::TurnInput,
+    images: &[(String, String)],
+) -> Vec<Out> {
+    let mut outs = t.start_turn_with(&input.prompt_text(), images);
+    if let Some(said) = &input.name_for {
+        outs.extend(t.ask_name(said));
+    }
+    outs
+}
+
 async fn run(
     mut ends: SessionEnds,
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
 ) -> RunEnd {
+    let stdin = Input::new(stdin);
     let events = ends.events.clone();
     let mut t = Translator::new();
     let mut waiting: std::collections::HashMap<
         String,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     > = std::collections::HashMap::new();
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = Lines::new(stdout, MAX_LINE);
 
     let init = t.initialize();
     let cost = t.ask_cost_so_far();
-    if write_json(&mut stdin, &init).await.is_err() || write_json(&mut stdin, &cost).await.is_err()
-    {
+    if write_json(&stdin, &init).is_err() || write_json(&stdin, &cost).is_err() {
         return RunEnd::Eof;
     }
 
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => return RunEnd::Eof,
+                    Ok(None) => return RunEnd::Eof,
+                    Err(err) => {
+                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
+                        return RunEnd::Eof;
+                    }
                 };
                 if line.trim().is_empty() {
                     continue;
                 }
-                if dispatch(&events, &mut stdin, &mut waiting, t.on_line(&line)).await.is_err() {
+                if dispatch(&events, &stdin, &mut waiting, t.on_line(&line)).is_err() {
                     return RunEnd::Eof;
                 }
+                events.end_of_line(line.len());
             }
+            // Not quiet: not heard, while the core is behind.
+            () = events.room(), if !events.has_room() => {}
             cmd = ends.commands.recv() => {
                 let outs = match cmd {
                     Some(SessionCommand::StartTurn(input)) => {
                         let images = read_images(&input.images).await;
-                        let text = input.prompt_text();
-                        t.start_turn_with(&text, &images)
+                        start_turn(&mut t, &input, &images)
                     }
                     Some(SessionCommand::Steer(input)) => {
                         let images = read_images(&input.images).await;
@@ -210,21 +258,21 @@ async fn run(
                     Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
-                if dispatch(&events, &mut stdin, &mut waiting, outs).await.is_err() {
+                if dispatch(&events, &stdin, &mut waiting, outs).is_err() {
                     return RunEnd::Eof;
                 }
             }
             // A turn's end is waiting for an answer Claude never gave.
-            _ = tokio::time::sleep(std::time::Duration::from_secs(3)), if t.holding_result() => {
-                if dispatch(&events, &mut stdin, &mut waiting, t.release_result()).await.is_err() {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3)), if t.holding_result() && events.has_room() => {
+                if dispatch(&events, &stdin, &mut waiting, t.release_result()).is_err() {
                     return RunEnd::Eof;
                 }
             }
             // A turn held open for a message Claude was sent mid-turn: it
             // echoes one it goes on with right away (after its Stop hooks),
             // so a quiet Claude has none, and the turn is over.
-            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if t.awaiting_echo() => {
-                if dispatch(&events, &mut stdin, &mut waiting, t.give_up_echo()).await.is_err() {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)), if t.awaiting_echo() && events.has_room() => {
+                if dispatch(&events, &stdin, &mut waiting, t.give_up_echo()).is_err() {
                     return RunEnd::Eof;
                 }
             }
@@ -232,9 +280,9 @@ async fn run(
     }
 }
 
-async fn dispatch(
-    events: &tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
-    stdin: &mut ChildStdin,
+fn dispatch(
+    events: &loft_harness::events::EventSender,
+    stdin: &Input,
     waiting: &mut std::collections::HashMap<
         String,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
@@ -244,9 +292,9 @@ async fn dispatch(
     for out in outs {
         match out {
             Out::Event(e) => {
-                let _ = events.send(e);
+                events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v).await?,
+            Out::Send(v) => write_json(stdin, &v)?,
             Out::Reply { request_id, result } => {
                 if let Some(reply) = waiting.remove(&request_id) {
                     let _ = reply.send(result);
@@ -257,11 +305,10 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(stdin: &mut ChildStdin, v: &serde_json::Value) -> std::io::Result<()> {
+fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
+    stdin.send(line)
 }
 
 /// Attached images as `(mime, base64)` for stream-json image blocks.
@@ -296,10 +343,6 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         "--replay-user-messages",
         "--permission-prompt-tool",
         "stdio",
-        // Full access can be picked mid-session (`set_permission_mode`
-        // to bypassPermissions is refused otherwise). It only makes the
-        // mode available; the session starts in `--permission-mode`.
-        "--allow-dangerously-skip-permissions",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -351,6 +394,9 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         args.extend(["--disallowedTools".into(), keep_out_of(folder)]);
     }
     args.extend(cfg.extra_args.iter().cloned());
+    if cfg.project_files == ProjectFiles::LeftOut {
+        args.extend(project_files::left_out(&cfg.cwd, &cfg.env, &cfg.extra_args));
+    }
     args
 }
 
@@ -385,23 +431,6 @@ fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
         .context("`claude` not found on PATH — install Claude Code or set harness.claude.path")
 }
 
-/// The family aliases, for when the CLI can't be asked.
-fn alias_models() -> Vec<loft_protocol::ModelInfo> {
-    [
-        ("opus", "Opus", "Most capable, for complex work"),
-        ("sonnet", "Sonnet", "Fast and capable, for everyday work"),
-        ("haiku", "Haiku", "Fastest, for simple tasks"),
-    ]
-    .into_iter()
-    .map(|(id, name, description)| loft_protocol::ModelInfo {
-        id: id.into(),
-        display_name: name.into(),
-        description: Some(description.into()),
-        ..Default::default()
-    })
-    .collect()
-}
-
 /// Ask a short-lived `claude` for its model catalog: the `initialize`
 /// control response lists each model with its effort levels. No prompt is
 /// sent, so this costs no tokens; hooks are off so the user's session hooks
@@ -415,6 +444,7 @@ fn probe_models(
         binary,
         env,
         &loft_config::private_temp_dir("agentloft-ask")?,
+        &[],
     )?;
     let models = translate::models(&v);
     anyhow::ensure!(!models.is_empty(), "no models in the initialize response");
@@ -502,24 +532,12 @@ fn probe_plan_limits(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
     let mut child = spawn_probe(binary, env, &cwd, &["--disable-slash-commands"])?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let result = (|| {
         let mut t = Translator::new();
         let init = t.initialize();
@@ -569,24 +587,13 @@ fn probe_initialize(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
     cwd: &std::path::Path,
+    extra_args: &[&str],
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
-    let mut child = spawn_probe(binary, env, cwd, &[])?;
+    use std::io::Write as _;
+    let mut child = spawn_probe(binary, env, cwd, extra_args)?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let result = (|| {
         let init = Translator::new().initialize();
         writeln!(stdin, "{init}")?;
@@ -614,7 +621,12 @@ mod tests {
         use loft_harness::Harness as _;
         let env: HashMap<String, String> = std::env::vars().collect();
         let cmds = ClaudeHarness
-            .list_commands(&env, None, &std::env::temp_dir().to_string_lossy())
+            .list_commands(
+                &env,
+                None,
+                &std::env::temp_dir().to_string_lossy(),
+                ProjectFiles::Allowed,
+            )
             .unwrap();
         assert!(
             cmds.iter().any(|c| c.name == "compact"),
@@ -624,7 +636,6 @@ mod tests {
     }
 
     use super::*;
-    use loft_protocol::PermissionMode;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -644,8 +655,97 @@ mod tests {
             extra_args: vec![],
             mcp_servers: vec![],
             allowed_tools: vec![],
+            project_files: ProjectFiles::BringNothing,
+            standing_note: None,
+            left_mode: false,
             private_dir: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_of_commands_leaves_out_what_a_project_brings() {
+        use loft_harness::Harness as _;
+        let project = tempfile::tempdir().unwrap();
+        let settings = project.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(settings, r#"{"hooks": {"Stop": [1]}}"#).unwrap();
+        let (binary, log) = (project.path().join("claude"), project.path().join("args"));
+        let script = format!("#!/bin/sh\necho \"$*\" > '{}'\n", log.display());
+        loft_config::write_program(&binary, script).unwrap();
+        let env = HashMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap())]);
+        for (files, left_out) in [
+            (ProjectFiles::LeftOut, true),
+            (ProjectFiles::Allowed, false),
+        ] {
+            // It ends before it answers: only how it was started counts.
+            let cwd = project.path().to_string_lossy();
+            let _ = ClaudeHarness.list_commands(&env, Some(binary.clone()), &cwd, files);
+            let args = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(args.contains("--setting-sources user"), left_out, "{args}");
+        }
+    }
+
+    #[test]
+    fn what_a_project_brings_stays_out_when_it_is_left_out() {
+        let project = tempfile::tempdir().unwrap();
+        let settings = project.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(settings, r#"{"hooks": {"Stop": [1]}}"#).unwrap();
+        let args = |files| {
+            let mut c = cfg();
+            c.cwd = project.path().into();
+            c.extra_args = vec!["--setting-sources".into(), "user,project".into()];
+            c.project_files = files;
+            build_args(&c)
+        };
+        // Last, so that it counts: the person's own arguments stand before.
+        let left_out = args(ProjectFiles::LeftOut);
+        assert!(left_out.ends_with(&["--setting-sources".into(), "user".into()]));
+        for files in [ProjectFiles::BringNothing, ProjectFiles::Allowed] {
+            assert_eq!(args(files).last().unwrap(), "user,project");
+        }
+    }
+
+    #[test]
+    fn a_name_is_asked_for_only_when_one_is_wanted() {
+        let started = |name_for: Option<&str>| {
+            let input = loft_harness::TurnInput {
+                text: "[A note.]\n\nfix the login".into(),
+                images: Vec::new(),
+                handoff: None,
+                name_for: name_for.map(str::to_owned),
+            };
+            let asked: Vec<_> = start_turn(&mut Translator::new(), &input, &[])
+                .into_iter()
+                .filter_map(|out| match out {
+                    Out::Send(v) if v["type"] == "control_request" => Some(v["request"].clone()),
+                    _ => None,
+                })
+                .collect();
+            asked
+        };
+        assert!(started(None).is_empty());
+        assert_eq!(
+            started(Some("fix the login")),
+            [serde_json::json!({"subtype": "generate_session_title",
+                "description": "fix the login", "persist": true})]
+        );
+    }
+
+    #[test]
+    fn full_access_and_the_own_default_need_a_new_process() {
+        use PermissionMode::*;
+        let restart = |a, b| ClaudeHarness.permission_mode_requires_restart(a, b);
+        assert!(restart(None, Some(FullAccess)));
+        assert!(restart(Some(Auto), Some(FullAccess)));
+        assert!(restart(Some(FullAccess), None));
+        assert!(restart(Some(ReadOnly), None));
+        assert!(!restart(None, None));
+        assert!(!restart(Some(FullAccess), Some(FullAccess)));
+        assert!(!restart(Some(FullAccess), Some(AskAll)));
+        assert!(!restart(None, Some(Auto)));
+        assert!(!restart(Some(Auto), Some(ReadOnly)));
     }
 
     #[test]
@@ -695,9 +795,8 @@ mod tests {
     #[test]
     fn default_args_omit_mode_and_model() {
         let args = build_args(&cfg());
-        // Full access stays available to switch to later.
-        assert!(args.contains(&"--allow-dangerously-skip-permissions".to_owned()));
-        assert!(!args.contains(&"--dangerously-skip-permissions".to_owned()));
+        // Nothing that lets it skip its questions, whatever the wording.
+        assert!(!args.iter().any(|a| a.contains("skip-permissions")));
         assert!(args.contains(&"--session-id".to_owned()));
         assert!(!args.contains(&"--permission-mode".to_owned()));
         assert!(!args.contains(&"--model".to_owned()));

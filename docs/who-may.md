@@ -8,11 +8,14 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 |---|---|---|
 | **The app**, and the person's own commands | New each time the engine starts | `<home>/private/app.key`, a file only the person's account can read |
 | **An agent** | New for each session of a thread, good until that session ends | Given to the agent's program in its environment, `AGENTLOFT_SESSION_PASS`. Never in arguments, a log or a file of ours |
+| **The person's iPhone or another machine of theirs** | A key of its own, which it made itself. The person said yes to it here, once, after comparing six digits on both sides | The door (`crates/aere-door`), not the socket: a port of its own, or SSH. This computer's own key and the list of devices are in `<home>/private/door` |
 | **A browser elsewhere** | Pairing (ADR-0016). The link's secret is new each time the engine starts; a browser that has paired stays signed in | The web listener, not the socket. The link's secret is kept in no file (on Linux, *Open in browser* puts it in one for 20 seconds), the browsers' only as hashes |
 
 - The key is the first message, alone, with 10 seconds to arrive and 1 KB at most. A wrong one gets the same answer as none.
 - What the caller says about itself after that (`from`, a thread's id, the kind of client) gives it nothing: who it is comes from the key.
 - When a session ends, its key opens nothing any more, and the connections made with it are closed.
+- `agentloftd attach` shows the app's key too, but what comes over it is a device at the door, not the app: the person is asked about it.
+- All connections with one key together: 64 open, 64 requests running, 32 MB of messages being sent or read, and 64 MB of answers that weren't read yet (and 16 KB more for each connection, for short ones). Past that an answer says only that there was no room for it. Whoever takes nothing for 30 seconds is hung up on, the app too: it connects again.
 - Another computer over SSH signs in to this one as the person. `agentloftd bridge` reads the app's key there; it never travels.
 
 ## What each may do
@@ -34,9 +37,9 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - It gives nothing more than it has: a thread it starts, an automation it saves and the thread that one goes on in get no more than its own mode. Should the person give that thread more later, an automation an agent saved last starts a new one.
 - For a thread it starts in a new worktree, the project's setup command is asked about each time, below full access.
 - At most eight threads it started run at once, those it writes to again among them.
-- A phone of the person's plugged in to this computer is asked about, below full access. A yes holds for the session.
-- What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most. One runs until its answer is read; a program that leaves one unread for 30 seconds is cut off.
-- A web site is asked about before its browser uses it, below full access. A yes holds until the turn ends or until the engine stops, as the person chooses, for that thread only (ADR-0017 §11).
+- A phone of the person's plugged in to this computer is asked about before it is used, and any device, a simulator too, before an app is installed or removed there or its permissions change (what it taps on a simulator isn't asked about); below full access. A yes holds as one to a site does, for that device.
+- What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most. They have 64 connections at most, and 64 MB of answers waiting to be read. A program that takes nothing of its answers for 30 seconds is cut off.
+- A web site is asked about before its browser uses it, below full access. A yes holds until the turn or the agent's session ends, or until the engine stops, as the person chooses, for that thread only (ADR-0017 §11).
 - The browser it drives doesn't reach the engine's own web page at its port or names, unless a proxy set for the whole computer takes it there; it would still have to pair. When web access is turned on or changed, that browser starts again and its tabs close.
 - Each project has a browser of its own, so its agents don't have the sign-ins the person made in another project's. All chats without a project share one.
 
@@ -45,9 +48,45 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - **limits**: within what the note says.
 - **terminal**, **browser**: only where that is allowed for the web (`[web] allow_terminal`, `allow_browser`). Unset, it is while only this computer can reach the page, and isn't otherwise. With either, a browser that has paired can do what a shell here can (ADR-0016).
 
+## From the person's other machines
+
+An iPhone or another machine comes in at the door (`crates/aere-door`). It speaks a language of its own, and the door makes these requests of what it says. `Core::handle_device` refuses every other one, whatever the door asks.
+
+| Request | |
+|---|---|
+| `enqueue` | Speaks as the person. Only files that the device itself sent go with it |
+| `send_queued` | |
+| `dequeue` | |
+| `interrupt` | |
+| `respond_request` | A phone: allows once, never for good. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
+| `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
+| `set_model` | |
+| `set_effort` | |
+| `set_permission_mode` | A phone: not full access, nor the default while that is full access. A new chat of a phone asks first then |
+| `set_thread_workspace` | For a new chat |
+| `rename_thread` | |
+| `archive_thread` | |
+| `unarchive_thread` | |
+| `delete_thread` | |
+| `rename_project` | |
+| `remove_project` | Its files stay |
+| `probe_harness` | |
+| `list_models` | |
+| `list_commands` | |
+| `plan_limits` | |
+
+Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting.
+
+- One that nobody allowed gets the greeting and nothing more.
+- A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own. That last one needs the port, so a page that is open, or a device that was allowed and comes without SSH.
+- Taken out of the list, a device is told nothing new, nothing it says is heard, and what it asked for and isn't begun is dropped. Its connection ends as soon as what was already on its way has gone.
+- The door hears nobody from this computer itself, and the browser that agents drive doesn't reach its ports. An agent's program that runs `agentloftd attach` is refused. One that hides what it is gets as far as the question, which the person answers.
+- Whoever holds a device that was allowed is the person until it is taken out here. That goes for the chats that are there already, in full access too: a phone can't put a chat into it, and what it writes in one that has it is done without a question.
+- Whether a chat of a phone's asks first goes by Aere's own settings. An agent whose own settings never ask doesn't ask there either, as in its terminal.
+
 ## The private folder
 
-`<home>/private` holds what is the engine's own: the app's key, every conversation, the settings with agents' variables, who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
+`<home>/private` holds what is the engine's own: the app's key, the door's key and its list of devices, every conversation, the settings with agents' variables, who is signed in from elsewhere, the logs, the agents' browser. Agents have no business there, so those that can be are told to keep out of that one folder when they start. It is the one setting Aere adds that nobody picked: nothing is written to the person's own settings, and whatever else the agent may do stays as it was. (One exception: where the project itself holds the folder, OpenCode shows the model its `read` and `edit` tools even if the person's settings take them away. Using them is refused all the same.)
 
 | Agent | How it is told | What it holds back |
 |---|---|---|
@@ -68,9 +107,9 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 - **A program that runs as the person, outside any sandbox, can read the person's files.** That includes `private/app.key`, and with it the program can do whatever the app can. It can also read what other programs of the person's were started with, an agent's key among it, where the system shows that. An agent in full access is such a program, and so is any command the person allows outside a sandbox. Several agents' own tools also read files outside the project without asking; what keeps such an agent from using what it read is that it can't start a program that connects without its mode allowing that, or the person.
 - **A mode is as strict as the agent's own program makes it.** Aere Agents tells the program which mode it runs in and answers what it asks; it doesn't stand between the program and the computer.
 - An agent's program holds its key and can hand it on, or print it. Whoever has it is that agent until the session ends, another agent included.
-- What was asked for while the session ran may still finish after it: a script in the browser (on sites the person allows that thread, also later), a thread it started.
+- What was asked for while the session ran may still finish after it, as a thread it started. A script may run on until its time is up, but its next step in the browser is refused, unless another session of the thread has begun by then.
 - The person's account on this computer, and its administrator, can look into the engine's memory.
-- How many connections an agent's programs hold open isn't limited, only what runs on them.
+- Programs that show no key, or a wrong one, may hold connections open for ten seconds each. How many isn't limited.
 - Simulators and phones belong to the computer, a browser's sign-ins to its project, not to a thread. An agent that uses them sees what another left there. A simulator or a phone may also reach what this computer serves, the engine's web page among it when that is turned on; it still has to pair there.
 
 ## A new request
@@ -190,6 +229,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `list_ports` | no | yes | |
 | `list_verify_checks` | no | yes | |
 | `run_verify` | no | terminal | |
+| `allow_commands` | no | terminal | The person's yes to the commands of a project's checks and actions |
 | `terminal_open` | no | terminal | |
 | `terminal_input` | no | terminal | |
 | `terminal_resize` | no | terminal | |
@@ -221,16 +261,16 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `view_theme` | no | yes | |
 | `view_state` | no | no | |
 | `view_keep` | no | no | |
-| `device_list` | yes | browser | Devices are the computer's, not a thread's. An agent: the person's phones once asked, here and below |
+| `device_list` | yes | browser | Devices are the computer's, not a thread's. An agent: it sees which there are; the person's phones, below, once asked |
 | `device_boot` | own | browser | |
 | `device_shutdown` | yes | browser | |
 | `device_input` | own | browser | |
 | `device_capture` | own | browser | |
-| `device_app` | own | browser | Elsewhere: installs nothing |
-| `device_set` | yes | browser | |
+| `device_app` | own | browser | An agent: installing and removing once asked. Elsewhere: installs nothing |
+| `device_set` | yes | browser | An agent: an app's permissions once asked |
 | `device_settings` | yes | browser | |
 
-### Web access and dictation
+### Web access, other machines and dictation
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
@@ -238,6 +278,9 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `web_rotate_token` | no | no | |
 | `web_revoke_session` | no | no | |
 | `web_revoke_all_sessions` | no | no | |
+| `door_share` | no | no | Whether devices that were allowed may come in |
+| `door_answer` | no | no | The person's answer to a new one |
+| `door_remove` | no | no | |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |
 | `voice_cancel_download` | no | yes | |

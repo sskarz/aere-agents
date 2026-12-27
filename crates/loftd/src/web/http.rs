@@ -15,7 +15,7 @@
 //! and always carry a strict Content-Security-Policy. No page may frame
 //! them.
 
-use super::auth::{Authed, PairError};
+use super::auth::{Authed, Opened, PairError, Shown};
 use super::{Inner, MAX_PAIR_BODY, bundle};
 use bytes::Bytes;
 use futures::TryStreamExt as _;
@@ -43,6 +43,10 @@ pub(crate) struct Ctx {
 }
 
 const COOKIE: &str = "agentloft_session";
+/// The header our page sends its page key in (`auth.rs`).
+const PAGE_KEY: header::HeaderName = header::HeaderName::from_static("x-agentloft-key");
+/// How long the body of `POST /api/pair` may take.
+const PAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The `__Host-` prefix makes browsers refuse the cookie unless it is
 /// Secure, has `Path=/` and no `Domain`: it can't be set from a subdomain
 /// or over plain HTTP.
@@ -168,6 +172,7 @@ fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'
 }
 
 /// How a request proved its session.
+#[derive(Clone, Copy, PartialEq)]
 enum Proof {
     /// A browser's cookie: sent automatically, so the request's origin
     /// matters.
@@ -176,7 +181,24 @@ enum Proof {
     Bearer,
 }
 
-fn session(ctx: &Ctx, headers: &HeaderMap) -> Option<(Authed, Proof)> {
+fn session_cookies(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    [SECURE_COOKIE, COOKIE]
+        .into_iter()
+        .flat_map(|name| cookies(headers, name))
+}
+
+/// The page key in a request (`auth.rs`): a header, or in the address where
+/// a browser takes no header (`<video>`).
+fn page_key<'a>(headers: &'a HeaderMap, query: Option<&'a str>) -> Option<&'a str> {
+    single(headers, PAGE_KEY).or_else(|| parameter(query?, "key"))
+}
+
+fn parameter<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+    pairs.find(|(key, _)| *key == name).map(|(_, value)| value)
+}
+
+fn session(ctx: &Ctx, headers: &HeaderMap, key: Option<&str>) -> Option<(Authed, Proof)> {
     if let Some(bearer) = single(headers, header::AUTHORIZATION)
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
@@ -184,27 +206,48 @@ fn session(ctx: &Ctx, headers: &HeaderMap) -> Option<(Authed, Proof)> {
         return ctx
             .web
             .auth
-            .authenticate(bearer)
+            .authenticate(Shown::Bearer(bearer))
             .map(|a| (a, Proof::Bearer));
     }
-    [SECURE_COOKIE, COOKIE]
-        .iter()
-        .flat_map(|name| cookies(headers, name))
-        .find_map(|secret| ctx.web.auth.authenticate(secret))
+    session_cookies(headers)
+        .find_map(|secret| ctx.web.auth.authenticate(Shown::Cookie { secret, key }))
         .map(|a| (a, Proof::Cookie))
 }
 
-/// Who is asking to open the WebSocket.
-pub(crate) struct WsCaller {
-    /// It comes from our own page (or from a non-browser client, which
-    /// proves itself with a bearer session rather than a cookie).
-    pub origin_ok: bool,
+/// Whether a request comes from somebody signed in, by a cookie without its
+/// page key too.
+fn has_session(ctx: &Ctx, headers: &HeaderMap) -> bool {
+    session_cookies(headers).any(|secret| ctx.web.auth.has_cookie(secret))
+        || session(ctx, headers, None).is_some()
 }
 
-pub(crate) fn ws_session(ctx: &Ctx, headers: &HeaderMap, host: &str) -> Option<(Authed, WsCaller)> {
-    let (authed, proof) = session(ctx, headers)?;
-    let origin_ok = from_our_origin(headers, host, matches!(proof, Proof::Cookie));
-    Some((authed, WsCaller { origin_ok }))
+/// Who is asking to open the WebSocket.
+pub(crate) enum WsCaller {
+    Known(Authed),
+    /// Whoever has the page key to one of these cookies' secrets. It comes
+    /// as the first message: a browser can't put it anywhere else.
+    Cookies(Vec<String>),
+}
+
+/// Who asks for the WebSocket, and whether from our own page (or a program
+/// that isn't a browser, which has a bearer session and no cookie). `None`:
+/// nobody who is signed in.
+pub(crate) fn ws_caller(ctx: &Ctx, headers: &HeaderMap, host: &str) -> Option<(WsCaller, bool)> {
+    let caller = match session(ctx, headers, None) {
+        Some((authed, _)) => WsCaller::Known(authed),
+        None => {
+            let cookies: Vec<_> = session_cookies(headers)
+                .filter(|secret| ctx.web.auth.has_cookie(secret))
+                .map(str::to_owned)
+                .collect();
+            if cookies.is_empty() {
+                return None;
+            }
+            WsCaller::Cookies(cookies)
+        }
+    };
+    let cookie = matches!(caller, WsCaller::Cookies(_));
+    Some((caller, from_our_origin(headers, host, cookie)))
 }
 
 /// A request that changes something (or opens the WebSocket) must come from
@@ -306,19 +349,21 @@ pub(crate) async fn handle(request: Request<Incoming>, ctx: Ctx) -> Response<Bod
 async fn route(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let path = request.uri().path().to_owned();
     match (request.method().clone(), path.as_str()) {
-        (Method::GET, "/api/session") => match session(ctx, request.headers()) {
-            Some((authed, _)) => json(
-                StatusCode::OK,
-                serde_json::json!({
-                    "authenticated": true,
-                    "expires_ms": authed.expires_ms,
-                }),
-            ),
-            None => json(
-                StatusCode::UNAUTHORIZED,
-                serde_json::json!({ "authenticated": false, "pairing": true }),
-            ),
-        },
+        (Method::GET, "/api/session") => {
+            match session(ctx, request.headers(), page_key(request.headers(), None)) {
+                Some((authed, _)) => json(
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "authenticated": true,
+                        "expires_ms": authed.expires_ms,
+                    }),
+                ),
+                None => json(
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({ "authenticated": false, "pairing": true }),
+                ),
+            }
+        }
         (Method::POST, "/api/pair") => pair(request, ctx, host).await,
         (Method::POST, "/api/logout") => logout(request, ctx, host),
         (Method::GET, "/ws") => super::ws::upgrade(request, ctx, host),
@@ -330,7 +375,7 @@ async fn route(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bo
 }
 
 /// `POST /api/pair` `{"token": "…"}`: trade the pairing token for a session
-/// cookie.
+/// cookie and its page key.
 async fn pair(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let headers = request.headers();
     if !from_our_origin(headers, host, false) {
@@ -353,12 +398,11 @@ async fn pair(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bod
     let addr = ctx.peer.ip();
     let wants_bearer;
     let token = {
-        let body = match Limited::new(request.into_body(), MAX_PAIR_BODY)
-            .collect()
-            .await
-        {
-            Ok(body) => body.to_bytes(),
-            Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.\n"),
+        let body = Limited::new(request.into_body(), MAX_PAIR_BODY).collect();
+        let body = match tokio::time::timeout(PAIR_TIMEOUT, body).await {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(_)) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.\n"),
+            Err(_) => return text(StatusCode::REQUEST_TIMEOUT, "Too slow.\n"),
         };
         #[derive(serde::Deserialize)]
         struct Pair {
@@ -376,18 +420,25 @@ async fn pair(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bod
             Err(_) => return text(StatusCode::BAD_REQUEST, "Bad request.\n"),
         }
     };
+    let ttl = ctx.plan.session_ttl;
     match ctx
         .web
         .auth
-        .pair(&token, addr, &user_agent, ctx.plan.session_ttl)
+        .pair(&token, addr, &user_agent, ttl, wants_bearer)
     {
-        Ok((secret, authed)) => {
-            let mut body = serde_json::json!({ "ok": true, "expires_ms": authed.expires_ms });
+        Ok(Opened {
+            secret,
+            key,
+            session,
+        }) => {
+            let mut body = serde_json::json!({ "ok": true, "expires_ms": session.expires_ms });
             let mut cookie = None;
-            if wants_bearer {
-                body["session"] = serde_json::Value::String(secret);
-            } else {
-                cookie = set_cookie(&secret, ctx.plan.session_ttl.as_secs(), secure);
+            match key {
+                Some(key) => {
+                    body["key"] = key.into();
+                    cookie = set_cookie(&secret, ttl.as_secs(), secure);
+                }
+                None => body["session"] = secret.into(),
             }
             let mut response = json(StatusCode::OK, body);
             if let Some(cookie) = cookie {
@@ -422,13 +473,13 @@ fn too_many(wait: std::time::Duration) -> Response<Body> {
 /// `POST /api/logout`: end this browser's session.
 fn logout(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let headers = request.headers();
-    let Some((authed, proof)) = session(ctx, headers) else {
+    let Some((authed, proof)) = session(ctx, headers, page_key(headers, None)) else {
         return json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "authenticated": false }),
         );
     };
-    if !from_our_origin(headers, host, matches!(proof, Proof::Cookie)) {
+    if !from_our_origin(headers, host, proof == Proof::Cookie) {
         return text(StatusCode::FORBIDDEN, "Cross-site request refused.\n");
     }
     ctx.web.auth.revoke(&authed.id);
@@ -502,20 +553,20 @@ fn byte_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> 
 /// own page.
 async fn file(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let headers = request.headers();
-    if session(ctx, headers).is_none() {
+    let query = request.uri().query();
+    let revocations = ctx.web.auth.revocations();
+    let Some((authed, _)) = session(ctx, headers, page_key(headers, query)) else {
         return text(StatusCode::UNAUTHORIZED, "Sign in first.\n");
-    }
+    };
     // Another site can't make a browser fetch it with our cookie (it is
     // SameSite=Strict), but say no outright when the browser says who asks.
     if !from_our_origin(headers, host, false) {
         return text(StatusCode::FORBIDDEN, "Cross-site request refused.\n");
     }
-    let Some(path) = request.uri().query().and_then(|query| {
-        query.split('&').find_map(|pair| {
-            let (key, value) = pair.split_once('=')?;
-            (key == "path").then(|| percent_decode(value))?
-        })
-    }) else {
+    let Some(path) = query
+        .and_then(|query| parameter(query, "path"))
+        .and_then(percent_decode)
+    else {
         return text(StatusCode::BAD_REQUEST, "Which file?\n");
     };
     let core = ctx.web.core.clone();
@@ -571,6 +622,12 @@ async fn file(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bod
         return text(StatusCode::NOT_FOUND, "Not found.\n");
     }
     let stream = tokio_util::io::ReaderStream::with_capacity(file.take(count), 256 * 1024);
+    // A long one ends with its session.
+    let auth = ctx.web.auth.clone();
+    let over = async move {
+        auth.over(revocations, &authed).await;
+    };
+    let stream = futures::StreamExt::take_until(stream, Box::pin(over));
     *response.body_mut() = StreamBody::new(stream.map_ok(Frame::data)).boxed();
     response
 }
@@ -615,7 +672,9 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Bo
         return text(StatusCode::NOT_FOUND, "Not found.\n");
     };
     let headers = request.headers();
-    if !asset.public && session(ctx, headers).is_none() {
+    // A script can't be loaded with a header, and the app's own files are no
+    // secret: the cookie will do.
+    if !asset.public && !has_session(ctx, headers) {
         return text(StatusCode::UNAUTHORIZED, "Sign in first.\n");
     }
 

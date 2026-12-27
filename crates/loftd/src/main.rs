@@ -35,6 +35,9 @@ enum Cmd {
     /// daemon if it isn't running. Another computer's Agentloft runs this
     /// over SSH to reach this one: SSH has already said who it is.
     Bridge,
+    /// Let another machine of the person's in, over stdin and stdout. Its Aere
+    /// runs this here over SSH. The person is asked about it first.
+    Attach,
     /// Show one running iOS simulator's screen and take its input, over
     /// stdin and stdout (spawned by the daemon for its device panel).
     #[command(hide = true)]
@@ -127,6 +130,15 @@ fn main() -> Result<()> {
             .build()?;
         return runtime.block_on(loftd::bridge::run(paths));
     }
+    if let Some(Cmd::Attach) = cli.cmd {
+        // stdout carries the lines: log to a file only.
+        paths.ensure_dirs()?;
+        init_file_tracing(&paths, "attach.log");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        return runtime.block_on(loftd::attach::run(paths));
+    }
     if let Some(Cmd::Web {
         new_link,
         sign_out_all,
@@ -197,6 +209,7 @@ async fn run(paths: Paths) -> Result<()> {
         Arc::new(loft_harness_acp::AcpHarness::opencode()),
         Arc::new(loft_harness_acp::AcpHarness::antigravity()),
         Arc::new(loft_harness_acp::AcpHarness::kiro()),
+        Arc::new(loft_harness_acp::AcpHarness::copilot()),
         Arc::new(loft_harness::fake::FakeHarness),
     ];
     if let Ok(cfg) = loft_config::Config::load(&paths) {
@@ -236,6 +249,7 @@ async fn run(paths: Paths) -> Result<()> {
         check_agent_updates: true,
         mcp_bridge,
         web_bundle: None,
+        door: Some(loftd::door::DoorOptions::usual()),
         device_backends: None,
     })
     .await

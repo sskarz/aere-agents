@@ -21,6 +21,7 @@ pub(crate) fn harness_display(h: &HarnessId) -> String {
         HarnessId::CODEX => "Codex".into(),
         HarnessId::OPENCODE => "OpenCode".into(),
         HarnessId::ANTIGRAVITY => "Antigravity".into(),
+        HarnessId::COPILOT => "GitHub Copilot".into(),
         other => {
             let mut c = other.chars();
             c.next()
@@ -113,7 +114,7 @@ impl Core {
             return Err(bad(format!("unknown agent `{harness}`")));
         }
         // Never more than the spawning thread's own mode: its agent's tools
-        // here are allowed without asking (`agent_limits`).
+        // here can run without a question (`agent_limits`).
         let have = self.mode_or_default(&parent.harness, parent.permission_mode);
         let permission_mode = match spec.permission_mode {
             Some(wanted) => {

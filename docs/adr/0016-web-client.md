@@ -96,8 +96,9 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 - **Pairing token:** 256 random bits from the OS, new each time the engine starts and kept in no file. On Linux, *Open in browser* puts the link in a file of the person's for 20 seconds, as a command line would show it to every account. Browsers that have paired stay signed in. Compared in constant time (SHA-256 of both sides, then `subtle`). Rotatable; rotating signs every browser out.
 - **Pairing:** the desktop app shows a link, `http://127.0.0.1:4780/#token=…`. The token is in the URL **fragment**, which browsers never send to a server, so it stays out of request logs and `Referer`. The page reads it, removes it from the address bar, and POSTs it once to `/api/pair`.
 - **Session:** the reply sets a cookie holding another 256-bit secret: `HttpOnly`, `SameSite=Strict`, `Path=/`, and over HTTPS `Secure` with the `__Host-` prefix. Page scripts never see it. Only its SHA-256 is kept, in memory and in `<home>/private/web/sessions.json` (0600), so that file signs nobody in.
+- **Page key** (changed for Aere Agents): a cookie goes to every port of its host, so to any other server there. The reply to pairing therefore also holds a third 256-bit secret, which the page keeps in its `localStorage` (one port's own). The cookie opens nothing but the app's files without it: `/api/session` and `/api/logout` want it in `X-Agentloft-Key`, `/api/file` as `key` in the address (a `<video>` sends no headers), and on the WebSocket it is the first message, before the hello. Kept as a SHA-256 beside the cookie's. Sessions from before it pair again.
 - Sessions expire (`session_days`, default 30), can be revoked one at a time or all at once, and a revoked session's WebSockets are closed at once (close code 4401, which sends the page back to pairing).
-- **Rate limiting:** five wrong tokens from one address (one IPv6 /64) in a minute lock it out for a minute, right token included; fifty from everywhere trip a global brake.
+- **Rate limiting:** five wrong tokens from one address (one IPv6 /64) in a minute lock it out for a minute; fifty from everywhere trip a global brake. The right token always works: behind a proxy everybody has the same address.
 - Everything but the page shell needs a session: the app's files, `/api/session`, and the WebSocket upgrade.
 
 **Browser attacks**
@@ -108,7 +109,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 | Cross-site WebSocket hijacking; CSRF from another site or another local port | `Origin` must be the origin the request was addressed to, on the WebSocket upgrade and on every POST. `Sec-Fetch-Site` is honoured. A cookie with no `Origin` is refused. |
 | Reading our responses from another origin | No CORS headers, ever; preflights get 405. |
 | Clickjacking, content sniffing, script injection | `frame-ancestors 'none'` and `X-Frame-Options: DENY`; `nosniff`; CSP `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'`. No inline script. Inline style *attributes* are allowed because GPUI sizes its canvas with them. |
-| Flooding | 16 MiB WebSocket messages (`MAX_FRAME_LEN`), 32 KiB request heads, 4 KiB pairing bodies, 128 connections, 32 WebSockets, 10 s for a request head or TLS handshake, slow readers dropped. |
+| Flooding | 16 MiB WebSocket messages (`MAX_FRAME_LEN`), 32 KiB request heads, 4 KiB pairing bodies, 128 connections, 32 WebSockets, 10 s for a request head or TLS handshake, at most 64 MB waiting for one client, a client that takes nothing for a while dropped. |
 | Path traversal in the file server | Files are served from a list made by reading the bundle folder. A request path is compared with the list and never joined to a directory; symlinks are not listed. |
 
 **Least privilege for a browser session** (`loft_core::RemotePolicy`, an allow-list)
@@ -139,7 +140,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 - **A browser session is as powerful as a shell.** It can ask an agent to run commands and approve them, and on a local-only listener it gets a terminal outright. `RemotePolicy` is hygiene: it stops a stolen session from making itself permanent (new binary paths, web settings) or wider (arbitrary files; a terminal, once the listener is reachable from elsewhere). It is not a sandbox.
 - A process already running as the user. It can read the app's key to the Unix socket (`docs/who-may.md`).
 - A pairing link the user gives away. Treat it like a password; "New link" replaces it.
-- Cookies are not port-scoped: another server on `localhost` receives ours. It cannot use it from a browser (the `Origin` check), and a remote attacker cannot reach a loopback listener at all. Over HTTPS the `__Host-` cookie is tied to the host.
+- Cookies are not port-scoped: another server on `localhost` receives ours. It opens nothing without the page key. Another program that listens on our own address and port while we don't (web access off, the daemon stopped) is the same origin to a browser: a page opened from it gets both. A remote attacker cannot reach a loopback listener at all. Over HTTPS the `__Host-` cookie is tied to the host.
 
 ### 5. Designed for remote use later
 
@@ -188,7 +189,7 @@ Nothing here needs redesign to be reached from another machine or a phone:
 - **Streaming the native window** (VNC-style). One UI, but poor on a phone, laggy, and it needs the desktop app running.
 - **Hand-rolled HTTP and WebSocket parsing.** Fewer dependencies, more risk in the one place that must not have bugs. hyper and tungstenite are small, permissive and well tested.
 - **The token in the URL query.** It would land in history, logs and `Referer`.
-- **The session in `localStorage`.** Readable by any script on the page; an `HttpOnly` cookie is not.
+- **The session in `localStorage`.** Readable by any script on the page; an `HttpOnly` cookie is not. The page key is there, and is worth nothing without the cookie.
 - **Multi-threaded wasm.** Needs nightly `build-std` and cross-origin isolation; no need yet.
 
 ## References

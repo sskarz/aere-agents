@@ -736,7 +736,8 @@ impl Core {
             | Request::TerminalResize { .. }
             | Request::TerminalClose { .. }
             | Request::ListTerminals { .. }
-            | Request::RunVerify { .. } => {
+            | Request::RunVerify { .. }
+            | Request::AllowCommands { .. } => {
                 if policy.allow_terminal {
                     Ok(())
                 } else {
@@ -807,6 +808,10 @@ impl Core {
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
+            // Who else may come in is said at this computer.
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } => {
+                Err(forbidden("Letting other machines in"))
+            }
             // Agent-facing requests (the Agentloft MCP server); the UI
             // doesn't use them.
             Request::BrowserCall { .. }
@@ -899,6 +904,7 @@ impl Core {
             Topic::Page(_) => Err(browser_off()),
             Topic::Devices | Topic::Device(_) if policy.allow_browser => Ok(()),
             Topic::Devices | Topic::Device(_) => Err(browser_off()),
+            Topic::Door | Topic::DoorPage => Err(forbidden("Letting other machines in")),
         }
     }
 }
@@ -1501,12 +1507,14 @@ mod tests {
                     command: "npm run dev".into(),
                     icon: Some("play".into()),
                     preview_url: Some("http://localhost:3000".into()),
+                    allowed: false,
                 },
                 loft_protocol::ProjectAction {
                     name: "Test".into(),
                     command: "npm test".into(),
                     icon: None,
                     preview_url: None,
+                    allowed: false,
                 },
             ]
         );
@@ -1558,11 +1566,23 @@ mod tests {
             ..WEB
         };
         assert!(f.core.check_remote(&open(), &with_terminal).is_ok());
+        // A yes to a command is worth a terminal.
+        let allow = Request::AllowCommands {
+            project_id: f.project_id.clone(),
+            commands: vec!["id".into()],
+        };
+        assert!(f.core.check_remote(&allow, &WEB).is_err());
+        assert!(f.core.check_remote(&allow, &with_terminal).is_ok());
         assert!(
             f.core
                 .check_remote_topic(&Topic::Terminal(id), &with_terminal)
                 .is_ok()
         );
+
+        for topic in [Topic::Door, Topic::DoorPage] {
+            let r = f.core.check_remote_topic(&topic, &with_terminal);
+            assert!(is_forbidden(&r), "{topic:?}");
+        }
 
         for req in [
             Request::Shutdown {

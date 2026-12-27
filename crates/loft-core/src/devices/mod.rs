@@ -14,6 +14,7 @@ pub mod android_phone;
 pub mod backend;
 pub mod fake;
 pub mod ios;
+mod limits;
 
 pub use backend::{Backend, BoxFut, Picture, Screen};
 
@@ -86,7 +87,7 @@ pub(crate) async fn adb_shell_script(
         let write = async move {
             let _ = stdin.write_all(input.as_bytes()).await;
         };
-        let (_, out) = tokio::join!(write, child.wait_with_output());
+        let (_, out) = tokio::join!(write, limits::output(child));
         out.context("running adb")
     };
     tokio::time::timeout(timeout, run)
@@ -650,7 +651,7 @@ impl Devices {
 
 /// An app to install must be on this computer, named by its whole path
 /// (the daemon has no folder of its own to resolve a relative one in).
-fn check_install_path(path: &str) -> Result<()> {
+pub(crate) fn check_install_path(path: &str) -> Result<()> {
     let p = std::path::Path::new(path);
     if !p.is_absolute() {
         return Err(ErrorBody::new(

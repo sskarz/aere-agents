@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+loft-config.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true
 tokio.workspace = true
@@ -23,6 +24,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # One build of each dependency whatever the cargo command (.config/hakari.toml).
 [target.'cfg(target_os = "macos")'.dependencies]
 workspace-hack.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

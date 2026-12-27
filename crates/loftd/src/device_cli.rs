@@ -25,7 +25,8 @@ Work in a loop: take a screenshot, act, then take a new screenshot to check, sin
 that returned proves nothing.
 
 Ids: `agent-device list` shows them: ios:<UDID>, android:<AVD name>, android:@<serial> for a \
-phone.
+phone. The user is asked before you use a phone of theirs, or change a device's apps or their \
+permissions; the command waits for their answer.
 
 Coordinates: tap, swipe, pinch and gesture take pixels of your latest screenshot of that \
 device (0,0 top left), whether taken with `agent-device screenshot` or the device_screenshot \

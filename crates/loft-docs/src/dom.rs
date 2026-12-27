@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A small element tree over quick-xml, for the parts of a document that are
 //! read with look-ups rather than in one pass (a slide's shapes inherit from
 //! its layout, master and theme).
@@ -129,7 +130,7 @@ impl Node {
     }
 
     pub fn num(&self, name: &str) -> Option<f64> {
-        self.attr(name)?.trim().parse().ok()
+        crate::xml::number(self.attr(name)?)
     }
 
     /// `1`/`true` → true, `0`/`false` → false.

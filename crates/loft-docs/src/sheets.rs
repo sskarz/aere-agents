@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Spreadsheets via calamine, plus CSV/TSV.
 
 use std::io::Cursor;
@@ -234,20 +235,56 @@ fn check_ods(bytes: &[u8]) -> anyhow::Result<()> {
     }
 }
 
+/// More sheets than this aren't listed.
+const MAX_SHEETS: usize = 1_000;
+
+/// What all the sheets of a workbook may hold together. A file can name one
+/// sheet, or one long text, as often as it likes.
+struct Room {
+    cells: usize,
+    /// Bytes of text.
+    text: usize,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self {
+            cells: 4_000_000,
+            text: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl Room {
+    fn is_empty(&self) -> bool {
+        self.cells == 0 || self.text == 0
+    }
+}
+
 /// Accumulates cells streamed in any order into a capped, A1-anchored grid.
-struct Grid {
+struct Grid<'a> {
     rows: Vec<Vec<Cell>>,
     total_rows: usize,
     total_cols: usize,
+    room: &'a mut Room,
+    /// Something was left out for want of room.
+    cut: bool,
 }
 
-impl Grid {
-    fn new() -> Self {
+impl<'a> Grid<'a> {
+    fn new(room: &'a mut Room) -> Self {
         Self {
             rows: Vec::new(),
             total_rows: 0,
             total_cols: 0,
+            cut: room.is_empty(),
+            room,
         }
+    }
+
+    /// Nothing more fits: the rest of the sheet needn't be read.
+    fn is_full(&self) -> bool {
+        self.room.is_empty()
     }
 
     fn set(&mut self, row: usize, col: usize, cell: Cell) {
@@ -259,6 +296,16 @@ impl Grid {
         if row >= MAX_ROWS || col >= MAX_COLS {
             return;
         }
+        let text = match &cell {
+            Cell::Text(text) | Cell::Date(text) | Cell::Error(text) => text.len(),
+            _ => 0,
+        };
+        if text > self.room.text {
+            self.room.text = 0;
+            self.cut = true;
+            return;
+        }
+        self.room.text -= text;
         if self.rows.len() <= row {
             self.rows.resize_with(row + 1, Vec::new);
         }
@@ -272,16 +319,26 @@ impl Grid {
     fn into_sheet(self, name: String, hidden: bool) -> Sheet {
         let width = self.total_cols.min(MAX_COLS);
         let mut rows = self.rows;
-        rows.resize_with(self.total_rows.min(MAX_ROWS), Vec::new);
+        let wanted = self.total_rows.min(MAX_ROWS);
+        let kept = wanted.min(self.room.cells / width.max(1));
+        rows.resize_with(kept, Vec::new);
+        self.room.cells -= kept * width;
+        if kept < wanted {
+            self.room.cells = 0;
+        }
         for r in &mut rows {
             r.resize(width, Cell::Empty);
         }
         Sheet {
-            name,
+            // Excel takes 31 letters.
+            name: name.chars().take(100).collect(),
             rows,
             total_rows: self.total_rows,
             total_cols: self.total_cols,
-            truncated: self.total_rows > MAX_ROWS || self.total_cols > MAX_COLS,
+            truncated: self.cut
+                || kept < wanted
+                || self.total_rows > MAX_ROWS
+                || self.total_cols > MAX_COLS,
             hidden,
         }
     }
@@ -304,14 +361,16 @@ fn parse_xlsx(bytes: &[u8]) -> anyhow::Result<Workbook> {
         Xlsx::new(Cursor::new(bytes)).map_err(|e| anyhow!("not a readable Excel workbook: {e}"))?;
     let metas = book.sheets_metadata().to_vec();
     let mut sheets = Vec::new();
-    for meta in metas.into_iter().filter(|m| wanted(m.typ)) {
-        let mut grid = Grid::new();
+    let mut room = Room::default();
+    for meta in metas.into_iter().filter(|m| wanted(m.typ)).take(MAX_SHEETS) {
+        let mut grid = Grid::new(&mut room);
         let mut reader = book
             .worksheet_cells_reader(&meta.name)
             .with_context(|| format!("cannot read sheet {:?}", meta.name))?;
-        while let Some(cell) = reader
-            .next_cell()
-            .map_err(|e| anyhow!("malformed sheet {:?}: {e}", meta.name))?
+        while !grid.is_full()
+            && let Some(cell) = reader
+                .next_cell()
+                .map_err(|e| anyhow!("malformed sheet {:?}: {e}", meta.name))?
         {
             let (r, c) = cell.get_position();
             grid.set(r as usize, c as usize, from_data_ref(cell.get_value()));
@@ -327,14 +386,16 @@ fn parse_xlsb(bytes: &[u8]) -> anyhow::Result<Workbook> {
         .map_err(|e| anyhow!("not a readable Excel binary workbook: {e}"))?;
     let metas = book.sheets_metadata().to_vec();
     let mut sheets = Vec::new();
-    for meta in metas.into_iter().filter(|m| wanted(m.typ)) {
-        let mut grid = Grid::new();
+    let mut room = Room::default();
+    for meta in metas.into_iter().filter(|m| wanted(m.typ)).take(MAX_SHEETS) {
+        let mut grid = Grid::new(&mut room);
         let mut reader = book
             .worksheet_cells_reader(&meta.name)
             .with_context(|| format!("cannot read sheet {:?}", meta.name))?;
-        while let Some(cell) = reader
-            .next_cell()
-            .map_err(|e| anyhow!("malformed sheet {:?}: {e}", meta.name))?
+        while !grid.is_full()
+            && let Some(cell) = reader
+                .next_cell()
+                .map_err(|e| anyhow!("malformed sheet {:?}: {e}", meta.name))?
         {
             let (r, c) = cell.get_position();
             grid.set(r as usize, c as usize, from_data_ref(cell.get_value()));
@@ -354,9 +415,12 @@ where
 {
     let metas = book.sheets_metadata().to_vec();
     let mut sheets = Vec::new();
-    for meta in metas.into_iter().filter(|m| wanted(m.typ)) {
-        let mut grid = Grid::new();
-        if let Ok(range) = book.worksheet_range(&meta.name) {
+    let mut room = Room::default();
+    for meta in metas.into_iter().filter(|m| wanted(m.typ)).take(MAX_SHEETS) {
+        let mut grid = Grid::new(&mut room);
+        if !grid.is_full()
+            && let Ok(range) = book.worksheet_range(&meta.name)
+        {
             fill_from_range(&mut grid, &range);
         }
         sheets.push(grid.into_sheet(meta.name, is_hidden(meta.visible)));
@@ -476,7 +540,8 @@ fn parse_delimited(bytes: &[u8], delimiter: u8) -> Workbook {
         .has_headers(false)
         .flexible(true)
         .from_reader(text.as_bytes());
-    let mut grid = Grid::new();
+    let mut room = Room::default();
+    let mut grid = Grid::new(&mut room);
     let mut record = csv::ByteRecord::new();
     let mut row = 0usize;
     // With `flexible` only I/O errors are possible, and the input is in memory.
@@ -567,6 +632,49 @@ mod tests {
         assert_eq!(infer_cell("true"), Cell::Bool(true));
         assert_eq!(infer_cell("hello"), Cell::Text("hello".into()));
         assert_eq!(infer_cell("  "), Cell::Empty);
+    }
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    fn sheet(room: &mut Room, rows: usize, cols: usize, text: &str) -> Sheet {
+        let mut grid = Grid::new(room);
+        for row in 0..rows {
+            for col in 0..cols {
+                grid.set(row, col, Cell::Text(text.into()));
+            }
+        }
+        grid.into_sheet("S".into(), false)
+    }
+
+    #[test]
+    fn sheets_share_the_room_for_cells() {
+        let mut room = Room {
+            cells: 25,
+            text: 1000,
+        };
+        let first = sheet(&mut room, 4, 5, "a");
+        assert_eq!((first.rows.len(), first.truncated), (4, false));
+        let second = sheet(&mut room, 4, 5, "a");
+        assert_eq!((second.rows.len(), second.truncated), (1, true));
+        assert_eq!(second.total_rows, 4);
+        let third = sheet(&mut room, 1, 1, "a");
+        assert_eq!((third.rows.len(), third.truncated), (0, true));
+    }
+
+    #[test]
+    fn sheets_share_the_room_for_text() {
+        let mut room = Room {
+            cells: 1000,
+            text: 25,
+        };
+        let first = sheet(&mut room, 2, 1, "ten bytes.");
+        assert!(!first.truncated);
+        let second = sheet(&mut room, 2, 1, "ten bytes.");
+        assert_eq!(second.rows, [[Cell::Empty], [Cell::Empty]]);
+        assert!(second.truncated);
     }
 }
 

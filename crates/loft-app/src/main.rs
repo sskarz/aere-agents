@@ -9,7 +9,19 @@ use loft_config::Paths;
 use loft_ui::{theme, windows};
 use std::time::Duration;
 
+/// With no limit, except in the process that reads a document.
+#[global_allocator]
+static MEMORY: aere_reader::Memory = aere_reader::Memory;
+
 fn main() -> anyhow::Result<()> {
+    // The app starts itself once more to read a document.
+    if aere_reader::is_reader() {
+        aere_reader::serve();
+    }
+    if let Err(err) = aere_reader::read_in_own_process() {
+        eprintln!("documents are read in the app itself: {err}");
+    }
+
     let paths = Paths::from_env()?;
     paths.ensure_dirs()?;
     init_tracing(&paths);

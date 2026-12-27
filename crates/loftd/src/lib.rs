@@ -2,14 +2,18 @@
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
+pub mod attach;
 pub mod bridge;
 mod conn;
 pub mod device_cli;
+pub mod door;
 mod http;
+mod inbox;
 pub mod mcp;
 mod mcp_automations;
 mod mcp_devices;
 mod mcp_tabs;
+mod outbox;
 mod prices;
 mod reaper;
 pub mod web;
@@ -44,6 +48,9 @@ pub struct DaemonOptions {
     pub mcp_bridge: Option<loft_core::McpBridge>,
     /// The web client's files, instead of the usual places (tests).
     pub web_bundle: Option<std::path::PathBuf>,
+    /// Where the person's iPhone and other machines come in. `None`: nowhere
+    /// (tests, but its own).
+    pub door: Option<door::DoorOptions>,
     /// Simulators and emulators (ADR-0020). `None`: this computer's (or
     /// fakes with `AGENTLOFT_FAKE_DEVICES=1`); tests give none or fakes.
     pub device_backends: Option<Vec<Arc<dyn loft_core::devices::Backend>>>,
@@ -54,6 +61,7 @@ pub struct Daemon {
     pub core: Arc<Core>,
     /// Web access (ADR-0016); off unless `[web] enabled`.
     pub web: Arc<web::Web>,
+    door: door::Doorway,
     shutdown_tx: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     web_task: tokio::task::JoinHandle<()>,
@@ -150,10 +158,12 @@ impl Daemon {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let web = web::Web::new(&paths, core.clone(), shutdown_tx.clone(), opts.web_bundle);
+        let door = door::open(opts.door, &paths, &core).await;
         let hub = conn::Hub {
             core: core.clone(),
             shutdown: shutdown_tx.clone(),
             web: Some(web.clone()),
+            door: door.clone(),
         };
         // Accept local UI clients immediately so the window connects without
         // waiting on web access setup or the interactive login shell.
@@ -191,6 +201,7 @@ impl Daemon {
         Ok(Self {
             core,
             web,
+            door,
             shutdown_tx,
             task,
             web_task,
@@ -216,6 +227,9 @@ impl Daemon {
         self.limits_task.abort();
         self.pull_requests_task.abort();
         let _ = self.web_task.await;
+        if let Ok(door) = &self.door {
+            door.close().await;
+        }
         self.core.shutdown().await;
         let _ = self.task.await;
         // Good for nothing now, and an older daemon doesn't know of keys.

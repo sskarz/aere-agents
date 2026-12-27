@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Xcode's private simulator frameworks, as this helper uses them.
 //!
 //! Found by reading Xcode 26's frameworks (their Objective-C classes and
@@ -612,6 +613,12 @@ pub const MOST_FINGERS: usize = 10;
 /// `message` and returns a new one, `calloc`ed as SimulatorKit's are.
 fn more_fingers(message: *mut c_void, more: &[(f64, f64)]) -> Result<*mut c_void> {
     let old = message.cast::<u8>();
+    // SAFETY: the message SimulatorKit made, with `malloc`.
+    if unsafe { libc::malloc_size(message) } < HEADER + 3 * EVENT {
+        // SAFETY: as above, freed once.
+        unsafe { libc::free(message) };
+        bail!("SimulatorKit's touch is shorter than a hand and two fingers");
+    }
     // SAFETY: SimulatorKit's message, read within its header.
     let events = unsafe { *old.add(EVENTS_AT) } as usize;
     if events != 3 {
