@@ -22,18 +22,22 @@ pub fn apply(edits: &[Edit], text: &str, name: &str) -> Result<String, Problem> 
                 "Edit {number}: needs old_text and new_text."
             )));
         }
-        // Which line ends a file has doesn't show, and agents write "\n".
-        let edit = if given.old.contains('\n') && !text.contains(&given.old) {
-            &with_windows_ends(given)
-        } else {
-            given
-        };
-        let Some(place) = text.find(&edit.old) else {
+        // Which line ends a file has doesn't show, and agents write "\n": both are looked for.
+        let windows = (given.old.contains('\n') && text.contains("\r\n"))
+            .then(|| with_windows_ends(given))
+            .filter(|windows| windows.old != given.old);
+        let mut count = 0;
+        let mut found = None;
+        for edit in [Some(given), windows.as_ref()].into_iter().flatten() {
+            let (place, more) = places(&text, &edit.old);
+            count += more;
+            found = found.or(place.map(|place| (place, edit)));
+        }
+        let Some((place, edit)) = found else {
             return Err(Problem::Slip(format!(
                 "Edit {number}: old_text isn't in {name} (the latest). Read it again with read_artifact."
             )));
         };
-        let count = 1 + others(&text, &edit.old, place);
         if count > 1 {
             let count = if count > 100 {
                 "over 100".to_owned()
@@ -62,19 +66,22 @@ fn with_windows_ends(edit: &Edit) -> Edit {
     }
 }
 
-/// How often `old` starts after the place it was found, overlapping ones too ("aa" is twice in "aaa"). Stops at 100: that is enough to say
-/// no, and a space is in a long text a million times.
-fn others(text: &str, old: &str, mut place: usize) -> usize {
-    let mut count = 0;
-    while count < 100 {
-        let after = place + text[place..].chars().next().map_or(1, char::len_utf8);
-        let Some(found) = text[after..].find(old) else {
+/// Where `old` first starts, and how often it does, overlapping ones too ("aa" is twice in "aaa"). Not in the middle of a Windows line end.
+/// Stops after 100: that is enough to say no, and a space is in a long text a million times.
+fn places(text: &str, old: &str) -> (Option<usize>, usize) {
+    let (mut first, mut count) = (None, 0);
+    let mut from = 0;
+    for _ in 0..=100 {
+        let Some(place) = text[from..].find(old).map(|found| from + found) else {
             break;
         };
-        place = after + found;
-        count += 1;
+        if !(old.starts_with('\n') && text[..place].ends_with('\r')) {
+            first = first.or(Some(place));
+            count += 1;
+        }
+        from = place + text[place..].chars().next().map_or(1, char::len_utf8);
     }
-    count
+    (first, count)
 }
 
 #[cfg(test)]
@@ -147,5 +154,16 @@ mod tests {
         );
         assert_eq!(made("c\n", "d\n").unwrap(), "a\r\nb\r\nd\n");
         assert!(made("b\na", "x").is_err());
+        assert_eq!(
+            made("\nb", "").unwrap(),
+            "a\r\nc\n",
+            "no half of a line end is left"
+        );
+        let mixed = "a\r\nb\r\n-\r\na\nb\n";
+        let slip = apply(&[edit("a\nb", "x")], mixed, "a1 v1").unwrap_err();
+        assert!(slip.words().contains("appears 2 times"), "{slip:?}");
+        // (Not quick, this would not end.)
+        let ends = "\r\n".repeat(1_000_000);
+        assert!(apply(&[edit(&"\n\r".repeat(100_000), "x")], &ends, "a1 v1").is_err());
     }
 }

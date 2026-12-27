@@ -42,8 +42,13 @@ pub struct Folder(PathBuf);
 
 impl Folder {
     pub fn chosen(path: &Path) -> Result<Self, Problem> {
-        match loft_config::canonicalize(path) {
-            Ok(place) => Ok(Self(place)),
+        let settled = loft_config::canonicalize(path).and_then(|place| {
+            let folder = Self(place);
+            folder.open()?;
+            Ok(folder)
+        });
+        match settled {
+            Ok(folder) => Ok(folder),
             Err(error) => Err(Problem::Failed(format!(
                 "Aere can’t use the folder {}: {error}.",
                 path.display()
@@ -56,7 +61,7 @@ impl Folder {
         &self.0
     }
 
-    /// Goes there one folder at a time, so that none on the way is a link.
+    /// Goes there one folder at a time, so that none on the way is a link. (On a Mac and on Windows the person has to be able to read each.)
     fn open(&self) -> io::Result<Dir> {
         let is_top =
             |part: &Component<'_>| matches!(part, Component::Prefix(_) | Component::RootDir);
@@ -115,7 +120,7 @@ impl<'a> Reach<'a> {
         let place = match loft_config::canonicalize(&given) {
             Ok(place) => place,
             Err(_) => {
-                // Whether something is there is only said of its own folders.
+                // Whether something is there is only said of its own folders. (Not of a path that goes out and comes back.)
                 let mut missing = given.as_path();
                 let above = given.ancestors().skip(1).find_map(|above| {
                     let place = loft_config::canonicalize(above).ok();
@@ -180,8 +185,14 @@ impl<'a> Reach<'a> {
     /// Windows only: a path on another machine or a device ("\\host\share", "\\.\pipe") is not even looked at, unless a root is there.
     /// Looking already says to that machine who the person is.
     fn is_on_a_disk(&self, path: &Path) -> bool {
-        let prefix = |path: &Path| match path.components().next() {
-            Some(Component::Prefix(prefix)) => Some(prefix.as_os_str().to_ascii_lowercase()),
+        // (A share's folder is written "\\\\host\\share" or "\\\\?\\UNC\\host\\share".)
+        let share = |path: &Path| match path.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
+                    Some([host, share].map(std::ffi::OsStr::to_ascii_lowercase))
+                }
+                _ => None,
+            },
             _ => None,
         };
         match path.components().next() {
@@ -190,7 +201,7 @@ impl<'a> Reach<'a> {
             {
                 self.roots
                     .iter()
-                    .any(|root| prefix(root.path()) == prefix(path))
+                    .any(|root| share(path).is_some() && share(root.path()) == share(path))
             }
             _ => true,
         }
@@ -1064,8 +1075,20 @@ mod tests {
             let local = [Folder(s.work.clone())];
             assert!(!reach(&local).is_on_a_disk(Path::new(path)));
             assert!(reach(&local).is_on_a_disk(&s.work));
-            // Unless the person chose a folder there.
-            assert!(reach(&[Folder(path.into())]).is_on_a_disk(Path::new(path)));
+        }
+        // Unless the person chose a folder there, however either is written.
+        let (short, long) = (r"\\Host\share\a", r"\\?\UNC\host\Share\a");
+        for (root, path) in [(short, long), (long, short), (long, long)] {
+            let reach = |root: &str| {
+                Reach {
+                    base: None,
+                    home: None,
+                    roots: &[Folder(root.into())],
+                }
+                .is_on_a_disk(Path::new(path))
+            };
+            assert!(reach(root));
+            assert!(!reach(r"\\host\other\a") && !reach(r"C:\a"));
         }
     }
 

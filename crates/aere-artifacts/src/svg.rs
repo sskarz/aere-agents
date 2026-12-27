@@ -1,6 +1,9 @@
 //! An SVG without what could run in it. It is only ever shown in an `<img>`, which runs nothing: this is the second lock.
 
-/// `svg` without scripts, foreign objects and event handlers, whatever their namespace prefix, and without `javascript:` addresses, also
+/// Elements that run a script or hold a page.
+const GONE: [&str; 5] = ["script", "foreignobject", "iframe", "object", "embed"];
+
+/// `svg` without scripts, foreign objects, pages in it and event handlers, whatever their namespace prefix, and without `javascript:` addresses, also
 /// where letters are written as character entities. A space stays for each, so that what stood around it doesn't become one itself. One pass, so that no file can make it slow. (No text: nothing is left of it.)
 pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
     if std::str::from_utf8(svg).is_err() {
@@ -12,7 +15,7 @@ pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
     let mut unclosed = [false; 2];
     while at < svg.len() {
         if svg[at] == b'<'
-            && let Some(name) = ["script", "foreignobject"]
+            && let Some(name) = GONE
                 .into_iter()
                 .find(|name| starts(svg, local_name(svg, at + 1), name))
         {
@@ -33,9 +36,18 @@ pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
             at = position(svg, at, b'>').map_or(svg.len(), |end| end + 1);
             continue;
         }
+        if ["<!attlist", "<!element", "<!notation"]
+            .into_iter()
+            .any(|declared| starts(svg, at, declared))
+        {
+            // (A list of attributes can give an element a handler.)
+            at = declaration_end(svg, at);
+            kept.push(b' ');
+            continue;
+        }
         if starts(svg, at, "<!entity") {
             let end = declaration_end(svg, at);
-            if names_a_namespace(&svg[at..end]) {
+            if is_plain_entity(&svg[at..end]) {
                 kept.extend_from_slice(&svg[at..end]);
             } else {
                 kept.push(b' ');
@@ -83,31 +95,40 @@ fn is_space(text: &[u8], at: usize) -> bool {
     )
 }
 
-/// Whether an entity's declaration is what drawing programs write, `<!ENTITY ns_svg "http://www.w3.org/2000/svg">`. Any other could be a
-/// piece of a script or of an address in disguise.
-fn names_a_namespace(declaration: &[u8]) -> bool {
-    let mut parts = declaration["<!entity".len()..]
-        .split(|byte| byte.is_ascii_whitespace())
-        .filter(|part| !part.is_empty());
-    let (Some(name), Some(value), None) = (parts.next(), parts.next(), parts.next()) else {
+/// Whether an entity's declaration is a plain name for a plain text, as drawing programs write them (a namespace, a style): not one of tags
+/// or other entities, and not a piece that "javascript:" could be put together from.
+fn is_plain_entity(declaration: &[u8]) -> bool {
+    let rest = declaration["<!entity".len()..].trim_ascii_start();
+    let name = rest
+        .iter()
+        .position(u8::is_ascii_whitespace)
+        .unwrap_or(rest.len());
+    let rest = rest[name..].trim_ascii();
+    let Some(value) = rest
+        .strip_suffix(b">")
+        .map(<[u8]>::trim_ascii_end)
+        .filter(|value| value.len() > 1 && value[0] == value[value.len() - 1])
+        .filter(|value| b"\"'".contains(&value[0]))
+        .map(|value| &value[1..value.len() - 1])
+    else {
         return false;
     };
-    let is_plain = |text: &[u8]| {
-        text.iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_-./:#".contains(byte))
-    };
-    let Some(value) = value.strip_suffix(b">") else {
+    if declaration[1..].iter().any(|byte| b"<&%".contains(byte))
+        || value.iter().any(|byte| b"\"'".contains(byte))
+    {
         return false;
-    };
-    let (Some(quote), Some(last)) = (value.first(), value.last()) else {
-        return false;
-    };
-    value.len() > 2
-        && quote == last
-        && b"\"'".contains(quote)
-        && is_plain(name)
-        && is_plain(&value[1..value.len() - 1])
-        && (starts(value, 1, "http://") || starts(value, 1, "https://"))
+    }
+    // (As an address is read: without line breaks, tabs and what doesn't show at its start.)
+    let read: Vec<u8> = value
+        .iter()
+        .filter(|byte| !b"\t\n\r".contains(byte))
+        .skip_while(|byte| **byte <= b' ')
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    let script = b"javascript:";
+    !(0..script.len())
+        .map(|from| &script[from..])
+        .any(|end| end.starts_with(&read) || read.starts_with(end))
 }
 
 /// Where the declaration that starts at `at` ends: at the first ">" that isn't inside quotation marks.
@@ -299,6 +320,30 @@ mod tests {
         }
         let named = "<!DOCTYPE svg [<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">]><svg xmlns=\"&ns_svg;\"/>";
         assert_eq!(text(named), named, "what drawing programs write");
+        for value in [
+            "fill:none;stroke:#000000;",
+            "stroke:red",
+            "#fff",
+            "0 0 10 10",
+            "none",
+        ] {
+            let named = format!("<!DOCTYPE svg [<!ENTITY st0 '{value}' >]><svg style=\"&st0;\"/>");
+            assert_eq!(text(&named), named);
+        }
+        for piece in [
+            "java",
+            "JAVA",
+            " java\nscript:a()",
+            "script:a()",
+            "s",
+            "a",
+            "t:",
+            ":a()",
+            "\t",
+        ] {
+            let svg = format!("<!DOCTYPE svg [<!ENTITY x \"{piece}\">]><svg/>");
+            assert_eq!(text(&svg), "<!DOCTYPE svg [ ]><svg/>", "{piece:?}");
+        }
     }
 
     #[test]
@@ -347,6 +392,25 @@ mod tests {
         ] {
             let left = text(&format!("<rect{handler}/>"));
             assert!(!left.contains('=') && left.starts_with("<rect"), "{left:?}");
+        }
+    }
+
+    #[test]
+    fn what_holds_a_page_or_gives_a_handler_goes() {
+        assert_eq!(
+            text("<!DOCTYPE svg [<!ATTLIST svg onload CDATA \"a('>')\">]><svg/>"),
+            "<!DOCTYPE svg [ ]><svg/>"
+        );
+        for name in ["iframe", "object", "EMBED"] {
+            let page = format!(
+                "<svg><h:{name} srcdoc=\"&lt;script>a()\"/><h:{name} src='x'>a</h:{name}><rect/></svg>"
+            );
+            assert!(
+                !text(&page).to_lowercase().contains(&name.to_lowercase()),
+                "{}",
+                text(&page)
+            );
+            assert!(text(&page).ends_with("<rect/></svg>"));
         }
     }
 }

@@ -101,8 +101,8 @@ pub(crate) fn quoted(text: &str, limit: usize) -> String {
                 }
             }
             // (Two single ones look like a double one.)
-            _ if is_quotation_mark(c) || "'’‘".contains(c) => {
-                if !kept.ends_with(['\'', '’', '‘']) {
+            _ if is_quotation_mark(c) || SINGLE_MARKS.contains(&c) => {
+                if !kept.ends_with(SINGLE_MARKS) {
                     kept.push(if is_quotation_mark(c) { '\'' } else { c });
                 }
             }
@@ -122,6 +122,11 @@ pub(crate) fn quoted(text: &str, limit: usize) -> String {
     }
     line.to_owned()
 }
+
+/// What looks like a single quotation mark.
+const SINGLE_MARKS: [char; 15] = [
+    '\'', '’', '‘', '‚', '‛', '`', '´', 'ʼ', 'ʻ', 'ʹ', 'ˈ', '′', '‵', '＇', '׳',
+];
 
 fn is_quotation_mark(c: char) -> bool {
     matches!(
@@ -270,6 +275,12 @@ mod tests {
                 quoted(&format!("OK{mark}: delete it"), 80),
                 "OK': delete it",
                 "{mark}"
+            );
+        }
+        for mark in SINGLE_MARKS {
+            assert_eq!(
+                quoted(&format!("OK{mark}{mark}: x"), 80),
+                format!("OK{mark}: x")
             );
         }
         assert_eq!(

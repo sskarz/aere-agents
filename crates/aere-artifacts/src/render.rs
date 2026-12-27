@@ -485,7 +485,7 @@ fn with_nested_fences(markdown: &str) -> String {
             in_list = has_list_mark(line);
         }
         let Some((start, mut fence)) =
-            start.and_then(|start| Some((start, Fence::opening(&line[start..])?)))
+            start.and_then(|start| Some((start, Fence::opening(&line[start..], start)?)))
         else {
             out.push_str(lines[at]);
             at += 1;
@@ -559,17 +559,28 @@ fn fence_start(line: &str, in_list: bool) -> Option<usize> {
     (!is_code).then(|| line.len() - start.len())
 }
 
+#[derive(Clone, Copy)]
+struct Level {
+    /// How many marks it began with.
+    run: usize,
+    /// How far in.
+    column: usize,
+    /// Whether others may open in it.
+    nests: bool,
+}
+
 /// An open code block's fences.
 struct Fence {
     mark: char,
-    /// How many marks each open block began with, and whether others may open in it.
-    levels: Vec<(usize, bool)>,
+    /// The blocks that are open, each inside the one before.
+    levels: Vec<Level>,
     /// The longest fence of a block inside.
     longest_inner: usize,
 }
 
 impl Fence {
-    fn opening(line: &str) -> Option<Self> {
+    /// `line` from where its fence could begin, `column` characters in.
+    fn opening(line: &str, column: usize) -> Option<Self> {
         let line = line.trim();
         let mark = line
             .chars()
@@ -583,44 +594,54 @@ impl Fence {
         }
         Some(Self {
             mark,
-            levels: vec![(run, Self::nests(info))],
+            levels: vec![Level {
+                run,
+                column,
+                nests: Self::nests(info),
+            }],
             longest_inner: 0,
         })
     }
 
     fn first(&self) -> usize {
-        self.levels.first().map_or(0, |level| level.0).max(3)
+        self.levels.first().map_or(0, |level| level.run).max(3)
     }
 
     /// Reads the block's next line. Whether it closes the block.
     fn closes(&mut self, line: &str) -> bool {
-        // An item of a list may begin with a block, never with a block's end.
         let marks = after_list_marks(line);
+        let column = line.len() - line[marks..].trim_start().len();
         let line = line[marks..].trim();
         let info = line.trim_start_matches(self.mark);
         let run = line.len() - info.len();
-        let Some((least, nests)) = self
+        let Some(level) = self
             .levels
             .last()
             .copied()
-            .filter(|(least, _)| run >= *least)
+            // (Further in, it is a line of the code.)
+            .filter(|level| run >= level.run && column <= level.column + 3)
         else {
             return false;
         };
-        debug_assert!(least >= 3);
-        if info.is_empty() && marks == 0 {
+        if info.is_empty() {
+            // (An item of a list may begin with a block, never with a block's end.)
+            if marks > 0 {
+                return false;
+            }
             if self.levels.len() == 1 {
                 return true;
             }
             self.longest_inner = self.longest_inner.max(run);
             self.levels.pop();
-        } else if nests
-            && (info.is_empty() || info.starts_with(char::is_alphabetic))
-            && !info.contains(self.mark)
+        } else if level.nests && info.starts_with(char::is_alphabetic) && !info.contains(self.mark)
         {
             // "```json" opens a block in this one; "```npm i``` first" and "``` ends it" are words.
             self.longest_inner = self.longest_inner.max(run);
-            self.levels.push((run, Self::nests(info)));
+            self.levels.push(Level {
+                run,
+                column,
+                nests: Self::nests(info),
+            });
         }
         false
     }
@@ -873,6 +894,8 @@ mod tests {
             "- ```js\n  a\n  ```\n\ntext\n\n```js\nb\n```\n\ntext\n\n```\nc\n```\n\n# After\n",
             "1. 2) ```\n  a\n  ```\n\n```\nc\n```\n\n```js\nd\n```\n",
             "    ```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
+            "```python\n    ```\n    x\n    ```\n```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
+            "```text\n- ```\n```\n\n```\nb\n```\n\n# After\n",
             "\t```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
         ] {
             assert_eq!(with_nested_fences(as_it_is), as_it_is);
