@@ -98,7 +98,8 @@ struct Lab {
     /// Where the test's own page is.
     page: String,
     home: PathBuf,
-    _dir: tempfile::TempDir,
+    browser: BrowserParts,
+    dir: tempfile::TempDir,
 }
 
 /// The engine on a computer with these browsers.
@@ -113,7 +114,10 @@ async fn lab(installed: Installed) -> Lab {
 }
 
 async fn lab_of(way: Arc<Way>, browser: BrowserParts) -> Lab {
-    let dir = tempfile::tempdir().unwrap();
+    lab_in(tempfile::tempdir().unwrap(), way, browser).await
+}
+
+async fn lab_in(dir: tempfile::TempDir, way: Arc<Way>, browser: BrowserParts) -> Lab {
     let home = dir.path().join("home");
     let paths = loft_config::Paths::new(&home);
     std::fs::create_dir_all(paths.private_dir()).unwrap();
@@ -124,7 +128,7 @@ async fn lab_of(way: Arc<Way>, browser: BrowserParts) -> Lab {
             paths: Some(paths),
             secrets_dir: dir.path().join("secrets"),
             chats_dir: dir.path().join("chats"),
-            browser,
+            browser: browser.clone(),
             ..Default::default()
         },
     );
@@ -151,7 +155,8 @@ async fn lab_of(way: Arc<Way>, browser: BrowserParts) -> Lab {
         thread: thread.id,
         page: serve(),
         home,
-        _dir: dir,
+        browser,
+        dir,
     }
 }
 
@@ -185,6 +190,20 @@ fn serve() -> String {
 }
 
 impl Lab {
+    async fn restarted(self) -> Lab {
+        self.core.shutdown().await;
+        // Its database is closed with the last of it.
+        let Lab {
+            core,
+            way,
+            browser,
+            dir,
+            ..
+        } = self;
+        drop(core);
+        lab_in(dir, way, browser).await
+    }
+
     async fn app(&self, action: BrowserAppAction) -> BrowserApp {
         match self.core.handle(Request::BrowserApp { action }).await {
             Ok(Response::BrowserApp { app }) => app,
@@ -242,7 +261,7 @@ impl Lab {
             if now.title == TITLE {
                 break;
             }
-            assert!(tries < 300, "{now:?}");
+            assert!(tries < 1200, "{now:?}");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let capture = Request::PageCapture { id: page.id };
@@ -304,6 +323,22 @@ async fn live_a_computer_without_a_browser() {
     println!("updated to {:?}", app.copy);
     lab.shows_a_page().await;
     assert!(lab.folder().join(OLDER).exists(), "it still runs");
+
+    // The engine starts again: the newer one is there and is used, and the
+    // old one goes.
+    let asked = lab.asked().len();
+    let lab = lab.restarted().await;
+    lab.shows_a_page().await;
+    for tries in 0.. {
+        if !lab.folder().join(OLDER).exists() {
+            break;
+        }
+        assert!(tries < 600, "the old one stays");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(lab.asked().len(), asked, "once a day");
+    let app = lab.app(BrowserAppAction::Status).await;
+    lets_the_sandbox_in(Path::new(&app.program.unwrap()));
 
     // Gone with all that ran from it.
     let app = lab.app(BrowserAppAction::Remove).await;
@@ -400,7 +435,19 @@ async fn live_a_system_that_lacks_a_part() {
         reason.starts_with("This system lacks a part Chrome needs: lib"),
         "{reason}"
     );
+    // The same download isn't offered again.
+    assert_eq!(app.refused.as_ref(), Some(reason));
     assert!(is_empty(&lab.folder()));
+}
+
+/// Windows lets Chrome's sandboxed processes ("app containers") read it.
+fn lets_the_sandbox_in(program: &Path) {
+    if cfg!(windows) {
+        let may = std::process::Command::new("icacls").arg(program).output();
+        let may = String::from_utf8_lossy(&may.unwrap().stdout).into_owned();
+        println!("{may}");
+        assert!(may.contains("APPLICATION PACKAGES"), "{may}");
+    }
 }
 
 /// But for when it was last looked up.

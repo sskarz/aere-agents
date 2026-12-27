@@ -11,9 +11,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, IntoElement as _, ParentElement as _, SharedString, Styled as _,
     Task, div, px, relative,
 };
-use loft_protocol::{
-    BrowserApp, BrowserAppAction, BrowserSetup, ErrorBody, Request, Response, RuntimeRequest,
-};
+use loft_protocol::{BrowserApp, BrowserAppAction, BrowserSetup, ErrorBody, Request, Response};
 use std::time::Duration;
 
 /// Where the person gets Chrome, where a downloaded one won't run.
@@ -25,8 +23,10 @@ const ASK_EVERY: Duration = Duration::from_millis(250);
 pub struct BrowserState {
     /// `None` until the daemon was asked.
     pub app: Option<BrowserApp>,
-    /// Counts the times a set-up ended with a browser.
+    /// Counts the answers that there is a browser to use.
     pub ready: u64,
+    /// The connection went while one was being set up.
+    lost: bool,
     /// Asks again in a moment.
     asking: Option<Task<()>>,
     /// Set up from the chat, where nothing else shows how far it is.
@@ -80,16 +80,20 @@ impl AppStore {
             Ok(Response::BrowserApp { app }) => app,
             Ok(_) => return,
             Err(err) => {
-                self.browser_setup.app = None;
+                let known = self.browser_setup.app.take();
+                self.browser_setup.lost = known.is_some_and(|app| app.setup.is_busy());
                 self.end_browser_toast(cx);
                 if action != BrowserAppAction::Status {
                     self.fail(err.message, cx);
+                    // How it stands now.
+                    self.browser_app(BrowserAppAction::Status, cx);
                 }
                 cx.notify();
                 return;
             }
         };
         let state = &mut self.browser_setup;
+        state.lost = false;
         let was_busy = state.app.as_ref().is_some_and(|app| app.setup.is_busy());
         let busy = app.setup.is_busy();
         let ended = was_busy && !busy;
@@ -98,7 +102,9 @@ impl AppStore {
             BrowserSetup::Failed { reason } if state.toast => Some(reason.clone()),
             _ => None,
         };
-        let changed = state.app.as_ref() != Some(&app);
+        let there = !busy && app.program.is_some();
+        state.ready += u64::from(there);
+        let changed = there || state.app.as_ref() != Some(&app);
         state.app = Some(app);
         if busy {
             state.asking = Some(cx.spawn(async move |this, cx| {
@@ -111,7 +117,6 @@ impl AppStore {
             self.end_browser_toast(cx);
         }
         if let Some(copy) = set_up {
-            self.browser_setup.ready += 1;
             cx.emit(StoreEvent::Notify {
                 message: format!("Chrome {} is set up, from {}.", copy.version, copy.from),
                 error: false,
@@ -125,16 +130,19 @@ impl AppStore {
         }
     }
 
+    /// Connected again: what was under way goes on there without us.
+    pub(crate) fn browser_after_reconnect(&mut self, cx: &mut Context<Self>) {
+        let state = &self.browser_setup;
+        if state.lost || state.app.as_ref().is_some_and(|app| app.setup.is_busy()) {
+            self.browser_app(BrowserAppAction::Status, cx);
+        }
+    }
+
     fn end_browser_toast(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.browser_setup.toast) {
             cx.emit(StoreEvent::Progress { message: None });
         }
     }
-}
-
-/// Whether a yes to this card sets up a browser.
-pub(crate) fn asks_for_one(request: &RuntimeRequest) -> bool {
-    request.detail.get("sets_up").is_some()
 }
 
 /// How far it is, and a way to stop it.
@@ -206,23 +214,19 @@ mod tests {
 
     #[test]
     fn the_bar_only_grows() {
-        let mut last = 0.0;
-        for setup in [
+        let fetched = |done| BrowserSetup::Downloading { done, total: 100 };
+        let shares: Vec<f32> = [
             BrowserSetup::Downloading { done: 0, total: 0 },
-            BrowserSetup::Downloading {
-                done: 50,
-                total: 100,
-            },
-            BrowserSetup::Downloading {
-                done: 100,
-                total: 100,
-            },
+            fetched(50),
+            fetched(100),
             BrowserSetup::Unpacking,
             BrowserSetup::Starting,
-        ] {
-            let now = share(&setup);
-            assert!((last..=1.0).contains(&now), "{setup:?}: {now}");
-            last = now;
-        }
+        ]
+        .iter()
+        .map(share)
+        .collect();
+        assert!(shares.is_sorted_by(|a, b| a < b), "{shares:?}");
+        assert_eq!((shares[0], shares[1]), (0.0, 0.45));
+        assert!(shares[4] < 1.0);
     }
 }

@@ -1173,6 +1173,7 @@ impl AppStore {
             self.ask_where_things_are_there(&client, cx);
         }
         self.client = Some(client);
+        self.browser_after_reconnect(cx);
         self.models_loading.clear();
         // Let the workspace and selected thread paint first before kicking off
         // CLI probes and model queries (each spawns agent subprocesses).
@@ -3531,7 +3532,7 @@ impl AppStore {
                 let model = state.read(cx).model.as_ref();
                 model.is_some_and(|model| {
                     let mut requests = model.requests.iter();
-                    requests.any(|r| r.id == request_id && crate::browser_setup::asks_for_one(r))
+                    requests.any(|r| r.id == request_id && r.sets_up_a_browser())
                 })
             });
         self.request(

@@ -3,28 +3,52 @@
 use crate::Error;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write as _};
+use std::io::{self, Read, Seek as _, SeekFrom, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Several times what Chrome has (about 700 files, half a gigabyte).
-const MOST_FILES: usize = 20_000;
-const MOST_BYTES: u64 = 3 << 30;
-const LONGEST_LINK: u64 = 1024;
+/// How much a zip file may bring.
+pub struct Limits {
+    pub files: u16,
+    pub bytes: u64,
+    /// How many folders deep.
+    pub depth: usize,
+    /// How long what a link says may be.
+    pub link: u64,
+}
+
+/// Several times what Chrome has: up to 700 files, half a gigabyte and 12
+/// folders one in the other.
+pub const CHROME: Limits = Limits {
+    files: 20_000,
+    bytes: 3 << 30,
+    depth: 32,
+    link: 1024,
+};
 
 /// Unpack `file` into `folder`, which is new and empty. All of it has to be
 /// in the one folder `within`.
-pub fn unpack(file: File, folder: &Path, within: &str, stop: &AtomicBool) -> Result<(), Error> {
+pub fn unpack(
+    mut file: File,
+    folder: &Path,
+    within: &str,
+    limits: &Limits,
+    stop: &AtomicBool,
+) -> Result<(), Error> {
+    count(&mut file, limits)?;
     let mut archive = zip::ZipArchive::new(io::BufReader::new(file)).map_err(damaged)?;
-    if archive.len() > MOST_FILES {
-        return Err(Error::Damaged("too many files".into()));
-    }
-    let mut room = MOST_BYTES;
+    let mut room = limits.bytes;
     // Made last: nothing is written through one.
     let mut links = Vec::new();
     for number in 0..archive.len() {
         let mut entry = archive.by_index(number).map_err(damaged)?;
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Stopped);
+        }
         let path = inside(entry.name_raw(), within)?;
+        if path.components().count() > limits.depth {
+            return Err(Error::Damaged("too many folders".into()));
+        }
         let to = folder.join(&path);
         if entry.is_dir() {
             fs::create_dir_all(&to)?;
@@ -35,19 +59,50 @@ pub fn unpack(file: File, folder: &Path, within: &str, stop: &AtomicBool) -> Res
         }
         if entry.is_symlink() {
             let mut target = Vec::new();
-            (&mut entry).take(LONGEST_LINK).read_to_end(&mut target)?;
+            let mut says = (&mut entry).take(limits.link + 1);
+            says.read_to_end(&mut target).map_err(damaged)?;
+            if target.len() as u64 > limits.link {
+                return Err(Error::Damaged("a link in it is too long".into()));
+            }
             links.push((path, target));
             continue;
         }
         let mut out = new_file(&to, entry.unix_mode())?;
         copy(&mut entry, &mut out, &mut room, stop)?;
+        // Or a mark could outlast a power cut that this doesn't.
+        out.sync_all()?;
     }
     drop(archive);
     make_links(folder, within, links)
 }
 
-fn damaged(err: impl std::fmt::Display) -> Error {
-    Error::Damaged(err.to_string())
+fn damaged(_: impl std::error::Error) -> Error {
+    Error::Damaged("it can't be unpacked".into())
+}
+
+/// How many files there are, by the record a zip file ends with: the library
+/// makes room for as many as that says before it can be asked.
+fn count(file: &mut File, limits: &Limits) -> Result<(), Error> {
+    const RECORD: usize = 22;
+    /// What the list says of a file, at most: more than any name has.
+    const EACH: u32 = 1024;
+    let mut end = [0; RECORD];
+    file.seek(SeekFrom::End(-(RECORD as i64)))
+        .and_then(|_| file.read_exact(&mut end))
+        .map_err(damaged)?;
+    file.rewind()?;
+    let short = |at: usize| u16::from_le_bytes([end[at], end[at + 1]]);
+    let long = |at: usize| u32::from_le_bytes([end[at], end[at + 1], end[at + 2], end[at + 3]]);
+    // Google's has no comment after it, and none of the marks for files that
+    // are too large to be told of here.
+    let whole = end.starts_with(b"PK\x05\x06") && short(20) == 0 && long(16) != u32::MAX;
+    if !whole {
+        return Err(Error::Damaged("it isn't whole".into()));
+    }
+    if short(10) > limits.files || long(12) > u32::from(limits.files) * EACH {
+        return Err(Error::Damaged("too many files".into()));
+    }
+    Ok(())
 }
 
 /// The path an entry's name stands for: plain names, one below the other,
@@ -64,12 +119,31 @@ fn inside(name: &[u8], within: &str) -> Result<PathBuf, Error> {
 }
 
 /// A name that is one step down on every system: Windows also reads `\` and
-/// `:`, and drops dots and spaces at the end.
+/// `:`, drops dots and spaces at the end, and has names that are devices.
 fn is_plain(part: &str) -> bool {
     !part.is_empty()
         && !part.ends_with(['.', ' '])
-        && !part.contains(['\\', ':'])
+        && !part.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
         && !part.contains(char::is_control)
+        && !is_device(part)
+}
+
+/// `NUL`, `com1.txt` and the like.
+fn is_device(name: &str) -> bool {
+    let name = name.split('.').next().unwrap_or_default();
+    let name = name.trim_end().to_ascii_uppercase();
+    let numbered = |kind: &str| {
+        let number = name.strip_prefix(kind);
+        number.is_some_and(|n| {
+            let mut n = n.chars();
+            matches!(
+                (n.next(), n.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    };
+    let named = ["CON", "PRN", "AUX", "NUL", "CLOCK$", "CONIN$", "CONOUT$"];
+    named.contains(&name.as_str()) || numbered("COM") || numbered("LPT")
 }
 
 /// A file that wasn't there. The person's alone to change; run by whoever
@@ -149,4 +223,85 @@ fn link(target: &str, at: &Path) -> io::Result<()> {
 #[cfg(not(unix))]
 fn link(_: &str, _: &Path) -> io::Result<()> {
     Err(io::Error::other("a link in a zip file for Windows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    /// Unpack a zip file with two files, one folder below the first, and a
+    /// link.
+    fn try_with(limits: &Limits) -> Result<(), Error> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.zip");
+        let plain = SimpleFileOptions::default();
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        zip.start_file("w/a", plain).unwrap();
+        zip.write_all(b"12345").unwrap();
+        zip.start_file("w/b/c", plain).unwrap();
+        zip.write_all(b"12345").unwrap();
+        if cfg!(unix) {
+            zip.add_symlink("w/l", "b/c", plain).unwrap();
+        }
+        zip.finish().unwrap();
+        let folder = dir.path().join("to");
+        fs::create_dir(&folder).unwrap();
+        let stop = AtomicBool::new(false);
+        unpack(File::open(path).unwrap(), &folder, "w", limits, &stop)
+    }
+
+    #[test]
+    fn a_file_with_more_than_fits_is_refused() {
+        let just = || Limits {
+            files: if cfg!(unix) { 3 } else { 2 },
+            bytes: 10,
+            depth: 3,
+            link: 3,
+        };
+        try_with(&just()).unwrap();
+        let mut each = vec![just(), just(), just()];
+        each[0].files -= 1;
+        each[1].bytes -= 1;
+        each[2].depth -= 1;
+        if cfg!(unix) {
+            each.push(Limits { link: 2, ..just() });
+        }
+        for (which, limits) in each.iter().enumerate() {
+            let refused = try_with(limits);
+            assert!(
+                matches!(refused, Err(Error::Damaged(_))),
+                "{which}: {refused:?}"
+            );
+        }
+    }
+
+    /// The library is never asked about a file that says it has millions.
+    #[test]
+    fn what_a_file_says_it_has_is_looked_at_first() {
+        let says = |files: u16, list: u32, from: u32, comment: u16| {
+            let mut end = b"PK\x05\x06\0\0\0\0".to_vec();
+            end.extend(files.to_le_bytes());
+            end.extend(files.to_le_bytes());
+            end.extend(list.to_le_bytes());
+            end.extend(from.to_le_bytes());
+            end.extend(comment.to_le_bytes());
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&end).unwrap();
+            count(&mut file, &CHROME)
+        };
+        says(700, 150_000, 1, 0).unwrap();
+        for (files, list, from, comment) in [
+            (20_001, 1, 1, 0),
+            (u16::MAX, u32::MAX, u32::MAX, 0),
+            (1, 30_000_000, 1, 0),
+            (1, 1, u32::MAX, 0),
+            (1, 1, 1, 1),
+        ] {
+            assert!(says(files, list, from, comment).is_err(), "{files} {list}");
+        }
+        let mut short = tempfile::tempfile().unwrap();
+        short.write_all(b"PK").unwrap();
+        assert!(count(&mut short, &CHROME).is_err());
+    }
 }

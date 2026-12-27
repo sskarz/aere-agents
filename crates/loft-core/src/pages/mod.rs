@@ -47,6 +47,7 @@ pub fn installed_browsers() -> Vec<PathBuf> {
 }
 
 use crate::BusMsg;
+use crate::browser_app::Unfit;
 use base64::Engine as _;
 use cdp::{Cdp, Event};
 use loft_protocol::{
@@ -101,6 +102,8 @@ const STILL_AFTER: Duration = Duration::from_millis(250);
 const PROFILE_TRIES: u32 = 50;
 /// How long a browser that was asked to close may take.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A browser that didn't start gets a second try after this.
+const START_AGAIN: Duration = Duration::from_millis(500);
 const PROFILE_AGAIN: Duration = Duration::from_millis(100);
 /// How long a browser may take until it first answers. A new one on a slow
 /// disk, looked through by a virus scanner, takes its time.
@@ -476,13 +479,25 @@ async fn delete_profile(profile: &Path) {
     }
 }
 
-/// Whether `program` runs here and draws a page, tried with a profile that
-/// is thrown away.
-pub async fn try_browser(program: &Path) -> Result<(), String> {
-    let profile = tempfile::tempdir().map_err(|e| e.to_string())?;
-    chrome::prepare(profile.path()).map_err(|e| e.to_string())?;
-    let args = chrome::args(profile.path(), false, &[]);
-    let (cdp, _events) = Cdp::launch(program, &args)?;
+/// Whether `program`, a Chrome that was downloaded, runs here and has working
+/// pages. What it writes goes to `profile`, which is thrown away.
+pub async fn try_browser(program: &Path, profile: &Path) -> Result<(), Unfit> {
+    let unfit = |err: String| {
+        tracing::warn!(%err, "a downloaded browser doesn't start");
+        Unfit {
+            reason: "Chrome was downloaded, but doesn't start here.".into(),
+            here: false,
+        }
+    };
+    #[cfg(windows)]
+    let_the_sandbox_in(program).await;
+    chrome::prepare(profile).map_err(|e| unfit(e.to_string()))?;
+    let args = chrome::args(profile, false, &[]);
+    #[cfg(target_os = "linux")]
+    let (complains_to, complaints) = Complaints::new().map_err(|e| unfit(e.to_string()))?;
+    #[cfg(not(target_os = "linux"))]
+    let complains_to = std::process::Stdio::null();
+    let (cdp, _events) = Cdp::launch_to(program, &args, complains_to).map_err(unfit)?;
     let tried = async {
         answers(&cdp).await?;
         let created = cdp
@@ -490,13 +505,12 @@ pub async fn try_browser(program: &Path) -> Result<(), String> {
             .await?;
         let attach = json!({ "targetId": created["targetId"], "flatten": true });
         let page = cdp.send("Target.attachToTarget", attach, None).await?;
-        let sum = json!({ "expression": "40 + 2" });
-        let sum = cdp
-            .send("Runtime.evaluate", sum, page["sessionId"].as_str())
-            .await?;
-        match sum["result"]["value"].as_i64() {
-            Some(42) => Ok(()),
-            _ => Err("its pages don't work".to_owned()),
+        let session = page["sessionId"].as_str();
+        let picture = json!({ "format": "jpeg", "quality": 1 });
+        let picture = cdp.send("Page.captureScreenshot", picture, session).await?;
+        match picture["data"].as_str() {
+            Some(data) if !data.is_empty() => Ok(()),
+            _ => Err("its pages aren't drawn".to_owned()),
         }
     }
     .await;
@@ -504,39 +518,75 @@ pub async fn try_browser(program: &Path) -> Result<(), String> {
     let close = cdp.send_within("Browser.close", json!({}), None, CLOSE_TIMEOUT);
     let _ = close.await;
     cdp.kill_and_wait().await;
-    delete_profile(profile.path()).await;
-    match tried {
-        // Said better by what it wrote, if that tells.
-        #[cfg(target_os = "linux")]
-        Err(reason) => {
-            let why = why_not(program, &args).await;
-            delete_profile(profile.path()).await;
-            Err(why.unwrap_or(reason))
-        }
-        tried => tried,
+    delete_profile(profile).await;
+    let Err(reason) = tried else {
+        return Ok(());
+    };
+    // Said better by what it wrote, if that tells.
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = complaints.why().await {
+        return Err(Unfit { reason, here: true });
+    }
+    Err(unfit(reason))
+}
+
+/// What a browser that is tried writes about what it lacks.
+#[cfg(target_os = "linux")]
+struct Complaints(tokio::sync::oneshot::Receiver<String>);
+
+#[cfg(target_os = "linux")]
+impl Complaints {
+    fn new() -> std::io::Result<(std::process::Stdio, Self)> {
+        use std::io::Read as _;
+        const MOST: u64 = 64 * 1024;
+        let (mut from, to) = std::io::pipe()?;
+        let (say, wrote) = tokio::sync::oneshot::channel();
+        // Ends with the last of its helpers.
+        std::thread::Builder::new()
+            .name("browser-complaints".into())
+            .spawn(move || {
+                let mut first = Vec::new();
+                let _ = (&mut from).take(MOST).read_to_end(&mut first);
+                // The rest too, or it would wait for room.
+                let _ = std::io::copy(&mut from, &mut std::io::sink());
+                let _ = say.send(String::from_utf8_lossy(&first).into_owned());
+            })?;
+        Ok((to.into(), Self(wrote)))
+    }
+
+    /// After it has ended.
+    async fn why(self) -> Option<String> {
+        const WITHIN: Duration = Duration::from_secs(10);
+        let wrote = tokio::time::timeout(WITHIN, self.0).await.ok()?.ok()?;
+        aere_chrome::why(&wrote)
     }
 }
 
-/// Run `program` once more and read why it ends.
-#[cfg(target_os = "linux")]
-async fn why_not(program: &Path, args: &[String]) -> Option<String> {
-    use tokio::io::AsyncReadExt as _;
-    const WITHIN: Duration = Duration::from_secs(10);
-    const MOST: u64 = 64 * 1024;
-    let mut child = tokio::process::Command::new(program)
-        // There is no pipe for it this time.
-        .args(args.iter().filter(|a| *a != "--remote-debugging-pipe"))
+/// Chrome's sandboxed processes run as "app containers", which Windows lets
+/// read a folder only if it says so. An installer sees to that; for one that
+/// was only unpacked, Google has a program beside it that does.
+#[cfg(windows)]
+async fn let_the_sandbox_in(program: &Path) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const WITHIN: Duration = Duration::from_secs(60);
+    let Some(folder) = program.parent() else {
+        return;
+    };
+    let mut argument = std::ffi::OsString::from("--configure-browser-in-directory=");
+    argument.push(folder);
+    let mut child = tokio::process::Command::new(folder.join("setup.exe"));
+    child
+        .arg(argument)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let mut wrote = Vec::new();
-    let mut from = child.stderr.take()?.take(MOST);
-    let _ = tokio::time::timeout(WITHIN, from.read_to_end(&mut wrote)).await;
-    let _ = child.kill().await;
-    aere_chrome::why(&String::from_utf8_lossy(&wrote))
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .kill_on_drop(true);
+    // Without it Chrome runs too, and says itself if it doesn't.
+    match tokio::time::timeout(WITHIN, child.status()).await {
+        Ok(Ok(done)) if done.success() => {}
+        done => tracing::warn!(?done, "the browser's folder wasn't opened to its sandbox"),
+    }
 }
 
 /// Wait until a browser that was just started answers.
@@ -628,7 +678,14 @@ impl Pages {
         let is_copy = |program: &Path| copies.is_some_and(|copies| copies.holds(program));
         let mut failed: Vec<(&PathBuf, String)> = Vec::new();
         for program in &choice.programs {
-            match Browser::start(program, profile, kept_from, bus.clone()).await {
+            let start = || Browser::start(program, profile, kept_from, bus.clone());
+            let mut started = start().await;
+            if matches!(started, Err(NotStarted::Program(_))) && !self.programs.is_broken(program) {
+                // It may only be in the middle of an update of its own.
+                tokio::time::sleep(START_AGAIN).await;
+                started = start().await;
+            }
+            match started {
                 Ok(browser) => {
                     for (program, _) in failed {
                         self.programs.broke(program);

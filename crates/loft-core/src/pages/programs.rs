@@ -83,6 +83,11 @@ impl Programs {
             .ok_or_else(none)
     }
 
+    /// Whether it is known not to start.
+    pub fn is_broken(&self, program: &Path) -> bool {
+        lock(&self.broken).contains(program)
+    }
+
     /// `program` didn't start.
     pub fn broke(&self, program: &Path) {
         lock(&self.broken).insert(program.to_owned());

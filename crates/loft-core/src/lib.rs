@@ -236,7 +236,7 @@ pub struct CoreOptions {
 }
 
 pub use agent_updates::Fetcher;
-pub use browser_app::{BrowserParts, Trial};
+pub use browser_app::{BrowserParts, Trial, Unfit};
 pub use pages::Installed;
 pub use usage::PriceFetcher;
 
@@ -1935,13 +1935,13 @@ impl Core {
                 decision,
                 reply: answer,
             } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::Respond {
-                    request_id,
-                    decision,
-                    answer,
-                    reply,
-                })
-                .await
+                // First, so that who asks next how far it is hears it.
+                if decision == loft_protocol::DecisionKind::AllowOnce
+                    && self.asks_for_a_browser(&thread_id, &request_id)?
+                {
+                    self.begin_browser();
+                }
+                self.respond(&thread_id, request_id, decision, answer).await
             }
             Request::SetPermissionMode { thread_id, mode } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SetPermissionMode {
@@ -2910,6 +2910,23 @@ impl Core {
         }
         // Nothing of its own to stop, but something it started was.
         if stopped { Ok(Response::Ok) } else { own }
+    }
+
+    /// The person's answer to a request.
+    pub(crate) async fn respond(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        request_id: loft_protocol::RequestId,
+        decision: loft_protocol::DecisionKind,
+        answer: Option<loft_protocol::RequestReply>,
+    ) -> CoreResult<Response> {
+        self.thread_call(thread_id, |reply| ThreadCmd::Respond {
+            request_id,
+            decision,
+            answer,
+            reply,
+        })
+        .await
     }
 
     async fn thread_call(

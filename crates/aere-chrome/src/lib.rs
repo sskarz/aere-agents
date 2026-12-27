@@ -24,8 +24,8 @@ pub use here::{Refusal, refused, why};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, TryLockError};
 
 /// Where Google says which version is the newest stable one.
 pub const NEWEST: &str =
@@ -37,13 +37,21 @@ pub const FROM: &str = "storage.googleapis.com";
 
 /// Well above what it is (about 0.2 GB), well below what fills a disk.
 const LARGEST: u64 = 1 << 30;
+/// Google names no older one any more. An answer that does is wrong, and an
+/// old Chrome has holes everybody knows. To be raised now and then.
+const OLDEST: Version = Version([158, 0, 0, 0]);
 /// How often a download that got further is taken up again.
 const TRIES: u32 = 8;
+const BROKE_OFF: &str = "the connection broke off";
 /// Whether there is something newer is looked up once a day.
 const LOOK_EVERY: u64 = 24 * 60 * 60;
 
 const READY: &str = "ready";
 const LOOKED: &str = "looked";
+/// Names the newer version that didn't start here.
+const UNFIT: &str = "unfit";
+/// What the browser may write to while it is tried.
+const TRIAL: &str = "trial";
 const PART: &str = "part";
 
 /// A version of Chrome: four numbers, as in `159.0.8154.112`.
@@ -134,7 +142,9 @@ pub struct Body {
 /// The newest stable version.
 pub fn newest(source: &dyn Source) -> Result<Version, Error> {
     let said = source.text(NEWEST).map_err(Error::Unreachable)?;
-    Version::parse(said.trim()).ok_or_else(|| Error::Unreachable("no version was named".into()))
+    Version::parse(said.trim())
+        .filter(|version| *version >= OLDEST)
+        .ok_or_else(|| Error::Unreachable("Google named no version".into()))
 }
 
 /// How far a copy is.
@@ -154,15 +164,15 @@ pub enum Step {
 pub enum Error {
     #[error("It was stopped.")]
     Stopped,
-    #[error("Chrome couldn't be downloaded: {0}")]
+    #[error("Chrome couldn't be downloaded: {0}.")]
     Unreachable(String),
-    #[error("Chrome arrived damaged ({0}). Try again.")]
+    #[error("Chrome arrived damaged: {0}.")]
     Damaged(String),
     #[error("{0}")]
     DoesNotStart(String),
     #[error("There isn't enough room on the disk for Chrome (about 1 GB while it is set up).")]
     NoRoom,
-    #[error("Chrome couldn't be saved: {0}")]
+    #[error("Chrome couldn't be saved: {0}.")]
     Disk(io::Error),
 }
 
@@ -182,8 +192,9 @@ pub struct Job<'a> {
     pub stop: &'a AtomicBool,
     /// Hears how far it is.
     pub heard: &'a dyn Fn(Step),
-    /// Starts the program once and says why it doesn't run.
-    pub start: &'a dyn Fn(&Path) -> Result<(), String>,
+    /// Starts the program once and says why it doesn't run. The folder is
+    /// for what it writes; it isn't there yet, and is deleted afterwards.
+    pub start: &'a dyn Fn(&Path, &Path) -> Result<(), String>,
 }
 
 /// A copy that is ready.
@@ -255,10 +266,34 @@ impl Copies {
     /// next time.
     pub fn set_up(&self, version: Version, job: &Job) -> Result<Copy, Error> {
         let _alone = self.changing();
+        self.place(version, job)
+    }
+
+    /// [`Self::set_up`] for a version that is newer than the one here, and
+    /// that didn't fail to start here before. Where there is none (it may
+    /// just have been taken away) nothing is fetched.
+    pub fn update(&self, version: Version, job: &Job) -> Result<Option<Copy>, Error> {
+        let _alone = self.changing();
+        let here = self.current().ok_or(Error::Stopped)?;
+        let unfit = fs::read_to_string(self.dir.join(UNFIT)).ok();
+        if here.version >= version || unfit.is_some_and(|v| Version::parse(&v) == Some(version)) {
+            return Ok(None);
+        }
+        let done = self.place(version, job);
+        if matches!(done, Err(Error::DoesNotStart(_))) {
+            let _ = fs::write(self.dir.join(UNFIT), version.to_string());
+        }
+        done.map(Some)
+    }
+
+    fn place(&self, version: Version, job: &Job) -> Result<Copy, Error> {
         if let Some(copy) = self.ready(version) {
             (job.heard)(Step::Starting);
-            if (job.start)(&copy.program).is_ok() {
+            if self.starts(&copy.program, job).is_ok() {
                 return Ok(copy);
+            }
+            if job.stop.load(Ordering::Relaxed) {
+                return Err(Error::Stopped);
             }
         }
         fs::create_dir_all(&self.dir)?;
@@ -279,17 +314,29 @@ impl Copies {
         done
     }
 
+    fn starts(&self, program: &Path, job: &Job) -> Result<(), String> {
+        let writes_to = self.dir.join(TRIAL);
+        let _ = fs::remove_dir_all(&writes_to);
+        let done = (job.start)(program, &writes_to);
+        // Should its last helper still write there: the next time.
+        let _ = fs::remove_dir_all(&writes_to);
+        done
+    }
+
     /// Delete what earlier tries left, and the folder `version` goes in.
     fn clear_unfinished(&self, version: Version) -> io::Result<()> {
         for other in self.versions() {
-            if other == version || self.ready(other).is_none() {
+            if other == version {
                 delete(&self.folder(other))?;
+            } else if self.ready(other).is_none() {
+                // In nobody's way.
+                let _ = delete(&self.folder(other));
             }
         }
         let keep = self.dir.join(format!("{version}.{PART}"));
         for part in self.parts() {
             if part != keep {
-                fs::remove_file(part)?;
+                let _ = fs::remove_file(part);
             }
         }
         Ok(())
@@ -316,6 +363,7 @@ impl Copies {
             File::open(part)?,
             &folder,
             &self.platform.folder(),
+            &unpack::CHROME,
             job.stop,
         )?;
         let program = self.program(version);
@@ -326,12 +374,14 @@ impl Copies {
             return Err(Error::Stopped);
         }
         (job.heard)(Step::Starting);
-        (job.start)(&program).map_err(Error::DoesNotStart)?;
+        let started = self.starts(&program, job);
         // Stopped meanwhile: the person doesn't want it any more.
         if job.stop.load(Ordering::Relaxed) {
             return Err(Error::Stopped);
         }
-        fs::write(folder.join(READY), "")?;
+        started.map_err(Error::DoesNotStart)?;
+        // On the disk only after all the rest is (`unpack`).
+        File::create(folder.join(READY))?.sync_all()?;
         Ok(Copy { version, program })
     }
 
@@ -346,6 +396,7 @@ impl Copies {
         for part in self.parts() {
             let _ = fs::remove_file(part);
         }
+        let _ = fs::remove_dir_all(self.dir.join(TRIAL));
     }
 
     /// Downloads that aren't whole.
@@ -360,8 +411,10 @@ impl Copies {
     /// Delete every version but the current one and those `used` programs
     /// are of. Not while one is being set up.
     pub fn tidy(&self, used: &[PathBuf]) {
-        let Ok(_alone) = self.changing.try_lock() else {
-            return;
+        let _alone = match self.changing.try_lock() {
+            Ok(alone) => alone,
+            Err(TryLockError::Poisoned(alone)) => alone.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
         };
         let Some(current) = self.current() else {
             return;
@@ -435,7 +488,9 @@ fn fetch_on(address: &str, part: &Path, job: &Job) -> Result<(), Error> {
         let read = match body.bytes.read(&mut some) {
             Ok(read) => read,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(Error::Unreachable(err.to_string())),
+            // All of it came before.
+            Err(_) if done == body.size => break,
+            Err(_) => return Err(Error::Unreachable(BROKE_OFF.into())),
         };
         if read == 0 {
             break;
@@ -447,7 +502,7 @@ fn fetch_on(address: &str, part: &Path, job: &Job) -> Result<(), Error> {
         file.write_all(&some[..read])?;
     }
     if done < body.size {
-        return Err(Error::Unreachable("the connection broke off".into()));
+        return Err(Error::Unreachable(BROKE_OFF.into()));
     }
     Ok(())
 }

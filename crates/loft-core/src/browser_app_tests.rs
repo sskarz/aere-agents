@@ -3,7 +3,7 @@
 //! is fetched before they say so.
 
 use super::*;
-use crate::browser_app::BrowserParts;
+use crate::browser_app::{BrowserParts, Unfit};
 use crate::remote::RemotePolicy;
 use crate::tests::{answer_agent, new_thread, thread_snapshot, wait_for};
 use aere_chrome::{Body, Platform, Refusal, Source};
@@ -15,17 +15,22 @@ use loft_protocol::{
 };
 use std::io::{Cursor, Read, Write as _};
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const OLD: &str = "159.0.8154.112";
 const NEW: &str = "160.0.1.2";
+const HOUR: u64 = 60 * 60;
+/// Only something that never comes takes that long.
+const EVER: Duration = Duration::from_secs(120);
 
 /// Google as the test has it.
 struct Google {
     newest: Mutex<&'static str>,
     /// Every address that was asked for.
     asked: Mutex<Vec<String>>,
+    /// Nobody gets there.
+    gone: AtomicBool,
     /// While true, no byte of a file arrives.
     holds: Mutex<bool>,
     let_go: Condvar,
@@ -36,6 +41,7 @@ impl Google {
         Arc::new(Self {
             newest: Mutex::new(OLD),
             asked: Mutex::default(),
+            gone: AtomicBool::new(false),
             holds: Mutex::new(false),
             let_go: Condvar::new(),
         })
@@ -71,6 +77,9 @@ impl Read for Held {
 impl Source for Way {
     fn text(&self, address: &str) -> Result<String, String> {
         lock(&self.0.asked).push(address.into());
+        if self.0.gone.load(Ordering::SeqCst) {
+            return Err("Google can't be reached".into());
+        }
         Ok((*lock(&self.0.newest)).into())
     }
 
@@ -93,6 +102,9 @@ struct Lab {
     core: Arc<Core>,
     google: Arc<Google>,
     thread: ThreadId,
+    /// What time it is there, in seconds.
+    clock: Arc<AtomicU64>,
+    browser: BrowserParts,
     dir: tempfile::TempDir,
 }
 
@@ -104,6 +116,8 @@ async fn lab() -> Lab {
 async fn lab_with(change: impl FnOnce(&mut CoreOptions)) -> Lab {
     let dir = tempfile::tempdir().unwrap();
     let google = Google::new();
+    let clock = Arc::new(AtomicU64::new(1_800_000_000));
+    let time = clock.clone();
     let mut opts = CoreOptions {
         paths: Some(loft_config::Paths::new(dir.path().join("home"))),
         secrets_dir: dir.path().join("secrets"),
@@ -113,11 +127,13 @@ async fn lab_with(change: impl FnOnce(&mut CoreOptions)) -> Lab {
             source: Some(Arc::new(Way(google.clone()))),
             platform: Platform::of("linux", "x86_64"),
             refused: None,
-            trial: Arc::new(|_| Box::pin(async { Ok(()) })),
+            trial: Arc::new(|_, _| Box::pin(async { Ok(()) })),
+            clock: Arc::new(move || time.load(Ordering::SeqCst)),
         },
         ..Default::default()
     };
     change(&mut opts);
+    let browser = opts.browser.clone();
     let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
     let core = Core::new(store, vec![Arc::new(FakeHarness)], opts);
     let project = dir.path().join("project");
@@ -127,6 +143,8 @@ async fn lab_with(change: impl FnOnce(&mut CoreOptions)) -> Lab {
         core,
         google,
         thread,
+        clock,
+        browser,
         dir,
     }
 }
@@ -145,25 +163,46 @@ impl Lab {
     }
 
     async fn until(&self, enough: impl Fn(&BrowserApp) -> bool) -> BrowserApp {
-        // A minute: only something that never comes takes that long.
-        for _ in 0..6000 {
-            let app = self.app(BrowserAppAction::Status).await;
-            if enough(&app) {
-                return app;
+        let comes = async {
+            loop {
+                let app = self.app(BrowserAppAction::Status).await;
+                if enough(&app) {
+                    return app;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        panic!("it never came");
+        };
+        tokio::time::timeout(EVER, comes).await.unwrap()
+    }
+
+    /// Nothing is being fetched. What begins says so before the call that
+    /// began it is over, so this isn't too early.
+    fn is_quiet(&self) -> bool {
+        lock(&self.core.setup.run).is_none()
+    }
+
+    /// Look for a newer version, if it is time, to the end.
+    async fn update(&self) {
+        self.core.update_browser();
+        self.until(|_| self.is_quiet()).await;
+    }
+
+    fn later(&self, seconds: u64) {
+        self.clock.fetch_add(seconds, Ordering::SeqCst);
+    }
+
+    /// The requests there ever were in the thread.
+    fn all_cards(&self) -> usize {
+        thread_snapshot(&self.core, &self.thread).3.len()
     }
 
     /// What an agent hears when it wants a page. Our Chrome is a text file,
     /// so it is an error of one kind or another.
     async fn agent_opens_a_page(&self) -> ErrorBody {
         let url = "http://127.0.0.1:9/".into();
-        self.core
-            .browser_call(&self.thread, None, BrowserCommand::Navigate { url })
-            .await
-            .unwrap_err()
+        let navigate = BrowserCommand::Navigate { url };
+        let call = self.core.browser_call(&self.thread, None, navigate);
+        tokio::time::timeout(EVER, call).await.unwrap().unwrap_err()
     }
 
     fn cards(&self) -> Vec<RuntimeRequest> {
@@ -199,6 +238,7 @@ async fn a_press_sets_one_up_and_another_takes_it_away() {
     let lab = lab().await;
     let app = lab.app(BrowserAppAction::Status).await;
     assert_eq!(app, BrowserApp::default());
+    assert!(lab.is_quiet());
     assert_eq!(lab.google.asked(), 0);
 
     lab.google.hold(true);
@@ -216,6 +256,9 @@ async fn a_press_sets_one_up_and_another_takes_it_away() {
     assert_eq!(copy.from, "storage.googleapis.com");
     assert!(PathBuf::from(app.program.unwrap()).starts_with(lab.folder()));
     assert_eq!(lab.google.asked(), 2);
+    // Pressed in a window that doesn't know yet, there is nothing to do.
+    lab.app(BrowserAppAction::SetUp).await;
+    assert!(lab.is_quiet());
 
     let app = lab.app(BrowserAppAction::Remove).await;
     assert_eq!(app, BrowserApp::default());
@@ -241,14 +284,79 @@ async fn cancelled_it_is_over_at_once_and_can_begin_again() {
 #[tokio::test]
 async fn one_that_does_not_run_is_said_to_and_not_kept() {
     let lab = lab_with(|opts| {
-        opts.browser.trial = Arc::new(|_| Box::pin(async { Err("It lacks a part.".into()) }));
+        opts.browser.trial = unfit("It stopped.", false);
     })
     .await;
     lab.app(BrowserAppAction::SetUp).await;
     let app = lab.settled().await;
-    let reason = "It lacks a part.".into();
+    let reason = "It stopped.".into();
     assert_eq!(app.setup, BrowserSetup::Failed { reason });
-    assert_eq!((app.copy, app.program), (None, None));
+    assert_eq!((app.copy, app.program, app.refused), (None, None, None));
+}
+
+fn unfit(reason: &'static str, here: bool) -> crate::browser_app::Trial {
+    let reason = reason.to_owned();
+    Arc::new(move |_, _| {
+        let reason = reason.clone();
+        Box::pin(async move { Err(Unfit { reason, here }) })
+    })
+}
+
+/// Where it is the computer, nobody is offered the same download again.
+#[tokio::test]
+async fn a_computer_that_lacks_a_part_is_known_from_then_on() {
+    let lab = lab_with(|opts| opts.browser.trial = unfit("It lacks a part.", true)).await;
+    lab.app(BrowserAppAction::SetUp).await;
+    let app = lab.settled().await;
+    let reason = "It lacks a part.".to_owned();
+    assert_eq!(app.refused, Some(reason.clone()));
+    assert_eq!(app.setup, BrowserSetup::Failed { reason });
+    let action = BrowserAppAction::SetUp;
+    let press = lab.core.handle(Request::BrowserApp { action }).await;
+    assert_eq!(press.unwrap_err().code, ErrorCode::Unsupported);
+    let err = lab.agent_opens_a_page().await;
+    assert!(err.message.contains("google.com/chrome"), "{err:?}");
+    assert_eq!(lab.all_cards(), 0);
+}
+
+/// A browser that neither starts nor ends holds nobody up.
+#[tokio::test]
+async fn a_trial_that_hangs_ends_with_a_press() {
+    let lab = lab_with(|opts| {
+        opts.browser.trial = Arc::new(|_, _| Box::pin(std::future::pending()));
+    })
+    .await;
+    for action in [BrowserAppAction::Cancel, BrowserAppAction::Remove] {
+        lab.app(BrowserAppAction::SetUp).await;
+        lab.until(|app| app.setup == BrowserSetup::Starting).await;
+        let app = lab.app(action).await;
+        assert_eq!(app, BrowserApp::default());
+    }
+    assert!(!lab.folder().exists());
+}
+
+/// What the loader of a Linux without Chrome's libraries does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_a_downloaded_browser_lacks_is_read_from_what_it_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("chrome");
+    let try_it = async |script: &str| {
+        loft_config::write_program(&program, script.as_bytes()).unwrap();
+        pages::try_browser(&program, &dir.path().join("profile"))
+            .await
+            .unwrap_err()
+    };
+    let lacks = try_it(
+        "#!/bin/sh\necho \"$0: error while loading shared libraries: libnss3.so: cannot open \
+         shared object file\" >&2\nexit 127\n",
+    )
+    .await;
+    let reason = "This system lacks a part Chrome needs: libnss3.so.".into();
+    assert_eq!(lacks, Unfit { reason, here: true });
+    let odd = try_it("#!/bin/sh\necho /home/me: no >&2\nexit 1\n").await;
+    assert!(!odd.here && !odd.reason.contains("/home"), "{odd:?}");
+    assert!(!dir.path().join("profile").exists());
 }
 
 /// Two commands of an agent, one card; a yes sets it up, and both go on.
@@ -259,8 +367,8 @@ async fn an_agents_first_page_asks_once_and_a_yes_sets_it_up() {
         let card = lab.card().await;
         assert_eq!(card.title, "Agentloft: set up a browser");
         assert_eq!(card.options, [DecisionKind::AllowOnce, DecisionKind::Deny]);
-        assert_eq!(lab.cards().len(), 1);
-        assert_eq!(lab.google.asked(), 0, "before the yes");
+        assert!(lab.is_quiet(), "before the yes");
+        assert_eq!(lab.google.asked(), 0);
         lab.answer(DecisionKind::AllowOnce).await;
     };
     let (one, two, ()) = tokio::join!(lab.agent_opens_a_page(), lab.agent_opens_a_page(), person);
@@ -268,7 +376,27 @@ async fn an_agents_first_page_asks_once_and_a_yes_sets_it_up() {
     assert!(lab.app(BrowserAppAction::Status).await.copy.is_some());
     // Nothing is left to ask about.
     assert!(was_run(&lab.agent_opens_a_page().await));
-    assert!(lab.cards().is_empty());
+    assert_eq!(lab.all_cards(), 1);
+    assert_eq!(lab.google.asked(), 2);
+}
+
+/// Whoever asks how far it is, right after the yes, hears that it began.
+#[tokio::test]
+async fn a_yes_has_begun_when_it_is_answered_and_a_cancel_after_it_holds() {
+    let lab = lab().await;
+    lab.google.hold(true);
+    let person = async {
+        lab.card().await;
+        lab.answer(DecisionKind::AllowOnce).await;
+        let app = lab.app(BrowserAppAction::Status).await;
+        assert!(app.setup.is_busy(), "{app:?}");
+        lab.app(BrowserAppAction::Cancel).await;
+    };
+    let (stopped, ()) = tokio::join!(lab.agent_opens_a_page(), person);
+    assert_eq!(stopped.code, ErrorCode::NoBrowser);
+    assert!(stopped.message.contains("stopped"), "{stopped:?}");
+    assert!(lab.is_quiet());
+    lab.google.hold(false);
 }
 
 #[tokio::test]
@@ -281,6 +409,7 @@ async fn a_no_holds_until_the_turn_ends() {
     lab.core.sites_turn_ended(&lab.thread);
     let (declined, ()) = tokio::join!(lab.agent_opens_a_page(), lab.answer(DecisionKind::Deny));
     assert_eq!(declined.code, ErrorCode::Forbidden);
+    assert!(lab.is_quiet());
     assert_eq!(lab.google.asked(), 0);
 }
 
@@ -311,7 +440,24 @@ async fn a_press_in_the_app_answers_the_card() {
     let (opened, ()) = tokio::join!(lab.agent_opens_a_page(), person);
     assert!(was_run(&opened), "{opened:?}");
     assert!(lab.cards().is_empty());
+    assert!(lab.is_quiet());
     assert_eq!(lab.google.asked(), 2);
+}
+
+/// The press answers the card; stopping it then stops it for the agent too.
+#[tokio::test]
+async fn what_the_app_began_and_stopped_is_not_begun_again_by_its_card() {
+    let lab = lab().await;
+    lab.google.hold(true);
+    let person = async {
+        lab.card().await;
+        lab.app(BrowserAppAction::SetUp).await;
+        lab.app(BrowserAppAction::Cancel).await;
+    };
+    let (stopped, ()) = tokio::join!(lab.agent_opens_a_page(), person);
+    assert_eq!(stopped.code, ErrorCode::NoBrowser);
+    assert!(lab.is_quiet());
+    lab.google.hold(false);
 }
 
 #[tokio::test]
@@ -406,21 +552,37 @@ async fn nothing_is_offered_beside_one_the_person_chose() {
     assert_eq!(app.problem, Some("No browser at /no/such/browser.".into()));
 }
 
+/// Nor where it is there and doesn't start.
+#[tokio::test]
+async fn one_the_person_chose_that_does_not_start_is_said_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = dir.path().join("mine");
+    std::fs::write(&mine, "not a program").unwrap();
+    let lab = lab_with(|opts| {
+        opts.config.browser.executable = Some(mine.display().to_string());
+    })
+    .await;
+    let err = lab.agent_opens_a_page().await;
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert!(err.message.contains("chosen in Settings"), "{err:?}");
+    assert_eq!(lab.all_cards(), 0);
+}
+
 /// A copy in use is brought up to date, once a day, without a word.
 #[tokio::test]
 async fn a_copy_in_use_is_kept_up_to_date() {
     let lab = lab().await;
     lab.core.update_browser();
-    assert_eq!(lab.google.asked(), 0, "there is nothing to update");
+    assert!(lab.is_quiet(), "there is nothing to update");
     lab.app(BrowserAppAction::SetUp).await;
     lab.settled().await;
     *lock(&lab.google.newest) = NEW;
     let asked = lab.google.asked();
+    lab.later(24 * HOUR - 1);
     lab.core.update_browser();
-    assert!(lock(&lab.core.setup.run).is_none(), "not twice a day");
+    assert!(lab.is_quiet(), "not twice a day");
 
-    // As if a day had gone by.
-    std::fs::write(lab.folder().join("looked"), "0").unwrap();
+    lab.later(1);
     lab.google.hold(true);
     lab.agent_opens_a_page().await;
     lab.until(|_| lab.google.asked() == asked + 2).await;
@@ -431,6 +593,134 @@ async fn a_copy_in_use_is_kept_up_to_date() {
     lab.google.hold(false);
     lab.until(|app| app.copy.as_ref().is_some_and(|c| c.version == NEW))
         .await;
+}
+
+/// One that fails is silent, changes nothing, and isn't tried at every page.
+#[tokio::test]
+async fn an_update_that_fails_waits() {
+    let works = Arc::new(AtomicBool::new(true));
+    let tried = Arc::new(AtomicUsize::new(0));
+    let lab = lab_with(|opts| {
+        let (works, tried) = (works.clone(), tried.clone());
+        opts.browser.trial = Arc::new(move |_, _| {
+            tried.fetch_add(1, Ordering::SeqCst);
+            let (reason, here) = ("no".to_owned(), false);
+            let works = works.load(Ordering::SeqCst);
+            Box::pin(async move { works.then_some(()).ok_or(Unfit { reason, here }) })
+        });
+    })
+    .await;
+    lab.app(BrowserAppAction::SetUp).await;
+    lab.settled().await;
+    *lock(&lab.google.newest) = NEW;
+    lab.later(24 * HOUR);
+    let stays = async || {
+        let app = lab.app(BrowserAppAction::Status).await;
+        assert_eq!(app.setup, BrowserSetup::Idle);
+        assert_eq!(app.copy.unwrap().version, OLD);
+    };
+
+    // Google can't be reached: in an hour again.
+    lab.google.gone.store(true, Ordering::SeqCst);
+    let asked = lab.google.asked();
+    lab.update().await;
+    assert_eq!(lab.google.asked(), asked + 1);
+    lab.later(HOUR - 1);
+    lab.core.update_browser();
+    assert!(lab.is_quiet());
+    stays().await;
+    lab.later(1);
+    lab.google.gone.store(false, Ordering::SeqCst);
+
+    // It doesn't run here: tomorrow again, and not this one.
+    works.store(false, Ordering::SeqCst);
+    lab.update().await;
+    assert_eq!(lab.google.asked(), asked + 3);
+    assert_eq!(tried.load(Ordering::SeqCst), 2);
+    stays().await;
+    lab.later(24 * HOUR - 1);
+    lab.core.update_browser();
+    assert!(lab.is_quiet());
+    lab.later(1);
+    lab.update().await;
+    assert_eq!(lab.google.asked(), asked + 4, "only which is newest");
+    stays().await;
+}
+
+/// Taken away while an update of it is on its way, it doesn't come back.
+#[tokio::test]
+async fn an_update_ends_with_the_browser_it_is_for() {
+    let lab = lab().await;
+    lab.app(BrowserAppAction::SetUp).await;
+    lab.settled().await;
+    *lock(&lab.google.newest) = NEW;
+    lab.later(24 * HOUR);
+    lab.google.hold(true);
+    let asked = lab.google.asked();
+    lab.core.update_browser();
+    lab.until(|_| lab.google.asked() == asked + 2).await;
+    let removing = tokio::spawn({
+        let core = lab.core.clone();
+        let action = BrowserAppAction::Remove;
+        async move { core.handle(Request::BrowserApp { action }).await }
+    });
+    lab.until(|_| lab.is_quiet()).await;
+    // The copy is still there, and an update is due: a page that opens now
+    // begins none.
+    assert!(lab.folder().join(OLD).exists());
+    lab.core.update_browser();
+    assert!(lab.is_quiet());
+    assert!(!removing.is_finished());
+    lab.google.hold(false);
+    let done = tokio::time::timeout(EVER, removing).await.unwrap();
+    done.unwrap().unwrap();
+    assert!(!lab.folder().exists());
+    assert_eq!(lab.google.asked(), asked + 2);
+    // And after that one can be set up again.
+    lab.app(BrowserAppAction::SetUp).await;
+    assert!(lab.settled().await.copy.is_some());
+}
+
+/// The engine that starts next finds it, and one that ends stops fetching.
+#[tokio::test]
+async fn a_copy_is_still_there_after_a_restart() {
+    let lab = lab().await;
+    lab.app(BrowserAppAction::SetUp).await;
+    lab.settled().await;
+    let store = Store::open(&lab.dir.path().join("second.sqlite")).unwrap();
+    let opts = CoreOptions {
+        paths: Some(loft_config::Paths::new(lab.dir.path().join("home"))),
+        secrets_dir: lab.dir.path().join("secrets"),
+        browser: lab.browser.clone(),
+        ..Default::default()
+    };
+    let next = Core::new(store, vec![Arc::new(FakeHarness)], opts);
+    // What it clears away first is over once it can be taken away.
+    let project = lab.dir.path().join("project");
+    let thread = new_thread(&next, &project).await.id;
+    let next = Lab {
+        core: next,
+        google: lab.google.clone(),
+        thread,
+        clock: lab.clock.clone(),
+        browser: lab.browser.clone(),
+        dir: tempfile::tempdir().unwrap(),
+    };
+    std::fs::create_dir_all(lab.folder().join(NEW)).unwrap();
+    next.core.setup.copies().unwrap().clear();
+    assert!(!lab.folder().join(NEW).exists());
+    let app = next.app(BrowserAppAction::Status).await;
+    assert_eq!(
+        app.copy.map(|c| (c.version, c.used)),
+        Some((OLD.into(), true))
+    );
+
+    next.app(BrowserAppAction::Remove).await;
+    next.google.hold(true);
+    next.app(BrowserAppAction::SetUp).await;
+    next.core.shutdown().await;
+    assert!(next.is_quiet());
+    next.google.hold(false);
 }
 
 #[tokio::test]
@@ -449,7 +739,7 @@ async fn only_a_copy_in_use_is_kept_up_to_date_and_only_if_that_is_on() {
     .await;
     lab.app(BrowserAppAction::SetUp).await;
     lab.settled().await;
-    std::fs::write(lab.folder().join("looked"), "0").unwrap();
+    lab.later(24 * HOUR);
     // Held, so that one that began is still there to be seen.
     *lock(&lab.google.newest) = NEW;
     lab.google.hold(true);
@@ -466,6 +756,7 @@ async fn only_a_copy_in_use_is_kept_up_to_date_and_only_if_that_is_on() {
     keep(None);
     assert!(begins());
     lab.google.hold(false);
+    lab.until(|_| lab.is_quiet()).await;
 }
 
 /// What an engine that was ended left half done is gone at the next start.

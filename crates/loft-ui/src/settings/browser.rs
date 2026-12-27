@@ -138,14 +138,13 @@ impl SettingsView {
             self.store
                 .update(cx, |s, cx| s.browser_app(BrowserAppAction::Status, cx));
         }
-        let app = self
-            .store
-            .read(cx)
-            .browser_setup
-            .app
-            .clone()
-            .unwrap_or_default();
-        let (hint, control) = if app.setup.is_busy() {
+        let known = self.store.read(cx).browser_setup.app.clone();
+        let asked = known.is_some();
+        let app = known.unwrap_or_default();
+        let (hint, control) = if !asked {
+            // The answer is a moment away.
+            (String::new(), div().into_any_element())
+        } else if app.setup.is_busy() {
             let bar = progress("browser-settings-cancel", &app.setup, &self.store, p);
             ("Setting up a browser".to_owned(), bar)
         } else if let Some(program) = &app.program {

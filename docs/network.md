@@ -18,7 +18,7 @@ Without a press of a button, once there is a reason:
 | A plan's limits | The agent's maker, through the agent's own program | Settings ▸ Usage is open, or the pointer is on the gauge in a chat | Settings ▸ Agents: turn the agent off |
 | Automations | The agent's maker, through the agent's own program | At the time the person set | Turn the automation off |
 | Going on when a plan's limit is over (off unless turned on) | The agent's maker, through the agent's own program | When the limit is reset | `[threads] resume_at_reset = false`, or the chat's own switch |
-| Whether the browser Aere Agents set up has a newer version, and that version | Google: `googlechromelabs.github.io`, then `storage.googleapis.com` | Only where the person had one set up: a page opens in it, once a day at most | Settings ▸ Browser ▸ Keep it updated, or `[browser] keep_updated = false` |
+| Whether the browser Aere Agents set up has a newer version, and that version | Google: `googlechromelabs.github.io`, then `storage.googleapis.com` | Only where the person had one set up: a page opens in it, once a day at most, or an hour later if Google can't be reached | Settings ▸ Browser ▸ Keep it updated, or `[browser] keep_updated = false` |
 | A window on another computer | That computer, through the person's `ssh` | An app opens, if it was open last time | Close that window |
 
 ## When asked

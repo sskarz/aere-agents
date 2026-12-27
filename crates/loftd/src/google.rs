@@ -44,7 +44,7 @@ impl Google {
         if from > 0 {
             request = request.header(header::RANGE, format!("bytes={from}-"));
         }
-        let answer = request.call().map_err(|e| e.to_string())?;
+        let answer = request.call().map_err(|err| plainly(&err))?;
         match answer.status() {
             StatusCode::OK | StatusCode::PARTIAL_CONTENT => Ok(answer),
             other => Err(format!("the server answered {}", other.as_u16())),
@@ -52,10 +52,32 @@ impl Google {
     }
 }
 
+/// In our words: whoever answers in Google's place would else write part of
+/// what the person and the agent read (the names in a certificate).
+fn plainly(err: &ureq::Error) -> String {
+    tracing::debug!(%err, "Google wasn't reached");
+    match err {
+        ureq::Error::Timeout(_) => "Google didn't answer",
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => "Google can't be reached",
+        // What the libraries for encryption say comes as this.
+        ureq::Error::Io(err) if err.kind() != std::io::ErrorKind::InvalidData => {
+            "Google can't be reached"
+        }
+        ureq::Error::RequireHttpsOnly(_) => "the address isn't an encrypted one",
+        ureq::Error::Http(_) | ureq::Error::Protocol(_) => "Google's answer made no sense",
+        // Each system's library for encryption has a kind of its own.
+        _ => "the connection to Google isn't a safe one",
+    }
+    .to_owned()
+}
+
 impl Source for Google {
     fn text(&self, address: &str) -> Result<String, String> {
         let body = self.get(address, 0)?.into_body().into_reader();
-        crate::http::limited(body, SHORT).map_err(|e| e.to_string())
+        crate::http::limited(body, SHORT).map_err(|err| {
+            tracing::debug!(%err, "Google's answer broke off");
+            "the connection broke off".to_owned()
+        })
     }
 
     fn file(&self, address: &str, from: u64) -> Result<Body, String> {
@@ -134,6 +156,8 @@ mod tests {
         assert!(!asked.contains("range:"), "{asked}");
         // Nothing in it is about whose computer it is.
         assert!(asked.contains("user-agent: agentloft\r\n"), "{asked}");
+        // Or its bytes couldn't be counted.
+        assert!(asked.contains("accept-encoding: identity\r\n"), "{asked}");
 
         let (address, asked) = server(
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-4/5\r\n\
@@ -186,9 +210,33 @@ mod tests {
         let (address, asked) = server("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nwhole".into());
         let google = Google {
             proxy: None,
-            https_only: true,
+            ..Google::new()
         };
         assert!(google.file(&address, 0).is_err());
+        assert!(google.text(&address).is_err());
         assert!(asked.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_version_is_read() {
+        let (address, _asked) =
+            server("HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n1.2.3.4\n".into());
+        assert_eq!(here().text(&address).unwrap(), "1.2.3.4\n");
+    }
+
+    /// Nothing of what the other side sent is in what the person reads.
+    #[test]
+    fn what_went_wrong_is_said_in_our_words() {
+        let (address, _asked) = server("get-chrome.example\r\n\r\n".into());
+        let said = here().text(&address).unwrap_err();
+        assert!(!said.contains("example"), "{said}");
+        // A server that ended: nobody listens there any more.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/", listener.local_addr().unwrap());
+        drop(listener);
+        assert_eq!(
+            here().text(&address).unwrap_err(),
+            "Google can't be reached"
+        );
     }
 }

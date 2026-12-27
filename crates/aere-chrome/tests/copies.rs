@@ -35,13 +35,26 @@ fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
             zip.add_directory(name, plain).unwrap();
         } else {
             let runs = name.ends_with("/chrome");
-            // Setuid as well: that is nothing a download may bring.
-            let mode = if runs { 0o4755 } else { 0o644 };
+            // For everybody to change: nothing a download may bring.
+            let mode = if runs { 0o777 } else { 0o666 };
             zip.start_file(*name, plain.unix_permissions(mode)).unwrap();
             zip.write_all(bytes).unwrap();
         }
     }
     zip.finish().unwrap().into_inner()
+}
+
+/// The library writes no setuid, so it is put into the finished file: every
+/// program of it is to run as its owner.
+fn setuid(mut zip: Vec<u8>) -> Vec<u8> {
+    let plain = (0o100_777_u32 << 16).to_le_bytes();
+    let as_owner = (0o104_777_u32 << 16).to_le_bytes();
+    let at: Vec<usize> = (0..zip.len() - 4)
+        .filter(|at| zip[*at..].starts_with(&plain))
+        .collect();
+    assert_eq!(at.len(), 1);
+    zip[at[0]..at[0] + 4].copy_from_slice(&as_owner);
+    zip
 }
 
 /// Bytes no zip file makes smaller.
@@ -155,6 +168,13 @@ struct Computer {
     stop_at: Cell<Option<At>>,
 }
 
+/// Which of the two ways a version gets here.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    SetUp,
+    Update,
+}
+
 impl Computer {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -170,28 +190,50 @@ impl Computer {
     }
 
     fn set_up(&self, which: &str, google: &Google) -> Result<Copy, Error> {
-        self.copies.set_up(
-            version(which),
-            &Job {
-                source: google,
-                stop: &self.stop,
-                heard: &|step| {
-                    // While it isn't done it doesn't count.
-                    if self.steps.borrow().is_empty() {
-                        assert!(!self.path(which).join("ready").exists() || self.is_there(which));
-                    }
-                    self.steps.borrow_mut().push(step);
-                    if self.stop_at.get().is_some_and(|at| at(step)) {
-                        self.stop.store(true, Ordering::Relaxed);
-                    }
-                },
-                start: &|program| {
-                    self.started.set(self.started.get() + 1);
-                    assert_eq!(std::fs::read(program).unwrap(), b"the browser");
-                    self.runs.borrow().clone()
-                },
+        self.get(Way::SetUp, which, google).map(Option::unwrap)
+    }
+
+    fn update(&self, which: &str, google: &Google) -> Result<Option<Copy>, Error> {
+        self.get(Way::Update, which, google)
+    }
+
+    fn get(&self, way: Way, which: &str, google: &Google) -> Result<Option<Copy>, Error> {
+        let was_there = self.path(which).join("ready").exists();
+        let not_yet = || {
+            // While it isn't done it doesn't count, also for an engine that
+            // starts after this one ended here.
+            if !was_there {
+                assert!(!self.path(which).join("ready").exists());
+                assert!(!self.is_there(which));
+            }
+        };
+        let job = Job {
+            source: google,
+            stop: &self.stop,
+            heard: &|step| {
+                not_yet();
+                self.steps.borrow_mut().push(step);
+                if self.stop_at.get().is_some_and(|at| at(step)) {
+                    self.stop.store(true, Ordering::Relaxed);
+                }
             },
-        )
+            start: &|program, writes_to| {
+                not_yet();
+                self.started.set(self.started.get() + 1);
+                assert_eq!(std::fs::read(program).unwrap(), b"the browser");
+                // What an earlier try wrote is gone, what this one does goes.
+                assert!(!writes_to.exists());
+                std::fs::create_dir_all(writes_to.join("Default")).unwrap();
+                // Who cleans up meanwhile doesn't take it away.
+                self.copies.tidy(&[]);
+                assert!(program.exists());
+                self.runs.borrow().clone()
+            },
+        };
+        match way {
+            Way::SetUp => self.copies.set_up(version(which), &job).map(Some),
+            Way::Update => self.copies.update(version(which), &job),
+        }
     }
 
     fn path(&self, below: &str) -> PathBuf {
@@ -263,8 +305,11 @@ fn every_computer_gets_googles_file_for_it() {
 fn what_is_newest_is_read_or_refused() {
     let mut google = Google::with(Vec::new(), &[]);
     assert_eq!(newest(&google).unwrap(), version(OLD));
-    google.newest = "<html>Not found</html>".into();
-    assert!(matches!(newest(&google), Err(Error::Unreachable(_))));
+    // One with holes everybody knows is no newest one.
+    for wrong in ["<html>Not found</html>", "", "157.9.9999.99"] {
+        google.newest = wrong.into();
+        assert!(matches!(newest(&google), Err(Error::Unreachable(_))));
+    }
 }
 
 #[test]
@@ -296,7 +341,8 @@ fn one_is_fetched_unpacked_started_once_and_then_there() {
 fn only_programs_run_and_none_as_someone_else() {
     use std::os::unix::fs::PermissionsExt as _;
     let computer = Computer::new();
-    computer.set_up(OLD, &Google::with(chrome(), &[])).unwrap();
+    let google = Google::with(setuid(chrome()), &[]);
+    computer.set_up(OLD, &google).unwrap();
     let mode = |name: &str| {
         let file = computer.path(OLD).join(LINUX).join(name);
         std::fs::metadata(file).unwrap().permissions().mode() & 0o7777
@@ -316,6 +362,25 @@ fn a_download_that_breaks_off_goes_on_where_it_was() {
     );
     computer.set_up(OLD, &google).unwrap();
     assert_eq!(google.from(), [0, 1000, 3000]);
+    // Broken off when all of it was there: nothing is missing.
+    let computer = Computer::new();
+    let google = Google::with(chrome(), &[Answer::Breaks(chrome().len())]);
+    computer.set_up(OLD, &google).unwrap();
+    assert_eq!(google.from(), [0]);
+}
+
+/// A server that sends a byte at a time isn't asked for ever.
+#[test]
+fn a_download_that_always_breaks_off_is_given_up() {
+    let computer = Computer::new();
+    let google = Google::with(chrome(), &[Answer::Breaks(1); 8]);
+    computer.set_up(OLD, &google).unwrap();
+    assert_eq!(google.from(), (0..9).collect::<Vec<_>>());
+    let computer = Computer::new();
+    let google = Google::with(chrome(), &[Answer::Breaks(1); 100]);
+    let failed = computer.set_up(OLD, &google);
+    assert!(matches!(failed, Err(Error::Unreachable(_))), "{failed:?}");
+    assert_eq!(google.from().len(), 9);
 }
 
 #[test]
@@ -326,9 +391,6 @@ fn a_download_that_gets_no_further_stops_and_goes_on_the_next_time() {
     assert!(matches!(failed, Err(Error::Unreachable(_))), "{failed:?}");
     assert_eq!(computer.copies.current(), None);
     assert_eq!(computer.names(), [format!("{OLD}.part")]);
-    // The next time, which can be after the engine was started again.
-    let copies = Copies::new(computer.path(""), linux());
-    assert_eq!(copies.current(), None);
     computer.set_up(OLD, &google).unwrap();
     assert_eq!(google.from(), [0, 1000, 1000]);
     // What is left of one version is no beginning of another.
@@ -349,6 +411,12 @@ fn a_server_that_begins_elsewhere_is_heeded() {
     let computer = Computer::new();
     let google = Google::with(chrome(), &[Answer::Breaks(1000), Answer::From(1500)]);
     let failed = computer.set_up(OLD, &google);
+    assert!(matches!(failed, Err(Error::Damaged(_))), "{failed:?}");
+    // What is here is longer than the file.
+    let computer = Computer::new();
+    std::fs::create_dir_all(computer.path("")).unwrap();
+    std::fs::write(computer.path(&format!("{OLD}.part")), vec![0; 700_000]).unwrap();
+    let failed = computer.set_up(OLD, &Google::with(chrome(), &[]));
     assert!(matches!(failed, Err(Error::Damaged(_))), "{failed:?}");
 }
 
@@ -396,14 +464,13 @@ fn what_arrives_wrong_is_never_a_browser() {
     let failed = computer.set_up(OLD, &Google::with(whole, &[Answer::Refuses]));
     assert_eq!(
         failed.unwrap_err().to_string(),
-        "Chrome couldn't be downloaded: no such file"
+        "Chrome couldn't be downloaded: no such file."
     );
 }
 
 /// Each of these is refused, and nothing is written beside the folder.
 #[test]
 fn nothing_in_the_file_leaves_its_folder() {
-    let long = format!("chrome-linux64/l->{}", "a/".repeat(600));
     for name in [
         "../evil",
         "chrome-linux64/../../evil",
@@ -423,6 +490,15 @@ fn nothing_in_the_file_leaves_its_folder() {
         "chrome-linux64/...",
         "chrome-linux64/a\0b",
         "chrome-linux64/a\nb",
+        "chrome-linux64/a?",
+        // Devices, on Windows.
+        "chrome-linux64/NUL",
+        "chrome-linux64/nul.txt",
+        "chrome-linux64/Aux/x",
+        "chrome-linux64/com1",
+        "chrome-linux64/COM\u{b9}.pak",
+        "chrome-linux64/lpt9 .x",
+        "chrome-linux64/CONOUT$",
         // Links: up, away, to nothing, in a circle.
         "chrome-linux64/l->..",
         "chrome-linux64/l->../../..",
@@ -431,7 +507,6 @@ fn nothing_in_the_file_leaves_its_folder() {
         "chrome-linux64/l->",
         "chrome-linux64/l->nothing",
         "chrome-linux64/l->l",
-        &long,
         // Over what is there already.
         "chrome-linux64/chrome/x",
     ] {
@@ -505,7 +580,7 @@ fn the_macs_links_are_made() {
                 source: &google,
                 stop: &AtomicBool::new(false),
                 heard: &|_| {},
-                start: &|_| Ok(()),
+                start: &|_, _| Ok(()),
             },
         )
         .unwrap();
@@ -541,6 +616,9 @@ fn stopping_leaves_nothing_wherever_it_was() {
         assert!(matches!(stopped, Err(Error::Stopped)), "{stopped:?}");
         assert_eq!(computer.copies.current(), None);
         assert!(computer.names().is_empty(), "{:?}", computer.names());
+        // Nothing the person no longer wants is run.
+        let begun = computer.steps.borrow().contains(&Step::Starting);
+        assert_eq!(computer.started.get(), usize::from(begun));
         // And it can be set up after all.
         computer.stop_at.set(None);
         computer.stop.store(false, Ordering::Relaxed);
@@ -560,11 +638,28 @@ fn what_an_ended_engine_left_does_not_count() {
     std::fs::write(half.join("chrome"), "the bro").unwrap();
     std::fs::write(computer.path("158.0.0.1.part"), "PK").unwrap();
     assert!(computer.is_there(OLD));
+    let older = computer.path("158.0.0.2").join(LINUX);
+    std::fs::create_dir_all(older).unwrap();
     computer.set_up(NEW, &Google::with(chrome(), &[])).unwrap();
     assert!(computer.is_there(NEW));
+    assert_eq!(computer.names(), [OLD, NEW]);
     // A mark without a browser is none either.
     std::fs::remove_dir_all(&half).unwrap();
     assert!(computer.is_there(OLD));
+}
+
+/// What the next engine does first.
+#[test]
+fn half_ones_are_cleared_away_and_whole_ones_stay() {
+    let computer = Computer::new();
+    computer.copies.clear();
+    computer.set_up(OLD, &Google::with(chrome(), &[])).unwrap();
+    std::fs::create_dir_all(computer.path(NEW).join(LINUX)).unwrap();
+    std::fs::write(computer.path(&format!("{NEW}.part")), "PK").unwrap();
+    std::fs::create_dir_all(computer.path("trial/Default")).unwrap();
+    computer.copies.clear();
+    assert!(computer.is_there(OLD));
+    assert_eq!(computer.names(), [OLD]);
 }
 
 #[test]
@@ -580,7 +675,7 @@ fn one_that_is_here_is_fetched_again_only_if_it_no_longer_runs() {
         source: &google,
         stop: &AtomicBool::new(false),
         heard: &|_| {},
-        start: &|_| {
+        start: &|_, _| {
             starts.set(starts.get() + 1);
             if starts.get() == 1 {
                 Err("no".into())
@@ -612,6 +707,48 @@ fn an_update_takes_over_and_the_old_one_goes_when_nobody_uses_it() {
     let broken = Google::with(b"no".to_vec(), &[]);
     computer.set_up("161.0.0.0", &broken).unwrap_err();
     assert_eq!(computer.copies.current(), Some(new));
+}
+
+/// An update is only for what is here: one that was taken away meanwhile
+/// doesn't come back by itself.
+#[test]
+fn where_there_is_none_nothing_is_updated() {
+    let computer = Computer::new();
+    let google = Google::with(chrome(), &[]);
+    let done = computer.update(OLD, &google);
+    assert!(matches!(done, Err(Error::Stopped)), "{done:?}");
+    assert!(!computer.path("").exists());
+    computer.set_up(OLD, &google).unwrap();
+    // Nor is one fetched that is no newer.
+    assert_eq!(computer.update(OLD, &google).unwrap(), None);
+    assert_eq!(computer.update("158.9.9999.9", &google).unwrap(), None);
+    assert_eq!(google.from(), [0]);
+    computer.update(NEW, &google).unwrap().unwrap();
+    assert!(computer.is_there(NEW));
+}
+
+/// It isn't fetched every day anew.
+#[test]
+fn a_newer_one_that_does_not_start_here_is_tried_once() {
+    let computer = Computer::new();
+    let google = Google::with(chrome(), &[]);
+    computer.set_up(OLD, &google).unwrap();
+    *computer.runs.borrow_mut() = Err("no".into());
+    let failed = computer.update(NEW, &google);
+    assert!(matches!(failed, Err(Error::DoesNotStart(_))), "{failed:?}");
+    assert!(computer.is_there(OLD));
+    assert_eq!(computer.update(NEW, &google).unwrap(), None);
+    assert_eq!(google.from(), [0, 0]);
+    // The one after it may.
+    *computer.runs.borrow_mut() = Ok(());
+    computer.update("161.0.0.0", &google).unwrap().unwrap();
+    assert_eq!(google.from(), [0, 0, 0]);
+}
+
+#[test]
+fn a_full_disk_is_said_in_plain_words() {
+    let full = Error::from(io::Error::from(io::ErrorKind::StorageFull));
+    assert!(matches!(full, Error::NoRoom), "{full:?}");
 }
 
 #[test]

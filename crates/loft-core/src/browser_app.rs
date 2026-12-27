@@ -13,7 +13,7 @@ use crate::{Core, CoreResult, lock};
 use aere_chrome::{Copies, Error, Job, Platform, Refusal, Source, Step};
 use loft_protocol::{
     BrowserApp, BrowserAppAction, BrowserCopy, BrowserSetup, DecisionKind, ErrorBody, ErrorCode,
-    Request, RequestId, Response, ThreadId,
+    RequestId, RequestStatus, Response, RuntimeRequest, SETS_UP_BROWSER, ThreadId,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -22,19 +22,28 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::watch;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, watch};
 
-/// An update that couldn't be fetched is tried again no sooner than this.
-const UPDATE_AGAIN: Duration = Duration::from_secs(60 * 60);
+/// An update that couldn't be fetched is tried again no sooner than this, in
+/// seconds.
+const UPDATE_AGAIN: u64 = 60 * 60;
 /// Where the person gets Chrome, where a downloaded one won't run.
 const INSTALL: &str = "google.com/chrome";
-/// What a card's `detail` says when a yes sets up a browser.
-const SETS_UP: &str = "sets_up";
 
-/// Starts a program once: why it doesn't run.
-pub type Trial =
-    Arc<dyn Fn(PathBuf) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+/// Starts a program once, with a folder for what it writes, and says why it
+/// doesn't run.
+pub type Trial = Arc<dyn Fn(PathBuf, PathBuf) -> Tried + Send + Sync>;
+pub type Tried = Pin<Box<dyn Future<Output = Result<(), Unfit>> + Send>>;
+
+/// Why a Chrome that was downloaded doesn't run. In words for the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unfit {
+    pub reason: String,
+    /// It is this computer: no other download would do better, an installed
+    /// Chrome does.
+    pub here: bool,
+}
 
 /// What setting up a browser needs of this computer.
 #[derive(Clone)]
@@ -46,6 +55,8 @@ pub struct BrowserParts {
     /// Why a downloaded Chrome won't do here.
     pub refused: Option<Refusal>,
     pub trial: Trial,
+    /// Seconds since 1970.
+    pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl Default for BrowserParts {
@@ -55,7 +66,10 @@ impl Default for BrowserParts {
             source: None,
             platform: Platform::here(),
             refused: aere_chrome::refused(Path::new("/proc")),
-            trial: Arc::new(|program| Box::pin(async move { pages::try_browser(&program).await })),
+            trial: Arc::new(|program, writes_to| {
+                Box::pin(async move { pages::try_browser(&program, &writes_to).await })
+            }),
+            clock: Arc::new(unix_now),
         }
     }
 }
@@ -64,19 +78,50 @@ impl Default for BrowserParts {
 pub(crate) struct Setup {
     copies: Option<Arc<Copies>>,
     source: Option<Arc<dyn Source>>,
-    refused: Option<Refusal>,
+    /// Why none can be set up here, also as it was found out by trying.
+    refused: Mutex<Option<String>>,
     trial: Trial,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) run: Mutex<Option<Run>>,
+    /// How many threads are at it: one that was stopped ends a moment later.
+    at_work: watch::Sender<usize>,
+    /// While the browser is taken away none is set up. Changed with `run`
+    /// held.
+    closed: AtomicBool,
     stands: watch::Sender<BrowserSetup>,
     offers: Mutex<HashMap<ThreadId, Offer>>,
     /// When the last look for a newer version failed.
-    update_failed: Mutex<Option<Instant>>,
+    update_failed: Mutex<Option<u64>>,
 }
 
 pub(crate) struct Run {
-    stop: Arc<AtomicBool>,
+    stop: Arc<Stop>,
     /// Asked for by the person, who sees how far it is. An update isn't.
     seen: bool,
+}
+
+#[derive(Default)]
+struct Stop {
+    now: AtomicBool,
+    /// Tells the trial, which looks at nothing else.
+    told: Notify,
+}
+
+impl Stop {
+    fn stop(&self) {
+        self.now.store(true, Ordering::Relaxed);
+        self.told.notify_one();
+    }
+}
+
+/// While it lives no browser is set up.
+struct Closed<'a>(&'a Setup);
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        let _run = lock(&self.0.run);
+        self.0.closed.store(false, Ordering::Relaxed);
+    }
 }
 
 /// What became of asking a thread's person.
@@ -105,9 +150,12 @@ impl Setup {
         Self {
             copies,
             source: parts.source.clone(),
-            refused: parts.refused,
+            refused: Mutex::new(parts.refused.map(|refusal| refusal.to_string())),
             trial: parts.trial.clone(),
+            clock: parts.clock.clone(),
             run: Mutex::default(),
+            at_work: watch::channel(0).0,
+            closed: AtomicBool::new(false),
             stands: watch::channel(BrowserSetup::Idle).0,
             offers: Mutex::default(),
             update_failed: Mutex::default(),
@@ -119,9 +167,9 @@ impl Setup {
     }
 
     /// Why none can be set up here.
-    fn impossible(&self) -> Option<String> {
-        if let Some(refusal) = self.refused {
-            return Some(refusal.to_string());
+    pub(crate) fn impossible(&self) -> Option<String> {
+        if let Some(why) = &*lock(&self.refused) {
+            return Some(why.clone());
         }
         (self.source.is_none() || self.copies.is_none())
             .then(|| "No browser can be downloaded here.".to_owned())
@@ -132,15 +180,18 @@ impl Setup {
         let (Some(copies), Some(source)) = (self.copies.clone(), self.source.clone()) else {
             return;
         };
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Stop::default());
         {
             let mut run = lock(&self.run);
+            if self.closed.load(Ordering::Relaxed) {
+                return;
+            }
             if let Some(on) = &*run {
                 if on.seen || !seen {
                     return;
                 }
                 // The person comes before an update.
-                on.stop.store(true, Ordering::Relaxed);
+                on.stop.stop();
             }
             *run = Some(Run {
                 stop: stop.clone(),
@@ -150,6 +201,7 @@ impl Setup {
                 self.stands
                     .send_replace(BrowserSetup::Downloading { done: 0, total: 0 });
             }
+            self.at_work.send_modify(|threads| *threads += 1);
         }
         let setup = self.clone();
         let runtime = tokio::runtime::Handle::current();
@@ -172,18 +224,14 @@ impl Setup {
         &self,
         copies: &Copies,
         source: &dyn Source,
-        stop: &Arc<AtomicBool>,
+        stop: &Arc<Stop>,
         seen: bool,
         runtime: &tokio::runtime::Handle,
     ) -> Result<(), Error> {
         let newest = aere_chrome::newest(source)?;
-        if !seen && copies.current().is_some_and(|c| c.version >= newest) {
-            copies.looked(unix_now());
-            return Ok(());
-        }
         let job = Job {
             source,
-            stop,
+            stop: &stop.now,
             heard: &|step| {
                 self.say(
                     stop,
@@ -196,36 +244,58 @@ impl Setup {
                     },
                 );
             },
-            start: &|program| runtime.block_on((self.trial)(program.to_owned())),
+            start: &|program, writes_to| {
+                let tried = (self.trial)(program.to_owned(), writes_to.to_owned());
+                let unfit = runtime.block_on(async {
+                    tokio::select! {
+                        tried = tried => tried.err(),
+                        () = stop.told.notified() => None,
+                    }
+                });
+                match unfit {
+                    Some(unfit) => {
+                        if unfit.here {
+                            *lock(&self.refused) = Some(unfit.reason.clone());
+                        }
+                        Err(unfit.reason)
+                    }
+                    None => Ok(()),
+                }
+            },
         };
-        let done = copies.set_up(newest, &job);
-        match &done {
-            // Tomorrow again: every try is the whole download.
-            Ok(_) | Err(Error::Damaged(_) | Error::DoesNotStart(_)) => copies.looked(unix_now()),
-            Err(_) => {}
+        let done = if seen {
+            copies.set_up(newest, &job).map(Some)
+        } else {
+            copies.update(newest, &job)
+        };
+        // Else tomorrow again: every try may be the whole download.
+        if !matches!(done, Err(Error::Stopped | Error::Unreachable(_))) {
+            copies.looked((self.clock)());
         }
-        let copy = done?;
-        tracing::info!(version = %copy.version, "a browser was set up");
+        if let Some(copy) = done? {
+            tracing::info!(version = %copy.version, "a browser was set up");
+        }
         Ok(())
     }
 
     /// Whether `stop` is that of the set-up that runs, seen by the person.
-    fn is_seen(run: &Option<Run>, stop: &Arc<AtomicBool>) -> bool {
+    fn is_seen(run: &Option<Run>, stop: &Arc<Stop>) -> bool {
         run.as_ref()
             .is_some_and(|on| on.seen && Arc::ptr_eq(&on.stop, stop))
     }
 
-    fn say(&self, stop: &Arc<AtomicBool>, stands: BrowserSetup) {
+    fn say(&self, stop: &Arc<Stop>, stands: BrowserSetup) {
         let run = lock(&self.run);
         if Self::is_seen(&run, stop) {
             self.stands.send_replace(stands);
         }
     }
 
-    fn ended(&self, stop: &Arc<AtomicBool>, done: Result<(), Error>) {
+    fn ended(&self, stop: &Arc<Stop>, done: Result<(), Error>) {
         if let Err(err) = &done {
             tracing::warn!(%err, "no browser was set up");
         }
+        let failed = !matches!(done, Ok(()) | Err(Error::Stopped));
         let mut run = lock(&self.run);
         if Self::is_seen(&run, stop) {
             self.stands.send_replace(match done {
@@ -234,40 +304,50 @@ impl Setup {
                     reason: err.to_string(),
                 },
             });
-        } else if done.is_err() {
-            *lock(&self.update_failed) = Some(Instant::now());
+        } else if failed {
+            *lock(&self.update_failed) = Some((self.clock)());
         }
         // Not one that began since.
         if run.as_ref().is_some_and(|on| Arc::ptr_eq(&on.stop, stop)) {
             *run = None;
         }
+        self.at_work.send_modify(|threads| *threads -= 1);
     }
 
     /// Stop what runs. The person sees it end at once, also while it waits
     /// for a server.
     pub fn cancel(&self) {
-        if let Some(run) = lock(&self.run).take() {
-            run.stop.store(true, Ordering::Relaxed);
+        let mut run = lock(&self.run);
+        self.stop(&mut run);
+    }
+
+    fn stop(&self, run: &mut Option<Run>) {
+        if let Some(run) = run.take() {
+            run.stop.stop();
         }
         self.stands.send_replace(BrowserSetup::Idle);
     }
 
-    /// Wait until the set-up the person asked for has ended.
-    async fn finish(&self) -> Result<(), String> {
-        let mut stands = self.stands.subscribe();
-        let stands = stands.wait_for(|stands| !stands.is_busy()).await;
-        match stands.as_deref() {
-            Ok(BrowserSetup::Failed { reason }) => Err(reason.clone()),
-            _ if self.copies().is_some_and(|c| c.current().is_some()) => Ok(()),
-            _ => Err("The download was stopped.".into()),
-        }
+    /// Stop what runs, and wait until nothing is at it any more.
+    async fn close(&self) -> Closed<'_> {
+        let closed = {
+            let mut run = lock(&self.run);
+            self.stop(&mut run);
+            self.closed.store(true, Ordering::Relaxed);
+            Closed(self)
+        };
+        let mut at_work = self.at_work.subscribe();
+        // Its sender is ours, so this ends in no other way.
+        let _ = at_work.wait_for(|threads| *threads == 0).await;
+        closed
     }
 
     /// Whether to look for a newer version now.
     fn update_due(&self) -> bool {
+        let now = (self.clock)();
         let failed = *lock(&self.update_failed);
-        !failed.is_some_and(|at| at.elapsed() < UPDATE_AGAIN)
-            && self.copies().is_some_and(|c| c.look_due(unix_now()))
+        !failed.is_some_and(|at| at <= now && now - at < UPDATE_AGAIN)
+            && self.copies().is_some_and(|c| c.look_due(now))
     }
 
     pub fn turn_ended(&self, thread: &ThreadId) {
@@ -290,12 +370,13 @@ impl Core {
                 if let Some(why) = self.setup.impossible() {
                     return Err(ErrorBody::new(ErrorCode::Unsupported, why));
                 }
-                self.setup.begin(true);
+                self.begin_browser();
                 self.answer_browser_cards().await;
             }
             BrowserAppAction::Cancel => self.setup.cancel(),
             BrowserAppAction::Remove => {
-                self.setup.cancel();
+                // Before the pages are kept waiting.
+                let _closed = self.setup.close().await;
                 self.pages.remove_copy().await.map_err(|err| {
                     crate::internal(format!("The browser couldn't be deleted: {err}"))
                 })?;
@@ -327,22 +408,33 @@ impl Core {
         }
     }
 
+    /// Whether there is a browser to use, as far as is known.
+    fn has_browser(&self) -> bool {
+        let configured = self.config().browser.executable;
+        let program = self.pages.programs().current(configured.as_deref());
+        program.is_ok()
+    }
+
+    /// The person said yes. One may have been installed or set up since
+    /// they were asked.
+    pub(crate) fn begin_browser(&self) {
+        if !self.has_browser() {
+            self.setup.begin(true);
+        }
+    }
+
     /// The person said yes in the app: that answers the cards that ask.
     async fn answer_browser_cards(self: &Arc<Self>) {
         let open = self.with_store(|s| s.open_requests()).unwrap_or_default();
         for request in open.into_iter().filter(sets_up_a_browser) {
-            let answer = Request::RespondRequest {
-                thread_id: request.thread_id,
-                request_id: request.id,
-                decision: DecisionKind::AllowOnce,
-                reply: None,
-            };
-            // Answered or gone meanwhile is as good.
-            let _ = Box::pin(self.handle(answer)).await;
+            // Answered or gone meanwhile is as good. It begins nothing: the
+            // person may have stopped what they just began.
+            let (thread, yes) = (request.thread_id, DecisionKind::AllowOnce);
+            let _ = self.respond(&thread, request.id, yes, None).await;
         }
     }
 
-    /// Whether a yes to this request sets up a browser.
+    /// Whether a yes to this request, which is open, sets up a browser.
     pub(crate) fn asks_for_a_browser(
         &self,
         thread: &ThreadId,
@@ -351,7 +443,7 @@ impl Core {
         let requests = self.with_store(|s| s.requests(thread))?;
         Ok(requests
             .iter()
-            .any(|r| r.id == *request && sets_up_a_browser(r)))
+            .any(|r| r.id == *request && r.status == RequestStatus::Open && sets_up_a_browser(r)))
     }
 
     /// An agent of `thread` wants a page and there is no browser: ask the
@@ -419,7 +511,7 @@ impl Core {
             let detail = json!({
                 "decision_reason": "Downloads Google's own Chrome, about 200 MB, for agents' \
                                     pages. Your browser stays as it is.",
-                SETS_UP: "browser",
+                SETS_UP_BROWSER: true,
             });
             let options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
             let title = "set up a browser".to_owned();
@@ -430,16 +522,17 @@ impl Core {
                 Err(err) => return Some(Err(err)),
             }
         }
-        // It may have been set up, or installed, while the card was up.
-        let configured = self.config().browser.executable;
-        let there = self.pages.programs().current(configured.as_deref()).is_ok();
-        if !there {
-            self.setup.begin(true);
-        }
-        let done = if there {
-            Ok(())
-        } else {
-            self.setup.finish().await
+        // It began with the yes (`begin_browser`), and never here: it may
+        // have been stopped since.
+        let stood = {
+            let mut stands = self.setup.stands.subscribe();
+            let stands = stands.wait_for(|stands| !stands.is_busy()).await;
+            stands.map(|stands| stands.clone()).unwrap_or_default()
+        };
+        let done = match stood {
+            _ if self.has_browser() => Ok(()),
+            BrowserSetup::Failed { reason } => Err(reason),
+            _ => Err("The download was stopped.".to_owned()),
         };
         Some(done.map_err(|why| {
             ErrorBody::new(
@@ -469,6 +562,6 @@ impl Core {
     }
 }
 
-fn sets_up_a_browser(request: &loft_protocol::RuntimeRequest) -> bool {
-    request.detail.get(SETS_UP).is_some()
+fn sets_up_a_browser(request: &RuntimeRequest) -> bool {
+    request.sets_up_a_browser()
 }

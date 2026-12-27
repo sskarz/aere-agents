@@ -363,6 +363,9 @@ impl Core {
                     "Settings ▸ Browser ▸ Browser in Agentloft names a program that isn't there. \
                      Ask the user to correct it, or to clear it so an installed Chrome is used, \
                      then try again."
+                } else if self.setup.impossible().is_some() {
+                    "None can be set up here. Ask the user to install Google Chrome \
+                     (google.com/chrome), then try again."
                 } else {
                     "Open a page with browser_navigate: the user is then asked whether a \
                      browser may be set up, and the page opens once it is."
