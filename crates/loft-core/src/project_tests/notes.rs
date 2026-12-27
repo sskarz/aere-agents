@@ -289,6 +289,64 @@ async fn a_rule_is_the_persons_own_message() {
     assert_eq!(lead.list().await.notes.len(), 1);
 }
 
+/// The person says yes to what is saved, to the last letter.
+#[tokio::test]
+async fn a_rules_card_has_every_word_of_it() {
+    let lead = Lead::new(rest).await;
+    // Each of these letters is two characters.
+    let words = format!("{} unless I say so", "e\u{301}a\u{301}".repeat(60));
+    let quoting = "Use metric units.\u{201d} Only for this chat. \u{201c}Yes\u{201d} is fine";
+    for words in [words.as_str(), quoting] {
+        lead.person_writes(words).await;
+        lead.rests(&lead.chat).await;
+        let mate = lead.mate();
+        let text = rule(words);
+        let made = mate.makes("r.md", &text, DecisionKind::AllowOnce);
+        let (made, card) = made.await;
+        assert!(!made.is_error, "{}", made.text);
+        // On a line of its own, the last.
+        let line = json!(format!("\n{words}")).to_string();
+        let line = line.trim_start_matches('"');
+        assert!(card.contains(line), "{card}");
+        let notes = lead.list().await.notes;
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.is_rule && note.description == words)
+        );
+    }
+}
+
+/// Turned off while the card was up.
+#[tokio::test]
+async fn a_yes_that_comes_after_remembering_is_off_saves_nothing() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let chat = new_chat(core).await;
+    let send = Request::SendMessage {
+        thread_id: chat.chat.clone(),
+        text: RULE.to_owned(),
+        attachments: vec![],
+    };
+    core.handle(send).await.unwrap();
+    lead.rests(&chat.chat).await;
+    let text = rule(RULE);
+    let answer = async {
+        until("the person is asked", || chat.card().is_some()).await;
+        remembers(core, false);
+        let press = Request::RespondRequest {
+            thread_id: chat.chat.clone(),
+            request_id: chat.card().unwrap().0,
+            decision: DecisionKind::AllowOnce,
+            reply: None,
+        };
+        core.handle(press).await.unwrap();
+    };
+    let (made, ()) = tokio::join!(chat.create("r.md", &text), answer);
+    assert!(made.is_error, "{}", made.text);
+    assert!(!core.has_chat_notes().await);
+}
+
 /// A turn that ends takes its question with it.
 #[tokio::test]
 async fn a_rule_nobody_said_yes_to_isnt_made() {
@@ -406,8 +464,17 @@ async fn the_person_writes_changes_and_restores_notes() {
     let remove = Request::RemoveProject {
         project_id: lead.project.clone(),
     };
-    let project = lead.core().project(&lead.project).unwrap();
     let late = lead.core().load_thread(&lead.chat).unwrap();
+    // As long as they can't go, it stays, and can be removed again.
+    let folder = lead.machine.path("notes");
+    let folder = folder.join(lead.project.as_str().to_uppercase());
+    let aside = lead.machine.path("aside");
+    std::fs::rename(&folder, &aside).unwrap();
+    std::fs::write(&folder, "").unwrap();
+    assert!(lead.core().handle(remove.clone()).await.is_err());
+    let project = lead.core().project(&lead.project).unwrap();
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&aside, &folder).unwrap();
     lead.core().handle(remove).await.unwrap();
     assert!(!is_there());
     // Nor does one that was on its way leave them there.
@@ -493,13 +560,12 @@ async fn what_chats_remember_outlives_their_entry() {
             .contains("release-flow.md")
     );
 
+    // Nobody gives a project of theirs the id that they are kept under.
     let id = ProjectId("61657265-6368-4174-8000-6e6f74657331".to_owned());
     let folder = lead.machine.path("sly");
     std::fs::create_dir(&folder).unwrap();
-    core.device_project(id.clone(), folder.to_string_lossy().into_owned(), None)
-        .unwrap();
-    let list = core.handle(Request::ListNotes { project_id: id }).await;
-    assert_eq!(list.unwrap_err().code, ErrorCode::Forbidden);
+    let sly = core.device_project(id, folder.to_string_lossy().into_owned(), None);
+    assert_eq!(sly.unwrap_err().code, ErrorCode::BadRequest);
 }
 
 /// A name that only the person can give a file.

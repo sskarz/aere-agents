@@ -416,8 +416,11 @@ impl Folder {
             file::remember(&all);
         }
         let mut kept = versions_in(&folder)?;
-        // Of a save that failed after this. Again and again, it would push the older ones out.
+        let label = by.map_or(OUTSIDE, |by| by.label.as_str());
+        // Of a save that failed after this. Again and again, it would push the older ones out. The person's own is kept as
+        // theirs, though an agent wrote the same before.
         if let Some(newest) = kept.first()
+            && (is_persons(&newest.by) || !is_persons(label))
             && let Some(newest) = file::read(&folder.join(&newest.id), MAX_FILE_BYTES)?
             && newest.bytes == text.as_bytes()
         {
@@ -425,7 +428,6 @@ impl Folder {
         }
         let at = after(kept.iter().map(|version| version.at), now);
         let mut who = String::new();
-        let label = by.map_or(OUTSIDE, |by| by.label.as_str());
         for c in label.chars().take(60) {
             // A file's name holds 255 bytes on most systems.
             if who.len() + c.len_utf8() > 200 {

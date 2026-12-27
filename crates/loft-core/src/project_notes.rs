@@ -9,7 +9,6 @@
 //! said yes to it on a card: the message may have meant less than it says
 //! alone, or not have been typed by them.
 
-use crate::agent_limits::one_line;
 use crate::project_tools::{Done, agent, nonce};
 use crate::thread::CARRY_ON;
 use crate::worktrees::blocking;
@@ -27,8 +26,9 @@ use std::time::SystemTime;
 use uuid::Uuid;
 
 /// The chats outside projects have one memory. It stays when their project's
-/// entry is made anew, so it isn't named after that.
-const CHATS: Uuid = Uuid::from_u128(0x6165_7265_6368_4174_8000_6e6f_7465_7331);
+/// entry is made anew, so it isn't named after that. Whoever adds a project
+/// from another machine picks its id, and can't pick this (`check_id`).
+pub(crate) const CHATS: Uuid = Uuid::from_u128(0x6165_7265_6368_4174_8000_6e6f_7465_7331);
 /// A message longer than this is no rule, whatever stands around its words.
 const LONGEST_RULE: usize = 1_000;
 /// How often another name is looked for when somebody took the one that was
@@ -239,13 +239,18 @@ impl Core {
             None => Author::chat(name),
         };
         let mut said = Vec::new();
-        if let Command::Create { text, .. } = &command
+        if let Command::Create { file, text } = &command
             && aere_notes::claims_rule(text)
         {
-            match self.rule_to_make(&project.id, &notes, &author, text).await {
+            let made = self.rule_to_make(&project.id, &notes, &author, file, text);
+            match made.await {
                 Ok(Ok(None)) => {}
                 Ok(Ok(Some(words))) => {
                     self.ask_for_rule(me, owner, &words).await?;
+                    if matches!(owner, Owner::Chats) && !self.config().threads.remember_chats {
+                        let off = "The person has turned off remembering across chats meanwhile, so nothing was saved.";
+                        return Err(aere_tools::Refusal(off.to_owned()));
+                    }
                     said.push(words);
                 }
                 Ok(Err(why)) => return Ok(Called::refused(why).answer),
@@ -270,16 +275,18 @@ impl Core {
         project: &ProjectId,
         notes: &Notes,
         author: &Author,
+        file: &MemoryFile,
         text: &str,
     ) -> CoreResult<Result<Option<String>, Refusal>> {
         let (core, project) = (self.clone(), project.clone());
-        let (notes, author, text) = (notes.clone(), author.clone(), text.to_owned());
+        let (notes, author) = (notes.clone(), author.clone());
+        let (file, text) = (file.clone(), text.to_owned());
         blocking(move || {
             let said = core.with_store(|s| s.persons_words(&project, LONGEST_RULE));
             let mut said = said.map_err(|err| anyhow::anyhow!(err.message))?;
             // In a chat outside projects nothing says that Aere wrote it.
             said.retain(|text| text != CARRY_ON);
-            Ok(notes.rule_to_make(&text, &author, &said, SystemTime::now()))
+            Ok(notes.rule_to_make(file.as_str(), &text, &author, &said, SystemTime::now()))
         })
         .await
     }
@@ -295,11 +302,12 @@ impl Core {
             Owner::Project => "Make this a rule for every agent in this project",
             Owner::Chats => "Make this a rule for all your chats outside projects",
         };
-        let words = one_line(words, aere_notes::MAX_DESCRIPTION_CHARACTERS);
+        // Whole, as they are saved. They are one line, and nothing of ours comes
+        // after them, so they can't pass for ours either.
         let asked = self.ask_agent_for(
             &me.id,
             title.to_owned(),
-            format!("\u{201c}{words}\u{201d}"),
+            format!("It would say exactly this:\n{words}"),
             None,
             vec![DecisionKind::AllowOnce, DecisionKind::Deny],
             |_| (),
@@ -485,15 +493,7 @@ fn isnt_there() -> ErrorBody {
 
 /// Whose folder a project's notes are in.
 fn owner_of(project: &Project) -> CoreResult<Uuid> {
-    let owner = Uuid::parse_str(project.id.as_str()).map_err(internal)?;
-    if owner == CHATS {
-        // Whoever adds a project from another machine picks its id.
-        return Err(ErrorBody::new(
-            ErrorCode::Forbidden,
-            "these are the notes of the chats outside projects",
-        ));
-    }
-    Ok(owner)
+    Uuid::parse_str(project.id.as_str()).map_err(internal)
 }
 
 fn version(one: aere_notes::Version) -> NoteVersion {

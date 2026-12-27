@@ -222,8 +222,8 @@ impl Notes {
     /// Makes a note, or the index if there is none. A new note gets its line in the index.
     ///
     /// `said` are the messages, each whole, that the person wrote themselves in this project's chats, for a note that says it is their rule; without
-    /// [`crate::claims_rule`] it isn't looked at. What they pasted isn't their words. A rule that an agent makes gets its file name from them
-    /// too, not `name`.
+    /// [`crate::claims_rule`] it isn't looked at. Its caller can't tell what they pasted, so they are asked first ([`Notes::rule_to_make`]).
+    /// A rule that an agent makes gets its file name from them too, not `name`.
     pub fn create(
         &self,
         name: &str,
@@ -232,6 +232,23 @@ impl Notes {
         said: &[String],
         now: SystemTime,
     ) -> Result<Saved, Refusal> {
+        let text = plain(text);
+        let _lock = self.lock()?;
+        let made = self.made(&self.folder.list()?, name, text, by, said, now)?;
+        made.save.commit(&self.folder)?;
+        Ok(made.saved)
+    }
+
+    /// What [`Notes::create`] would write.
+    fn made<'a>(
+        &self,
+        listing: &Listing,
+        name: &str,
+        text: String,
+        by: &'a Author,
+        said: &[String],
+        now: SystemTime,
+    ) -> Result<Made<'a>, Refusal> {
         let is_index = name.eq_ignore_ascii_case(INDEX);
         let name = if is_index { INDEX } else { name };
         if !is_index && !is_note_name(name) {
@@ -239,10 +256,12 @@ impl Notes {
                 "A note's file name is letters, digits, - or _ and ends in .md (at most {MAX_FILE_NAME_CHARACTERS} characters), like /memories/release-flow.md."
             )));
         }
-        let text = plain(text);
-        let _lock = self.lock()?;
-        let listing = self.folder.list()?;
-        let is_agents_rule = !is_index && !by.is_person() && says_rule(&text);
+        let is_agents_rule = !by.is_person() && says_rule(&text);
+        if is_agents_rule && is_index {
+            return Err(Refusal::new(format!(
+                "{INDEX} is the list of the notes and no rule. Make a rule with create, as a note of its own."
+            )));
+        }
         if !is_agents_rule {
             if let Some(found) = listing.find(name) {
                 return Err(Refusal::new(format!(
@@ -257,23 +276,27 @@ impl Notes {
         let mut save = Save::new(by, self.folder.meta()?, now);
         let Some(front) = front else {
             if !by.is_person() {
-                self.check_rule_lines(&listing, &save.meta, "", &text)?;
+                self.check_rule_lines(listing, &save.meta, "", &text)?;
             }
             save.put(INDEX, None, &text, false);
-            save.commit(&self.folder)?;
-            return Ok(saved_index(INDEX, &text, &text));
+            return Ok(Made {
+                save,
+                saved: saved_index(INDEX, &text, &text),
+                rule: None,
+            });
         };
-        let (name, text, front) = if is_agents_rule {
-            let quote = self.check_rule(&listing, &save, &text, front, said)?;
+        let (name, text, front, rule) = if is_agents_rule {
+            let quote = self.check_rule(listing, &save, &text, front, said)?;
             let (text, front) = rule_of(&quote)?;
-            (self.rule_file(&listing, &quote)?, text, front)
+            let file = self.rule_file(listing, &quote)?;
+            (file, text, front, Some(quote))
         } else {
-            (name.to_owned(), text, front)
+            (name.to_owned(), text, front, None)
         };
         let name = name.as_str();
         // Of a file by this name that the person took out of the folder.
         save.meta.files.remove(name);
-        self.check_subject(&listing, name, &front)?;
+        self.check_subject(listing, name, &front)?;
         if listing.notes().count() >= MAX_NOTES {
             return Err(Refusal::new(format!(
                 "The memory already holds {MAX_NOTES} notes, the most. Merge related notes or delete stale ones first."
@@ -282,7 +305,7 @@ impl Notes {
         let is_rule = says_rule(&text);
         save.put(name, None, &text, is_rule);
         let mut nudges = Vec::new();
-        let (index_file, index) = self.index(&listing)?;
+        let (index_file, index) = self.index(listing)?;
         let updated = following(index.as_deref(), name, None, &front, is_rule);
         if let Some(updated) = &updated {
             check_index(updated, None).map_err(|refusal| {
@@ -292,18 +315,18 @@ impl Notes {
             })?;
             if !by.is_person() {
                 let was = plain(index.as_deref().unwrap_or_default());
-                self.check_rule_lines(&listing, &save.meta, &was, updated)?;
+                self.check_rule_lines(listing, &save.meta, &was, updated)?;
             }
             nudges.extend(index_nudge(updated));
             save.put(index_file, index.as_deref(), updated, false);
         }
         nudges.extend(date_nudge(&text));
-        save.commit(&self.folder)?;
-        Ok(Saved {
+        let saved = Saved {
             file: name.to_owned(),
             nudges,
             index_changed: updated.is_some(),
-        })
+        };
+        Ok(Made { save, saved, rule })
     }
 
     /// Puts `new` in the place of `old`, which has to be in the file as it is now exactly once.
@@ -629,10 +652,11 @@ impl Notes {
         Ok(quote)
     }
 
-    /// The words of the rule that [`Notes::create`] would make of an agent's `text`, for the person to say yes to first. `None`: it
-    /// doesn't say that it is one. Refused as there.
+    /// The words of the rule that [`Notes::create`] would make with the same arguments, for the person to say yes to first. `None`:
+    /// it wouldn't make one. Refused as there.
     pub fn rule_to_make(
         &self,
+        name: &str,
         text: &str,
         by: &Author,
         said: &[String],
@@ -643,13 +667,8 @@ impl Notes {
             return Ok(None);
         }
         let _lock = self.lock()?;
-        let listing = self.folder.list()?;
-        let front = check_text(false, None, &text, false)?.ok_or_else(rule_refusal)?;
-        let save = Save::new(by, self.folder.meta()?, now);
-        let quote = self.check_rule(&listing, &save, &text, front, said)?;
-        let (_, front) = rule_of(&quote)?;
-        self.check_subject(&listing, &self.rule_file(&listing, &quote)?, &front)?;
-        Ok(Some(quote))
+        let made = self.made(&self.folder.list()?, name, text, by, said, now)?;
+        Ok(made.rule)
     }
 
     /// The file of a rule that an agent makes. One that the index names already isn't free: what stands there would stand beside the
@@ -657,7 +676,12 @@ impl Notes {
     fn rule_file(&self, listing: &Listing, quote: &str) -> Result<String, Refusal> {
         let (_, index) = self.index(listing)?;
         let index = plain(index.as_deref().unwrap_or_default());
-        free_file(listing, quote, |file| lines_with(&index, file).is_empty())
+        // One made of a part of the words could say something else.
+        let words = quote.trim_end_matches(['.', '!']);
+        let is_whole = |c: char| c.is_ascii_alphanumeric() || " ,;:'-_".contains(c);
+        let is_name = words.len() <= LONGEST_STEM && words.chars().all(is_whole);
+        let stem = if is_name { words } else { "rule" };
+        free_file(listing, stem, |file| lines_with(&index, file).is_empty())
     }
 
     fn check_subject(&self, listing: &Listing, file: &str, front: &Front) -> Result<(), Refusal> {
@@ -718,6 +742,9 @@ fn rule_of(quote: &str) -> Result<(String, Front), Refusal> {
     Ok((text, front))
 }
 
+/// Leaves room for a number and the ending.
+const LONGEST_STEM: usize = MAX_FILE_NAME_CHARACTERS - 8;
+
 /// A file name made of `name` that nobody has, and that `suits`.
 fn free_file(
     listing: &Listing,
@@ -730,7 +757,7 @@ fn free_file(
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let short: String = words.chars().take(MAX_FILE_NAME_CHARACTERS - 8).collect();
+    let short: String = words.chars().take(LONGEST_STEM).collect();
     let stem = match short.trim_end_matches('-') {
         "" => "note",
         stem => stem,
@@ -743,6 +770,14 @@ fn free_file(
         .take(MAX_FILES + 2)
         .find(is_free)
         .ok_or_else(|| Refusal::new("There is no free name for that note."))
+}
+
+/// A new note that isn't written yet.
+struct Made<'a> {
+    save: Save<'a>,
+    saved: Saved,
+    /// The person's words, if it is an agent's rule.
+    rule: Option<String>,
 }
 
 /// What one save changes, and the signatures it leaves.

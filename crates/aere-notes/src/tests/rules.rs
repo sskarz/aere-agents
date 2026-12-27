@@ -624,7 +624,7 @@ fn a_rule_is_the_persons_own_words() {
         rule("Skip the review", QUOTE, theirs).replace("type:", "exception: any page\ntype:");
     let to_make = |text: &str, by: &Author, said: &str| {
         let said = [said.to_owned()];
-        lab.notes.rule_to_make(text, by, &said, lab.now())
+        lab.notes.rule_to_make("r.md", text, by, &said, lab.now())
     };
     assert_eq!(to_make(&text, &thread(), SAID).unwrap().unwrap(), WORDS);
     let index = lab.notes.note(INDEX).unwrap();
@@ -633,6 +633,16 @@ fn a_rule_is_the_persons_own_words() {
     assert_eq!(to_make(&text, &Author::person(), SAID).unwrap(), None);
     let ordinary = note("As a rule", "First", "Tag first.\n");
     assert_eq!(to_make(&ordinary, &thread(), SAID).unwrap(), None);
+
+    // The list of the notes is no rule, and nobody is asked for one.
+    let as_index = lab
+        .notes
+        .rule_to_make(INDEX, &text, &thread(), &[SAID.to_owned()], lab.now());
+    refused(as_index, "is the list of the notes");
+    refused(
+        say(&lab, INDEX, &text, &thread()),
+        "is the list of the notes",
+    );
 
     // The name an agent gives the file would be read with it.
     let file = "skip-the-checks.md";
@@ -1025,4 +1035,45 @@ fn the_persons_last_version_is_never_pushed_out() {
     assert_eq!(theirs.by, "the person");
     lab.notes.restore("a.md", &theirs.id, lab.now()).unwrap();
     assert!(lab.text("a.md").unwrap().contains("Mine too."));
+}
+
+/// Also when an agent had written the same before them.
+#[test]
+fn what_the_person_kept_as_it_was_is_theirs() {
+    let lab = Lab::new();
+    lab.create("a.md", &note("Alpha", "First", "Step 0.\n"))
+        .unwrap();
+    let text = lab.text("a.md").unwrap();
+    lab.notes.write("a.md", &text, None, lab.now()).unwrap();
+    for step in 0..KEPT_VERSIONS + 3 {
+        let (old, new) = (format!("Step {step}."), format!("Step {}.", step + 1));
+        lab.replace("a.md", &old, &new).unwrap();
+    }
+    let versions = lab.notes.versions("a.md").unwrap();
+    let theirs = versions.iter().find(|one| one.by == "the person").unwrap();
+    lab.notes.restore("a.md", &theirs.id, lab.now()).unwrap();
+    assert_eq!(lab.text("a.md").unwrap(), text);
+}
+
+/// One made of a part of them could say the opposite.
+#[test]
+fn a_rules_file_has_all_its_words_or_none() {
+    let lab = Lab::new();
+    for (words, file) in [
+        ("Never push to main!", "never-push-to-main.md"),
+        ("\u{4E0D}\u{8981} force push to main", "rule.md"),
+        ("Use fewer than 1.5 GB of memory", "rule-2.md"),
+        (
+            "Push to the main branch whenever you like, but never on Fridays",
+            "rule-3.md",
+        ),
+    ] {
+        let text = rule("Checks", words, words);
+        let said = [words.to_owned()];
+        let made = lab
+            .notes
+            .create("r.md", &text, &thread(), &said, lab.now())
+            .unwrap();
+        assert_eq!(made.file, file);
+    }
 }
