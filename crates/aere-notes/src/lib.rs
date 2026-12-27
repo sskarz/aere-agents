@@ -34,7 +34,8 @@
 //!   [`Notebook::patience`].
 //! - Treat every text and name that comes back as an agent's words: fence it before another agent reads it.
 //! - Say which notes are rules from [`Note::is_rule`], beside the index: an agent can still write about a rule there without
-//!   linking to it. And show the person each rule that an agent made: their sentence may have meant less than it says alone.
+//!   linking to it. And show the person each rule that an agent made: their message may have meant less than it says alone.
+//!   Always with its description: a rule's name is cut where it is long.
 
 mod checks;
 mod file;

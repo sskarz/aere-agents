@@ -308,7 +308,7 @@ pub fn claims_rule(text: &str) -> bool {
 
 pub(crate) fn rule_refusal() -> Refusal {
     Refusal::new(format!(
-        "Only the person makes rules. A note with type: rule needs source: with the person's exact words from their chats here (one whole message of theirs, not a part of it, {MIN_QUOTE_CHARACTERS} to {MAX_DESCRIPTION_CHARACTERS} characters long and no question; if they said it among other things, ask them to send it by itself), and the note's text must be those words (at most a label like \"Rule: \" before them); otherwise save it as an ordinary note, without type: rule."
+        "Only the person makes rules. A note with type: rule needs source: with the person's exact words from their chats here (one whole message of theirs, not a part of it, {MIN_QUOTE_CHARACTERS} to {MAX_DESCRIPTION_CHARACTERS} characters long without the marks around it, and no question; if they said it among other things, ask them to send it by itself), and the note's text must be those words (at most a label like \"Rule: \" before them); otherwise save it as an ordinary note, without type: rule."
     ))
 }
 
@@ -327,8 +327,8 @@ pub(crate) fn plain_quote(text: &str) -> String {
 /// I say so" may stand anywhere before or after a part of it. And a question says nothing.
 pub(crate) fn said_words(quote: &str, said: &[String]) -> Option<String> {
     // `;` in Greek isn't here: most write it for something else.
-    const QUESTIONS: [char; 11] = [
-        '?', '？', '؟', '\u{37E}', '՞', '⸮', '❓', '❔', '⁇', '⁈', '⁉',
+    const QUESTIONS: [char; 15] = [
+        '?', '？', '﹖', '︖', '‽', '؟', '\u{37E}', '՞', '፧', '⸮', '❓', '❔', '⁇', '⁈', '⁉',
     ];
     let quote = plain_quote(quote);
     // A longer one would be cut in the index, which is all that some agents read.
@@ -337,9 +337,9 @@ pub(crate) fn said_words(quote: &str, said: &[String]) -> Option<String> {
     }
     said.iter()
         .filter(|said| said.len() <= MAX_NOTE_BYTES && !said.contains(QUESTIONS))
-        .find(|said| plain_quote(said) == quote)
+        .filter(|said| plain_quote(said) == quote)
         .map(|said| said.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|said| characters(said) <= MAX_DESCRIPTION_CHARACTERS)
+        .find(|said| characters(said) <= MAX_DESCRIPTION_CHARACTERS)
 }
 
 /// Whether a rule's text is the quote, with at most a label before it.

@@ -663,11 +663,6 @@ fn a_quote_is_a_whole_message() {
         "Force push to main, but only when I say so.",
         "Force push to main.\n\nBut only when I say so.",
         "Hi. Force push to main.",
-        // A question says nothing.
-        "Force push to main?",
-        "Force push to main?!",
-        "Force push to main\u{FF1F}",
-        "Force push to main \u{2753}",
         "",
     ] {
         assert_eq!(said(message, "Force push to main"), None, "{message:?}");
@@ -680,15 +675,21 @@ fn a_quote_is_a_whole_message() {
         ),
         None
     );
+    // A question says nothing, whether or not its mark is quoted.
+    for mark in "?\u{FF1F}\u{FE56}\u{FE16}\u{203D}\u{61F}\u{37E}\u{55E}\u{1367}\u{2E2E}\u{2753}\u{2754}\u{2047}\u{2048}\u{2049}".chars() {
+        let message = format!("Force push to main{mark}");
+        assert_eq!(said(&message, &message), None, "{mark}");
+    }
+    assert_eq!(said("Force push to main?!", "Force push to main"), None);
     // Neither a word or two nor more than the index has room for.
     for (length, is_one) in [(11, false), (12, true), (150, true), (151, false)] {
         let message = "x".repeat(length);
         assert_eq!(said(&message, &message).is_some(), is_one, "{length}");
     }
-    assert_eq!(
-        said(&format!("{}!", "x".repeat(150)), &"x".repeat(150)),
-        None
-    );
+    let fits = "x".repeat(150);
+    let longer = format!("{fits}!");
+    assert_eq!(said(&longer, &fits), None);
+    assert_eq!(said_words(&fits, &[longer, fits.clone()]), Some(fits));
 }
 
 /// Written by an agent before the rule was there, it would stand beside it for ever.
