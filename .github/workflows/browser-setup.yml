@@ -45,6 +45,7 @@ jobs:
           }
           build refuses
           sed -i '' 's/for name in \["microphone", "camera"\]/for name in [""; 0]/' crates/loft-core/src/pages/mod.rs
+          sed -i '' '/"--disable-audio-input".into(),/d' crates/loft-core/src/pages/chrome.rs
           git diff --stat
           build lets
           git checkout crates
@@ -70,7 +71,7 @@ jobs:
           look() {
             echo "==== $1: $2"
             from=$(date "+%Y-%m-%d %H:%M:%S")
-            open -n -W --stdout "$1.txt" --stderr "$1.txt" "$1.app" --args --ignored --nocapture --exact "$2" &
+            open -n -W ${3:+--env "AERE_INSTALLED=$3"} --stdout "$1.txt" --stderr "$1.txt" "$1.app" --args --ignored --nocapture --exact "$2" &
             for i in $(seq 45); do sleep 1; grep -q "test result" "$1.txt" 2>/dev/null && break; done
             sleep 3
             screencapture -x "$1.png" || true
@@ -82,12 +83,17 @@ jobs:
             [ -z "$ids" ] || { grep -wF "$ids" "$1.log" | grep -E "ATTRIBUTION|AUTHREQ_RESULT|refus|Refus" | cut -c1-700 | head -30; } || true
             sips -Z 1000 -s format jpeg -s formatOptions 45 "$1.png" --out "$1.jpg" > /dev/null || true
             echo "-- picture $1"; base64 -b 200 < "$1.jpg" | sed 's/^/PIC /' || true; echo "-- end"
-            pkill -f "$1.app" || true; pkill -f "Google Chrome" || true; sleep 2
+            grep -c "AUTHREQ_PROMPTING" "$1.log" > "$1.asked" || true
+            pkill -f "$1.app" || true; sudo killall tccd UserNotificationCenter || true; pkill -f "Google Chrome" || true; sleep 2
           }
-          app AerePlain refuses; app AereRefuses refuses; app AereLets lets
-          look AerePlain live_a_computer_whose_browser_does_not_start
+          app AereInstalled refuses; app AereRefuses refuses; app AereLets lets
           look AereRefuses live_a_page_gets_no_microphone_or_camera
+          look AereInstalled live_a_page_gets_no_microphone_or_camera "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
           look AereLets live_a_page_gets_no_microphone_or_camera
+          head *.asked
+          [ "$(cat AereRefuses.asked AereInstalled.asked | tr -d '\n')" = 00 ]
+          grep -q "test result: ok" AereRefuses.txt
+          grep -q "test result: ok" AereInstalled.txt
       - name: The tests without a network, many times
         run: |
           for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done

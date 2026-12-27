@@ -153,6 +153,10 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
         // "restore pages?" after it was stopped, no notice bars.
         "--hide-crash-restore-bubble".into(),
         "--disable-infobars".into(),
+        // To Chrome this computer has no microphone. It looks at the device
+        // as soon as a page asks for one, refused or not, and macOS then
+        // asks the person in the app's name.
+        "--disable-audio-input".into(),
         "--disable-prompt-on-repost".into(),
         // Going back loads the page again: one kept in memory would show
         // without a request that can be held (`holds.rs`).
