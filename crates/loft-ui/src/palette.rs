@@ -636,13 +636,13 @@ fn build(
             "New thread",
             IconName::SquarePen,
             Some(Box::new(NewThread)),
-            |v, _, cx| v.new_thread(None, cx),
+            |v, _, cx| v.new_thread(None, None, cx),
         ),
         entry(
             "New chat (no project)",
             IconName::MessageSquarePlus,
             Some(Box::new(NewChat)),
-            |v, _, cx| v.store.update(cx, |s, cx| s.new_chat(cx)),
+            |v, _, cx| v.store.update(cx, |s, cx| s.new_chat(None, cx)),
         ),
         entry(
             "New pane",
@@ -762,7 +762,7 @@ fn build(
                 format!("New thread in {}", p.name),
                 IconName::FolderOpen,
                 None,
-                move |v, _, cx| v.new_thread(Some(id.clone()), cx),
+                move |v, _, cx| v.new_thread(Some(id.clone()), None, cx),
             );
             e.item = e.item.keywords(["project".to_owned(), p.root_path.clone()]);
             e

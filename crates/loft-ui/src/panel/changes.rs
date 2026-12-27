@@ -14,8 +14,8 @@ use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
-    Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffHoverHighlight, DiffHunkSeparator,
-    DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
+    Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffFileStatus, DiffHoverHighlight,
+    DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -110,6 +110,8 @@ struct DiffHunk {
     path: String,
     anchor_side: DiffSide,
     anchor_line: usize,
+    /// Which lines it is about: "Line 7", "Lines 21–22".
+    lines: String,
     patch: String,
 }
 
@@ -213,6 +215,7 @@ impl ChangesView {
                     this.file_hashes = hashes;
                     this.hunks = parse_hunks(&diff.patch);
                     this.confirm_discard_hunk = None;
+                    this.confirm_discard = None;
                     // Asked again after every turn, and most turns leave the
                     // diff as it was: the one showing stays then, with where
                     // it is scrolled to and what is folded in it.
@@ -842,8 +845,9 @@ impl Render for ChangesView {
                     let range = range.clone();
                     let _ = view_add.update(cx, |this, cx| this.open_draft(range, window, cx));
                 })
-                .render_annotation(move |ann, _window, cx| {
+                .render_annotation(move |ann, window, cx| {
                     let p = Palette::of(cx);
+                    let touch = window.last_input_was_touch();
                     let id_str = ann.id().to_string();
                     if id_str == "diff-draft-comment"
                         && let Some((range, input)) = &draft_info
@@ -1000,7 +1004,7 @@ impl Render for ChangesView {
                         // Room between two hunks; its buttons come with the
                         // pointer.
                         let quiet = |d: gpui_kit::Stateful<gpui_kit::Div>| {
-                            d.when(!confirming, |d| {
+                            d.when(!confirming && !touch, |d| {
                                 d.invisible().group_hover("hunk", |d| d.visible())
                             })
                         };
@@ -1012,6 +1016,14 @@ impl Render for ChangesView {
                             .gap_2()
                             .items_center()
                             .justify_end()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("hunk-lines-{hunk_id}")))
+                                    .text_xs()
+                                    .text_color(p.muted_foreground)
+                                    .child(hunk.lines.clone())
+                                    .map(quiet),
+                            )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("stage-hunk-{hunk_id}")))
@@ -1051,7 +1063,12 @@ impl Render for ChangesView {
                                     .child(if confirming { "Discard?" } else { "Discard" })
                                     .map(quiet)
                                     .claims_press()
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |e, _, cx| {
+                                        // The second half of a double click
+                                        // is no answer.
+                                        if e.click_count() > 1 {
+                                            return;
+                                        }
                                         let _ = view_discard.update(cx, |this, cx| {
                                             if this.confirm_discard_hunk == Some(hunk_id) {
                                                 this.apply_hunk(
@@ -1071,7 +1088,7 @@ impl Render for ChangesView {
                     }
                     div().into_any_element()
                 })
-                .render_header(move |file, _window, cx| {
+                .render_header(move |file, window, cx| {
                     let p = Palette::of(cx);
                     let path = file.path().to_string();
                     let viewed = viewed_snapshot.contains_key(&path);
@@ -1098,6 +1115,16 @@ impl Render for ChangesView {
                                     p.foreground
                                 })
                                 .child(name),
+                        )
+                        .children(
+                            match file.status() {
+                                DiffFileStatus::Added => Some("new"),
+                                DiffFileStatus::Deleted => Some("deleted"),
+                                DiffFileStatus::Copied => Some("copied"),
+                                DiffFileStatus::Conflicted => Some("conflict"),
+                                _ => None,
+                            }
+                            .map(|word| div().text_color(p.muted_foreground).child(word)),
                         )
                         .when(file.additions() > 0, |d| {
                             d.child(
@@ -1138,8 +1165,9 @@ impl Render for ChangesView {
                         })
                         .child(
                             div()
-                                .invisible()
-                                .group_hover("file", |d| d.visible())
+                                .when(!window.last_input_was_touch(), |d| {
+                                    d.invisible().group_hover("file", |d| d.visible())
+                                })
                                 .child(file_menu(path, is_working_tree, viewed, view_hdr.clone())),
                         )
                 });
@@ -1647,12 +1675,23 @@ fn parse_hunks(patch: &str) -> Vec<DiffHunk> {
                 path: path.clone(),
                 anchor_side,
                 anchor_line,
+                lines: match (new_count, old_count) {
+                    (0, _) => line_words(old_start, old_count),
+                    _ => line_words(new_start, new_count),
+                },
                 patch: single,
             });
             next_id += 1;
         }
     }
     out
+}
+
+fn line_words(start: usize, count: usize) -> String {
+    match count {
+        0 | 1 => format!("Line {start}"),
+        n => format!("Lines {start}–{}", start + n - 1),
+    }
 }
 
 /// Parse `@@ -old_start[,old_count] +new_start[,new_count] @@...`.
@@ -1831,6 +1870,9 @@ mod tests {
         assert!(hunks[0].patch.contains("+fn b() {}"));
         assert!(!hunks[0].patch.contains("let x = 2;"));
 
+        assert_eq!(hunks[0].lines, "Lines 1–3");
+        assert_eq!(hunks[1].lines, "Lines 21–22");
+        assert_eq!(line_words(7, 1), "Line 7");
         assert_eq!(hunks[1].anchor_line, 22);
         assert!(hunks[1].patch.contains("+++ b/src/lib.rs"));
         assert!(hunks[1].patch.contains("+let x = 2;"));

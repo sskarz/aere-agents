@@ -1278,21 +1278,24 @@ impl WorkbenchPanel {
         cx: &mut Context<Self>,
     ) {
         use loft_browser::menu::{self, Entry};
-        let count = self.threads.get(thread_id).map_or(0, |p| p.tabs.len());
+        let kinds: Vec<Tab> = (self.threads.get(thread_id)).map_or(Vec::new(), |p| kinds(&p.tabs));
+        let (count, right) = (kinds.len(), right_of(&kinds, ix));
         let panel = cx.weak_entity();
-        let item = |label: &str, icon: IconName, pred: fn(usize, usize) -> bool| {
+        let item = |label: &str, icon: IconName, close: Vec<usize>| {
             let (panel, id) = (panel.clone(), thread_id.clone());
+            let none = close.is_empty();
             Entry::item(label.to_owned(), icon, move |cx| {
-                _ = panel.update(cx, |p, cx| p.close_where(&id, |i| pred(i, ix), cx));
+                _ = panel.update(cx, |p, cx| p.close_where(&id, |i| close.contains(&i), cx));
             })
+            .disabled(none)
         };
+        let others = (0..count).filter(|i| *i != ix).collect();
         let mut entries = vec![
-            item("Close", IconName::X, |i, ix| i == ix),
-            item("Close Others", IconName::Minus, |i, ix| i != ix).disabled(count < 2),
-            item("Close to the Right", IconName::ArrowRight, |i, ix| i > ix)
-                .disabled(ix + 1 >= count),
+            item("Close", IconName::X, vec![ix]),
+            item("Close Others", IconName::Minus, others),
+            item("Close to the Right", IconName::ArrowRight, right),
             Entry::Separator,
-            item("Close All", IconName::Trash, |_, _| true),
+            item("Close All", IconName::Trash, (0..count).collect()),
         ];
         // A shell can move under the conversation.
         if let Some(Open::Terminal { .. }) =
@@ -1344,13 +1347,13 @@ impl WorkbenchPanel {
         menu::open_at(window, at, entries, cx);
     }
 
-    /// The + menu: open a new tab of any kind.
     /// An open tab in the strip.
     fn tab(
         &self,
         thread_id: &ThreadId,
         ix: usize,
         renaming: Option<Entity<gpui_kit::component::input::InputState>>,
+        touch: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1394,8 +1397,9 @@ impl WorkbenchPanel {
                         .flex_none()
                         .p(px(2.))
                         .rounded(px(4.))
-                        .invisible()
-                        .group_hover("panel-tab", |d| d.visible())
+                        .when(!touch, |d| {
+                            d.invisible().group_hover("panel-tab", |d| d.visible())
+                        })
                         .hover(|d| d.bg(p.hover))
                         .child(Icon::new(IconName::X).xsmall())
                         .claims_press()
@@ -1425,6 +1429,7 @@ impl WorkbenchPanel {
             .into_any_element()
     }
 
+    /// The + menu: open a new tab of any kind.
     fn add_menu(&self, thread_id: &ThreadId, window: &Window, cx: &mut Context<Self>) {
         use loft_browser::menu::{self, Entry};
         let Some(at) = self.add_anchor.get() else {
@@ -1478,6 +1483,18 @@ fn strip_order(open: &[Tab]) -> Vec<Result<usize, Tab>> {
             .map(Ok),
     );
     order
+}
+
+fn kinds(tabs: &[Open]) -> Vec<Tab> {
+    tabs.iter().map(Open::kind).collect()
+}
+
+/// The open tabs that stand right of tab `ix` in the strip.
+fn right_of(open: &[Tab], ix: usize) -> Vec<usize> {
+    (strip_order(open).into_iter().flatten())
+        .skip_while(|i| *i != ix)
+        .skip(1)
+        .collect()
 }
 
 /// One tab: words, and the red pen under those of the one shown.
@@ -1643,14 +1660,15 @@ impl Render for WorkbenchPanel {
             .items_center()
             .overflow_x_scroll()
             .track_scroll(&tab_scroll);
-        let strip = strip_order(&panel.tabs.iter().map(Open::kind).collect::<Vec<_>>());
+        let strip = strip_order(&kinds(&panel.tabs));
         let place = strip.iter().position(|at| *at == Ok(active));
+        let touch = window.last_input_was_touch();
         let faces: Vec<AnyElement> = strip
             .into_iter()
             .map(|at| match at {
                 Ok(ix) => {
                     let field = renaming.get(ix).cloned().flatten();
-                    self.tab(&thread_id, ix, field, &p, cx)
+                    self.tab(&thread_id, ix, field, touch, &p, cx)
                 }
                 Err(kind) => {
                     let id = thread_id.clone();
@@ -1831,6 +1849,16 @@ impl Render for WorkbenchPanel {
 #[cfg(test)]
 mod tests {
     use super::{host, next_terminal_key, terminal_title};
+
+    #[test]
+    fn what_stands_right_of_a_tab_goes_by_the_strip() {
+        use super::{Tab, right_of};
+        let open = [Tab::Terminal, Tab::Changes, Tab::Browser];
+        assert_eq!(right_of(&open, 0), [0; 0]);
+        assert_eq!(right_of(&open, 1), [2, 0]);
+        assert_eq!(right_of(&open, 2), [0]);
+        assert_eq!(right_of(&open, 9), [0; 0]);
+    }
 
     #[test]
     fn changes_files_and_browser_are_always_there() {

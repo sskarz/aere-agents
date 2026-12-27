@@ -339,22 +339,6 @@ pub fn parse_hex(s: &str) -> Option<Hsla> {
     u32::from_str_radix(hex, 16).ok().map(|v| rgb(v).into())
 }
 
-/// "now", "5m", "3h", "2d", "4w".
-pub fn relative_time(ms: i64) -> String {
-    let now = web_time::SystemTime::now()
-        .duration_since(web_time::SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(ms);
-    let secs = ((now - ms) / 1000).max(0);
-    match secs {
-        0..=59 => "now".into(),
-        60..=3599 => format!("{}m", secs / 60),
-        3600..=86_399 => format!("{}h", secs / 3600),
-        86_400..=604_799 => format!("{}d", secs / 86_400),
-        _ => format!("{}w", secs / 604_800),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

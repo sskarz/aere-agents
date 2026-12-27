@@ -326,6 +326,38 @@ mod steer_tests {
     }
 
     #[test]
+    fn what_was_picked_goes_along_to_another_folder() {
+        use loft_protocol::PermissionMode;
+        let to = ThreadId::new();
+        assert!(Picked::default().requests(to.clone()).is_empty());
+        let mut picked = Picked {
+            model: Some(Some("small".into())),
+            mode: Some(Some(PermissionMode::ReadOnly)),
+            ..Default::default()
+        };
+        let kinds = |picked: &Picked| -> Vec<String> {
+            (picked.clone().requests(to.clone()).iter())
+                .map(|r| {
+                    serde_json::to_value(r).unwrap()["op"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(kinds(&picked), ["set_model", "set_permission_mode"]);
+        // The agent first, with its model: it would start with its own.
+        picked.harness = Some(HarnessId::claude());
+        assert_eq!(
+            kinds(&picked),
+            ["set_thread_harness", "set_permission_mode"]
+        );
+        let first = serde_json::to_value(&picked.requests(to.clone())[0]).unwrap();
+        assert_eq!(first["model"], "small");
+        assert_eq!(first["thread_id"], to.as_str());
+    }
+
+    #[test]
     fn a_turns_work_is_told_in_three_things() {
         let said = |stats: WorkStats| stats.label();
         assert_eq!(said(WorkStats::default()), None);
@@ -630,7 +662,53 @@ pub enum ConnState {
     Disconnected(String),
 }
 
+/// The agent and settings a person chose for a chat that hasn't begun.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Picked {
+    pub harness: Option<HarnessId>,
+    pub model: Option<Option<String>>,
+    pub effort: Option<Option<String>>,
+    pub mode: Option<Option<loft_protocol::PermissionMode>>,
+}
+
+impl Picked {
+    /// What sets the same in `thread`. The agent goes first: another one
+    /// starts with a model and effort of its own.
+    fn requests(self, thread_id: ThreadId) -> Vec<Request> {
+        let mut out = Vec::new();
+        let id = || thread_id.clone();
+        if let Some(harness) = self.harness {
+            out.push(Request::SetThreadHarness {
+                thread_id: id(),
+                harness,
+                model: self.model.flatten(),
+                effort: self.effort.flatten(),
+            });
+        } else {
+            let model = self.model.map(|model| Request::SetModel {
+                thread_id: id(),
+                model,
+            });
+            let effort = self.effort.map(|effort| Request::SetEffort {
+                thread_id: id(),
+                effort,
+            });
+            out.extend(model.into_iter().chain(effort));
+        }
+        out.extend(self.mode.map(|mode| Request::SetPermissionMode {
+            thread_id: id(),
+            mode,
+        }));
+        out
+    }
+}
+
 pub struct AppStore {
+    /// What was picked under the box of a chat with no message yet.
+    pub picked: HashMap<ThreadId, Picked>,
+    /// A chat was given another folder: what is typed in the first goes to
+    /// the second, which took its place.
+    pub moved: Option<(ThreadId, ThreadId)>,
     runtime: crate::host::Runtime,
     paths: Paths,
     /// The SSH host whose Agentloft this window shows; `None` for this
@@ -683,6 +761,8 @@ pub struct AppStore {
     /// The Automations page is showing in this window's main area (until
     /// a thread is picked).
     pub automations_open: bool,
+    /// The requests whose card was drawn in view in the last frame.
+    pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -811,7 +891,10 @@ impl AppStore {
             selection_revision: 0,
             commands: HashMap::new(),
             default_harness: HarnessId::claude(),
+            picked: HashMap::new(),
+            moved: None,
             automations_open: false,
+            requests_on_screen: Default::default(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -2291,10 +2374,16 @@ impl AppStore {
 
     /// Create or clone a project (`CreateProject` / `CloneProject`), then
     /// open a new thread in it.
-    pub fn make_project(&mut self, request: Request, cx: &mut Context<Self>) {
+    /// The new thread there takes over from the chat `from`.
+    pub fn make_project(
+        &mut self,
+        request: Request,
+        from: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
         self.request(request, cx, |store, resp, cx| {
             if let Response::Project { project } = resp {
-                store.new_thread(project.id, cx);
+                store.new_thread(project.id, from, cx);
             }
         });
     }
@@ -2492,7 +2581,8 @@ impl AppStore {
     }
 
     /// A chat: a thread without a project (an unsent one is reused).
-    pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+    /// What is typed in the chat `from` goes along.
+    pub fn new_chat(&mut self, from: Option<ThreadId>, cx: &mut Context<Self>) {
         let chats: Vec<ProjectId> = self
             .workspace
             .projects
@@ -2512,6 +2602,7 @@ impl AppStore {
             })
             .map(|t| t.id.clone());
         if let Some(id) = blank {
+            self.take_over(from, &id, cx);
             self.select_thread(id, cx);
             return;
         }
@@ -2527,6 +2618,7 @@ impl AppStore {
                     && store.selection_revision == revision
                 {
                     store.next_in_new_pane = new_pane;
+                    store.take_over(from, &thread.id, cx);
                     store.select_thread(thread.id, cx);
                 }
             },
@@ -2536,7 +2628,13 @@ impl AppStore {
     /// Open a new thread in `project_id`. It isn't really started until the
     /// first message, so an untouched one (no messages, no draft) is reused
     /// rather than piling up empty threads.
-    pub fn new_thread(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+    /// What is typed in the chat `from` goes along.
+    pub fn new_thread(
+        &mut self,
+        project_id: ProjectId,
+        from: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
         let blank = self
             .workspace
             .threads
@@ -2550,6 +2648,7 @@ impl AppStore {
             })
             .map(|t| t.id.clone());
         if let Some(id) = blank {
+            self.take_over(from, &id, cx);
             self.select_thread(id, cx);
             return;
         }
@@ -2567,10 +2666,36 @@ impl AppStore {
                     && store.selection_revision == revision
                 {
                     store.next_in_new_pane = new_pane;
+                    store.take_over(from, &thread.id, cx);
                     store.select_thread(thread.id, cx);
                 }
             },
         );
+    }
+
+    /// The new thread `to` is for what was begun in the chat `from`.
+    fn take_over(&mut self, from: Option<ThreadId>, to: &ThreadId, cx: &mut Context<Self>) {
+        let unstarted = |id: &ThreadId| self.workspace.thread(id).is_some_and(|t| !t.is_started());
+        let Some(from) = from.filter(|from| from != to && unstarted(from)) else {
+            return;
+        };
+        if let Some(picked) = self.picked.remove(&from) {
+            for request in picked.clone().requests(to.clone()) {
+                self.request(request, cx, |_, _, _| {});
+            }
+            self.picked.insert(to.clone(), picked);
+        }
+        self.moved = Some((from, to.clone()));
+    }
+
+    /// Remember a choice made in a chat that hasn't begun.
+    fn pick(&mut self, thread_id: &ThreadId, pick: impl FnOnce(&mut Picked)) {
+        let thread = self.workspace.thread(thread_id);
+        if thread.is_some_and(|t| !t.is_started()) {
+            pick(self.picked.entry(thread_id.clone()).or_default());
+        } else {
+            self.picked.remove(thread_id);
+        }
     }
 
     /// Switch a thread to another harness (before its first message, or
@@ -2589,6 +2714,9 @@ impl AppStore {
         if !started {
             self.default_harness = harness.clone();
         }
+        self.pick(&thread_id, |p| {
+            (p.harness, p.model, p.effort) = (Some(harness.clone()), None, None);
+        });
         self.request(
             Request::SetThreadHarness {
                 thread_id,
@@ -3141,6 +3269,7 @@ impl AppStore {
         mode: Option<loft_protocol::PermissionMode>,
         cx: &mut Context<Self>,
     ) {
+        self.pick(&thread_id, |p| p.mode = Some(mode.clone()));
         self.request(
             Request::SetPermissionMode { thread_id, mode },
             cx,
@@ -3174,6 +3303,7 @@ impl AppStore {
         model: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.pick(&thread_id, |p| p.model = Some(model.clone()));
         self.request(Request::SetModel { thread_id, model }, cx, |_, _, _| {});
     }
 
@@ -3183,6 +3313,7 @@ impl AppStore {
         effort: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.pick(&thread_id, |p| p.effort = Some(effort.clone()));
         self.request(Request::SetEffort { thread_id, effort }, cx, |_, _, _| {});
     }
 
@@ -4016,7 +4147,7 @@ impl ThreadState {
                 let mut live = None;
                 if done {
                     rows.push(line);
-                } else if model.open_requests().next().is_none() {
+                } else if !waits_itself(model) {
                     live = Some(line);
                 }
                 if open {
@@ -4944,10 +5075,19 @@ fn is_step_tool(item: &loft_protocol::Item) -> bool {
         && !crate::view::is_view(item)
 }
 
+/// The agent waits for an answer; a helper of its own doing so leaves it
+/// at work.
+fn waits_itself(model: &ThreadModel) -> bool {
+    model.open_requests().any(|r| {
+        let item = (r.item_id.as_ref()).and_then(|id| model.items.iter().find(|i| i.id == *id));
+        item.is_none_or(|i| i.parent_id.is_none())
+    })
+}
+
 fn has_open_approval(model: &ThreadModel, item: &loft_protocol::Item) -> bool {
     model
-        .request_for_item(&item.id)
-        .is_some_and(|r| r.status == loft_protocol::RequestStatus::Open && !crate::ask::is_form(r))
+        .open_requests_of(&item.id)
+        .any(|r| !crate::ask::is_form(r))
 }
 
 /// Pair each thought with the tool calls it immediately triggers; leave steers,

@@ -149,29 +149,31 @@ fn open_at(
                     return;
                 };
                 let go = |to: Step, window: &mut Window, cx: &mut App| goto(&at, to, window, cx);
-                // Into another folder than its own, that is.
+                let from = from.clone();
+                // Its own folder picked again: nothing to do.
                 let stays = from.as_ref().is_some_and(|from| {
                     let store = store.read(cx);
-                    let Some(at) = store.workspace.thread(from).map(|t| &t.project_id) else {
-                        return true;
-                    };
-                    match &row.target {
-                        Target::Project(id) => id == at,
-                        Target::Chat => (store.workspace.projects.iter())
-                            .any(|p| p.id == *at && store.is_chats(p)),
-                        _ => false,
-                    }
+                    let project = store.workspace.thread(from).map(|t| &t.project_id);
+                    (store.workspace.projects.iter())
+                        .filter(|p| project == Some(&p.id))
+                        .any(|p| match &row.target {
+                            Target::Project(id) => *id == p.id,
+                            Target::Chat => store.is_chats(p),
+                            _ => false,
+                        })
                 });
-                let moving = from.clone().filter(|_| !stays);
-                view.update(cx, |v, _| v.moving = moving);
+                if stays {
+                    window.close_dialog(cx);
+                    return;
+                }
                 match row.target.clone() {
                     Target::Project(id) => {
                         window.close_dialog(cx);
-                        view.update(cx, |v, cx| v.new_thread(Some(id), cx));
+                        view.update(cx, |v, cx| v.new_thread(Some(id), from, cx));
                     }
                     Target::Chat => {
                         window.close_dialog(cx);
-                        store.update(cx, |s, cx| s.new_chat(cx));
+                        store.update(cx, |s, cx| s.new_chat(from, cx));
                     }
                     Target::Sources => go(Step::Sources, window, cx),
                     // Another computer's folders can't be browsed from
@@ -183,7 +185,7 @@ fn open_at(
                         window.close_dialog(cx);
                         let view = view.clone();
                         window.defer(cx, move |window, cx| {
-                            view.update(cx, |v, cx| v.add_project(window, cx));
+                            view.update(cx, |v, cx| v.add_project(from, window, cx));
                         });
                     }
                     Target::Source(src) => go(Step::Enter(src), window, cx),
@@ -221,7 +223,7 @@ fn open_at(
                                 github: false,
                             },
                         };
-                        store.update(cx, |s, cx| s.make_project(request, cx));
+                        store.update(cx, |s, cx| s.make_project(request, from, cx));
                     }
                 }
             })

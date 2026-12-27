@@ -100,7 +100,7 @@ pub fn outline(width: f32, height: f32, corners: Corners) -> Vec<Placed> {
         corner(round, right, bottom, true, true),
         corner(tight, -out, bottom, false, true),
     ];
-    for (start, length) in lengths(size - out, across) {
+    for (start, length) in lengths(size - out, across, EDGE) {
         let edge = |piece: &'static Piece, y| Placed {
             piece,
             x: start,
@@ -118,7 +118,7 @@ pub fn outline(width: f32, height: f32, corners: Corners) -> Vec<Placed> {
     } else {
         (&LEFT, &RIGHT)
     };
-    for (start, length) in lengths(size - out, down) {
+    for (start, length) in lengths(size - out, down, left.height) {
         let edge = |piece: &'static Piece, x| Placed {
             piece,
             x,
@@ -136,7 +136,7 @@ pub fn outline(width: f32, height: f32, corners: Corners) -> Vec<Placed> {
 
 /// A pen line down a window, its middle at 0.
 pub fn rule(height: f32) -> Vec<Placed> {
-    lengths(0., height)
+    lengths(0., height, EDGE)
         .map(|(y, height)| Placed {
             piece: &RULE,
             x: -MIDDLE,
@@ -149,11 +149,12 @@ pub fn rule(height: f32) -> Vec<Placed> {
         .collect()
 }
 
-/// `total` cut into pieces that are drawn at about their own length.
-fn lengths(start: f32, total: f32) -> impl Iterator<Item = (f32, f32)> {
+/// `total` cut into pieces of a drawing `own` long. They are squeezed, never stretched: where a stretched one reaches beyond its own length,
+/// GPUI thinks it out of sight once the rest is.
+fn lengths(start: f32, total: f32, own: f32) -> impl Iterator<Item = (f32, f32)> {
     // A window is never this large; a number that isn't one draws nothing.
     let count = if total > 0. && total < 100_000. {
-        (total / EDGE).round().max(1.)
+        (total / own).ceil()
     } else {
         0.
     };
@@ -326,18 +327,15 @@ mod tests {
             placed
         };
         assert!(sides(34.).iter().all(|p| p.piece.name == STEM.name));
-        assert!(sides(400.).iter().all(|p| p.piece.name != STEM.name));
-        assert_eq!((sides(34.).len(), sides(400.).len()), (2, 2));
+        assert!(sides(300.).iter().all(|p| p.piece.name != STEM.name));
+        assert_eq!((sides(34.).len(), sides(300.).len()), (2, 2));
     }
 
     #[test]
-    fn pieces_are_hardly_stretched() {
+    fn pieces_are_never_stretched() {
         for total in 1..4000 {
-            let all: Vec<_> = lengths(0., total as f32).collect();
-            assert!(
-                all.iter().all(|(_, length)| *length <= EDGE * 1.5),
-                "{total}"
-            );
+            let all: Vec<_> = lengths(0., total as f32, EDGE).collect();
+            assert!(all.iter().all(|(_, length)| *length <= EDGE), "{total}");
             assert!(
                 (all.iter().map(|(_, length)| length).sum::<f32>() - total as f32).abs() < 0.1,
                 "{total}"

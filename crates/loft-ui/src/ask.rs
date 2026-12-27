@@ -72,6 +72,18 @@ pub(crate) struct AskForm {
 }
 
 impl AskForm {
+    /// The key that sends the form, while this is the one request open.
+    fn enter_hint(&self, cx: &App) -> String {
+        let store = self.store.read(cx);
+        let thread = store.threads.get(&self.request.thread_id);
+        let model = thread.and_then(|t| t.read(cx).model.as_ref());
+        if model.is_some_and(|m| m.only_open_request().is_some()) {
+            format!("  {}", crate::keymap::display("secondary-enter"))
+        } else {
+            String::new()
+        }
+    }
+
     pub(crate) fn new(
         request: RuntimeRequest,
         store: Entity<AppStore>,
@@ -629,10 +641,7 @@ impl AskForm {
         }
         let primary = if ready || last {
             Button::new(SharedString::from(format!("{id}-submit")))
-                .label(format!(
-                    "Submit  {}",
-                    crate::keymap::display("secondary-enter")
-                ))
+                .label(format!("Submit{}", self.enter_hint(cx)))
                 .primary()
                 .small()
                 .disabled(!ready || self.sent)
@@ -757,7 +766,7 @@ impl AskForm {
         for decision in options {
             let label = match decision {
                 DecisionKind::AllowOnce => {
-                    format!("Approve  {}", crate::keymap::display("secondary-enter"))
+                    format!("Approve{}", self.enter_hint(cx))
                 }
                 DecisionKind::AllowSession => "Approve & accept edits".to_owned(),
                 DecisionKind::Deny if feedback => "Send feedback".to_owned(),
@@ -975,10 +984,7 @@ impl AskForm {
         let submit_label = if narrow {
             "Submit secret".to_owned()
         } else {
-            format!(
-                "Submit secret  {}",
-                crate::keymap::display("secondary-enter")
-            )
+            format!("Submit secret{}", self.enter_hint(cx))
         };
         let footer = h_flex()
             .pt_1()
@@ -1048,6 +1054,8 @@ impl Render for AskForm {
             _ => self.render_question(&p, cx),
         };
         div()
+            .relative()
+            .child(crate::items::mark_seen(&self.store, &self.request.id, cx))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 // Only when the form itself is focused, not a field in it.

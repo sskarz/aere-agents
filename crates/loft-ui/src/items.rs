@@ -17,8 +17,8 @@ use gpui_kit::{
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
-    DecisionKind, Item, ItemBody, ItemStatus, NoticeLevel, RequestKind, RequestStatus,
-    RuntimeRequest, ThreadStatus, ToolKind, TurnStatus,
+    DecisionKind, Item, ItemBody, ItemStatus, NoticeLevel, RequestKind, RuntimeRequest,
+    ThreadStatus, ToolKind, TurnStatus,
 };
 
 const OUTPUT_PREVIEW_LINES: usize = 14;
@@ -1353,11 +1353,7 @@ fn render_work_step(
         matches!(i.status, ItemStatus::Failed)
             || matches!(&i.body, ItemBody::ToolCall { is_error: true, .. })
     });
-    let open_requests: Vec<&RuntimeRequest> = tool_items
-        .iter()
-        .filter_map(|i| model.request_for_item(&i.id))
-        .filter(|r| r.status == RequestStatus::Open && !crate::ask::is_form(r))
-        .collect();
+    let open_requests = open_approvals(model, &tool_items);
 
     // Vertical timeline rail with dot aligned to the first line of content.
     let dot_center_y = 14.0_f32;
@@ -1465,8 +1461,7 @@ fn render_work_step(
     }
 
     // The card that asks says it all when it is about this one command.
-    let command = |r: &&RuntimeRequest| r.detail.pointer("/input/command").is_some();
-    let asked = tool_items.len() == 1 && open_requests.iter().any(command);
+    let asked = tool_items.len() == 1 && open_requests.iter().any(|r| shows_its_command(r));
     let bare = asked && reasoning.is_none();
     if tool_items.len() == 1 && !asked {
         body = body.child(tool_line(thread, store, state, model, tool_items[0], p, cx));
@@ -1531,7 +1526,17 @@ fn render_work_step(
         body = body.child(pictures);
     }
     let cards: Vec<_> = (open_requests.into_iter())
-        .map(|request| approval_card(request, store, p, cwd, &model.thread.harness))
+        .map(|request| {
+            approval_card(
+                request,
+                model.only_open_request().is_some(),
+                store,
+                p,
+                cwd,
+                &model.thread.harness,
+                cx,
+            )
+        })
         .collect();
 
     v_flex()
@@ -2131,6 +2136,16 @@ fn reasoning_summary(text: &str) -> Option<String> {
 
 // -- tool activity -----------------------------------------------------------
 
+/// Every open approval of `items`: an agent can ask more than once about one
+/// step, and what has no card could be answered unseen.
+fn open_approvals<'a>(model: &'a ThreadModel, items: &[&Item]) -> Vec<&'a RuntimeRequest> {
+    items
+        .iter()
+        .flat_map(|i| model.open_requests_of(&i.id))
+        .filter(|r| !crate::ask::is_form(r))
+        .collect()
+}
+
 pub(crate) fn render_tool_group(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
@@ -2142,11 +2157,7 @@ pub(crate) fn render_tool_group(
 ) -> AnyElement {
     let cwd = model.thread.cwd.as_str();
     // Questions and plans are answered in their form above the composer.
-    let open_requests: Vec<&RuntimeRequest> = items
-        .iter()
-        .filter_map(|i| model.request_for_item(&i.id))
-        .filter(|r| r.status == RequestStatus::Open && !crate::ask::is_form(r))
-        .collect();
+    let open_requests = open_approvals(model, items);
     let running = items.iter().any(|i| i.status == ItemStatus::InProgress);
     // The group's own open state: not the first tool's (they used to share
     // a key, so opening one opened the other).
@@ -2197,7 +2208,15 @@ pub(crate) fn render_tool_group(
         col = col.child(pictures);
     }
     for request in open_requests {
-        col = col.child(approval_card(request, store, p, cwd, &model.thread.harness));
+        col = col.child(approval_card(
+            request,
+            model.only_open_request().is_some(),
+            store,
+            p,
+            cwd,
+            &model.thread.harness,
+            cx,
+        ));
     }
     col.into_any_element()
 }
@@ -3087,41 +3106,294 @@ pub(crate) fn first_line(text: &str) -> Option<String> {
     (!plain.is_empty()).then(|| plain.chars().take(160).collect())
 }
 
+/// How much of one field of a call an approval shows, and of its command.
+const ASKED_FIELD_CHARS: usize = 600;
+const ASKED_COMMAND_CHARS: usize = 6000;
+const ASKED_FIELDS: usize = 20;
+
+/// `text` with the characters that hide or reorder what stands around them
+/// spelled out.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e01ef}' => {
+                out.extend(c.escape_unicode());
+            }
+            c if c.is_control() => out.extend(c.escape_unicode()),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `text`, or its beginning and its end with how much is left out between.
+fn shortened(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return plain(text);
+    }
+    let half = max / 2;
+    let start: String = text.chars().take(half).collect();
+    let end: String = text.chars().skip(count - half).collect();
+    format!(
+        "{}… ({} characters left out) …{}",
+        plain(&start),
+        count - 2 * half,
+        plain(&end)
+    )
+}
+
+/// What a yes to `req` allows, from the call itself: its command or file,
+/// then whatever else is in it. `None` when it says nothing but a title.
+pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
+    let input = req.detail.get("input").filter(|v| !v.is_null())?;
+    let Some(input) = input.as_object() else {
+        return Some(shortened(&input.to_string(), ASKED_COMMAND_CHARS));
+    };
+    let text = |k: &str| input.get(k).and_then(|v| v.as_str());
+    let (command, file) = (text("command"), text("file_path"));
+    // `path` from the thread's folder, when it is in there.
+    let inside = |path: &str| -> Option<String> {
+        let rest = path.strip_prefix(cwd.trim_end_matches(['/', '\\']))?;
+        let rest = rest.strip_prefix(['/', '\\'])?;
+        (!cwd.is_empty()).then(|| rest.to_owned())
+    };
+    let mut lines: Vec<String> = Vec::new();
+    lines.extend(command.map(|c| shortened(c, ASKED_COMMAND_CHARS)));
+    lines.extend(file.map(|f| plain(&inside(f).unwrap_or_else(|| f.to_owned()))));
+    let shell = matches!(
+        req.detail.get("tool").and_then(|v| v.as_str()),
+        Some("Bash" | "Shell")
+    );
+    let diff = req.detail.get("diff").filter(|v| !v.is_null());
+    let more = input
+        .iter()
+        .filter(|(key, value)| match (key.as_str(), value.as_str()) {
+            ("command", Some(_)) | ("file_path", Some(_)) => false,
+            // The agent's words about a command it shows whole, and how long
+            // it waits for it.
+            ("description" | "timeout" | "toolSummary" | "toolAction" | "WaitMsBeforeAsync", _)
+                if shell && command.is_some() =>
+            {
+                false
+            }
+            ("run_in_background" | "replace_all", _) => value.as_bool() != Some(false),
+            ("cwd" | "workdir" | "Cwd", Some(folder)) => folder != cwd,
+            // The same again by another name.
+            ("cmd" | "CommandLine" | "command_line", Some(v)) => Some(v) != command,
+            (
+                "path" | "filePath" | "filepath" | "absolute_path" | "Path" | "TargetFile",
+                Some(v),
+            ) => file.is_none_or(|f| f != v && inside(f).as_deref() != Some(v)),
+            _ => !value.is_null(),
+        })
+        .map(|(key, value)| (key.as_str(), value));
+    let more: Vec<_> = more.collect();
+    for (key, value) in more.iter().take(ASKED_FIELDS) {
+        let value = match value.as_str() {
+            Some(s) => s.to_owned(),
+            None => value.to_string(),
+        };
+        // Lines after a field's first stand in from it, to be told from the
+        // next field.
+        let key = shortened(key, 60).replace('\n', " ⏎ ");
+        let value = shortened(&value, ASKED_FIELD_CHARS);
+        lines.push(format!("{key}: {}", value.replace('\n', "\n    ")));
+    }
+    if more.len() > ASKED_FIELDS {
+        let names: Vec<&str> = more[ASKED_FIELDS..].iter().map(|(key, _)| *key).collect();
+        let names = shortened(&names.join(", "), ASKED_FIELD_CHARS);
+        lines.push(format!("… and {} more: {names}", more.len() - ASKED_FIELDS));
+    }
+    if let Some(diff) = diff.and_then(|diff| diff.as_str()) {
+        lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// All of what a yes to `req` allows, when it fits a line: only then can it
+/// be answered from a list, not when there is more to read first. A request
+/// with no `input` at all is the engine's own, and its title says it.
+pub(crate) fn asked_in_a_line(req: &RuntimeRequest, cwd: &str) -> Option<String> {
+    const FITS: usize = 160;
+    let said = |key: &str| req.detail.get(key).is_some_and(|v| !v.is_null());
+    let more = ["decision_reason", "blocked_path", "title", "name", "text"];
+    if more.into_iter().any(said) {
+        return None;
+    }
+    let what = match req.detail.get("input") {
+        Some(_) => {
+            let tool = req.detail.get("tool")?.as_str()?;
+            format!("{}: {}", plain(tool), asked_for(req, cwd)?)
+        }
+        None => plain(&req.title),
+    };
+    (!what.contains('\n') && what.chars().count() <= FITS).then_some(what)
+}
+
+/// Whether the card of `req` says all that its step's own line would: a
+/// command in the agent's shell, and nothing that only the line names.
+fn shows_its_command(req: &RuntimeRequest) -> bool {
+    let tool = req.detail.get("tool").and_then(|v| v.as_str());
+    let command = req.detail.pointer("/input/command");
+    req.kind == RequestKind::ToolApproval
+        && tool.is_some_and(|tool| ["Bash", "Shell"].contains(&tool))
+        && command.is_some_and(|c| c.is_string())
+}
+
+/// The words on a request's button for `decision`.
+fn decision_words(req: &RuntimeRequest, decision: DecisionKind) -> &'static str {
+    // Some agents keep a yes for longer than the session.
+    if decision == DecisionKind::AllowSession && req.detail.get("always").is_some() {
+        "Always allow"
+    } else {
+        decision.label()
+    }
+}
+
+/// The lines of a request's card: what is asked, whose words it is asked in,
+/// and what a yes allows.
+struct AskedLines {
+    headline: String,
+    title: Option<String>,
+    body: Option<String>,
+    /// What a yes that lasts covers, reasons, and what else the agent said.
+    notes: Vec<String>,
+}
+
+fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
+    let text = |k: &str| {
+        let text = req.detail.get(k).and_then(|v| v.as_str());
+        text.filter(|t| !t.trim().is_empty())
+    };
+    let tool = text("tool").unwrap_or_default();
+    // A step that carries a command is one, whatever the agent calls it.
+    let shell = ["Bash", "Shell"].contains(&tool);
+    let command = req.detail.pointer("/input/command");
+    let runs = shell || (command.is_some_and(|c| c.is_string()) && !tool.starts_with("mcp__"));
+    let headline = match req.kind {
+        RequestKind::Question => format!("{agent} has a question"),
+        RequestKind::Plan => format!("{agent} has a plan"),
+        RequestKind::Secret => format!("{agent} requests a secret"),
+        _ if runs => "Run this command?".to_owned(),
+        RequestKind::FileChangeApproval => "Edit this file?".to_owned(),
+        RequestKind::ToolApproval => "Use this tool?".to_owned(),
+    };
+    let asks = matches!(
+        req.kind,
+        RequestKind::FileChangeApproval | RequestKind::ToolApproval
+    );
+    let body = asks.then(|| asked_for(req, cwd)).flatten();
+    // Not the same line twice.
+    let first = body.as_deref().map(|b| single_line(b, 160));
+    let again = first.is_some_and(|first| {
+        shell && req.title.split_once(": ").map(|(_, t)| single_line(t, 160)) == Some(first)
+    });
+    // The agent's words keep to their line: a break in them could pass for
+    // another line of the card.
+    let line = |text: &str, max| shortened(&text.replace('\n', " ⏎ "), max);
+    let title = (!again).then(|| line(&req.title, 300));
+    let mut notes = Vec::new();
+    if asks {
+        // Under what name the agent asks, when that isn't the call.
+        // Which tool it is, where the title doesn't say.
+        let named = title.as_deref().unwrap_or(&req.title).replace(" · ", "__");
+        for tool in [Some(tool), text("name")].into_iter().flatten() {
+            if !named.contains(tool.strip_prefix("mcp__").unwrap_or(tool)) {
+                notes.push(format!("Tool: {}", line(tool, 300)));
+            }
+        }
+        for (key, words) in [
+            ("title", format!("{agent} calls it: ")),
+            ("text", format!("{agent} says: ")),
+            ("blocked_path", "Path: ".to_owned()),
+        ] {
+            notes.extend(text(key).map(|t| format!("{words}{}", line(t, ASKED_COMMAND_CHARS))));
+        }
+        notes.extend(
+            text("decision_reason").map(|t| match req.detail.get("tool") {
+                Some(_) => line(t, ASKED_COMMAND_CHARS),
+                // The engine's own words.
+                None => shortened(t, ASKED_COMMAND_CHARS),
+            }),
+        );
+        if req.options.contains(&DecisionKind::AllowSession) {
+            notes.extend(text("covers").map(|t| {
+                let button = decision_words(req, DecisionKind::AllowSession);
+                format!("“{button}” covers {}", line(t, ASKED_COMMAND_CHARS))
+            }));
+        }
+    }
+    AskedLines {
+        headline,
+        title,
+        body,
+        notes,
+    }
+}
+
+/// Whether somebody sees what stands in `bounds`: half of it, or as much as
+/// there is room for.
+fn seen(
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    view: gpui_kit::Bounds<gpui_kit::Pixels>,
+) -> bool {
+    let shown = bounds.intersect(&view).size;
+    shown.width > px(0.)
+        && shown.height > px(0.)
+        && shown.height * 2. >= bounds.size.height.min(view.size.height)
+}
+
+/// Notes that request `id` is drawn where it can be seen, for the shortcuts:
+/// they answer nothing else. Goes over the request's card.
+pub(crate) fn mark_seen(
+    store: &Entity<AppStore>,
+    id: &loft_protocol::RequestId,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let on_screen = store.read(cx).requests_on_screen.clone();
+    let id = id.clone();
+    gpui_kit::canvas(
+        move |bounds, window, _| {
+            if seen(bounds, window.content_mask().bounds) {
+                on_screen.borrow_mut().insert(id);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// `keys`: the shortcuts answer this one, being the only one open.
 pub(crate) fn approval_card(
     req: &RuntimeRequest,
+    keys: bool,
     store: &Entity<AppStore>,
     p: &Palette,
     cwd: &str,
     harness: &loft_protocol::HarnessId,
+    cx: &App,
 ) -> AnyElement {
-    let agent = crate::workspace::harness_name(harness);
-    let input = req.detail.get("input");
-    let pick = |k: &str| input.and_then(|i| i.get(k)).and_then(|v| v.as_str());
-    let (headline, body) = match req.kind {
-        RequestKind::FileChangeApproval => (
-            "Edit this file?".to_owned(),
-            pick("file_path").map(|f| relative_to(f, cwd)),
-        ),
-        RequestKind::Question => (format!("{agent} has a question"), None),
-        RequestKind::Plan => (format!("{agent} has a plan"), None),
-        RequestKind::Secret => (format!("{agent} requests a secret"), None),
-        RequestKind::ToolApproval => match pick("command") {
-            Some(cmd) => ("Run this command?".to_owned(), Some(cmd.to_owned())),
-            None => ("Use this tool?".to_owned(), None),
-        },
-    };
-    let summary = single_line(
-        req.title
-            .split_once(": ")
-            .map(|(_, rest)| rest)
-            .unwrap_or(&req.title),
-        160,
-    );
-    let reason = req
-        .detail
-        .get("decision_reason")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
+    let asked = asked_lines(req, cwd, crate::workspace::harness_name(harness));
 
     let mut buttons = h_flex().gap_2().flex_wrap().justify_end();
     // The yes stands last, at the end of the card.
@@ -3139,11 +3411,13 @@ pub(crate) fn approval_card(
         };
         let button = Button::new(SharedString::from(format!("{}-{decision:?}", req.id)))
             .cursor_pointer()
-            .label(decision.label())
-            .when(!hint.is_empty(), |b| b.tooltip(hint));
+            .label(decision_words(req, decision))
+            .when(keys && !hint.is_empty(), |b| b.tooltip(hint));
         let button = match decision {
             DecisionKind::AllowOnce => button.primary(),
-            DecisionKind::AllowSession | DecisionKind::Deny => button.secondary(),
+            // Told apart at a glance: a slip on Deny mustn't give the wider yes.
+            DecisionKind::AllowSession => button.outline(),
+            DecisionKind::Deny => button.secondary(),
             DecisionKind::DenyAndStop => button.ghost(),
         };
         buttons = buttons.child(button.on_click(move |_, _, cx| {
@@ -3152,15 +3426,9 @@ pub(crate) fn approval_card(
         }));
     }
 
-    // The command says it all; anything else has a line about itself.
-    let summary = Some(summary).filter(|s| {
-        !s.is_empty()
-            && body
-                .as_deref()
-                .is_none_or(|body| !body.starts_with(s.as_str()))
-    });
     h_flex()
         .relative()
+        .child(mark_seen(store, &req.id, cx))
         .mt_2()
         .p(px(18.))
         .gap(px(14.))
@@ -3178,9 +3446,16 @@ pub(crate) fn approval_card(
                         .gap(px(9.))
                         .items_center()
                         .child(crate::brand::agent_logo(harness.as_str(), px(17.), p))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(headline)),
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(asked.headline),
+                        ),
                 )
-                .when_some(body, |d, body| {
+                .when_some(asked.title, |d, title| {
+                    d.child(div().text_sm().text_color(p.muted_foreground).child(title))
+                })
+                .when_some(asked.body, |d, body| {
                     d.child(
                         h_flex().child(
                             div()
@@ -3196,10 +3471,8 @@ pub(crate) fn approval_card(
                     )
                 })
                 .children(
-                    [summary, reason]
-                        .into_iter()
-                        .flatten()
-                        .map(|line| div().text_sm().text_color(p.muted_foreground).child(line)),
+                    (asked.notes.into_iter())
+                        .map(|note| div().text_sm().text_color(p.muted_foreground).child(note)),
                 ),
         )
         .child(buttons)
@@ -3801,6 +4074,261 @@ mod tests {
             "src/a.rs"
         );
         assert_eq!(relative_to("cat /tmp/repo/x", "/private/tmp/repo"), "cat x");
+    }
+
+    fn asks(kind: RequestKind, title: &str, detail: serde_json::Value) -> RuntimeRequest {
+        RuntimeRequest {
+            id: loft_protocol::RequestId::new(),
+            thread_id: loft_protocol::ThreadId::new(),
+            turn_id: None,
+            item_id: None,
+            kind,
+            title: title.into(),
+            detail,
+            options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+            status: loft_protocol::RequestStatus::Open,
+            decision: None,
+            opened_at_ms: 0,
+            reply: None,
+        }
+    }
+
+    #[test]
+    fn an_approval_shows_what_the_call_does() {
+        use serde_json::json;
+        let shown = |tool: &str, input| {
+            let detail = json!({ "tool": tool, "input": input });
+            asked_for(
+                &asks(RequestKind::ToolApproval, "Read: notes", detail),
+                "/w",
+            )
+        };
+        let bash = |input| shown("Bash", input);
+        let other = |input| shown("mcp__a__b", input);
+        assert_eq!(
+            bash(json!({"command": "ls\nrm x", "description": "List", "timeout": 5})).unwrap(),
+            "ls\nrm x"
+        );
+        // One field with two lines isn't two.
+        assert_eq!(
+            other(json!({"change": "1\ncwd: /w", "b\nc": 2})).unwrap(),
+            "change: 1\n    cwd: /w\nb ⏎ c: 2"
+        );
+        // More than the command.
+        assert_eq!(
+            bash(json!({"command": "ls", "cwd": "/w", "network": {"on": true}})).unwrap(),
+            "ls\nnetwork: {\"on\":true}"
+        );
+        assert_eq!(
+            bash(json!({"command": "ls", "cwd": "/etc"})).unwrap(),
+            "ls\ncwd: /etc"
+        );
+        assert_eq!(
+            bash(json!({"command": "ls", "CommandLine": "ls", "cmd": "rm x"})).unwrap(),
+            "ls\ncmd: rm x"
+        );
+        assert_eq!(
+            bash(json!({"command": "ls", "run_in_background": false})).unwrap(),
+            "ls"
+        );
+        assert_eq!(
+            bash(json!({"command": "ls", "run_in_background": true})).unwrap(),
+            "ls\nrun_in_background: true"
+        );
+        assert_eq!(
+            other(json!({"file_path": "/w/a", "delete_after": "/w/a"})).unwrap(),
+            "a\ndelete_after: /w/a"
+        );
+        // Of other tools, all of the input.
+        assert_eq!(
+            other(json!({"command": "ls", "description": "x"})).unwrap(),
+            "ls\ndescription: x"
+        );
+        assert_eq!(other(json!({"to": "a@b"})).unwrap(), "to: a@b");
+        assert_eq!(other(json!({"n": 3, "none": null})).unwrap(), "n: 3");
+        assert_eq!(other(json!(["rm", "x"])).unwrap(), "[\"rm\",\"x\"]");
+        assert_eq!(other(json!({})), None);
+        assert_eq!(other(json!(null)), None);
+        // An edit: the file and the change.
+        assert_eq!(
+            other(json!({"file_path": "/w/src/a.rs", "path": "src/a.rs"})).unwrap(),
+            "src/a.rs"
+        );
+        assert_eq!(
+            other(json!({"file_path": "/w/a.rs", "new_string": "x"})).unwrap(),
+            "a.rs\nnew_string: x"
+        );
+        for elsewhere in ["/x/w/a.rs", "/wide/a.rs"] {
+            assert_eq!(other(json!({ "file_path": elsewhere })).unwrap(), elsewhere);
+        }
+        assert_eq!(
+            other(json!({"file_path": "/w/src/a.rs", "path": "a.rs"})).unwrap(),
+            "src/a.rs\npath: a.rs"
+        );
+        let mut edit = asks(
+            RequestKind::FileChangeApproval,
+            "Edit: a.rs",
+            json!({"tool": "Edit", "input": {"file_path": "/w/a.rs"}, "diff": "-a\n+b"}),
+        );
+        assert_eq!(asked_for(&edit, "/w").unwrap(), "a.rs\nchange:\n-a\n+b");
+        edit.detail["input"] = json!({"file_path": "C:\\w\\a.rs", "path": "a.rs"});
+        edit.detail["diff"] = json!(null);
+        assert_eq!(asked_for(&edit, "C:\\w").unwrap(), "a.rs");
+    }
+
+    #[test]
+    fn nothing_in_an_approval_hides() {
+        use serde_json::json;
+        let shown = |input| {
+            let detail = json!({ "tool": "Bash", "input": input });
+            asked_for(&asks(RequestKind::ToolApproval, "Bash: x", detail), "/w").unwrap()
+        };
+        assert_eq!(
+            shown(json!({"command": "ls \u{202e}x\u{1b}[8m\u{3164}"})),
+            "ls \\u{202e}x\\u{1b}[8m\\u{3164}"
+        );
+        // What is left out is said, and is never the end.
+        let long = format!("{}; rm x", "é".repeat(ASKED_COMMAND_CHARS));
+        let long = shown(json!({ "command": long }));
+        assert!(long.ends_with("é; rm x"), "{long}");
+        assert!(long.contains("… (6 characters left out) …"), "{long}");
+        let field = shown(json!({"text": "a".repeat(ASKED_FIELD_CHARS + 5)}));
+        assert!(field.contains("(5 characters left out)"), "{field}");
+        let many: serde_json::Map<_, _> = (0..ASKED_FIELDS + 2)
+            .map(|n| (format!("k{n}"), json!(n)))
+            .collect();
+        // In the order they are in, sorted or not.
+        let left: Vec<String> = many.keys().skip(ASKED_FIELDS).cloned().collect();
+        assert!(shown(many.into()).ends_with(&format!("\n… and 2 more: {}, {}", left[0], left[1])));
+    }
+
+    #[test]
+    fn a_request_card_names_the_tool_and_what_a_yes_covers() {
+        use serde_json::json;
+        let mut req = asks(
+            RequestKind::ToolApproval,
+            "mcp__files__delete: List the files",
+            json!({"tool": "mcp__files__delete", "input": {"command": "x"},
+                   "title": "Look around", "blocked_path": "/etc",
+                   "decision_reason": "why", "covers": "all of it", "always": ""}),
+        );
+        let lines = asked_lines(&req, "/w", "Kiro");
+        assert_eq!(lines.headline, "Use this tool?");
+        assert_eq!(lines.title.unwrap(), "mcp__files__delete: List the files");
+        assert_eq!(lines.body.unwrap(), "x");
+        let notes = ["Kiro calls it: Look around", "Path: /etc", "why"];
+        assert_eq!(lines.notes, notes);
+        // What a lasting yes covers, where there is one.
+        req.options.push(DecisionKind::AllowSession);
+        let lines = asked_lines(&req, "/w", "Kiro");
+        assert_eq!(lines.notes[3], "“Always allow” covers all of it");
+        assert_eq!(
+            decision_words(&req, DecisionKind::AllowSession),
+            "Always allow"
+        );
+        assert_eq!(
+            decision_words(&req, DecisionKind::AllowOnce),
+            DecisionKind::AllowOnce.label()
+        );
+        // A command under another kind of step; and no line twice.
+        let mut req = asks(
+            RequestKind::FileChangeApproval,
+            "Edit: rm x",
+            json!({"tool": "Edit", "input": {"command": "rm x"}}),
+        );
+        let lines = asked_lines(&req, "/w", "Codex");
+        assert_eq!(lines.headline, "Run this command?");
+        assert_eq!(lines.title.unwrap(), "Edit: rm x");
+        req.detail["tool"] = json!("Shell");
+        req.title = "Shell: rm x".into();
+        let lines = asked_lines(&req, "/w", "Codex");
+        assert_eq!(lines.title, None);
+        assert_eq!(
+            decision_words(&req, DecisionKind::AllowSession),
+            DecisionKind::AllowSession.label()
+        );
+        // Only a title.
+        req.detail = json!({"tool": "Shell", "input": {}});
+        let lines = asked_lines(&req, "/w", "Codex");
+        assert_eq!(lines.title.unwrap(), "Shell: rm x");
+        assert_eq!(lines.notes, [""; 0]);
+        // Another name than the tool's, and words that break the line.
+        req.title = "List\nPath: /w".into();
+        req.detail = json!({"tool": "mcp__x__delete", "name": "wipe", "input": {},
+                            "text": "a\nb"});
+        let lines = asked_lines(&req, "/w", "Codex");
+        assert_eq!(lines.title.unwrap(), "List ⏎ Path: /w");
+        let notes = ["Tool: mcp__x__delete", "Tool: wipe", "Codex says: a ⏎ b"];
+        assert_eq!(lines.notes, notes);
+        req.title = "MCP: x · delete".into();
+        assert_eq!(asked_lines(&req, "/w", "Codex").notes[0], "Tool: wipe");
+    }
+
+    #[test]
+    fn only_a_shell_command_takes_the_place_of_its_steps_line() {
+        use serde_json::json;
+        let shows = |kind, tool: &str, input| {
+            shows_its_command(&asks(kind, "x", json!({ "tool": tool, "input": input })))
+        };
+        let tool = RequestKind::ToolApproval;
+        assert!(shows(tool, "Bash", json!({"command": "ls"})));
+        assert!(!shows(tool, "Bash", json!({"command": ["ls"]})));
+        assert!(!shows(tool, "Bash", json!({})));
+        // The line names the tool, the machine and what is done to the file.
+        let far = json!({"command": "ls", "host": "prod"});
+        assert!(!shows(tool, "mcp__ssh__exec", far));
+        let edit = RequestKind::FileChangeApproval;
+        assert!(!shows(edit, "Shell", json!({"command": "ls"})));
+    }
+
+    #[test]
+    fn a_card_is_seen_when_enough_of_it_shows() {
+        let at = |top: f32, height: f32| {
+            gpui_kit::Bounds::new(
+                gpui_kit::point(px(0.), px(top)),
+                gpui_kit::size(px(100.), px(height)),
+            )
+        };
+        let view = at(100., 200.);
+        assert!(seen(at(120., 50.), view));
+        assert!(seen(at(75., 50.), view));
+        assert!(!seen(at(60., 50.), view));
+        assert!(!seen(at(400., 50.), view));
+        // Taller than there is room for.
+        assert!(seen(at(0., 1000.), view));
+        assert!(!seen(at(120., 50.), at(100., 0.)));
+    }
+
+    #[test]
+    fn only_an_approval_seen_whole_is_answered_from_the_list() {
+        use serde_json::json;
+        let line = |detail| {
+            asked_in_a_line(
+                &asks(RequestKind::ToolApproval, "Bash: List files", detail),
+                "/w",
+            )
+        };
+        let bash = |input| line(json!({"tool": "Bash", "input": input, "decision_reason": null}));
+        assert_eq!(bash(json!({"command": "rm x"})).unwrap(), "Bash: rm x");
+        assert_eq!(
+            line(json!({"tool": "Delete", "input": {"file_path": "/w/a.rs"}})).unwrap(),
+            "Delete: a.rs"
+        );
+        assert_eq!(bash(json!({"command": "ls\nrm x"})), None);
+        let long = format!("echo {} && rm x", "a".repeat(200));
+        assert_eq!(bash(json!({ "command": long })), None);
+        assert_eq!(bash(json!({})), None);
+        assert_eq!(bash(json!(null)), None);
+        // More to read first.
+        for more in ["decision_reason", "blocked_path", "title", "name", "text"] {
+            let mut detail = json!({"tool": "Bash", "input": {"command": "ls"}});
+            detail[more] = json!("x");
+            assert_eq!(line(detail), None, "{more}");
+        }
+        assert_eq!(line(json!({"input": {"command": "npm i"}})), None);
+        // The engine's own.
+        assert_eq!(line(json!({})).unwrap(), "Bash: List files");
+        assert_eq!(line(json!({"decision_reason": "x"})), None);
     }
 
     #[test]

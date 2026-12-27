@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The window's left side: what needs you, projects, chats.
 
 use super::*;
@@ -137,6 +138,7 @@ impl WorkspaceView {
         &mut self,
         phone: bool,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (mut projects, mut threads, unread, unfolded, selected) = {
@@ -203,7 +205,14 @@ impl WorkspaceView {
             .partition(|t| t.status == ThreadStatus::WaitingApproval);
         if !waiting.is_empty() {
             let rows = nest_forks(waiting, &Default::default());
-            let rows = rows.into_iter().map(|r| Nested { depth: 0, ..r }).collect();
+            let rows = rows
+                .into_iter()
+                .map(|r| Nested {
+                    depth: 0,
+                    under: None,
+                    ..r
+                })
+                .collect();
             let rows = self.render_rows(rows, None, 0, &mut drawn, p, cx);
             list = list.child(section(heading("Needs you").text_color(p.red), rows));
         }
@@ -236,6 +245,7 @@ impl WorkspaceView {
                 folded,
                 &unread,
                 &ids,
+                window.last_input_was_touch(),
                 p,
                 cx,
             ));
@@ -287,7 +297,7 @@ impl WorkspaceView {
             .h_full()
             .flex_shrink_0()
             .bg(p.sidebar)
-            .child(self.sidebar_top(phone, p, cx))
+            .child(self.sidebar_top(phone, p, window, cx))
             .children((self.search_open || searching).then(|| self.search_field(p, cx)))
             .child(
                 v_flex()
@@ -384,7 +394,13 @@ impl WorkspaceView {
     }
 
     /// The top strip: traffic lights or the app's name, and two buttons.
-    fn sidebar_top(&self, phone: bool, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn sidebar_top(
+        &self,
+        phone: bool,
+        p: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         h_flex()
             .id("sidebar-titlebar")
             .group("sidebar-top")
@@ -402,7 +418,7 @@ impl WorkspaceView {
             .child(div().flex_1())
             .child(
                 div()
-                    .when(!phone, |d| {
+                    .when(!phone && !window.last_input_was_touch(), |d| {
                         d.invisible().group_hover("sidebar-top", |d| d.visible())
                     })
                     .child(icon_button(
@@ -547,6 +563,7 @@ fn project_row(
     folded: bool,
     unread: &HashSet<ThreadId>,
     all_projects: &[ProjectId],
+    touch: bool,
     p: &Palette,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
@@ -571,7 +588,7 @@ fn project_row(
     };
     let menu = {
         let (store, all) = (store.clone(), all_projects.to_vec());
-        let (this_id, this_name, threads) = (id.clone(), project.name.clone(), threads.len());
+        let (this_id, this_name) = (id.clone(), project.name.clone());
         move |menu: gpui_kit::component::menu::PopupMenu,
               _: &mut Window,
               cx: &mut Context<gpui_kit::component::menu::PopupMenu>| {
@@ -605,14 +622,7 @@ fn project_row(
                     PopupMenuItem::new("Remove Project…")
                         .icon(IconName::Trash)
                         .on_click(move |_, window, cx| {
-                            confirm_remove_project(
-                                s5.clone(),
-                                i5.clone(),
-                                n5.clone(),
-                                threads,
-                                window,
-                                cx,
-                            )
+                            confirm_remove_project(s5.clone(), i5.clone(), n5.clone(), window, cx)
                         }),
                 )
                 .separator();
@@ -659,8 +669,9 @@ fn project_row(
                 .id(SharedString::from(format!("new-wrap-{}", project.id)))
                 .absolute()
                 .right_1p5()
-                .invisible()
-                .group_hover(group, |d| d.visible())
+                .when(!touch, |d| {
+                    d.invisible().group_hover(group, |d| d.visible())
+                })
                 .claims_press()
                 .on_click(|_, _, cx| cx.stop_propagation())
                 .child(icon_button(
@@ -669,7 +680,7 @@ fn project_row(
                     p,
                     cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.new_thread(Some(id.clone()), cx)
+                        this.new_thread(Some(id.clone()), None, cx)
                     }),
                 )),
         )

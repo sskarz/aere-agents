@@ -193,14 +193,13 @@ pub struct WorkspaceView {
     query: String,
     /// The search field shows at the top of the sidebar.
     search_open: bool,
-    /// The chat whose message goes along to the next one opened: it gets
-    /// another folder.
-    pub(crate) moving: Option<ThreadId>,
     /// The window is too narrow for the sidebar beside the conversation,
     /// and whether the sidebar was open before.
     tucked: Option<bool>,
     /// A chat was asked for because none was open.
     welcomed: bool,
+    /// The empty chat whose box got the keys when it came up.
+    ready_to_type: Option<ThreadId>,
     /// The sidebar lists archived threads too.
     show_archived: bool,
     /// Sidebar groups showing their threads idle for over 12 hours: the
@@ -462,8 +461,8 @@ impl WorkspaceView {
             search,
             query: String::new(),
             search_open: false,
-            moving: None,
             welcomed: false,
+            ready_to_type: None,
             tucked: None,
             show_archived: false,
             show_older: Default::default(),
@@ -1238,7 +1237,7 @@ impl WorkspaceView {
             Some(("addproject", text)) => {
                 let text = text.to_owned();
                 cx.defer_in(window, move |this, window, cx| {
-                    let picker = this.add_project(window, cx);
+                    let picker = this.add_project(None, window, cx);
                     picker.update(cx, |p, cx| p.type_text(&text, window, cx));
                 });
             }
@@ -1623,7 +1622,7 @@ impl WorkspaceView {
                 "addproject" => {
                     self.panel_open = false;
                     cx.defer_in(window, |this, window, cx| {
-                        this.add_project(window, cx);
+                        this.add_project(None, window, cx);
                     });
                 }
                 "models" => {
@@ -2550,8 +2549,11 @@ impl WorkspaceView {
             && self.page_notes.get(thread_id).is_none_or(|n| n.is_empty())
             && self.doc_notes.get(thread_id).is_none_or(|n| n.is_empty())
             && self.diff_notes.get(thread_id).is_none_or(|n| n.is_empty());
-        if empty && self.open_request(cx).is_some() {
-            self.answer(loft_protocol::DecisionKind::AllowOnce, cx);
+        let asked = self
+            .selected_model(cx)
+            .is_some_and(|m| m.open_requests().next().is_some());
+        if empty && asked {
+            self.answer(loft_protocol::DecisionKind::AllowOnce, window, cx);
             return;
         }
         self.submit(thread_id, composer, window, cx, true);
@@ -2653,7 +2655,7 @@ impl WorkspaceView {
                     true
                 }
                 "/new" => {
-                    self.new_thread(None, cx);
+                    self.new_thread(None, None, cx);
                     true
                 }
                 "/fork" => {
@@ -3077,43 +3079,44 @@ impl WorkspaceView {
         });
     }
 
-    /// What was typed in a chat comes along when it gets another folder.
-    fn take_moving(
-        &mut self,
-        thread: &Entity<ThreadState>,
-        composer: &Entity<TextareaState>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let to = thread.read(cx).id.clone();
-        let blank = match thread.read(cx).model.as_ref() {
-            Some(m) => m.items.is_empty() && composer.read(cx).value().is_empty(),
-            None => return,
-        };
-        if !self.rendering_focused {
-            return;
+    /// What was typed in a chat comes along when it gets another folder,
+    /// ahead of what is there.
+    fn take_moved(&mut self, to: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        fn join<T>(map: &mut HashMap<ThreadId, Vec<T>>, from: &ThreadId, to: &ThreadId) {
+            if let Some(mut moved) = map.remove(from) {
+                let there = map.entry(to.clone()).or_default();
+                moved.append(there);
+                *there = moved;
+            }
         }
-        let Some(from) = self.moving.take_if(|from| *from != to) else {
+        let moved = self.store.update(cx, |s, _| {
+            let here = s.moved.as_ref().is_some_and(|(_, place)| place == to);
+            here.then(|| s.moved.take()).flatten()
+        });
+        let Some((from, _)) = moved else {
             return;
         };
-        let Some(old) = self.composers.get(&from).cloned().filter(|_| blank) else {
+        join(&mut self.pasted, &from, to);
+        join(&mut self.page_notes, &from, to);
+        join(&mut self.doc_notes, &from, to);
+        join(&mut self.diff_notes, &from, to);
+        if let Some(images) = self.attachments.remove(&from) {
+            self.add_images(to, images, cx);
+        }
+        let Some(old) = self.composers.get(&from).cloned() else {
             return;
         };
         let text = old.read(cx).value().to_string();
-        old.update(cx, |c, cx| c.set_value("", window, cx));
         self.typed.remove(&from);
-        if let Some(images) = self.attachments.remove(&from) {
-            self.attachments.insert(to.clone(), images);
-        }
-        if let Some(pasted) = self.pasted.remove(&from) {
-            self.pasted.insert(to.clone(), pasted);
-        }
         if !text.is_empty() {
-            self.back_to_composer(&to, &text, window, cx);
-            self.typed.insert(to);
+            old.update(cx, |c, cx| c.set_value("", window, cx));
+            self.queue_draft_save(&from, &old, cx);
+            self.back_to_composer(to, &text, window, cx);
+            self.typed.insert(to.clone());
+            if let Some(composer) = self.composers.get(to).cloned() {
+                self.queue_draft_save(to, &composer, cx);
+            }
         }
-        self.queue_draft_save(&from, &old, cx);
-        self.queue_draft_save(&thread.read(cx).id.clone(), composer, cx);
     }
 
     /// Messages the daemon didn't take go back where they were typed.
@@ -3230,17 +3233,13 @@ impl WorkspaceView {
             .unwrap_or(false)
     }
 
-    /// The oldest open approval in the selected thread.
-    fn open_request(&self, cx: &gpui_kit::App) -> Option<loft_protocol::RuntimeRequest> {
+    fn selected_model<'a>(
+        &self,
+        cx: &'a gpui_kit::App,
+    ) -> Option<&'a loft_client::model::ThreadModel> {
         let store = self.store.read(cx);
-        let id = store.selected.as_ref()?;
-        let thread = store.threads.get(id)?.read(cx);
-        thread
-            .model
-            .as_ref()?
-            .open_requests()
-            .min_by_key(|r| r.opened_at_ms)
-            .cloned()
+        let thread = store.threads.get(store.selected.as_ref()?)?;
+        thread.read(cx).model.as_ref()
     }
 
     /// The forms for `thread`'s open questions and plans, made as they
@@ -3290,13 +3289,27 @@ impl WorkspaceView {
         forms
     }
 
-    fn answer(&mut self, decision: loft_protocol::DecisionKind, cx: &mut Context<Self>) {
-        let Some(req) = self.open_request(cx) else {
-            return;
-        };
-        if !req.options.contains(&decision) {
+    /// A shortcut answers the one request that is open and on the screen.
+    /// With several, it can't say which it is for: the buttons do.
+    fn answer(
+        &mut self,
+        decision: loft_protocol::DecisionKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        // The card is drawn, but behind something.
+        if crate::settings::covers_the_window(cx) || window.has_active_dialog(cx) {
             return;
         }
+        let on_screen = self.store.read(cx).requests_on_screen.clone();
+        let Some(req) = self
+            .selected_model(cx)
+            .and_then(|m| m.request_for_key(&on_screen.borrow(), decision))
+            .cloned()
+        else {
+            return;
+        };
         // Questions and plans answer through their form (the answers, the
         // feedback typed).
         if let Some(form) = self.ask_forms.get(&req.id).cloned() {
@@ -3317,13 +3330,15 @@ impl WorkspaceView {
         if self.store.read(cx).is_elsewhere() {
             crate::new_in::open_sources(cx.entity(), &self.store, window, cx);
         } else {
-            self.add_project(window, cx);
+            self.add_project(None, window, cx);
         }
     }
 
     /// Add Project: the built-in folder browser.
+    /// What is typed in the chat `from` goes along to a thread there.
     pub(crate) fn add_project(
         &mut self,
+        from: Option<ThreadId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<crate::folder_picker::FolderPicker> {
@@ -3331,10 +3346,17 @@ impl WorkspaceView {
         use gpui_kit::component::WindowExt as _;
         let store = self.store.clone();
         let picker = cx.new(|cx| FolderPicker::new(store, window, cx));
-        let sub = cx.subscribe_in(&picker, window, |this, _, event, window, cx| {
+        let sub = cx.subscribe_in(&picker, window, move |this, _, event, window, cx| {
             if let FolderPickerEvent::Pick(path) = event {
                 let path = path.to_string_lossy().into_owned();
-                this.store.update(cx, |s, cx| s.add_project(path, cx));
+                let from = from.clone();
+                this.store.update(cx, |s, cx| match from {
+                    None => s.add_project(path, cx),
+                    from => {
+                        let request = loft_protocol::Request::AddProject { path, name: None };
+                        s.make_project(request, from, cx)
+                    }
+                });
             }
             window.close_dialog(cx);
         });
@@ -3731,7 +3753,12 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn new_thread(&mut self, project: Option<ProjectId>, cx: &mut Context<Self>) {
+    pub(crate) fn new_thread(
+        &mut self,
+        project: Option<ProjectId>,
+        from: Option<ThreadId>,
+        cx: &mut Context<Self>,
+    ) {
         let store = self.store.read(cx);
         let project = project
             .or_else(|| {
@@ -3743,7 +3770,7 @@ impl WorkspaceView {
             })
             .or_else(|| store.workspace.projects.first().map(|p| p.id.clone()));
         match project {
-            Some(id) => self.store.update(cx, |s, cx| s.new_thread(id, cx)),
+            Some(id) => self.store.update(cx, |s, cx| s.new_thread(id, from, cx)),
             // No window here: open the folder browser on the next render.
             None => {
                 self.pending_add_project = true;
@@ -4074,7 +4101,7 @@ impl WorkspaceView {
     /// A new thread in a pane of its own (⌘T).
     pub(crate) fn new_pane(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |s, _| s.expect_new_pane());
-        self.new_thread(None, cx);
+        self.new_thread(None, None, cx);
     }
 
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
@@ -4801,7 +4828,26 @@ impl WorkspaceView {
         {
             composer.update(cx, |c, cx| c.set_value(draft, window, cx));
         }
-        self.take_moving(&thread, &composer, window, cx);
+        if thread.read(cx).model.is_some() {
+            let id = thread.read(cx).id.clone();
+            self.take_moved(&id, window, cx);
+        }
+        // An empty chat comes up to be typed in. (A tap doesn't ask for the
+        // keyboard.)
+        if self.rendering_focused {
+            use gpui_kit::component::WindowExt as _;
+            let blank = (thread.read(cx).model.as_ref())
+                .filter(|m| m.items.is_empty())
+                .map(|m| m.thread.id.clone());
+            if blank.is_some()
+                && blank != self.ready_to_type
+                && !window.last_input_was_touch()
+                && !window.has_active_dialog(cx)
+            {
+                composer.update(cx, |c, cx| c.focus(window, cx));
+            }
+            self.ready_to_type = blank;
+        }
         // Where a pending worktree starts, and the controls to change it.
         let pending = thread.read(cx).model.as_ref().and_then(|m| {
             (m.items.is_empty()
@@ -4857,11 +4903,11 @@ impl WorkspaceView {
             !running && suggestion(&model.thread).is_some() && composer.read(cx).value().is_empty();
         // Open approvals whose card isn't on screen (a background subagent's
         // step, or a step inside folded work) are pinned above the composer.
+        // Only these two kinds of rows draw one.
         let shown_items: std::collections::HashSet<usize> = state
             .rows
             .iter()
             .flat_map(|r| match r {
-                crate::store::Row::Item(i) => vec![*i],
                 crate::store::Row::ToolGroup { members } => members.clone(),
                 crate::store::Row::WorkStep {
                     reasoning, tools, ..
@@ -4912,10 +4958,12 @@ impl WorkspaceView {
                     }))
                     .child(crate::items::approval_card(
                         req,
+                        model.only_open_request().is_some(),
                         &self.store,
                         p,
                         &model.thread.cwd,
                         &model.thread.harness,
+                        cx,
                     ))
                     .into_any_element()
             })
@@ -4925,7 +4973,8 @@ impl WorkspaceView {
             .map(|f| f.into_any_element())
             .chain(pinned)
             .collect();
-        let waiting = pinned.is_empty() && model.open_requests().next().is_some();
+        let asked = model.open_requests().count();
+        let waiting = pinned.is_empty() && asked > 0;
         // Nothing said yet, and nothing waiting to be.
         let empty = model.items.is_empty()
             && !state
@@ -5223,10 +5272,21 @@ impl WorkspaceView {
                             .max_w(p.content_width - px(2. * side_pad))
                             .gap_1()
                             .when(!pinned.is_empty(), |d| {
-                                d.child(v_flex().gap_2().pb_2().children(pinned))
+                                // A long one scrolls: its buttons and the box
+                                // below stay in the window.
+                                d.child(
+                                    v_flex()
+                                        .id("pinned-approvals")
+                                        .max_h(window.viewport_size().height * 0.5)
+                                        .overflow_y_scroll()
+                                        .gap_2()
+                                        .pb_2()
+                                        .children(pinned),
+                                )
                             })
-                            // The card that asks is further up.
-                            .when(waiting && !following, |d| {
+                            // The card that asks is further up, or one of
+                            // several may be.
+                            .when(waiting && (!following || asked > 1), |d| {
                                 d.child(
                                     h_flex()
                                         .gap_1p5()
@@ -5235,10 +5295,10 @@ impl WorkspaceView {
                                         .text_sm()
                                         .text_color(p.red)
                                         .child(Icon::new(IconName::ShieldCheck).small())
-                                        .child(format!(
-                                            "{} is waiting for your approval",
-                                            harness_name(&model.thread.harness)
-                                        )),
+                                        .child(match asked {
+                                            1 => "Waiting for your approval".to_owned(),
+                                            n => format!("Waiting for {n} approvals"),
+                                        }),
                                 )
                             })
                             .children(
@@ -5360,9 +5420,19 @@ impl WorkspaceView {
                                             },
                                         )
                                     })
-                                    .drag_over::<gpui_kit::ExternalPaths>(move |d, _, _, _| {
-                                        d.text_color(drop_accent)
-                                    })
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .size_full()
+                                            .rounded(px(aere_ink::Corners::Card.radius()))
+                                            .group_drag_over::<gpui_kit::ExternalPaths>(
+                                                "composer",
+                                                move |d| d.bg(drop_accent.opacity(0.12)),
+                                            ),
+                                    )
+                                    .group("composer")
                                     .on_drop({
                                         let id = thread_id.clone();
                                         cx.listener(
@@ -6186,8 +6256,20 @@ impl WorkspaceView {
         .collect();
         if ready && any && !self.welcomed {
             self.welcomed = true;
+            // With an agent that is there.
+            let first = (store.available_harnesses_all().into_iter())
+                .map(|(id, _)| id)
+                .find(|id| installed(id))
+                .filter(|_| !installed(store.default_harness.as_str()));
             let store = self.store.clone();
-            cx.defer(move |cx| store.update(cx, |s, cx| s.new_chat(cx)));
+            cx.defer(move |cx| {
+                store.update(cx, |s, cx| {
+                    if let Some(id) = first {
+                        s.default_harness = HarnessId(id);
+                    }
+                    s.new_chat(None, cx)
+                })
+            });
         }
         v_flex()
             .flex_1()
@@ -6268,6 +6350,8 @@ fn on_screen(window: &Window) -> Option<gpui_kit::Bounds<gpui_kit::Pixels>> {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
+        // The cards this frame draws say so again.
+        self.store.read(cx).requests_on_screen.borrow_mut().clear();
         let p = Palette::of(cx);
         if std::mem::take(&mut self.pending_add_project) {
             cx.defer_in(window, |this, window, cx| {
@@ -6415,7 +6499,7 @@ impl Render for WorkspaceView {
         });
         let (body, panel) = {
             let panel = self.panel.clone().into_any_element();
-            if show_panel && !maximized {
+            if show_panel {
                 let panel = self.with_terminal_dock(panel, show_dock, &p, window);
                 (body, panel)
             } else {
@@ -6443,7 +6527,7 @@ impl Render for WorkspaceView {
                 .h_full()
                 .w(px(self.sidebar_width * side))
                 .overflow_hidden()
-                .child(self.render_sidebar(phone, &p, cx))
+                .child(self.render_sidebar(phone, &p, window, cx))
         });
         let top = v_flex()
             .flex_none()
@@ -6519,12 +6603,10 @@ impl Render for WorkspaceView {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|this, _: &NewThread, _, cx| this.new_thread(None, cx)))
-            .on_action(
-                cx.listener(|this, _: &NewChat, _, cx| {
-                    this.store.update(cx, |s, cx| s.new_chat(cx))
-                }),
-            )
+            .on_action(cx.listener(|this, _: &NewThread, _, cx| this.new_thread(None, None, cx)))
+            .on_action(cx.listener(|this, _: &NewChat, _, cx| {
+                this.store.update(cx, |s, cx| s.new_chat(None, cx))
+            }))
             .on_action(cx.listener(|this, _: &Interrupt, _, cx| this.interrupt(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
@@ -6587,14 +6669,14 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ApproveOnce, _, cx| {
-                this.answer(loft_protocol::DecisionKind::AllowOnce, cx)
+            .on_action(cx.listener(|this, _: &ApproveOnce, window, cx| {
+                this.answer(loft_protocol::DecisionKind::AllowOnce, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &ApproveSession, _, cx| {
-                this.answer(loft_protocol::DecisionKind::AllowSession, cx)
+            .on_action(cx.listener(|this, _: &ApproveSession, window, cx| {
+                this.answer(loft_protocol::DecisionKind::AllowSession, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &DenyRequest, _, cx| {
-                this.answer(loft_protocol::DecisionKind::Deny, cx)
+            .on_action(cx.listener(|this, _: &DenyRequest, window, cx| {
+                this.answer(loft_protocol::DecisionKind::Deny, window, cx)
             }))
             .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
                 this.panel_open = !this.panel_open;
@@ -7900,10 +7982,13 @@ fn confirm_remove_project(
     store: Entity<AppStore>,
     project_id: ProjectId,
     name: String,
-    threads: usize,
     window: &mut Window,
     cx: &mut gpui_kit::App,
 ) {
+    // All of them, also those listed elsewhere, archived or not.
+    let threads = (store.read(cx).workspace.threads.iter())
+        .filter(|t| t.project_id == project_id)
+        .count();
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
