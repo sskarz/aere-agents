@@ -3,7 +3,10 @@
 //! environment used to spawn agent CLIs (PLAN §1.7, §4.1, §4.5).
 
 pub mod icons;
+mod logs;
 pub mod pricing;
+
+pub use logs::LogFile;
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
@@ -1157,6 +1160,18 @@ pub enum SettingValue {
     Unset,
 }
 
+/// A new file that only this user can read, from its first moment.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // Left by a process of the same number that was killed.
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
+}
+
 /// Set one key in `config.toml` (e.g. `["ui", "theme"]`), keeping the rest
 /// of the file — comments and formatting included — as the user wrote it.
 pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result<()> {
@@ -1178,7 +1193,7 @@ pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = file.with_extension(format!("toml.{}-{n}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, edited)
+    let written = write_private(&tmp, edited.as_bytes())
         .and_then(|()| match std::fs::metadata(&file) {
             Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
             Err(_) => Ok(()),
@@ -1320,26 +1335,38 @@ fn stable_path_var(path: &str) -> String {
         .join(&PATH_SEPARATOR.to_string())
 }
 
+fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let mut cmd = std::process::Command::new(&shell);
+    cmd.args(["-l", "-i", "-c", "env -0"]);
+    printed_env(&mut cmd, timeout).with_context(|| format!("run {shell}"))
+}
+
+/// The environment that `cmd` prints (as `env -0` does).
 // Runs a shell: never in a browser, so std's clock is fine here.
 #[allow(clippy::disallowed_methods)]
-fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
+fn printed_env(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Result<HashMap<String, String>> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let mut child = Command::new(&shell)
-        .args(["-l", "-i", "-c", "env -0"])
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("spawn {shell}"))?;
+        .spawn()?;
 
     let mut stdout = child.stdout.take().context("no stdout")?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+    let (read, reading) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut part = [0; 8192];
+        while let Ok(n @ 1..) = stdout.read(&mut part) {
+            if read.send(part[..n].to_vec()).is_err() {
+                break;
+            }
+        }
     });
 
     let deadline = std::time::Instant::now() + timeout;
@@ -1354,7 +1381,12 @@ fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let buf = reader.join().unwrap_or_default();
+    // To the end, but a program that the shell's own files started can hold
+    // the output open for as long as it runs. All of it was written by now.
+    let mut buf = Vec::new();
+    while let Ok(part) = reading.recv_timeout(Duration::from_secs(1)) {
+        buf.extend(part);
+    }
     Ok(parse_env_nul(&buf))
 }
 
@@ -1529,11 +1561,40 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&home), 0o700);
-        std::fs::write(paths.config_file(), "").unwrap();
-        std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o600))
+        write_setting(&paths, &["ui", "theme"], SettingValue::Str("dark".into())).unwrap();
+        assert_eq!(mode(&paths.config_file()), 0o600, "a new one");
+        // One the person opened to others stays as they made it.
+        std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o640))
             .unwrap();
         write_setting(&paths, &["ui", "theme"], SettingValue::Str("dark".into())).unwrap();
-        assert_eq!(mode(&paths.config_file()), 0o600);
+        assert_eq!(mode(&paths.config_file()), 0o640);
+    }
+
+    /// A shell's own files can start a program that never ends and has the
+    /// output open.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_environment_does_not_wait_for_what_the_shell_started() {
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.args(["-c", "sleep 60 & printf 'A=1\\0'"]);
+        let begun = std::time::Instant::now();
+        let env = printed_env(&mut shell, Duration::from_secs(40)).unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(50));
+        assert_eq!(env, [("A".to_owned(), "1".to_owned())].into());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_replaces_one_left_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new");
+        std::fs::write(&file, "left by another, and longer").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&file, b"mine").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

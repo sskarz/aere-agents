@@ -1,26 +1,72 @@
+// Changed for Aere Agents.
 //! Per-thread worktrees (ADR-0008, PLAN §5.2): created on a new
 //! `agentloft/<slug>` branch, removed on archive, squash-merged back.
 
-use super::{git, run};
+use super::{git, git_no_hooks, run};
 use anyhow::{Result, bail};
 use std::path::Path;
 
+/// Refuses a branch, remote or commit name that git would take for
+/// something else: an option, a refspec, a range, a folder or an address.
+/// Such names come from requests and from other people's repositories, and
+/// git's own rules for a ref's name rule all of them out.
+pub fn plain(names: &[&str]) -> Result<()> {
+    for name in names {
+        let fits = !name.starts_with('-')
+            && !name.contains("..")
+            && !name.contains("@{")
+            && !name.contains(|c: char| c.is_control() || " ~^:?*[\\".contains(c))
+            && name
+                .split('/')
+                .all(|part| !part.is_empty() && !part.starts_with('.'));
+        if !fits {
+            bail!("`{}` is not a name git can use", name.escape_debug());
+        }
+    }
+    Ok(())
+}
+
 /// The checked-out branch, or `None` when HEAD is detached / unborn.
 pub fn current_branch(dir: &Path) -> Option<String> {
-    run(git(dir).args(["symbolic-ref", "--short", "-q", "HEAD"]))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    // Not `--short`: with a tag of that name it says `heads/main`.
+    let head = run(git(dir).args(["symbolic-ref", "-q", "HEAD"])).ok()?;
+    Some(head.trim().strip_prefix("refs/heads/")?.to_owned())
+}
+
+fn ref_exists(dir: &Path, full: &str) -> bool {
+    run(git(dir).args(["show-ref", "--verify", "-q", full])).is_ok()
 }
 
 fn branch_exists(dir: &Path, branch: &str) -> bool {
-    run(git(dir).args([
-        "show-ref",
-        "--verify",
-        "-q",
-        &format!("refs/heads/{branch}"),
-    ]))
-    .is_ok()
+    ref_exists(dir, &format!("refs/heads/{branch}"))
+}
+
+/// The full name of `remote`'s `branch`, as last fetched.
+pub fn remote_ref(remote: &str, branch: &str) -> String {
+    format!("refs/remotes/{remote}/{branch}")
+}
+
+/// What git is told for a branch (`main`, `origin/main`): its full name,
+/// which no tag or other branch shares. A full name, `HEAD` and a commit's
+/// id stay as they are.
+pub(crate) fn full(repo: &Path, rev: &str) -> Result<String> {
+    plain(&[rev])?;
+    let id = matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit());
+    if !id && rev != "HEAD" && !rev.starts_with("refs/") {
+        for place in ["heads", "remotes"] {
+            let full = format!("refs/{place}/{rev}");
+            if ref_exists(repo, &full) {
+                return Ok(full);
+            }
+        }
+    }
+    Ok(rev.to_owned())
+}
+
+fn remotes(repo: &Path) -> Vec<String> {
+    run(git(repo).arg("remote"))
+        .map(|out| out.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 /// A short, branch-safe slug from free text ("Add a greet() fn!" →
@@ -49,23 +95,9 @@ pub fn slugify(text: &str, max: usize) -> String {
 
 /// Remotes that have `branch`, as last fetched (`origin/<branch>` …).
 fn remotes_with(repo: &Path, branch: &str) -> Vec<String> {
-    let Ok(remotes) = run(git(repo).arg("remote")) else {
-        return Vec::new();
-    };
+    let mut remotes = remotes(repo);
+    remotes.retain(|r| ref_exists(repo, &remote_ref(r, branch)));
     remotes
-        .lines()
-        .filter(|r| !r.is_empty())
-        .filter(|r| {
-            run(git(repo).args([
-                "show-ref",
-                "--verify",
-                "-q",
-                &format!("refs/remotes/{r}/{branch}"),
-            ]))
-            .is_ok()
-        })
-        .map(str::to_owned)
-        .collect()
 }
 
 /// `prefix/<slug>`, suffixed `-2`, `-3`, … if the branch already exists,
@@ -84,6 +116,8 @@ pub fn unique_branch(repo: &Path, prefix: &str, slug: &str) -> String {
 
 /// `git worktree add -b <branch> <path> <base>`.
 pub fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
+    plain(&[branch])?;
+    let base = full(repo, base)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -97,7 +131,7 @@ pub fn add(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<()> {
         "-b",
         branch,
         &path,
-        base,
+        &base,
     ]))?;
     Ok(())
 }
@@ -142,15 +176,10 @@ pub fn branches(repo: &Path) -> Result<BranchList> {
 /// `master`, else `init.defaultBranch`, else the checked-out branch.
 pub fn default_branch(repo: &Path) -> Option<String> {
     let trimmed = |s: String| Some(s.trim().to_owned()).filter(|s| !s.is_empty());
-    if let Some(head) = run(git(repo).args([
-        "symbolic-ref",
-        "--quiet",
-        "--short",
-        "refs/remotes/origin/HEAD",
-    ]))
-    .ok()
-    .and_then(trimmed)
-        && let Some(name) = head.strip_prefix("origin/")
+    if let Some(head) = run(git(repo).args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]))
+        .ok()
+        .and_then(trimmed)
+        && let Some(name) = head.strip_prefix("refs/remotes/origin/")
     {
         return Some(name.to_owned());
     }
@@ -174,28 +203,47 @@ pub fn fetch(
     branch: &str,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
-    let mut cmd = git(repo);
+    plain(&[remote, branch])?;
+    if !remotes(repo).iter().any(|r| r == remote) {
+        bail!("this repository has no remote named `{remote}`");
+    }
+    let mut cmd = git_no_hooks(repo);
     cmd.envs(env)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
-        .args(["fetch", "-q", "--no-tags", remote, branch]);
+        .args(["fetch", "-q", "--no-tags", remote])
+        .arg(format!("refs/heads/{branch}"));
     run(&mut cmd)?;
     Ok(())
 }
 
 /// Whether `rev` names a commit (`main`, `origin/main`, a sha).
 pub fn rev_exists(repo: &Path, rev: &str) -> bool {
-    run(git(repo).args(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")])).is_ok()
+    tip(repo, rev).is_ok()
 }
 
 /// `git worktree add <path> <branch>` for an existing branch (unarchive).
 pub fn add_existing(repo: &Path, path: &Path, branch: &str) -> Result<()> {
+    plain(&[branch])?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let path = path.to_string_lossy();
     run(git(repo).args(["worktree", "add", "-q", &path, branch]))?;
     Ok(())
+}
+
+/// Whether the folder `dir` of a checkout is really in it: not above it or
+/// elsewhere, by its name or by a link on the way.
+fn dir_inside(checkout: &Path, dir: &str) -> bool {
+    use std::path::Component;
+    Path::new(dir)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        && checkout
+            .canonicalize()
+            .and_then(|root| Ok(checkout.join(dir).canonicalize()?.starts_with(root)))
+            .unwrap_or(false)
 }
 
 /// Copy untracked files matching `patterns` (paths relative to the repo,
@@ -208,7 +256,7 @@ pub fn copy_untracked(from: &Path, to: &Path, patterns: &[String]) -> Vec<String
             Some((dir, name)) => (dir, name),
             None => ("", pattern.as_str()),
         };
-        if dir.split('/').any(|c| c == "..") {
+        if !dir_inside(from, dir) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(from.join(dir)) else {
@@ -222,12 +270,18 @@ pub fn copy_untracked(from: &Path, to: &Path, patterns: &[String]) -> Vec<String
             } else {
                 format!("{dir}/{file}")
             };
-            if !is_file || !wildcard(name, &file) || to.join(&rel).exists() {
+            // `symlink_metadata`: a link there that leads nowhere yet counts.
+            if !is_file || !wildcard(name, &file) || to.join(&rel).symlink_metadata().is_ok() {
                 continue;
             }
-            if let Some(parent) = to.join(&rel).parent() {
-                let _ = std::fs::create_dir_all(parent);
+            // Looked at before the folders are made: one may be a link.
+            let there = Path::new(dir)
+                .ancestors()
+                .find(|p| to.join(p).symlink_metadata().is_ok());
+            if !there.is_some_and(|p| dir_inside(to, &p.to_string_lossy())) {
+                continue;
             }
+            let _ = std::fs::create_dir_all(to.join(dir));
             if std::fs::copy(entry.path(), to.join(&rel)).is_ok() {
                 copied.push(rel);
             }
@@ -260,7 +314,7 @@ fn wildcard(pattern: &str, name: &str) -> bool {
 
 /// Tracked changes or untracked (non-ignored) files present.
 pub fn is_dirty(dir: &Path) -> Result<bool> {
-    let out = run(git(dir).args(["status", "--porcelain", "-z"]))?;
+    let out = run(git(dir).args(["status", "--porcelain", "-z", "--untracked-files=normal"]))?;
     Ok(!out.is_empty())
 }
 
@@ -354,8 +408,9 @@ pub fn prune(repo: &Path) -> Result<()> {
 
 /// The commit a branch (or any rev) points at.
 pub fn tip(repo: &Path, rev: &str) -> Result<String> {
+    let commit = format!("{}^{{commit}}", full(repo, rev)?);
     Ok(
-        run(git(repo).args(["rev-parse", "--verify", "-q", &format!("{rev}^{{commit}}")]))?
+        run(git(repo).args(["rev-parse", "--verify", "-q", &commit]))?
             .trim()
             .to_owned(),
     )
@@ -370,12 +425,14 @@ pub fn has_branch(repo: &Path, branch: &str) -> bool {
 /// ([`landed`]). A squash-merged branch is never "merged" to git, so `-d`
 /// would refuse it.
 pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
+    plain(&[branch])?;
     run(git(repo).args(["branch", "-D", branch]))?;
     Ok(())
 }
 
 /// Bring a deleted branch back at `commit`.
 pub fn restore_branch(repo: &Path, branch: &str, commit: &str) -> Result<()> {
+    plain(&[branch, commit])?;
     run(git(repo).args(["branch", branch, commit]))?;
     Ok(())
 }
@@ -403,13 +460,13 @@ fn created_at(repo: &Path, branch: &str) -> Option<String> {
 /// fast-forward or merge commit. A branch that never moved from where it
 /// was made (no work yet) is not counted.
 pub fn landed(repo: &Path, branch: &str, into: &str) -> Result<bool> {
-    let ahead = run(git(repo).args(["rev-list", "--count", &format!("{into}..{branch}")]))?;
-    if ahead.trim() == "0" {
+    if ahead(repo, branch, into)? == 0 {
         // All of it is in `into`: landed if there was something.
         let tip = tip(repo, branch)?;
         return Ok(created_at(repo, branch).is_some_and(|start| start != tip));
     }
-    let (tree, conflicts) = merge_tree(repo, into, branch)?;
+    let into = full(repo, into)?;
+    let (tree, conflicts) = merge_tree(repo, &into, &full(repo, branch)?)?;
     if !conflicts.is_empty() {
         return Ok(false);
     }
@@ -419,15 +476,16 @@ pub fn landed(repo: &Path, branch: &str, into: &str) -> Result<bool> {
 
 /// The remote `base` comes from: the one configured for it, else `origin`.
 pub fn base_remote(repo: &Path, base: &str) -> Option<String> {
-    let remotes = run(git(repo).arg("remote")).ok()?;
+    let remotes = remotes(repo);
+    // It can also be an address, or `.` for this repository.
     let configured = run(git(repo).args(["config", &format!("branch.{base}.remote")]))
         .ok()
         .map(|r| r.trim().to_owned())
-        .filter(|r| remotes.lines().any(|l| l == r));
-    configured.or_else(|| remotes.lines().find(|r| *r == "origin").map(str::to_owned))
+        .filter(|r| remotes.contains(r));
+    configured.or_else(|| remotes.into_iter().find(|r| r == "origin"))
 }
 
-/// The revs `base` can be met at: the remote's copy (fetched first with
+/// The full names `base` can be met at: the remote's copy (fetched first with
 /// `fetch_env`; offline, the last fetched copy), then the local branch.
 pub fn base_revs(
     repo: &Path,
@@ -441,13 +499,13 @@ pub fn base_revs(
         {
             tracing::debug!("fetch {remote}/{base}: {err:#}");
         }
-        let rev = format!("{remote}/{base}");
-        if rev_exists(repo, &rev) {
+        let rev = remote_ref(&remote, base);
+        if ref_exists(repo, &rev) {
             revs.push(rev);
         }
     }
-    if rev_exists(repo, base) {
-        revs.push(base.to_owned());
+    if branch_exists(repo, base) {
+        revs.push(format!("refs/heads/{base}"));
     }
     revs
 }
@@ -502,7 +560,7 @@ pub fn pushed_to(repo: &Path, branch: &str) -> Option<String> {
     let local = tip(repo, branch).ok()?;
     remotes_with(repo, branch)
         .into_iter()
-        .find(|r| tip(repo, &format!("{r}/{branch}")).is_ok_and(|t| t == local))
+        .find(|r| tip(repo, &remote_ref(r, branch)).is_ok_and(|t| t == local))
 }
 
 /// A `git push` in `dir` that signs in like [`commit_and_push`] does.
@@ -533,8 +591,10 @@ pub fn delete_remote_branch(
     env: &std::collections::HashMap<String, String>,
     gh: Option<&Path>,
 ) -> Result<()> {
+    plain(&[remote, branch])?;
     let mut cmd = push_command(repo, env, gh);
-    cmd.args(["-q", remote, "--delete", branch]);
+    cmd.args(["-q", remote, "--delete"])
+        .arg(format!("refs/heads/{branch}"));
     match run(&mut cmd) {
         Ok(_) => Ok(()),
         Err(err) if err.to_string().contains("remote ref does not exist") => {
@@ -584,24 +644,23 @@ pub fn list(repo: &Path) -> Result<Vec<WorktreeEntry>> {
 pub fn branches_under(repo: &Path, prefix: &str) -> Result<Vec<String>> {
     let out = run(git(repo).args([
         "for-each-ref",
-        "--format=%(refname:short)",
+        "--format=%(refname)",
         &format!("refs/heads/{prefix}/"),
     ]))?;
     Ok(out
         .lines()
-        .filter(|l| !l.is_empty())
+        .filter_map(|l| l.strip_prefix("refs/heads/"))
         .map(str::to_owned)
         .collect())
 }
 
 /// How many commits `branch` has that `into` doesn't.
 pub fn ahead(repo: &Path, branch: &str, into: &str) -> Result<u32> {
-    Ok(
-        run(git(repo).args(["rev-list", "--count", &format!("{into}..{branch}")]))?
-            .trim()
-            .parse()
-            .unwrap_or(0),
-    )
+    let range = format!("{}..{}", full(repo, into)?, full(repo, branch)?);
+    Ok(run(git(repo).args(["rev-list", "--count", &range, "--"]))?
+        .trim()
+        .parse()
+        .unwrap_or(0))
 }
 
 /// The tree a merge of `branch` into `base` would produce, and the files
@@ -645,29 +704,33 @@ pub fn commit_and_push(
     env: &std::collections::HashMap<String, String>,
     gh: Option<&Path>,
 ) -> Result<String> {
+    plain(&[branch, base])?;
     if is_dirty(worktree)? {
         run(git(worktree).args(["add", "-A"]))?;
         run(git(worktree).args(["commit", "-q", "--no-verify", "-m", message]))?;
     }
-    let fork_point = run(git(worktree).args(["merge-base", base, branch]))?;
+    let (from, to) = (full(worktree, base)?, full(worktree, branch)?);
+    let fork_point = run(git(worktree).args(["merge-base", &from, &to]))?;
     if git(worktree)
-        .args(["diff", "--quiet", fork_point.trim(), branch])
+        .args([
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            fork_point.trim(),
+            &to,
+            "--",
+        ])
         .status()?
         .success()
     {
         bail!("nothing to open a pull request for: `{branch}` changes no files on `{base}`");
     }
-    let remotes = run(git(worktree).arg("remote"))?;
-    let configured = run(git(worktree).args(["config", &format!("branch.{base}.remote")]))
-        .ok()
-        .map(|r| r.trim().to_owned())
-        .filter(|r| !r.is_empty());
-    let remote = configured
-        .or_else(|| remotes.lines().find(|r| *r == "origin").map(str::to_owned))
-        .or_else(|| remotes.lines().next().map(str::to_owned))
+    let remote = base_remote(worktree, base)
+        .or_else(|| remotes(worktree).into_iter().next())
         .ok_or_else(|| anyhow::anyhow!("this repository has no remote to push to"))?;
     let mut cmd = push_command(worktree, env, gh);
-    cmd.args(["-q", "-u", &remote, &format!("{branch}:{branch}")]);
+    cmd.args(["-q", "-u", &remote]);
+    cmd.arg(format!("{to}:refs/heads/{branch}"));
     run(&mut cmd)?;
     Ok(remote)
 }
@@ -689,6 +752,7 @@ pub fn squash_merge(
     base: &str,
     message: &str,
 ) -> Result<MergeOutcome> {
+    plain(&[branch, base])?;
     if current_branch(repo).as_deref() != Some(base) {
         bail!("check out `{base}` in {} first", repo.display());
     }
@@ -696,11 +760,11 @@ pub fn squash_merge(
         run(git(worktree).args(["add", "-A"]))?;
         run(git(worktree).args(["commit", "-q", "--no-verify", "-m", message]))?;
     }
-    let ahead = run(git(repo).args(["rev-list", "--count", &format!("{base}..{branch}")]))?;
-    if ahead.trim() == "0" {
+    if ahead(repo, branch, base)? == 0 {
         bail!("nothing to merge: `{branch}` has no changes beyond `{base}`");
     }
-    let (tree, conflicts) = merge_tree(repo, base, branch)?;
+    let (from, to) = (full(repo, base)?, full(repo, branch)?);
+    let (tree, conflicts) = merge_tree(repo, &from, &to)?;
     if !conflicts.is_empty() {
         bail!(
             "merging `{branch}` into `{base}` would conflict in: {}",
@@ -709,11 +773,11 @@ pub fn squash_merge(
     }
     // Commits ahead can still change nothing: an empty checkpoint, or work
     // already on `base` by another route.
-    let base_tree = run(git(repo).args(["rev-parse", &format!("{base}^{{tree}}")]))?;
+    let base_tree = run(git(repo).args(["rev-parse", &format!("{from}^{{tree}}")]))?;
     if tree == base_tree.trim() {
         bail!("nothing to merge: `{branch}` changes no files on `{base}`");
     }
-    run(git(repo).args(["merge", "--squash", "-q", branch]))?;
+    run(git(repo).args(["merge", "--squash", "--ff", "-q", &to]))?;
     if let Err(err) = run(git(repo).args(["commit", "-q", "-m", message])) {
         // Leave the main checkout as it was.
         let _ = run(git(repo).args(["reset", "-q", "--merge"]));
@@ -722,7 +786,7 @@ pub fn squash_merge(
     let commit = run(git(repo).args(["rev-parse", "HEAD"]))?
         .trim()
         .to_owned();
-    let files = run(git(repo).args(["diff", "--name-only", "HEAD~1", "HEAD"]))?
+    let files = run(git(repo).args(["diff", "--name-only", "HEAD~1", "HEAD", "--"]))?
         .lines()
         .filter(|l| !l.is_empty())
         .count();
@@ -750,9 +814,7 @@ mod tests {
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        run(git(d).args(["init", "-q", "-b", "main"])).unwrap();
-        run(git(d).args(["config", "user.name", "t"])).unwrap();
-        run(git(d).args(["config", "user.email", "t@t"])).unwrap();
+        crate::test_repo(d);
         std::fs::write(d.join("a.txt"), "one\n").unwrap();
         std::fs::write(d.join(".gitignore"), ".env*\n").unwrap();
         commit_all(d, "init");
@@ -777,6 +839,178 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.contains(ASIDE))
             .collect()
+    }
+
+    /// Every way in from outside: a name is a name, or it is refused before
+    /// git sees it.
+    #[test]
+    fn only_names_reach_git() {
+        for good in [
+            "main",
+            "agentloft/fix-2",
+            "origin/main",
+            "HEAD",
+            "v1.0",
+            "a@b",
+            "ä",
+        ] {
+            plain(&[good]).unwrap();
+        }
+        let dir = repo();
+        let root = dir.path();
+        let env = std::env::vars().collect();
+        let wt = root.join("wt");
+        for bad in [
+            "", "-x", "--all", "a..b", "a:b", "+a:b", "a b", "a\nb", "@{-1}", "a^", "/tmp", "../x",
+            "a//b", "a/", "*", "HEAD~0", "a?", "[a]", "a\\b", ".a/b",
+        ] {
+            assert!(plain(&["main", bad]).is_err(), "{bad:?}");
+            let refused = |result: Result<()>| {
+                let err = result.expect_err(bad).to_string();
+                assert!(err.contains("not a name git can use"), "{bad:?}: {err}");
+            };
+            assert!(!rev_exists(root, bad), "{bad:?}");
+            refused(add(root, &wt, "agentloft/x", bad));
+            refused(add(root, &wt, bad, "main"));
+            refused(add_existing(root, &wt, bad));
+            refused(fetch(root, bad, "main", &env));
+            refused(fetch(root, "origin", bad, &env));
+            refused(tip(root, bad).map(drop));
+            refused(delete_branch(root, bad));
+            refused(restore_branch(root, bad, "main"));
+            refused(restore_branch(root, "x", bad));
+            refused(landed(root, "main", bad).map(drop));
+            refused(landed(root, bad, "main").map(drop));
+            refused(ahead(root, bad, "main").map(drop));
+            refused(delete_remote_branch(root, "origin", bad, &env, None));
+            refused(delete_remote_branch(root, bad, "main", &env, None));
+            refused(commit_and_push(root, "main", bad, "m", &env, None).map(drop));
+            refused(commit_and_push(root, bad, "main", "m", &env, None).map(drop));
+            refused(squash_merge(root, root, bad, "main", "m").map(drop));
+            refused(squash_merge(root, root, "main", bad, "m").map(drop));
+        }
+        assert!(!wt.exists());
+        assert_eq!(branches(root).unwrap().local, ["main"]);
+    }
+
+    /// Also when a tag has the same name.
+    #[test]
+    fn a_branch_is_meant_by_its_name() {
+        let dir = repo();
+        let root = dir.path();
+        let parent = tempfile::tempdir().unwrap();
+        let wt = parent.path().join("wt");
+        let branch = "agentloft/x";
+        add(root, &wt, branch, "main").unwrap();
+        std::fs::write(wt.join("first"), "").unwrap();
+        commit_all(&wt, "first");
+        run(git(&wt).args(["tag", branch])).unwrap();
+        run(git(&wt).args(["reset", "-q", "--hard", "HEAD~1"])).unwrap();
+        std::fs::write(wt.join("second"), "").unwrap();
+        commit_all(&wt, "second");
+        run(git(&wt).args(["tag", "main"])).unwrap();
+
+        assert_eq!(ahead(root, branch, "main").unwrap(), 1);
+        assert!(!landed(root, branch, "main").unwrap());
+        let head = run(git(&wt).args(["rev-parse", "HEAD"])).unwrap();
+        assert_eq!(tip(root, branch).unwrap(), head.trim());
+        let other = parent.path().join("other");
+        add(root, &other, "agentloft/y", "main").unwrap();
+        assert!(!other.join("second").exists(), "started from the tag");
+
+        squash_merge(root, &wt, branch, "main", "Merge").unwrap();
+        assert!(root.join("second").exists() && !root.join("first").exists());
+
+        // Nor `HEAD`, nor the remote's copy.
+        run(git(root).args(["update-ref", "refs/heads/HEAD", branch])).unwrap();
+        let main = run(git(root).args(["rev-parse", "refs/heads/main"])).unwrap();
+        assert_eq!(tip(root, "HEAD").unwrap(), main.trim());
+        run(git(root).args(["update-ref", "refs/remotes/origin/main", "main~1"])).unwrap();
+        run(git(root).args(["remote", "add", "origin", "/nowhere"])).unwrap();
+        run(git(root).args(["branch", "origin/main", "refs/heads/main"])).unwrap();
+        let revs = base_revs(root, "main", None);
+        assert_eq!(revs, ["refs/remotes/origin/main", "refs/heads/main"]);
+        assert!(!landed(root, branch, &revs[0]).unwrap());
+
+        // Nor a branch for the commit whose id it has as a name.
+        run(git(root).args(["update-ref", "-d", "refs/heads/HEAD"])).unwrap();
+        run(git(root).args(["branch", head.trim(), "refs/heads/main"])).unwrap();
+        assert_eq!(tip(root, head.trim()).unwrap(), head.trim());
+    }
+
+    /// A base branch can follow an address or this repository itself, and a
+    /// folder passes for a remote: only the remotes by name are used.
+    #[test]
+    fn only_remotes_are_fetched_from_and_pushed_to() {
+        let dir = repo();
+        let root = dir.path();
+        let parent = tempfile::tempdir().unwrap();
+        let env = std::env::vars().collect();
+        let bare = |path: &Path| {
+            run(git(parent.path())
+                .args(["init", "-q", "--bare", "-b", "main"])
+                .arg(path))
+            .unwrap();
+        };
+        bare(&root.join("nested"));
+        let err = fetch(root, "nested", "main", &env).unwrap_err();
+        assert!(err.to_string().contains("no remote named"), "{err}");
+
+        let (origin, elsewhere) = (parent.path().join("origin"), parent.path().join("other"));
+        bare(&origin);
+        bare(&elsewhere);
+        run(git(root).args(["remote", "add", "origin"]).arg(&origin)).unwrap();
+        std::fs::remove_dir_all(root.join("nested")).unwrap();
+        for (n, follows) in [&*elsewhere.to_string_lossy(), "."].iter().enumerate() {
+            run(git(root).args(["config", "branch.main.remote", follows])).unwrap();
+            let branch = format!("agentloft/{n}");
+            let wt = parent.path().join(format!("wt{n}"));
+            add(root, &wt, &branch, "main").unwrap();
+            std::fs::write(wt.join("new"), "").unwrap();
+            commit_all(&wt, "work");
+            for name in [&branch, "main"] {
+                run(git(&wt).args(["tag", "-f", name])).unwrap();
+            }
+            let to = commit_and_push(&wt, &branch, "main", "New", &env, None).unwrap();
+            assert_eq!(to, "origin");
+            assert!(branch_exists(&origin, &branch) && !branch_exists(&elsewhere, &branch));
+        }
+    }
+
+    #[test]
+    fn copies_come_from_the_checkout_and_stay_in_the_worktree() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "s").unwrap();
+        let from = outside.path().join("from");
+        let to = outside.path().join("to");
+        std::fs::create_dir_all(from.join("conf")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("conf/local"), "l").unwrap();
+        let copy = |patterns: &[&str]| {
+            let patterns: Vec<String> = patterns.iter().map(|p| (*p).to_owned()).collect();
+            copy_untracked(&from, &to, &patterns)
+        };
+        let absolute = format!("{}/*", outside.path().display());
+        assert!(copy(&["../*", "conf/../../*", &absolute]).is_empty());
+        assert_eq!(copy(&["conf/*"]), ["conf/local"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Read through a link that leaves the checkout.
+            symlink(outside.path(), from.join("link")).unwrap();
+            assert!(copy(&["link/*"]).is_empty());
+            // Written through one in the new worktree, as a folder or a file.
+            std::fs::create_dir(from.join("dir")).unwrap();
+            std::fs::write(from.join("dir/new"), "n").unwrap();
+            std::fs::write(from.join("dangling"), "n").unwrap();
+            symlink(outside.path(), to.join("dir")).unwrap();
+            symlink(outside.path().join("new"), to.join("dangling")).unwrap();
+            std::fs::create_dir(from.join("dir/deep")).unwrap();
+            std::fs::write(from.join("dir/deep/new"), "n").unwrap();
+            assert!(copy(&["dir/*", "dir/deep/*", "dangling"]).is_empty());
+            assert!(!outside.path().join("new").exists());
+            assert!(!outside.path().join("deep").exists());
+        }
     }
 
     #[test]
@@ -852,11 +1086,12 @@ mod tests {
         let url = remote.path().to_string_lossy().into_owned();
         run(git(root).args(["remote", "add", "origin", &url])).unwrap();
         run(git(root).args(["push", "-q", "origin", "main"])).unwrap();
+        run(git(root).args(["push", "-q", "origin", "main:refs/tags/main"])).unwrap();
         let other = tempfile::tempdir().unwrap();
         run(git(other.path()).args(["clone", "-q", &url, "."])).unwrap();
         std::fs::write(other.path().join("remote.txt"), "new\n").unwrap();
         commit_all(other.path(), "remote work");
-        run(git(other.path()).args(["push", "-q", "origin", "main"])).unwrap();
+        run(git(other.path()).args(["push", "-q", "origin", "HEAD:refs/heads/main"])).unwrap();
         run(git(root).args(["branch", "-q", "local-only"])).unwrap();
 
         let env = std::env::vars().collect();
