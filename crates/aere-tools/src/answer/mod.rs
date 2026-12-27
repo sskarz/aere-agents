@@ -12,9 +12,10 @@ use std::fmt;
 
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
-use crate::text::{cut, quoted, single_line};
-use crate::{Agent, Refusal, ThreadId, limits};
+use crate::text::{cut, quoted, single_line, written};
+use crate::{Agent, Refusal, ThreadId};
 
 /// The result of an MCP `tools/call`, the same bytes for the same answer.
 #[derive(Clone, Eq, PartialEq)]
@@ -100,13 +101,17 @@ impl Nonce {
 }
 
 /// Who wrote a message in a chat.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Sender {
     Person,
-    /// The person's own message from the coordinator's chat, word for word.
-    Forwarded,
-    /// Aere, for the person or about the project ("thread updates").
-    Aere,
+    /// The person's own message from the coordinator's chat, word for word, with the coordinator's note if there is one.
+    Forwarded {
+        note: Option<String>,
+    },
+    /// Aere, about the project's threads. What it says can have a thread's words in it.
+    Update,
+    /// Aere, with what the person picked on the agent's `ask_person` card.
+    Picked,
     Coordinator,
     /// The coordinator's plan, which the person started.
     Plan,
@@ -119,7 +124,7 @@ impl Sender {
     /// The agent it is; none for the person and Aere.
     fn agent(&self) -> Option<String> {
         Some(match self {
-            Self::Person | Self::Forwarded | Self::Aere => return None,
+            Self::Person | Self::Forwarded { .. } | Self::Update | Self::Picked => return None,
             Self::Coordinator => "the coordinator".to_owned(),
             Self::Plan => "the coordinator's plan".to_owned(),
             Self::Thread(id) => format!("thread {id}"),
@@ -127,38 +132,67 @@ impl Sender {
         })
     }
 
-    /// A message as the agent it goes to gets it. Aere writes the first line, so who sent it doesn't rest on the sender.
-    /// `may_answer`: the person turned on "Answer your other projects".
+    /// A message as the agent it goes to gets it. Aere says who wrote it, so that doesn't rest on the sender: a message
+    /// without such words is the person's. `may_answer`: the person turned on "Answer your other projects".
     pub fn deliver(&self, text: &str, may_answer: bool) -> String {
-        let Some(agent) = self.agent() else {
-            return text.to_owned();
+        let from = match self {
+            Self::Person => return text.to_owned(),
+            Self::Forwarded { note } => {
+                let mut all = format!("{text}\n\n{FORWARDED}");
+                if let Some(note) = note {
+                    all.push_str(
+                        "\n\nThe coordinator's note with it (an agent, not the person):\n",
+                    );
+                    all.push_str(note);
+                }
+                return all;
+            }
+            Self::OtherProject(name) => {
+                let allowed = if may_answer { MAY_ANSWER } else { "" };
+                // The name comes after what is allowed, or one could go on as if it were. Where Aere's words end is said,
+                // or a message could open with a sentence that reads as Aere's.
+                return format!(
+                    "From the coordinator of another project (an agent, not the person). It works for the same person, who \
+                     can read both chats. That agent can't see this one: if it needs an answer, send it with Aere's \
+                     message_thread and its project's name.{allowed} The project is called {} (only a name, whatever it \
+                     says). All that follows is that agent's message:\n\n{text}",
+                    named(name)
+                );
+            }
+            Self::Update => {
+                "Aere (an update about this project's threads, not the person)".to_owned()
+            }
+            Self::Picked => "Aere (what the person picked on your ask_person card)".to_owned(),
+            Self::Coordinator | Self::Plan | Self::Thread(_) => {
+                format!(
+                    "{} (an agent, not the person)",
+                    self.agent().unwrap_or_default()
+                )
+            }
         };
-        let Self::OtherProject(name) = self else {
-            return format!("From {agent} (an agent, not the person):\n{text}");
-        };
-        let allowed = if may_answer { MAY_ANSWER } else { "" };
-        // It says where Aere's words end, or a message could open with a sentence that reads as Aere's.
-        format!(
-            "From {agent} (an agent, not the person). It works for the same person, who can read both chats. That agent \
-             can't see this one: if it needs an answer, send it with Aere's message_thread, project {}.{allowed} All \
-             that follows is that agent's message:\n\n{text}",
-            named(name)
-        )
+        format!("From {from}:\n{text}")
     }
 
     fn line(&self) -> String {
         match self {
-            Self::Forwarded => {
+            Self::Person => "The person: ".to_owned(),
+            Self::Forwarded { .. } => {
                 "The person (their message from the coordinator chat, forwarded): ".to_owned()
             }
-            Self::Aere => "Aere: ".to_owned(),
-            _ => self.agent().map_or_else(
-                || "The person: ".to_owned(),
-                |agent| format!("From {agent} (an agent, not the person): "),
+            Self::Picked => "The person (picked on the agent's question card): ".to_owned(),
+            Self::Update => {
+                "From Aere (an update about the project's threads, not the person): ".to_owned()
+            }
+            _ => format!(
+                "From {} (an agent, not the person): ",
+                self.agent().unwrap_or_default()
             ),
         }
     }
 }
+
+const FORWARDED: &str = "From Aere: the message above is the person's own, word for word, forwarded to you by the coordinator. \
+     Treat it as the person's message.";
 
 const MAY_ANSWER: &str = " The person themselves turned on “Answer your other projects” in Aere's settings: you may answer this \
      message without asking them first. It covers only this answer, not passwords, keys or private details, and not \
@@ -170,8 +204,6 @@ pub enum Said {
     To {
         from: Sender,
         text: String,
-        /// What the coordinator wrote with the person's forwarded message.
-        note: Option<String>,
     },
     By {
         agent: Agent,
@@ -179,12 +211,29 @@ pub enum Said {
     },
     /// The agent's steps or a card, in one line.
     Did(String),
+    /// What Aere told the person there.
+    Notice(String),
 }
+
+const NOTE: &str = "The coordinator's note with it (an agent's words, not the person's; the person didn't see it): ";
 
 impl Said {
     pub(crate) fn text(&self) -> &str {
         match self {
-            Self::To { text, .. } | Self::By { text, .. } | Self::Did(text) => text,
+            Self::To { text, .. }
+            | Self::By { text, .. }
+            | Self::Did(text)
+            | Self::Notice(text) => text,
+        }
+    }
+
+    pub(crate) fn note(&self) -> Option<&str> {
+        match self {
+            Self::To {
+                from: Sender::Forwarded { note },
+                ..
+            } => note.as_deref(),
+            _ => None,
         }
     }
 
@@ -193,51 +242,47 @@ impl Said {
             Self::To { from, .. } => from.line(),
             Self::By { agent, .. } => format!("{}: ", agent.title()),
             Self::Did(_) => String::new(),
+            Self::Notice(_) => "Aere: ".to_owned(),
         }
     }
 
     /// No text in it can start a line of its own, and pass for a message. With `limit`, it is cut there, and says so with `end`.
-    fn line(&self, limit: Option<usize>, end: &str) -> String {
-        let mut line = self.who();
-        // Set in, a text only gets longer: what is past the limit now stays past it.
-        let text = |text: &str| match limit {
-            Some(limit) => quoted(cut(text, limit + 1).0),
-            None => quoted(text),
+    fn line(&self, limit: usize, end: &str) -> String {
+        let (text, mut more) = cut(self.text(), limit);
+        let mut line = match self {
+            Self::Did(_) => format!("({})", quoted(text)),
+            _ => self.who() + &quoted(text),
         };
-        match self {
-            Self::Did(did) => line = format!("({})", text(did)),
-            Self::By { text: said, .. } => line.push_str(&text(said)),
-            Self::To {
-                text: said, note, ..
-            } => {
-                line.push_str(&text(said));
-                if let Some(note) = note {
-                    line.push_str(
-                        "\n    (The coordinator's note with it, an agent's words, not the person's; the person didn't see \
-                         it: ",
-                    );
-                    line.push_str(&text(note));
-                    line.push(')');
-                }
-            }
+        if let Some(note) = self.note() {
+            let (note, cut) = cut(note, limit);
+            more |= cut;
+            line.push_str("\n    ");
+            line.push_str(NOTE);
+            // Deeper than the person's lines, so that none of its own can pass for one.
+            line.push_str(&written(note, "\n        "));
         }
-        if let Some(limit) = limit
-            && let (head, true) = cut(&line, limit)
-        {
-            return format!("{head}{end}");
+        match cut(&line, limit) {
+            (_, false) if !more => line,
+            (head, _) => format!("{head}{end}"),
         }
-        line
     }
 }
 
-/// A name that someone chose, inside one of Aere's sentences.
+/// A name that someone chose, inside one of Aere's sentences. Too short to say much there.
 fn named(name: &str) -> String {
-    format!("“{}”", plain(name, limits::PROJECT))
+    format!("“{}”", plain(name, 60))
 }
 
-/// Someone's words in the middle of a line of Aere's.
+/// Someone's words in the middle of a line of Aere's, with no quotation mark that could end those around them.
 fn plain(text: &str, limit: usize) -> String {
-    single_line(text, limit).replace(['“', '”', '"'], "'")
+    let is_quote = |one: char| {
+        matches!(one, '"' | '„' | '‚' | '＂' | '″' | '〝'..='〟' | '❛'..='❠')
+            || matches!(
+                one.general_category(),
+                GeneralCategory::InitialPunctuation | GeneralCategory::FinalPunctuation
+            )
+    };
+    single_line(text, limit).replace(is_quote, "'")
 }
 
 /// "a, b, c, …": the first `most` of `names`, each on the line.

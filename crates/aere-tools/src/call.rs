@@ -6,7 +6,7 @@ use std::fmt;
 use serde_json::{Map, Value};
 
 use crate::answer::{artifacts, memory as notes, threads};
-use crate::text::{Words, fits, hides_text, single_line};
+use crate::text::{Words, closed_up, fits, hidden, shown, single_line};
 use crate::tool::Name;
 use crate::{Agent, ArtifactKind, Refusal, Role, Seat, limits};
 
@@ -31,7 +31,7 @@ impl fmt::Display for ArtifactId {
 }
 
 /// What an agent asked for, within every limit that can be told from the call alone. Texts are trimmed and not empty, and
-/// those that a person or another agent sees hide nothing ([`hides_text`]).
+/// those that a person or another agent sees hide nothing ([`crate::hides_text`]).
 #[derive(Clone, Eq, PartialEq)]
 pub enum Call {
     ListThreads,
@@ -215,7 +215,7 @@ pub enum Command {
 }
 
 /// `MEMORY.md` or a note's file name: ASCII letters, digits, `-` and `_`, then `.md`. So it is no path to anywhere else.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub struct MemoryFile(String);
 
 impl MemoryFile {
@@ -392,7 +392,7 @@ fn plan(given: &mut Fields) -> Result<Vec<Planned>, Refusal> {
     let planned = list.into_iter().map(|mut one| {
         let agent = one.agent()?;
         let title = one.line("title", limits::PLANNED_TITLE)?;
-        let task = one.said("task", limits::PLANNED_TASK)?;
+        let task = one.asked("task", limits::PLANNED_TASK)?;
         // The card shows it whole, so it is counted in the smallest unit.
         let task = task
             .filter(|task| task.chars().count() <= limits::PLANNED_TASK)
@@ -427,7 +427,9 @@ fn resolve(given: &mut Fields) -> Result<Call, Refusal> {
 
 fn question(given: &mut Fields) -> Result<PersonQuestion, Refusal> {
     let question = PersonQuestion {
-        question: given.needed_said("question", limits::QUESTION)?,
+        question: given
+            .asked("question", limits::QUESTION)?
+            .ok_or_else(|| given.needs("question"))?,
         header: given.line("header", limits::QUESTION_HEADER)?,
         options: given.options()?,
         multi_select: given.flag("multi_select")?,
@@ -489,6 +491,11 @@ fn memory_file(path: &str) -> Result<Option<MemoryFile>, Refusal> {
             "Notes sit right in /memories, with no folders: use /memories/<name>.md.",
         ));
     }
+    if names_a_device(name) {
+        return Err(Refusal::new(
+            "On Windows that name is a device's, not a file's. Pick another.",
+        ));
+    }
     MemoryFile::named(name).map(Some).ok_or_else(|| {
         Refusal(format!(
             "A note's file name is letters, digits, - or _ and ends in .md (at most {} characters), like \
@@ -496,6 +503,19 @@ fn memory_file(path: &str) -> Result<Option<MemoryFile>, Refusal> {
             limits::NOTE_NAME
         ))
     })
+}
+
+/// `con.md`: Windows opens the console for it, whatever comes after the dot.
+fn names_a_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default();
+    let stem = stem.to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        _ => {
+            let number = stem.strip_prefix("COM").or(stem.strip_prefix("LPT"));
+            number.is_some_and(|one| one.len() == 1 && one.as_bytes()[0].is_ascii_digit())
+        }
+    }
 }
 
 fn create(given: &mut Fields) -> Result<Call, Refusal> {
@@ -552,20 +572,25 @@ fn edit(given: &mut Fields) -> Result<Call, Refusal> {
     if list.is_empty() || list.len() > limits::EDITS {
         return Err(Refusal(format!("Give 1 to {} edits.", limits::EDITS)));
     }
-    let mut left = limits::ARTIFACT_CONTENT;
+    let mut bytes = 0;
     let mut edits = Vec::with_capacity(list.len());
     for (index, mut one) in list.into_iter().enumerate() {
-        let old = one.exact("old_text", left)?.filter(|old| !old.is_empty());
-        let new = one.exact("new_text", left)?;
-        let (Some(old), Some(new)) = (old, new) else {
+        let old = one.exact("old_text", usize::MAX)?;
+        let new = one.exact("new_text", usize::MAX)?;
+        let (Some(old), Some(new)) = (old.filter(|old| !old.is_empty()), new) else {
             return Err(Refusal(format!(
                 "Edit {}: needs old_text and new_text.",
                 index + 1
             )));
         };
-        // All of them together are no more than an artifact.
-        left = left.saturating_sub(old.len() + new.len());
+        bytes += old.len() + new.len();
         edits.push(Edit { old, new });
+    }
+    if bytes > limits::ARTIFACT_CONTENT {
+        return Err(Refusal::new(
+            "The edits are longer together than the 2 MB limit; save the new file and pass its path to update_artifact \
+             instead.",
+        ));
     }
     Ok(Call::EditArtifact {
         artifact,
@@ -637,7 +662,8 @@ impl Fields {
             .filter(|text| !text.is_empty()))
     }
 
-    /// Words for a person or another agent, in one or more lines, at most `limit` characters.
+    /// Words for another agent, or for the person to read, in one or more lines, at most `limit` characters. What doesn't
+    /// show in them is left out (marks for writing from right to left, a soft hyphen): who gets them sees what everyone sees.
     fn said(&mut self, key: &str, limit: usize) -> Result<Option<String>, Refusal> {
         let Some(text) = self.text(key)? else {
             return Ok(None);
@@ -648,7 +674,17 @@ impl Fields {
                 self.tool
             )));
         }
-        self.shows(key, text.replace("\r\n", "\n")).map(Some)
+        let text = shown(&text).trim().to_owned();
+        Ok(Some(text).filter(|text| !text.is_empty()))
+    }
+
+    /// The same for a card that the person agrees to, where hidden words are refused. No gap in it pushes the rest out of
+    /// sight.
+    fn asked(&mut self, key: &str, limit: usize) -> Result<Option<String>, Refusal> {
+        if let Some(Value::String(text)) = self.values.get(key) {
+            self.shows(key, crate::text::prefix(text, limit))?;
+        }
+        Ok(self.said(key, limit)?.map(|text| closed_up(&text)))
     }
 
     fn needed_said(&mut self, key: &str, limit: usize) -> Result<String, Refusal> {
@@ -661,8 +697,9 @@ impl Fields {
             return Ok(None);
         };
         // What is cut off is seen by nobody, hidden or not.
-        let head = crate::text::prefix(&text, limit.saturating_mul(4)).replace("\r\n", "\n");
-        let line = single_line(&self.shows(key, head)?, limit);
+        let head = crate::text::prefix(&text, limit.saturating_mul(4));
+        self.shows(key, head)?;
+        let line = single_line(head, limit);
         Ok(Some(line).filter(|line| !line.is_empty()))
     }
 
@@ -671,14 +708,16 @@ impl Fields {
     }
 
     /// A person can't agree to, or warn of, what they can't see.
-    fn shows(&self, key: &str, text: String) -> Result<String, Refusal> {
-        if hides_text(&text) {
-            return Err(Refusal(format!(
-                "{}: {key} has characters that don't show. Write it in plain text.",
-                self.tool
-            )));
+    fn shows(&self, key: &str, text: &str) -> Result<(), Refusal> {
+        // (Half of a Windows line's end is fine.)
+        match hidden(&text.replace("\r\n", "\n")) {
+            None => Ok(()),
+            Some(one) => Err(Refusal(format!(
+                "{}: {key} has a character that doesn't show (U+{:04X}). Write it in plain text.",
+                self.tool,
+                u32::from(one)
+            ))),
         }
-        Ok(text)
     }
 
     /// One of a few words, in lower case.
@@ -824,7 +863,15 @@ impl Fields {
             if options.len() == limits::CHOICES || !fits(text, limits::CHOICE) {
                 return Err(too_much());
             }
-            options.push(self.shows("options", text.replace("\r\n", "\n"))?);
+            self.shows("options", text)?;
+            let option = single_line(text, limits::CHOICE);
+            if options.contains(&option) {
+                return Err(Refusal(format!(
+                    "{}: two of the options are the same.",
+                    self.tool
+                )));
+            }
+            options.push(option);
         }
         Ok(options)
     }

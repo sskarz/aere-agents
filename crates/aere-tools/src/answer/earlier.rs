@@ -1,6 +1,6 @@
 //! The words of `earlier_chat`: what was said in the chat that this one goes on from, and in those before it.
 
-use super::{Answer, Nonce, Said, line};
+use super::{Answer, NOTE, Nonce, Said, line};
 use crate::text::{Words, length};
 use crate::{Refusal, limits};
 
@@ -23,7 +23,10 @@ pub fn gone() -> Refusal {
 pub fn message(said: &[Said], number: usize, nonce: Nonce) -> Answer {
     let found = number.checked_sub(1).and_then(|index| said.get(index));
     match found {
-        Some(one) => Answer::said(nonce.fence(&format!("{number}. {}", one.line(None, "")))),
+        Some(one) => Answer::said(nonce.fence(&format!(
+            "{number}. {}",
+            one.line(limits::READ_ARTIFACT, " …(cut)")
+        ))),
         None if said.is_empty() => gone().into(),
         None => Refusal(format!(
             "There is no message {number}. They go from 1 to {}.",
@@ -46,7 +49,7 @@ pub fn page(chats: &[Chat], said: &[Said], before: Option<usize>, nonce: Nonce) 
     {
         let number = index + 1;
         let whole = format!(" …(message: {number} shows it whole)");
-        let line = format!("{number}. {}", one.line(Some(limits::READ_ENTRY), &whole));
+        let line = format!("{number}. {}", one.line(limits::READ_ENTRY, &whole));
         let Some(rest) = left.checked_sub(length(&line)) else {
             break;
         };
@@ -79,17 +82,18 @@ pub fn find(said: &[Said], words: &Words, before: Option<usize>, nonce: Nonce) -
     let mut lines = Vec::new();
     let mut last = 0;
     for (index, one) in said[..end(said, before)].iter().enumerate().rev() {
-        if !words.are_in(one.text()) {
+        if !words.are_in(one.text(), one.note().unwrap_or_default()) {
             continue;
         }
         found += 1;
         if lines.len() < limits::EARLIER_HITS {
             last = index + 1;
-            lines.push(format!(
-                "{last}. {}{}",
-                one.who(),
-                words.snippet(one.text())
-            ));
+            // The note is the coordinator's, and is not to pass for the person's words.
+            let (who, text) = match one.note() {
+                Some(note) if !words.begin_in(one.text()) => (NOTE.to_owned(), note),
+                _ => (one.who(), one.text()),
+            };
+            lines.push(format!("{last}. {who}{}", words.snippet(text)));
         }
     }
     if lines.is_empty() {

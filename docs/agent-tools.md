@@ -17,15 +17,22 @@ Artifacts are `create_artifact` `update_artifact` `edit_artifact` `list_artifact
 The lists, roles and skills are the same. Reading a call is stricter, and answers are safer against text that others wrote:
 
 - A field of the wrong kind is refused in words. The Mac app takes it for a missing one, so `"done": "true"` reports without being done.
-- A report, a message, a question, a note and a summary with characters that don't show are refused too. The Mac app looks only at titles, plans, `ask_person` and the status.
-- A report has the limit of a message, 8,000 characters. It had none.
+- What doesn't show is left out of messages, questions to the coordinator, reports and tasks. The Mac app lets it through to the other agent.
+- What stands on a card (a question, its choices, a plan, a title, a status) is refused with such characters, as there, and the refusal names the character. Also an artifact's summary and note. Gaps are closed up, a choice is one line, and no two choices are the same.
+- A report has the limit of a message, 8,000 characters, and all the edits of one call together that of an artifact, 2 MB. They had none.
+- `read_reports` has a limit of 24,000 characters in all. Long reports are cut, none is left out.
 - `resolve_thread` refuses `reopen` together with `stop`.
-- A thread's title and state stand inside the fence in `read_thread`'s answer, as its messages do.
+- A blank `summary` in `update_artifact` counts as none. There it clears the summary, but agents fill in fields they don't need.
+- Names of files, folders and branches, and a thread's title and state, stand inside the fence, not among Aere's words.
+- In a message from another project, the project's name comes last, cut to 60 characters, and is said to be only a name. A name could say that the person allowed an answer.
+- A note named `con.md` or the like is refused: Windows takes it for a device.
 - A long answer is also held to a number of bytes: one character can go on for megabytes.
+
+Left as they are, because the bytes are to be the same as the Mac app's: no tool or skill says what the `<untrusted …>` fence means. Worth a sentence in the skill, in both apps at once.
 
 ## Ours or agentloft's
 
-agentloft has about 70 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat gets all of them. Those in `mcp.rs` alone are about 36,000 characters, some 10,000 tokens in every request. Our longest list, a coordinator's, is about 2,700 (as Claude Code gets it). Where one does the same as ours, one goes:
+agentloft has 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat gets all of them: 65,900 characters, about 18,800 tokens in every request, over half of it for the browser. Our longest list, a coordinator's, is about 2,700. Where one does the same as ours, one goes:
 
 | agentloft's | Ours | Stays | Why |
 | --- | --- | --- | --- |
@@ -41,11 +48,11 @@ agentloft has about 70 tools of its own (`crates/loftd/src/mcp*.rs`), and every 
 These have nothing of ours beside them:
 
 - **Keep:** `request_secret` and `delete_secret` (a password never enters the chat) and `get_thread_diff` (a coordinator can look at the work, not just read about it). `docs/rules.md` asks for a security review first.
-- **Decide with their pieces:** the automations, and the `browser_*` and `device_*` tools. The browser's are most of the 10,000 tokens. The Mac app has two (`browser_script`, `browser_act`) after a test in which its 21 older ones cost more tokens for the same tasks. An agent should get the device tools only when the person opened a device.
+- **Decide with their pieces:** the automations, and the `browser_*` and `device_*` tools. The browser's alone are about 10,000 tokens. The Mac app has two (`browser_script`, `browser_act`) after a test in which its 21 older ones cost more tokens for the same tasks. An agent should get the device tools only when the person opened a device.
 
 ## For whoever joins this to the engine
 
-- Remove agentloft's tools above in the same change that adds ours, or agents get both.
+- Remove agentloft's tools above in the same change that adds ours, or agents get both. `get_thread_diff` then has to take a thread as ours do (`t2`): nothing gives out agentloft's ids any more.
 - Give each connection the list of the seat it got first (`listChanged: false`). A list that changes makes an agent read its whole conversation again.
 - `Seat::instructions` takes the browser part's words from outside: they are the browser piece's.
 - A new agent in `Agent::ALL` changes the lists, so record them again, or say in the test why they differ.

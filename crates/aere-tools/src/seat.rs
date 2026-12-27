@@ -1,8 +1,10 @@
 //! Which tools a chat has, and what its agent is told of its part.
 
+use std::fmt;
+
 use crate::text::{listed, single_line};
 use crate::tool::{Name, Tool};
-use crate::{Refusal, limits};
+use crate::{Refusal, ThreadId, limits};
 
 /// A chat's part.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -204,14 +206,32 @@ const ANSWERS_OTHERS: &str = "Aere itself writes the first line of a message fro
      says the person turned on “Answer your other projects”, the person has allowed you to answer that one message without \
      asking them, within the limits that line gives.";
 
+/// Who else works right in one of the folders a thread works in, as the one who reads it calls them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Sharer {
+    /// The coordinator, when it is the one who reads it.
+    You,
+    Coordinator,
+    Thread(ThreadId),
+}
+
+impl fmt::Display for Sharer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::You => f.write_str("you"),
+            Self::Coordinator => f.write_str("the coordinator"),
+            Self::Thread(id) => id.fmt(f),
+        }
+    }
+}
+
 /// Where a thread works.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Place {
     /// Right in the project's folder.
     ProjectFolder {
         folder: String,
-        /// The others who work there: "the coordinator", "t1".
-        shared_with: Vec<String>,
+        shared_with: Vec<Sharer>,
     },
     /// A folder of its own in a project that has none.
     Scratch { folder: String },
@@ -225,22 +245,32 @@ pub enum Place {
     CopyBeingMade,
     /// A copy that another thread worked in before.
     HandedOver { copy: String, branch: String },
-    /// A folder with an entry for each of the project's folders.
-    Workbench { folder: String },
+    /// A folder with an entry for each of the project's folders: a copy, or the folder itself.
+    Workbench {
+        folder: String,
+        /// Who else works in one of those that aren't copies.
+        shared_with: Vec<Sharer>,
+    },
 }
 
 impl Place {
+    pub(crate) fn shared_with(&self) -> &[Sharer] {
+        match self {
+            Self::ProjectFolder { shared_with, .. } | Self::Workbench { shared_with, .. } => {
+                shared_with
+            }
+            _ => &[],
+        }
+    }
+
     /// As `list_threads` and `read_thread` name it.
     pub(crate) fn name(&self) -> String {
+        let shared = match self.shared_with() {
+            [] => String::new(),
+            others => format!(" (shared with {})", listed(others)),
+        };
         match self {
-            Self::ProjectFolder {
-                folder,
-                shared_with,
-            } => {
-                let shared = match shared_with.as_slice() {
-                    [] => String::new(),
-                    names => format!(" (shared with {})", line(&listed(names))),
-                };
+            Self::ProjectFolder { folder, .. } => {
                 format!("the project folder ({}){shared}", line(folder))
             }
             Self::Scratch { folder } => {
@@ -255,8 +285,8 @@ impl Place {
                 line(copy),
                 line(branch)
             ),
-            Self::Workbench { folder } => format!(
-                "its own workbench {} (one entry per project folder)",
+            Self::Workbench { folder, .. } => format!(
+                "its own workbench {} (one entry per project folder){shared}",
                 line(folder)
             ),
         }
@@ -282,7 +312,7 @@ impl Place {
                 line(copy),
                 line(branch)
             ),
-            Self::Workbench { folder } => format!(
+            Self::Workbench { folder, .. } => format!(
                 "You work in your own workbench {}, with an entry for each of the project's folders: when your \
                  task names a file in one of those folders, change it through its entry, and commit the work in each copy \
                  before you report done.",
@@ -297,8 +327,8 @@ impl Place {
             } => {
                 let shared = match shared_with.as_slice() {
                     [] => "other agents of this project may change it too".to_owned(),
-                    [one] => format!("{} also works there", line(one)),
-                    names => format!("{} also work there", line(&listed(names))),
+                    [one] => format!("{one} also works there"),
+                    others => format!("{} also work there", listed(others)),
                 };
                 format!(
                     "You work right in {}, and {shared}: change only the files your task is about.",
@@ -313,7 +343,12 @@ fn on(branch: Option<&str>) -> String {
     branch.map_or_else(String::new, |branch| format!(" on branch {}", line(branch)))
 }
 
-/// A folder may be called anything, a sentence for the agent included.
-fn line(text: &str) -> String {
-    single_line(text, limits::PATH)
+/// A folder may be called anything, a sentence for the agent included: one with blanks in it stands in quotes.
+fn line(path: &str) -> String {
+    let path = single_line(path, limits::SHOWN_PATH);
+    if path.contains(char::is_whitespace) {
+        format!("\"{}\"", path.replace('"', "'"))
+    } else {
+        path
+    }
 }

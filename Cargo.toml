@@ -119,6 +119,8 @@ opt-level = 3
 # Its tests cut texts of many megabytes.
 [profile.dev.package.aere-wire]
 opt-level = 1
+[profile.dev.package.aere-tools]
+opt-level = 1
 
 # Build scripts, proc macros and the crates they are made of get the same
 # debug info as everything else. Left alone, Cargo gives them none, except

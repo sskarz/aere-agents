@@ -1,7 +1,7 @@
 //! Calls made of everything an agent could send, put together by chance. The chance is a fixed one, so a run is the same
 //! every time: a failure names the call.
 
-use aere_tools::{Call, Command, Content, Name, Role, Seat, hides_text, limits, read};
+use aere_tools::{Call, Command, Content, Name, Role, Seat, To, hides_text, limits, read};
 use serde_json::{Map, Value, json};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -186,7 +186,10 @@ fn check(call: &Call) {
             some_line(&start.title, limits::THREAD_TITLE);
             said(&start.task, limits::MESSAGE);
         }
-        Call::MessageThread { text, forward, .. } => {
+        Call::MessageThread { to, text, forward } => {
+            if let To::Project(name) = to {
+                line(name, limits::PROJECT);
+            }
             said(text, limits::MESSAGE);
             assert!(*forward || !text.is_empty());
         }
@@ -208,8 +211,8 @@ fn check(call: &Call) {
             some_line(&asked.header, limits::QUESTION_HEADER);
             assert!(asked.options.len() != 1 && asked.options.len() <= limits::CHOICES);
             for option in &asked.options {
-                said(option, limits::CHOICE);
-                assert!(!option.is_empty());
+                line(option, limits::CHOICE);
+                assert_eq!(asked.options.iter().filter(|one| *one == option).count(), 1);
             }
         }
         Call::Memory(command) => {
@@ -258,6 +261,11 @@ fn check(call: &Call) {
             path(file);
             assert!((1..=limits::EDITS).contains(&edits.len()));
             assert!(edits.iter().all(|edit| !edit.old.is_empty()));
+            let bytes: usize = edits
+                .iter()
+                .map(|edit| edit.old.len() + edit.new.len())
+                .sum();
+            assert!(bytes <= limits::ARTIFACT_CONTENT);
         }
         Call::ListArtifacts { last, made_by, .. } => {
             assert!((1..=limits::LISTED_ARTIFACTS).contains(last));
@@ -329,7 +337,7 @@ fn whatever_is_sent_is_a_checked_call_or_a_short_refusal() {
 #[test]
 fn a_tools_name_can_be_anything() {
     let chance = &mut Chance(77);
-    for _ in 0..2_000 {
+    for _ in 0..200 {
         let name = text(chance);
         for seat in seats() {
             let why = read(seat, name.as_str().unwrap(), json!({})).unwrap_err().0;

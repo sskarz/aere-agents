@@ -1,13 +1,14 @@
 //! The words of a project's threads, reports, questions and messages.
 
 use super::{Answer, Nonce, Said, line, named, plain, some};
+use crate::seat::Sharer;
 use crate::text::{ago, counted, cut, length, listed, quoted};
 use crate::{Agent, Place, Refusal, ThreadId, limits};
 
 // What can't be done.
 
 /// Why something about threads and messages wasn't done.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum Problem {
     NoSuchThread,
     ItsYou,
@@ -47,7 +48,7 @@ pub enum Problem {
 }
 
 /// Why a message didn't go to another project.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum OtherProject {
     /// With the names there are.
     NoneCalled {
@@ -191,7 +192,9 @@ impl OtherProject {
             }
             Self::NoneCalled { name, others } => {
                 let shown = others.iter().take(limits::LISTED_PROJECTS);
-                let shown: Vec<_> = shown.map(|name| named(name)).collect();
+                // Whole: it is with one of these that the agent calls again.
+                let shown = shown.map(|name| format!("“{}”", plain(name, limits::PROJECT)));
+                let shown: Vec<_> = shown.collect();
                 let more = match others.len().saturating_sub(limits::LISTED_PROJECTS) {
                     0 => String::new(),
                     more => format!(" and {more} more"),
@@ -364,6 +367,8 @@ fn row(row: &Row) -> String {
     all
 }
 
+const SHORTENED: &str = " …(shortened)";
+
 /// The thread whose messages `read_thread` shows.
 #[derive(Clone)]
 pub struct Thread {
@@ -381,9 +386,6 @@ pub struct Thread {
 /// `said`: newest last, of which the `last` ones are shown, as many as fit.
 pub fn read(thread: &Thread, said: &[Said], last: usize, nonce: Nonce) -> Answer {
     let mut head = format!("{} · {}", thread.thread, thread.agent.title());
-    if let Some(place) = &thread.place {
-        head.push_str(&format!("\nWorks in {}.", place.name()));
-    }
     if thread.asks_person {
         head.push_str(
             "\nIt is waiting for the person to answer a permission question (only the person can).",
@@ -398,7 +400,7 @@ pub fn read(thread: &Thread, said: &[Said], last: usize, nonce: Nonce) -> Answer
     let mut left = limits::READ;
     let mut lines = Vec::new();
     for one in said.iter().rev().take(last.min(limits::READ_ENTRIES)) {
-        let line = one.line(Some(limits::READ_ENTRY), " …(shortened)");
+        let line = one.line(limits::READ_ENTRY, SHORTENED);
         let Some(rest) = left.checked_sub(length(&line)) else {
             break;
         };
@@ -408,8 +410,16 @@ pub fn read(thread: &Thread, said: &[Said], last: usize, nonce: Nonce) -> Answer
     if lines.is_empty() {
         lines.push("(nothing in this thread yet)".to_owned());
     }
-    // The thread's agent wrote the title and the question it waits with.
-    lines.push(format!("{} · {}", line(&thread.title), line(&thread.state)));
+    // The thread's agent wrote the title and the question it waits with, and folders and branches are called anything.
+    let mut about = format!(
+        "Title: {}\nState: {}",
+        line(&thread.title),
+        line(&thread.state)
+    );
+    if let Some(place) = &thread.place {
+        about.push_str(&format!("\nWorks in {}", place.name()));
+    }
+    lines.push(about);
     lines.reverse();
     Answer::said(format!("{head}\n\n{}", nonce.fence(&lines.join("\n\n"))))
 }
@@ -419,7 +429,6 @@ pub fn read(thread: &Thread, said: &[Said], last: usize, nonce: Nonce) -> Answer
 pub struct Started {
     pub thread: ThreadId,
     pub agent: Agent,
-    /// Who else works there as the coordinator calls them ("you", "t1").
     pub place: Place,
     /// The folder has no commits yet, so the thread works in it and not in a copy.
     pub nothing_to_copy: bool,
@@ -437,7 +446,7 @@ pub struct Uncommitted {
     pub other_folders: usize,
 }
 
-pub fn started(started: &Started) -> Answer {
+pub fn started(started: &Started, nonce: Nonce) -> Answer {
     let place = match &started.place {
         Place::OwnCopy { .. } | Place::CopyBeingMade | Place::HandedOver { .. } => {
             "its own copy of the project"
@@ -456,25 +465,24 @@ pub fn started(started: &Started) -> Answer {
         started.thread,
         started.agent.title()
     );
-    if let Place::ProjectFolder {
-        folder,
-        shared_with,
-    } = &started.place
-    {
-        let folder = line(folder);
-        match shared_with.as_slice() {
-            [] => {}
-            [you] if you == "you" => said.push_str(&format!(
-                " It works right in {folder}, as you do, so you can overwrite each other's files: leave the files of \
-                 its task to it."
-            )),
-            names => said.push_str(&format!(
-                " It works right in {folder}, as {} {}, so they can overwrite each other's files: give each thread its \
-                 own files.",
-                line(&listed(names)),
-                if names.len() == 1 { "does" } else { "do" }
-            )),
-        }
+    // What folders and files are called stands in a fence, below.
+    let mut names = Vec::new();
+    if let Place::ProjectFolder { folder, .. } = &started.place {
+        names.push(format!("Folder: {}", line(folder)));
+    }
+    let there = match &started.place {
+        Place::Workbench { .. } => "in one of those folders",
+        _ => "in that folder",
+    };
+    match started.place.shared_with() {
+        [] => {}
+        [Sharer::You] => said.push_str(&format!(
+            " You work right {there} too, so you can overwrite each other's files: leave the files of its task to it."
+        )),
+        others => said.push_str(&format!(
+            " Working right {there} too: {}. So they can overwrite each other's files: give each thread its own files.",
+            listed(others)
+        )),
     }
     if let Some(uncommitted) = &started.uncommitted {
         let more = match uncommitted.other_folders {
@@ -482,9 +490,13 @@ pub fn started(started: &Started) -> Answer {
             more => format!(" (and {more} more of the project's folders have some too)"),
         };
         said.push_str(&format!(
-            " {} has {} ({}) that the thread's copy doesn't have{more}: commit them first, or tell the thread about them.",
-            line(&uncommitted.folder),
+            " The project's folder has {} that the thread's copy doesn't have{more}: commit them first, or tell the thread \
+             about them.",
             counted(uncommitted.files.len(), "uncommitted change"),
+        ));
+        names.push(format!(
+            "Not committed in {}: {}",
+            line(&uncommitted.folder),
             some(&uncommitted.files, 3)
         ));
     }
@@ -499,6 +511,10 @@ pub fn started(started: &Started) -> Answer {
         said.push_str(NOTE_CAVEAT);
     }
     said.push_str(" Check on it with read_thread or list_threads.");
+    if !names.is_empty() {
+        said.push_str("\n\n");
+        said.push_str(&nonce.fence(&names.join("\n")));
+    }
     Answer::said(said)
 }
 
@@ -553,10 +569,14 @@ pub fn already_sent_to_project(name: &str) -> Answer {
     ))
 }
 
-pub fn resolved(thread: ThreadId) -> Answer {
-    Answer::said(format!(
-        "Resolved {thread}. Its program ended; a message reopens it."
-    ))
+/// `ran`: its agent's program was running.
+pub fn resolved(thread: ThreadId, ran: bool) -> Answer {
+    let ended = if ran {
+        "Its program ended; a message"
+    } else {
+        "A message"
+    };
+    Answer::said(format!("Resolved {thread}. {ended} reopens it."))
 }
 
 pub fn already_resolved(thread: ThreadId) -> Answer {
@@ -617,12 +637,12 @@ pub fn already_reported(done: bool) -> Answer {
 }
 
 /// Its copy has changes that nobody committed: it is told once.
-pub fn reported_not_done(files: &[String]) -> Answer {
+pub fn reported_not_done(files: &[String], nonce: Nonce) -> Answer {
     Answer::said(format!(
-        "Reported, but not marked done: your copy has {} nobody committed ({}). Commit them on your branch and report done \
-         again, or report done again saying why they should stay uncommitted.",
+        "Reported, but not marked done: your copy has {} nobody committed. Commit them on your branch and report done \
+         again, or report done again saying why they should stay uncommitted.\n\n{}",
         counted(files.len(), "changed file"),
-        some(files, 4)
+        nonce.fence(&some(files, 4))
     ))
 }
 
@@ -634,31 +654,34 @@ pub struct Report {
     pub seen: bool,
 }
 
-/// `reports`: newest last, of which the `last` ones are shown, as many as fit.
+/// `reports`: newest last, of which the `last` ones are shown. Long ones are cut, so that none hides the others.
 pub fn reports(reports: &[Report], last: usize, nonce: Nonce) -> Answer {
     let shown = &reports[reports.len().saturating_sub(last.min(limits::REPORTS))..];
     if shown.is_empty() {
         return Answer::said("No reports yet.");
     }
-    let mut left = limits::READ;
+    let mut left = limits::READ_REPORTS;
     let mut lines = Vec::new();
-    for report in shown.iter().rev() {
+    for (index, report) in shown.iter().enumerate().rev() {
         let seen = if report.seen {
             ", seen by the person"
         } else {
             ""
         };
-        let line = format!(
-            "- {} ({}{seen}): {}",
-            report.thread,
-            ago(report.seconds_ago),
-            quoted(cut(&report.text, limits::MESSAGE).0)
-        );
-        let Some(rest) = left.checked_sub(length(&line)) else {
-            break;
+        // Its share of what the newer ones left; `index` older ones come after it.
+        let share = left / (index + 1);
+        let (text, more) = cut(&report.text, share);
+        let text = quoted(text);
+        let text = match cut(&text, share) {
+            (_, false) if !more => text,
+            (head, _) => format!("{head}{SHORTENED}"),
         };
-        left = rest;
-        lines.push(line);
+        left = left.saturating_sub(length(&text));
+        lines.push(format!(
+            "- {} ({}{seen}): {text}",
+            report.thread,
+            ago(report.seconds_ago)
+        ));
     }
     lines.reverse();
     Answer::said(format!(

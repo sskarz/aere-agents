@@ -36,26 +36,28 @@ pub(crate) fn length(text: &str) -> usize {
 }
 
 /// `text` on one line, without characters that don't show, runs of blanks as one, at most `limit` characters.
-pub fn single_line(text: &str, limit: usize) -> String {
+pub(crate) fn single_line(text: &str, limit: usize) -> String {
     let mut line = String::new();
     // Longer than any line: the rest can't be part of it, and a text may have megabytes.
     let most = limit.saturating_mul(16).saturating_add(1024);
     let mut too_long = false;
     let mut blank = false;
+    let mut seen = Seen::default();
     for one in text.chars() {
         if line.len() > most {
             too_long = true;
             break;
         }
-        if one.is_whitespace() || !shows(line.chars().next_back(), one) {
+        if one.is_whitespace() || one.is_control() {
             blank = true;
-            continue;
+            seen = Seen::default();
+        } else if seen.shows(one) {
+            if blank && !line.is_empty() {
+                line.push(' ');
+            }
+            blank = false;
+            line.push(one);
         }
-        if blank && !line.is_empty() {
-            line.push(' ');
-        }
-        blank = false;
-        line.push(one);
     }
     if !too_long && fits(&line, limit) {
         return line;
@@ -69,59 +71,148 @@ pub fn single_line(text: &str, limit: usize) -> String {
 /// that an agent would read what the person can't see. What emoji and scripts like Persian join letters with is fine
 /// where it joins something.
 pub fn hides_text(text: &str) -> bool {
-    let mut before = None;
-    text.chars()
-        .any(|one| !shows(before.replace(one), one) && !matches!(one, '\n' | '\t'))
+    hidden(text).is_some()
 }
 
-/// Whether a person sees anything of `one`, or of what it does to the character `before` it.
-fn shows(before: Option<char>, one: char) -> bool {
-    match one {
-        '\0'..='\u{7F}' => !one.is_ascii_control(),
-        // A run of these can spell out anything. An emoji's picture sign may be followed by its joiner.
-        '\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}' => match before {
-            None | Some('\u{200C}' | '\u{200D}' | '\u{FE0E}') => false,
-            Some('\u{FE0F}') => one == '\u{200D}',
-            Some(_) => true,
-        },
-        // Letters and marks by their kind, but nothing is drawn for them.
-        '\u{034F}'
-        | '\u{115F}'
-        | '\u{1160}'
-        | '\u{17B4}'
-        | '\u{17B5}'
-        | '\u{180B}'..='\u{180F}'
-        | '\u{2800}'
-        | '\u{3164}'
-        | '\u{FE00}'..='\u{FE0D}'
-        | '\u{FFA0}'
-        | '\u{E0000}'..='\u{E0FFF}' => false,
-        _ => !matches!(
-            one.general_category(),
-            GeneralCategory::Control
+/// The first character that doesn't show.
+pub(crate) fn hidden(text: &str) -> Option<char> {
+    let mut seen = Seen::default();
+    text.chars()
+        .find(|one| !matches!(one, '\n' | '\t') && !seen.shows(*one))
+}
+
+/// What was shown last, to tell whether a person sees anything of the next character.
+#[derive(Default)]
+struct Seen {
+    last: Option<char>,
+    /// Marks on the last letter.
+    marks: usize,
+}
+
+impl Seen {
+    /// Marks on one letter: no script has as many, and hundreds are painted over the lines around it.
+    const MARKS: usize = 10;
+
+    fn shows(&mut self, one: char) -> bool {
+        let shows = match one {
+            '\0'..='\u{7F}' => {
+                self.marks = 0;
+                !one.is_ascii_control()
+            }
+            // A run of these can spell out anything, so they need something to join, and an emoji's picture sign a symbol.
+            '\u{200C}' | '\u{200D}' => match self.last {
+                Some('\u{FE0F}') => one == '\u{200D}',
+                Some('\u{200C}' | '\u{200D}' | '\u{FE0E}') | None => false,
+                Some(last) => last >= '\u{590}',
+            },
+            '\u{FE0E}' | '\u{FE0F}' => match self.last {
+                Some('\u{200C}' | '\u{200D}' | '\u{FE0E}' | '\u{FE0F}') | None => false,
+                Some(last) => {
+                    matches!(last, '#' | '*' | '0'..='9' | '©' | '®') || last >= '\u{2000}'
+                }
+            },
+            // Letters, marks and signs by their kind, but nothing is drawn for them.
+            '\u{034F}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{17B4}'
+            | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0D}'
+            | '\u{FFA0}'
+            | '\u{13441}'
+            | '\u{13442}'
+            | '\u{16FE4}'
+            | '\u{1D159}'
+            | '\u{E0000}'..='\u{E0FFF}' => false,
+            // The other way round: Arabic, Syriac and Kaithi signs drawn around numbers.
+            '\u{600}'..='\u{605}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{890}'
+            | '\u{891}'
+            | '\u{8E2}'
+            | '\u{110BD}'
+            | '\u{110CD}' => true,
+            _ => match one.general_category() {
+                GeneralCategory::Control
                 | GeneralCategory::Format
                 | GeneralCategory::PrivateUse
                 | GeneralCategory::Unassigned
                 | GeneralCategory::Surrogate
                 | GeneralCategory::LineSeparator
-                | GeneralCategory::ParagraphSeparator
-        ),
+                | GeneralCategory::ParagraphSeparator => false,
+                GeneralCategory::NonspacingMark
+                | GeneralCategory::EnclosingMark
+                | GeneralCategory::SpacingMark => {
+                    self.marks += 1;
+                    self.marks <= Self::MARKS
+                }
+                _ => {
+                    self.marks = 0;
+                    true
+                }
+            },
+        };
+        if shows {
+            self.last = Some(one);
+        }
+        shows
     }
 }
 
-/// `text` with every line after the first set in, so that no line in it can pass for one of the answer's own (a forged
-/// "The person: …").
+/// `text` without what doesn't show in it, and every line after the first set in, so that no line in it can pass for one of
+/// the answer's own (a forged "The person: …").
 pub(crate) fn quoted(text: &str) -> String {
-    let mut quoted = String::with_capacity(text.len());
+    written(text, "\n    ")
+}
+
+/// `text` without what doesn't show in it.
+pub(crate) fn shown(text: &str) -> String {
+    written(text, "\n")
+}
+
+pub(crate) fn written(text: &str, new_line: &str) -> String {
+    let mut written = String::with_capacity(text.len());
+    let mut seen = Seen::default();
     let mut all = text.chars().peekable();
     while let Some(one) = all.next() {
         match one {
             '\r' if all.peek() == Some(&'\n') => {}
-            _ if breaks_line(one) => quoted.push_str("\n    "),
-            _ => quoted.push(one),
+            _ if breaks_line(one) => {
+                seen = Seen::default();
+                written.push_str(new_line);
+            }
+            '\t' => written.push(one),
+            _ if seen.shows(one) => written.push(one),
+            _ => {}
         }
     }
-    quoted
+    written
+}
+
+/// `text` without the long gaps that would push the rest of it out of a card's sight.
+pub(crate) fn closed_up(text: &str) -> String {
+    const BLANKS: usize = 20;
+    let (mut lines, mut blanks) = (0, 0);
+    let keep = |one: &char| match one {
+        '\n' => {
+            blanks = 0;
+            lines += 1;
+            lines <= 2
+        }
+        one if one.is_whitespace() => {
+            blanks += 1;
+            blanks <= BLANKS
+        }
+        _ => {
+            (lines, blanks) = (0, 0);
+            true
+        }
+    };
+    text.chars().filter(keep).collect()
 }
 
 fn breaks_line(one: char) -> bool {
@@ -157,39 +248,56 @@ impl Words {
         self.0.is_empty()
     }
 
-    pub fn are_in(&self, text: &str) -> bool {
-        let text = folded(text);
-        self.0.iter().all(|word| text.contains(word))
+    /// Each of them is in one of the two texts.
+    pub fn are_in(&self, text: &str, or_in: &str) -> bool {
+        let (text, other) = (folded(text), folded(or_in));
+        let is_there = |word: &String| text.contains(word) || other.contains(word);
+        self.0.iter().all(is_there)
+    }
+
+    /// The first of them is in `text`.
+    pub(crate) fn begin_in(&self, text: &str) -> bool {
+        self.0
+            .first()
+            .is_none_or(|word| folded(text).contains(word))
     }
 
     /// About 240 characters of `text` on one line, with the first of the words in it.
     pub(crate) fn snippet(&self, text: &str) -> String {
         const LENGTH: usize = 240;
-        let flat = text.replace(breaks_line, " ");
-        let characters: Vec<&str> = flat.graphemes(true).collect();
-        if characters.len() <= LENGTH {
-            return prefix(&flat, LENGTH).to_owned();
-        }
-        // Where the word begins, counted in characters of the text as it was.
+        const BEFORE: usize = LENGTH / 3;
+        /// Bytes on each side that are looked at: `text` may have megabytes.
+        const NEAR: usize = LENGTH * 16;
+        let at = self.first_in(text);
+        let from = text.floor_char_boundary(at.saturating_sub(NEAR));
+        let to = text.ceil_char_boundary(at + NEAR);
+        let before: Vec<_> = text[from..at].graphemes(true).collect();
+        let after: Vec<_> = text[at..to].graphemes(true).collect();
+        let start = LENGTH.saturating_sub(after.len()).max(BEFORE);
+        let start = before.len().saturating_sub(start);
+        let end = after.len().min(LENGTH - (before.len() - start));
+        let middle = before[start..].concat() + &after[..end].concat();
+        let head = if from + start == 0 { "" } else { "…" };
+        let tail = if to == text.len() && end == after.len() {
+            ""
+        } else {
+            "…"
+        };
+        format!("{head}{}{tail}", single_line(&middle, LENGTH))
+    }
+
+    /// Where in `text` the first word begins.
+    fn first_in(&self, text: &str) -> usize {
         let word = self.0.first().map_or("", String::as_str);
-        let mut seen = String::new();
-        let mut starts = Vec::with_capacity(characters.len());
-        for one in &characters {
-            starts.push(seen.len());
-            seen.push_str(&folded(one));
-        }
-        let at = seen.find(word).unwrap_or(0);
-        let found = starts
-            .partition_point(|start| *start <= at)
-            .saturating_sub(1);
-        let start = found
-            .saturating_sub(LENGTH / 3)
-            .min(characters.len() - LENGTH);
-        let end = start + LENGTH;
-        let middle = characters[start..end].concat();
-        let before = if start == 0 { "" } else { "…" };
-        let after = if end == characters.len() { "" } else { "…" };
-        format!("{before}{}{after}", prefix(&middle, LENGTH))
+        let Some(at) = folded(text).find(word) else {
+            return 0;
+        };
+        let mut seen = 0;
+        let found = text.char_indices().find(|(_, one)| {
+            seen += folded(one.encode_utf8(&mut [0; 4])).len();
+            seen > at
+        });
+        found.map_or(0, |(index, _)| index)
     }
 }
 
@@ -204,11 +312,11 @@ pub(crate) fn ago(seconds: u64) -> String {
 }
 
 /// "a, b and c"
-pub(crate) fn listed(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+pub(crate) fn listed(names: &[impl ToString]) -> String {
+    let names: Vec<_> = names.iter().map(ToString::to_string).collect();
+    match names.as_slice() {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        names => names.concat(),
     }
 }
 
@@ -217,7 +325,7 @@ pub(crate) fn counted(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
-/// "12 KB", "1.4 MB"
+/// "12.0 KB", "1.4 MB"
 pub(crate) fn size(bytes: u64) -> String {
     let bytes = bytes as f64;
     match bytes {
@@ -241,6 +349,9 @@ mod tests {
         // An accent on an accent on an accent.
         let endless = "ab".to_owned() + &"\u{301}".repeat(100_000);
         assert_eq!(prefix(&endless, 10), "a");
+        // 12 bytes a character and 256 more, here with 10.
+        let marks = |count| "a".to_owned() + &"\u{301}".repeat(count);
+        assert!(fits(&marks(187), 10) && !fits(&marks(188), 10));
         assert!(!fits(&endless, 10));
         assert!(length(&endless) > 10_000);
         assert_eq!(length("né👩‍👩‍👧"), 3);
@@ -259,10 +370,91 @@ mod tests {
         // A joiner that joins nothing, and what is drawn as nothing.
         assert_eq!(
             single_line("\u{200D}a\u{FE0F}\u{FE0F}\u{3164}b\u{E0041}", 9),
-            "a\u{FE0F} b"
+            "ab"
+        );
+        assert_eq!(
+            single_line("1\u{FE0F}\u{20E3} so\u{AD}ft", 9),
+            "1\u{FE0F}\u{20E3} soft"
         );
         let long = single_line(&" a".repeat(1_000_000), 5);
         assert_eq!(long, "a a …");
+    }
+
+    #[test]
+    fn what_does_not_show_is_known() {
+        for hides in [
+            "\0",
+            "\r",
+            "\u{1B}",
+            "\u{7F}",
+            "\u{85}",
+            "\u{AD}",
+            "\u{034F}",
+            "\u{115F}",
+            "\u{1160}",
+            "\u{17B4}",
+            "\u{17B5}",
+            "\u{180B}",
+            "\u{180F}",
+            "\u{200B}",
+            "\u{200C}",
+            "\u{200D}",
+            "\u{200F}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{202E}",
+            "\u{2800}",
+            "\u{3164}",
+            "\u{E000}",
+            "\u{FE00}",
+            "\u{FE0D}",
+            "\u{FE0E}",
+            "\u{FE0F}",
+            "\u{FEFF}",
+            "\u{FFA0}",
+            "\u{FFFF}",
+            "\u{13441}",
+            "\u{13442}",
+            "\u{16FE4}",
+            "\u{1D159}",
+            "\u{E0041}",
+            "\u{E0100}",
+            "\u{E0FFF}",
+        ] {
+            assert!(hides_text(&format!("a{hides}b")), "{hides:?}");
+            assert_eq!(shown(&format!("a{hides}")).trim_end(), "a", "{hides:?}");
+        }
+        // Joiners with nothing to join, or one after the other.
+        for hides in [
+            "☎\u{FE0F}\u{FE0F}",
+            "☎\u{FE0F}\u{200C}",
+            "☎\u{FE0E}\u{200D}",
+            "☎\u{FE0E}\u{FE0F}",
+            "ی\u{200C}\u{200C}",
+            "ی\u{200D}\u{200D}",
+            "ی\u{200D}\u{FE0F}",
+        ] {
+            assert!(hides_text(hides), "{hides:?}");
+        }
+        for shows in [
+            "a\tb\nc",
+            "👩‍👩‍👧 ❤️‍🔥 1️⃣ ©️ ☎︎",
+            "می‌خواهم",
+            "क्‍ष ক্ষ",
+            "שָׁלוֹם",
+            "٣\u{6DD} \u{600}١",
+            "བོད་སྐད",
+            "ភាសាខ្មែរ",
+            "e\u{301}\u{302}",
+        ] {
+            assert_eq!(hidden(shows), None, "{shows}");
+            assert_eq!(shown(shows), shows);
+        }
+        // Ten marks on a letter, and on the next one, but not eleven.
+        let marked = |marks| format!("e{}", "\u{301}".repeat(marks));
+        assert!(!hides_text(&(marked(10) + &marked(10))));
+        assert!(hides_text(&marked(11)));
+        assert_eq!(shown(&(marked(500) + "x")), marked(10) + "x");
     }
 
     #[test]
@@ -276,8 +468,9 @@ mod tests {
 
     #[test]
     fn a_word_is_found_whatever_its_case_and_accents() {
-        assert!(Words::new("cafe  PLAN").are_in("Der Plan fürs Café"));
-        assert!(!Words::new("cafe plan").are_in("Café"));
+        assert!(Words::new("cafe  PLAN").are_in("Der Plan fürs Café", ""));
+        assert!(!Words::new("cafe plan").are_in("Café", "Pla"));
+        assert!(Words::new("cafe plan").are_in("Café", "Plan"));
         assert!(Words::new(" ").is_empty());
         // Capitals and accents before the word change how long the folded text is, not where the word is.
         let text = "İé".repeat(400) + "NEEDLE" + &" x".repeat(400);
@@ -289,6 +482,31 @@ mod tests {
         // At the very end.
         let snippet = Words::new("needle").snippet(&("x ".repeat(400) + "needle"));
         assert!(snippet.starts_with('…') && snippet.ends_with("needle"));
+    }
+
+    #[test]
+    fn a_long_text_is_searched_around_the_word() {
+        let find = |text: &str| Words::new("needle").snippet(text);
+        // Enough before it, and the more the less there is after it.
+        let text = "a".repeat(300) + "needle" + &"b".repeat(300);
+        let (before, after) = ("a".repeat(80), "b".repeat(154));
+        assert_eq!(find(&text), format!("…{before}needle{after}…"));
+        let text = "a".repeat(300) + "needle";
+        assert_eq!(find(&text), format!("…{}needle", "a".repeat(234)));
+        let text = "needle".to_owned() + &"b".repeat(300);
+        assert_eq!(find(&text), format!("needle{}…", "b".repeat(234)));
+        let text = "needle".to_owned() + &"b".repeat(234);
+        assert_eq!(find(&text), text);
+        assert_eq!(find("a\u{202E}\u{2028}needle"), "a needle");
+    }
+
+    #[test]
+    fn a_card_has_no_long_gaps() {
+        assert_eq!(closed_up("a\n\n\n \n\nb\n\nc\n  d"), "a\n\n b\n\nc\n  d");
+        assert_eq!(
+            closed_up(&format!("a{}b", " ".repeat(90))),
+            format!("a{}b", " ".repeat(20))
+        );
     }
 
     #[test]
@@ -306,6 +524,6 @@ mod tests {
         assert_eq!(size(2_000_000), "2.0 MB");
         assert_eq!(counted(1, "edit"), "1 edit");
         assert_eq!(counted(0, "edit"), "0 edits");
-        assert_eq!(listed(&["a", "b", "c"].map(str::to_owned)), "a, b and c");
+        assert_eq!(listed(&["a", "b", "c"]), "a, b and c");
     }
 }

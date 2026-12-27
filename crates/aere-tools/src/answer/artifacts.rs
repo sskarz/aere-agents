@@ -189,6 +189,7 @@ pub struct Past {
 pub fn read(read: Read, nonce: Nonce) -> Answer {
     const ERRORS: usize = 20;
     const FILES: usize = 200;
+    const PAST: usize = 50;
     let mut said = format!(
         "{} · {} · v{} of {}",
         read.version.artifact,
@@ -227,8 +228,9 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     ];
     let files = read.files.iter().take(FILES);
     about.extend(files.map(|(path, bytes)| format!("{} ({})", line(path), size(*bytes))));
+    about.extend(and_more(read.files.len(), FILES));
     about.push("\nVersions:".to_owned());
-    about.extend(read.history.iter().map(|past| {
+    about.extend(read.history.iter().take(PAST).map(|past| {
         let note = if past.note.is_empty() {
             String::new()
         } else {
@@ -241,6 +243,7 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
             ago(past.seconds_ago)
         )
     }));
+    about.extend(and_more(read.history.len(), PAST));
     said.push_str(&format!(
         "\n\nTitle, files and versions:\n{}",
         nonce.fence(&about.join("\n"))
@@ -251,8 +254,12 @@ pub fn read(read: Read, nonce: Nonce) -> Answer {
     }
 }
 
-/// Why an artifact can't be had.
-#[derive(Clone, Debug, Eq, PartialEq)]
+fn and_more(all: usize, shown: usize) -> Option<String> {
+    (all > shown).then(|| format!("and {} more", all - shown))
+}
+
+/// Why an artifact can't be had, or not be changed as asked.
+#[derive(Clone, Eq, PartialEq)]
 pub enum Problem {
     /// As the agent named it.
     NoSuchArtifact(String),
@@ -262,6 +269,7 @@ pub enum Problem {
     NoSuchVersion {
         artifact: ArtifactId,
         version: usize,
+        /// Oldest first.
         kept: Vec<usize>,
     },
     NoSuchFile {
@@ -272,6 +280,25 @@ pub enum Problem {
     NotText(String),
     /// Only its file can be replaced.
     IsImage(ArtifactId),
+    /// The latest version has no such file, or it isn't text.
+    NoTextFile {
+        artifact: ArtifactId,
+        version: usize,
+        file: String,
+    },
+    /// The `old_text` of the edit with this number (the first is 1) isn't in the latest version, with the edits before it done.
+    NotThere {
+        edit: usize,
+        artifact: ArtifactId,
+        version: usize,
+    },
+    /// It is there more than once, overlapping ones counted too. Counting may stop past 100.
+    ThereTwice {
+        edit: usize,
+        times: usize,
+        artifact: ArtifactId,
+        version: usize,
+    },
 }
 
 impl From<Problem> for Refusal {
@@ -290,8 +317,14 @@ impl From<Problem> for Refusal {
                 version,
                 kept,
             } => {
-                let kept: Vec<_> = kept.iter().map(|version| format!("v{version}")).collect();
-                format!("{artifact} has no v{version} (kept: {}).", kept.join(", "))
+                const SHOWN: usize = 20;
+                let last = &kept[kept.len().saturating_sub(SHOWN)..];
+                let last: Vec<_> = last.iter().map(|version| format!("v{version}")).collect();
+                let older = if kept.len() > SHOWN { "…, " } else { "" };
+                format!(
+                    "{artifact} has no v{version} (kept: {older}{}).",
+                    last.join(", ")
+                )
             }
             Problem::NoSuchFile {
                 artifact,
@@ -301,6 +334,35 @@ impl From<Problem> for Refusal {
             Problem::NotText(file) => format!("{} isn't text.", plain(&file, 200)),
             Problem::IsImage(id) => {
                 format!("{id} is an image; replace it with update_artifact and path.")
+            }
+            Problem::NoTextFile {
+                artifact,
+                version,
+                file,
+            } => format!(
+                "{artifact} v{version} has no text file {}.",
+                plain(&file, 200)
+            ),
+            Problem::NotThere {
+                edit,
+                artifact,
+                version,
+            } => format!(
+                "Edit {edit}: old_text isn't in {artifact} v{version} (the latest). Read it again with read_artifact."
+            ),
+            Problem::ThereTwice {
+                edit,
+                times,
+                artifact,
+                version,
+            } => {
+                let times = match times {
+                    ..=100 => times.to_string(),
+                    _ => "over 100".to_owned(),
+                };
+                format!(
+                    "Edit {edit}: old_text appears {times} times in {artifact} v{version}; include more around it."
+                )
             }
         })
     }

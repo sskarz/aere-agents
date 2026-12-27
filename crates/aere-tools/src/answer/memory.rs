@@ -2,7 +2,7 @@
 
 use super::{Answer, Nonce, line};
 use crate::call::MemoryFile;
-use crate::text::size;
+use crate::text::{quoted, size};
 use crate::{Refusal, limits};
 
 /// What a note starts with.
@@ -41,7 +41,7 @@ pub struct Note {
     pub changed: Changed,
     /// It says what the person asked for, in their words.
     pub is_rule: bool,
-    /// Without its front matter. Only asked for in [`Owner::Chats`], and only where [`shows_whole`] says so.
+    /// To be shown with the list, without its front matter: in [`Owner::Chats`], where [`shows_whole`] says so.
     pub text: Option<String>,
 }
 
@@ -129,24 +129,20 @@ pub fn view(owner: Owner, memory: &Overview, nonce: Nonce) -> Answer {
             nonce.fence(&rows.join("\n"))
         ));
     }
-    if owner == Owner::Chats {
-        let sizes: Vec<_> = memory.notes.iter().map(|note| note.bytes).collect();
-        let short = memory.notes.iter().zip(shows_whole(&sizes));
-        let short = short.filter_map(|(note, shows)| {
-            let text = note.text.as_ref().filter(|_| shows)?;
-            Some(format!(
-                "{} ({}):\n{text}",
-                note.file.as_str(),
-                line(&note.name)
-            ))
-        });
-        let short: Vec<_> = short.collect();
-        if !short.is_empty() {
-            parts.push(format!(
-                "What the short ones say:\n{}",
-                nonce.fence(&short.join("\n\n"))
-            ));
-        }
+    let short = memory.notes.iter().filter_map(|note| {
+        Some(format!(
+            "{} ({}):\n    {}",
+            note.file.as_str(),
+            line(&note.name),
+            quoted(note.text.as_ref()?.trim_end())
+        ))
+    });
+    let short: Vec<_> = short.collect();
+    if !short.is_empty() {
+        parts.push(format!(
+            "What the short ones say:\n{}",
+            nonce.fence(&short.join("\n\n"))
+        ));
     }
     parts.extend(memory.nudge.clone());
     Answer::said(parts.join("\n\n"))

@@ -15,7 +15,11 @@
 //!   inside the chat's folders. A [`Call`] has none of that.
 //! - Hand in the time ("5m ago" is made from seconds), and a new [`Nonce`] from real chance for each answer: it is what
 //!   keeps a text from closing its own fence.
-//! - Log a [`Call`] or an [`Answer`] with `{:?}` only: that has the tool's name and no words.
+//! - Send a message to an agent as [`answer::Sender::deliver`] writes it, whoever it is from. The skill tells agents that a
+//!   message without a line of Aere's is the person's own.
+//! - Log a [`Call`], an [`Answer`] or a [`Refusal`] with `{:?}` only: that has no words of the person's or an agent's. The
+//!   other types with words in them have no `Debug`.
+//! - Know a note by its name without its case: `Release.md` and `release.md` are one file on most Macs and on Windows.
 
 pub mod answer;
 mod call;
@@ -29,15 +33,22 @@ pub use call::{
     ArtifactId, Call, Command, Content, Edit, Forward, MemoryFile, PersonQuestion, Planned, Start,
     ThreadId, To, Workplace, read,
 };
-pub use seat::{Place, Role, Seat};
-pub use text::{Words, hides_text, single_line};
-pub use tool::{Name, OTHER_PROJECTS, ROUTING, Tool};
+pub use seat::{Place, Role, Seat, Sharer};
+pub use text::{Words, hides_text};
+pub use tool::{Name, Tool};
 
 use std::fmt;
 
 /// Why a call wasn't done, in words the agent can act on.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Refusal(pub String);
+
+/// Not what it says: it can name the person's projects and files.
+impl fmt::Debug for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "refusal of {} bytes", self.0.len())
+    }
+}
 
 impl Refusal {
     pub(crate) fn new(words: impl Into<String>) -> Self {
@@ -170,16 +181,19 @@ pub mod limits {
     pub const READ_ENTRY: usize = 1_500;
     /// All of one `read_thread` or `earlier_chat`.
     pub const READ: usize = 12_000;
+    /// All of one `read_reports`.
+    pub const READ_REPORTS: usize = 24_000;
     pub const EARLIER_MESSAGES: usize = 30;
     pub const EARLIER_HITS: usize = 12;
 
     pub const ARTIFACT_TITLE: usize = 80;
     pub const ARTIFACT_SUMMARY: usize = 200;
     pub const ARTIFACT_NOTE: usize = 140;
-    /// Bytes.
+    /// Bytes of its text, or of all the texts of one `edit_artifact`.
     pub const ARTIFACT_CONTENT: usize = 2_000_000;
     pub const EDITS: usize = 50;
     pub const LISTED_ARTIFACTS: usize = 50;
+    /// The text of one `read_artifact`, or one whole message of `earlier_chat`.
     pub const READ_ARTIFACT: usize = 60_000;
     pub const STATUS: usize = 100;
     /// Seconds between two status lines of a thread.
@@ -200,6 +214,8 @@ pub mod limits {
     pub const QUERY: usize = 500;
     /// Bytes of a file's or folder's path.
     pub const PATH: usize = 4_096;
+    /// A path in the middle of a sentence.
+    pub(crate) const SHOWN_PATH: usize = 500;
     /// A project's name.
     pub const PROJECT: usize = 200;
     pub const LISTED_PROJECTS: usize = 40;
