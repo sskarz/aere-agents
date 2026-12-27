@@ -55,7 +55,7 @@ pub(crate) fn refused(message: String) -> ErrorBody {
 impl Core {
     /// The mode `harness` runs with when `mode` is unset: the user's
     /// default for it, else asking.
-    pub(crate) fn mode_or_default(
+    pub fn mode_or_default(
         &self,
         harness: &HarnessId,
         mode: Option<PermissionMode>,

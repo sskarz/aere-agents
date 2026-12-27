@@ -1,0 +1,487 @@
+//! One chat as the engine has it, and as a device sees it.
+
+use std::collections::BTreeMap;
+
+use aere_wire::{Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES};
+use loft_protocol::{
+    Delta, Event, Item, ItemBody, ItemStatus, NoticeLevel, QueuedMessage, RuntimeRequest, Snapshot,
+    Thread, ThreadStatus, Turn, TurnStatus,
+};
+use uuid::Uuid;
+
+use crate::asks::Waiting;
+use crate::steps;
+use crate::text::{agent_name, one_line};
+
+/// More than a device is ever sent. Then the oldest go, many at once: each time that is work.
+const MAX_ITEMS: usize = 1_000;
+const KEPT_ITEMS: usize = 800;
+/// 2001-01-01 in milliseconds since 1970: what a turn's number counts from.
+const REFERENCE_MS: i64 = 978_307_200_000;
+
+pub(crate) const ASLEEP: &str = "Asleep \u{00B7} a message wakes it";
+
+pub(crate) struct LiveChat {
+    pub thread: Thread,
+    seq: u64,
+    turn: Option<Turn>,
+    items: BTreeMap<u64, Item>,
+    queue: Vec<QueuedMessage>,
+    is_cut: bool,
+    /// The newest entries as they were sent last.
+    lines: Vec<Line>,
+    /// The first item that changed since then.
+    changed_from: Option<u64>,
+}
+
+/// One entry, made of the items from `first` to `last`.
+struct Line {
+    first: u64,
+    last: u64,
+    entry: Entry,
+    bytes: usize,
+}
+
+impl LiveChat {
+    /// Also the questions that are open in it. `None`: a snapshot of something else.
+    pub fn new(snapshot: Snapshot) -> Option<(Self, Vec<RuntimeRequest>)> {
+        let Snapshot::Thread {
+            seq,
+            thread,
+            turns,
+            items,
+            requests,
+            queue,
+            older,
+            outline: _,
+        } = snapshot
+        else {
+            return None;
+        };
+        let mut chat = Self {
+            thread,
+            seq,
+            turn: turns.into_iter().max_by_key(|turn| turn.ordinal),
+            items: items.into_iter().map(|item| (item.ordinal, item)).collect(),
+            queue,
+            is_cut: older,
+            lines: Vec::new(),
+            changed_from: Some(0),
+        };
+        chat.trim();
+        Some((chat, requests))
+    }
+
+    /// Returns whether it changed. What a snapshot had already is passed over.
+    pub fn hear(&mut self, seq: u64, event: &Event) -> bool {
+        if seq <= self.seq {
+            return false;
+        }
+        self.seq = seq;
+        match event {
+            Event::ThreadUpdated { thread } => self.thread = thread.clone(),
+            Event::TurnStarted { turn } | Event::TurnUpdated { turn } => {
+                if self
+                    .turn
+                    .as_ref()
+                    .is_some_and(|now| now.ordinal > turn.ordinal)
+                {
+                    return false;
+                }
+                self.turn = Some(turn.clone());
+            }
+            Event::ItemUpserted { item } => {
+                // Older than what is kept.
+                let first = self.items.keys().next().filter(|_| self.is_cut);
+                if first.is_some_and(|first| item.ordinal < *first) {
+                    return false;
+                }
+                self.items.insert(item.ordinal, item.clone());
+                self.has_changed(item.ordinal);
+                self.trim();
+            }
+            Event::QueueUpdated { queue, .. } => self.queue.clone_from(queue),
+            _ => return false,
+        }
+        true
+    }
+
+    /// More of an answer that is coming in. `offset` counts bytes: what is here already isn't added again.
+    pub fn grow(&mut self, delta: &Delta) -> bool {
+        let Some(item) = self
+            .items
+            .values_mut()
+            .rev()
+            .find(|item| item.id == delta.item_id)
+        else {
+            return false;
+        };
+        let Some(text) = item.body.stream_text_mut(delta.channel) else {
+            return false;
+        };
+        let known = text.len().checked_sub(delta.offset);
+        // A gap: the whole item comes at its end.
+        let Some(new) = known.and_then(|known| delta.text.get(known..)) else {
+            return false;
+        };
+        if new.is_empty() {
+            return false;
+        }
+        text.push_str(new);
+        let ordinal = item.ordinal;
+        self.has_changed(ordinal);
+        true
+    }
+
+    fn has_changed(&mut self, ordinal: u64) {
+        let from = self.changed_from.get_or_insert(ordinal);
+        *from = ordinal.min(*from);
+    }
+
+    fn trim(&mut self) {
+        if self.items.len() <= MAX_ITEMS {
+            return;
+        }
+        while self.items.len() > KEPT_ITEMS {
+            self.items.pop_first();
+        }
+        self.is_cut = true;
+        let first = self.items.first_key_value().map(|(ordinal, _)| *ordinal);
+        if self.lines.first().map(|line| line.first) < first {
+            self.lines.clear();
+            self.changed_from = Some(0);
+        }
+    }
+
+    fn running_turn(&self) -> Option<&Turn> {
+        self.turn
+            .as_ref()
+            .filter(|turn| turn.status == TurnStatus::Running)
+    }
+
+    /// How full its agent's context is, 0 to 1.
+    pub fn full(&self) -> Option<f64> {
+        let context = self.turn.as_ref()?.context?;
+        let window = context.window.filter(|window| *window > 0)?;
+        Some((context.tokens as f64 / window as f64).clamp(0.0, 1.0))
+    }
+
+    pub fn wire(&mut self, project: Id, asks: &[Waiting], is_unseen: bool, now_ms: i64) -> Chat {
+        self.refresh();
+        let mut bytes = 0;
+        let fit = self.lines.iter().rev().take_while(|line| {
+            let is_first = bytes == 0;
+            bytes += line.bytes;
+            is_first || bytes <= MAX_CHAT_BYTES
+        });
+        let older = self.lines.len() - fit.count();
+        let entries = self.lines[older..].iter().map(|line| line.entry.clone());
+        Chat {
+            id: wire_id(self.thread.id.as_str()),
+            project,
+            stream: String::new(),
+            revision: 0,
+            state: self.state(asks, is_unseen, now_ms),
+            is_cut: self.is_cut || older > 0,
+            entries: entries.collect(),
+            hidden: None,
+            sizes: None,
+        }
+    }
+
+    fn state(&self, asks: &[Waiting], is_unseen: bool, now_ms: i64) -> ChatState {
+        let thread = &self.thread;
+        let running = self.running_turn();
+        let failure = self
+            .turn
+            .as_ref()
+            .filter(|turn| {
+                turn.status == TurnStatus::Failed && thread.status == ThreadStatus::Error
+            })
+            .map(|turn| turn.error.as_deref().unwrap_or("The agent stopped."));
+        let (status, line) = if let Some(ask) = asks.first() {
+            ("needsYou", format!("Needs you \u{00B7} {}", ask.words()))
+        } else if running.is_some() {
+            ("working", "Working\u{2026}".to_owned())
+        } else if let Some(failure) = failure {
+            ("failed", one_line(failure, 160))
+        } else if thread.status == ThreadStatus::Archived {
+            ("resting", "Resolved".to_owned())
+        } else if thread.is_waiting() {
+            ("waiting", "Working in the background\u{2026}".to_owned())
+        } else {
+            ("resting", ASLEEP.to_owned())
+        };
+        let ask = asks.first().map(|ask| {
+            let item = ask
+                .item()
+                .and_then(|id| self.items.values().rev().find(|item| item.id == *id));
+            ask.ask(item.and_then(steps::tool))
+        });
+        ChatState {
+            title: title(thread),
+            agent: thread.harness.to_string(),
+            agent_name: agent_name(thread.harness.as_str()),
+            is_coordinator: false,
+            status: status.into(),
+            line,
+            turn_seconds: running.map(|turn| (now_ms - turn.started_at_ms).max(0) as f64 / 1_000.0),
+            turn: running.map(|turn| turn.started_at_ms - REFERENCE_MS),
+            waiting: self.queue.iter().map(|one| one.text.clone()).collect(),
+            held: (!self.queue.is_empty()).then(|| {
+                let held = |one: &QueuedMessage| {
+                    Some(Held {
+                        id: i64::try_from(one.id).ok()?,
+                        has_more: (!one.attachments.is_empty()).then_some(true),
+                        files: None,
+                    })
+                };
+                self.queue.iter().map(held).collect()
+            }),
+            ask,
+            asks_more: asks.len().saturating_sub(1) as i64,
+            closed: None,
+            is_unseen: is_unseen.then_some(true),
+            went_well: self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.status == TurnStatus::Completed)
+                .then_some(true),
+            folder: None,
+            is_own_copy: thread.workspace.branch().map(|_| true),
+            earlier: None,
+            steps: self.to_do(),
+        }
+    }
+
+    /// The agent's list as it said it last, only from the turn that runs or ran last.
+    fn to_do(&self) -> Option<Vec<aere_wire::Step>> {
+        let turn = self.turn.as_ref()?;
+        self.items
+            .values()
+            .rev()
+            .take_while(|item| item.turn_id.as_ref() == Some(&turn.id))
+            .filter(|item| item.parent_id.is_none())
+            .find_map(steps::to_do)
+    }
+
+    /// Only what changed is made again: this happens for every few words of an answer.
+    fn refresh(&mut self) {
+        let Some(from) = self.changed_from.take() else {
+            return;
+        };
+        let same = self.lines.partition_point(|line| line.last < from);
+        // A row of steps before it may go on with this one.
+        let mut next = self.items.range(from..).map(|(_, item)| item);
+        let is_step = next.find(|item| is_seen(item)).is_some_and(steps::is_step);
+        self.lines
+            .truncate(same.saturating_sub(usize::from(is_step)));
+        let from = self.lines.last().map_or(0, |line| line.last + 1);
+        // Each is one item, or steps one after the other.
+        let mut lines: Vec<Vec<&Item>> = Vec::new();
+        for (_, item) in self.items.range(from..) {
+            if !is_seen(item) {
+                continue;
+            }
+            let is_step = steps::is_step(item);
+            match lines.last_mut() {
+                Some(line) if is_step && steps::is_step(line[0]) => line.push(item),
+                _ => lines.push(vec![item]),
+            }
+        }
+        let new = lines.len().saturating_sub(MAX_ENTRIES);
+        self.lines.extend(lines[new..].iter().map(|line| {
+            let entry = match steps::is_step(line[0]) {
+                true => steps::activity(place(line[0]), line),
+                false => entry(line[0]),
+            }
+            .fitted();
+            Line {
+                first: line[0].ordinal,
+                last: line[line.len() - 1].ordinal,
+                bytes: entry.rough_bytes(),
+                entry,
+            }
+        }));
+        let older = self.lines.len().saturating_sub(MAX_ENTRIES);
+        self.lines.drain(..older);
+        self.is_cut |= new + older > 0;
+    }
+}
+
+/// Not what an agent's own helpers do, nor an answer that ended with nothing in it.
+fn is_seen(item: &Item) -> bool {
+    if item.parent_id.is_some() {
+        return false;
+    }
+    match &item.body {
+        ItemBody::AssistantMessage { text } => {
+            !text.is_empty() || item.status == ItemStatus::InProgress
+        }
+        _ => true,
+    }
+}
+
+fn place(item: &Item) -> i64 {
+    i64::try_from(item.ordinal).unwrap_or(i64::MAX)
+}
+
+fn entry(item: &Item) -> Entry {
+    let new = |kind: &str, text: &str| Entry::new(place(item), kind, text);
+    match &item.body {
+        ItemBody::UserMessage { text, attachments } => {
+            let mut entry = new("user", text);
+            if !attachments.is_empty() {
+                let names = attachments.iter().map(|file| one_line(&file.name, 200));
+                entry.files = Some(names.collect());
+            }
+            entry
+        }
+        ItemBody::AssistantMessage { text } => {
+            let mut entry = new("agent", text);
+            entry.is_streaming = (item.status == ItemStatus::InProgress).then_some(true);
+            entry
+        }
+        ItemBody::Notice { level, text } => {
+            let mut entry = new("notice", text);
+            entry.is_problem = (*level == NoticeLevel::Warning).then_some(true);
+            entry
+        }
+        ItemBody::Error { text } => {
+            let mut entry = new("notice", text);
+            entry.is_problem = Some(true);
+            entry
+        }
+        ItemBody::ContextSummary { .. } => new("notice", "Goes on from an earlier chat"),
+        ItemBody::Handoff { to_harness, .. } => {
+            let name = agent_name(to_harness.as_str());
+            new("notice", &format!("{name} goes on from here"))
+        }
+        ItemBody::ToolCall { .. } | ItemBody::Reasoning { .. } => {
+            steps::activity(place(item), &[item])
+        }
+    }
+}
+
+pub(crate) fn title(thread: &Thread) -> String {
+    match one_line(&thread.title, 200) {
+        title if title.is_empty() => "New chat".into(),
+        title => title,
+    }
+}
+
+/// The engine's ids are such numbers too. One that isn't stands for nothing a device could ask for.
+pub(crate) fn wire_id(id: &str) -> Id {
+    Uuid::parse_str(id).map_or(Id::NO_PROJECT, Id::from)
+}
+
+/// As the engine writes them, with small letters.
+pub(crate) fn engine_id(id: Id) -> String {
+    Uuid::from(id).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use loft_protocol::{ThreadId, ToolKind, Topic};
+    use serde_json::json;
+
+    use super::*;
+    use crate::Engine as _;
+    use crate::tests::fake::{CHAT, Fake, item};
+
+    fn step(ordinal: u64, status: ItemStatus) -> Item {
+        let body = ItemBody::ToolCall {
+            tool: "Bash".into(),
+            tool_kind: ToolKind::Command,
+            title: format!("Step {ordinal}"),
+            input: json!({ "command": "ls" }),
+            output: None,
+            is_error: false,
+            images: Vec::new(),
+        };
+        item(&format!("i{ordinal}"), ordinal, status, body)
+    }
+
+    fn said(ordinal: u64, status: ItemStatus, text: &str) -> Item {
+        let text = text.into();
+        let body = ItemBody::AssistantMessage { text };
+        item(&format!("i{ordinal}"), ordinal, status, body)
+    }
+
+    async fn from_the_start(engine: &Fake) -> LiveChat {
+        let topic = Topic::Thread(ThreadId(CHAT.into()));
+        let snapshot = engine.look(topic).await.expect("the chat");
+        LiveChat::new(snapshot).expect("a chat").0
+    }
+
+    /// What is made again after each change is as if all of it had been.
+    #[tokio::test]
+    async fn a_chat_that_changed_is_as_one_from_the_start() {
+        use ItemStatus::{Completed, InProgress};
+        let folder = tempfile::tempdir().expect("a folder");
+        let engine = Fake::new(folder.path());
+        let mut live = from_the_start(&engine).await;
+        let helper = |ordinal| Item {
+            parent_id: Some(loft_protocol::ItemId("i3".into())),
+            ..step(ordinal, Completed)
+        };
+        let changes = [
+            said(1, InProgress, ""),
+            said(1, InProgress, "One"),
+            said(1, Completed, "One and"),
+            step(2, InProgress),
+            step(3, InProgress),
+            step(2, Completed),
+            helper(4),
+            step(5, InProgress),
+            helper(6),
+            // It ended the row of steps, then there was nothing in it.
+            said(7, InProgress, ""),
+            step(8, InProgress),
+            said(7, Completed, ""),
+            step(3, Completed),
+            said(9, Completed, "Two"),
+            said(1, Completed, "Another one"),
+            step(8, Completed),
+            step(10, Completed),
+        ];
+        let mut seq = 0;
+        for (n, item) in changes.into_iter().enumerate() {
+            let event = Event::ItemUpserted { item };
+            engine.happen(event.clone());
+            seq += 1;
+            live.hear(seq, &event);
+            // Some changes come together.
+            if n % 3 == 1 {
+                continue;
+            }
+            let project = Id::NO_PROJECT;
+            let mut whole = from_the_start(&engine).await;
+            let (live, whole) = (
+                live.wire(project, &[], false, 1),
+                whole.wire(project, &[], false, 1),
+            );
+            assert_eq!(live, whole, "after change {n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn of_a_long_chat_the_newest_is_kept() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let engine = Fake::new(folder.path());
+        let mut live = from_the_start(&engine).await;
+        for ordinal in 1..=2 * MAX_ITEMS as u64 {
+            let item = said(ordinal, ItemStatus::Completed, "Words");
+            assert!(live.hear(ordinal, &Event::ItemUpserted { item }));
+            assert!(live.items.len() <= MAX_ITEMS);
+        }
+        let chat = live.wire(Id::NO_PROJECT, &[], false, 1);
+        assert!(chat.is_cut && chat.entries.len() <= MAX_ENTRIES);
+        let last = chat.entries.last().map(|one| one.id);
+        assert_eq!(last, Some(2 * MAX_ITEMS as i64));
+        // One that was let go of doesn't come back alone.
+        let item = said(1, ItemStatus::Completed, "Other words");
+        assert!(!live.hear(3 * MAX_ITEMS as u64, &Event::ItemUpserted { item }));
+        assert!(!live.items.contains_key(&1));
+    }
+}

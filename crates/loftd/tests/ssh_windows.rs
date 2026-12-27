@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What another computer's Agentloft runs here over SSH
 //! (`loft_client::ssh::WINDOWS_COMMAND`), run the way Windows' SSH server
 //! runs it: handed whole to `cmd`, or to PowerShell where that is the shell.
@@ -50,6 +51,7 @@ async fn the_bridge_is_found_and_joined_from_either_shell() {
         check_agent_updates: false,
         mcp_bridge: None,
         web_bundle: None,
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await

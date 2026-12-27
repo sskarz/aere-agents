@@ -396,6 +396,9 @@ impl Core {
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => return Err(not_an_agents("Managing web access")),
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } => {
+                return Err(not_an_agents("Letting other machines in"));
+            }
             Request::Shutdown { .. } => return Err(not_an_agents("Stopping the app")),
 
             // Speaking as the person, and what they do to threads.

@@ -96,6 +96,7 @@ async fn daemon(paths: &Paths, agents: &Agents) -> Daemon {
         check_agent_updates: false,
         mcp_bridge: Agents::bridge(paths),
         web_bundle: None,
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await
@@ -204,6 +205,8 @@ async fn an_agent_is_held_to_the_page() {
         Topic::Workspace,
         Topic::Thread(thread.id.clone()),
         Topic::Devices,
+        Topic::Door,
+        Topic::DoorPage,
     ] {
         let (agent, mut rx) = env.agent(&key).await;
         agent.subscribe(topic.clone());

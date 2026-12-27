@@ -19,6 +19,8 @@ Without a press of a button, once there is a reason:
 | A plan's limits | The agent's maker, through the agent's own program | Settings ▸ Usage is open, or the pointer is on the gauge in a chat | Settings ▸ Agents: turn the agent off |
 | Automations | The agent's maker, through the agent's own program | At the time the person set | Turn the automation off |
 | Going on when a plan's limit is over (off unless turned on) | The agent's maker, through the agent's own program | When the limit is reset | `[threads] resume_at_reset = false`, or the chat's own switch |
+| Where this computer is, on the same local network (Bonjour: a mark of its key and a port, and its name while the page for it is open) | Everybody on that network, not past it | The page for other machines is open, or a device that comes without SSH was allowed | Turn sharing off there |
+| `tailscale status` | Tailscale's own program on this computer. It asks no server | A device comes in over Tailscale, once in 30 seconds at most | Turn sharing off |
 | A window on another computer | That computer, through the person's `ssh` | An app opens, if it was open last time | Close that window |
 
 ## When asked
@@ -34,6 +36,12 @@ A message to an agent; an agent's update and sign-in; cloning, pushing, pull req
 The engine can serve the app's window as a web page (`[web] enabled = true`, off by default, `127.0.0.1` unless told otherwise). A browser gets in with a pairing link and nothing else. No other website can show it in a frame. Whoever wants to reach it from elsewhere sets that up themselves: `network = true` (Settings ▸ Web access) for the same local network, `bind`, or a proxy of their own named in `allowed_hosts`.
 
 Settings of agentloft's website and tunnel (`website`, `tunnel`, `cloudflared_cli`, `cloudflare_cert`) in an older `config.toml` do nothing here.
+
+## The door for the person's other machines
+
+An iPhone or another machine of the person's connects to this computer, never the other way round (`crates/aere-door`). It opens one port, 47370 or one of the three after it, on every network this computer is in, only while the page for it is open or once such a device was allowed. The line is encrypted, nobody gets in without the person's yes on this computer, and nothing passes a server of anybody's. Over SSH it needs no port of its own.
+
+While it listens it also says on the local networks, though not over Tailscale, that it is there (Bonjour, `src/notices.rs`): once when that changes, and when somebody asks. It keeps nothing of what others say there. Once a minute it looks whether this computer is on another network; that asks nobody.
 
 ## How it is tested
 

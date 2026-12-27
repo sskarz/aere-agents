@@ -1707,6 +1707,16 @@ async fn worktree_setup_runs_before_the_first_prompt() {
 /// Wait for the worktree setup's request and answer it; returns the
 /// command it asked about.
 async fn answer_setup(core: &Arc<Core>, thread: &ThreadId, decision: DecisionKind) -> String {
+    let (answer, cmd) = setup_answer(core, thread, decision).await;
+    core.handle(answer).await.unwrap();
+    cmd
+}
+
+async fn setup_answer(
+    core: &Arc<Core>,
+    thread: &ThreadId,
+    decision: DecisionKind,
+) -> (Request, String) {
     wait_for(core, thread, |t, _| {
         t.status == ThreadStatus::WaitingApproval
     })
@@ -1717,18 +1727,14 @@ async fn answer_setup(core: &Arc<Core>, thread: &ThreadId, decision: DecisionKin
         .find(|r| r.status == RequestStatus::Open)
         .unwrap();
     assert!(request.title.starts_with("Worktree setup: "));
-    core.handle(Request::RespondRequest {
+    let answer = Request::RespondRequest {
         thread_id: thread.clone(),
         request_id: request.id.clone(),
         decision,
         reply: None,
-    })
-    .await
-    .unwrap();
-    request.detail["input"]["command"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+    };
+    let cmd = request.detail["input"]["command"].as_str().unwrap();
+    (answer, cmd.to_owned())
 }
 
 /// A project's setup command comes from its own config (a cloned
@@ -1796,7 +1802,14 @@ async fn a_projects_setup_command_runs_only_once_allowed() {
     let (_, turns, _, _) = thread_snapshot(&core, &first);
     assert_eq!(turns[0].status, TurnStatus::Completed);
 
-    // Allowed: it runs, and runs again unasked.
+    // Allowed on another machine: it runs this once.
+    let from_afar = start().await;
+    let (yes, _) = setup_answer(&core, &from_afar, DecisionKind::AllowOnce).await;
+    core.handle_device(yes, dir.path()).await.unwrap();
+    wait_for(&core, &from_afar, turn_done).await;
+    assert!(ran(&from_afar));
+
+    // Allowed here: it runs, and runs again unasked.
     let second = start().await;
     answer_setup(&core, &second, DecisionKind::AllowOnce).await;
     wait_for(&core, &second, turn_done).await;

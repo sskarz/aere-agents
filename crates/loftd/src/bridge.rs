@@ -43,7 +43,7 @@ pub async fn run(paths: Paths) -> Result<()> {
 }
 
 /// The daemon's socket, starting the daemon if nothing answers there.
-async fn connect_or_start(paths: &Paths) -> Result<ClientStream> {
+pub(crate) async fn connect_or_start(paths: &Paths) -> Result<ClientStream> {
     let path = paths.socket_file();
     if let Ok(socket) = connect(&path).await {
         return Ok(socket);

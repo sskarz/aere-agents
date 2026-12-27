@@ -279,7 +279,8 @@ impl Entry {
         same.then_some(more)
     }
 
-    pub(crate) fn fitted(&self) -> Entry {
+    /// With its long texts cut, as it travels.
+    pub fn fitted(&self) -> Entry {
         let mut entry = self.clone();
         cut(&mut entry.text, MAX_TEXT_CHARACTERS);
         cut_some(&mut entry.from, MAX_NAME_CHARACTERS);
@@ -320,7 +321,7 @@ impl Entry {
     }
 
     /// About how much of a line it takes.
-    pub(crate) fn rough_bytes(&self) -> usize {
+    pub fn rough_bytes(&self) -> usize {
         let mut bytes = 80
             + written(&self.text)
             + length(&self.card)

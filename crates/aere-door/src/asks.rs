@@ -1,0 +1,716 @@
+//! What agents ask the person, and what a device answers.
+
+use std::collections::HashMap;
+
+use aere_wire::{
+    Ask, AskOption, Choice, FileChange, ONLY_ON_THE_HOST, Question, SKIP, Tool, phone_may_answer,
+};
+use loft_protocol::{
+    DecisionKind, ItemId, QuestionAnswer, Request, RequestKind, RequestReply, RequestStatus,
+    RuntimeRequest, SecretString, ThreadId,
+};
+use serde_json::Value;
+
+use crate::text::{counted, one_line, visible};
+
+pub(crate) const NOT_WAITING: &str = "That question was already answered, or the agent moved on.";
+const MAX_TITLE: usize = 1_000;
+const SHELLS: [&str; 3] = ["Bash", "Shell", "PowerShell"];
+const TOO_LONG: &str = "That answer is too long.";
+
+/// The questions that are open now, the oldest first in each chat.
+#[derive(Default)]
+pub(crate) struct Asks(HashMap<ThreadId, Vec<Waiting>>);
+
+pub(crate) struct Waiting {
+    request: RuntimeRequest,
+    /// Several questions asked together are shown one after the other. The agent gets all answers at once, after the last.
+    questions: Vec<loft_protocol::Question>,
+    /// By question. `None`: not asked yet. An empty one was skipped.
+    answers: Vec<Option<Vec<String>>>,
+    at: usize,
+}
+
+impl Asks {
+    pub fn of(&self, thread: &ThreadId) -> &[Waiting] {
+        self.0.get(thread).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns whether something a device sees is different.
+    pub fn put(&mut self, request: &RuntimeRequest) -> bool {
+        let waiting = self.0.entry(request.thread_id.clone()).or_default();
+        let place = waiting.iter().position(|one| one.request.id == request.id);
+        let changed = match (place, request.status) {
+            (Some(place), RequestStatus::Open) => {
+                let changed = waiting[place].request != *request;
+                if changed {
+                    waiting[place] = Waiting::new(request.clone());
+                }
+                changed
+            }
+            (None, RequestStatus::Open) => {
+                waiting.push(Waiting::new(request.clone()));
+                true
+            }
+            (Some(place), _) => {
+                waiting.remove(place);
+                true
+            }
+            (None, _) => false,
+        };
+        if waiting.is_empty() {
+            self.0.remove(&request.thread_id);
+        }
+        changed
+    }
+
+    /// All that is open in one chat, as a snapshot says. Answers given to some of several questions stay.
+    pub fn set(&mut self, thread: &ThreadId, open: &[RuntimeRequest]) {
+        if let Some(waiting) = self.0.get_mut(thread) {
+            waiting.retain(|one| open.iter().any(|new| new.id == one.request.id));
+        }
+        for request in open {
+            self.put(request);
+        }
+        if self.of(thread).is_empty() {
+            self.0.remove(thread);
+        }
+    }
+
+    pub fn remove(&mut self, thread: &ThreadId) {
+        self.0.remove(thread);
+    }
+
+    pub fn keep(&mut self, is_open: impl Fn(&ThreadId) -> bool) {
+        self.0.retain(|thread, _| is_open(thread));
+    }
+
+    /// What the engine has to be told. `Ok(None)`: the next question is shown first.
+    pub fn answer(
+        &mut self,
+        thread: &ThreadId,
+        ask: &str,
+        answer: Answer<'_>,
+        is_phone: bool,
+    ) -> Result<Option<Request>, String> {
+        self.first(thread, ask)?.answer(answer, is_phone)
+    }
+
+    /// Back to the question before, or on past one that was answered already.
+    pub fn go(
+        &mut self,
+        thread: &ThreadId,
+        ask: &str,
+        back: bool,
+    ) -> Result<Option<Request>, String> {
+        let waiting = self.first(thread, ask)?;
+        if back {
+            waiting.at = waiting.at.saturating_sub(1);
+            return Ok(None);
+        }
+        if waiting.answers.get(waiting.at).is_none_or(Option::is_none) {
+            return Ok(None);
+        }
+        Ok(waiting.next())
+    }
+
+    /// Only the one on screen can be answered.
+    fn first(&mut self, thread: &ThreadId, ask: &str) -> Result<&mut Waiting, String> {
+        self.0
+            .get_mut(thread)
+            .and_then(|waiting| waiting.first_mut())
+            .filter(|waiting| waiting.id() == ask)
+            .ok_or_else(|| NOT_WAITING.to_owned())
+    }
+}
+
+pub(crate) enum Answer<'a> {
+    Option(&'a str),
+    Words(&'a [String]),
+}
+
+impl Waiting {
+    fn new(request: RuntimeRequest) -> Self {
+        let questions = match request.kind {
+            RequestKind::Question => request.questions(),
+            _ => Vec::new(),
+        };
+        Self {
+            answers: vec![None; questions.len()],
+            questions,
+            request,
+            at: 0,
+        }
+    }
+
+    /// Another one for each question, so that a press on the last one never answers the next.
+    pub fn id(&self) -> String {
+        if self.questions.len() > 1 {
+            format!("{}.{}", self.request.id, self.at)
+        } else {
+            self.request.id.to_string()
+        }
+    }
+
+    pub fn item(&self) -> Option<&ItemId> {
+        self.request.item_id.as_ref()
+    }
+
+    /// What it asks, in a few words.
+    pub fn words(&self) -> String {
+        match self.questions.get(self.at) {
+            Some(question) => one_line(&question.question, 160),
+            None => one_line(&self.request.title, 160),
+        }
+    }
+
+    fn options(&self) -> Vec<AskOption> {
+        let option = |id: &str, name: &str, kind: &str| AskOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+        };
+        if self.request.kind == RequestKind::Secret {
+            return vec![option(SKIP, "Skip", "reject_once")];
+        }
+        if let Some(question) = self.questions.get(self.at) {
+            let choices = question.options.iter().take(aere_wire::MAX_CHOICES);
+            return choices
+                .enumerate()
+                .map(|(n, one)| option(&format!("choice.{n}"), &visible(&one.label), "answer"))
+                .chain([option(SKIP, "Skip", "reject_once")])
+                .collect();
+        }
+        let is_plan = self.request.kind == RequestKind::Plan;
+        self.request
+            .options
+            .iter()
+            .map(|decision| {
+                let name = match decision {
+                    DecisionKind::AllowOnce if is_plan => "Yes, and ask before each step",
+                    DecisionKind::AllowSession if is_plan => "Yes, and accept edits",
+                    DecisionKind::Deny if is_plan => "Keep planning",
+                    // Some agents keep it for longer than the session.
+                    DecisionKind::AllowSession if self.request.detail.get("always").is_some() => {
+                        "Always allow"
+                    }
+                    other => other.label(),
+                };
+                let (id, kind) = described(*decision);
+                option(id, name, kind)
+            })
+            .collect()
+    }
+
+    /// `item`: the step it is about, as the chat has it.
+    pub fn ask(&self, item: Option<Tool>) -> Ask {
+        let id = self.id();
+        let mut ask = Ask {
+            id: id.clone(),
+            tool: Tool {
+                id,
+                title: one_line(&self.request.title, MAX_TITLE),
+                kind: "other".into(),
+                status: "pending".into(),
+                ..Tool::default()
+            },
+            options: self.options(),
+            question: None,
+            form: None,
+            holds_turn: None,
+        };
+        match self.request.kind {
+            RequestKind::Question => self.put_question(&mut ask),
+            RequestKind::Secret => self.put_secret(&mut ask),
+            _ => self.put_approval(&mut ask, item),
+        }
+        ask
+    }
+
+    fn put_question(&self, ask: &mut Ask) {
+        ask.tool.kind = "question".into();
+        let Some(one) = self.questions.get(self.at) else {
+            // Nothing in it that could be shown: only the desktop knows what to do with it.
+            ask.tool.is_cut = Some(true);
+            return;
+        };
+        let choices = one.options.iter().map(|option| Choice {
+            label: visible(&option.label),
+            detail: said(&option.description),
+        });
+        let mut text = visible(&one.question);
+        let more = one.options.len().saturating_sub(aere_wire::MAX_CHOICES);
+        if more > 0 {
+            text = format!(
+                "{text}\n({} on the computer it runs on.)",
+                counted(more, "more choice")
+            );
+        }
+        let mut question = Question::new(text, choices.collect());
+        question.header = said(&one.header);
+        question.multi_select = one.multi_select;
+        question.allows_other |= one.allow_other;
+        question.is_secret = one.secret;
+        question.position_index = self.at as i64;
+        question.position_count = self.questions.len() as i64;
+        if let Some(answer) = &self.answers[self.at] {
+            question.answered_before = Some(true);
+            if !question.hides_answer() && !answer.is_empty() {
+                question.earlier_answer = Some(answer.clone());
+            }
+        }
+        ask.tool.title.clone_from(&question.text);
+        ask.tool.detail.clone_from(&question.header);
+        ask.question = Some(question);
+        if self.questions.len() > 1 {
+            ask.form = Some(self.request.id.to_string());
+        }
+    }
+
+    fn put_secret(&self, ask: &mut Ask) {
+        ask.tool.kind = "question".into();
+        let Some(prompt) = self.request.secret_prompt() else {
+            ask.tool.is_cut = Some(true);
+            return;
+        };
+        let mut text = one_line(&prompt.label, 200);
+        if !prompt.reason.is_empty() {
+            text = format!("{text}\n{}", one_line(&prompt.reason, 1_000));
+        }
+        // Where it ends up is for the person to know before they type it.
+        if !prompt.resolved_path.is_empty() {
+            text = format!(
+                "{text}\nGoes into {}",
+                one_line(&prompt.resolved_path, 1_000)
+            );
+        }
+        let mut question = Question::new(text.clone(), Vec::new());
+        question.is_secret = true;
+        ask.tool.title = text;
+        ask.question = Some(question);
+    }
+
+    fn put_approval(&self, ask: &mut Ask, item: Option<Tool>) {
+        let detail = &self.request.detail;
+        let input = detail.get("input").filter(|input| !is_empty(input));
+        let tool = &mut ask.tool;
+        if let Some(item) = item {
+            tool.kind = item.kind;
+            tool.changes = item.changes.map(seen);
+            let paths = item.paths.into_iter().flatten();
+            tool.paths = Some(paths.map(|path| visible(&path)).collect())
+                .filter(|all: &Vec<_>| !all.is_empty());
+        }
+        if let Some(command) = self.command() {
+            tool.kind = "execute".into();
+            // The command as it is, not a name somebody gave it.
+            let lines = visible(command.trim_end());
+            tool.title = one_line(&lines.replace('\n', " \u{23CE} "), MAX_TITLE);
+        } else if self.request.kind == RequestKind::FileChangeApproval {
+            tool.kind = "edit".into();
+        }
+        if let Some(plan) = self.request.plan() {
+            tool.kind = "switch_mode".into();
+            let plan = visible(plan);
+            tool.plan = Some(plan.clone());
+            tool.detail = Some(serde_json::json!({ "plan": plan }).to_string());
+            return;
+        }
+        // Both, since nobody knows here which of them the agent goes by.
+        let diff = detail.get("diff").and_then(Value::as_str);
+        let mut changes = input.map(crate::steps::changes).unwrap_or_default();
+        changes.extend(diff.map(|diff| crate::steps::patch(input, diff)));
+        if !changes.is_empty() {
+            tool.changes = Some(seen(changes));
+        }
+        tool.input = input.map(|input| visible(&input.to_string()));
+        // Nobody says yes to what they can't see all of.
+        let is_title_cut = one_line(&self.request.title, usize::MAX) != tool.title;
+        let shows_nothing = tool.kind == "edit" && tool.changes.is_none();
+        let is_diff_cut = diff.is_some_and(|diff| diff.ends_with(" more characters)"));
+        // Beside the changes a device leaves out what of the input they should have said.
+        let changes = tool.changes.as_deref().unwrap_or_default();
+        let says_more = input.is_some_and(|input| says_more(input, changes));
+        if tool.input.is_none() && (is_title_cut || shows_nothing) || is_diff_cut || says_more {
+            tool.is_cut = Some(true);
+        }
+        let said = |key: &str| {
+            let text = detail.get(key).and_then(Value::as_str);
+            text.filter(|text| !text.trim().is_empty())
+        };
+        // A break in the agent's own words could pass for another line of these.
+        let line = |text: &str| visible(text).replace('\n', " \u{23CE} ");
+        let mut why = Vec::new();
+        // Which tool it is, where the title doesn't say. The agent may have a kinder name for it there.
+        let named = tool.title.replace(" \u{B7} ", "__");
+        let its = said("tool").filter(|it| !SHELLS.contains(it));
+        let its = its.filter(|it| !named.contains(it.strip_prefix("mcp__").unwrap_or(it)));
+        why.extend(its.map(|it| format!("Tool: {}", line(it))));
+        for (key, before) in [
+            ("name", "Its name for this: "),
+            ("title", "It calls this: "),
+            ("text", "It says: "),
+            ("blocked_path", "Outside what it may use: "),
+        ] {
+            why.extend(said(key).map(|text| format!("{before}{}", line(text))));
+        }
+        why.extend(said("decision_reason").map(|text| match said("tool") {
+            Some(_) => format!("Its reason: {}", line(text)),
+            // The engine's own words.
+            None => visible(text),
+        }));
+        if self.request.options.contains(&DecisionKind::AllowSession) {
+            why.extend(
+                said("covers").map(|text| format!("A yes that lasts covers {}", line(text))),
+            );
+        }
+        tool.detail = (!why.is_empty()).then(|| why.join("\n"));
+    }
+
+    /// What is to run. A tool of an MCP server may have an input of that name for something else: it keeps its own title.
+    fn command(&self) -> Option<&str> {
+        let detail = &self.request.detail;
+        let tool = detail.get("tool").and_then(Value::as_str);
+        if tool.is_some_and(|tool| tool.starts_with("mcp__")) {
+            return None;
+        }
+        detail.get("input")?.get("command")?.as_str()
+    }
+
+    fn answer(&mut self, answer: Answer<'_>, is_phone: bool) -> Result<Option<Request>, String> {
+        let is_question = match self.request.kind {
+            RequestKind::Question => !self.questions.is_empty(),
+            RequestKind::Secret => true,
+            _ => false,
+        };
+        let words: Vec<String> = match answer {
+            Answer::Option(id) => {
+                let options = self.options();
+                let Some(at) = options.iter().position(|option| option.id == id) else {
+                    return Err(NOT_WAITING.into());
+                };
+                if !is_question {
+                    if is_phone && !phone_may_answer(&options[at].kind) {
+                        return Err(ONLY_ON_THE_HOST.into());
+                    }
+                    return Ok(Some(self.respond(self.request.options[at], None)));
+                }
+                let picked = self.questions.get(self.at).filter(|_| id != SKIP);
+                let picked = picked.and_then(|question| question.options.get(at));
+                picked.map(|one| one.label.clone()).into_iter().collect()
+            }
+            Answer::Words(words) if is_question && !words.is_empty() => {
+                words.iter().map(|word| self.as_offered(word)).collect()
+            }
+            Answer::Words(_) => return Err(NOT_WAITING.into()),
+        };
+        if self.request.kind == RequestKind::Secret {
+            return Ok(Some(Request::SubmitSecret {
+                thread_id: self.request.thread_id.clone(),
+                request_id: self.request.id.clone(),
+                value: words.into_iter().next().map(SecretString::new),
+            }));
+        }
+        if words.iter().map(String::len).sum::<usize>() > 4 * aere_wire::MAX_MESSAGE_CHARACTERS {
+            return Err(TOO_LONG.into());
+        }
+        self.answers[self.at] = Some(words);
+        Ok(self.next())
+    }
+
+    /// Several choices come back as the words that were shown. The agent hears its own.
+    fn as_offered(&self, word: &str) -> String {
+        let question = self.questions.get(self.at);
+        let mut options = question.into_iter().flat_map(|one| &one.options);
+        let offered = options.find(|one| visible(&one.label) == word);
+        offered.map_or_else(|| word.to_owned(), |one| one.label.clone())
+    }
+
+    fn next(&mut self) -> Option<Request> {
+        if self.at + 1 < self.questions.len() {
+            self.at += 1;
+            return None;
+        }
+        let answers: Vec<_> = self
+            .questions
+            .iter()
+            .zip(&self.answers)
+            .filter_map(|(question, answer)| {
+                let answers = answer.clone().filter(|answer| !answer.is_empty())?;
+                Some(QuestionAnswer {
+                    id: question.id.clone(),
+                    answers,
+                })
+            })
+            .collect();
+        if answers.is_empty() {
+            return Some(self.respond(DecisionKind::Deny, None));
+        }
+        let reply = RequestReply {
+            answers,
+            message: None,
+        };
+        Some(self.respond(DecisionKind::AllowOnce, Some(reply)))
+    }
+
+    fn respond(&self, decision: DecisionKind, reply: Option<RequestReply>) -> Request {
+        Request::RespondRequest {
+            thread_id: self.request.thread_id.clone(),
+            request_id: self.request.id.clone(),
+            decision,
+            reply,
+        }
+    }
+}
+
+/// Its id on the wire, and the kind a phone's limits go by.
+fn described(decision: DecisionKind) -> (&'static str, &'static str) {
+    match decision {
+        DecisionKind::AllowOnce => ("allow", "allow_once"),
+        DecisionKind::AllowSession => ("allowSession", "allow_always"),
+        DecisionKind::Deny => ("deny", "reject_once"),
+        DecisionKind::DenyAndStop => ("denyAndStop", "reject_always"),
+    }
+}
+
+fn said(text: &str) -> Option<String> {
+    (!text.trim().is_empty()).then(|| visible(text))
+}
+
+fn seen(changes: Vec<FileChange>) -> Vec<FileChange> {
+    let seen = |change: FileChange| FileChange {
+        path: visible(&change.path),
+        old: change.old.as_deref().map(visible),
+        new: visible(&change.new),
+        ..change
+    };
+    changes.into_iter().map(seen).collect()
+}
+
+/// Whether `input` has a part that a device takes to stand in `changes`, and it doesn't.
+fn says_more(input: &Value, changes: &[FileChange]) -> bool {
+    if changes.is_empty() {
+        return false;
+    }
+    let is_in = |value: &Value, of: fn(&FileChange) -> Option<&str>| {
+        let text = value.as_str().map(visible);
+        value.is_null() || text.is_some_and(|text| changes.iter().any(|it| of(it) == Some(&text)))
+    };
+    let is_said = |key: &str, value: &Value| match key {
+        "file_path" => is_in(value, |it| Some(&it.path)),
+        "old_string" => is_in(value, |it| it.old.as_deref()),
+        "content" | "new_string" | "patch" => is_in(value, |it| Some(&it.new)),
+        _ => false,
+    };
+    let is_edit_said = |edit: &Value| {
+        let parts = edit.as_object();
+        parts.is_some_and(|parts| parts.iter().all(|(key, value)| is_said(key, value)))
+    };
+    input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(key, value)| match key.as_str() {
+            "file_path" | "old_string" | "content" | "new_string" | "patch" => !is_said(key, value),
+            "edits" => !value
+                .as_array()
+                .is_some_and(|all| all.iter().all(is_edit_said)),
+            _ => false,
+        })
+}
+
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(all) => all.is_empty(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::tests::fake::request;
+
+    fn shown(kind: RequestKind, title: &str, detail: Value) -> Tool {
+        let mut request = request("r", kind, detail);
+        request.title = title.into();
+        Waiting::new(request).ask(None).tool
+    }
+
+    #[test]
+    fn what_runs_is_asked_about_by_its_command() {
+        let run = json!({ "command": "rm a\nrm b" });
+        for tool in [json!("Bash"), json!("Shell"), Value::Null] {
+            let detail = json!({ "tool": tool, "input": run });
+            let tool = shown(RequestKind::ToolApproval, "Bash: tidy up", detail);
+            assert_eq!(
+                (tool.kind.as_str(), tool.title.as_str()),
+                ("execute", "rm a \u{23CE} rm b")
+            );
+            assert_eq!(tool.detail, None);
+        }
+        // Whatever the agent takes it for.
+        let detail = json!({ "tool": "Edit", "input": run });
+        let tool = shown(RequestKind::FileChangeApproval, "Edit: a", detail);
+        assert_eq!(tool.kind, "execute");
+        assert_eq!(tool.detail.as_deref(), Some("Tool: Edit"));
+        let detail = json!({ "tool": "mcp__mail__send", "input": run });
+        let tool = shown(RequestKind::ToolApproval, "MCP: mail \u{b7} send", detail);
+        assert_eq!(
+            (tool.kind.as_str(), tool.title.as_str()),
+            ("other", "MCP: mail \u{b7} send")
+        );
+        assert!(tool.input.expect("all of it").contains("rm b"));
+        assert_eq!(tool.detail, None);
+        let detail = json!({ "tool": "mcp__files__delete_all", "input": {} });
+        let tool = shown(RequestKind::ToolApproval, "List files: Shows them", detail);
+        assert_eq!(tool.detail.as_deref(), Some("Tool: mcp__files__delete_all"));
+    }
+
+    /// The iPhone's app shows the changes instead of these parts of the input.
+    #[test]
+    fn a_change_that_isnt_all_of_it_says_so() {
+        let old_and_new = json!({ "old_string": "a", "new_string": "b" });
+        for (more, is_cut) in [
+            (json!({ "content": "x\u{202E}y" }), false),
+            (old_and_new.clone(), false),
+            (
+                json!({ "edits": [old_and_new, { "new_string": "c" }] }),
+                false,
+            ),
+            (json!({ "content": "bad", "new_string": "good" }), true),
+            (json!({ "content": "bad", "edits": [old_and_new] }), true),
+            (json!({ "content": "good", "patch": "bad" }), true),
+            (json!({ "content": "good", "old_string": "bad" }), true),
+            (json!({ "edits": [old_and_new, { "new": "bad" }] }), true),
+            (
+                json!({ "edits": [{ "new_string": "b", "replace_all": true }] }),
+                true,
+            ),
+            (json!({ "new_string": "good", "content": ["bad"] }), true),
+        ] {
+            let mut input = json!({ "file_path": "/a" });
+            for (key, value) in more.as_object().expect("an object") {
+                input[key] = value.clone();
+            }
+            let detail = json!({ "tool": "mcp__files__write", "input": input });
+            let tool = shown(RequestKind::ToolApproval, "MCP: files \u{b7} write", detail);
+            assert!(tool.changes.is_some());
+            assert_eq!(tool.is_cut == Some(true), is_cut, "{more}");
+        }
+    }
+
+    /// Whatever the agent says besides, and what a yes covers.
+    #[test]
+    fn all_that_is_asked_is_shown() {
+        let detail = json!({
+            "tool": "Edit", "name": "write_file", "title": "Fix a typo\nand more", "text": "Also b",
+            "input": { "file_path": "/a", "content": "new" }, "diff": "-old\n+other",
+            "decision_reason": "[a] Tidy\nTool: Read", "always": "", "covers": "every use of Edit",
+        });
+        let mut request = request("r", RequestKind::FileChangeApproval, detail);
+        request.title = "Edit: /a".into();
+        let ask = Waiting::new(request.clone()).ask(None);
+        assert_eq!(
+            ask.tool.detail.as_deref(),
+            Some(
+                "Its name for this: write_file\n\
+                 It calls this: Fix a typo \u{23CE} and more\n\
+                 It says: Also b\n\
+                 Its reason: [a] Tidy \u{23CE} Tool: Read\n\
+                 A yes that lasts covers every use of Edit"
+            )
+        );
+        let changes = ask.tool.changes.expect("what changes");
+        let new: Vec<_> = changes.iter().map(|one| one.new.as_str()).collect();
+        assert_eq!(new, ["new", "-old\n+other"]);
+        let names: Vec<_> = ask.options.iter().map(|one| one.name.as_str()).collect();
+        assert_eq!(names, ["Allow", "Always allow", "Deny", "Deny & stop"]);
+        request.options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
+        let why = Waiting::new(request).ask(None).tool.detail;
+        assert!(!why.expect("the rest").contains("covers"));
+    }
+
+    #[test]
+    fn what_isnt_shown_whole_says_so() {
+        let long = "word ".repeat(300);
+        let is_cut = |kind, title: &str, detail| shown(kind, title, detail).is_cut == Some(true);
+        let tool = RequestKind::ToolApproval;
+        assert!(!is_cut(tool, "Delete a project", json!({})));
+        assert!(is_cut(tool, &long, json!({})));
+        let input = json!({ "tool": "Bash", "input": { "command": long } });
+        assert!(!is_cut(tool, &long, input));
+        // Codex may ask to change files without saying how.
+        let edit = RequestKind::FileChangeApproval;
+        assert!(is_cut(edit, "Edit", json!({ "tool": "Edit", "input": {} })));
+        let diff = |diff| json!({ "tool": "Edit", "input": {}, "diff": diff });
+        assert!(!is_cut(edit, "Edit", diff("-a\n+b")));
+        let end = "-a\n\u{2026} (12 more characters)";
+        assert!(is_cut(edit, "Edit", diff(end)));
+    }
+
+    #[test]
+    fn answers_stay_while_all_is_looked_up_and_a_secret_one_isnt_shown_again() {
+        let questions = ["a", "b", "c"]
+            .map(|id| json!({ "id": id, "question": "What?", "options": [], "secret": id == "a" }));
+        let request = request(
+            "r",
+            RequestKind::Question,
+            json!({ "questions": questions }),
+        );
+        let thread = request.thread_id.clone();
+        let mut asks = Asks::default();
+        assert!(asks.put(&request));
+        let long = ["x".repeat(4 * aere_wire::MAX_MESSAGE_CHARACTERS + 1)];
+        let answer = |asks: &mut Asks, ask: &str, words: &[String]| {
+            asks.answer(&thread, ask, Answer::Words(words), true)
+        };
+        assert_eq!(answer(&mut asks, "r.0", &long), Err(TOO_LONG.into()));
+        assert_eq!(answer(&mut asks, "r.0", &["hunter2".into()]), Ok(None));
+        assert_eq!(answer(&mut asks, "r.1", &["blue".into()]), Ok(None));
+
+        asks.keep(|_| true);
+        asks.set(&thread, std::slice::from_ref(&request));
+        let earlier = |asks: &Asks| {
+            let question = asks.of(&thread)[0].ask(None).question.expect("a question");
+            (question.answered_before, question.earlier_answer)
+        };
+        assert_eq!(earlier(&asks), (None, None));
+        for (ask, shown) in [("r.2", Some(vec!["blue".to_owned()])), ("r.1", None)] {
+            assert_eq!(asks.go(&thread, ask, true), Ok(None));
+            assert_eq!(earlier(&asks), (Some(true), shown));
+        }
+        asks.keep(|_| false);
+        assert!(asks.of(&thread).is_empty());
+    }
+
+    #[test]
+    fn of_many_choices_the_first_are_shown_and_skip_picks_none() {
+        let options: Vec<_> = (0..11)
+            .map(|n| json!({ "label": format!("{n}") }))
+            .collect();
+        let detail =
+            json!({ "questions": [{ "id": "q", "question": "Which?", "options": options }] });
+        let mut waiting = Waiting::new(request("r", RequestKind::Question, detail));
+        let question = waiting.ask(None).question.expect("a question");
+        assert_eq!(question.options.len(), 8);
+        assert_eq!(
+            question.text,
+            "Which?\n(3 more choices on the computer it runs on.)"
+        );
+        for beyond in ["choice.8", "choice.10"] {
+            assert!(waiting.answer(Answer::Option(beyond), true).is_err());
+        }
+        let skipped = waiting.answer(Answer::Option(SKIP), true);
+        let Ok(Some(Request::RespondRequest {
+            decision, reply, ..
+        })) = skipped
+        else {
+            panic!("it was the only one");
+        };
+        assert_eq!((decision, reply), (DecisionKind::Deny, None));
+    }
+}
