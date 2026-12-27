@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What an agent asks of the user beyond allow/deny: questions to answer
 //! (Claude's `AskUserQuestion`, Codex's `requestUserInput`, ACP's
 //! `elicitation/create`) and a plan to approve (Claude's `ExitPlanMode`). The
@@ -1070,12 +1071,9 @@ fn shell(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     v_flex()
         .id(SharedString::from(format!("{kind}-card-{id}")))
-        .p_2p5()
-        .rounded(px(16.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.elevated)
-        .shadow_md()
+        .relative()
+        .p(px(14.))
+        .child(crate::ink::sheet(p.red, p))
 }
 
 /// The timeline's record of a question or plan tool call: what was asked

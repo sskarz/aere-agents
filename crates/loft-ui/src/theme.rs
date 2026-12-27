@@ -1,10 +1,12 @@
-//! Agentloft's look: a refined neutral palette for light and dark mode,
+// Changed for Aere Agents.
+//! Aere's look: ink on paper, light and dark,
 //! appearance settings from `config.toml` (`[ui]`, reloaded live), and a
 //! small `Copy` palette views read once per render (no per-row theme clones).
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Pixels, SharedString, Window, px, rgb};
 use loft_config::{Paths, UiConfig};
+use std::borrow::Cow;
 use std::time::SystemTime;
 
 /// Viewports narrower than this (phones and narrow browser windows) stack
@@ -51,6 +53,9 @@ pub struct Palette {
     pub warning_soft: Hsla,
     pub danger: Hsla,
     pub danger_soft: Hsla,
+    /// Aere's red pen: under a title, for work in the open chat, and where
+    /// somebody has to answer. Nowhere else.
+    pub red: Hsla,
     pub mono: SharedString,
     pub mono_size: Pixels,
     pub content_width: Pixels,
@@ -89,12 +94,41 @@ impl Palette {
             warning_soft: c.warning.opacity(0.10),
             danger: c.danger,
             danger_soft: c.danger.opacity(0.10),
+            red: rgb(red(theme.mode.is_dark())).into(),
             mono: theme.mono_font_family.clone(),
             mono_size: theme.mono_font_size,
             content_width: px(settings.content_width.clamp(560.0, 1400.0)),
             row_gap: if compact { px(6.) } else { px(12.) },
         }
     }
+}
+
+fn red(dark: bool) -> u32 {
+    if dark { 0xff6b6b } else { 0xc92a2a }
+}
+
+/// The fonts the app carries, all OFL-1.1: Inter for the interface,
+/// JetBrains Mono for code (the cut without ligatures: code shows as it is
+/// written) and the one for titles.
+pub fn fonts() -> Vec<Cow<'static, [u8]>> {
+    macro_rules! fonts {
+        ($($file:literal),*) => {
+            vec![
+                Cow::Borrowed(aere_ink::TITLE_FONT_FILE),
+                $(Cow::Borrowed(include_bytes!(concat!("../../loft-web/fonts/", $file)).as_slice())),*
+            ]
+        };
+    }
+    fonts!(
+        "Inter-Regular.ttf",
+        "Inter-Medium.ttf",
+        "Inter-SemiBold.ttf",
+        "Inter-Bold.ttf",
+        "Inter-Italic.ttf",
+        "JetBrainsMonoNL-Regular.ttf",
+        "JetBrainsMonoNL-Bold.ttf",
+        "JetBrainsMonoNL-Italic.ttf"
+    )
 }
 
 /// The loaded `[ui]` settings plus the config file's mtime for live reload.
@@ -108,6 +142,12 @@ impl gpui_kit::Global for AppearanceState {}
 
 /// Load settings and apply them. Call once at startup.
 pub fn init(paths: Paths, cx: &mut App) {
+    // The browser loads them before anything else.
+    if !crate::host::IS_WEB
+        && let Err(err) = cx.text_system().add_fonts(fonts())
+    {
+        tracing::warn!("couldn't load the fonts: {err:#}");
+    }
     let (config, mtime) = load(&paths);
     cx.set_global(AppearanceState {
         config,
@@ -115,13 +155,6 @@ pub fn init(paths: Paths, cx: &mut App) {
         mtime,
     });
     apply(cx);
-}
-
-/// Whether the sidebar groups threads by project (`ui.sidebar =
-/// "projects"`) rather than listing them by recency.
-pub fn sidebar_by_project(cx: &App) -> bool {
-    cx.try_global::<AppearanceState>()
-        .is_some_and(|s| s.config.sidebar == "projects")
 }
 
 /// Shortcuts the user changed (`[ui.keys]`).
@@ -242,6 +275,12 @@ pub fn apply(cx: &mut App) {
         colors.list_active = c(sw.selected);
         colors.secondary = c(sw.bubble);
         colors.secondary_foreground = c(sw.foreground);
+        colors.accent = c(sw.hover);
+        colors.accent_foreground = c(sw.foreground);
+        colors.button_secondary = c(sw.selected);
+        colors.button_secondary_hover = c(sw.border);
+        colors.button_secondary_active = c(sw.border);
+        colors.button_secondary_foreground = c(sw.foreground);
         colors.title_bar = c(sw.sidebar);
         colors.primary = accent;
         colors.primary_hover = accent.opacity(0.88);
@@ -252,24 +291,26 @@ pub fn apply(cx: &mut App) {
         colors.button_primary_foreground = on_accent;
         colors.ring = accent.opacity(0.55);
         colors.selection = accent.opacity(0.28);
+        let (success, info, warning) = if mode.is_dark() {
+            (0x8fd6a0, 0x8fb2ff, 0xf0a860)
+        } else {
+            (0x25632f, 0x2b5fc2, 0x9a4a00)
+        };
+        colors.success = c(success);
+        colors.info = c(info);
+        colors.warning = c(warning);
+        colors.danger = c(red(mode.is_dark()));
         // Behind dialogs: dim the window so the dialog stands out.
         colors.overlay = if mode.is_dark() {
             gpui_kit::hsla(0., 0., 0., 0.7)
         } else {
             gpui_kit::hsla(220. / 360., 0.2, 0.08, 0.38)
         };
-        // The browser has no system fonts: the ones the web client ships.
-        let (ui_font, mono_font) = if crate::host::IS_WEB {
-            (Some("Inter"), Some("JetBrains Mono"))
-        } else {
-            (None, None)
+        let own = |chosen: &Option<String>, ours: &'static str| {
+            chosen.clone().map_or(ours.into(), SharedString::from)
         };
-        if let Some(family) = config.font_family.as_deref().or(ui_font) {
-            theme.font_family = family.to_owned().into();
-        }
-        if let Some(family) = config.mono_font_family.as_deref().or(mono_font) {
-            theme.mono_font_family = family.to_owned().into();
-        }
+        theme.font_family = own(&config.font_family, "Inter");
+        theme.mono_font_family = own(&config.mono_font_family, "JetBrains Mono NL");
         theme.font_size = px(config.font_size.clamp(10.0, 24.0));
         theme.mono_font_size = px(config.mono_font_size.clamp(9.0, 22.0));
         theme.radius = px(8.);

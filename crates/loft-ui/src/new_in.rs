@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! "New thread in…": pick where a new thread goes — the current project,
 //! no project (a chat), a pinned or any other project — or add a project
 //! (new, local folder, git URL, GitHub) and start there.
@@ -87,7 +88,18 @@ pub fn open(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open_at(Step::Projects, view, store, window, cx)
+    open_at(Step::Projects, None, view, store, window, cx)
+}
+
+/// The same, taking what is typed in the chat `from` along to the new one.
+pub fn open_moving(
+    from: loft_protocol::ThreadId,
+    view: Entity<WorkspaceView>,
+    store: &Entity<crate::store::AppStore>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_at(Step::Projects, Some(from), view, store, window, cx)
 }
 
 /// Open straight at "Add a project from…" (⌘O, the sidebar's folder button).
@@ -97,11 +109,12 @@ pub fn open_sources(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open_at(Step::Sources, view, store, window, cx)
+    open_at(Step::Sources, None, view, store, window, cx)
 }
 
 fn open_at(
     start: Step,
+    from: Option<loft_protocol::ThreadId>,
     view: Entity<WorkspaceView>,
     store: &Entity<crate::store::AppStore>,
     window: &mut Window,
@@ -123,6 +136,7 @@ fn open_at(
         let rows = Rc::new(rows(&store, current, &query, publishing, cx));
         // Act on a row: open a thread, go to another step, or add a project.
         let pick = {
+            let from = from.clone();
             let (rows, view, at, store, publish) = (
                 rows.clone(),
                 view.clone(),
@@ -135,6 +149,21 @@ fn open_at(
                     return;
                 };
                 let go = |to: Step, window: &mut Window, cx: &mut App| goto(&at, to, window, cx);
+                // Into another folder than its own, that is.
+                let stays = from.as_ref().is_some_and(|from| {
+                    let store = store.read(cx);
+                    let Some(at) = store.workspace.thread(from).map(|t| &t.project_id) else {
+                        return true;
+                    };
+                    match &row.target {
+                        Target::Project(id) => id == at,
+                        Target::Chat => (store.workspace.projects.iter())
+                            .any(|p| p.id == *at && store.is_chats(p)),
+                        _ => false,
+                    }
+                });
+                let moving = from.clone().filter(|_| !stays);
+                view.update(cx, |v, _| v.moving = moving);
                 match row.target.clone() {
                     Target::Project(id) => {
                         window.close_dialog(cx);
@@ -206,6 +235,8 @@ fn open_at(
         };
         let entering = matches!(current, Step::Enter(_));
         let command = Command::new(&state)
+            // As round as the dialog: a corner isn't cut off for it.
+            .rounded(gpui_kit::component::ActiveTheme::theme(cx).radius_lg)
             .placeholder(match current {
                 Step::Projects => "New thread in…",
                 Step::Sources => "Add a project from…",

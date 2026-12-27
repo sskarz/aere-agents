@@ -1,6 +1,8 @@
+// Changed for Aere Agents.
 //! Timeline rows: user bubbles, assistant prose, collapsible reasoning,
 //! grouped tool activity with first-class approval prompts, turn footers.
 
+use crate::ink;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, Row, ThreadState, WorkStats};
 use crate::theme::Palette;
@@ -572,7 +574,6 @@ pub fn render_row(
         } => render_work_step(
             thread, store, state, model, *reasoning, tools, *active, *first, *last, p, cx,
         ),
-        Row::Pending => render_pending(p),
         Row::Waiting => render_waiting(&model.thread.waiting_on, p),
         Row::Card(ix) => crate::info_cards::render(thread, store, state, *ix, p),
         Row::Limit => render_limit(&state.id, store, model, p),
@@ -1175,21 +1176,6 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// A small pulsing accent dot for live work indicators.
-fn pulsing_dot(size: f32, p: &Palette) -> AnyElement {
-    let accent = p.accent;
-    crate::spinner::looping(std::time::Duration::from_millis(1500), move |at| {
-        div()
-            .flex_none()
-            .size(px(size))
-            .rounded_full()
-            .bg(accent)
-            .opacity(gpui_kit::pulsating_between(0.35, 1.0)(at))
-            .into_any_element()
-    })
-    .into_any_element()
-}
-
 /// The header over a turn's work: live while it runs, a fold once done.
 /// Collapsible in both states once the turn has at least one step.
 fn render_work_header(
@@ -1205,11 +1191,6 @@ fn render_work_header(
     };
     let running = !turn.status.is_terminal();
     let elapsed = turn.ended_at_ms.unwrap_or_else(now_ms) - turn.started_at_ms;
-    let label = if running {
-        format!("Working for {}", human_duration(elapsed))
-    } else {
-        format!("Worked for {}", human_duration(elapsed))
-    };
     let turn_id = turn.id.clone();
     let thread = thread.clone();
     let clickable = stats.steps > 0;
@@ -1230,41 +1211,41 @@ fn render_work_header(
                 .then(|| crate::image_preview::strip(format!("work-pics-{first}"), pics, p))
         })
         .flatten();
-    let header = h_flex()
-        .w_full()
-        .pt_1()
-        .gap_2()
-        .items_center()
-        .justify_between()
-        .text_sm()
-        .text_color(p.muted_foreground)
-        .child(
-            h_flex()
-                .id(SharedString::from(format!("work-{}", turn.id.0)))
-                .flex_none()
-                .gap_1p5()
-                .items_center()
-                .when(running, |d| d.child(pulsing_dot(7., p)))
-                .child(label)
-                .when(clickable, |d| {
-                    d.child(chevron(open))
-                        .cursor_pointer()
-                        .hover(|d| d.text_color(p.foreground))
-                        .on_click(move |_, _, cx| {
-                            thread.update(cx, |t, cx| t.toggle_work(&turn_id, cx));
-                        })
-                }),
-        )
-        .when_some(stats.label(), |d, summary| {
-            d.child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(p.faint_foreground)
-                    .child(summary),
-            )
-        });
+    let took = human_duration(elapsed);
+    let header = h_flex().w_full().min_w_0().child(
+        h_flex()
+            .id(SharedString::from(format!("work-{}", turn.id.0)))
+            .min_w_0()
+            .gap(px(if running { 10. } else { 6. }))
+            .items_center()
+            .text_color(p.muted_foreground)
+            .map(|d| {
+                if running {
+                    d.child(ink::wave(p))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.foreground)
+                                .child("Working"),
+                        )
+                        .child(took)
+                } else {
+                    d.text_sm()
+                        .child(div().min_w_0().truncate().child(match stats.label() {
+                            Some(done) => format!("{done} · {took}"),
+                            None => format!("Thought for {took}"),
+                        }))
+                }
+            })
+            .when(clickable, |d| {
+                d.child(chevron(open))
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(p.foreground))
+                    .on_click(move |_, _, cx| {
+                        thread.update(cx, |t, cx| t.toggle_work(&turn_id, cx));
+                    })
+            }),
+    );
     match pictures {
         Some(pictures) => v_flex()
             .w_full()
@@ -1411,7 +1392,9 @@ fn render_work_step(
                 .absolute()
                 .left(px(2.))
                 .top(px(dot_center_y - 3.5))
-                .child(pulsing_dot(7., p))
+                .size(px(7.))
+                .rounded_full()
+                .bg(p.red)
         } else if tools_failed {
             div()
                 .absolute()
@@ -1481,7 +1464,11 @@ fn render_work_step(
         );
     }
 
-    if tool_items.len() == 1 {
+    // The card that asks says it all when it is about this one command.
+    let command = |r: &&RuntimeRequest| r.detail.pointer("/input/command").is_some();
+    let asked = tool_items.len() == 1 && open_requests.iter().any(command);
+    let bare = asked && reasoning.is_none();
+    if tool_items.len() == 1 && !asked {
         body = body.child(tool_line(thread, store, state, model, tool_items[0], p, cx));
     } else if tool_items.len() > 1 {
         let key = loft_protocol::ItemId(format!("group:{}", tool_items[0].id.0));
@@ -1543,37 +1530,29 @@ fn render_work_step(
     {
         body = body.child(pictures);
     }
-    for request in open_requests {
-        body = body.child(approval_card(request, store, p, cwd, &model.thread.harness));
-    }
+    let cards: Vec<_> = (open_requests.into_iter())
+        .map(|request| approval_card(request, store, p, cwd, &model.thread.harness))
+        .collect();
 
-    h_flex()
+    v_flex()
         .w_full()
-        .items_stretch()
-        .child(rail)
-        .child(body)
+        .when(!bare, |d| {
+            d.child(h_flex().w_full().items_stretch().child(rail).child(body))
+        })
+        .children(cards)
         .into_any_element()
 }
 
-/// The agent hasn't said anything yet (or is between steps).
-fn render_pending(p: &Palette) -> AnyElement {
-    render_doing(IconName::Brain, "Thinking…".into(), p)
-}
-
-/// What is going on right now, pulsing while it does.
+/// What is going on right now.
 fn render_doing(icon: IconName, what: String, p: &Palette) -> AnyElement {
-    let row = h_flex()
-        .gap_1p5()
+    h_flex()
+        .gap(px(10.))
         .items_center()
-        .text_sm()
         .text_color(p.muted_foreground)
+        .child(ink::wave(p))
         .child(Icon::new(icon).small())
-        .child(what);
-    crate::spinner::looping(std::time::Duration::from_millis(1400), |at| {
-        row.opacity(gpui_kit::pulsating_between(0.45, 1.0)(at))
-            .into_any_element()
-    })
-    .into_any_element()
+        .child(what)
+        .into_any_element()
 }
 
 /// A message waiting for the current turn to end, where it will land in
@@ -3120,18 +3099,15 @@ pub(crate) fn approval_card(
     let pick = |k: &str| input.and_then(|i| i.get(k)).and_then(|v| v.as_str());
     let (headline, body) = match req.kind {
         RequestKind::FileChangeApproval => (
-            format!("Allow {agent} to edit this file?"),
+            "Edit this file?".to_owned(),
             pick("file_path").map(|f| relative_to(f, cwd)),
         ),
         RequestKind::Question => (format!("{agent} has a question"), None),
         RequestKind::Plan => (format!("{agent} has a plan"), None),
         RequestKind::Secret => (format!("{agent} requests a secret"), None),
         RequestKind::ToolApproval => match pick("command") {
-            Some(cmd) => (
-                format!("Allow {agent} to run this command?"),
-                Some(cmd.to_owned()),
-            ),
-            None => (format!("Allow {agent} to use this tool?"), None),
+            Some(cmd) => ("Run this command?".to_owned(), Some(cmd.to_owned())),
+            None => ("Use this tool?".to_owned(), None),
         },
     };
     let summary = single_line(
@@ -3147,8 +3123,9 @@ pub(crate) fn approval_card(
         .and_then(|v| v.as_str())
         .map(str::to_owned);
 
-    let mut buttons = h_flex().gap_2().pt_1().flex_wrap();
-    for decision in &req.options {
+    let mut buttons = h_flex().gap_2().flex_wrap().justify_end();
+    // The yes stands last, at the end of the card.
+    for decision in req.options.iter().rev() {
         let decision = *decision;
         let store = store.clone();
         let (thread_id, request_id) = (req.thread_id.clone(), req.id.clone());
@@ -3160,20 +3137,14 @@ pub(crate) fn approval_card(
             DecisionKind::Deny => crate::keymap::display("secondary-shift-backspace"),
             DecisionKind::DenyAndStop => String::new(),
         };
-        let label = if hint.is_empty() {
-            decision.label().to_owned()
-        } else {
-            format!("{}  {hint}", decision.label())
-        };
         let button = Button::new(SharedString::from(format!("{}-{decision:?}", req.id)))
             .cursor_pointer()
-            .label(label)
-            .small();
+            .label(decision.label())
+            .when(!hint.is_empty(), |b| b.tooltip(hint));
         let button = match decision {
             DecisionKind::AllowOnce => button.primary(),
-            DecisionKind::AllowSession => button.outline(),
-            DecisionKind::Deny => button.ghost(),
-            DecisionKind::DenyAndStop => button.ghost().danger(),
+            DecisionKind::AllowSession | DecisionKind::Deny => button.secondary(),
+            DecisionKind::DenyAndStop => button.ghost(),
         };
         buttons = buttons.child(button.on_click(move |_, _, cx| {
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
@@ -3181,48 +3152,56 @@ pub(crate) fn approval_card(
         }));
     }
 
-    v_flex()
+    // The command says it all; anything else has a line about itself.
+    let summary = Some(summary).filter(|s| {
+        !s.is_empty()
+            && body
+                .as_deref()
+                .is_none_or(|body| !body.starts_with(s.as_str()))
+    });
+    h_flex()
+        .relative()
         .mt_2()
-        .p_3()
-        .gap_2()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(p.warning.opacity(0.35))
-        .bg(p.warning_soft)
+        .p(px(18.))
+        .gap(px(14.))
+        .flex_wrap()
+        .items_end()
+        .justify_end()
+        .child(ink::sheet(p.red, p))
         .child(
-            h_flex()
-                .gap_2()
-                .items_center()
+            v_flex()
+                .flex_1()
+                .min_w(px(240.))
+                .gap(px(7.))
                 .child(
-                    div()
-                        .text_color(p.warning)
-                        .child(Icon::new(IconName::ShieldCheck).small()),
+                    h_flex()
+                        .gap(px(9.))
+                        .items_center()
+                        .child(crate::brand::agent_logo(harness.as_str(), px(17.), p))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(headline)),
                 )
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(headline)),
+                .when_some(body, |d, body| {
+                    d.child(
+                        h_flex().child(
+                            div()
+                                .min_w_0()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(6.))
+                                .bg(p.muted)
+                                .font_family(p.mono.clone())
+                                .text_size(p.mono_size)
+                                .child(body),
+                        ),
+                    )
+                })
+                .children(
+                    [summary, reason]
+                        .into_iter()
+                        .flatten()
+                        .map(|line| div().text_sm().text_color(p.muted_foreground).child(line)),
+                ),
         )
-        .child(
-            div()
-                .text_sm()
-                .text_color(p.muted_foreground)
-                .child(summary),
-        )
-        .when_some(body, |d, body| {
-            d.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.))
-                    .bg(p.background)
-                    .border_1()
-                    .border_color(p.border)
-                    .font_family(p.mono.clone())
-                    .text_size(p.mono_size)
-                    .child(body),
-            )
-        })
-        .when_some(reason, |d, r| {
-            d.child(div().text_xs().text_color(p.faint_foreground).child(r))
-        })
         .child(buttons)
         .into_any_element()
 }
@@ -3252,8 +3231,8 @@ fn render_turn_changes(
         h_flex()
             .gap_1p5()
             .flex_shrink_0()
-            .font_family(p.mono.clone())
-            .text_xs()
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
             .when(binary, |d| {
                 d.child(div().text_color(p.faint_foreground).child("binary"))
             })
@@ -3274,9 +3253,9 @@ fn render_turn_changes(
     };
     let header = h_flex()
         .id(SharedString::from(format!("turn-changes-{}", turn.id)))
-        .px_3()
-        .py_2()
-        .gap_2()
+        .px(px(14.))
+        .py(px(8.))
+        .gap(px(10.))
         .items_center()
         .cursor_pointer()
         .text_sm()
@@ -3284,27 +3263,13 @@ fn render_turn_changes(
             let (thread, turn_id) = (thread.clone(), turn.id.clone());
             move |_, _, cx| thread.update(cx, |t, cx| t.toggle_turn_diff(&turn_id, cx))
         })
-        .child(div().text_color(p.faint_foreground).child(chevron(open)))
-        .child(
-            div()
-                .text_color(p.foreground)
-                .font_weight(FontWeight::MEDIUM)
-                .child(match files.len() {
-                    1 => "1 changed file".to_owned(),
-                    n => format!("{n} changed files"),
-                }),
-        )
+        .child(Icon::new(IconName::SquarePen).small())
+        .child(match files.len() {
+            1 => "1 file".to_owned(),
+            n => format!("{n} files"),
+        })
         .child(stat(added, removed, false))
-        .child(div().flex_1())
-        .child(
-            Button::new(SharedString::from(format!("turn-diff-{}", turn.id)))
-                .cursor_pointer()
-                .icon(IconName::FileDiff)
-                .label("Open diff")
-                .ghost()
-                .xsmall()
-                .on_click(open_diff(None)),
-        );
+        .child(div().text_color(p.muted_foreground).child(chevron(open)));
     let rows = open.then(|| {
         let mut list = v_flex().pb_1();
         for (i, f) in files.iter().take(CARD_FILES).enumerate() {
@@ -3315,14 +3280,13 @@ fn render_turn_changes(
             list = list.child(
                 h_flex()
                     .id(SharedString::from(format!("turn-file-{}-{i}", turn.id)))
-                    .px_3()
+                    .px(px(14.))
                     .py(px(3.))
                     .gap_2()
                     .items_center()
                     .cursor_pointer()
                     .hover(|d| d.bg(p.hover))
                     .on_click(open_diff(Some(f.path.clone())))
-                    .child(div().pl(px(18.)))
                     .child(crate::file_icons::icon(name, false, false, px(14.)))
                     .child(
                         h_flex()
@@ -3345,29 +3309,31 @@ fn render_turn_changes(
             list = list.child(
                 h_flex()
                     .id(SharedString::from(format!("turn-files-more-{}", turn.id)))
-                    .px_3()
+                    .px(px(14.))
                     .py(px(3.))
                     .cursor_pointer()
                     .text_xs()
                     .text_color(p.muted_foreground)
                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     .on_click(open_diff(None))
-                    .child(div().pl(px(18.)))
                     .child(format!("{} more", files.len() - CARD_FILES)),
             );
         }
         list
     });
     Some(
-        v_flex()
-            .w_full()
+        h_flex()
             .mt(p.row_gap / 2.)
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .overflow_hidden()
-            .child(header)
-            .children(rows)
+            .child(
+                v_flex()
+                    .max_w_full()
+                    .when(open, |d| d.w_full())
+                    .rounded(px(10.))
+                    .bg(p.muted)
+                    .overflow_hidden()
+                    .child(header)
+                    .children(rows),
+            )
             .into_any_element(),
     )
 }
@@ -3383,30 +3349,13 @@ fn render_turn_footer(
     let Some(turn) = model.turns.get(turn_ix) else {
         return div().into_any_element();
     };
-    let (icon, label, color) = match turn.status {
-        TurnStatus::Completed => (IconName::CircleCheck, "Done", p.faint_foreground),
-        TurnStatus::Interrupted => (IconName::CircleStop, "Stopped", p.faint_foreground),
-        TurnStatus::Failed => (IconName::CircleX, "Failed", p.danger),
+    // A turn that went well needs no word about it.
+    let ended = match turn.status {
+        TurnStatus::Completed => None,
+        TurnStatus::Interrupted => Some((IconName::CircleStop, "Stopped", p.muted_foreground)),
+        TurnStatus::Failed => Some((IconName::CircleX, "Failed", p.danger)),
         TurnStatus::Running => return div().into_any_element(),
     };
-    let mut parts = Vec::new();
-    if let Some(u) = &turn.usage {
-        if let Some(ms) = u.duration_ms {
-            parts.push(format!("{:.1}s", ms as f64 / 1000.0));
-        }
-        let tokens = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens + u.output_tokens;
-        if tokens > 0 {
-            parts.push(format!("{} tokens", compact_count(tokens)));
-        }
-        if let Some(cost) = u.cost_usd {
-            // A turn's own cost can be a fraction of a cent's tenth.
-            parts.push(if cost > 0. && cost < 0.0005 {
-                "<$0.001".to_owned()
-            } else {
-                format!("${cost:.3}")
-            });
-        }
-    }
     let idle = model.running_turn().is_none();
 
     // Copy: the turn's reply (main-thread assistant text).
@@ -3438,13 +3387,12 @@ fn render_turn_footer(
         .iter()
         .filter_map(|t| t.harness.as_ref())
         .any(|h| h != &turn_harness);
-    let who = turn
-        .model
-        .as_deref()
-        .map(crate::workspace::pretty_model)
-        .or_else(|| {
-            multi_harness.then(|| crate::workspace::harness_name(&turn_harness).to_owned())
-        });
+    // In a thread several agents worked in: whose turn it was.
+    let who = multi_harness.then(|| {
+        (turn.model.as_deref())
+            .map(crate::workspace::pretty_model)
+            .unwrap_or_else(|| crate::workspace::harness_name(&turn_harness).to_owned())
+    });
     let fork = idle.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
         let current = turn_harness.clone();
@@ -3513,36 +3461,41 @@ fn render_turn_footer(
                 )
             })
     });
+    let last = turn_ix + 1 == model.turns.len();
     h_flex()
-        .gap_1p5()
+        .group("turn-footer")
+        .w_full()
+        .min_h(px(26.))
+        .gap_2()
         .items_center()
-        .text_xs()
-        .text_color(color)
-        .child(Icon::new(icon).xsmall())
-        .child(
+        .text_sm()
+        .children(ended.map(|(icon, label, color)| {
             h_flex()
-                .gap_1()
+                .gap_1p5()
                 .items_center()
+                .text_color(color)
+                .child(Icon::new(icon).small())
                 .child(label)
-                // The model that ran the turn; in a thread several agents
-                // worked in, with that agent's logo (and its name when the
-                // model isn't known).
-                .when_some(who, |d, who| {
-                    d.child("·")
-                        .when(multi_harness, |d| {
-                            d.child(crate::brand::agent_logo(turn_harness.as_str(), px(12.), p))
-                        })
-                        .child(who)
-                })
-                .children(parts.into_iter().flat_map(|part| ["·".to_owned(), part])),
-        )
+        }))
+        .children(retry)
+        .children(who.map(|who| {
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .text_color(p.muted_foreground)
+                .child(crate::brand::agent_logo(turn_harness.as_str(), px(13.), p))
+                .child(who)
+        }))
         .child(
             h_flex()
-                .ml_1()
+                .ml(px(-6.))
                 .gap_px()
                 .items_center()
-                .text_color(p.faint_foreground)
-                .children(retry)
+                .text_color(p.muted_foreground)
+                // Older turns keep theirs until the pointer is there.
+                .when(!last && !crate::host::IS_WEB, |d| {
+                    d.invisible().group_hover("turn-footer", |d| d.visible())
+                })
                 .children(copy)
                 .children(fork)
                 .children(undo),
@@ -3734,14 +3687,6 @@ pub fn relative_to(text: &str, cwd: &str) -> String {
     out
 }
 
-fn compact_count(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1_000..=999_999 => format!("{:.1}k", n as f64 / 1_000.0),
-        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3856,7 +3801,6 @@ mod tests {
             "src/a.rs"
         );
         assert_eq!(relative_to("cat /tmp/repo/x", "/private/tmp/repo"), "cat x");
-        assert_eq!(compact_count(12_345), "12.3k");
     }
 
     #[test]

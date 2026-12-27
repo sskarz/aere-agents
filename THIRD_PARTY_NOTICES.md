@@ -24,20 +24,24 @@ GitHub Primer (Studio), Catppuccin (Lavender), Nord (Glacier), Rosé Pine
 (Dusk), Gruvbox (Harvest), Everforest (Evergreen), Tokyo Night (Neon),
 Atom One (Slate) and Dracula (Nightshade). Thanks to their authors.
 
-## Fonts in the web client
+## Fonts
 
-The browser has no access to system fonts, so the web client
-(`crates/loft-web/fonts/`) ships its own, each under the SIL Open Font
-License 1.1 (license texts are alongside the files):
+The app and the web client ship their own fonts (`crates/loft-web/fonts/` and
+`crates/aere-ink/fonts/`), each under the SIL Open Font License 1.1 (license
+texts are alongside the files):
 
 - Inter 4.1, https://github.com/rsms/inter (`Inter-LICENSE.txt`): the
   interface font.
-- JetBrains Mono 2.304, https://github.com/JetBrains/JetBrainsMono
+- JetBrains Mono NL 2.304, https://github.com/JetBrains/JetBrainsMono
   (`JetBrainsMono-OFL.txt`): code, diffs and tool output.
+- Newsreader, https://github.com/productiontype/Newsreader
+  (`Newsreader-OFL.txt`): the titles, bold italic at 24 points, made from
+  the variable font.
 - IBM Plex Sans, https://github.com/IBM/plex (`IBMPlexSans-LICENSE.txt`):
-  the family GPUI's web platform falls back to when a font is missing.
+  the family GPUI's web platform falls back to when a font is missing (web
+  client only).
 
-The font files are unmodified.
+The other font files are unmodified.
 
 ## Simple Icons
 

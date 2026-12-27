@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! UI-side state: the daemon connection, the mirrored workspace, and one
 //! [`ThreadState`] entity per open thread (ADR-0010: client I/O on tokio,
 //! state applied on the GPUI main thread).
@@ -184,20 +185,11 @@ mod steer_tests {
         let stats = work_stats(&items, &work, &units);
         assert_eq!(stats.steps, 6);
         assert_eq!(stats.reads, 5);
-        assert_eq!(stats.label().as_deref(), Some("6 steps · 5 reads"));
+        assert_eq!(stats.label().as_deref(), Some("Read 5 files"));
 
         let mut rows = Vec::new();
         let mut expanded = HashMap::new();
-        push_work_rows(
-            &mut rows,
-            &items,
-            &turn,
-            units,
-            true,
-            false,
-            &expanded,
-            |_| false,
-        );
+        push_work_rows(&mut rows, &items, &turn, units, true, &expanded, |_| false);
         // 3 earlier steps folded into 1 WorkRollup + 3 recent WorkSteps.
         assert_eq!(rows.len(), 4);
         let rollup_key = match &rows[0] {
@@ -255,7 +247,6 @@ mod steer_tests {
             &turn,
             units,
             true,
-            false,
             &expanded,
             |_| false,
         );
@@ -316,7 +307,6 @@ mod steer_tests {
             &turn,
             units,
             true,
-            false,
             &HashMap::new(),
             |i| i == 5,
         );
@@ -336,6 +326,31 @@ mod steer_tests {
     }
 
     #[test]
+    fn a_turns_work_is_told_in_three_things() {
+        let said = |stats: WorkStats| stats.label();
+        assert_eq!(said(WorkStats::default()), None);
+        let one = WorkStats {
+            steps: 9,
+            commands: 1,
+            ..Default::default()
+        };
+        assert_eq!(said(one).as_deref(), Some("Ran 1 command"));
+        let much = WorkStats {
+            steps: 9,
+            edits: 2,
+            reads: 6,
+            commands: 4,
+            searches: 3,
+            other: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            said(much).as_deref(),
+            Some("Edited 2 files, read 6 files, ran 4 commands")
+        );
+    }
+
+    #[test]
     fn finished_turn_does_not_add_rollup_when_opened() {
         let turn = TurnId::new();
         let items: Vec<Item> = (0..6)
@@ -349,7 +364,6 @@ mod steer_tests {
             &items,
             &turn,
             units,
-            false,
             false,
             &HashMap::new(),
             |_| false,
@@ -514,7 +528,7 @@ mod steer_tests {
 
     #[test]
     fn removing_trailing_rows_while_scrolled_up_never_leaves_anchor_past_end() {
-        let old = vec![Row::Item(0), Row::Item(1), Row::Pending];
+        let old = vec![Row::Item(0), Row::Item(1), Row::Waiting];
         let new = vec![Row::Item(0), Row::Item(1)];
         let plan = plan_row_sync(&old, &new, false, 2, None, || None);
         assert_eq!(plan.splices, vec![(2..3, 0)]);
@@ -646,9 +660,9 @@ pub struct AppStore {
     /// it measures itself).
     pub max_cols: usize,
     pub max_rows: usize,
-    /// Projects folded in the sidebar (shared by every window, kept across
+    /// Projects whose threads show in the sidebar (shared by every window, kept across
     /// launches).
-    pub collapsed: std::collections::HashSet<ProjectId>,
+    pub unfolded_projects: std::collections::HashSet<ProjectId>,
     /// Threads whose forks / spawned threads are folded in the sidebar.
     pub folded_threads: std::collections::HashSet<ThreadId>,
     /// Projects pinned to the top (sidebar and pickers), in pin order.
@@ -766,7 +780,7 @@ impl AppStore {
         remote: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let collapsed = load_collapsed(&paths);
+        let unfolded_projects = load_list::<ProjectId>(&paths, "unfolded_projects");
         let folded_threads = load_folded_threads(&paths);
         let pinned_projects = load_list::<ProjectId>(&paths, "pinned_projects");
         let pinned_threads = load_list::<ThreadId>(&paths, "pinned_threads");
@@ -788,7 +802,7 @@ impl AppStore {
             layout: Vec::new(),
             max_cols: 4,
             max_rows: 2,
-            collapsed,
+            unfolded_projects: unfolded_projects.into_iter().collect(),
             folded_threads,
             pinned_projects,
             pinned_threads,
@@ -1979,17 +1993,12 @@ impl AppStore {
     }
 
     /// Fold or unfold projects in the sidebar (and remember it).
-    pub fn set_collapsed(
-        &mut self,
-        projects: &[ProjectId],
-        collapsed: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_folded(&mut self, projects: &[ProjectId], folded: bool, cx: &mut Context<Self>) {
         for p in projects {
-            if collapsed {
-                self.collapsed.insert(p.clone());
+            if folded {
+                self.unfolded_projects.remove(p);
             } else {
-                self.collapsed.remove(p);
+                self.unfolded_projects.insert(p.clone());
             }
         }
         self.save_sidebar();
@@ -2059,7 +2068,7 @@ impl AppStore {
     }
 
     fn save_sidebar(&self) {
-        let projects: Vec<&str> = self.collapsed.iter().map(|p| p.as_str()).collect();
+        let unfolded: Vec<&str> = self.unfolded_projects.iter().map(|p| p.as_str()).collect();
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
@@ -2069,7 +2078,7 @@ impl AppStore {
             .map(|(id, &at)| (id.as_str(), at))
             .collect();
         if let Ok(json) = serde_json::to_vec_pretty(&serde_json::json!({
-            "collapsed": projects, "folded_threads": threads, "pinned_projects": pinned,
+            "unfolded_projects": unfolded, "folded_threads": threads, "pinned_projects": pinned,
             "pinned_threads": pinned_threads, "inbox_read": inbox_read,
         })) {
             let _ = crate::host::write(&sidebar_file(&self.paths), &json);
@@ -2460,7 +2469,7 @@ impl AppStore {
     /// Remove a project from Agentloft (its threads too; files stay).
     pub fn remove_project(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
         self.pinned_projects.retain(|p| *p != project_id);
-        self.collapsed.remove(&project_id);
+        self.unfolded_projects.remove(&project_id);
         self.save_sidebar();
         self.request(Request::RemoveProject { project_id }, cx, |_, _, _| {});
     }
@@ -3284,18 +3293,6 @@ fn sidebar_file(paths: &Paths) -> std::path::PathBuf {
     paths.home.join("ui-sidebar.json")
 }
 
-/// The projects folded in the sidebar last time.
-fn load_collapsed(paths: &Paths) -> std::collections::HashSet<ProjectId> {
-    crate::host::read(&sidebar_file(paths))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("collapsed").cloned())
-        .and_then(|v| serde_json::from_value::<Vec<ProjectId>>(v).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
-}
-
 fn load_list<T: serde::de::DeserializeOwned>(paths: &Paths, key: &str) -> Vec<T> {
     crate::host::read(&sidebar_file(paths))
         .ok()
@@ -3338,7 +3335,7 @@ pub enum DropZone {
     Center,
 }
 
-/// Compact counts for a turn's work header ("12 steps · 28 reads · 14 cmds").
+/// What a turn's work came to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkStats {
     pub steps: usize,
@@ -3353,31 +3350,27 @@ pub struct WorkStats {
 }
 
 impl WorkStats {
-    /// Compact label for the right side of a turn's work header.
+    /// "Read 6 files, ran 4 commands": the most telling three.
     pub fn label(&self) -> Option<String> {
-        if self.steps == 0 {
-            return None;
-        }
-        let mut parts = Vec::new();
-        parts.push(format!(
-            "{} {}",
-            self.steps,
-            if self.steps == 1 { "step" } else { "steps" }
-        ));
         let kinds = [
-            (self.edits, "edit", "edits"),
-            (self.reads, "read", "reads"),
-            (self.commands, "cmd", "cmds"),
-            (self.searches, "search", "searches"),
-            (self.agents, "agent", "agents"),
-            (self.fetches, "page", "pages"),
-            (self.mcp, "MCP", "MCP"),
-            (self.other, "tool", "tools"),
+            (self.edits, "edited", "file", "files"),
+            (self.reads, "read", "file", "files"),
+            (self.commands, "ran", "command", "commands"),
+            (self.searches, "ran", "search", "searches"),
+            (self.agents, "ran", "agent", "agents"),
+            (self.fetches, "read", "page", "pages"),
+            (self.mcp, "used", "tool", "tools"),
+            (self.other, "used", "tool", "tools"),
         ];
-        for (n, one, many) in kinds.into_iter().filter(|(n, _, _)| *n > 0).take(3) {
-            parts.push(format!("{n} {}", if n == 1 { one } else { many }));
-        }
-        Some(parts.join(" · "))
+        let said: Vec<String> = kinds
+            .into_iter()
+            .filter(|(n, ..)| *n > 0)
+            .take(3)
+            .map(|(n, verb, one, many)| format!("{verb} {n} {}", if n == 1 { one } else { many }))
+            .collect();
+        let text = said.join(", ");
+        let first = text.chars().next()?.to_uppercase();
+        Some(first.chain(text.chars().skip(1)).collect())
     }
 }
 
@@ -3413,8 +3406,6 @@ pub enum Row {
         first: bool,
         last: bool,
     },
-    /// The agent is between steps (or hasn't answered yet).
-    Pending,
     /// No turn running, but background work the agent started is.
     Waiting,
     /// A report asked for with `/context` or `/usage` (index into `cards`).
@@ -3477,8 +3468,7 @@ impl Row {
                 (ra.is_some() && ra == rb)
                     || (ra.is_none() && rb.is_none() && !ta.is_empty() && ta.first() == tb.first())
             }
-            (Row::Pending, Row::Pending)
-            | (Row::Waiting, Row::Waiting)
+            (Row::Waiting, Row::Waiting)
             | (Row::Limit, Row::Limit)
             | (Row::Worktree, Row::Worktree) => true,
             (Row::Card(a), Row::Card(b)) => a == b,
@@ -3605,10 +3595,6 @@ fn plan_row_sync(
     }
 }
 
-/// How long a running turn must sit with nothing in progress before the
-/// timeline says "Thinking…".
-const PENDING_AFTER: Duration = Duration::from_millis(700);
-
 /// One open thread: its mirrored model plus view-side state (display rows,
 /// scroll list, markdown documents, expansion state).
 pub struct ThreadState {
@@ -3627,9 +3613,6 @@ pub struct ThreadState {
     pub cards: Vec<InfoCard>,
     /// Repaints while a turn runs (its elapsed time).
     ticker: Option<gpui_kit::Task<()>>,
-    /// When an item last changed: "Thinking…" waits for a quiet moment so
-    /// it doesn't blink between back-to-back tool calls.
-    last_activity: Option<web_time::Instant>,
     /// A message to scroll to once the thread has loaded (a search hit).
     reveal: Option<ItemId>,
     /// Threads this one's agent started that are still running: their
@@ -3685,7 +3668,6 @@ impl ThreadState {
             views: HashMap::new(),
             expanded: HashMap::new(),
             ticker: None,
-            last_activity: None,
             cards: Vec::new(),
             reveal: None,
             live_spawned: Default::default(),
@@ -3941,7 +3923,6 @@ impl ThreadState {
             } => *reasoning == Some(ix) || tools.contains(&ix),
             Row::WorkRollup { tools, .. } => tools.contains(&ix),
             Row::Work { .. }
-            | Row::Pending
             | Row::Waiting
             | Row::TurnFooter { .. }
             | Row::Card(_)
@@ -4014,24 +3995,6 @@ impl ThreadState {
                 .collect();
             // A finished turn that only drew views has nothing to unfold.
             let only_views = done && work.iter().all(|&i| crate::view::is_view(&items[i]));
-            let mut turn_open = true;
-            let mut will_pend = false;
-            if !done {
-                // Between steps: say so, instead of looking stuck.
-                // An agent working in the background isn't a step the
-                // thread's own agent is on.
-                let busy = work.iter().any(|&i| {
-                    items[i].status == ItemStatus::InProgress
-                        && !crate::items::in_background(&items[i])
-                }) || model.open_requests().next().is_some();
-                // Only once things have gone quiet: the gap between one tool
-                // call ending and the next starting would flash it.
-                let settled = work.is_empty()
-                    || self
-                        .last_activity
-                        .is_none_or(|t| t.elapsed() >= PENDING_AFTER);
-                will_pend = !busy && settled;
-            }
             if only_views {
                 push_runs(&mut rows, items, &work);
             } else if !done || !work.is_empty() {
@@ -4041,14 +4004,21 @@ impl ThreadState {
                     ItemId(format!("work-live:{}", turn.id.0))
                 };
                 let open = self.expanded.get(&key).copied().unwrap_or(!done);
-                turn_open = open;
                 let units = build_work_units(items, &work);
                 let stats = work_stats(items, &work, &units);
-                rows.push(Row::Work {
+                let line = Row::Work {
                     turn_ix,
                     open,
                     stats,
-                });
+                };
+                // Over what was done; under what is being done, where the
+                // eye is, and not while it waits for an answer.
+                let mut live = None;
+                if done {
+                    rows.push(line);
+                } else if model.open_requests().next().is_none() {
+                    live = Some(line);
+                }
                 if open {
                     push_work_rows(
                         &mut rows,
@@ -4056,7 +4026,6 @@ impl ThreadState {
                         &turn.id,
                         units,
                         !done,
-                        will_pend,
                         &self.expanded,
                         |i| has_open_approval(model, &items[i]),
                     );
@@ -4067,11 +4036,9 @@ impl ThreadState {
                     });
                     push_runs(&mut rows, items, &shown);
                 }
+                rows.extend(live);
             }
             if !done {
-                if turn_open && will_pend {
-                    rows.push(Row::Pending);
-                }
                 continue;
             }
             let visible: Vec<usize> = rest[..answer_at]
@@ -4544,7 +4511,6 @@ impl ThreadState {
         let joined = model.queue.len() > queued;
         let changed = match &env.event {
             Event::ItemUpserted { item } => {
-                self.last_activity = Some(web_time::Instant::now());
                 if self.markdown.contains_key(&item.id) || item.status == ItemStatus::InProgress {
                     self.sync_markdown(&item.id, &item.body, cx);
                 }
@@ -5071,7 +5037,6 @@ fn push_work_rows(
     turn_id: &loft_protocol::TurnId,
     units: Vec<WorkUnit>,
     running: bool,
-    pending: bool,
     expanded: &HashMap<ItemId, bool>,
     open_approval: impl Fn(usize) -> bool,
 ) {
@@ -5082,14 +5047,6 @@ fn push_work_rows(
                 .any(|&i| items[i].status == ItemStatus::InProgress)
     };
     let step_has_approval = |tools: &[usize]| -> bool { tools.iter().any(|&i| open_approval(i)) };
-
-    let any_in_progress = units.iter().any(|u| match u {
-        WorkUnit::Step { reasoning, tools } => step_in_progress(*reasoning, tools),
-        WorkUnit::Other(_) => false,
-    });
-    let last_step_ix = units
-        .iter()
-        .rposition(|u| matches!(u, WorkUnit::Step { .. }));
 
     let total_steps = units
         .iter()
@@ -5114,10 +5071,8 @@ fn push_work_rows(
         0
     };
 
-    let make_step = |unit_ix: usize, reasoning: Option<usize>, tools: Vec<usize>| -> Row {
-        let active = running
-            && (step_in_progress(reasoning, &tools)
-                || (!any_in_progress && !pending && last_step_ix == Some(unit_ix)));
+    let make_step = |reasoning: Option<usize>, tools: Vec<usize>| -> Row {
+        let active = running && step_in_progress(reasoning, &tools);
         Row::WorkStep {
             reasoning,
             tools,
@@ -5128,23 +5083,23 @@ fn push_work_rows(
     };
 
     let mut work_rows: Vec<Row> = Vec::with_capacity(units.len());
-    let mut folded_run: Vec<(usize, Option<usize>, Vec<usize>)> = Vec::new();
+    let mut folded_run: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
 
-    let flush_run = |run: &mut Vec<(usize, Option<usize>, Vec<usize>)>, out: &mut Vec<Row>| {
+    let flush_run = |run: &mut Vec<(Option<usize>, Vec<usize>)>, out: &mut Vec<Row>| {
         if run.is_empty() {
             return;
         }
         if run.len() >= MIN_ROLLUP_STEPS {
             let first_item = run[0]
-                .1
-                .or_else(|| run[0].2.first().copied())
+                .0
+                .or_else(|| run[0].1.first().copied())
                 .map(|i| items[i].id.0.as_str())
                 .unwrap_or("0");
             let key = ItemId(format!("rollup:{}:{first_item}", turn_id.0));
             let is_open = expanded.get(&key).copied().unwrap_or(false);
             let rollup_tools: Vec<usize> = run
                 .iter()
-                .flat_map(|(_, _, tools)| tools.iter().copied())
+                .flat_map(|(_, tools)| tools.iter().copied())
                 .collect();
             out.push(Row::WorkRollup {
                 key,
@@ -5153,15 +5108,15 @@ fn push_work_rows(
                 expanded: is_open,
             });
             if is_open {
-                for (ix, reasoning, tools) in run.drain(..) {
-                    out.push(make_step(ix, reasoning, tools));
+                for (reasoning, tools) in run.drain(..) {
+                    out.push(make_step(reasoning, tools));
                 }
             } else {
                 run.clear();
             }
         } else {
-            for (ix, reasoning, tools) in run.drain(..) {
-                out.push(make_step(ix, reasoning, tools));
+            for (reasoning, tools) in run.drain(..) {
+                out.push(make_step(reasoning, tools));
             }
         }
     };
@@ -5173,11 +5128,11 @@ fn push_work_rows(
                     && !step_in_progress(reasoning, &tools)
                     && !step_has_approval(&tools) =>
             {
-                folded_run.push((unit_ix, reasoning, tools));
+                folded_run.push((reasoning, tools));
             }
             WorkUnit::Step { reasoning, tools } => {
                 flush_run(&mut folded_run, &mut work_rows);
-                work_rows.push(make_step(unit_ix, reasoning, tools));
+                work_rows.push(make_step(reasoning, tools));
             }
             WorkUnit::Other(row) => {
                 flush_run(&mut folded_run, &mut work_rows);

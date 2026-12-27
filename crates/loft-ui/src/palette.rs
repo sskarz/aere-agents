@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Command palette (⌘K): jump to any thread across projects, or run an
 //! action — app-wide or on the current thread — with its shortcut shown.
 
@@ -98,6 +99,8 @@ pub fn open_with(
         }
         let all = Rc::new(all);
         let mut command = Command::new(&state)
+            // As round as the dialog: a corner isn't cut off for it.
+            .rounded(gpui_kit::component::ActiveTheme::theme(cx).radius_lg)
             .placeholder("Search threads, messages, settings and commands…")
             .bordered(false)
             .max_h(px(460.))
