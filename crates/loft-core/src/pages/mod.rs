@@ -144,12 +144,15 @@ pub struct Pages {
     /// twice at once.
     opening: tokio::sync::Mutex<()>,
     browser: Mutex<Option<Arc<Browser>>>,
-    /// Addresses no page reaches ([`Pages::keep_from`]).
+    /// Addresses no page reaches ([`Pages::keep_from`]), from the next
+    /// start of the browser on.
     kept_from: Mutex<Vec<String>>,
 }
 
 struct Browser {
     cdp: Arc<Cdp>,
+    /// What it was started with ([`Pages::keep_from`]).
+    kept_from: Vec<String>,
     bus: broadcast::Sender<BusMsg>,
     pages: Mutex<HashMap<PageId, Arc<Page>>>,
     /// DevTools session → page.
@@ -427,22 +430,23 @@ impl Pages {
     /// daemon's own web listener, which is for the person's browsers, not
     /// for pages agents drive (`docs/who-may.md`).
     ///
-    /// A browser takes this only when it starts, so one that runs with
-    /// something else is stopped. Returns once it holds.
+    /// A browser takes this only when it starts, so one that runs without it
+    /// is stopped, with its tabs. Returns once it holds.
     pub async fn keep_from(&self, port: u16, names: &[String]) {
         let mut wanted = vec![format!("*:{port}")];
-        wanted.extend(names.iter().cloned());
+        // A dot at the end says the same name in another way.
+        wanted.extend(names.iter().flat_map(|n| [n.clone(), format!("{n}.")]));
         let _nobody_opens = self.opening.lock().await;
-        let changed = {
-            let mut kept = lock(&self.kept_from);
-            let changed = *kept != wanted;
-            *kept = wanted;
-            changed
-        };
-        if changed {
+        *lock(&self.kept_from) = wanted.clone();
+        if self.current().is_some_and(|b| b.kept_from != wanted) {
             self.close_browser("The browser starts again, as web access changed.")
                 .await;
         }
+    }
+
+    /// The listener is gone: the next browser may go anywhere.
+    pub fn keep_from_nothing(&self) {
+        lock(&self.kept_from).clear();
     }
 
     /// With `opening` held.
@@ -719,14 +723,16 @@ impl Pages {
         let Some(browser) = lock(&self.browser).take() else {
             return;
         };
-        if !browser.dead.load(Ordering::Relaxed) {
+        // Said before it goes, or its going is taken for the reason.
+        if browser.end(reason) {
             let _ = tokio::time::timeout(
                 Duration::from_millis(1500),
                 browser.cdp.send("Browser.close", json!({}), None),
             )
             .await;
         }
-        browser.stop(reason);
+        // Gone before the next one starts on its profile.
+        browser.cdp.kill_and_wait().await;
     }
 }
 
@@ -813,6 +819,7 @@ impl Browser {
         let (cdp, events, sound) = Self::launch(&exe, profile, kept_from).await?;
         let browser = Arc::new(Self {
             cdp,
+            kept_from: kept_from.to_vec(),
             bus,
             pages: Mutex::default(),
             sessions: Mutex::default(),
@@ -900,10 +907,16 @@ impl Browser {
 
     /// Kill the process and tell every viewer.
     fn stop(&self, reason: &str) {
-        if self.dead.swap(true, Ordering::Relaxed) {
-            return;
+        if self.end(reason) {
+            self.cdp.kill();
         }
-        self.cdp.kill();
+    }
+
+    /// Tell every viewer that it is over, once. The process is the caller's.
+    fn end(&self, reason: &str) -> bool {
+        if self.dead.swap(true, Ordering::Relaxed) {
+            return false;
+        }
         lock(&self.sessions).clear();
         lock(&self.popups).clear();
         lock(&self.current).clear();
@@ -925,6 +938,7 @@ impl Browser {
                 pages: Vec::new(),
             });
         }
+        true
     }
 
     fn forget(self: &Arc<Self>, id: &PageId, reason: &str) {
@@ -2234,7 +2248,7 @@ mod tests {
         let (open, _) = serve(tries, format!("http://127.0.0.1:{kept}/redirected")).await;
 
         let dir = tempfile::tempdir().unwrap();
-        let (bus, _heard) = broadcast::channel(256);
+        let (bus, mut heard) = broadcast::channel(4096);
         let pages = Pages::default();
         let thread = ThreadId::new();
         let visit = async |url: String| {
@@ -2279,6 +2293,17 @@ mod tests {
 
         pages.keep_from(kept, &["desk.example".into()]).await;
         assert!(pages.info(&page).is_none(), "the old browser is gone");
+        let mut why = Vec::new();
+        while let Ok(msg) = heard.try_recv() {
+            if let BusMsg::PageClosed { reason, .. } = msg {
+                why.push(reason);
+            }
+        }
+        assert_eq!(
+            why,
+            ["The browser starts again, as web access changed."],
+            "its tab was told by the time it holds"
+        );
         let mut last = None;
         for url in everywhere {
             last = Some(visit(url).await);

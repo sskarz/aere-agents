@@ -158,6 +158,7 @@ impl Web {
         if let Some(old) = old {
             let _ = old.stop.send(true);
             let _ = old.task.await;
+            self.inner.core.keep_pages_from_nothing();
             tracing::info!(addr = %old.addr, "web access: stopped");
         }
         let try_again = matches!(wanted, Some(Ok(_)));
@@ -184,11 +185,6 @@ impl Web {
             Some((cert, key)) => Some(load_tls(cert, key)?),
             None => None,
         };
-        // The pairing token exists (0600) before anything can ask for it.
-        self.inner
-            .auth
-            .token()
-            .context("create the pairing token")?;
         let listener = TcpListener::bind(plan.addr).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
                 anyhow::anyhow!("port {} is already in use", plan.addr.port())

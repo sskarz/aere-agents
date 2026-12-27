@@ -149,11 +149,9 @@ pub(crate) async fn serve_local(
     let mut codec = codec();
     codec.set_max_frame_length(loft_client::key::MAX_KEY_FRAME_LEN);
     let mut framed = Framed::new(stream, codec);
-    let first = tokio::time::timeout(KEY_TIME, framed.next()).await;
-    let peer = match first {
-        Ok(Some(Ok(frame))) => who(&frame, &app_key, &hub.core),
-        _ => None,
-    };
+    let peer = first_message(&mut framed, KEY_TIME)
+        .await
+        .and_then(|frame| who(&frame, &app_key, &hub.core));
     let Some(peer) = peer else {
         tracing::warn!("refused a program that didn't say who it is, or not truly");
         refuse(framed).await;
@@ -206,6 +204,18 @@ pub(crate) async fn serve_local(
         _ = &mut writer => {}
     }
     tracing::debug!("client disconnected");
+}
+
+/// What somebody says first, if they do `within` this long.
+async fn first_message<S>(
+    framed: &mut Framed<S, LengthDelimitedCodec>,
+    within: Duration,
+) -> Option<bytes::BytesMut>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let first = tokio::time::timeout(within, framed.next()).await;
+    first.ok()??.ok()
 }
 
 /// Whose key this first message shows. Nothing of it is logged.
@@ -1201,6 +1211,19 @@ mod tests {
         assert!(window.in_flight.is_empty());
         assert_eq!(window.size, 2);
         assert!(window.ready());
+    }
+
+    /// Whoever says nothing is not waited for.
+    #[tokio::test]
+    async fn a_first_message_comes_soon_or_not_at_all() {
+        let (mut says, hears) = tokio::io::duplex(64);
+        let mut framed = Framed::new(hears, codec());
+        let short = Duration::from_millis(1);
+        assert_eq!(first_message(&mut framed, short).await, None);
+        use tokio::io::AsyncWriteExt as _;
+        says.write_all(&[0, 0, 0, 2, b'h', b'i']).await.unwrap();
+        let first = first_message(&mut framed, KEY_TIME).await;
+        assert_eq!(first.as_deref(), Some(&b"hi"[..]));
     }
 
     fn decoded(encoded: Encoded) -> ServerMsg {

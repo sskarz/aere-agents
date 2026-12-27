@@ -193,7 +193,7 @@ target/debug/agentloftd web --home "$AGENTLOFT_HOME"     # prints the pairing li
 **Decisions to review** (details in [ADR-0016](adr/0016-web-client.md))
 1. `RUSTC_BOOTSTRAP=wasm_thread` for the wasm build: one unstable feature gate, one crate, on the pinned compiler.
 2. Default port 4780.
-3. A long-lived pairing link (as asked) rather than one-time codes; "New link" also signs everyone out.
+3. A pairing link good for many browsers (as asked) rather than one-time codes, new each time the daemon starts since Aere Agents; "New link" also signs everyone out.
 4. What a browser session may not do: no agent binary / arguments / environment, projects only where projects are kept, files by path only inside projects and thread folders. Note that it can still ask an agent to run commands: a session is as powerful as a shell.
 5. Browser shortcuts where the browser keeps the usual keys: new thread Ctrl+Alt+N, new pane Ctrl+Alt+T, settings Ctrl+Alt+,.
 6. Fonts shipped with the web client: Inter, JetBrains Mono, IBM Plex Sans.

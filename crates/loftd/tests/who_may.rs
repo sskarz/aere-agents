@@ -432,25 +432,6 @@ async fn nothing_is_answered_without_a_good_key() {
     env.daemon.shutdown().await;
 }
 
-/// Whoever says nothing is not waited for.
-#[tokio::test]
-async fn a_silent_program_is_hung_up_on() {
-    let env = Env::start().await;
-    let stream = loft_client::local::connect(&env.paths.socket_file())
-        .await
-        .unwrap();
-    let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
-    let first = tokio::time::timeout(HUNG, framed.next())
-        .await
-        .expect("hung up");
-    if let Some(Ok(frame)) = first {
-        let answer: Value = serde_json::from_slice(&frame).unwrap();
-        assert_eq!(answer["type"], "fatal", "{answer}");
-    }
-    drop(framed);
-    env.daemon.shutdown().await;
-}
-
 /// All of an agent's programs together have so many requests running, and
 /// one that is too long fails alone.
 #[tokio::test]
@@ -560,7 +541,9 @@ async fn pages_are_kept_from_the_engines_own() {
     };
     assert!(ask(&app, open).await.is_err());
     let told = std::fs::read_to_string(told).unwrap();
-    let rule = format!("--host-resolver-rules=MAP *:{port} ~NOTFOUND,MAP desk.example ~NOTFOUND");
+    let rule = format!(
+        "--host-resolver-rules=MAP *:{port} ~NOTFOUND,MAP desk.example ~NOTFOUND,MAP desk.example. ~NOTFOUND"
+    );
     // However often it was tried.
     assert!(told.lines().count() > 0);
     assert!(told.lines().all(|args| args.contains(&rule)), "{told}");
@@ -585,8 +568,9 @@ impl std::io::Write for Log {
 /// Every file under `dir`.
 fn files(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
+    // One that is gone meanwhile holds nothing.
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
         if path.is_dir() {
             found.extend(files(&path));
         } else {
@@ -651,6 +635,7 @@ async fn the_keys_show_nowhere() {
         );
     }
     env.daemon.shutdown().await;
+    assert!(!env.paths.app_key_file().exists());
     let log = log.0.lock().unwrap().clone();
     let text = String::from_utf8_lossy(&log);
     assert!(text.contains("refused a program"), "it was listening");

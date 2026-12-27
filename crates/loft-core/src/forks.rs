@@ -49,7 +49,37 @@ pub(crate) struct SpawnSpec {
     pub chat: bool,
 }
 
+/// Whether a turn runs in it, or waits for the person.
+pub(crate) fn is_busy(thread: &Thread) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    )
+}
+
 impl Core {
+    /// Refuse one more running thread to `parent`'s agent if so many of
+    /// those it started run already.
+    pub(crate) fn check_running_children(&self, parent: &ThreadId) -> CoreResult<()> {
+        let running = self
+            .with_store(|s| s.threads())?
+            .iter()
+            .filter(|t| {
+                t.parent
+                    .as_ref()
+                    .is_some_and(|p| &p.thread_id == parent && p.kind == ForkKind::Spawned)
+                    && is_busy(t)
+            })
+            .count();
+        if running >= MAX_RUNNING_CHILDREN {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("{running} spawned threads are still running; wait for some first"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Orchestration: `spec.from`'s agent starts another thread. Unless
     /// asked otherwise it gets the same agent, model, effort and
     /// permissions, and works in the same checkout.
@@ -77,23 +107,7 @@ impl Core {
                 "spawned threads may not nest deeper than {MAX_SPAWN_DEPTH}"
             )));
         }
-        let running = threads
-            .iter()
-            .filter(|t| {
-                t.parent
-                    .as_ref()
-                    .is_some_and(|p| p.thread_id == parent.id && p.kind == ForkKind::Spawned)
-                    && matches!(
-                        t.status,
-                        ThreadStatus::Running | ThreadStatus::WaitingApproval
-                    )
-            })
-            .count();
-        if running >= MAX_RUNNING_CHILDREN {
-            return Err(bad(format!(
-                "{running} spawned threads are still running; wait for some first"
-            )));
-        }
+        self.check_running_children(&parent.id)?;
         let harness = spec.harness.unwrap_or_else(|| parent.harness.clone());
         if self.harness(&harness).is_none() {
             return Err(bad(format!("unknown agent `{harness}`")));

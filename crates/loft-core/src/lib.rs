@@ -1496,6 +1496,11 @@ impl Core {
         self.pages.keep_from(port, names).await;
     }
 
+    /// That listener is gone.
+    pub fn keep_pages_from_nothing(&self) {
+        self.pages.keep_from_nothing();
+    }
+
     /// How an agent's browser commands run for `thread`.
     fn drive_options(&self, thread: Option<&Thread>) -> pages::DriveOptions {
         let config = self.config();

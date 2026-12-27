@@ -15,11 +15,12 @@
 use crate::agent_limits::{label as mode_label, one_line, shorten};
 use crate::{Core, CoreResult};
 use loft_protocol::{
-    Automation, AutomationId, AutomationSpec, DeviceId, ErrorBody, ErrorCode, ForkKind, Request,
-    Response, SecretString, Thread, ThreadId, thread_ref,
+    Automation, AutomationId, AutomationSpec, DeviceId, ErrorBody, ErrorCode, ForkKind,
+    PermissionMode, Request, Response, Schedule, SecretString, Thread, ThreadId, thread_ref,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -43,8 +44,16 @@ pub struct AgentPass {
     /// Held while a thread is started, so that how many run is counted
     /// before the next one.
     starting: Arc<tokio::sync::Mutex<()>>,
-    /// The person's phones it may use, asked about once each.
-    phones: Arc<tokio::sync::Mutex<HashSet<DeviceId>>>,
+    /// What the person said about their phones, held while they are asked.
+    phones: Arc<tokio::sync::Mutex<Phones>>,
+}
+
+/// The person's phones an agent asked to use.
+#[derive(Debug, Default)]
+struct Phones {
+    allowed: HashSet<DeviceId>,
+    /// When they last said no.
+    refused: HashMap<DeviceId, Instant>,
 }
 
 impl AgentPass {
@@ -161,6 +170,18 @@ fn as_own(me: &ThreadId, thread: &mut Option<ThreadId>) -> CoreResult<()> {
     Ok(())
 }
 
+/// Names of things from an agent's request, no longer than such names are:
+/// they are kept, and in every list of threads.
+fn short(names: [&Option<String>; 2]) -> CoreResult<()> {
+    if names.into_iter().flatten().any(|name| name.len() > 200) {
+        return Err(ErrorBody::new(
+            ErrorCode::BadRequest,
+            "no model or effort has so long a name",
+        ));
+    }
+    Ok(())
+}
+
 /// What an agent writes that arrives as a message: it can't mention a thread
 /// for the person.
 fn written_by_an_agent(text: &mut String) -> CoreResult<()> {
@@ -226,8 +247,15 @@ impl Core {
             | Request::ThreadOutcome { from, .. } => as_own(me, from)?,
             // Starting others in its project (or as a chat), and working
             // with those.
-            Request::SpawnThread { from, prompt, .. } => {
+            Request::SpawnThread {
+                from,
+                prompt,
+                model,
+                effort,
+                ..
+            } => {
                 own(me, from)?;
+                short([&*model, &*effort])?;
                 written_by_an_agent(prompt)?;
                 _starting = Some(agent.starting.lock().await);
             }
@@ -236,6 +264,8 @@ impl Core {
                 text,
                 attachments,
             } => {
+                // First, as it may wait: what is looked at below holds.
+                _starting = Some(agent.starting.lock().await);
                 let child = self.spawned_by(me, thread_id)?.ok_or_else(|| {
                     ErrorBody::new(
                         ErrorCode::Forbidden,
@@ -250,6 +280,9 @@ impl Core {
                     return Err(not_an_agents("Attaching files"));
                 }
                 written_by_an_agent(text)?;
+                if !crate::forks::is_busy(&child) {
+                    self.check_running_children(me)?;
+                }
             }
             Request::Interrupt { thread_id } => {
                 if self.spawned_by(me, thread_id)?.is_none() {
@@ -467,10 +500,14 @@ impl Core {
         if id.phone_serial().is_none() {
             return Ok(());
         }
-        // Held while the person is asked: the next request waits for the
-        // same answer instead of asking again.
-        let mut allowed = agent.phones.lock().await;
-        if !allowed.contains(id) {
+        // Held while the person is asked: another request that comes
+        // meanwhile waits for the same answer instead of asking again.
+        let came = Instant::now();
+        let mut phones = agent.phones.lock().await;
+        if phones.refused.get(id).is_some_and(|at| *at > came) {
+            return Err(not_an_agents("Using this phone"));
+        }
+        if !phones.allowed.contains(id) {
             if self.devices.info(id).is_none() {
                 self.devices.refresh().await;
             }
@@ -479,15 +516,20 @@ impl Core {
                 .info(id)
                 .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))?;
             let name = one_line(&phone.name, MAX_NAME);
-            self.ask(
-                agent,
-                format!("use your phone “{name}”"),
-                "The agent asked to see and use this phone, with everything that is on it. \
+            let answer = self
+                .ask(
+                    agent,
+                    format!("use your phone “{name}”"),
+                    "The agent asked to see and use this phone, with everything that is on it. \
                  Allowed, it may until its session ends."
-                    .into(),
-            )
-            .await?;
-            allowed.insert(id.clone());
+                        .into(),
+                )
+                .await;
+            if let Err(no) = answer {
+                phones.refused.insert(id.clone(), Instant::now());
+                return Err(no);
+            }
+            phones.allowed.insert(id.clone());
         }
         Ok(())
     }
@@ -509,20 +551,48 @@ impl Core {
         if before.as_ref().is_none_or(|b| b.spec.prompt != spec.prompt) {
             written_by_an_agent(&mut spec.prompt)?;
         }
-        spec.name = one_line(&spec.name, MAX_NAME);
+        if before.as_ref().is_none_or(|b| b.spec.name != spec.name) {
+            spec.name = one_line(&spec.name, MAX_NAME);
+        }
+        short([&spec.model, &spec.effort])?;
+        if let Schedule::Cron { expr } = &spec.schedule {
+            short([&Some(expr.clone()), &None])?;
+        }
+        let runs_with = self.check_agent_automation(me, spec)?;
         // Said on the card and kept: unset would leave it to the agent that
-        // runs, whatever that does by itself.
-        spec.permission_mode = Some(self.check_agent_automation(me, spec)?);
+        // runs, whatever that does by itself. One in full access may leave
+        // the person's as they left it.
+        let caller = readable.caller();
+        let full = self.mode_or_default(&caller.harness, caller.permission_mode)
+            == PermissionMode::FullAccess;
+        if !(full
+            && before
+                .as_ref()
+                .is_some_and(|b| b.spec.permission_mode.is_none()))
+        {
+            spec.permission_mode = Some(runs_with);
+        }
         let title = match &before {
             Some(before) if before.spec.name != spec.name => format!(
                 "change the automation “{}” (now “{}”)",
                 one_line(&before.spec.name, MAX_NAME),
-                spec.name
+                one_line(&spec.name, MAX_NAME)
             ),
-            Some(_) => format!("change the automation “{}”", spec.name),
-            None => format!("create the automation “{}”", spec.name),
+            before => format!(
+                "{} the automation “{}”",
+                if before.is_some() { "change" } else { "create" },
+                one_line(&spec.name, MAX_NAME)
+            ),
         };
-        self.ask(agent, title, self.automation_in_words(spec))
+        let goes_on = match before.clone() {
+            Some(mut after) => {
+                after.spec = spec.clone();
+                after.saved_by_agent = true;
+                self.goes_on_in(&after)?
+            }
+            None => None,
+        };
+        self.ask(agent, title, self.automation_in_words(spec, goes_on)?)
             .await?;
         // The person said yes to a change of the one they were shown.
         if let Some(before) = before
@@ -534,28 +604,50 @@ impl Core {
     }
 
     /// What the person is told of an automation before they say yes.
-    fn automation_in_words(&self, spec: &AutomationSpec) -> String {
-        let agent = spec
-            .harness
-            .as_ref()
-            .map_or("the project's agent", |h| h.as_str());
-        let mode = spec.permission_mode.map_or("default", mode_label);
-        let whose = if spec.reuse_thread {
-            "in the thread of its last run"
-        } else {
-            "in a new thread"
+    /// `goes_on`: the thread its next run goes on in, if it does.
+    fn automation_in_words(
+        &self,
+        spec: &AutomationSpec,
+        goes_on: Option<Thread>,
+    ) -> CoreResult<String> {
+        let project = self
+            .with_store(|s| s.project(&spec.project_id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "its project is gone"))?;
+        // What a thread that is there runs with is its own.
+        let (harness, mode, model, effort) = match &goes_on {
+            Some(t) => (t.harness.clone(), t.permission_mode, &t.model, &t.effort),
+            None => {
+                // One that isn't set up any more is still deleted by name.
+                let harness = match (self.run_harness(spec, &project), &spec.harness) {
+                    (Err(_), Some(gone)) => gone.clone(),
+                    (harness, _) => harness?,
+                };
+                (harness, spec.permission_mode, &spec.model, &spec.effort)
+            }
         };
+        let mode = self.mode_or_default(&harness, mode);
         let mut words = format!(
-            "{}: {}, {whose}, with {} ({mode} permissions)",
+            "{}: {}, {}, with {}",
             if spec.enabled {
                 "It runs by itself"
             } else {
                 "It is off; turned on, it runs by itself"
             },
             crate::automations::describe(&spec.schedule),
-            one_line(agent, MAX_NAME),
+            match (&goes_on, spec.reuse_thread) {
+                (Some(_), _) => "in the thread of its last run",
+                (None, true) => "in a new thread that later runs go on in",
+                (None, false) => "in a new thread each time",
+            },
+            one_line(harness.as_str(), MAX_NAME),
         );
-        if spec.worktree {
+        for (what, name) in [("model", model), ("effort", effort)] {
+            if let Some(name) = name {
+                words.push_str(&format!(", {what} {}", one_line(name, MAX_NAME)));
+            }
+        }
+        words.push_str(&format!(" and {} permissions", mode_label(mode)));
+        if spec.worktree && goes_on.is_none() {
             words.push_str(
                 ", in a new worktree, where the project's setup command runs if you allowed it",
             );
@@ -568,8 +660,10 @@ impl Core {
         } else {
             words.push_str(".\n\nIts prompt:\n\n");
         }
-        words.push_str(&shorten(&spec.prompt, PROMPT_SHOWN));
-        words
+        // They see all there is in it, in the order it is in.
+        let prompt = spec.prompt.replace(crate::agent_limits::unseen, "\u{fffd}");
+        words.push_str(&shorten(&prompt, PROMPT_SHOWN));
+        Ok(words)
     }
 
     async fn ask_about_automation(
@@ -583,7 +677,7 @@ impl Core {
         self.ask(
             agent,
             format!("{what} the automation “{name}”"),
-            self.automation_in_words(&asked.spec),
+            self.automation_in_words(&asked.spec, self.goes_on_in(&asked)?)?,
         )
         .await?;
         // The person said yes to the one they were shown.

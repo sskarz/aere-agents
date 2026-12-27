@@ -64,6 +64,7 @@ pub struct Daemon {
     limits_task: tokio::task::JoinHandle<()>,
     /// Keeps threads' open pull requests (state, checks, review) current.
     pull_requests_task: tokio::task::JoinHandle<()>,
+    app_key_file: std::path::PathBuf,
     _lock: File,
 }
 
@@ -198,6 +199,7 @@ impl Daemon {
             automations_task,
             limits_task,
             pull_requests_task,
+            app_key_file: paths.app_key_file(),
             _lock: lock,
         })
     }
@@ -217,6 +219,8 @@ impl Daemon {
         let _ = self.web_task.await;
         self.core.shutdown().await;
         let _ = self.task.await;
+        // Good for nothing now, and an older daemon doesn't know of keys.
+        let _ = std::fs::remove_file(&self.app_key_file);
         // Said outright: a program being started right now holds a copy of
         // the file for a moment, and with it the lock.
         let _ = self._lock.unlock();

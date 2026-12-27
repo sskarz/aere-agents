@@ -152,7 +152,7 @@ impl Paths {
         self.home.join("themes")
     }
 
-    /// Web access secrets: the pairing token and signed-in sessions
+    /// Web access: the browsers that are signed in, their secrets as hashes
     /// (private, 0700; see ADR-0016).
     pub fn web_dir(&self) -> PathBuf {
         self.home.join("web")

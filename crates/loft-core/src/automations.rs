@@ -11,7 +11,7 @@
 //! once per missed occurrence; a run due while the last one is still going
 //! is skipped.
 
-use crate::{Core, CoreResult, internal};
+use crate::{Core, CoreResult, agent_limits, internal};
 use chrono::{
     DateTime, Datelike as _, Duration as Span, Local, NaiveDate, NaiveTime, TimeZone as _,
 };
@@ -60,12 +60,20 @@ impl Core {
         Ok(runs_with)
     }
 
-    /// Whether an agent's runs may go on in thread `last`: only if they get
-    /// no more there than `mode`. The person may have given it more since.
-    fn agent_may_go_on(&self, last: &ThreadId, mode: PermissionMode) -> CoreResult<bool> {
-        Ok(self.with_store(|s| s.thread(last))?.is_some_and(|t| {
+    /// Its last run's thread, if the next run goes on in that one. An
+    /// agent's automation does only while the thread has no more permissions
+    /// than the automation names: the person may have given it more since,
+    /// for what they do there.
+    pub(crate) fn goes_on_in(&self, a: &Automation) -> CoreResult<Option<Thread>> {
+        let Some(last) = a.last_thread_id.as_ref().filter(|_| a.spec.reuse_thread) else {
+            return Ok(None);
+        };
+        Ok(self.with_store(|s| s.thread(last))?.filter(|t| {
             let has = self.mode_or_default(&t.harness, t.permission_mode);
-            crate::agent_limits::rank(has) <= crate::agent_limits::rank(mode)
+            t.status != ThreadStatus::Archived
+                && t.project_id == a.spec.project_id
+                && (a.spec.permission_mode.filter(|_| a.saved_by_agent))
+                    .is_none_or(|mode| agent_limits::rank(has) <= agent_limits::rank(mode))
         }))
     }
 
@@ -77,21 +85,17 @@ impl Core {
         from: Option<ThreadId>,
     ) -> CoreResult<Response> {
         let spec = self.checked_spec(spec)?;
-        let agents_mode = match &from {
-            Some(from) => Some(self.check_agent_automation(from, &spec)?),
-            None => None,
-        };
+        if let Some(from) = &from {
+            self.check_agent_automation(from, &spec)?;
+        }
         let now = now_ms();
+        let saved_by_agent = from.is_some();
         let automation = match id {
             Some(id) => {
                 let mut a = self.load_automation(&id)?;
                 a.spec = spec;
                 a.updated_at_ms = now;
-                if let (Some(mode), Some(last)) = (agents_mode, &a.last_thread_id)
-                    && !self.agent_may_go_on(last, mode)?
-                {
-                    a.last_thread_id = None;
-                }
+                a.saved_by_agent = saved_by_agent;
                 a
             }
             None => Automation {
@@ -104,6 +108,7 @@ impl Core {
                 last_thread_id: None,
                 last_error: None,
                 created_by: from,
+                saved_by_agent,
             },
         };
         let automation = self.reschedule(automation, now)?;
@@ -158,7 +163,7 @@ impl Core {
     /// agent may know of.
     pub(crate) fn automations_json(
         &self,
-        readable: Option<&crate::agent_limits::Readable>,
+        readable: Option<&agent_limits::Readable>,
     ) -> CoreResult<serde_json::Value> {
         let (list, projects) = self.with_store(|s| Ok((s.automations()?, s.projects()?)))?;
         Ok(serde_json::Value::Array(
@@ -275,22 +280,17 @@ impl Core {
     }
 
     /// A run: sends the prompt into the previous run's thread when
-    /// `reuse_thread` is enabled and that thread is still active, otherwise
+    /// `reuse_thread` is enabled and it can ([`Core::goes_on_in`]), otherwise
     /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
-        if a.spec.reuse_thread
-            && let Some(prev_id) = &a.last_thread_id
-            && let Some(prev) = self.with_store(|s| s.thread(prev_id))?
-            && prev.status != ThreadStatus::Archived
-            && prev.project_id == a.spec.project_id
-        {
+        if let Some(prev) = self.goes_on_in(a)? {
             Box::pin(self.handle(Request::SendMessage {
-                thread_id: prev_id.clone(),
+                thread_id: prev.id.clone(),
                 text: a.spec.prompt.clone(),
                 attachments: Vec::new(),
             }))
             .await?;
-            return Ok(self.with_store(|s| s.thread(prev_id))?.unwrap_or(prev));
+            return Ok(self.with_store(|s| s.thread(&prev.id))?.unwrap_or(prev));
         }
         let project = self
             .with_store(|s| s.project(&a.spec.project_id))?
@@ -375,7 +375,11 @@ impl Core {
     }
 
     /// The agent a run uses: its own, the project's, Claude Code, or any.
-    fn run_harness(&self, spec: &AutomationSpec, project: &Project) -> CoreResult<HarnessId> {
+    pub(crate) fn run_harness(
+        &self,
+        spec: &AutomationSpec,
+        project: &Project,
+    ) -> CoreResult<HarnessId> {
         if let Some(h) = &spec.harness {
             return if self.harness(h).is_some() {
                 Ok(h.clone())

@@ -1195,7 +1195,8 @@ pub(crate) fn json_result(v: &Value) -> Value {
 /// Said instead of quietly starting it here, for an agent that still knows
 /// the tools as they were.
 pub(crate) fn refuse_project(args: &Value) -> Option<Value> {
-    args.get("project").filter(|p| !p.is_null()).map(|_| {
+    let said = |p: &&Value| !p.is_null() && p.as_str().is_none_or(|p| !p.trim().is_empty());
+    args.get("project").filter(said).map(|_| {
         text_result(
             "there is no `project` here: it runs in this thread's own project. Another \
              project is the user's to start something in; ask them.",
@@ -1513,6 +1514,20 @@ fn execute_result(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_named_in_a_call_is_refused_not_ignored() {
+        for none in [
+            json!({}),
+            json!({ "project": null }),
+            json!({ "project": " " }),
+        ] {
+            assert!(refuse_project(&none).is_none(), "{none}");
+        }
+        for some in [json!({ "project": "web" }), json!({ "project": 7 })] {
+            assert!(refuse_project(&some).is_some(), "{some}");
+        }
+    }
 
     #[test]
     fn tool_schemas_are_well_formed() {

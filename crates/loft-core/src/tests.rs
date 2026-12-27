@@ -677,7 +677,7 @@ async fn unknown_harness_and_missing_thread_are_errors() {
     assert_eq!(err.code, ErrorCode::BadRequest);
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
