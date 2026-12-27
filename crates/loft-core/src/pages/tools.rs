@@ -7,6 +7,7 @@ use super::{Browser, Page, Pages, bad, internal, lock};
 use crate::BusMsg;
 use base64::Engine as _;
 use loft_protocol::{ErrorBody, PageAction, PageDevice, PageId, PageNote, PageRect};
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -331,6 +332,9 @@ impl Browser {
     }
 }
 
+/// Fields that viewers are told of.
+const MOST_FIELDS: usize = 64;
+
 /// Whether something to type into has the focus, and where the text
 /// fields in view are, in the viewport as viewers see it (a page shown
 /// magnified or shrunk, as a phone's is, is offset and scaled).
@@ -447,20 +451,12 @@ impl Browser {
         });
     }
 
-    async fn check_cursor(&self, page: &Page, x: f32, y: f32) {
+    async fn check_cursor(self: &Arc<Self>, page: &Arc<Page>, x: f32, y: f32) {
         let expression = format!("{CURSOR_SCRIPT}({x}, {y})");
-        let Ok(reply) = self
-            .cdp
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": expression, "returnByValue": true }),
-                Some(&page.session),
-            )
-            .await
-        else {
+        let Ok(wanted) = self.ask_page(page, expression).await else {
             return;
         };
-        let wanted = pointer_name(reply["result"]["value"].as_str());
+        let wanted = pointer_name(wanted.as_str());
         let changed = {
             let mut state = lock(&page.state);
             let changed = state.info.cursor != wanted;
@@ -477,25 +473,20 @@ impl Browser {
     /// Look again at what can be typed into on the page, and tell its
     /// viewers if that changed (a touch device only shows its keyboard for
     /// a tap on a text field).
-    pub(super) async fn check_fields(&self, page: &Page) {
+    pub(super) async fn check_fields(self: &Arc<Self>, page: &Arc<Page>) {
         if page.view.is_some() {
             return;
         }
-        let Ok(reply) = self
-            .cdp
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": FIELDS_SCRIPT, "returnByValue": true }),
-                Some(&page.session),
-            )
-            .await
-        else {
+        let Ok(found) = self.ask_page(page, FIELDS_SCRIPT.to_owned()).await else {
             return;
         };
-        let value = &reply["result"]["value"];
-        let editing = value["editing"].as_bool().unwrap_or(false);
-        let fields: Vec<PageRect> =
-            serde_json::from_value(value["fields"].clone()).unwrap_or_default();
+        let editing = found["editing"].as_bool().unwrap_or(false);
+        // (The page can answer in the script's place.)
+        let fields = found["fields"].as_array().into_iter().flatten();
+        let fields = fields
+            .take(MOST_FIELDS)
+            .filter_map(|field| PageRect::deserialize(field).ok())
+            .collect::<Vec<_>>();
         let changed = {
             let mut state = lock(&page.state);
             let changed = state.info.editing != editing || state.info.fields != fields;

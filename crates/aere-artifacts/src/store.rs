@@ -1,7 +1,7 @@
 //! The file everything is kept in, the artifacts' own files too: so a version, its number and its bytes are saved together or not at all,
 //! whenever the process or the computer stops, and nothing is left over that would have to be swept up.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -98,7 +98,20 @@ pub struct Artifacts {
     pub(crate) db: Connection,
     /// Deleted while there is an Undo.
     pub(crate) hidden: Hidden,
-    pub(crate) storage_limit: u64,
+    pub(crate) room: Room,
+    /// When agents gave an artifact another title or summary, in the last minute.
+    pub(crate) named: HashMap<Uuid, Vec<i64>>,
+}
+
+/// What the artifacts may take, in bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Room {
+    pub(crate) all: u64,
+    /// Of `all`, what only the person's own actions use.
+    pub(crate) persons: u64,
+    pub(crate) place: u64,
+    pub(crate) chat: u64,
+    pub(crate) versions: u64,
 }
 
 impl Artifacts {
@@ -137,7 +150,14 @@ impl Artifacts {
         let mut store = Self {
             db,
             hidden: Hidden::default(),
-            storage_limit: limits::STORE_BYTES,
+            room: Room {
+                all: limits::STORE_BYTES,
+                persons: limits::PERSONS_BYTES,
+                place: limits::PLACE_BYTES,
+                chat: limits::CHAT_BYTES,
+                versions: limits::VERSIONS_BYTES,
+            },
+            named: HashMap::new(),
         };
         store.settle_comments()?;
         Ok(store)

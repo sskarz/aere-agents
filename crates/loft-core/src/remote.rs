@@ -806,6 +806,15 @@ impl Core {
             {
                 Ok(())
             }
+            // To load it anew, make it larger and put it away. It goes
+            // nowhere else (`navigate_artifact`).
+            Request::PageNavigate { id, .. }
+            | Request::PageZoom { id, .. }
+            | Request::PageClose { id }
+                if self.pages.artifact_shown(id).is_ok() =>
+            {
+                Ok(())
+            }
             // It takes a path on the daemon's computer.
             Request::SaveArtifact { .. } => Err(forbidden("Saving an artifact there")),
             // Only an agent's own bridge says what an agent showed.

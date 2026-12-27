@@ -14,6 +14,8 @@
 - The daemon already runs a headless Chrome and streams its pages to viewers ([ADR-0017](0017-streamed-browser.md)).
 - Every agent Agentloft runs already gets the Agentloft MCP server ([ADR-0013](0013-agentloft-mcp-cross-thread-context.md)).
 
+> **In Aere Agents** agents have `create_artifact` instead ([docs/agent-tools.md](../agent-tools.md)), and `show_ui` is on no list of tools. What follows is how the views that are already in a chat are shown.
+
 ## Decision
 
 **An agent calls `show_ui` with HTML of its own, and the thread shows it as a live page.** The page runs in the daemon's browser, where it can reach almost nothing, and is streamed into the timeline.
@@ -105,7 +107,7 @@ A view runs in two kinds of place, written from the same HTML with the same head
 
 - Behind a company's proxy a view's libraries don't load: views' browser context has a proxy of its own (`NO_PROXY`), and the hosts it lets by are asked directly.
 - Images a view may load: none from the web today, and none from the thread's folder.
-- **In the daemon's browser, a sandboxed `srcdoc` frame still has WebRTC.** (Its first requests skip `Fetch` too, but find no way out: views' browser context has a proxy that isn't there, `loft_view::NO_PROXY`.) Chrome gives it a process of its own (`IsolateSandboxedIframes`) but, with no response to hold it at, doesn't hold it for DevTools (`waitingForDebugger: false`), so its own script runs before anything can be put in it. Turning that feature off for the browser closes it (tried: every way in the live test then fails), but that is the whole browser's process model, agents' tabs included. Decided (2026-11-18) to leave it on: the agent that writes a view already reaches any website through its own tabs (ADR-0017 §4), so this channel gives it nothing it lacks, while every site's sandboxed frames would lose their process of their own. Revisit if views ever show content the agent didn't write.
+- **In the daemon's browser, a sandboxed `srcdoc` frame still has WebRTC.** (Its first requests skip `Fetch` too, but find no way out: views' browser context has a proxy that isn't there, `loft_view::NO_PROXY`.) Chrome gives it a process of its own (`IsolateSandboxedIframes`) but, with no response to hold it at, doesn't hold it for DevTools (`waitingForDebugger: false`), so its own script runs before anything can be put in it. Turning that feature off for the browser closes it (tried: every way in the live test then fails), but that is the whole browser's process model, agents' tabs included. Decided (2026-11-18) to leave it on: the agent that writes a view already reaches any website through its own tabs (ADR-0017 §4), so this channel gives it nothing it lacks, while every site's sandboxed frames would lose their process of their own. Revisit if views ever show content the agent didn't write. (Aere's artifacts have a browser of their own, in which it is off.)
 - The real page on other systems than macOS, and in the web client (an `<iframe>`).
 - A view shown in a second window of the app keeps its page in the first.
 - Letting the agent read what a view remembered, rather than hearing it in a `send`.

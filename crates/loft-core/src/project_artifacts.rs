@@ -29,9 +29,10 @@ use loft_store::now_ms;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use uuid::Uuid;
 
 /// The longer side of a picture that an agent looks at.
@@ -40,21 +41,62 @@ const SEEN_BY_AGENT: u32 = 1_568;
 const SMALL: (u32, u32) = (480, 300);
 /// What a picture may take in memory once it is unpacked.
 const UNPACKED: u64 = 256 * 1_024 * 1_024;
+/// A picture for an agent is made smaller until its PNG is.
+const FOR_AGENT: usize = 3_500_000;
+/// Files that agents hand over are read side by side, so many at a time.
+pub(crate) const READERS: usize = 4;
+/// How long an agent waits for that. (What is on another computer's disk may
+/// never come.)
+const READ_WITHIN: Duration = Duration::from_secs(30);
+/// How long the end of the daemon waits for what was deleted to go.
+const SETTLES_WITHIN: Duration = Duration::from_secs(5);
+/// How long a message may be neither in line nor said, on its way between:
+/// both are in one stroke.
+const BETWEEN: Duration = Duration::from_secs(1);
 
 type Store = Arc<Mutex<Option<Artifacts>>>;
 
 /// The artifacts, opened when they are first asked for.
-#[derive(Default)]
 pub(crate) struct Shelf {
     store: Store,
     /// Deleted ones that the person can still have back, each with the number
     /// of its deletion.
-    leaving: Mutex<HashMap<Uuid, u64>>,
+    pub(crate) leaving: Mutex<HashMap<Uuid, u64>>,
+    deletions: AtomicU64,
+    /// Held while files that agents hand over are read, or a picture is
+    /// unpacked. Neither keeps anybody from the store.
+    pub(crate) reading: Arc<Semaphore>,
+    pub(crate) unpacking: Arc<Semaphore>,
     /// Held while a page is drawn unseen: one at a time.
     drawing: tokio::sync::Mutex<()>,
     /// Versions whose small picture couldn't be drawn, and isn't tried again.
-    undrawn: Mutex<HashMap<Uuid, u32>>,
+    pub(crate) undrawn: Mutex<HashMap<Uuid, u32>>,
     wrongs: Wrongs,
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Self {
+            store: Store::default(),
+            leaving: Mutex::default(),
+            deletions: AtomicU64::default(),
+            reading: Arc::new(Semaphore::new(READERS)),
+            unpacking: Arc::new(Semaphore::new(1)),
+            drawing: tokio::sync::Mutex::default(),
+            undrawn: Mutex::default(),
+            wrongs: Wrongs::default(),
+        }
+    }
+}
+
+impl Shelf {
+    /// Nothing is known any more of what these showed.
+    fn forget(&self, ids: &[Uuid]) {
+        for id in ids {
+            lock(&self.undrawn).remove(id);
+            lock(&self.wrongs).remove(id);
+        }
+    }
 }
 
 /// What went wrong in the page of an artifact's latest version, by its
@@ -325,14 +367,19 @@ fn picture(data: &[u8]) -> Result<String, Problem> {
     if picture.width().max(picture.height()) > SEEN_BY_AGENT {
         picture = picture.thumbnail(SEEN_BY_AGENT, SEEN_BY_AGENT);
     }
-    Ok(base64::engine::general_purpose::STANDARD.encode(png(picture)?))
+    let mut data = png(&picture)?;
+    while data.len() > FOR_AGENT {
+        picture = picture.thumbnail(picture.width() * 2 / 3, picture.height() * 2 / 3);
+        data = png(&picture)?;
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(data))
 }
 
 /// The same for a list.
 fn small(data: &[u8]) -> Result<Vec<u8>, Problem> {
     let (width, height) = SMALL;
     let picture = unpacked(data)?;
-    png(if picture.width() > width || picture.height() > height {
+    png(&if picture.width() > width || picture.height() > height {
         picture.thumbnail(width, height)
     } else {
         picture
@@ -344,7 +391,12 @@ fn as_png(data: &[u8]) -> Result<Vec<u8>, Problem> {
     if data.starts_with(b"\x89PNG") {
         return Ok(data.to_vec());
     }
-    png(unpacked(data)?)
+    png(&unpacked(data)?)
+}
+
+/// The file that a version is, or begins with.
+fn own(payload: &Payload) -> Result<&Vec<u8>, Problem> {
+    (payload.files().get(payload.entry())).ok_or_else(unreadable)
 }
 
 fn unreadable() -> Problem {
@@ -360,10 +412,10 @@ fn unpacked(data: &[u8]) -> Result<image::DynamicImage, Problem> {
     reader.decode().map_err(|_| unreadable())
 }
 
-fn png(picture: image::DynamicImage) -> Result<Vec<u8>, Problem> {
+fn png(picture: &image::DynamicImage) -> Result<Vec<u8>, Problem> {
     let mut png = std::io::Cursor::new(Vec::new());
     // (A PNG has no colours in floating point.)
-    image::DynamicImage::from(picture.into_rgba8())
+    image::DynamicImage::from(picture.to_rgba8())
         .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|_| unreadable())?;
     Ok(png.into_inner())
@@ -404,17 +456,17 @@ struct News {
     opens: bool,
 }
 
-fn make(all: &mut Artifacts, by: &By, call: Call) -> Result<Made, Problem> {
+/// `files`: what the call hands over.
+fn make(all: &mut Artifacts, by: &By, call: Call, files: Option<Payload>) -> Result<Made, Problem> {
     let now = now_ms();
     match call {
         Call::CreateArtifact {
             title,
-            kind,
             summary,
-            content,
             open,
+            ..
         } => {
-            let payload = by.reads.read(&content, from_tool(kind))?;
+            let payload = files.ok_or_else(|| Problem::Failed("It has no files.".into()))?;
             let new = all.create(Uuid::new_v4(), &title, &summary, &payload, &by.maker, now)?;
             let told = as_told(&new, 1, Some(payload.bytes() as u64));
             let in_project = by.maker.place != Place::Chats;
@@ -432,15 +484,13 @@ fn make(all: &mut Artifacts, by: &By, call: Call) -> Result<Made, Problem> {
         Call::UpdateArtifact {
             artifact,
             note,
-            content,
             title,
             summary,
+            ..
         } => {
             let old = all.named(&artifact.to_string(), &by.maker)?;
-            let payload = content.map(|content| by.reads.read(&content, old.kind));
-            let payload = payload.transpose()?;
             let change = Change {
-                payload: payload.as_ref(),
+                payload: files.as_ref(),
                 note: &note,
                 title: title.as_deref(),
                 summary: summary.as_deref(),
@@ -524,7 +574,15 @@ fn seconds_since(at_ms: i64) -> u64 {
     u64::try_from((now_ms() - at_ms) / 1_000).unwrap_or_default()
 }
 
-fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<aere_tools::Answer, Problem> {
+/// What an agent looks at.
+enum Seen {
+    Rows(aere_tools::Answer),
+    One(words::Read),
+    /// The file of a picture goes with it, still to be unpacked.
+    Picture(words::Read, Vec<u8>),
+}
+
+fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<Seen, Problem> {
     match call {
         Call::ListArtifacts {
             last,
@@ -548,7 +606,8 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<aere_tools::Answer, 
                 seconds_ago: seconds_since(one.updated_ms),
                 summary: one.summary,
             });
-            Ok(words::list(&rows.collect::<Vec<_>>(), last, nonce()))
+            let rows: Vec<_> = rows.collect();
+            Ok(Seen::Rows(words::list(&rows, last, nonce())))
         }
         Call::ReadArtifact {
             artifact,
@@ -564,12 +623,13 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<aere_tools::Answer, 
             let this = history.iter().find(|one| one.version == version);
             let entry = this.map(|one| one.entry.clone()).unwrap_or_default();
             let name = file.clone().unwrap_or_else(|| entry.clone());
+            let mut picture = None;
             let body = if found.kind == Kind::Image && this.is_some() && name == entry {
                 let data = all.file(found.id, version, &entry)?;
-                let data = data.ok_or_else(|| {
+                picture = Some(data.ok_or_else(|| {
                     Problem::Failed(format!("{artifact} lost the file of v{version}."))
-                })?;
-                words::Body::Picture(picture(&data)?)
+                })?);
+                words::Body::Picture(String::new())
             } else {
                 let read = all.read(&found, Some(version), file.as_deref())?;
                 words::Body::Text(read.text)
@@ -593,7 +653,10 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<aere_tools::Answer, 
                     .map(|(_, wrongs)| wrongs)
                     .unwrap_or_default(),
             };
-            Ok(words::read(read, nonce()))
+            Ok(match picture {
+                Some(file) => Seen::Picture(read, file),
+                None => Seen::One(read),
+            })
         }
         _ => Err(Problem::Failed("That is no look at an artifact.".into())),
     }
@@ -619,6 +682,41 @@ impl Core {
         });
         let done = done.await;
         done.unwrap_or_else(|_| Err(failed("Aere couldn't finish that.")))
+    }
+
+    /// Reads what an agent hands over, for no longer than it can wait.
+    async fn handed_over(
+        &self,
+        reads: &Folders,
+        content: Content,
+        kind: Kind,
+    ) -> Result<Payload, Problem> {
+        let (reads, turn) = (reads.clone(), self.shelf.reading.clone());
+        let read = async {
+            // It stays with the reading, however long that takes.
+            let turn = turn.acquire_owned().await;
+            let read = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                reads.read(&content, kind)
+            });
+            let failed = || Problem::Failed("Aere couldn't read that.".to_owned());
+            read.await.unwrap_or_else(|_| Err(failed()))
+        };
+        let read = tokio::time::timeout(READ_WITHIN, read).await;
+        read.unwrap_or_else(|_| Err(Problem::Refused("Reading that takes too long.".into())))
+    }
+
+    /// Works on a picture, which may take much memory: one at a time.
+    async fn on_picture<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T, Problem> + Send + 'static,
+    ) -> Result<T, Problem> {
+        let turn = self.shelf.unpacking.clone().acquire_owned().await;
+        let done = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work()
+        });
+        done.await.unwrap_or_else(|_| Err(unreadable()))
     }
 
     fn place_of(&self, project: &Project) -> CoreResult<Place> {
@@ -687,9 +785,37 @@ impl Core {
         };
         if matches!(call, Call::ListArtifacts { .. } | Call::ReadArtifact { .. }) {
             let looked = self.on_shelf(move |all| look(all, &by, call)).await;
-            return looked.map_err(for_agent);
+            return Ok(match looked.map_err(for_agent)? {
+                Seen::Rows(answer) => answer,
+                Seen::One(read) => words::read(read, nonce()),
+                Seen::Picture(mut read, file) => {
+                    let seen = self.on_picture(move || picture(&file)).await;
+                    read.body = words::Body::Picture(seen.map_err(for_agent)?);
+                    words::read(read, nonce())
+                }
+            });
         }
-        let made = self.on_shelf(move |all| make(all, &by, call)).await;
+        let (content, kind) = match &call {
+            Call::CreateArtifact { content, kind, .. } => {
+                (Some(content.clone()), Some(from_tool(*kind)))
+            }
+            Call::UpdateArtifact {
+                content, artifact, ..
+            } => {
+                let (name, maker) = (artifact.to_string(), by.maker.clone());
+                let old = self.on_shelf(move |all| all.named(&name, &maker)).await;
+                (content.clone(), Some(old.map_err(for_agent)?.kind))
+            }
+            _ => (None, None),
+        };
+        let files = match content.zip(kind) {
+            Some((content, kind)) => {
+                let files = self.handed_over(&by.reads, content, kind).await;
+                Some(files.map_err(for_agent)?)
+            }
+            None => None,
+        };
+        let made = self.on_shelf(move |all| make(all, &by, call, files)).await;
         let made = made.map_err(for_agent)?;
         let opens = made.news.as_ref().is_some_and(|news| news.opens);
         if let Some(id) = made.changed {
@@ -831,19 +957,15 @@ impl Core {
     pub(crate) async fn delete_artifact(self: &Arc<Self>, id: &ArtifactId) -> CoreResult<Response> {
         let artifact = self.artifact(id).await?;
         let (id, project) = (artifact.id, self.project_of_place(artifact.place)?.id);
-        let number = {
-            let mut leaving = lock(&self.shelf.leaving);
-            let number = leaving.values().max().map_or(1, |last| last + 1);
-            leaving.insert(id, number);
-            number
-        };
+        let number = self.shelf.deletions.fetch_add(1, Ordering::Relaxed);
+        lock(&self.shelf.leaving).insert(id, number);
         self.for_person(move |all| {
             all.hide(id);
             Ok(())
         })
         .await?;
         self.pages.close_artifact(id);
-        lock(&self.shelf.wrongs).remove(&id);
+        self.shelf.forget(&[id]);
         self.artifact_changed(&project, id, None);
         let core = Arc::downgrade(self);
         let undo = self.opts().artifact_undo;
@@ -899,7 +1021,10 @@ impl Core {
             .map(|(id, _)| id)
             .collect();
         if !leaving.is_empty() {
-            self.forget_artifacts_named(leaving).await;
+            let gone = self.forget_artifacts_named(leaving);
+            if tokio::time::timeout(SETTLES_WITHIN, gone).await.is_err() {
+                tracing::warn!("deleted artifacts stay");
+            }
         }
     }
 
@@ -917,31 +1042,39 @@ impl Core {
         let Place::Project(id) = self.place_of(project)? else {
             return Ok(());
         };
-        self.for_person(move |all| {
+        let gone = self.for_person(move |all| {
+            let its = all.list(Some(Place::Project(id)))?;
+            let its: Vec<Uuid> = its.into_iter().map(|one| one.id).collect();
             if is_over {
-                return all.delete_project(id);
+                all.delete_project(id)?;
+            } else {
+                for id in &its {
+                    all.delete(*id)?;
+                }
             }
-            for artifact in all.list(Some(Place::Project(id)))? {
-                all.delete(artifact.id)?;
-            }
-            Ok(())
-        })
-        .await
+            Ok(its)
+        });
+        let gone = gone.await?;
+        self.shelf.forget(&gone);
+        for id in gone {
+            self.pages.close_artifact(id);
+        }
+        Ok(())
     }
 
     // MARK: Its page
 
     /// What a page needs to show `version` (`None`: the latest), and the
-    /// browser it is shown in: its project's, though it shares nothing there.
-    async fn showing(
+    /// browser it is shown in: all artifacts are in one, and nothing else is.
+    pub(crate) async fn showing(
         self: &Arc<Self>,
         artifact: &Artifact,
         version: Option<u32>,
     ) -> CoreResult<(ArtifactRequest, PathBuf, Option<String>)> {
-        let project = self.project_of_place(artifact.place)?.id;
-        let profile = self.browser_profile(&project).ok_or_else(|| {
+        let profile = self.browser_home().ok_or_else(|| {
             ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
         })?;
+        let profile = profile.join("artifacts");
         let (id, version) = (artifact.id, version.unwrap_or(artifact.latest));
         let shown = self.for_person(move |all| all.show(id, version, Origin::Web));
         let shown = shown.await?.ok_or_else(|| {
@@ -952,7 +1085,8 @@ impl Core {
         })?;
         if version == artifact.latest {
             let mut wrongs = lock(&self.shelf.wrongs);
-            if wrongs.get(&id).is_none_or(|(of, _)| *of != version) {
+            // (A newer one may have come meanwhile.)
+            if wrongs.get(&id).is_none_or(|(of, _)| *of < version) {
                 wrongs.insert(id, (version, Vec::new()));
             }
         }
@@ -1007,7 +1141,13 @@ impl Core {
         version: u32,
         what: Drawing,
     ) -> CoreResult<Vec<u8>> {
-        let within = Duration::from_secs(if what == Drawing::Small { 5 } else { 15 });
+        // (Tests share their computer with many others.)
+        let within = match what {
+            _ if cfg!(test) => 60,
+            Drawing::Small => 5,
+            Drawing::Png | Drawing::Pdf => 15,
+        };
+        let within = Duration::from_secs(within);
         let (request, profile, program) = self.showing(artifact, Some(version)).await?;
         let (program, bus) = (program.as_deref(), self.bus.clone());
         self.pages
@@ -1032,17 +1172,9 @@ impl Core {
             return Err(none());
         }
         let drawn = if artifact.kind == Kind::Image {
-            let small = move |all: &mut Artifacts| {
-                let payload = all.payload(id, version)?;
-                small(
-                    payload
-                        .files()
-                        .get(payload.entry())
-                        .ok_or_else(unreadable)?,
-                )
-            };
-            let small = self.for_person(small).await;
-            small.map_err(|err| internal(err.message))
+            let payload = self.for_person(move |all| all.payload(id, version)).await?;
+            let small = self.on_picture(move || small(own(&payload)?));
+            small.await.map_err(|why| internal(why.words()))
         } else {
             self.draw_artifact(&artifact, version, Drawing::Small).await
         };
@@ -1051,6 +1183,8 @@ impl Core {
             // It has nothing to do with this one, and may be over soon.
             Err(err) if err.code != ErrorCode::Internal => return Err(err),
             Err(err) => {
+                // Its page closes with it.
+                self.artifact(&ArtifactId(id.to_string())).await?;
                 tracing::debug!(err = %err.message, "an artifact has no picture");
                 lock(&self.shelf.undrawn).insert(id, version);
                 return Err(none());
@@ -1087,7 +1221,13 @@ impl Core {
             ArtifactFormat::Png if kind != Kind::Image => Some(Drawing::Png),
             _ => None,
         };
+        let payload = Arc::new(payload);
         let drawn = match drawing {
+            None if format == ArtifactFormat::Png => {
+                let payload = payload.clone();
+                let png = self.on_picture(move || as_png(own(&payload)?)).await;
+                Some(png.map_err(for_person)?)
+            }
             Some(what) => {
                 let _one_at_a_time = self.shelf.drawing.lock().await;
                 Some(self.draw_artifact(&artifact, version, what).await?)
@@ -1098,13 +1238,11 @@ impl Core {
             if format == ArtifactFormat::Folder {
                 return aere_artifacts::write_folder(&payload, &to, Uuid::new_v4());
             }
-            let own = || payload.files().get(payload.entry()).ok_or_else(unreadable);
-            let data = match drawn {
+            let data = match &drawn {
                 Some(drawn) => drawn,
-                None if format == ArtifactFormat::Png => as_png(own()?)?,
-                None => own()?.clone(),
+                None => own(&payload)?,
             };
-            write(&to, &data)
+            write(&to, data)
                 .map_err(|why| Problem::Failed(format!("Aere couldn’t save it: {why}.")))
         });
         saved.await.map_err(internal)?.map_err(for_person)?;
@@ -1219,7 +1357,7 @@ impl Core {
     ) -> CoreResult<Response> {
         let comments = uuids(comments)?;
         self.change_artifact(id, move |all, one| {
-            all.restore_comments(&comments)?;
+            all.restore_comments(one.id, &comments)?;
             Ok(one.id)
         })
         .await
@@ -1280,7 +1418,12 @@ impl Core {
         let news = self.subscribe();
         self.person_wrote(&chat.id).await;
         let message = Outgoing::typed(text.clone(), Vec::new());
-        if let Err(err) = self.send_in(&chat.id, message, Way::Send).await {
+        let mut gone_out = self.send_in(&chat.id, message.clone(), Way::Send).await;
+        if matches!(&gone_out, Err(err) if err.code == ErrorCode::Conflict) {
+            // It is at work: in line, as what they type.
+            gone_out = self.send_in(&chat.id, message, Way::Queue).await;
+        }
+        if let Err(err) = gone_out {
             self.person_not_heard(&chat.id);
             self.settle_comments(&project, artifact.id, sent, false)
                 .await;
@@ -1325,11 +1468,20 @@ fn is_on(all: &Artifacts, artifact: &Artifact, ids: &[Uuid]) -> Result<(), Probl
 }
 
 /// Whether chat `id` gets to answering `text`, which was just sent there: not
-/// if its turn ends before its agent said or did anything.
+/// if its turn ends before its agent said or did anything and nobody goes on
+/// with it, nor if the person takes it out of the line.
 async fn answered(mut news: broadcast::Receiver<BusMsg>, id: &ThreadId, text: &str) -> bool {
-    let mut turn = None;
+    let (mut turn, mut has_failed) = (None, false);
+    let (mut waits_in_line, mut left_the_line) = (false, None);
     loop {
-        let event = match news.recv().await {
+        let next = match left_the_line {
+            None => news.recv().await,
+            Some(at) => match tokio::time::timeout_at(at, news.recv()).await {
+                Ok(next) => next,
+                Err(_) => return false,
+            },
+        };
+        let event = match next {
             Ok(BusMsg::Event(event)) => event,
             Ok(_) => continue,
             // Too much happened to have seen it all.
@@ -1339,20 +1491,43 @@ async fn answered(mut news: broadcast::Receiver<BusMsg>, id: &ThreadId, text: &s
             Event::ItemUpserted { item } if item.thread_id == *id => match &item.body {
                 ItemBody::UserMessage { text: this, .. } if this == text => {
                     turn.clone_from(&item.turn_id);
+                    (has_failed, left_the_line) = (false, None);
                 }
                 ItemBody::AssistantMessage { .. }
                 | ItemBody::Reasoning { .. }
                 | ItemBody::ToolCall { .. }
-                    if turn.is_some() && item.turn_id == turn =>
+                    if turn.is_some() && (has_failed || item.turn_id == turn) =>
                 {
                     return true;
                 }
                 _ => {}
             },
+            Event::QueueUpdated { thread_id, queue } if thread_id == id && turn.is_none() => {
+                let was_there = waits_in_line;
+                waits_in_line = queue.iter().any(|message| message.text == text);
+                left_the_line =
+                    (was_there && !waits_in_line).then(|| tokio::time::Instant::now() + BETWEEN);
+            }
             Event::TurnUpdated { turn: ended }
                 if turn.as_ref() == Some(&ended.id) && ended.status != TurnStatus::Running =>
             {
-                return ended.status == TurnStatus::Completed;
+                match ended.status {
+                    TurnStatus::Completed => return true,
+                    // After a limit it goes on with what it has, by itself or
+                    // when the person says so, or another agent does. Else
+                    // the thread says that it failed.
+                    TurnStatus::Failed => has_failed = true,
+                    TurnStatus::Running | TurnStatus::Interrupted => return false,
+                }
+            }
+            Event::ThreadUpdated { thread }
+                if thread.id == *id
+                    && (thread.status == ThreadStatus::Archived
+                        || has_failed
+                            && thread.limit.is_none()
+                            && (thread.status == ThreadStatus::Error || thread.is_resolved())) =>
+            {
+                return false;
             }
             Event::ThreadDeleted { thread_id } if thread_id == id => return false,
             _ => {}

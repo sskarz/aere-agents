@@ -322,6 +322,10 @@
     if (href && isChosen) setTimeout(() => { if (!e.defaultPrevented) tell(JSON.stringify({ clicked: href.slice(0, 8192) })); });
   };
   addEventListener('click', click, true);
+  // An address of another program's, as `mailto:`, would open that program without a word. (No request shows where it goes.)
+  navigation.addEventListener('navigate', (e) => {
+    if (!/^(?:https?|about|blob|javascript):/i.test(e.destination.url)) e.preventDefault();
+  }, true);
 
   globalThis.aereEyes = { at, between, places };
 })();

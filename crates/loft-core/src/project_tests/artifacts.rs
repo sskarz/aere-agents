@@ -280,16 +280,28 @@ async fn files_come_from_its_own_folders_only() {
 #[tokio::test]
 async fn aeres_own_folder_is_closed_in_every_project() {
     let mut machine = Machine::new(rest, rest);
-    let home = machine.path("work/.aere");
+    let home = machine.path("work/aere");
     let paths = loft_config::Paths::new(home);
     std::fs::create_dir_all(paths.private_dir()).unwrap();
     std::fs::write(paths.private_dir().join("app.html"), "key").unwrap();
     machine.paths = Some(paths.clone());
     let lead = Lead::on(machine).await;
-    for path in [".aere/private/app.html", ".aere/private", "."] {
+    for path in ["aere/private/app.html", "aere/private"] {
         let make = json!({ "title": "Keys", "kind": "page", "path": path });
         lead.mate().refused("create_artifact", make).await;
     }
+    // All around it is the project's, and is taken without it.
+    std::fs::write(lead.machine.path("work/index.html"), "mine").unwrap();
+    std::fs::write(lead.machine.path("work/aere/more.css"), "p{}").unwrap();
+    let make = json!({ "title": "All", "kind": "page", "path": "." });
+    lead.mate().does("create_artifact", make).await;
+    let read = json!({ "artifact": "a1" });
+    let read = lead.mate().does("read_artifact", read).await;
+    assert!(read.contains("more.css"), "{read}");
+    assert!(
+        !read.contains("private") && !read.contains("app."),
+        "{read}"
+    );
 }
 
 /// A link that took the place of a chat's folder leads nowhere.
@@ -529,13 +541,163 @@ async fn comments_that_do_not_arrive_are_unsent_again() {
     tokio::time::timeout(HUNG, is_back).await.unwrap();
     lead.rests(&lead.chat).await;
 
+    // While it is at work they wait in line, as what the person types does.
     lead.person_writes("Work for ever.").await;
     let two = remark(core, &on, "And how.").await;
-    let refused = core.handle(send(&on, &[two])).await.unwrap_err();
-    assert_eq!(refused.code, ErrorCode::Conflict);
-    let there = read(core, &on.id).await.2;
-    let two = there.iter().find(|c| c.body == "And how.").unwrap();
-    assert_eq!(two.sent, None);
+    let there = whole(core, send(&on, &[two])).await.2;
+    let sent = |there: &[ArtifactComment]| {
+        let two = there.iter().find(|c| c.body == "And how.").unwrap();
+        two.sent.as_ref().map(|sent| sent.is_on_its_way)
+    };
+    assert_eq!(sent(&there), Some(true));
+    // Not any more once the person takes them out.
+    let queue = core.with_store(|s| s.queue(&lead.chat)).unwrap();
+    let [waiting] = &queue[..] else {
+        panic!("{queue:?}");
+    };
+    assert!(waiting.text.contains("And how."));
+    let out = Request::Dequeue {
+        thread_id: lead.chat.clone(),
+        id: waiting.id,
+    };
+    core.handle(out).await.unwrap();
+    let is_back = async {
+        while sent(&read(core, &on.id).await.2).is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, is_back).await.unwrap();
+}
+
+/// Its agent goes on with them once its plan has room again.
+#[tokio::test]
+async fn comments_that_a_limit_stops_do_not_come_back() {
+    let stops: Script = |me, message| {
+        Box::pin(async move {
+            if message.contains("Comments") {
+                let resets_at_ms = Some(loft_store::now_ms() + 3_600_000);
+                let limit = loft_harness::LimitHit { resets_at_ms };
+                me.events.send(HarnessEvent::LimitReached(limit));
+                me.events.send(HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    usage: None,
+                    error: Some("limit".to_owned()),
+                });
+                return ENDED.to_owned();
+            }
+            "Done.".to_owned()
+        })
+    };
+    let lead = Lead::with(stops, rest).await;
+    let core = lead.core();
+    lead.mate().does("create_artifact", doc("Prices")).await;
+    let on = all(core, &lead.project).await.remove(0);
+    let one = remark(core, &on, "Say why.").await;
+    core.handle(send(&on, &[one])).await.unwrap();
+    until("it stopped", || {
+        core.load_thread(&lead.chat).unwrap().status == ThreadStatus::Error
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let is_on_its_way = async || {
+        let there = read(core, &on.id).await.2;
+        there[0].sent.as_ref().unwrap().is_on_its_way
+    };
+    assert!(is_on_its_way().await);
+    let resume = Request::ResumeAtReset {
+        thread_id: lead.chat.clone(),
+        on: true,
+    };
+    core.handle(resume).await.unwrap();
+    core.resume_due(loft_store::now_ms() + 3_700_000);
+    let arrived = async {
+        while is_on_its_way().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, arrived).await.unwrap();
+}
+
+/// A deletion's Undo isn't cut short by the time of the one before.
+#[tokio::test]
+async fn each_deletion_has_its_own_undo() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    for title in ["One", "Two"] {
+        lead.mate().does("create_artifact", doc(title)).await;
+    }
+    let ids = all(core, &lead.project).await;
+    let mut seen = Vec::new();
+    for at in [0, 0, 1, 0] {
+        let artifact_id = ids[at].id.clone();
+        let id = crate::project_artifacts::uuid(artifact_id.as_str()).unwrap();
+        let undo = Request::RestoreArtifact {
+            artifact_id: artifact_id.clone(),
+        };
+        core.handle(Request::DeleteArtifact { artifact_id })
+            .await
+            .unwrap();
+        let number = crate::lock(&core.shelf.leaving)[&id];
+        assert!(!seen.contains(&number), "{number} after {seen:?}");
+        seen.push(number);
+        core.handle(undo).await.unwrap();
+    }
+}
+
+/// Files that take for ever to read, or a picture that is being unpacked,
+/// keep nobody from the rest.
+#[tokio::test]
+async fn a_slow_file_holds_up_nobody() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    let picture = lead.machine.path("work/photo.png");
+    image::RgbImage::new(30, 30).save(&picture).unwrap();
+    let photo = json!({ "title": "Photo", "kind": "image", "path": "photo.png" });
+    mate.does("create_artifact", photo).await;
+    let shelf = &core.shelf;
+    let readers = crate::project_artifacts::READERS as u32;
+    let reads = shelf.reading.acquire_many(readers).await.unwrap();
+    let unpacks = shelf.unpacking.acquire().await.unwrap();
+    let mut made = std::pin::pin!(mate.does("create_artifact", doc("Prices")));
+    let look = json!({ "artifact": "a1" });
+    let mut seen = std::pin::pin!(mate.does("read_artifact", look));
+    let others = async {
+        for _ in 0..3 {
+            assert_eq!(all(core, &lead.project).await.len(), 1);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = &mut made => panic!("it was read"),
+        _ = &mut seen => panic!("it was unpacked"),
+        () = others => {}
+    }
+    drop((reads, unpacks));
+    made.await;
+    seen.await;
+    assert_eq!(all(core, &lead.project).await.len(), 2);
+}
+
+/// A project goes also when its artifacts can't be read.
+#[tokio::test]
+async fn a_damaged_store_keeps_no_project() {
+    let machine = Machine::new(rest, rest);
+    let file = machine.path("private/artifacts.db");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        "no database at all, but a text of some length".repeat(100),
+    )
+    .unwrap();
+    let lead = Lead::on(machine).await;
+    let said = lead.mate().refused("list_artifacts", json!({})).await;
+    assert!(!said.is_empty());
+    let project_id = lead.project.clone();
+    let remove = Request::RemoveProject { project_id };
+    lead.core().handle(remove).await.unwrap();
+    assert!(lead.core().project(&lead.project).is_err());
 }
 
 impl Lead {
@@ -577,13 +739,17 @@ async fn it_is_saved_where_the_person_says() {
     let to = tempfile::tempdir().unwrap();
     let to = |name: &str| to.path().join(name);
 
-    // Over what is there, as the person was asked.
+    // Over what is there, as the person was asked, and over that alone.
     std::fs::write(to("x.md"), "a longer text that was there before").unwrap();
+    std::fs::hard_link(to("x.md"), to("y.md")).unwrap();
     assert!(
         lead.saved(of("Prices"), ArtifactFormat::Markdown, &to("x.md"))
             .await
     );
     assert_eq!(std::fs::read_to_string(to("x.md")).unwrap(), PRICES);
+    let other = std::fs::read_to_string(to("y.md")).unwrap();
+    assert_eq!(other, "a longer text that was there before");
+    std::fs::remove_file(to("y.md")).unwrap();
     assert!(
         lead.saved(of("Photo"), ArtifactFormat::Image, &to("p.jpg"))
             .await
@@ -671,14 +837,80 @@ async fn a_picture_has_a_small_one_for_lists() {
         };
         let small = image::load_from_memory(&png.0).unwrap();
         assert_eq!((small.width(), small.height()), (450, 300));
+        let id = found
+            .iter()
+            .find(|one| one.title == "photo")
+            .unwrap()
+            .id
+            .clone();
+        let id = crate::project_artifacts::uuid(id.as_str()).unwrap();
+        let kept = lead.core().on_shelf(move |all| all.picture(id)).await;
+        assert_eq!(kept.unwrap(), Some(png.0));
     }
     assert_eq!(
         picture("broken").await.unwrap_err().code,
         ErrorCode::NotFound
     );
+    // Neither is tried again and again, nor held against it once it is back.
+    let undrawn = || crate::lock(&lead.core().shelf.undrawn).len();
+    assert_eq!(undrawn(), 1);
+    let broken = found.iter().find(|one| one.title == "broken").unwrap();
+    let artifact_id = broken.id.clone();
+    lead.asks(Request::DeleteArtifact { artifact_id })
+        .await
+        .unwrap();
+    assert_eq!(undrawn(), 0);
     // There is no browser in these tests, and there may be one later.
     let none = picture("Prices").await.unwrap_err();
     assert_eq!(none.code, ErrorCode::Unsupported);
+    assert_eq!(undrawn(), 0);
+}
+
+/// An agent hears what goes wrong in the latest version, whichever the person
+/// looks at.
+#[tokio::test]
+async fn mistakes_belong_to_a_version() {
+    let home = tempfile::tempdir().unwrap();
+    let mut machine = Machine::new(rest, rest);
+    machine.paths = Some(loft_config::Paths::new(home.path().to_owned()));
+    let lead = Lead::on(machine).await;
+    let mate = lead.mate();
+    mate.does("create_artifact", doc("Prices")).await;
+    let id = all(lead.core(), &lead.project).await.remove(0).id;
+    let page = async |version| {
+        let artifact = lead.core().artifact(&id).await.unwrap();
+        let shown = lead.core().showing(&artifact, version).await;
+        shown.unwrap().0.host
+    };
+    let read = async |version: Option<u32>| {
+        let mut read = json!({ "artifact": "a1" });
+        if let Some(version) = version {
+            read["version"] = json!(version);
+        }
+        mate.does("read_artifact", read).await
+    };
+    let first = page(None).await;
+    for _ in 0..2 {
+        first.went_wrong("first mistake".to_owned());
+    }
+    assert_eq!(read(None).await.matches("first mistake").count(), 1);
+    let change = json!({ "artifact": "a1", "note": "New", "content": "New." });
+    mate.does("update_artifact", change).await;
+    assert!(!read(None).await.contains("mistake"));
+    let second = page(None).await;
+    // The one before is still open somewhere, or is opened again.
+    first.went_wrong("late mistake".to_owned());
+    let old = page(Some(1)).await;
+    old.went_wrong("old mistake".to_owned());
+    second.went_wrong("second mistake".to_owned());
+    let said = read(None).await;
+    assert!(said.contains("second mistake"), "{said}");
+    assert!(!said.contains("late") && !said.contains("old"), "{said}");
+    assert!(!read(Some(1)).await.contains("mistake"));
+    for nth in 0..40 {
+        second.went_wrong(format!("mistake {nth}"));
+    }
+    assert!(!read(None).await.contains("mistake 30"));
 }
 
 /// Needs Chrome: `cargo test -p loft-core --lib live_an_artifact_opens --
@@ -717,6 +949,20 @@ async fn live_an_artifact_opens_and_its_agent_hears_what_went_wrong() {
         allow_browser: false,
     };
     (lead.core().check_remote_topic(&watched, &from_afar)).unwrap();
+    let reload = Request::PageNavigate {
+        id: page.id.clone(),
+        nav: loft_protocol::PageNav::Reload,
+    };
+    let close = Request::PageClose {
+        id: page.id.clone(),
+    };
+    let capture = Request::PageCapture {
+        id: page.id.clone(),
+    };
+    for (asked, may) in [(&reload, true), (&close, true), (&capture, false)] {
+        let checked = lead.core().check_remote(asked, &from_afar);
+        assert_eq!(checked.is_ok(), may, "{asked:?}");
+    }
     let read = async || {
         mate.does("read_artifact", json!({ "artifact": "a1" }))
             .await

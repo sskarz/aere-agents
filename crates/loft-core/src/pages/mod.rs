@@ -52,6 +52,7 @@ use crate::BusMsg;
 use crate::browser_app::{Stop, Unfit};
 use base64::Engine as _;
 use cdp::{Cdp, Event};
+use chrome::For;
 use loft_protocol::{
     ErrorBody, ErrorCode, PageAgent, PageButton, PageFrame, PageId, PageInfo, PageInput, PageMouse,
     PageNav, ThreadId,
@@ -544,7 +545,7 @@ pub async fn try_browser(program: &Path, profile: &Path, stop: &Stop) -> Result<
         () = stop.told() => return Err(unfit("stopped".into())),
     }
     chrome::prepare(profile).map_err(|e| unfit(e.to_string()))?;
-    let args = chrome::args(profile, false, &[]);
+    let args = chrome::args(profile, false, &[], For::Tabs);
     #[cfg(target_os = "linux")]
     let (complains_to, complaints) = Complaints::new().map_err(|e| unfit(e.to_string()))?;
     #[cfg(not(target_os = "linux"))]
@@ -696,6 +697,16 @@ impl Pages {
         profile: &Path,
         bus: broadcast::Sender<BusMsg>,
     ) -> Result<Arc<Browser>, ErrorBody> {
+        self.browser_for(For::Tabs, executable, profile, bus).await
+    }
+
+    async fn browser_for(
+        &self,
+        is_for: For,
+        executable: Option<&str>,
+        profile: &Path,
+        bus: broadcast::Sender<BusMsg>,
+    ) -> Result<Arc<Browser>, ErrorBody> {
         let known = lock(&self.browsers).get(profile).cloned();
         if let Some(browser) = known {
             if !browser.dead.load(Ordering::Relaxed) {
@@ -710,7 +721,8 @@ impl Pages {
         idle.retain(|browser| lock(&browser.pages).is_empty());
         end_all(idle, "The browser was idle.").await;
         let kept_from = self.kept_from();
-        let browser = self.start(executable, profile, &kept_from, bus).await?;
+        let start = self.start(is_for, executable, profile, &kept_from, bus);
+        let browser = start.await?;
         // Known before it is ready: whoever asked may stop waiting, and then
         // it is ended, and the next one waits for that.
         let unready = Unready(Some(browser.clone()));
@@ -726,6 +738,7 @@ impl Pages {
     /// Start the browser the person named, or the first that runs.
     async fn start(
         &self,
+        is_for: For,
         configured: Option<&str>,
         profile: &Path,
         kept_from: &[String],
@@ -736,7 +749,7 @@ impl Pages {
         let is_copy = |program: &Path| copies.is_some_and(|copies| copies.holds(program));
         let mut failed: Vec<(&PathBuf, String)> = Vec::new();
         for program in &choice.programs {
-            let start = || Browser::start(program, profile, kept_from, bus.clone());
+            let start = || Browser::start(is_for, program, profile, kept_from, bus.clone());
             let began = Instant::now();
             let mut started = start().await;
             if matches!(started, Err(NotStarted::Program(_)))
@@ -1060,22 +1073,10 @@ impl Pages {
     /// The text selected in the page.
     pub async fn selection(&self, id: &PageId) -> Result<String, ErrorBody> {
         let (browser, page) = self.page(id)?;
-        let result = browser
-            .cdp
-            .send(
-                "Runtime.evaluate",
-                json!({
-                    "expression": SELECTION_SCRIPT,
-                    "returnByValue": true,
-                }),
-                Some(&page.session),
-            )
-            .await
-            .map_err(internal)?;
-        Ok(result["result"]["value"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned())
+        let selected = browser.ask_page(&page, SELECTION_SCRIPT.to_owned());
+        let selected = selected.await.map_err(internal)?;
+        let selected = selected.as_str().unwrap_or_default();
+        Ok(selected[..selected.floor_char_boundary(MOST_SELECTED)].to_owned())
     }
 
     pub async fn close(&self, id: &PageId) -> Result<(), ErrorBody> {
@@ -1220,6 +1221,8 @@ impl Which {
 }
 
 /// The selection of the page or of the text field that has it.
+/// Bytes of a selection that are copied.
+const MOST_SELECTED: usize = 4_000_000;
 const SELECTION_SCRIPT: &str = r#"(() => {
   const el = document.activeElement;
   if (el && typeof el.selectionStart === "number" && el.selectionEnd > el.selectionStart
@@ -1230,6 +1233,18 @@ const SELECTION_SCRIPT: &str = r#"(() => {
 })()"#;
 
 impl Browser {
+    /// What `script` finds on the page. An artifact is asked in Aere's own
+    /// world: what the page made of its own isn't there.
+    async fn ask_page(self: &Arc<Self>, page: &Arc<Page>, script: String) -> Result<Value, String> {
+        if page.artifact.is_some() {
+            let said = self.ask_eyes(page, script).await;
+            return said.ok_or_else(|| "the page doesn't answer".to_owned());
+        }
+        let ask = json!({ "expression": script, "returnByValue": true });
+        let reply = self.ask(page, "Runtime.evaluate", ask).await?;
+        Ok(reply["result"]["value"].clone())
+    }
+
     /// Someone (a viewer, or a recording) started (`true`) or stopped
     /// watching the page. Pictures are only made while someone does.
     async fn watching(self: &Arc<Self>, page: &Arc<Page>, joined: bool) {
@@ -1264,6 +1279,7 @@ impl Browser {
     }
 
     async fn start(
+        is_for: For,
         exe: &Path,
         profile: &Path,
         kept_from: &[String],
@@ -1278,7 +1294,7 @@ impl Browser {
             let _ = std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700));
         }
         chrome::prepare(profile).map_err(NotStarted::Profile)?;
-        let (cdp, events, sound) = Self::launch(exe, profile, kept_from)
+        let (cdp, events, sound) = Self::launch(is_for, exe, profile, kept_from)
             .await
             .map_err(NotStarted::Program)?;
         let browser = Arc::new(Self {
@@ -1373,6 +1389,7 @@ impl Browser {
     /// Run the browser with its sound extension; one that won't load it
     /// runs again, muted.
     async fn launch(
+        is_for: For,
         exe: &Path,
         profile: &Path,
         kept_from: &[String],
@@ -1384,7 +1401,7 @@ impl Browser {
         ),
         String,
     > {
-        let args = |sound| chrome::args(profile, sound, kept_from);
+        let args = |sound| chrome::args(profile, sound, kept_from, is_for);
         let (cdp, events) = Cdp::launch(exe, &args(true))?;
         if let Err(reason) = answers(&cdp).await {
             // The next one may use this profile.

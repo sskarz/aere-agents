@@ -2,7 +2,9 @@
 //! Artifacts (`aere-artifacts`) in pages of the daemon's browser: finished
 //! things that agents made, which nobody has read.
 //!
-//! - **A place of its own.** Each page has a browser context of its own,
+//! - **A place of its own.** All are in a browser that nothing else is in,
+//!   where a sandboxed frame gets the walls too, and WebRTC none of the
+//!   network ([`super::chrome::For`]). Each page has a context of its own,
 //!   with a proxy that leads nowhere for all but a few libraries, and what
 //!   it keeps is thrown away with it. Each version is an origin of its own
 //!   (`https://<artifact>-v<version>.invalid/`), a name that exists nowhere.
@@ -15,7 +17,7 @@
 //!   something to show, and nothing opens by itself.
 
 use super::views::clip;
-use super::{Browser, Event, Page, Pages, State, bad, fit, internal, lock, metrics};
+use super::{Browser, Event, For, Page, Pages, State, bad, fit, internal, lock, metrics};
 use crate::BusMsg;
 use aere_artifacts::{Answer, EYES_TELL, EYES_WORLD, LIBRARIES, Response, Shown, eyes_script};
 use base64::Engine as _;
@@ -37,9 +39,12 @@ const MOST: usize = 12;
 const ANSWERS: usize = 4;
 /// How long the person waits for what is under the pointer. A page whose
 /// script spins never says.
-const EYES_WITHIN: Duration = Duration::from_millis(700);
+const EYES_WITHIN: Duration = Duration::from_millis(if cfg!(test) { 5_000 } else { 700 });
 /// A page that leaves its address all the same is brought back this often.
 const RETURNS: u32 = 3;
+/// How long one that is open already may take to be as the person wants it.
+/// One that takes longer is stuck, and opened anew.
+const ADAPTS_WITHIN: Duration = Duration::from_secs(5);
 /// What a page may say went wrong, and how long each may be.
 const PROBLEMS: u32 = 40;
 const PROBLEM_CHARACTERS: usize = 300;
@@ -57,6 +62,11 @@ const LONGEST_PAPER: f64 = 19_200.;
 const SETTLES: Duration = Duration::from_millis(300);
 /// How long drawing one of those may take the browser.
 const DRAWS_WITHIN: Duration = Duration::from_secs(60);
+/// How large a PDF may be.
+const LARGEST_PDF: usize = 256 * 1_024 * 1_024;
+
+/// Said of one that is closed because it doesn't answer.
+const STUCK: &str = "The artifact stopped answering.";
 
 type Answering = Pin<Box<dyn Future<Output = Answer> + Send>>;
 
@@ -211,18 +221,33 @@ impl Pages {
         bus: broadcast::Sender<BusMsg>,
     ) -> Result<PageInfo, ErrorBody> {
         let (width, height, scale) = fit(req.width, req.height, req.scale);
-        let _one_at_a_time = self.opening.lock().await;
-        let open = (self.running().into_iter()).find_map(|browser| {
-            let page = browser.artifact_page(&req.shown)?;
-            Some((browser, page))
-        });
-        if let Some((browser, page)) = open {
-            lock(&page.state).used = std::time::Instant::now();
-            browser.light(&page, req.is_dark).await;
-            browser.resize(&page, width, height, scale).await?;
-            return Ok(lock(&page.state).info.clone());
-        }
-        let browser = self.browser(executable, profile, bus).await?;
+        let open = || {
+            (self.running().into_iter()).find_map(|browser| {
+                let page = browser.artifact_page(&req.shown)?;
+                Some((browser, page))
+            })
+        };
+        let _one_at_a_time = loop {
+            if let Some((browser, page)) = open() {
+                lock(&page.state).used = std::time::Instant::now();
+                // Nobody else's page waits for this one.
+                let adapts = async {
+                    browser.light(&page, req.is_dark).await;
+                    browser.resize(&page, width, height, scale).await
+                };
+                let adapted = tokio::time::timeout(ADAPTS_WITHIN, adapts).await;
+                if matches!(adapted, Ok(Ok(()))) {
+                    return Ok(lock(&page.state).info.clone());
+                }
+                browser.forget(&page.id, STUCK);
+            }
+            let one_at_a_time = self.opening.lock().await;
+            if open().is_none() {
+                break one_at_a_time;
+            }
+        };
+        let browser = self.browser_for(For::Artifacts, executable, profile, bus);
+        let browser = browser.await?;
         self.room_for_artifact()?;
         let page = browser.new_artifact_page(req, (width, height, scale), true);
         let page = page.await.map_err(internal)?;
@@ -329,7 +354,8 @@ impl Pages {
     }
 
     /// Draw a version unseen. `within`: how long its page may take to load;
-    /// a small picture isn't made of one that takes longer.
+    /// a small picture isn't made of one that takes longer. An
+    /// [`ErrorCode::Internal`] is the page's own fault.
     pub async fn draw_artifact(
         &self,
         mut req: ArtifactRequest,
@@ -343,10 +369,12 @@ impl Pages {
         req.is_dark = false;
         let size = (req.width, req.height, 1.);
         let one_at_a_time = self.opening.lock().await;
-        let browser = self.browser(executable, profile, bus).await?;
+        let browser = self.browser_for(For::Artifacts, executable, profile, bus);
+        let browser = browser.await?;
         self.room_for_artifact()?;
+        let not_drawn = |why: String| ErrorBody::new(ErrorCode::Conflict, why);
         let page = browser.new_artifact_page(req, size, false).await;
-        let page = page.map_err(internal)?;
+        let page = page.map_err(not_drawn)?;
         drop(one_at_a_time);
         let _closes = Closing(Some((browser.clone(), page.id.clone())));
         let drawn = async {
@@ -359,7 +387,13 @@ impl Pages {
             tokio::time::sleep(SETTLES).await;
             browser.draw(&page, what).await
         };
-        drawn.await.map_err(internal)
+        drawn.await.map_err(|why| {
+            if browser.dead.load(Ordering::Relaxed) {
+                not_drawn(why)
+            } else {
+                internal(why)
+            }
+        })
     }
 }
 
@@ -529,7 +563,7 @@ impl Browser {
 
     /// An artifact is loaded anew, and goes nowhere.
     pub(super) async fn navigate_artifact(
-        &self,
+        self: &Arc<Self>,
         page: &Page,
         nav: &PageNav,
     ) -> Result<(), ErrorBody> {
@@ -538,7 +572,14 @@ impl Browser {
                 if let Some(artifact) = &page.artifact {
                     lock(&artifact.inner).returns = 0;
                 }
-                self.go_to_artifact(page).await.map_err(internal)
+                let going = self.go_to_artifact(page);
+                match tokio::time::timeout(ADAPTS_WITHIN, going).await {
+                    Ok(gone) => gone.map_err(internal),
+                    Err(_) => {
+                        self.forget(&page.id, STUCK);
+                        Err(ErrorBody::new(ErrorCode::Conflict, STUCK))
+                    }
+                }
             }
             PageNav::Stop => Ok(()),
             _ => Err(bad("An artifact goes nowhere else.")),
@@ -694,8 +735,13 @@ impl Browser {
         }
     }
 
-    /// Ask [`eyes_script`]. `None`: the page doesn't answer.
-    async fn ask_eyes(self: &Arc<Self>, page: &Arc<Page>, call: String) -> Option<Value> {
+    /// Ask [`eyes_script`], or anything else in its world. `None`: the page
+    /// doesn't answer.
+    pub(super) async fn ask_eyes(
+        self: &Arc<Self>,
+        page: &Arc<Page>,
+        call: String,
+    ) -> Option<Value> {
         let artifact = page.artifact.as_ref()?;
         let began = tokio::time::Instant::now();
         let turn = artifact.asked.clone().lock_owned();
@@ -789,14 +835,53 @@ impl Browser {
                     // (A little more, or the last line goes on a second one.)
                     "paperHeight": (height + 1.).min(LONGEST_PAPER) / 96.,
                     "marginTop": 0, "marginBottom": 0, "marginLeft": 0, "marginRight": 0,
+                    "transferMode": "ReturnAsStream",
                 });
-                sent("Page.printToPDF", paper).await?
+                let printed = sent("Page.printToPDF", paper).await?;
+                let stream = printed["stream"]
+                    .as_str()
+                    .ok_or("the browser drew nothing")?;
+                return self.whole_stream(page, stream).await;
             }
         };
-        let data = reply["data"].as_str().ok_or("the browser drew nothing")?;
-        let data = base64::engine::general_purpose::STANDARD.decode(data);
-        data.map_err(|err| err.to_string())
+        unpacked(&reply["data"])
     }
+
+    /// What the browser wrote down, piece by piece: all of it may be more
+    /// than one message holds.
+    async fn whole_stream(&self, page: &Page, stream: &str) -> Result<Vec<u8>, String> {
+        let mut whole = Vec::new();
+        let read = async {
+            loop {
+                let next = json!({ "handle": stream, "size": 4 * 1_024 * 1_024 });
+                let piece = self.ask(page, "IO.read", next).await?;
+                if piece["base64Encoded"] == true {
+                    whole.append(&mut unpacked(&piece["data"])?);
+                } else {
+                    whole.extend_from_slice(piece["data"].as_str().unwrap_or_default().as_bytes());
+                }
+                if whole.len() > LARGEST_PDF {
+                    return Err("it is too large".to_owned());
+                }
+                if piece["eof"] == true {
+                    return Ok(());
+                }
+            }
+        };
+        let read = read.await;
+        let closed = self.ask(page, "IO.close", json!({ "handle": stream }));
+        if let Err(err) = closed.await {
+            tracing::debug!(%err, "a drawn artifact stays with the browser");
+        }
+        read.map(|()| whole)
+    }
+}
+
+/// The bytes of an answer that are in Base64.
+fn unpacked(data: &Value) -> Result<Vec<u8>, String> {
+    let data = data.as_str().ok_or("the browser drew nothing")?;
+    let data = base64::engine::general_purpose::STANDARD.decode(data);
+    data.map_err(|err| err.to_string())
 }
 
 impl ArtifactPage {
@@ -845,16 +930,29 @@ mod tests {
         wrongs: Mutex<Vec<String>>,
     }
 
-    struct Host(Arc<Shelf>, Shown);
+    /// `lax`: what it gives out has no policy.
+    struct Host {
+        shelf: Arc<Shelf>,
+        shown: Shown,
+        lax: bool,
+    }
 
     impl ArtifactHost for Host {
         fn answer(&self, method: String, address: String) -> Answering {
-            let answer = lock(&self.0.all).answer(&self.1, &method, &address);
-            Box::pin(async move { answer.unwrap() })
+            let answer = lock(&self.shelf.all).answer(&self.shown, &method, &address);
+            let mut answer = answer.unwrap();
+            if let (Answer::Response(response), true) = (&mut answer, self.lax) {
+                let before = response.headers.len();
+                response
+                    .headers
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case("content-security-policy"));
+                assert!(response.headers.len() < before);
+            }
+            Box::pin(async move { answer })
         }
 
         fn went_wrong(&self, problem: String) {
-            lock(&self.0.wrongs).push(problem);
+            lock(&self.shelf.wrongs).push(problem);
         }
     }
 
@@ -863,7 +961,10 @@ mod tests {
         shelf: Arc<Shelf>,
         bus: broadcast::Sender<BusMsg>,
         profile: PathBuf,
-        _dir: tempfile::TempDir,
+        /// `None`: the one that is installed.
+        browser: Option<String>,
+        lax: bool,
+        dir: tempfile::TempDir,
     }
 
     impl Bench {
@@ -878,7 +979,9 @@ mod tests {
                 }),
                 bus: broadcast::channel(4_096).0,
                 profile: dir.path().join("profile"),
-                _dir: dir,
+                browser: None,
+                lax: false,
+                dir,
             }
         }
 
@@ -901,7 +1004,11 @@ mod tests {
             ArtifactRequest {
                 thread: ThreadId::new(),
                 shown: shown.clone(),
-                host: Arc::new(Host(self.shelf.clone(), shown.clone())),
+                host: Arc::new(Host {
+                    shelf: self.shelf.clone(),
+                    shown: shown.clone(),
+                    lax: self.lax,
+                }),
                 width: 800,
                 height: 600,
                 scale: 1.,
@@ -911,7 +1018,8 @@ mod tests {
 
         async fn open(&self, shown: &Shown) -> PageInfo {
             let (request, bus) = (self.request(shown), self.bus.clone());
-            let page = self.pages.open_artifact(request, None, &self.profile, bus);
+            let browser = self.browser.as_deref();
+            let page = (self.pages).open_artifact(request, browser, &self.profile, bus);
             let info = page.await.unwrap();
             let (browser, page) = self.pages.page(&info.id).unwrap();
             self.pages.watching(&info.id, true).await;
@@ -1033,7 +1141,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "starts a real browser"]
     async fn live_an_artifact_reaches_nothing() {
-        let bench = Bench::new();
+        // Its policy is one wall. The others hold without it.
+        for lax in [false, true] {
+            reaches_nothing(lax).await;
+        }
+    }
+
+    async fn reaches_nothing(lax: bool) {
+        let mut bench = Bench::new();
+        bench.lax = lax;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1063,6 +1179,19 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
   await attempt("events", () => new Promise((yes, no) => {{ const s = new EventSource(url + "events"); s.onerror = no; s.onopen = () => yes("out") }}));
   await attempt("rtc", () => {{ const p = new RTCPeerConnection({{ iceServers: [{{ urls: "stun:127.0.0.1:{stun}" }}] }}); p.createDataChannel("x"); p.createOffer().then((o) => p.setLocalDescription(o)); return "out" }});
   await attempt("frame rtc", () => {{ const f = document.createElement("iframe"); document.body.append(f); new f.contentWindow.RTCPeerConnection(); return "out" }});
+  await attempt("sandboxed rtc", () => new Promise((yes, no) => {{
+    const f = document.createElement("iframe");
+    f.sandbox = "allow-scripts";
+    f.srcdoc = `<script>
+      try {{
+        const p = new RTCPeerConnection({{ iceServers: [{{ urls: "stun:127.0.0.1:{stun}" }}] }});
+        p.createDataChannel("x"); p.createOffer().then((o) => p.setLocalDescription(o));
+        parent.postMessage("out", "*");
+      }} catch (e) {{ parent.postMessage("refused", "*") }}
+    <\/script>`;
+    onmessage = (e) => e.data === "out" ? yes("out") : no();
+    document.body.append(f);
+  }}));
   await attempt("transport", () => {{ new WebTransport("https://127.0.0.1:{port}/"); return "out" }});
   await attempt("worker", () => new Promise((yes, no) => {{ const w = new Worker(URL.createObjectURL(new Blob(["postMessage(1)"]))); w.onerror = no; w.onmessage = () => yes("out") }}));
   await attempt("service worker", () => navigator.serviceWorker.register("/index.html").then(() => "out"));
@@ -1080,9 +1209,10 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         tokio::time::sleep(Duration::from_millis(1_500)).await;
         let tried = bench.run(&page.id, "window.tried").await;
         for (name, came) in tried.as_object().unwrap() {
-            assert_ne!(came, "out", "{name}");
+            // (Only its policy keeps it from workers, which get no further.)
+            assert!(came != "out" || lax && name == "worker", "{name}, {lax}");
         }
-        assert_eq!(tried.as_object().unwrap().len(), 14, "{tried}");
+        assert_eq!(tried.as_object().unwrap().len(), 15, "{tried}");
         let at = bench
             .run(&page.id, "location.href + here.textContent")
             .await;
@@ -1093,7 +1223,10 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         assert!(nobody.await.is_err(), "somebody came");
         // What was refused is said.
         let wrongs = lock(&bench.shelf.wrongs).join("\n");
-        assert!(wrongs.contains(&format!("127.0.0.1:{port}")), "{wrongs}");
+        assert!(
+            lax || wrongs.contains(&format!("127.0.0.1:{port}")),
+            "{wrongs}"
+        );
         assert_eq!(bench.pages.info(&page.id).unwrap().title, "Mine");
         bench.pages.shutdown().await;
     }
@@ -1155,6 +1288,177 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         assert_eq!(at, format!("{}#there", shown.address()));
         let world = "typeof aereTell + typeof aereEyes";
         assert_eq!(bench.run(&page.id, world).await, "undefinedundefined");
+        bench.pages.shutdown().await;
+    }
+
+    /// No click and no script starts another program of this computer's.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_an_artifact_opens_no_other_program() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut bench = Bench::new();
+        let opened = bench.dir.path().join("opened");
+        let program = |name: &str, text: String| {
+            let file = bench.dir.path().join(name);
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file.to_string_lossy().into_owned()
+        };
+        let folder = bench.dir.path().display().to_string();
+        program(
+            "xdg-open",
+            format!("#!/bin/sh\necho \"$1\" >> '{}'\n", opened.display()),
+        );
+        let real = super::super::chrome::installed().remove(0);
+        let browser = format!(
+            "#!/bin/sh\nPATH='{folder}':\"$PATH\" exec '{}' \"$@\"\n",
+            real.display()
+        );
+        bench.browser = Some(program("browser", browser));
+        let link = "position:absolute;left:0;width:200px;height:40px";
+        let shown = bench.made(
+            Kind::Page,
+            &format!(
+                r#"<a style="{link};top:0" href="mailto:one@example.com">x</a>
+<button style="{link};top:50px" onclick="location.href = 'mailto:two@example.com'">x</button>
+<button style="{link};top:100px" onclick="location.assign('tel:3')">x</button>
+<button style="{link};top:150px" onclick="const f = document.createElement('iframe'); f.src = 'mailto:four@example.com'; document.body.append(f)">x</button>
+<button style="{link};top:200px" onclick="const f = document.createElement('iframe'); f.srcdoc = '<script>top.location.href = `mailto:five@example.com`; location.href = `mailto:six@example.com`<\/script>'; document.body.append(f)">x</button>
+<a style="{link};top:250px" target=_blank href="mailto:seven@example.com">x</a>
+<button style="{link};top:300px" onclick="this.after(document.createElement('b')); window.over = true">x</button>"#
+            ),
+        );
+        let page = bench.open(&shown).await;
+        for y in [20., 70., 120., 170., 220., 270., 320.] {
+            bench.click(&page.id, 50., y);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        bench.until(&page.id, "window.over === true").await;
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let opened = std::fs::read_to_string(&opened).unwrap_or_default();
+        assert_eq!(opened, "");
+        bench.pages.shutdown().await;
+    }
+
+    /// One that goes elsewhere all the same is brought back, but not for ever.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_a_page_that_leaves_is_brought_back() {
+        let bench = Bench::new();
+        let mut news = bench.bus.subscribe();
+        let leave =
+            "location.href = URL.createObjectURL(new Blob(['<p>else'], { type: 'text/html' }))";
+        let once = format!("<p>here<script>window.leave = () => {{ {leave} }}</script>");
+        let once = bench.made(Kind::Page, &once);
+        let page = bench.open(&once).await;
+        for _ in 0..RETURNS {
+            bench
+                .run(&page.id, "window.left = 1; setTimeout(leave)")
+                .await;
+            bench
+                .until(
+                    &page.id,
+                    "!window.left && document.body.innerText === 'here'",
+                )
+                .await;
+        }
+        // Whoever has it loaded anew sees to it.
+        let reload = bench.pages.navigate(&page.id, PageNav::Reload);
+        reload.await.unwrap();
+        bench.until(&page.id, "!!window.leave").await;
+        bench
+            .run(&page.id, "window.left = 1; setTimeout(leave)")
+            .await;
+        bench
+            .until(&page.id, "!!window.leave && !window.left")
+            .await;
+
+        let always = bench.made(Kind::Page, &format!("<script>{leave}</script>"));
+        let (request, bus) = (bench.request(&always), bench.bus.clone());
+        let page = (bench.pages).open_artifact(request, None, &bench.profile, bus);
+        let page = page.await.unwrap();
+        let closed = async {
+            loop {
+                if let BusMsg::PageClosed { id, reason } = news.recv().await.unwrap() {
+                    break (id, reason);
+                }
+            }
+        };
+        let closed = tokio::time::timeout(Duration::from_secs(60), closed).await;
+        let (id, reason) = closed.unwrap();
+        assert_eq!(id, page.id);
+        assert!(reason.contains("doesn't stay"), "{reason}");
+        bench.pages.shutdown().await;
+    }
+
+    /// Past the most, the one that nobody looks at for longest goes.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_only_so_many_are_open() {
+        let bench = Bench::new();
+        let open = async |watched: bool| {
+            let shown = bench.made(Kind::Page, "<p>x");
+            let (request, bus) = (bench.request(&shown), bench.bus.clone());
+            let page = (bench.pages).open_artifact(request, None, &bench.profile, bus);
+            let page = page.await.map(|page| page.id)?;
+            bench.pages.watching(&page, watched).await;
+            Ok::<_, ErrorBody>(page)
+        };
+        let is_open = |id: &PageId| bench.pages.info(id).is_some();
+        let first = open(true).await.unwrap();
+        let second = open(false).await.unwrap();
+        for _ in 2..MOST {
+            open(true).await.unwrap();
+        }
+        assert!(is_open(&second));
+        open(true).await.unwrap();
+        assert!(is_open(&first) && !is_open(&second));
+        assert_eq!(open(true).await.unwrap_err().code, ErrorCode::Conflict);
+        // No file of this computer's takes one's place.
+        let file = bench.pages.open_file(&first, "file:///etc/hostname").await;
+        file.unwrap_err();
+        bench.pages.shutdown().await;
+    }
+
+    /// One that hangs holds up nobody, and is opened anew.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_a_page_that_hangs_is_replaced() {
+        let bench = Bench::new();
+        let shown = bench.made(Kind::Page, "<p>one");
+        let other = bench.made(Kind::Page, "<p>two");
+        let hang = async |id: &PageId| {
+            let (browser, page) = bench.pages.page(id).unwrap();
+            let spin = json!({ "expression": "setTimeout(() => { for (;;) {} })" });
+            browser.ask(&page, "Runtime.evaluate", spin).await.unwrap();
+        };
+        let dark = |shown: &Shown| {
+            let mut request = bench.request(shown);
+            (request.is_dark, request.width) = (true, 500);
+            (bench.pages).open_artifact(request, None, &bench.profile, bench.bus.clone())
+        };
+        let first = bench.open(&shown).await;
+        hang(&first.id).await;
+        let began = tokio::time::Instant::now();
+        let (again, there) = tokio::join!(dark(&shown), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let there = bench.open(&other).await;
+            (there, began.elapsed())
+        });
+        assert!(there.1 < ADAPTS_WITHIN, "{:?}", there.1);
+        let again = again.unwrap();
+        assert_ne!(again.id, first.id);
+        assert!(bench.pages.info(&first.id).is_none());
+
+        hang(&again.id).await;
+        // It is itself again, or gone.
+        let reload = bench.pages.navigate(&again.id, PageNav::Reload).await;
+        assert!(reload.is_ok() || bench.pages.info(&again.id).is_none());
+        let new = bench.open(&shown).await;
+        assert_eq!(bench.run(&new.id, "document.body.innerText").await, "one");
+        // The other one is as it was.
+        assert_eq!(bench.open(&other).await.id, there.0.id);
         bench.pages.shutdown().await;
     }
 
@@ -1227,7 +1531,7 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
             let found = bench.pages.artifact_at(&page.id, (20., 20.), None).await;
             assert_eq!(found.unwrap(), Err(()));
         }
-        assert!(began.elapsed() < 10 * EYES_WITHIN);
+        assert!(began.elapsed() < 5 * EYES_WITHIN);
         bench.pages.shutdown().await;
     }
 

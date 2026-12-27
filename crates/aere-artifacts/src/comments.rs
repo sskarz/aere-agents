@@ -600,11 +600,13 @@ impl Artifacts {
     }
 
     /// Brings removed comments back as they would be by now: one that was sent, and answered since, is done.
-    pub fn restore_comments(&mut self, ids: &[Uuid]) -> Result<(), Problem> {
+    pub fn restore_comments(&mut self, artifact: Uuid, ids: &[Uuid]) -> Result<(), Problem> {
         let tx = self.write()?;
         for id in ids {
-            tx.prepare_cached("UPDATE comments SET removed_ms = NULL WHERE id = ?1")?
-                .execute([id.to_string()])?;
+            tx.prepare_cached(
+                "UPDATE comments SET removed_ms = NULL WHERE id = ?1 AND artifact = ?2",
+            )?
+            .execute([id.to_string(), artifact.to_string()])?;
         }
         Ok(tx.commit()?)
     }
@@ -725,6 +727,42 @@ mod tests {
 
     fn place(found: Value) -> String {
         Anchor::from_page(&found).place()
+    }
+
+    /// The app hands back what it was given, and the page finds it by that.
+    #[test]
+    fn an_anchor_goes_there_and_back() {
+        let found = json!({
+            "what": "picture", "text": "Say “no”", "selector": "img.hero", "nth": 2, "alike": true,
+            "rect": [1, 2, 3, 4], "spot": [0.25, 0.5], "extra": "x",
+        });
+        let anchor = Anchor::from_page(&found);
+        assert_eq!(Anchor::from_value(&anchor.to_value()), anchor);
+        assert_eq!(Anchor::from_json(&anchor.to_json()), anchor);
+        let page = anchor.for_page().unwrap();
+        assert_eq!(
+            page,
+            json!({
+                "selector": "img.hero", "text": anchor.text(), "nth": 2, "quoted": false,
+                "spot": [0.25, 0.5],
+            })
+        );
+        let selected = Anchor::from_page(&json!({"what": "text", "text": "Ten", "quoted": true}));
+        assert_eq!(selected.for_page().unwrap()["quoted"], true);
+        // Nothing there says where it is on the page.
+        let blind = Anchor::on_screen(0.5, 7.0);
+        assert_eq!(blind.for_page(), None);
+        assert_eq!(Anchor::from_value(&blind.to_value()), blind);
+        // Whatever comes, it is held to the rules.
+        for wrong in [
+            json!(null),
+            json!([1]),
+            json!({"on_screen": "yes", "nth": -1}),
+        ] {
+            let anchor = Anchor::from_value(&wrong);
+            assert!(!anchor.is_on_screen());
+            assert_eq!((anchor.selector(), anchor.nth()), ("", 0));
+        }
     }
 
     #[test]

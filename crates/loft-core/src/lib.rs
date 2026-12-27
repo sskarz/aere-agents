@@ -2197,7 +2197,6 @@ impl Core {
                 self.send_artifact_comments(&artifact_id, &comment_ids, to.as_ref())
                     .await
             }
-            // They come with the page.
             Request::ArtifactOpen {
                 artifact_id,
                 version,
@@ -3119,7 +3118,10 @@ impl Core {
             self.delete_thread(&t.id).await?;
         }
         self.forget_notes(&project).await?;
-        self.forget_artifacts(&project, false).await?;
+        // (Its chats are gone already: this is no reason to keep it.)
+        if let Err(err) = self.forget_artifacts(&project, false).await {
+            tracing::warn!(project = %id, err = %err.message, "its artifacts stay");
+        }
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;

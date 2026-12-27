@@ -68,8 +68,11 @@ These have nothing of ours beside them:
 - The notes are in `<home>/private/notes`, one folder for each project and one for all chats outside projects (`threads.remember_chats`). A project's go with it. The background tidy isn't there yet.
 - A rule waits for the person's yes on a card in the chat of the agent that wants to make it. Its file is named after the person's words when they fit whole, and `note.md` otherwise, never by the agent. What the person pasted, or sent with a button on an agent's page, counts as their message: the card is where they see it.
 - A note can't be deleted for good yet: its earlier versions stay until the project goes.
-- The artifacts are in `<home>/private/artifacts`. One outlives the chat that made it and goes with its project, or 30 seconds after the person deleted it: until then they can take that back.
-- An artifact is shown by the daemon's browser, on a page with a browser profile of its own that is gone when it closes. The daemon answers every address the page asks for. Out of the network it gets only the code libraries that `aere_artifacts::LIBRARIES` names. What goes wrong in it is told to the agent with its next `read_artifact`.
+- The artifacts are in `<home>/private/artifacts.db`. One outlives the chat that made it and goes with its project, or 30 seconds after the person deleted it: until then they can take that back.
+- How much agents can make is in `aere_artifacts::limits`: for a place, for one chat outside projects and in a minute. Agents leave some of the room to the person. When an artifact has too many versions the oldest go, but never the first, the latest, the person's newest, or one with comments that weren't sent.
+- An artifact is shown by a Chrome that the daemon starts for artifacts alone, not the one with the agents' tabs. Each page has a context of its own there, which is gone when it closes. The daemon answers every address the page asks for. Out of the network it gets only the code libraries that `aere_artifacts::LIBRARIES` names. What goes wrong in it is told to the agent with its next `read_artifact`.
+- A page that hangs is closed and opened anew when somebody next asks for it. One that keeps leaving is closed.
+- Comments that couldn't be sent, or whose message the person took back, are unsent comments again.
 - A click in an artifact never leaves it: a link is told to the app, which asks the person.
 - While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
 
