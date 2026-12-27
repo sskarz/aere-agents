@@ -477,6 +477,44 @@ async fn an_agent_asks_for_so_much_at_once() {
     env.daemon.shutdown().await;
 }
 
+/// What an agent has remembered is a file in the private folder, and the
+/// app's windows are told.
+#[tokio::test]
+async fn an_agents_note_is_kept_and_the_app_hears_of_it() {
+    let env = Env::start().await;
+    let (app, mut heard) = env.app().await;
+    app.subscribe(Topic::Workspace);
+    let harness = HarnessId(HarnessId::FAKE.into());
+    let chat = ask(&app, Request::CreateChat { harness }).await.unwrap();
+    let Response::Thread { thread } = chat else {
+        panic!("{chat:?}");
+    };
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    let (agent, _rx) = env.agent(&key).await;
+    let text = "---\nname: Units\ndescription: In Kelvin\n---\nAlways.\n";
+    let create = Request::AgentToolCall {
+        name: "memory".into(),
+        arguments: json!({ "command": "create", "path": "/memories/units.md", "file_text": text }),
+    };
+    let saved = ask(&agent, create).await.unwrap();
+    assert!(
+        matches!(&saved, Response::Json { value } if value.to_string().contains("Saved")),
+        "{saved:?}"
+    );
+    let told = async {
+        while !matches!(heard.recv().await.expect("connection closed"),
+            ClientEvent::Event { event, .. }
+                if matches!(&event.event, Event::NotesChanged { project_id } if *project_id == thread.project_id))
+        {
+        }
+    };
+    tokio::time::timeout(HUNG, told).await.expect("not told");
+    let kept = files(&env.paths.private_dir().join("notes"));
+    let is_note = |file: &PathBuf| file.file_name().is_some_and(|name| name == "units.md");
+    assert!(kept.iter().any(is_note), "{kept:?}");
+    env.daemon.shutdown().await;
+}
+
 /// A program of an agent's that asks and never reads is soon not heard any
 /// more, and holds up nobody else.
 #[tokio::test]

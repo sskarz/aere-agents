@@ -9,7 +9,8 @@ pub(crate) use low_usage::{starts, took_over};
 #[cfg(test)]
 mod low_usage_tests;
 
-use crate::agent_limits::has_more;
+use crate::agent_limits::{has_more, writer};
+use crate::forks::harness_display;
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
 use loft_harness::modes::Picked;
@@ -32,6 +33,8 @@ use tokio::sync::{mpsc, oneshot};
 
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
+/// Of the threads that one notice names.
+const NAMED_THREADS: usize = 10;
 /// What an agent is sent to go on with a turn that was cut off.
 pub(crate) const CARRY_ON: &str = "Continue where you left off.";
 
@@ -144,6 +147,11 @@ pub(crate) enum ThreadCmd {
         id: ItemId,
         body: ItemBody,
         step: StepDone,
+        reply: Reply,
+    },
+    /// The agent made or changed an artifact: its card, one for a turn.
+    ArtifactCard {
+        card: aere_wire::ArtifactCard,
         reply: Reply,
     },
     /// The agent is about to do something with a project's tool.
@@ -883,6 +891,9 @@ impl ThreadActor {
                 reply,
             } => {
                 let _ = reply.send(self.put_card(id, body, step));
+            }
+            ThreadCmd::ArtifactCard { card, reply } => {
+                let _ = reply.send(self.artifact_card(card));
             }
             ThreadCmd::Acts { reply } => {
                 let _ = reply.send(self.write_down_that_it_acts());
@@ -1663,6 +1674,44 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
+    /// Several changes of one artifact in a turn are one card, where the first
+    /// was.
+    fn artifact_card(&mut self, mut card: aere_wire::ArtifactCard) -> CoreResult<Response> {
+        let turn = self.turn.as_ref().map(|turn| turn.id.clone());
+        let items = self.core.with_store(|s| s.items(&self.thread.id))?;
+        let of_turn = items
+            .into_iter()
+            .rev()
+            .take_while(|item| turn.is_some() && item.turn_id == turn);
+        let mut earlier = of_turn.filter_map(|item| {
+            let there = projects::artifact_on(&item.body)?;
+            (there.artifact == card.artifact).then_some((item, there))
+        });
+        let item = match earlier.next() {
+            Some((item, there)) => {
+                if there.state == "saved" {
+                    card.state = there.state;
+                }
+                Item {
+                    body: projects::artifact_body(&item.id, card)?,
+                    updated_at_ms: now_ms(),
+                    ..item
+                }
+            }
+            None => {
+                let nothing = ItemBody::Card {
+                    card: serde_json::Value::Null,
+                    words: String::new(),
+                };
+                let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
+                item.body = projects::artifact_body(&item.id, card)?;
+                item
+            }
+        };
+        self.core.commit(vec![Event::ItemUpserted { item }])?;
+        Ok(Response::Ok)
+    }
+
     /// What a tool does may be there before the step that says so.
     fn write_down_that_it_acts(&mut self) -> CoreResult<Response> {
         if let Some(turn) = self.turn.as_ref().filter(|turn| !turn.acted) {
@@ -2043,9 +2092,51 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, limit);
         }
         self.holds_others();
+        self.tell_out_of_reach(&before);
         Ok(Response::Thread {
             thread: self.thread.clone(),
         })
+    }
+
+    /// A project's new coordinator may be allowed less than the one `before`,
+    /// and can't write to threads that may do more than it. The project would
+    /// stand still, and only the person can change that.
+    fn tell_out_of_reach(&mut self, before: &Thread) {
+        if !self.thread.is_coordinator() {
+            return;
+        }
+        let threads = self.core.with_store(|s| s.threads_of(&before.project_id));
+        let mut lost: Vec<_> = threads
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| !t.is_resolved() && t.status != ThreadStatus::Archived)
+            .filter(|t| has_more(t, &writer(&self.thread)) && !has_more(t, &writer(before)))
+            .filter_map(Thread::number)
+            .collect();
+        if lost.is_empty() {
+            return;
+        }
+        lost.sort_unstable();
+        let more = lost.len().saturating_sub(NAMED_THREADS);
+        lost.truncate(NAMED_THREADS);
+        let mut lost: Vec<_> = lost.iter().map(|number| format!("t{number}")).collect();
+        lost.extend((more > 0).then(|| format!("{more} more")));
+        let text = format!(
+            "{} can't write to {}: more is allowed there than here. Allow as much here, or write there yourself.",
+            harness_display(&self.thread.harness),
+            lost.join(", ")
+        );
+        let level = loft_protocol::NoticeLevel::Warning;
+        let told = self
+            .new_item(
+                None,
+                ItemBody::Notice { level, text },
+                ItemStatus::Completed,
+            )
+            .and_then(|item| self.core.commit(vec![Event::ItemUpserted { item }]));
+        if let Err(err) = told {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "say which threads are out of reach");
+        }
     }
 
     /// Decide whether sending `text` on the thread's current harness needs a
@@ -3635,7 +3726,7 @@ impl ThreadActor {
         let standing_note = (self.thread.harness.as_str() == HarnessId::CODEX
             && opts.mcp_bridge.is_some()
             && self.core.config().threads.codex_note)
-            .then(|| Core::seat(&self.thread).note_for_codex(false))
+            .then(|| self.core.seat(&self.thread).note_for_codex(false))
             .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));

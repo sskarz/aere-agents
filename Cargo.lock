@@ -5439,9 +5439,11 @@ dependencies = [
 name = "loft-core"
 version = "0.0.13"
 dependencies = [
+ "aere-artifacts",
  "aere-chrome",
  "aere-inbox",
  "aere-limits",
+ "aere-notes",
  "aere-tools",
  "aere-wire",
  "anyhow",

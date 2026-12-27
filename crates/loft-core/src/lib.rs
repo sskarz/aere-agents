@@ -21,7 +21,9 @@ mod limits;
 mod pages;
 mod plan_use;
 mod ports;
+mod project_artifacts;
 mod project_files;
+mod project_notes;
 mod project_tools;
 mod projects;
 mod prompts;
@@ -231,6 +233,13 @@ pub struct CoreOptions {
     /// Where new projects (made from a name) go.
     pub projects_dir: PathBuf,
     pub worktrees_dir: PathBuf,
+    /// What agents and the person write down for later chats. `None`: there
+    /// are no notes.
+    pub notes_dir: Option<PathBuf>,
+    /// What agents make for the person. `None`: nothing can be made.
+    pub artifacts_file: Option<PathBuf>,
+    /// How long a deleted one can be had back.
+    pub artifact_undo: Duration,
     /// The home folder: its `config.toml` is re-read on
     /// `Request::ReloadConfig`, and agents are told to keep out of what is
     /// private in it. `None`: nothing is read or kept there (tests).
@@ -282,6 +291,9 @@ impl Default for CoreOptions {
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
             projects_dir: std::env::temp_dir().join("agentloft-projects"),
+            notes_dir: None,
+            artifacts_file: None,
+            artifact_undo: Duration::from_secs(30),
             paths: None,
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
@@ -301,8 +313,9 @@ impl Default for CoreOptions {
 pub struct Core {
     store: Mutex<Store>,
     projects: projects::Projects,
-    /// Held while a coordinator's thread is counted and made.
-    starting_threads: Mutex<()>,
+    /// Threads that are being opened again. Held while a coordinator's open
+    /// ones are counted, and one more is made.
+    starting_threads: Mutex<project_tools::Opening>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -311,6 +324,8 @@ pub struct Core {
     terminals: terminals::Terminals,
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
+    /// What agents made for the person.
+    shelf: project_artifacts::Shelf,
     setup: Arc<browser_app::Setup>,
     /// The sites the person let agents use there (ADR-0017 §11).
     sites: sites::Sites,
@@ -562,6 +577,7 @@ impl Core {
         Arc::new(Self {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             starting_threads: Mutex::default(),
+            shelf: Default::default(),
             setup,
             agent_keys: Default::default(),
             devices,
@@ -2101,6 +2117,82 @@ impl Core {
                 self.press_card(&project_id, &thread_id, &request_id, &press, false)
                     .await
             }
+            Request::ListNotes { project_id } => self.list_notes(&project_id).await,
+            Request::ReadNote { project_id, file } => self.read_note(&project_id, file).await,
+            Request::SaveNote {
+                project_id,
+                draft,
+                over,
+            } => self.save_note(&project_id, draft, over).await,
+            Request::DeleteNote { project_id, file } => self.delete_note(&project_id, file).await,
+            Request::RestoreNote {
+                project_id,
+                file,
+                version,
+            } => self.restore_note(&project_id, file, version).await,
+            Request::ListArtifacts { project_id } => self.list_artifacts(&project_id).await,
+            Request::ReadArtifact { artifact_id } => self.read_artifact(&artifact_id).await,
+            Request::RenameArtifact { artifact_id, title } => {
+                self.rename_artifact(&artifact_id, title).await
+            }
+            Request::MakeArtifactLatest {
+                artifact_id,
+                version,
+            } => self.make_artifact_latest(&artifact_id, version).await,
+            Request::DuplicateArtifact {
+                artifact_id,
+                version,
+            } => self.duplicate_artifact(&artifact_id, version).await,
+            Request::DeleteArtifact { artifact_id } => self.delete_artifact(&artifact_id).await,
+            Request::RestoreArtifact { artifact_id } => self.restore_artifact(&artifact_id).await,
+            Request::AddArtifactComment {
+                artifact_id,
+                version,
+                anchor,
+                body,
+            } => {
+                self.add_artifact_comment(&artifact_id, version, anchor, body)
+                    .await
+            }
+            Request::EditArtifactComment {
+                artifact_id,
+                comment_id,
+                body,
+            } => {
+                self.edit_artifact_comment(&artifact_id, &comment_id, body)
+                    .await
+            }
+            Request::RemoveArtifactComments {
+                artifact_id,
+                comment_ids,
+            } => {
+                self.remove_artifact_comments(&artifact_id, &comment_ids)
+                    .await
+            }
+            Request::RestoreArtifactComments {
+                artifact_id,
+                comment_ids,
+            } => {
+                self.restore_artifact_comments(&artifact_id, &comment_ids)
+                    .await
+            }
+            Request::SendArtifactComments {
+                artifact_id,
+                comment_ids,
+                to,
+            } => {
+                self.send_artifact_comments(&artifact_id, &comment_ids, to.as_ref())
+                    .await
+            }
+            // They come with the page.
+            Request::ArtifactOpen { .. }
+            | Request::ArtifactPicture { .. }
+            | Request::SaveArtifact { .. }
+            | Request::ArtifactAt { .. }
+            | Request::ArtifactPins { .. } => Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "this version of Aere can't show artifacts yet",
+            )),
             Request::AgentTools | Request::AgentToolCall { .. } => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
                 "only an agent has these tools",
@@ -2980,9 +3072,9 @@ impl Core {
     /// Delete every thread of the project (stopping them, removing their
     /// worktrees and checkpoints), then its entry. Files stay on disk.
     async fn remove_project(self: &Arc<Self>, id: &ProjectId) -> CoreResult<Response> {
-        if self.with_store(|s| s.project(id))?.is_none() {
-            return Err(ErrorBody::new(ErrorCode::NotFound, "project not found"));
-        }
+        let project = self
+            .with_store(|s| s.project(id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         // Its automations first: they would start threads in it.
         let gone: Vec<Event> = self
             .with_store(|s| s.automations())?
@@ -2997,9 +3089,19 @@ impl Core {
         for t in threads.iter().filter(|t| &t.project_id == id) {
             self.delete_thread(&t.id).await?;
         }
+        self.forget_notes(&project).await?;
+        self.forget_artifacts(&project, false).await?;
         self.commit(vec![Event::ProjectRemoved {
             project_id: id.clone(),
         }])?;
+        // Somebody may have saved one in between. Who does from here on sees
+        // that the project is gone.
+        if let Err(err) = self.forget_notes(&project).await {
+            tracing::warn!(project = %id, err = %err.message, "some of its notes stay");
+        }
+        if let Err(err) = self.forget_artifacts(&project, true).await {
+            tracing::warn!(project = %id, err = %err.message, "some of its artifacts stay");
+        }
         // And what its browser was signed in to.
         if let Some(profile) = self.browser_profile(id) {
             self.pages.remove_profile(&profile).await;
@@ -3334,6 +3436,7 @@ impl Core {
         self.terminals.shutdown();
         self.setup.cancel();
         self.pages.shutdown().await;
+        self.settle_artifacts().await;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);
         let handles: Vec<ThreadHandle> = lock(&self.threads).drain().map(|(_, h)| h).collect();
         let mut waits = Vec::new();

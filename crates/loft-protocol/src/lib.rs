@@ -5,6 +5,7 @@
 //! length-delimited JSON (`u32` big-endian length prefix) carrying [`ClientMsg`]
 //! and [`ServerMsg`].
 
+pub mod artifacts;
 pub mod automation;
 pub mod devices;
 pub mod door;
@@ -15,6 +16,7 @@ pub mod thread_ref;
 pub mod voice;
 pub mod workbench;
 
+pub use artifacts::*;
 pub use automation::*;
 pub use devices::*;
 pub use door::*;
@@ -1152,6 +1154,149 @@ pub enum Request {
         thread_id: ThreadId,
         resolved: bool,
     },
+    /// What a project's agents and the person wrote down for later ones; of
+    /// the "Chats" project, what those chats remember (`Response::Notes`).
+    ListNotes {
+        project_id: ProjectId,
+    },
+    /// One note, or the index, `MEMORY.md` (`Response::Note`).
+    ReadNote {
+        project_id: ProjectId,
+        file: String,
+    },
+    /// The person saves a note: a new one, or `over` the one they were
+    /// shown. `Conflict` if it says something else by now; one that was
+    /// deleted meanwhile is there again. For the index
+    /// only the draft's `body` counts (`Response::Note`).
+    SaveNote {
+        project_id: ProjectId,
+        draft: NoteDraft,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        over: Option<NoteSeen>,
+    },
+    /// What it said can be put back (`Response::Notes`).
+    DeleteNote {
+        project_id: ProjectId,
+        file: String,
+    },
+    /// An earlier version, of a deleted note too (`Response::Note`).
+    RestoreNote {
+        project_id: ProjectId,
+        file: String,
+        version: String,
+    },
+    /// What a project's agents made, the newest change first; of the "Chats"
+    /// project, what those chats made (`Response::Artifacts`).
+    ListArtifacts {
+        project_id: ProjectId,
+    },
+    /// One of them, its versions and the comments on it that aren't answered
+    /// yet (`Response::Artifact`, as for each change of one below).
+    ReadArtifact {
+        artifact_id: ArtifactId,
+    },
+    /// Show a version (`None`: the latest) in a page of the daemon's browser
+    /// that reaches nothing. Answers `Response::Page`: subscribe to
+    /// [`Topic::Page`] and send it input as any page. Asked for again, the
+    /// version keeps its page and takes the new size and look. A new version
+    /// is another page. The page closes a while after its last viewer left.
+    ///
+    /// A link the person clicks there comes back as [`PageAction::Open`]:
+    /// the artifact chose the address, so show it to them before it opens.
+    ArtifactOpen {
+        artifact_id: ArtifactId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
+        width: u32,
+        height: u32,
+        scale: f32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        is_dark: bool,
+    },
+    /// A small picture of its latest version, for lists. Drawn when it is
+    /// first asked for (`Response::Picture`).
+    ArtifactPicture {
+        artifact_id: ArtifactId,
+    },
+    RenameArtifact {
+        artifact_id: ArtifactId,
+        title: String,
+    },
+    /// An old version once more, as a new one.
+    MakeArtifactLatest {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
+    /// Another artifact, the person's own, made of a version of this one. It
+    /// is what the answer is about.
+    DuplicateArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
+    },
+    /// Gone from every list, and a little later for good. Until then
+    /// `RestoreArtifact` is the Undo. Answers `Response::Ok`.
+    DeleteArtifact {
+        artifact_id: ArtifactId,
+    },
+    RestoreArtifact {
+        artifact_id: ArtifactId,
+    },
+    /// Save a version to `to`, a path on the daemon's computer that the person
+    /// chose. A folder is never written over what is there.
+    SaveArtifact {
+        artifact_id: ArtifactId,
+        version: u32,
+        format: ArtifactFormat,
+        to: String,
+    },
+    /// What is at a point of an artifact's page (in its viewport), or which
+    /// words are between it and `to`. The page isn't told
+    /// (`Response::ArtifactSpot`).
+    ArtifactAt {
+        id: PageId,
+        x: f64,
+        y: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<(f64, f64)>,
+    },
+    /// Where the comments on an artifact are in its page now
+    /// (`Response::ArtifactPins`).
+    ArtifactPins {
+        id: PageId,
+    },
+    /// The person comments on `anchor`, an [`ArtifactSpot`]'s.
+    AddArtifactComment {
+        artifact_id: ArtifactId,
+        version: u32,
+        anchor: serde_json::Value,
+        body: String,
+    },
+    /// Other words. A comment that was sent meanwhile stays, and these are a
+    /// new one.
+    EditArtifactComment {
+        artifact_id: ArtifactId,
+        comment_id: ArtifactCommentId,
+        body: String,
+    },
+    RemoveArtifactComments {
+        artifact_id: ArtifactId,
+        comment_ids: Vec<ArtifactCommentId>,
+    },
+    /// The Undo of that, for ten minutes.
+    RestoreArtifactComments {
+        artifact_id: ArtifactId,
+        comment_ids: Vec<ArtifactCommentId>,
+    },
+    /// Send these comments as one message from the person: to `to`, or else to
+    /// the chat that made the artifact, or if that is gone to the project's
+    /// coordinator. `Conflict` if that chat can't take a message now: nothing
+    /// is sent then.
+    SendArtifactComments {
+        artifact_id: ArtifactId,
+        comment_ids: Vec<ArtifactCommentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<ThreadId>,
+    },
     /// What this agent can call, and what it is told of its part
     /// (`Response::Json`: `tools` and `instructions`, as MCP has them).
     AgentTools,
@@ -1495,6 +1640,37 @@ pub enum Response {
     BrowserApp {
         app: BrowserApp,
     },
+    Notes {
+        notes: NotesOverview,
+    },
+    Note {
+        note: NoteInfo,
+        /// The whole file, to be shown to `SaveNote` again.
+        text: String,
+        /// Without what stands above it (name, description).
+        body: String,
+        /// Newest first.
+        versions: Vec<NoteVersion>,
+    },
+    Artifacts {
+        artifacts: Vec<ArtifactInfo>,
+    },
+    Artifact {
+        artifact: ArtifactInfo,
+        /// Newest first. The oldest go when there are many, but never the
+        /// first.
+        versions: Vec<ArtifactVersion>,
+        /// In the order they were made.
+        comments: Vec<ArtifactComment>,
+    },
+    /// `None`: there is nothing to comment on there.
+    ArtifactSpot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spot: Option<ArtifactSpot>,
+    },
+    ArtifactPins {
+        pins: Vec<ArtifactPin>,
+    },
     Voice {
         status: VoiceStatus,
     },
@@ -1698,6 +1874,21 @@ pub enum Event {
     AutomationDeleted {
         automation_id: AutomationId,
     },
+    /// Somebody saved or deleted a note of this project. Whoever shows them
+    /// asks again.
+    NotesChanged {
+        project_id: ProjectId,
+    },
+    /// An artifact of this project, or a comment on one, was made, changed or
+    /// deleted.
+    ArtifactsChanged {
+        project_id: ProjectId,
+        artifact_id: ArtifactId,
+        /// It is new, and its agent would like it open beside this chat: for
+        /// a window that shows the chat with nothing beside it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        open_in: Option<ThreadId>,
+    },
 }
 
 impl Event {
@@ -1708,7 +1899,9 @@ impl Event {
             | Event::ProjectUpdated { .. }
             | Event::ProjectRemoved { .. }
             | Event::AutomationUpdated { .. }
-            | Event::AutomationDeleted { .. } => None,
+            | Event::AutomationDeleted { .. }
+            | Event::NotesChanged { .. }
+            | Event::ArtifactsChanged { .. } => None,
             Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => Some(&thread.id),
             Event::TurnStarted { turn } | Event::TurnUpdated { turn } => Some(&turn.thread_id),
             Event::ItemUpserted { item } => Some(&item.thread_id),
@@ -1733,6 +1926,8 @@ impl Event {
                 | Event::ThreadDeleted { .. }
                 | Event::AutomationUpdated { .. }
                 | Event::AutomationDeleted { .. }
+                | Event::NotesChanged { .. }
+                | Event::ArtifactsChanged { .. }
         )
     }
 }

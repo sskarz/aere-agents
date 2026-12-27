@@ -166,7 +166,7 @@ impl Working {
 }
 
 impl Lead {
-    fn core(&self) -> &Arc<Core> {
+    pub(super) fn core(&self) -> &Arc<Core> {
         &self.daemon.core
     }
 
@@ -175,7 +175,7 @@ impl Lead {
     }
 
     /// A thread of the coordinator's whose task is `task`.
-    async fn thread(&self, task: &str) -> Thread {
+    pub(super) async fn thread(&self, task: &str) -> Thread {
         let start = json!({ "agent": HAND, "task": task, "title": "Part", "pass_on": "none" });
         let started = self.call("start_thread", start).await;
         assert!(!started.is_error, "{}", started.text);
@@ -212,7 +212,7 @@ impl Lead {
         delivered(self.core(), chat)
     }
 
-    async fn rests(&self, chat: &ThreadId) {
+    pub(super) async fn rests(&self, chat: &ThreadId) {
         until("it rests", || {
             is_free(self.core(), chat) && self.waiting(chat).is_empty()
         })
@@ -220,7 +220,7 @@ impl Lead {
     }
 
     /// The daemon again, with what is on its disk. Nobody has ended a turn.
-    async fn again(self) -> Self {
+    pub(super) async fn again(self) -> Self {
         self.daemon.life.ends_after(0);
         let Self {
             daemon, machine, ..
@@ -696,6 +696,30 @@ async fn only_the_coordinators_threads_count() {
         assert!(!started.is_error, "{}", started.text);
     }
     assert!(lead.start("One too many").await.is_error);
+}
+
+/// A place is taken from when it is given, while the agent still starts.
+#[tokio::test]
+async fn a_thread_that_is_being_opened_has_its_place() {
+    let lead = Lead::new(rest).await;
+    for nth in 0..7 {
+        let started = lead.start(&format!("Part {nth}")).await;
+        assert!(!started.is_error, "{}", started.text);
+        if nth < 2 {
+            let thread = &lead.threads()[nth];
+            lead.rests(&thread.id).await;
+            let away = json!({ "thread": format!("t{}", nth + 1) });
+            assert!(!lead.call("resolve_thread", away).await.is_error);
+        }
+    }
+    // Five are open, and two that are put away want the sixth place.
+    let [first, second] = &lead.threads()[..2] else {
+        unreachable!()
+    };
+    let place = lead.core().room_for(first).unwrap();
+    assert!(lead.core().room_for(second).is_err());
+    drop(place);
+    assert!(lead.core().room_for(second).is_ok());
 }
 
 /// Six are open, also when put away ones are opened again in one moment.

@@ -1320,11 +1320,16 @@ fn a_note_is_viewed_saved_and_refused() {
         assert_eq!(memory::done(done, &a, in_index, &warnings).text, words);
     }
     let why = || Refusal("old_str isn't in it.".to_owned());
-    let refused = memory::refused(why(), Some(FORGED), NONCE);
+    let refused = memory::refused(why(), Some("Release flow"), Some(FORGED), NONCE);
     assert!(refused.is_error);
-    assert_eq!(outside(&refused), "old_str isn't in it.\nIt says now:\n");
     assert_eq!(
-        memory::refused(why(), None, NONCE).text,
+        outside(&refused),
+        "old_str isn't in it.\nIt is called:\n\nIt says now:\n"
+    );
+    let at = |words: &str| refused.text.find(words).unwrap();
+    assert!(at("It is called") < at("Release flow") && at("Release flow") < at("It says now"));
+    assert_eq!(
+        memory::refused(why(), None, None, NONCE).text,
         "old_str isn't in it."
     );
     assert_eq!(

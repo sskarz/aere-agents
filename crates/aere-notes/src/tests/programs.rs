@@ -19,14 +19,7 @@ fn another_program() {
     for step in 0..SAVES {
         // All of them add to one note.
         notes
-            .replace(
-                "all.md",
-                "end",
-                &format!("{who}{step} end"),
-                &me,
-                &[],
-                start(),
-            )
+            .replace("all.md", "end", &format!("{who}{step} end"), &me, start())
             .unwrap();
         let (file, name) = (format!("{who}{step}.md"), format!("{who}{step}"));
         let mine = note(&name, &format!("{who} {step} {who}{step}"), "");
@@ -98,7 +91,7 @@ fn a_program_that_holds_the_notes_is_not_waited_for_for_ever() {
     busy("create", notes.create("b.md", &text, &me, &[], now).err());
     busy(
         "replace",
-        notes.replace("a.md", "Old.", "New.", &me, &[], now).err(),
+        notes.replace("a.md", "Old.", "New.", &me, now).err(),
     );
     busy("delete", notes.delete("a.md", &me, now).err());
     busy("write", notes.write("b.md", &text, None, now).err());

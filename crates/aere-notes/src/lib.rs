@@ -25,7 +25,7 @@
 //! - **No way out of the folder.** A name is one file right in it. A link, a device or a pipe is never opened, and a folder
 //!   that is a link isn't used.
 //! - **Agents never change a rule** of the person's, and make one only out of one whole message of the person's: a part of it may say
-//!   the opposite. Everything in it but the file's name is those words.
+//!   the opposite. Everything in it, its file's name too, is those words.
 //!
 //! # What the caller has to do
 //!
@@ -34,8 +34,9 @@
 //!   [`Notebook::patience`].
 //! - Treat every text and name that comes back as an agent's words: fence it before another agent reads it.
 //! - Say which notes are rules from [`Note::is_rule`], beside the index: an agent can still write about a rule there without
-//!   linking to it. And show the person each rule that an agent made: their message may have meant less than it says alone.
-//!   Always with its description: a rule's name is cut where it is long.
+//!   linking to it.
+//! - Have the person say yes to each rule before an agent makes it ([`Notes::rule_to_make`]): their message may have meant less than
+//!   it says alone, or not have been typed by them.
 
 mod checks;
 mod file;
@@ -75,7 +76,7 @@ pub const MAX_RULES: usize = 50;
 pub const MAX_FILES: usize = 500;
 /// The longest file that is read: the person may have written more than a save allows.
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
-/// Earlier versions kept of each note.
+/// Earlier versions kept of each note, and the last of the person's besides if it isn't among them.
 pub const KEPT_VERSIONS: usize = 20;
 /// Notes, with the deleted ones, whose earlier versions are kept.
 pub const KEPT_HISTORIES: usize = 1_000;
