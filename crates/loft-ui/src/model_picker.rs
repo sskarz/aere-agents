@@ -121,7 +121,7 @@ impl ModelPicker {
             .and_then(|t| t.read(cx).model.as_ref())
             .map(|m| {
                 let started = !m.turns.is_empty() || !m.items.is_empty();
-                let waiting_bg = !m.thread.waiting_on.is_empty();
+                let waiting_bg = !m.thread.waiting_on.is_empty() || m.thread.starts_again;
                 let running = m.running_turn().is_some() || waiting_bg;
                 (m.thread.clone(), started, running, waiting_bg)
             });

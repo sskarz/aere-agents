@@ -515,13 +515,14 @@ impl Store {
     }
 
     /// Threads that were running, waiting for approval, waiting on background
-    /// work, or handed over at shutdown (used by `Core::recover` so startup
+    /// work or for their agent to start again, or handed over at shutdown (used by `Core::recover` so startup
     /// never deserializes every idle thread's commands).
     pub fn threads_needing_recovery(&self) -> Result<Vec<Thread>> {
         self.query_data(
             "SELECT data FROM threads
              WHERE json_extract(data, '$.status') IN ('running', 'waiting_approval')
                 OR json_array_length(data, '$.waiting_on') > 0
+                OR json_extract(data, '$.starts_again')
                 OR json_extract(data, '$.handover') IS NOT NULL",
             [],
         )

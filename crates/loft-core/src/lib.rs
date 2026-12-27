@@ -203,6 +203,9 @@ pub struct CoreOptions {
     pub flush_interval: Duration,
     /// How long an agent gets to stop by itself before it is ended.
     pub stop_wait: Duration,
+    /// How long an agent that has to be started again gets to say what came of
+    /// its background work, before it does so in a turn of its own.
+    pub word_wait: Duration,
     /// Attach the Agentloft MCP server to agent sessions.
     pub mcp_bridge: Option<McpBridge>,
     /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
@@ -249,6 +252,8 @@ impl Default for CoreOptions {
             config: loft_config::Config::default(),
             flush_interval: Duration::from_millis(250),
             stop_wait: Duration::from_secs(8),
+            // Its model has to answer first.
+            word_wait: Duration::from_secs(30),
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
@@ -1396,12 +1401,19 @@ impl Core {
                 ThreadStatus::Running | ThreadStatus::WaitingApproval
             );
             // Background work died with the agent's process.
-            let waiting = !thread.waiting_on.is_empty();
+            let waiting = !thread.waiting_on.is_empty() || thread.starts_again;
             // A tab handed to a person closed with the browser.
             let handed = thread.handover.is_some();
             if busy {
                 thread.status = ThreadStatus::Idle;
                 thread.updated_at_ms = now;
+                // Nobody knows whether it had one after all, and worked.
+                let needs_mode = |left: &loft_protocol::LeftAgent| {
+                    left.stage == loft_protocol::LeftStage::NeedsMode
+                };
+                if thread.left.as_deref().is_some_and(needs_mode) {
+                    thread.left = None;
+                }
             }
             if busy || waiting || handed {
                 thread.waiting_on.clear();
@@ -3115,7 +3127,8 @@ impl Core {
                 if matches!(
                     child.status,
                     ThreadStatus::Running | ThreadStatus::WaitingApproval
-                ) || self.plan_use.is_changing(&child.id)
+                ) || child.starts_again
+                    || self.plan_use.is_changing(&child.id)
                 {
                     stopped |= self
                         .thread_call(&child.id, |reply| ThreadCmd::Interrupt { reply })
@@ -3188,7 +3201,9 @@ impl Core {
     pub fn is_busy(&self) -> bool {
         self.with_store(|s| {
             Ok(!s.running_turns()?.is_empty()
-                || s.threads()?.iter().any(|t| !t.waiting_on.is_empty())
+                || s.threads()?
+                    .iter()
+                    .any(|t| !t.waiting_on.is_empty() || t.starts_again)
                 || self.plan_use.any_changing())
         })
         .unwrap_or(true)

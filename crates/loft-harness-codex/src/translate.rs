@@ -1784,7 +1784,7 @@ impl Translator {
                     // turn was to have: "default_permissions refers to …".
                     let for_mode = kind == Pending::TurnStart
                         && mode.is_some_and(|(_, profile)| profile.is_some())
-                        && msg.contains("permission");
+                        && msg.contains("default_permissions");
                     let mut out = Vec::new();
                     if for_mode {
                         out.push(Out::Event(HarnessEvent::NeedsMode));
@@ -4991,6 +4991,7 @@ echo two"###,
             t.initialize();
             let method = if fork { "thread/fork" } else { "thread/resume" };
             const GONE: &str = "failed to load configuration: default_permissions requires a `[permissions]` table";
+            const DENIED: &str = "failed to write rollout: permission denied (os error 13)";
             const TOO_LONG: &str = "Input exceeds the maximum length of 1048576 characters.";
             let no = |id: &Value, why| json!({"id": id, "error": {"code": -32600, "message": why}});
             let out = t.on_value(&json!({"id": 1, "result": {}}));
@@ -5013,11 +5014,13 @@ echo two"###,
                 matches!(events(&out)[..], [HarnessEvent::NeedsMode, HarnessEvent::TurnCompleted {
                 status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(GONE))
             );
-            // What is wrong with the message no other mode puts right.
-            let turn = sent_to(&t.start_turn_with("go", &[]), "turn/start")[0].clone();
-            let out = t.on_value(&no(&turn["id"], TOO_LONG));
-            assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(TOO_LONG)));
+            // What else is wrong no other mode puts right.
+            for why in [TOO_LONG, DENIED] {
+                let turn = sent_to(&t.start_turn_with("go", &[]), "turn/start")[0].clone();
+                let out = t.on_value(&no(&turn["id"], why));
+                assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed, error: Some(e), .. }] if e.contains(why)));
+            }
         }
         // Another picked while Codex says no: the same conversation in that.
         for (id, method) in [(None, "sandbox"), (Some("new"), "permissions")] {

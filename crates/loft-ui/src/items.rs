@@ -1895,6 +1895,8 @@ fn render_worktree(
 /// say what it's waiting on.
 fn render_waiting(tasks: &[String], p: &Palette) -> AnyElement {
     let what = match tasks {
+        // They are done, and it says next what came of them.
+        [] => "the agent's word on its background work".to_owned(),
         [one] => one.clone(),
         many => format!("{} background tasks", many.len()),
     };

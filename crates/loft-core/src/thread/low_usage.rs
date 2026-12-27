@@ -589,7 +589,7 @@ impl ThreadActor {
     fn in_the_way(&self) -> Option<&'static str> {
         if self.turn.is_some() || self.pending_start.is_some() {
             Some("Wait for the current turn to finish before switching agents.")
-        } else if !self.thread.waiting_on.is_empty() {
+        } else if !self.thread.waiting_on.is_empty() || self.starts_again() {
             Some("Wait for background work to finish before switching agents.")
         } else if self.handovers > 0 || !self.requests.is_empty() {
             Some("Answer what the agent asked before switching agents.")

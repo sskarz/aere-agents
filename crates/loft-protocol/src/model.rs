@@ -201,8 +201,8 @@ pub struct Thread {
     /// is): with no turn running, the thread is waiting on these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
-    /// Its agent has to be started again once those are done, and takes no
-    /// message before. `Request::Interrupt` ends them.
+    /// Its agent has to be started again once those are done and it has said
+    /// what came of them, and takes no message before. `Request::Interrupt` ends them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starts_again: bool,
     /// The last turn was stopped by the agent's usage limit. Gone when the
@@ -278,9 +278,10 @@ pub struct HarnessSessionState {
 }
 
 impl Thread {
-    /// Idle, but waiting on background work it started.
+    /// Idle, but waiting on background work it started, or for its word on it.
     pub fn is_waiting(&self) -> bool {
-        !self.waiting_on.is_empty() && matches!(self.status, ThreadStatus::Idle)
+        (!self.waiting_on.is_empty() || self.starts_again)
+            && matches!(self.status, ThreadStatus::Idle)
     }
 }
 

@@ -4,6 +4,7 @@
 //! streaming deltas into periodic item snapshots.
 
 mod low_usage;
+mod starts_again;
 pub(crate) use low_usage::starts;
 #[cfg(test)]
 mod low_usage_tests;
@@ -16,9 +17,9 @@ use loft_harness::{
 };
 use loft_protocol::{
     AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
-    HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LeftStage,
-    LimitStop, PermissionMode, QueuedMessage, RequestId, RequestKind, RequestStatus, Response,
-    RuntimeRequest, Thread, ThreadStatus, Turn, TurnId, TurnStatus,
+    HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LeftAgent,
+    LeftStage, LimitStop, PermissionMode, QueuedMessage, RequestId, RequestKind, RequestStatus,
+    Response, RuntimeRequest, Thread, ThreadStatus, Turn, TurnId, TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -268,7 +269,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         session_harness: None,
         session_pid: None,
         restart_session: false,
-        restart_when_free: false,
+        waits_for: None,
         reset_waits: false,
         turn: None,
         turn_started: false,
@@ -347,10 +348,9 @@ struct ThreadActor {
     /// A setting the running session can't take live changed: restart it
     /// (resuming the conversation) once it's idle.
     restart_session: bool,
-    /// The same, once nothing it left running in the background would end
-    /// with it. It gets no message before.
-    restart_when_free: bool,
-    /// The limit was reset while the agent waited for that: it goes on after.
+    /// The same, once this is over. It gets no message before.
+    waits_for: Option<starts_again::WaitsFor>,
+    /// The limit was reset meanwhile: it goes on after.
     reset_waits: bool,
     turn: Option<Turn>,
     /// Whether the harness acknowledged `TurnStarted` for the running turn.
@@ -441,6 +441,7 @@ impl ThreadActor {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let word_by = self.word_by();
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(ThreadCmd::Shutdown { done }) => {
@@ -449,6 +450,7 @@ impl ThreadActor {
                         self.core.plan_use.set_changing(&self.thread.id, false);
                         // The thread may be going too: nothing to say in it.
                         self.holds = false;
+                        self.waits_for = None;
                         self.stop_session().await;
                         // What was asked in a turn that nothing ends now.
                         if let Err(err) = self
@@ -489,11 +491,19 @@ impl ThreadActor {
                                     | ThreadCmd::SendQueued { reply, .. } => {
                                         let _ = reply.send(Err(err));
                                     }
-                                    ThreadCmd::LimitReset => self.reset_waits = true,
+                                    ThreadCmd::LimitReset => {}
                                     _ => {}
                                 }
                                 continue;
                             }
+                            self.stop_session().await;
+                        }
+                        // The agent has left full access while the prompt was
+                        // on its way: another one gets it.
+                        if self.waits_for.is_some()
+                            && self.pending_start.is_some()
+                            && matches!(cmd, ThreadCmd::Checkpoint { before: true, .. })
+                        {
                             self.stop_session().await;
                         }
                         if self.session.is_none()
@@ -539,6 +549,7 @@ impl ThreadActor {
                 // actor sleeps until a command or an event, instead of
                 // waking four times a second for as long as the daemon runs.
                 _ = flush.tick(), if !self.dirty.is_empty() => self.flush_dirty(),
+                () = reached(word_by) => {}
                 () = reached(self.rest_at) => {
                     // What came at the same moment goes first.
                     let busy = !rx.is_empty()
@@ -549,24 +560,19 @@ impl ThreadActor {
                     }
                 }
             }
+            self.restart_session |= self.is_free_to_start_again();
             if self.turn.is_none() && self.pending_start.is_none() {
-                // Not before: a turn can still leave something running.
-                if self.thread.waiting_on.is_empty() {
-                    self.restart_session |= std::mem::take(&mut self.restart_when_free);
-                }
                 if std::mem::take(&mut self.restart_session) {
                     self.stop_session().await;
                 }
-                if self.reset_waits
-                    && self.thread.waiting_on.is_empty()
-                    && let Some(tx) = self.self_tx.upgrade()
-                {
-                    self.reset_waits = false;
-                    let _ = tx.send(ThreadCmd::LimitReset);
+                if self.reset_waits && self.waits_for.is_none() {
+                    self.find_files().await;
+                    self.on_limit_reset();
+                    self.files_found = None;
                 }
             }
             self.look_again();
-            if !self.restart_when_free && std::mem::take(&mut self.send_next) {
+            if self.waits_for.is_none() && std::mem::take(&mut self.send_next) {
                 self.find_files().await;
                 self.send_next_queued();
                 self.files_found = None;
@@ -581,19 +587,6 @@ impl ThreadActor {
         }
     }
 
-    /// Tell the windows that the thread takes no message until its agent has
-    /// started again, so that they offer to stop what it waits for.
-    fn say_if_starts_again(&mut self) {
-        let waits =
-            self.restart_when_free && self.turn.is_none() && !self.thread.waiting_on.is_empty();
-        if self.thread.starts_again != waits {
-            self.thread.starts_again = waits;
-            if let Err(err) = self.save_quietly() {
-                tracing::warn!(thread = %self.thread.id, err = %err.message, "save that an agent starts again");
-            }
-        }
-    }
-
     /// Whether the agent has nothing to do that ending its process would
     /// stop or lose: the next message then starts it again, with the same
     /// conversation.
@@ -604,6 +597,7 @@ impl ThreadActor {
             && self.requests.is_empty()
             && self.handovers == 0
             && self.thread.waiting_on.is_empty()
+            && self.waits_for.is_none()
             && !self.holds
             && !self.cannot_resume
             && (self.subagents.is_empty() && self.items.is_empty() || {
@@ -791,19 +785,25 @@ impl ThreadActor {
                 let res = if let (Some(s), Some(_)) = (&self.session, &self.turn) {
                     let _ = s.commands.send(SessionCommand::Interrupt);
                     Ok(Response::Ok)
-                } else if self.stop_changing() {
-                    Ok(Response::Ok)
-                } else if std::mem::take(&mut self.restart_when_free) {
-                    // What it left running may never end by itself. As after
-                    // a turn that is stopped, nothing goes on alone.
-                    self.restart_session = true;
-                    self.send_next = false;
-                    if std::mem::take(&mut self.reset_waits) {
-                        self.thread.limit = None;
-                    }
-                    Ok(Response::Ok)
                 } else {
-                    Err(ErrorBody::new(ErrorCode::Conflict, "no running turn"))
+                    // One press for both.
+                    let changing = self.stop_changing();
+                    let starts_again = self.starts_again();
+                    if starts_again {
+                        // What it left running may never end by itself. As
+                        // after a turn that is stopped, nothing goes on alone,
+                        // nor does another agent.
+                        self.restart_session = true;
+                        self.look_is_moot();
+                        self.send_next = false;
+                        if std::mem::take(&mut self.reset_waits) {
+                            self.thread.limit = None;
+                        }
+                    }
+                    match changing || starts_again {
+                        true => Ok(Response::Ok),
+                        false => Err(ErrorBody::new(ErrorCode::Conflict, "no running turn")),
+                    }
                 };
                 let _ = reply.send(res);
             }
@@ -903,8 +903,10 @@ impl ThreadActor {
                 let full = mode == Some(PermissionMode::FullAccess);
                 // Nobody was asked about what the session started with.
                 let unasked = matches && self.files_by_mode && !full;
-                let waits = !self.thread.waiting_on.is_empty();
-                if restart && (self.turn.is_some() || waits) || unasked && waits {
+                let waits = !self.thread.waiting_on.is_empty() || self.starts_again();
+                // It would still get this one.
+                let unsent = self.pending_start.is_some() || self.after_compact.is_some();
+                if restart && (self.turn.is_some() || waits) || unasked && (waits || unsent) {
                     let _ = reply.send(Err(ErrorBody::new(
                         ErrorCode::Conflict,
                         "Stop the turn and any background work first: the agent has to be started again for this mode.",
@@ -925,7 +927,7 @@ impl ThreadActor {
                 if full && res.is_ok() {
                     // More than an earlier answer about the project's files.
                     self.files_answered = None;
-                    self.restart_when_free = false;
+                    self.waits_for = None;
                 }
                 if res.is_err() {
                     self.set_picked(previous);
@@ -935,9 +937,11 @@ impl ThreadActor {
                         self.restart_session = true;
                     } else if matches && let Some(s) = &self.session {
                         let _ = s.commands.send(SessionCommand::SetPermissionMode(picked));
-                        self.restart_when_free |= unasked;
                     }
                     self.goes_on_in_mode();
+                    if unasked {
+                        self.start_again_when_free();
+                    }
                 }
                 let _ = reply.send(res);
             }
@@ -985,7 +989,8 @@ impl ThreadActor {
                 {
                     if live {
                         let _ = s.commands.send(SessionCommand::SetEffort(effort.clone()));
-                    } else {
+                    } else if self.waits_for.is_none() {
+                        // Else it is started again soon, and gets it then.
                         self.restart_session = true;
                     }
                 }
@@ -1011,7 +1016,7 @@ impl ThreadActor {
                         "Nothing to undo: files already match how they were before turn {ordinal}."
                     )
                 } else {
-                    self.pending_note = Some(format!(
+                    self.add_note(format!(
                         "[Agentloft: the user reverted the workspace files to their state before turn {ordinal}. Changes made from that turn on are gone; re-read files before relying on earlier edits.]"
                     ));
                     format!(
@@ -1144,6 +1149,7 @@ impl ThreadActor {
                 "the agent didn't say when the limit resets",
             ));
         }
+        self.reset_waits &= on;
         if limit.resume != on {
             limit.resume = on;
             let limit = *limit;
@@ -1159,11 +1165,17 @@ impl ThreadActor {
     /// The limit reset and the thread was to carry on: do, unless the user
     /// got there first (a turn since clears the limit).
     fn on_limit_reset(&mut self) {
-        self.reset_waits = self.restart_when_free && !self.thread.waiting_on.is_empty();
-        if self.reset_waits {
+        // It has waited, maybe past a turn in which the agent only said what
+        // came of its work.
+        let is_due = std::mem::take(&mut self.reset_waits);
+        if !is_due && !self.thread.limit.is_some_and(|l| l.resume) {
             return;
         }
-        if self.turn.is_some() || !self.thread.limit.is_some_and(|l| l.resume) {
+        if self.waits_for.is_some() {
+            self.reset_waits = true;
+            return;
+        }
+        if self.turn.is_some() {
             return;
         }
         self.resumed = true;
@@ -1199,7 +1211,8 @@ impl ThreadActor {
                 "Wait for the current turn to finish before switching agents.",
             ));
         }
-        if !self.thread.waiting_on.is_empty() && harness != self.thread.harness {
+        let waits = !self.thread.waiting_on.is_empty() || self.starts_again();
+        if waits && harness != self.thread.harness {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "Wait for background work to finish before switching agents.",
@@ -1502,7 +1515,7 @@ impl ThreadActor {
                 "a turn is already running in this thread",
             ));
         }
-        if self.restart_when_free && !self.thread.waiting_on.is_empty() {
+        if self.waits_for.is_some() {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
                 "Wait for background work to finish, or press Stop to end it: the agent has to be started again for its mode.",
@@ -1658,10 +1671,14 @@ impl ThreadActor {
         // The agent may change the worktree; looked at again when it ends.
         self.thread.landed = false;
         self.limit_hit = None;
+        self.reset_waits = false;
         self.look_is_moot();
         let carries_on = std::mem::take(&mut self.carries_on) && text == CARRY_ON;
-        // Back to it if the new agent can't begin; else there is no way back.
-        self.thread.left = self.thread.left.take().filter(|_| carries_on);
+        // Back to it if the new agent can't begin, which it hasn't while it
+        // needs another mode; else there is no way back.
+        let needs_mode = |left: &LeftAgent| left.stage == LeftStage::NeedsMode;
+        let left = self.thread.left.take();
+        self.thread.left = left.filter(|left| carries_on || needs_mode(left));
         self.needs_mode = false;
         self.thread.ran_low = false;
         if self.thread.limit.take().is_some() {
@@ -1720,6 +1737,12 @@ impl ThreadActor {
         let Some(turn) = self.turn.clone() else {
             return self.send_message(text, attachments);
         };
+        if self.only_ends() {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "the agent has to start again for its mode before it takes a message",
+            ));
+        }
         let can_steer = self
             .core
             .harness(&self.thread.harness)
@@ -2438,6 +2461,14 @@ impl ThreadActor {
             )?;
             self.core.commit(vec![Event::ItemUpserted { item }])?;
         }
+        if self.waits_for.is_some()
+            && let Some(turn) = &self.turn
+        {
+            // Not to this agent any more.
+            self.pending_start = Some((text, attachments));
+            self.capture_checkpoint(turn, true);
+            return Ok(());
+        }
         let note = self.pending_note.take();
         self.start_prompt(text, attachments, note);
         Ok(())
@@ -2781,8 +2812,16 @@ impl ThreadActor {
         Ok(None)
     }
 
+    /// The agent hears of it with the next message.
+    fn add_note(&mut self, note: String) {
+        self.pending_note = Some(match self.pending_note.take() {
+            Some(earlier) => format!("{earlier}\n{note}"),
+            None => note,
+        });
+    }
+
     async fn stop_session(&mut self) {
-        self.restart_when_free = false;
+        self.say_what_ends("The agent had to start again for its mode.");
         self.flush_dirty();
         let harness = self.session_harness.take();
         self.session_key = None;
@@ -2982,7 +3021,6 @@ impl ThreadActor {
             HarnessEvent::TurnStarted if self.turn.is_none() && self.pending_start.is_none() => {
                 self.look_is_moot();
                 self.carries_on = false;
-                self.reset_waits = false;
                 self.thread.left = None;
                 let now = now_ms();
                 let ordinal = self
@@ -3270,7 +3308,9 @@ impl ThreadActor {
                     // It may allow less than the picked one.
                     self.core.sites_narrowed(&self.thread.id);
                     // Nobody was asked about what the session started with.
-                    self.restart_when_free |= self.files_by_mode && !full;
+                    if self.files_by_mode && !full {
+                        self.start_again_when_free();
+                    }
                 }
             }
             HarnessEvent::OwnMode(id) if !self.session_matches_harness() => drop(id),
@@ -3357,7 +3397,7 @@ impl ThreadActor {
     }
 
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
-        self.restart_when_free = false;
+        self.say_what_ends("The agent's process ended.");
         self.session = None;
         let harness = self.session_harness.take();
         self.session_key = None;
@@ -3435,8 +3475,9 @@ impl ThreadActor {
                 });
             }
         }
-        if !self.thread.waiting_on.is_empty() {
+        if !self.thread.waiting_on.is_empty() || self.thread.starts_again {
             self.thread.waiting_on.clear();
+            self.thread.starts_again = false;
             events.push(Event::ThreadUpdated {
                 thread: self.thread.clone(),
             });
@@ -3483,6 +3524,7 @@ impl ThreadActor {
                 None => note,
             });
         }
+        self.word_is_over(status);
         let mut events = Vec::new();
         // A subagent launched in the background works on after the turn,
         // whichever way that ended: it stays open until the agent says it
@@ -3627,6 +3669,9 @@ impl ThreadActor {
                 resume: hit.resets_at_ms.is_some_and(|at| at > now_ms())
                     && (resumed || self.core.config().threads.resume_at_reset),
             });
+        // A newer limit has a reset of its own, and after a stop nothing goes
+        // on by itself.
+        self.reset_waits &= limit.is_none() && status != TurnStatus::Interrupted;
         if limit != self.thread.limit {
             self.thread.limit = limit;
             self.core.limit_changed(&self.thread.id, limit);

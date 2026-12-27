@@ -84,6 +84,7 @@ impl Core {
             thread.status,
             ThreadStatus::Archived | ThreadStatus::Running | ThreadStatus::WaitingApproval
         ) || !thread.waiting_on.is_empty()
+            || thread.starts_again
             || self.plan_use.is_changing(&thread.id)
             || self.shares_folder(thread)?
         {
@@ -228,7 +229,7 @@ impl Core {
         {
             return Err(conflict("wait for the turn to finish before cleaning up"));
         }
-        if !thread.waiting_on.is_empty() {
+        if !thread.waiting_on.is_empty() || thread.starts_again {
             return Err(conflict(
                 "the agent still has work running in the background there",
             ));
