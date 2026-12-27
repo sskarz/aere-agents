@@ -2,10 +2,10 @@
 //! What a coordinator proposes, and the person starts from its card.
 
 use super::{Caller, Core, Done, blocking, number, place_apart, plain};
-use crate::agent_limits::{one_line, writer};
-use crate::projects::{plan_body, plan_on};
+use crate::agent_limits::{one_line, thread_level, writer};
+use crate::projects::{MAX_PLANS, Plan, plan_body, plan_on};
 use crate::thread::{Outgoing, ThreadCmd};
-use crate::{CoreResult, internal, lock};
+use crate::{CoreResult, internal};
 use aere_tools::answer::threads::{self as words, Problem};
 use aere_tools::{Planned, Refusal, limits};
 use aere_wire::PlanStep;
@@ -18,9 +18,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// A plan's card, and what is on it.
-struct Plan {
+struct Card {
     item: Item,
-    steps: Vec<PlanStep>,
+    plan: Plan,
 }
 
 impl Core {
@@ -36,23 +36,32 @@ impl Core {
             task: plain(&one.task),
             started: None,
         };
-        let steps = planned.into_iter().map(step).collect();
-        let shown = self.thread_call(&caller.me.id, |reply| ThreadCmd::PlanCard { steps, reply });
-        shown.await.map_err(super::trouble)?;
+        let plan = Plan {
+            steps: planned.into_iter().map(step).collect(),
+            by: writer(&caller.me),
+        };
+        let shown = self.thread_call(&caller.me.id, |reply| ThreadCmd::PlanCard { plan, reply });
+        shown.await.map_err(|err| match err.code {
+            ErrorCode::Conflict => Refusal(format!(
+                "You proposed {MAX_PLANS} plans since the person last wrote. Wait until they answer or press Start."
+            )),
+            _ => super::trouble(err),
+        })?;
         Ok(words::proposed(count))
     }
 
-    fn plan(&self, chat: &ThreadId, card: &ItemId) -> CoreResult<Plan> {
+    fn plan(&self, chat: &ThreadId, card: &ItemId) -> CoreResult<Card> {
         let item = self.with_store(|s| s.item(chat, card))?;
-        let plan = item.and_then(|item| {
-            let steps = plan_on(&item.body)?;
-            Some(Plan { item, steps })
+        let card = item.and_then(|item| {
+            let plan = plan_on(&item.body)?;
+            Some(Card { item, plan })
         });
-        plan.ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "that plan isn't there (any more)"))
+        card.ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "that plan isn't there (any more)"))
     }
 
     /// The person pressed Start on a plan's card. The words are still the
-    /// coordinator's, and its threads have no more rights than it has.
+    /// coordinator's, and its threads have no more rights than it has, nor
+    /// than it had when it wrote them.
     pub(crate) async fn start_planned(
         self: &Arc<Self>,
         project: &ProjectId,
@@ -65,7 +74,7 @@ impl Core {
         let root = PathBuf::from(&project.root_path);
         let has_commits = blocking(move || Ok(loft_git::has_commits(&root))).await;
         let has_commits = has_commits.unwrap_or(false);
-        let steps = self.plan(&me.id, card)?.steps;
+        let steps = self.plan(&me.id, card)?.plan.steps;
         let chosen = match step {
             Some(at) if at >= steps.len() => {
                 return Err(ErrorBody::new(
@@ -119,8 +128,9 @@ impl Core {
         at: usize,
         has_commits: bool,
     ) -> CoreResult<Option<Thread>> {
-        let mut steps = self.plan(&me.id, card)?.steps.into_iter();
-        let Some(step) = steps.nth(at).filter(|step| step.started.is_none()) else {
+        let Plan { steps, by } = self.plan(&me.id, card)?.plan;
+        let step = steps.into_iter().nth(at);
+        let Some(step) = step.filter(|step| step.started.is_none()) else {
             return Ok(None);
         };
         let harness = HarnessId(step.agent);
@@ -132,29 +142,36 @@ impl Core {
         let mut thread = self.new_thread(ThreadId::new(), project, harness, Some(step.title))?;
         place_apart(&mut thread, None, has_commits);
         self.hold_to(&mut thread, me);
+        let most = thread_level(by.mode);
+        if most < thread_level(me.permission_mode) && most < thread_level(thread.permission_mode) {
+            thread.permission_mode = Some(most);
+            thread.mode_id = None;
+            thread.mode_unsure = false;
+        }
         let message = Outgoing {
             text: step.task,
             attachments: Vec::new(),
             from: Some(MessageFrom::Coordinator),
-            most: Some(writer(me)),
+            most: Some(by),
         };
         let mut is_there = false;
         let marked = |thread: &Thread| {
             let named = number(thread).to_string();
             // (Nobody else starts one meanwhile: a second press waits here.)
-            let mut plan = self.plan(&me.id, card).map_err(super::trouble)?;
-            is_there = plan.steps.get(at).is_none_or(|step| step.started.is_some());
-            if is_there {
-                return Err(Refusal(String::new()));
-            }
-            plan.steps[at].started = Some(named);
-            Ok(vec![plan.changed().map_err(super::trouble)?])
+            let mut card = self.plan(&me.id, card)?;
+            let step = card.plan.steps.get_mut(at);
+            let Some(step) = step.filter(|step| step.started.is_none()) else {
+                is_there = true;
+                return Err(internal("it has a thread"));
+            };
+            step.started = Some(named);
+            Ok(vec![card.changed()?])
         };
         let created = self.create_with_message(&mut thread, message, StartedBy::Plan, marked);
         match created {
             Ok(()) => Ok(Some(thread)),
             Err(_) if is_there => Ok(None),
-            Err(why) => Err(ErrorBody::new(ErrorCode::Conflict, why.0)),
+            Err(why) => Err(why),
         }
     }
 
@@ -166,28 +183,29 @@ impl Core {
         at: usize,
         thread: &Thread,
     ) {
-        if let Err(err) = self.delete_thread(&thread.id).await {
+        // Put away it never begins, so the step is free from then on. In two
+        // strokes one of them could be left out.
+        let freed = || {
+            let mut card = self.plan(chat, card).ok()?;
+            let step = card.plan.steps.get_mut(at)?;
+            step.started = None;
+            card.changed().ok()
+        };
+        let away = self.archive_and(&thread.id, true, || freed().into_iter().collect());
+        let gone = match away.await {
+            Ok(_) => self.delete_thread(&thread.id).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = gone {
             tracing::warn!(thread = %thread.id, err = %err.message, "it wasn't deleted");
-            return;
-        }
-        let _starting = lock(&self.starting_threads);
-        let freed = self.plan(chat, card).and_then(|mut plan| {
-            let step = plan.steps.get_mut(at);
-            if let Some(step) = step.filter(|s| s.started == Some(number(thread).to_string())) {
-                step.started = None;
-            }
-            self.commit(vec![plan.changed()?])
-        });
-        if let Err(err) = freed {
-            tracing::warn!(err = %err.message, "a plan still names a thread that is gone");
         }
     }
 }
 
-impl Plan {
+impl Card {
     fn changed(self) -> CoreResult<Event> {
         let item = Item {
-            body: plan_body(&self.item.id, self.steps)?,
+            body: plan_body(&self.item.id, &self.plan)?,
             updated_at_ms: now_ms(),
             ..self.item
         };

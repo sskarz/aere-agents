@@ -156,7 +156,7 @@ pub(crate) enum ThreadCmd {
     },
     /// The agent proposes threads: a card with them.
     PlanCard {
-        steps: Vec<aere_wire::PlanStep>,
+        plan: projects::Plan,
         reply: Reply,
     },
     /// The agent says what it is at (`Response::Json`: `null`, or in how many
@@ -930,8 +930,8 @@ impl ThreadActor {
             ThreadCmd::ArtifactCard { card, reply } => {
                 let _ = reply.send(self.artifact_card(card));
             }
-            ThreadCmd::PlanCard { steps, reply } => {
-                let _ = reply.send(self.plan_card(steps));
+            ThreadCmd::PlanCard { plan, reply } => {
+                let _ = reply.send(self.plan_card(&plan));
             }
             ThreadCmd::SayDoing { text, reply } => {
                 let _ = reply.send(self.say_doing(text));
@@ -1793,14 +1793,29 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
-    fn plan_card(&mut self, steps: Vec<aere_wire::PlanStep>) -> CoreResult<Response> {
+    /// (`Conflict`: enough of them wait for the person.)
+    fn plan_card(&mut self, plan: &projects::Plan) -> CoreResult<Response> {
+        let mut waiting = 0;
+        self.core.with_store(|s| {
+            s.find_item_newest_first(&self.thread.id, |item| match &item.body {
+                // The person wrote since.
+                ItemBody::UserMessage { from: None, .. } => Some(()),
+                body => {
+                    waiting += usize::from(projects::plan_on(body).is_some());
+                    (waiting >= projects::MAX_PLANS).then_some(())
+                }
+            })
+        })?;
+        if waiting >= projects::MAX_PLANS {
+            return Err(ErrorBody::new(ErrorCode::Conflict, "enough plans wait"));
+        }
         let turn = self.turn.as_ref().map(|turn| turn.id.clone());
         let nothing = ItemBody::Card {
             card: serde_json::Value::Null,
             words: String::new(),
         };
         let mut item = self.new_item(turn, nothing, ItemStatus::Completed)?;
-        item.body = projects::plan_body(&item.id, steps)?;
+        item.body = projects::plan_body(&item.id, plan)?;
         self.core.commit(vec![Event::ItemUpserted { item }])?;
         Ok(Response::Ok)
     }
@@ -2637,6 +2652,7 @@ impl ThreadActor {
         let left = self.thread.left.take();
         self.thread.left = left.filter(|left| carries_on || needs_mode(left));
         self.thread.ran_low = false;
+        self.thread.doing = None;
         if self.thread.limit.take().is_some() {
             self.thread.low = None;
         }
@@ -3849,7 +3865,8 @@ impl ThreadActor {
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
         if key.is_some() {
-            self.core.give_skills(&self.thread);
+            let env = crate::agent_env(&base_env, &hcfg);
+            self.core.give_skills(&self.thread, &env);
         }
         let cfg = SessionConfig {
             thread_label: self.thread.id.to_string(),
@@ -5436,6 +5453,22 @@ mod reply_tests {
         assert_eq!(minutes(10).map(|d| d.as_secs()), Some(600));
         let longest = minutes(u64::MAX).unwrap();
         assert!(tokio::time::Instant::now().checked_add(longest).is_some());
+    }
+
+    #[test]
+    fn a_thread_says_what_it_is_at_only_so_often() {
+        for (since, wait) in [
+            (0, Some(10)),
+            (1, Some(10)),
+            (9_000, Some(1)),
+            (9_999, Some(1)),
+            (10_000, None),
+            (99_000, None),
+            // The clock was put back.
+            (-1, None),
+        ] {
+            assert_eq!(wait_to_say(1_000_000, 1_000_000 + since), wait, "{since}");
+        }
     }
 
     #[test]

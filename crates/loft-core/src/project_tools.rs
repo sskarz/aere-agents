@@ -11,7 +11,7 @@ use crate::agent_limits::{one_line, thread_level, writer};
 use crate::projects::{sender, wire};
 use crate::thread::{Outgoing, Room, ThreadCmd};
 use crate::worktrees::blocking;
-use crate::{AgentPass, Core, CoreResult, internal, lock};
+use crate::{AgentPass, Core, CoreResult, harness_config, internal, lock};
 use aere_inbox::{NotForwarded, Reported, Separation, Unsent, separation};
 use aere_tools::answer::Said;
 use aere_tools::answer::artifacts as artifact_words;
@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 mod earlier;
 mod plan;
-pub(crate) mod skills;
+mod skills;
 
 /// Rows of `list_threads`.
 const LISTED: usize = 40;
@@ -174,7 +174,7 @@ fn said(items: Vec<Item>, by: Agent) -> impl Iterator<Item = Said> {
         }
         ItemBody::ToolCall { title, .. } => Some(Said::Did(title)),
         ItemBody::Notice { text, .. } | ItemBody::Error { text } => Some(Said::Notice(text)),
-        ItemBody::Card { words, .. } if !words.is_empty() => Some(Said::Notice(words)),
+        ItemBody::Card { words, .. } if !words.is_empty() => Some(Said::Did(words)),
         _ => None,
     })
 }
@@ -193,7 +193,7 @@ impl Core {
             },
             asks_by_itself: me.harness.as_str() == HarnessId::CLAUDE,
             remembers: self.config().threads.remember_chats && me.role.is_none() && in_chats(),
-            carries_on: earlier::carries_on(me),
+            carries_on: self.carries_on(me),
         }
     }
 
@@ -220,7 +220,9 @@ impl Core {
             let place = self.caller(&me.id)?.place(&me);
             seat.instructions("", Some(&place), false)
         };
-        let missing: Vec<_> = (self.give_skills(&me).into_iter())
+        let env = self.env_async().await;
+        let env = crate::agent_env(&env, &harness_config(&self.config(), &me.harness));
+        let missing: Vec<_> = (self.give_skills(&me, &env).into_iter())
             .map(aere_tools::skill::Skill::name)
             .collect();
         let instructions = match missing.as_slice() {
@@ -310,7 +312,7 @@ impl Core {
                 words,
                 before,
                 message,
-            } => self.earlier_chat(&caller.me, &words, before, message),
+            } => self.earlier_chat(caller.me, &words, before, message).await,
         }
     }
 
@@ -521,7 +523,8 @@ impl Core {
 
         self.create_with_message(&mut thread, message, StartedBy::Coordinator, |_| {
             Ok(Vec::new())
-        })?;
+        })
+        .map_err(trouble)?;
         if let Some(id) = wire(thread.id.as_str()).filter(|_| forwarded) {
             self.was_forwarded(project, id);
         }
@@ -610,23 +613,24 @@ impl Core {
         thread: &mut Thread,
         message: Outgoing,
         by: StartedBy,
-        also: impl FnOnce(&Thread) -> Result<Vec<Event>, Refusal>,
-    ) -> Result<(), Refusal> {
+        also: impl FnOnce(&Thread) -> CoreResult<Vec<Event>>,
+    ) -> CoreResult<()> {
+        let refused = |why: Problem| ErrorBody::new(ErrorCode::Conflict, Refusal::from(why).0);
         // How many there are is counted before the next one comes.
         let starting = lock(&self.starting_threads);
         let project = self.project(&thread.project_id);
-        let project = project.map_err(|_| Problem::ProjectGone)?;
-        if self.is_full(&project.id, &starting).map_err(trouble)? {
+        let project = project.map_err(|_| refused(Problem::ProjectGone))?;
+        if self.is_full(&project.id, &starting)? {
             return Err(match by {
-                StartedBy::Plan => Refusal(PLAN_FULL.to_owned()),
-                _ => Problem::ThreadsFull.into(),
+                StartedBy::Plan => ErrorBody::new(FULL, PLAN_FULL),
+                _ => refused(Problem::ThreadsFull),
             });
         }
         // (What the person starts isn't counted.)
         if by == StartedBy::Coordinator && !self.may_start(&project.id) {
-            return Err(Problem::StartedTooMany.into());
+            return Err(refused(Problem::StartedTooMany));
         }
-        thread.role = self.role_in(&project, by).map_err(trouble)?;
+        thread.role = self.role_in(&project, by)?;
         let also = also(thread)?;
         let created = Event::ThreadCreated {
             thread: thread.clone(),
@@ -644,8 +648,7 @@ impl Core {
             }],
         };
         let events = [created, queued].into_iter().chain(also).collect();
-        self.commit(events).map_err(trouble)?;
-        Ok(())
+        self.commit(events).map(|_| ())
     }
 
     // MARK: Writing to each other

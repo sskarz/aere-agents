@@ -42,10 +42,10 @@ pub struct DaemonOptions {
     pub paths: Paths,
     pub harnesses: Vec<Arc<dyn Harness>>,
     pub capture_login_env: bool,
-    /// Put Aere's skills into the agents' folders, if this is the installed app.
     /// Ask npm and Homebrew for the agents' latest releases, and models.dev
     /// for prices, when an app shows them; and Google for a browser when the
-    /// person sets one up (off in tests).
+    /// person sets one up (off in tests). Also puts Aere's skills into the
+    /// agents' folders, if this is the installed app.
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
     pub mcp_bridge: Option<loft_core::McpBridge>,
@@ -68,12 +68,19 @@ pub fn browser_parts() -> loft_core::BrowserParts {
     }
 }
 
-/// The person's home folder, if `paths` are those of the app they installed:
-/// no other writes into their agents' folders.
-fn home_of_the_installed(paths: &Paths) -> Option<std::path::PathBuf> {
-    let home = std::env::home_dir()?;
-    let is_usual = !loft_config::is_dev_build() && paths.home == home.join(".agentloft");
-    is_usual.then_some(home)
+/// Whether the daemon with its files in `ours` is the one of the app that the
+/// person installed. No other writes into their agents' folders.
+fn is_installed(ours: &std::path::Path, home: &std::path::Path, is_dev: bool) -> bool {
+    !is_dev && ours == home.join(".agentloft")
+}
+
+#[test]
+fn only_the_installed_app_puts_skills_there() {
+    let home = std::path::Path::new("home");
+    assert!(is_installed(&home.join(".agentloft"), home, false));
+    assert!(!is_installed(&home.join(".agentloft"), home, true));
+    assert!(!is_installed(&home.join(".agentloft-dev"), home, false));
+    assert!(!is_installed(std::path::Path::new("else"), home, false));
 }
 
 /// A running daemon. Dropping it does not stop it; call [`Daemon::shutdown`].
@@ -139,8 +146,9 @@ impl Daemon {
                 artifacts_file: Some(paths.artifacts_file()),
                 skills_home: opts
                     .check_agent_updates
-                    .then(|| home_of_the_installed(&paths))
-                    .flatten(),
+                    .then(std::env::home_dir)
+                    .flatten()
+                    .filter(|home| is_installed(&paths.home, home, loft_config::is_dev_build())),
                 paths: Some(paths.clone()),
                 attachments_dir: paths.attachments_dir(),
                 secrets_dir: paths.secrets_dir(),

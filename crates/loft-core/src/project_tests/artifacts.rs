@@ -855,13 +855,28 @@ async fn it_is_saved_where_the_person_says() {
             .await
     );
     // Its name says what it is.
-    for name in ["no", "no.sh", ".md", "no.md.command"] {
-        assert!(
-            !lead
-                .saved(of("Prices"), ArtifactFormat::Markdown, &to(name))
-                .await,
-            "{name}"
-        );
+    for (what, format, name) in [
+        ("Prices", ArtifactFormat::Markdown, "no"),
+        ("Prices", ArtifactFormat::Markdown, "no.sh"),
+        ("Prices", ArtifactFormat::Markdown, ".md"),
+        ("Prices", ArtifactFormat::Markdown, "no.md.command"),
+        ("Prices", ArtifactFormat::Pdf, "no.md"),
+        ("Photo", ArtifactFormat::Image, "no.png"),
+        ("Photo", ArtifactFormat::Png, "no.jpg"),
+        ("Site", ArtifactFormat::Folder, "no.app"),
+    ] {
+        assert!(!lead.saved(of(what), format, &to(name)).await, "{name}");
+    }
+    for (what, format, name) in [
+        ("Prices", ArtifactFormat::Markdown, "X2.MD"),
+        ("Photo", ArtifactFormat::Image, "p2.jpeg"),
+        ("Site", ArtifactFormat::Folder, "Site 1.2"),
+    ] {
+        assert!(lead.saved(of(what), format, &to(name)).await, "{name}");
+        let made = to(name);
+        std::fs::remove_file(&made)
+            .or_else(|_| std::fs::remove_dir_all(&made))
+            .unwrap();
     }
     let nowhere = to("no").join("where.md");
     assert!(

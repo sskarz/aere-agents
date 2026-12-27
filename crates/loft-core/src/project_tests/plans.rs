@@ -20,7 +20,7 @@ impl Lead {
     async fn proposes(&self, titles: &[&str]) -> ItemId {
         let proposed = self.call("propose_threads", planned(titles)).await;
         assert!(!proposed.is_error, "{}", proposed.text);
-        plan(self.daemon.core.as_ref(), &self.chat).unwrap().0
+        plan(&self.daemon.core, &self.chat).unwrap().0
     }
 
     async fn starts(&self, card: &ItemId, step: Option<usize>) -> Result<(), ErrorCode> {
@@ -41,7 +41,7 @@ fn plan(core: &Core, chat: &ThreadId) -> Option<(ItemId, Vec<aere_wire::PlanStep
     let mut plans = items
         .iter()
         .rev()
-        .filter_map(|item| Some((item.id.clone(), crate::projects::plan_on(&item.body)?)));
+        .filter_map(|item| Some((item.id.clone(), crate::projects::plan_on(&item.body)?.steps)));
     plans.next()
 }
 
@@ -137,11 +137,24 @@ async fn a_plan_pressed_at_once_starts_each_once() {
     let lead = Arc::new(Lead::new(rest).await);
     let card = lead.proposes(&TITLES).await;
     let mut presses = tokio::task::JoinSet::new();
-    for nth in 0..8 {
+    // All have seen that nothing is started before the first one starts it.
+    let core = lead.daemon.core.clone();
+    let (held, is_held) = tokio::sync::oneshot::channel();
+    let (go, waits) = std::sync::mpsc::channel();
+    let holds = std::thread::spawn(move || {
+        let _starting = crate::lock(&core.starting_threads);
+        held.send(()).unwrap();
+        waits.recv().unwrap();
+    });
+    is_held.await.unwrap();
+    for nth in 0..3 {
         let (lead, card) = (lead.clone(), card.clone());
-        let step = (nth % 2 == 1).then_some(nth % 3);
+        let step = (nth > 0).then_some(nth);
         presses.spawn(async move { lead.starts(&card, step).await });
     }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    go.send(()).unwrap();
+    holds.join().unwrap();
     for pressed in presses.join_all().await {
         assert!(matches!(pressed, Ok(()) | Err(ErrorCode::Conflict)));
     }
@@ -170,11 +183,114 @@ async fn a_plan_gets_no_more_than_its_coordinator() {
     // One place for two.
     let full = start(&lead.daemon.core, &lead.project, &card, None).await;
     let full = full.unwrap_err();
-    assert_eq!(full.code, ErrorCode::Conflict);
+    assert_eq!(full.code, ErrorCode::Unsupported);
     assert!(full.message.contains("Resolve one first"), "{full:?}");
     assert_eq!(lead.threads().len(), 6);
     let started = lead.started();
     assert_eq!(started.iter().filter(|one| one.is_some()).count(), 2);
+}
+
+/// Nor more than it had when it wrote it: the person gave it more for
+/// something else.
+#[tokio::test]
+async fn a_plan_keeps_to_the_rights_it_was_written_with() {
+    let lead = Lead::new(rest).await;
+    lead.mode(&lead.chat, PermissionMode::ReadOnly).await;
+    let card = lead.proposes(&TITLES).await;
+    lead.mode(&lead.chat, PermissionMode::FullAccess).await;
+    lead.starts(&card, Some(0)).await.unwrap();
+    let thread = lead.threads().remove(0);
+    assert_eq!(thread.permission_mode, Some(PermissionMode::ReadOnly));
+
+    // Less than then is less.
+    let lead = Lead::new(rest).await;
+    lead.mode(&lead.chat, PermissionMode::Auto).await;
+    let card = lead.proposes(&TITLES[..1]).await;
+    lead.mode(&lead.chat, PermissionMode::ReadOnly).await;
+    lead.starts(&card, None).await.unwrap();
+    let thread = lead.threads().remove(0);
+    assert_eq!(thread.permission_mode, Some(PermissionMode::ReadOnly));
+}
+
+/// The person isn't left with cards without end.
+#[tokio::test]
+async fn so_many_plans_and_no_more() {
+    let lead = Lead::new(rest).await;
+    for _ in 0..3 {
+        lead.proposes(&TITLES).await;
+    }
+    let more = lead.call("propose_threads", planned(&TITLES)).await;
+    assert!(
+        more.is_error && more.text.contains("3 plans"),
+        "{}",
+        more.text
+    );
+    assert_eq!(lead.cards().len(), 3);
+    lead.person_writes("Another one.").await;
+    lead.proposes(&TITLES).await;
+}
+
+/// Neither on the card nor in what the thread gets.
+#[tokio::test]
+async fn a_plan_names_no_chat_for_the_person() {
+    use loft_protocol::thread_ref::{CLOSE, ID, OPEN, ids};
+    let lead = Lead::new(rest).await;
+    let named = format!("Look at {OPEN}Taxes{ID}0193{CLOSE}");
+    let one = json!({ "agent": HAND, "title": named, "task": named });
+    let proposed = lead
+        .call("propose_threads", json!({ "threads": [one] }))
+        .await;
+    assert!(!proposed.is_error, "{}", proposed.text);
+    let (card, steps) = plan(&lead.daemon.core, &lead.chat).unwrap();
+    assert_eq!(
+        ids(&steps[0].title).count() + ids(&steps[0].task).count(),
+        0
+    );
+    lead.starts(&card, None).await.unwrap();
+    assert_eq!(ids(&lead.threads().remove(0).title).count(), 0);
+}
+
+/// Where each has a copy of its own a plan's thread has one too, and a command
+/// of the project's is asked about, as with any thread an agent started.
+#[tokio::test]
+async fn a_plans_thread_has_its_own_copy_and_asks_about_the_setup() {
+    let machine = Machine::new(rest, rest);
+    let work = machine.path("work");
+    std::fs::create_dir_all(work.join(".agentloft")).unwrap();
+    let setup = "[worktree]\nsetup = \"echo > ran.txt\"\n";
+    std::fs::write(work.join(".agentloft/config.toml"), setup).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "."],
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "setup"],
+    ] {
+        crate::tests::git(&work, args);
+    }
+    let lead = Lead::on(machine).await;
+    let apart = Request::SetProjectDefaults {
+        project_id: lead.project.clone(),
+        defaults: loft_protocol::ProjectDefaults {
+            worktree: Some(true),
+            ..Default::default()
+        },
+    };
+    lead.daemon.core.handle(apart).await.unwrap();
+    let card = lead.proposes(&TITLES[..1]).await;
+    let core = lead.daemon.core.clone();
+    let (project, of) = (lead.project.clone(), card.clone());
+    let started = tokio::spawn(async move { start(&core, &project, &of, None).await });
+    until("it asks", || {
+        let threads = lead.threads();
+        threads
+            .first()
+            .is_some_and(|t| t.status == ThreadStatus::WaitingApproval)
+    })
+    .await;
+    let thread = lead.threads().remove(0);
+    let copy = Path::new(&thread.cwd);
+    assert!(copy.join(".agentloft").is_dir() && copy != work, "{copy:?}");
+    assert!(!copy.join("ran.txt").exists());
+    started.await.unwrap().unwrap();
 }
 
 /// What can't begin can be pressed again.
@@ -214,7 +330,7 @@ async fn an_agent_that_isnt_there_is_not_proposed() {
 /// Killed at every point: each step has its thread, or can be started still.
 #[test]
 fn a_plan_is_started_once_wherever_the_daemon_is_killed() {
-    async fn run(kill: Option<usize>) -> usize {
+    async fn run(kill: Option<usize>, is_broken: bool) -> usize {
         let machine = Machine::new(rest, rest);
         let daemon = machine.start(None);
         let (project, chat) = daemon.open(&machine.path("work")).await.unwrap();
@@ -222,8 +338,10 @@ fn a_plan_is_started_once_wherever_the_daemon_is_killed() {
         let proposed = call(&daemon.core, &agent, "propose_threads", planned(&TITLES)).await;
         assert!(!proposed.is_error, "{}", proposed.text);
         let (card, _) = plan(&daemon.core, &chat).unwrap();
+        daemon.life.ends_after(0);
         drop(daemon);
 
+        crate::lock(&machine.log).is_broken = is_broken;
         let daemon = machine.start(kill);
         // (Nobody hears how it went.)
         let _ = start(&daemon.core, &project, &card, Some(1)).await;
@@ -232,8 +350,14 @@ fn a_plan_is_started_once_wherever_the_daemon_is_killed() {
         daemon.life.ends_after(0);
         drop(daemon);
 
+        crate::lock(&machine.log).is_broken = false;
         let daemon = machine.start(None);
         let core = &daemon.core;
+        let threads_of = |core: &Core, project: &ProjectId| {
+            let mut threads = threads_of(core, project);
+            threads.retain(|t| t.status != ThreadStatus::Archived);
+            threads
+        };
         let (_, steps) = plan(core, &chat).unwrap();
         let threads = threads_of(core, &project);
         let named = steps.iter().filter_map(|step| step.started.clone());
@@ -256,10 +380,14 @@ fn a_plan_is_started_once_wherever_the_daemon_is_killed() {
         }
         writes
     }
-    let writes = alone(run(None));
-    assert!(writes > 3, "{writes}");
-    for kill in 0..=writes {
-        alone(run(Some(kill)));
+    // Also when the agents' programs don't start: a step whose thread is put
+    // away again is free.
+    for is_broken in [false, true] {
+        let writes = alone(run(None, is_broken));
+        assert!(writes > 3, "{writes}");
+        for kill in 0..=writes {
+            alone(run(Some(kill), is_broken));
+        }
     }
 }
 
@@ -267,8 +395,9 @@ fn a_plan_is_started_once_wherever_the_daemon_is_killed() {
 
 #[tokio::test]
 async fn a_thread_says_what_it_is_at() {
-    let lead = Lead::new(toil).await;
+    let lead = Lead::new(rest).await;
     let thread = lead.thread("Look.").await;
+    lead.rests(&thread.id).await;
     let core = &lead.daemon.core;
     let (_key, agent) = crate::tests::agent_of(core, &thread.id);
     let doing = || core.load_thread(&thread.id).unwrap().doing;
@@ -282,17 +411,11 @@ async fn a_thread_says_what_it_is_at() {
     let after = core.load_thread(&thread.id).unwrap().updated_at_ms;
     assert_eq!(before, after);
 
-    // Not every step.
-    let soon = say("Writing").await;
-    assert!(soon.text.starts_with("Kept the last"), "{}", soon.text);
-    assert_eq!(doing().unwrap().text, "Reading the tests");
-
     let of_coordinator = lead.call("update_status", json!({ "text": "Hi" })).await;
     assert!(of_coordinator.is_error);
-    let id = thread.id.clone();
-    let lead = lead.again().await;
-    let doing = lead.daemon.core.load_thread(&id).unwrap().doing;
-    assert_eq!(doing.unwrap().text, "Reading the tests");
+    // It was about what it did then.
+    lead.daemon.write(&thread.id, "Now this.").await;
+    assert_eq!(doing(), None);
 }
 
 // MARK: What was said before
@@ -360,6 +483,7 @@ async fn what_was_said_before_another_agent_went_on() {
     for said in ["Paint the roof.", "Take red.", "Heard: Take red."] {
         assert!(all.contains(said), "{all}");
     }
+    assert!(all.contains("Codex") && !all.contains("Claude"), "{all}");
     // That it was there for itself.
     assert!(!all.contains("Now the walls."), "{all}");
     let found = lead.earlier(id, json!({ "query": "red" })).await.text;
@@ -378,6 +502,104 @@ async fn what_was_said_before_another_agent_went_on() {
         "{all}"
     );
     assert!(!all.contains("And the floor."), "{all}");
+}
+
+/// A command of the agent's own goes to it without what was before.
+#[tokio::test]
+async fn what_was_said_before_a_command_was_the_first() {
+    let lead = Lead::with(chat, chat).await;
+    let id = &lead.thread("Paint the roof.").await.id;
+    lead.says(id, "Take red.").await;
+    lead.goes_on_with(id, LEAD).await;
+    lead.says(id, "/paint").await;
+    let all = lead.earlier(id, json!({})).await.text;
+    assert!(
+        all.contains("Take red.") && !all.contains("/paint"),
+        "{all}"
+    );
+    lead.says(id, "Now the walls.").await;
+    let all = lead.earlier(id, json!({})).await.text;
+    assert!(
+        all.contains("Take red.") && !all.contains("/paint"),
+        "{all}"
+    );
+}
+
+/// The person had it forgotten.
+#[tokio::test]
+async fn nothing_from_before_a_clear() {
+    let lead = Lead::with(chat, chat).await;
+    let id = &lead.thread("Paint the roof.").await.id;
+    lead.says(id, "/clear").await;
+    lead.says(id, "Take red.").await;
+    lead.goes_on_with(id, LEAD).await;
+    lead.says(id, "Go on.").await;
+    let all = lead.earlier(id, json!({})).await.text;
+    assert!(all.contains("Take red."), "{all}");
+    assert!(
+        !all.contains("Paint the roof.") && !all.contains("/clear"),
+        "{all}"
+    );
+    // (Another text: a test's person says nothing twice.)
+    lead.says(id, "/clear it").await;
+    lead.says(id, "Take green.").await;
+    assert!(lead.earlier(id, json!({})).await.is_error);
+}
+
+/// A fork that its agent has whole: what another one did before is in none
+/// of its sessions, and of another project's chat it hears nothing.
+#[tokio::test]
+async fn what_was_said_before_in_the_chat_a_fork_was_made_from() {
+    let lead = Lead::with(chat, chat).await;
+    let first = lead.thread("Paint the roof.").await.id;
+    lead.says(&first, "Take red.").await;
+    lead.goes_on_with(&first, LEAD).await;
+    lead.says(&first, "Now the walls.").await;
+    let fork = Request::ForkThread {
+        thread_id: first.clone(),
+        harness: None,
+        share_workspace: true,
+        at_turn: None,
+    };
+    let core = &lead.daemon.core;
+    let Ok(Response::Forked { mut thread, .. }) = core.handle(fork).await else {
+        panic!()
+    };
+    // (The stand-ins can't fork by themselves.)
+    let made = |thread: &Thread| {
+        let thread = thread.clone();
+        core.commit(vec![loft_protocol::Event::ThreadUpdated { thread }])
+            .unwrap();
+    };
+    thread.parent.as_mut().unwrap().kind = ForkKind::Native;
+    made(&thread);
+    assert!(lead.has_tool(&thread.id, "earlier_chat").await);
+    let all = lead.earlier(&thread.id, json!({})).await.text;
+    assert!(
+        all.contains("Take red.") && !all.contains("Now the walls."),
+        "{all}"
+    );
+
+    // Another one goes on in the fork: it has none of it.
+    lead.goes_on_with(&thread.id, HAND).await;
+    lead.says(&thread.id, "Go on.").await;
+    let all = lead.earlier(&thread.id, json!({})).await.text;
+    assert!(
+        all.contains("Take red.") && all.contains("Now the walls."),
+        "{all}"
+    );
+
+    // One that an agent started doesn't go on from who started it.
+    let mut thread = core.load_thread(&thread.id).unwrap();
+    thread.harness_sessions.clear();
+    thread.parent.as_mut().unwrap().kind = ForkKind::Spawned;
+    made(&thread);
+    assert!(!lead.has_tool(&thread.id, "earlier_chat").await);
+    thread.parent.as_mut().unwrap().kind = ForkKind::Handoff;
+    thread.project_id = rules::other_project(&lead, "Site").await;
+    made(&thread);
+    let theirs = lead.earlier(&thread.id, json!({})).await;
+    assert!(theirs.is_error, "{}", theirs.text);
 }
 
 /// A chat that was made from another one, for another agent.
@@ -423,12 +645,15 @@ async fn what_was_said_in_the_chat_it_was_made_from() {
 async fn an_agent_has_aeres_skills_when_it_starts() {
     let mut machine = Machine::new(rest, rest);
     machine.skills_home = Some(machine.path("home"));
+    let of = |folder: &str| machine.path("home").join(folder).join("skills");
+    crate::lock(&machine.log).looks_for = vec![of(".claude").join("aere-projects/SKILL.md")];
     let lead = Lead::on(machine).await;
     let there = |folder: &str, skill: &str| {
         let file = lead.machine.path("home").join(folder);
         file.join("skills").join(skill).join("SKILL.md").is_file()
     };
     lead.person_writes("Begin.").await;
+    assert_eq!(crate::lock(&lead.machine.log).found, [true]);
     lead.thread("Look.").await;
     for folder in [".claude", ".agents"] {
         assert!(there(folder, "aere-projects"), "{folder}");
@@ -444,6 +669,16 @@ async fn an_agent_has_aeres_skills_when_it_starts() {
         value["instructions"].as_str().unwrap().to_owned()
     };
     assert!(!told(&lead).await.contains("skill here"));
+    // One that is gone is put there again.
+    std::fs::remove_dir_all(lead.machine.path("home/.claude")).unwrap();
+    assert!(!told(&lead).await.contains("skill here"));
+    assert!(there(".claude", "aere-projects"));
+    // A chat outside projects has the one about its memory instead.
+    std::fs::remove_dir_all(lead.machine.path("home/.claude")).unwrap();
+    let chat = notes::new_chat(&lead.daemon.core).await;
+    let its = chat.tools().await["instructions"].to_string();
+    assert!(!its.contains("skill here"), "{its}");
+    assert!(there(".claude", "aere-memory") && !there(".claude", "aere-projects"));
 
     // Aere puts none there: it doesn't send the agent looking for them.
     let without = Lead::new(rest).await;

@@ -763,7 +763,8 @@ async fn a_plan_is_started_from_its_card() {
 
     for (n, code, words) in [
         (30, ErrorCode::Conflict, "That is started already."),
-        (31, ErrorCode::Internal, CANT_DO),
+        (31, ErrorCode::Unsupported, "That is started already."),
+        (32, ErrorCode::Internal, CANT_DO),
     ] {
         let no = ErrorBody::new(code, "That is started already.");
         room.engine.state().refuses = Some(("StartPlanned", no));
@@ -788,6 +789,8 @@ async fn a_thread_at_work_says_what_it_is_at() {
     let words = line(ThreadStatus::Running, "Reading\nthe tests").await;
     assert_eq!(words, "Reading the tests");
     assert_eq!(line(ThreadStatus::Running, "").await, "Working\u{2026}");
+    let long = line(ThreadStatus::Running, &"a".repeat(500)).await;
+    assert!(long.chars().count() <= 161, "{long}");
     // Once it rests that isn't so any more.
     assert_ne!(line(ThreadStatus::Idle, "Reading").await, "Reading");
 }

@@ -27,9 +27,10 @@ use loft_protocol::{
     AttachmentRef, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId,
     ItemBody, ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage,
     RequestId, RequestKind, RequestReply, RequestStatus, Response, RuntimeRequest, StartedBy,
-    Thread, ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus,
+    Thread, ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus, Writer,
 };
 use loft_store::{InboxWrite, Store, now_ms};
+use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -1269,16 +1270,36 @@ pub(crate) fn artifact_on(body: &ItemBody) -> Option<ArtifactCard> {
     }
 }
 
-/// The card for what a coordinator proposes to start.
-pub(crate) fn plan_body(id: &ItemId, items: Vec<PlanStep>) -> CoreResult<ItemBody> {
-    body_with(id, CardKind::Plan { items })
+/// Plans in a chat since the person last wrote there.
+pub(crate) const MAX_PLANS: usize = 3;
+
+/// What a coordinator proposes to start.
+pub(crate) struct Plan {
+    pub steps: Vec<PlanStep>,
+    /// What the coordinator might do when it wrote that.
+    pub by: Writer,
 }
 
-pub(crate) fn plan_on(body: &ItemBody) -> Option<Vec<PlanStep>> {
-    match kind_on(body)? {
-        CardKind::Plan { items } => Some(items),
-        _ => None,
+/// Beside what a card shows.
+const PLANNED_BY: &str = "by";
+
+pub(crate) fn plan_body(id: &ItemId, plan: &Plan) -> CoreResult<ItemBody> {
+    let items = plan.steps.clone();
+    let mut body = body_with(id, CardKind::Plan { items })?;
+    if let ItemBody::Card { card, .. } = &mut body {
+        card[PLANNED_BY] = serde_json::to_value(&plan.by).map_err(internal)?;
     }
+    Ok(body)
+}
+
+pub(crate) fn plan_on(body: &ItemBody) -> Option<Plan> {
+    let (ItemBody::Card { card, .. }, CardKind::Plan { items }) = (body, kind_on(body)?) else {
+        return None;
+    };
+    Some(Plan {
+        steps: items,
+        by: Writer::deserialize(&card[PLANNED_BY]).ok()?,
+    })
 }
 
 /// The thread a card is about.

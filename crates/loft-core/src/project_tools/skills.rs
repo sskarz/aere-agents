@@ -3,16 +3,24 @@
 //! short because these say the rest.
 
 use super::Core;
-use crate::lock;
 use aere_tools::skill::Skill;
 use aere_tools::{Role, Seat};
 use loft_protocol::{HarnessId, Thread};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Where an agent reads the person's skills, under their home folder. `None`:
-/// nobody knows.
-fn folder(agent: &HarnessId) -> Option<&'static [&'static str]> {
+/// nobody knows, or the person moved it.
+fn folder(agent: &HarnessId, env: &HashMap<String, String>) -> Option<&'static [&'static str]> {
+    let moves = match agent.as_str() {
+        HarnessId::CLAUDE => "CLAUDE_CONFIG_DIR",
+        HarnessId::OPENCODE => "XDG_CONFIG_HOME",
+        _ => "",
+    };
+    if env.get(moves).is_some_and(|to| !to.is_empty()) {
+        return None;
+    }
     Some(match agent.as_str() {
         HarnessId::CLAUDE => &[".claude", "skills"],
         HarnessId::CODEX => &[".agents", "skills"],
@@ -36,30 +44,25 @@ fn of_seat(seat: Seat) -> impl Iterator<Item = Skill> {
 impl Core {
     /// Puts the skills that `me`'s agent is told to read where it finds them:
     /// before it starts, because it looks once. Gives those that aren't there.
-    pub(crate) fn give_skills(&self, me: &Thread) -> Vec<Skill> {
+    /// `env`: what it starts with.
+    pub(crate) fn give_skills(&self, me: &Thread, env: &HashMap<String, String>) -> Vec<Skill> {
         let seat = self.seat(me);
         let home = self.opts().skills_home.as_deref();
-        let place = folder(&me.harness).zip(home);
+        let place = folder(&me.harness, env).zip(home);
         let is_there = |skill: Skill| {
             let Some((folder, home)) = place else {
                 return false;
             };
-            let mut given = lock(&self.skills);
-            *given.entry((folder, skill.name())).or_insert_with(|| {
-                let text = skill.text(cfg!(target_os = "macos"));
-                let put = put(home, folder, skill.name(), &text);
-                if let Err(err) = &put {
-                    tracing::warn!(agent = %me.harness, skill = skill.name(), %err, "a skill isn't there");
-                }
-                put.is_ok()
-            })
+            let text = skill.text(cfg!(target_os = "macos"));
+            let put = put(home, folder, skill.name(), &text);
+            if let Err(err) = &put {
+                tracing::warn!(agent = %me.harness, skill = skill.name(), %err, "a skill isn't there");
+            }
+            put.is_ok()
         };
         of_seat(seat).filter(|skill| !is_there(*skill)).collect()
     }
 }
-
-/// `(where agents read skills, a skill's name)`, and whether it is there.
-pub(crate) type Given = std::collections::HashMap<(&'static [&'static str], &'static str), bool>;
 
 /// Only where the person's own folders lead, and over nothing but an earlier
 /// version of the same skill.
@@ -113,6 +116,29 @@ fn put(home: &Path, folder: &[&str], name: &str, text: &str) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_agent_has_its_folder() {
+        let is_at = |agent: &str, env: &[(&str, &str)]| {
+            let env = env.iter().map(|(k, v)| ((*k).into(), (*v).into()));
+            folder(&HarnessId(agent.into()), &env.collect()).map(|parts| parts.join("/"))
+        };
+        for (agent, at) in [
+            ("claude", ".claude/skills"),
+            ("codex", ".agents/skills"),
+            ("antigravity", ".gemini/skills"),
+            ("copilot", ".copilot/skills"),
+            ("opencode", ".config/opencode/skills"),
+        ] {
+            assert_eq!(is_at(agent, &[]).as_deref(), Some(at));
+        }
+        assert_eq!(is_at("mine", &[]), None);
+        // The person moved it.
+        assert_eq!(is_at("claude", &[("CLAUDE_CONFIG_DIR", "/x")]), None);
+        assert_eq!(is_at("opencode", &[("XDG_CONFIG_HOME", "/x")]), None);
+        assert!(is_at("claude", &[("CLAUDE_CONFIG_DIR", "")]).is_some());
+        assert!(is_at("codex", &[("XDG_CONFIG_HOME", "/x")]).is_some());
+    }
 
     const FOLDER: &[&str] = &[".config", "opencode", "skills"];
     const NEW: &str = "---\nname: a\n---\nNew.";

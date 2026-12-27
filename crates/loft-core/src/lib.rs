@@ -330,7 +330,8 @@ pub struct Core {
     pages: pages::Pages,
     /// What agents made for the person.
     shelf: project_artifacts::Shelf,
-    skills: Mutex<project_tools::skills::Given>,
+    /// Held while what was said before is read for an agent.
+    earlier: tokio::sync::Mutex<()>,
     setup: Arc<browser_app::Setup>,
     /// The sites the person let agents use there (ADR-0017 §11).
     sites: sites::Sites,
@@ -583,7 +584,7 @@ impl Core {
             projects: projects::Projects::open(&store, opts.inbox_speed),
             starting_threads: Mutex::default(),
             shelf: Default::default(),
-            skills: Mutex::default(),
+            earlier: Default::default(),
             setup,
             agent_keys: Default::default(),
             devices,

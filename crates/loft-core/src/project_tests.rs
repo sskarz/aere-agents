@@ -123,6 +123,9 @@ struct Log {
     is_broken: bool,
     /// How often one of them didn't.
     failed_starts: usize,
+    /// Looked for whenever an agent starts, and whether it was there.
+    looks_for: Vec<PathBuf>,
+    found: Vec<bool>,
     /// What the person decided, by what the agent asked.
     decided: HashMap<String, DecisionKind>,
 }
@@ -265,6 +268,8 @@ impl Harness for StandIn {
             let mut log = crate::lock(&self.log);
             log.failed_starts += usize::from(log.is_broken);
             anyhow::ensure!(!log.is_broken, "no such program");
+            let found = log.looks_for.iter().all(|file| file.is_file());
+            log.found.push(found);
         }
         let (handle, ends) = SessionHandle::pair();
         let core = self.core.get().and_then(Weak::upgrade).unwrap();

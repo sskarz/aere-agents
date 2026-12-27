@@ -252,7 +252,11 @@ pub(crate) async fn press_card(
                 step,
             };
             let error = engine.ask(request).await.err()?;
-            return Some(why(&error, CANT_DO));
+            return Some(match error.code {
+                // The project has enough threads.
+                ErrorCode::Unsupported => one_line(&error.message, 300),
+                _ => why(&error, CANT_DO),
+            });
         }
         // The others are only looked at.
         _ => return None,

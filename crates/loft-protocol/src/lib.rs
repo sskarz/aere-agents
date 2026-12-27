@@ -1152,7 +1152,7 @@ pub enum Request {
     /// `card` of its chat: one `step`, or all that aren't started (`None`).
     /// The card says which threads they are, in the same stroke. If one can't
     /// be started, the others are all the same. `Conflict`: they were started
-    /// already.
+    /// already. `Unsupported`: enough of the coordinator's threads are open.
     StartPlanned {
         project_id: ProjectId,
         card: ItemId,
