@@ -74,7 +74,7 @@ jobs:
       - name: Set up a browser where there is none
         run: |
           cargo test -p loftd --locked --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
-          cargo test -p loftd --locked --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
+          cargo test -p loftd --locked --test live_browser -- --ignored --nocapture --exact live_a_page_hears_and_sees_nothing
 
   linux-headless:
     name: Linux (headless crates)
@@ -103,7 +103,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           live live_a_computer_without_a_browser
           live live_a_computer_whose_browser_does_not_start
-          AERE_INSTALLED="$(command -v google-chrome)" live live_a_page_gets_no_microphone_or_camera
+          AERE_INSTALLED="$(command -v google-chrome)" live live_a_page_hears_and_sees_nothing
 
   # The desktop app and daemon on the other two platforms the releases are
   # built for.

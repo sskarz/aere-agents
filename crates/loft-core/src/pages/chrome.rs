@@ -91,6 +91,8 @@ fn candidates() -> Vec<PathBuf> {
 ///   page sends another site would act there as the person (`holds.rs` asks
 ///   about documents only).
 /// - No pages loaded ahead of time.
+/// - No page may record the screen. It would wait for ever for a choice in a
+///   window nobody sees, and macOS might ask for it in the app's name.
 ///
 /// What the browser itself kept there stays.
 pub fn prepare(profile: &Path) -> std::io::Result<()> {
@@ -106,6 +108,7 @@ pub fn prepare(profile: &Path) -> std::io::Result<()> {
         ("profile", "cookie_controls_mode", json!(1)),
         ("profile", "block_third_party_cookies", json!(true)),
         ("net", "network_prediction_options", json!(2)),
+        ("hardware", "screen_capture_enabled", json!(false)),
     ] {
         if !kept.is_object() {
             kept = json!({});
@@ -223,6 +226,7 @@ mod tests {
             assert_eq!(kept["profile"]["cookie_controls_mode"], 1);
             assert_eq!(kept["profile"]["block_third_party_cookies"], true);
             assert_eq!(kept["net"]["network_prediction_options"], 2);
+            assert_eq!(kept["hardware"]["screen_capture_enabled"], false);
         };
         prepare(&profile).unwrap();
         set_up(&read());

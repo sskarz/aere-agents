@@ -184,12 +184,15 @@ fn serve(told: Told) -> String {
                         told.lock().unwrap().push(says.to_owned());
                     }
                     // The script gives the title: the page has to run.
-                    let script = if path == "/microphone" {
+                    let script = if path == "/devices" {
                         "navigator.mediaDevices.getUserMedia({ audio: true }).then(
                              () => fetch('/told/listens'),
                              (error) => fetch('/told/' + error.name));
                          navigator.mediaDevices.getUserMedia({ video: true }).then(
                              () => fetch('/told/sees'),
+                             (error) => fetch('/told/' + error.name));
+                         navigator.mediaDevices.getDisplayMedia().then(
+                             () => fetch('/told/records'),
                              (error) => fetch('/told/' + error.name));
                          for (const name of ['microphone', 'camera'])
                              navigator.permissions.query({ name }).then(
@@ -406,12 +409,12 @@ async fn live_a_computer_with_a_browser() {
     lab.core.shutdown().await;
 }
 
-/// A page gets neither the microphone nor the camera, and Chrome sees only a
-/// stand-in for each, on a computer without any too: macOS would ask for the
-/// real ones in the app's name.
+/// A page gets neither the microphone, the camera nor the screen. Chrome sees
+/// only a stand-in for the first two, on a computer without any too: macOS
+/// would ask for the real ones in the app's name.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Chrome"]
-async fn live_a_page_gets_no_microphone_or_camera() {
+async fn live_a_page_hears_and_sees_nothing() {
     let chosen = chosen();
     let sets_up = chosen.is_none();
     let lab = lab(chosen.unwrap_or_else(none)).await;
@@ -419,12 +422,12 @@ async fn live_a_page_gets_no_microphone_or_camera() {
         lab.set_up().await;
     }
     let mut page = lab.page.clone();
-    page.push_str("microphone");
+    page.push_str("devices");
     lab.open_at(page).await.unwrap();
     let began = Instant::now();
     let told = loop {
         let mut told = lab.told.lock().unwrap().clone();
-        if told.len() == 4 {
+        if told.len() == 5 {
             told.sort();
             break told;
         }
@@ -434,10 +437,8 @@ async fn live_a_page_gets_no_microphone_or_camera() {
     println!("the page: {told:?}");
     // Refused, not "there is none": Chrome has the stand-ins.
     let refused = "NotAllowedError";
-    assert_eq!(
-        told,
-        [refused, refused, "camera-denied", "microphone-denied"]
-    );
+    assert_eq!(told[..3], [refused; 3]);
+    assert_eq!(told[3..], ["camera-denied", "microphone-denied"]);
     lab.core.shutdown().await;
 }
 

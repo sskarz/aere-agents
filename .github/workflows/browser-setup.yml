@@ -58,8 +58,8 @@ jobs:
         run: $LIVE --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
       - name: A page that wants the microphone
         run: |
-          $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
-          AERE_INSTALLED="$(command -v google-chrome)" $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
+          $LIVE --ignored --nocapture --exact live_a_page_hears_and_sees_nothing
+          AERE_INSTALLED="$(command -v google-chrome)" $LIVE --ignored --nocapture --exact live_a_page_hears_and_sees_nothing
       - name: The tests without a network, many times
         run: |
           for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
@@ -96,7 +96,7 @@ jobs:
       - name: With one that doesn't start
         run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
       - name: A page that wants the microphone
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_hears_and_sees_nothing
       - name: The tests without a network, many times
         run: |
           for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
@@ -165,12 +165,12 @@ jobs:
             pkill -f "$1.app" || true; pkill -f "Google Chrome" || true; sleep 2
           }
           app AereNow now; app AereInstalled now; app AereBefore before
-          look AereNow live_a_page_gets_no_microphone_or_camera
+          look AereNow live_a_page_hears_and_sees_nothing
           defaults write com.example.AereInstalled x 1
           launchctl setenv AERE_INSTALLED "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-          look AereInstalled live_a_page_gets_no_microphone_or_camera
+          look AereInstalled live_a_page_hears_and_sees_nothing
           launchctl unsetenv AERE_INSTALLED
-          look AereBefore live_a_page_gets_no_microphone_or_camera
+          look AereBefore live_a_page_hears_and_sees_nothing
           for a in AereNow AereInstalled AereBefore; do echo "RESULT $a: prompts=$(grep -c AUTHREQ_PROMPTING $a.log || true) $(grep -E 'the page|test result' $a.txt | paste -sd' ' -)"; done
       - name: Sound still comes out
         run: |
