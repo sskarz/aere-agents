@@ -3,6 +3,7 @@
 //! ship one: it runs the one that is installed, headless, with a profile of
 //! its own.
 
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// What the user is told when there is none.
@@ -72,6 +73,43 @@ fn candidates() -> Vec<PathBuf> {
     out
 }
 
+/// Set the profile up for a browser that agents use too, before it starts:
+///
+/// - No cookies for a site inside another site's page, or a request one
+///   page sends another site would act there as the person (`holds.rs` asks
+///   about documents only).
+/// - No pages loaded ahead of time.
+///
+/// What the browser itself kept there stays.
+pub fn prepare(profile: &Path) -> std::io::Result<()> {
+    let folder = profile.join("Default");
+    let file = folder.join("Preferences");
+    let mut kept: Value = match std::fs::read(&file) {
+        // One the browser couldn't read either starts over.
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Err(err) => return Err(err),
+    };
+    for (group, key, value) in [
+        ("profile", "cookie_controls_mode", json!(1)),
+        ("profile", "block_third_party_cookies", json!(true)),
+        ("net", "network_prediction_options", json!(2)),
+    ] {
+        if !kept.is_object() {
+            kept = json!({});
+        }
+        if !kept[group].is_object() {
+            kept[group] = json!({});
+        }
+        kept[group][key] = value;
+    }
+    std::fs::create_dir_all(&folder)?;
+    // Whole or not at all: a browser that finds half a file forgets it.
+    let next = folder.join("Preferences.next");
+    std::fs::write(&next, kept.to_string())?;
+    std::fs::rename(&next, &file)
+}
+
 /// The command line for a headless browser that speaks the DevTools
 /// protocol on file descriptors 3 and 4 and nowhere else: no debugging
 /// port that another program on the machine could connect to.
@@ -104,6 +142,9 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
         "--hide-crash-restore-bubble".into(),
         "--disable-infobars".into(),
         "--disable-prompt-on-repost".into(),
+        // Going back loads the page again: one kept in memory would show
+        // without a request that can be held (`holds.rs`).
+        "--disable-back-forward-cache".into(),
         // Nobody sees its window, but its pages are being looked at: they
         // keep their timers and animations.
         "--disable-renderer-backgrounding".into(),
@@ -126,11 +167,13 @@ pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
     } else {
         "--mute-audio".into()
     });
-    if !kept_from.is_empty() {
-        let rules: Vec<String> = kept_from
-            .iter()
-            .map(|host| format!("MAP {host} ~NOTFOUND"))
-            .collect();
+    let rules = kept_from.iter().map(|host| format!("MAP {host} ~NOTFOUND"));
+    // Tests need sites that aren't this computer's own to the browser. The
+    // first rule that fits counts, and so does only one such argument.
+    #[cfg(test)]
+    let rules = rules.chain(["MAP *.test 127.0.0.1".to_owned()]);
+    let rules: Vec<String> = rules.collect();
+    if !rules.is_empty() {
         args.push(format!("--host-resolver-rules={}", rules.join(",")));
     }
     args.push("about:blank".into());
@@ -150,6 +193,39 @@ mod tests {
         assert_eq!(find(Some(&exe.to_string_lossy())).unwrap(), exe);
         // Blank means "find one".
         assert_eq!(find(Some("  ")).is_ok(), find(None).is_ok());
+    }
+
+    #[test]
+    fn a_profile_is_set_up_and_keeps_what_it_had() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("new");
+        let file = profile.join("Default").join("Preferences");
+        let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+        let set_up = |kept: &Value| {
+            assert_eq!(kept["profile"]["cookie_controls_mode"], 1);
+            assert_eq!(kept["profile"]["block_third_party_cookies"], true);
+            assert_eq!(kept["net"]["network_prediction_options"], 2);
+        };
+        prepare(&profile).unwrap();
+        set_up(&read());
+        // Turned off since, among other things the browser wrote.
+        std::fs::write(
+            &file,
+            r#"{"profile":{"cookie_controls_mode":0,"name":"Mine"},"net":7,"intl":{"x":"de"}}"#,
+        )
+        .unwrap();
+        prepare(&profile).unwrap();
+        set_up(&read());
+        assert_eq!(read()["profile"]["name"], "Mine");
+        assert_eq!(read()["intl"]["x"], "de");
+        // Not JSON at all.
+        std::fs::write(&file, "{").unwrap();
+        prepare(&profile).unwrap();
+        set_up(&read());
+        // Where it can't be written there is no browser.
+        let blocked = dir.path().join("file");
+        std::fs::write(&blocked, "").unwrap();
+        assert!(prepare(&blocked).is_err());
     }
 
     #[test]

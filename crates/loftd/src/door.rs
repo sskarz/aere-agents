@@ -53,8 +53,7 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
         return Err("Other machines can\u{2019}t come in here.".into());
     };
     core.always_keep_pages_from(&options.ports);
-    let folder = paths.door_dir();
-    let received = folder.join("received");
+    let received = paths.received_dir();
     let env = core.clone();
     let settings = aere_door::Settings {
         machine: aere_door::Machine {
@@ -73,7 +72,7 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
         name: tokio::task::spawn_blocking(machine_name)
             .await
             .unwrap_or_else(|_| UNNAMED.to_owned()),
-        folder,
+        folder: paths.door_dir(),
         ports: options.ports,
         is_announced: options.is_announced,
         tailscale: options

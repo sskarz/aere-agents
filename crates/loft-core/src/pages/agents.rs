@@ -1,11 +1,14 @@
+// Changed for Aere Agents.
 //! Agents' tabs (ADR-0017 §9): the tab handle an agent passes (an id, or a
 //! name it chose), what a tab was opened with (allowed origins, read-only),
 //! the tabs pages open (popups), and a tab handed to a person
 //! (`browser_handoff`, `browser_demonstrate`).
 
+use super::automation::Driver;
 use super::demonstrate::Recording;
 use super::{Browser, Page, Pages, check_url, lock, origins};
 use crate::BusMsg;
+use crate::sites::{Gate, Site};
 use loft_page_script::{BrowserCommand, BrowserError};
 use loft_protocol::{BrowserTab, HandoffKind, PageAgent, PageHandoff, PageId, PageInfo, ThreadId};
 use serde_json::{Value, json};
@@ -31,9 +34,13 @@ pub fn normalize_origins(raw: &[String]) -> Result<Vec<String>, String> {
 /// What a tab's agent side keeps, beside its loads (`automation::Driver`).
 #[derive(Default)]
 pub(crate) struct TabDriver {
+    /// What the tab's loads wait for (`holds.rs`).
+    pub(super) hold: super::holds::Hold,
     /// An agent's command runs on the tab: what the page does meanwhile is
     /// the agent's doing (its allowed origins are enforced on it).
     busy: AtomicBool,
+    /// When the last one was done.
+    done: Mutex<Option<Instant>>,
     /// Tabs this one's pages opened that the agent hasn't been told of.
     popups: Mutex<Vec<PageId>>,
     /// What to tell the agent with its next result.
@@ -51,21 +58,53 @@ pub(crate) struct TabDriver {
 }
 
 /// Clears [`TabDriver::busy`] when the command is done.
-pub(crate) struct Busy<'a>(&'a AtomicBool);
+pub(crate) struct Busy<'a> {
+    tab: &'a TabDriver,
+    /// The same for the windows its pages opened.
+    _running: super::holds::Running,
+}
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        *lock(&self.tab.done) = Some(Instant::now());
+        self.tab.busy.store(false, Ordering::Relaxed);
     }
 }
 
 impl TabDriver {
     pub(crate) fn busy(&self) -> Busy<'_> {
         self.busy.store(true, Ordering::Relaxed);
-        Busy(&self.busy)
+        Busy {
+            tab: self,
+            _running: self.hold.running(),
+        }
     }
 
-    fn note(&self, note: String) {
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
+    }
+
+    /// When an agent's last command ended.
+    pub(super) fn done(&self) -> Option<Instant> {
+        *lock(&self.done)
+    }
+
+    /// The tab whose page opened this one.
+    pub(super) fn opener(&self) -> Option<PageId> {
+        lock(&self.opener).clone()
+    }
+
+    /// Whether a page opened the tab.
+    pub(super) fn is_window(&self) -> bool {
+        self.opener().is_some()
+    }
+
+    /// Whether it is with the person now (`browser_handoff`).
+    pub(super) fn is_handed_over(&self) -> bool {
+        lock(&self.handover).is_some()
+    }
+
+    pub(super) fn note(&self, note: String) {
         let mut notes = lock(&self.notes);
         if notes.len() < 20 && !notes.contains(&note) {
             notes.push(note);
@@ -151,7 +190,7 @@ impl Handover {
 }
 
 /// The origin of an address, to show on a handoff's card.
-fn origin_of(url: &str) -> String {
+pub(super) fn origin_of(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(u) if matches!(u.scheme(), "http" | "https") => u.origin().ascii_serialization(),
         Ok(u) if u.scheme() == "file" => "a file on this computer".to_owned(),
@@ -209,9 +248,10 @@ impl Browser {
             && let origins::Decision::Refused(reason) = origins::check(&url, &rules)
         {
             return Err(BrowserError::Blocked(format!(
-                "the tab is at {url}, where you may not use it: {reason}. Navigate it back \
+                "the tab is at {}, where you may not use it: {reason}. Navigate it back \
                  inside its allowed origins first (browser_navigate or browser_back). The \
-                 person may take a tab anywhere; you may not."
+                 person may take a tab anywhere; you may not.",
+                origin_of(&url)
             )));
         }
         Ok(())
@@ -298,7 +338,12 @@ impl Browser {
     /// A page of `opener` opened a window (`target`): it becomes another tab
     /// of the same thread, with the opener's limits, beside it (a window
     /// shows it without leaving the tab it shows).
-    pub(super) async fn adopt_popup(self: Arc<Self>, target: String, opener: Arc<Page>) {
+    pub(super) async fn adopt_popup(
+        self: Arc<Self>,
+        target: String,
+        opener: Arc<Page>,
+        opener_driver: Arc<Driver>,
+    ) {
         let (thread, size, agent) = {
             let state = lock(&opener.state);
             let agent = &state.info.agent;
@@ -313,12 +358,12 @@ impl Browser {
                 },
             )
         };
-        let opener_driver = self.drivers.of(&self, &opener.id);
         let while_driven = opener_driver.tab.busy.load(Ordering::Relaxed);
+        // The window's first page may be waiting for the person's answer,
+        // and its commands with it (`Cdp::questioning`).
         let adopted = self
             .adopt(target.clone(), thread, None, size, agent, false)
             .await;
-        lock(&self.popups).remove(&target);
         match adopted {
             Ok(info) => {
                 let driver = self.drivers.of(&self, &info.id);
@@ -327,6 +372,12 @@ impl Browser {
                     .tab
                     .agent_popup
                     .store(while_driven, Ordering::Relaxed);
+                driver.tab.hold.join(&opener_driver.tab.hold);
+                // Now that it is known whose it is: until here its loads
+                // counted as its opener's.
+                if let Some(popup) = lock(&self.popups).remove(&target) {
+                    driver.tab.hold.take_frames(&popup);
+                }
                 lock(&opener_driver.tab.popups).push(info.id.clone());
                 tracing::debug!(page = %info.id.0, "a page's window became a tab");
                 // Its first address may already be known.
@@ -338,11 +389,13 @@ impl Browser {
             }
             Err(err) => {
                 tracing::debug!(%err, "a page's window didn't become a tab");
-                let _ = self
-                    .cdp
-                    .send("Target.closeTarget", json!({ "targetId": target }), None)
-                    .await;
+                self.close_window(target.clone());
+                lock(&self.popups).remove(&target);
             }
+        }
+        if !lock(&self.pages).contains_key(&opener.id) {
+            // It closed meanwhile: see `Browser::forget`.
+            opener_driver.tab.hold.is_agents(false);
         }
     }
 
@@ -425,7 +478,7 @@ impl Pages {
     /// it.
     pub fn find_tab(&self, thread: &ThreadId, handle: &str) -> Option<PageId> {
         let handle = handle.trim();
-        let browser = self.current()?;
+        let browser = self.of_thread(thread)?;
         browser
             .tabs_of(thread)
             .into_iter()
@@ -445,8 +498,13 @@ impl Pages {
     }
 
     /// The tab as an agent sees it.
-    pub fn brief(&self, id: &PageId) -> Option<BrowserTab> {
-        self.info(id).map(|info| BrowserTab::of(&info))
+    pub fn brief(&self, id: &PageId, gate: &dyn Gate) -> Option<BrowserTab> {
+        self.info(id).map(|info| BrowserTab::of(&seen(info, gate)))
+    }
+
+    /// The tab's address and title, for its agent.
+    pub fn seen(&self, id: &PageId, gate: &dyn Gate) -> Option<PageInfo> {
+        self.info(id).map(|info| seen(info, gate))
     }
 
     /// The tab was opened by or for an agent: name it, and fix what it may
@@ -466,8 +524,8 @@ impl Pages {
 
     /// The thread's tabs, for `browser_tabs` and `browser_status`: what an
     /// agent needs to pick one.
-    pub fn tab_list(&self, thread: &ThreadId) -> Vec<Value> {
-        let Some(browser) = self.current() else {
+    pub fn tab_list(&self, thread: &ThreadId, gate: &dyn Gate) -> Vec<Value> {
+        let Some(browser) = self.of_thread(thread) else {
             return Vec::new();
         };
         let current = lock(&browser.current).get(thread).cloned();
@@ -486,6 +544,7 @@ impl Pages {
                         .is_some_and(|d| d.tab.busy.load(Ordering::Relaxed));
                     (used, busy)
                 };
+                let info = seen(info, gate);
                 describe(&info, current.as_ref() == Some(&info.id), used, busy)
             })
             .collect()
@@ -493,8 +552,8 @@ impl Pages {
 
     /// Tabs pages opened, and what the agent should hear, since it was last
     /// told (after a command on `id`).
-    pub fn take_news(&self, id: &PageId) -> (Vec<BrowserTab>, Vec<String>) {
-        let Some(browser) = self.current() else {
+    pub fn take_news(&self, id: &PageId, gate: &dyn Gate) -> (Vec<BrowserTab>, Vec<String>) {
+        let Ok((browser, _)) = self.page(id) else {
             return (Vec::new(), Vec::new());
         };
         let Some(driver) = browser.drivers.get(id) else {
@@ -504,7 +563,10 @@ impl Pages {
         let tabs = popups
             .iter()
             .filter_map(|p| lock(&browser.pages).get(p).cloned())
-            .map(|p| BrowserTab::of(&lock(&p.state).info))
+            .map(|p| {
+                let info = lock(&p.state).info.clone();
+                BrowserTab::of(&seen(info, gate))
+            })
             .collect();
         let notes = std::mem::take(&mut *lock(&driver.tab.notes));
         (tabs, notes)
@@ -576,6 +638,22 @@ impl Pages {
         Ok((handover, true))
     }
 
+    /// Whether the tab is with the person for `kind`, or was and the agent
+    /// hasn't heard.
+    pub fn is_handed_over(&self, id: &PageId, kind: HandoffKind) -> bool {
+        let Ok((browser, _)) = self.page(id) else {
+            return false;
+        };
+        browser.drivers.get(id).is_some_and(|driver| {
+            let ended = lock(&driver.tab.finished);
+            let now = lock(&driver.tab.handover);
+            now.as_ref().is_some_and(|h| h.kind == kind)
+                || ended
+                    .as_ref()
+                    .is_some_and(|h| h.kind == kind && !h.told.load(Ordering::Relaxed))
+        })
+    }
+
     /// A person pressed Continue (or Done) on the tab's card.
     pub fn handover_done(&self, id: &PageId) -> Result<(), loft_protocol::ErrorBody> {
         let (browser, page) = self.page(id)?;
@@ -592,7 +670,26 @@ impl Pages {
 
     /// Whether the daemon's browser runs now, and with which program.
     pub fn browser_running(&self) -> bool {
-        self.current().is_some()
+        !self.running().is_empty()
+    }
+}
+
+/// What an agent may know of a tab: on a site it may not use, which site.
+fn seen(mut info: PageInfo, gate: &dyn Gate) -> PageInfo {
+    let url = seen_url(&info.url, gate);
+    if url != info.url {
+        info.url = url;
+        info.title = String::new();
+    }
+    info
+}
+
+/// An address as an agent may know it: on a site it may not use, only which
+/// site.
+pub fn seen_url(url: &str, gate: &dyn Gate) -> String {
+    match Site::of(url) {
+        Some(site) if !gate.allows(&site) => origin_of(url),
+        _ => url.to_owned(),
     }
 }
 
@@ -636,6 +733,7 @@ fn describe(info: &PageInfo, current: bool, idle_secs: u64, busy: bool) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sites::testing::AnySite;
 
     #[test]
     fn tab_names_are_slugs() {
@@ -741,7 +839,7 @@ mod tests {
         assert_eq!(pages.find_tab(&thread, "docs"), Some(docs.clone()));
         assert_eq!(pages.find_tab(&thread, docs.as_str()), Some(docs.clone()));
         assert_eq!(pages.find_tab(&thread, "nope"), None);
-        let list = pages.tab_list(&thread);
+        let list = pages.tab_list(&thread, &AnySite);
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["opened_by"], "person");
         assert_eq!(list[1]["tab"], "docs");
@@ -768,7 +866,7 @@ mod tests {
         };
         pages.drive(&docs, click, search).await.unwrap();
         let popup = eventually("the popup became a tab", || {
-            let (tabs, _) = pages.take_news(&docs);
+            let (tabs, _) = pages.take_news(&docs, &AnySite);
             tabs.into_iter().next()
         })
         .await;
@@ -793,7 +891,7 @@ mod tests {
         };
         pages.drive(&docs, wander, search).await.unwrap();
         let note = eventually("the agent was told", || {
-            let (_, notes) = pages.take_news(&docs);
+            let (_, notes) = pages.take_news(&docs, &AnySite);
             notes.into_iter().find(|n| n.contains("popup"))
         })
         .await;

@@ -1,10 +1,18 @@
 // Changed for Aere Agents.
 use super::*;
+use loft_config::Paths;
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{
     DecisionKind, ItemBody, PermissionMode, RequestStatus, Snapshot, ThreadWorkspace,
 };
 use std::time::Duration;
+
+/// A home folder of Aere's in `dir`, for settings to be written in.
+fn scratch_paths(dir: &std::path::Path) -> Paths {
+    let paths = Paths::new(dir);
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
+    paths
+}
 
 struct Fixture {
     core: Arc<Core>,
@@ -1172,13 +1180,14 @@ async fn the_sweep_fetches_only_to_clean_up() {
     let origin = remote.to_string_lossy();
     git(&repo, &["remote", "add", "origin", &origin]);
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
-    let config_file = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config_file = paths.config_file();
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             worktrees_dir: dir.path().join("worktrees"),
-            config_file: Some(config_file.clone()),
+            paths: Some(paths),
             ..Default::default()
         },
     );
@@ -1390,12 +1399,13 @@ async fn config_reload_applies_to_new_threads() {
     git(&repo, &["init", "-q", "-b", "main"]);
     git(&repo, &["config", "user.name", "t"]);
     git(&repo, &["config", "user.email", "t@t"]);
-    let config = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config = paths.config_file();
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(config.clone()),
+            paths: Some(paths),
             ..Default::default()
         },
     );
@@ -1748,7 +1758,7 @@ async fn a_projects_setup_command_runs_only_once_allowed() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(home.join("config.toml")),
+            paths: Some(Paths::new(&home)),
             flush_interval: Duration::from_millis(20),
             worktrees_dir: dir.path().join("worktrees"),
             ..Default::default()
@@ -2243,12 +2253,13 @@ async fn project_defaults_shape_new_threads() {
 #[tokio::test]
 async fn settings_are_changed_and_themes_added() {
     let dir = tempfile::tempdir().unwrap();
-    let config_file = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config_file = paths.config_file();
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(config_file.clone()),
+            paths: Some(paths),
             ..Default::default()
         },
     );
@@ -3286,12 +3297,13 @@ async fn stopping_a_thread_stops_the_threads_it_spawned() {
 #[tokio::test]
 async fn a_suggested_next_message_lasts_until_the_next_turn() {
     let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config = paths.config_file();
     let core = Core::new(
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(config.clone()),
+            paths: Some(paths),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },
@@ -3485,7 +3497,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(dir.path().join("config.toml")),
+            paths: Some(Paths::new(dir.path())),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },
@@ -3635,7 +3647,7 @@ async fn agents_read_only_threads_in_their_scope() {
         vec![Arc::new(FakeHarness)],
         CoreOptions {
             chats_dir: dir.path().join("chats"),
-            config_file: Some(dir.path().join("config.toml")),
+            paths: Some(Paths::new(dir.path())),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
         },
@@ -3809,6 +3821,197 @@ async fn an_agents_ask_waits_for_the_person() {
     };
     let (stopped, _) = tokio::join!(ask(), stop);
     assert_eq!(stopped.unwrap_err().code, ErrorCode::Forbidden);
+}
+
+/// An agent's browser asks about a site once, and the answer holds for as
+/// long as the card said.
+#[tokio::test]
+async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let other = new_thread(&f.core, f._dir.path()).await;
+    // What the thread's browser commands have to pass.
+    let gate = f.core.drive_options(Some(&thread)).gate.unwrap();
+    let site = |url: &str| crate::sites::Site::of(url).unwrap();
+    let bank = site("https://bank.example/login");
+    let turn = async |text: &str| {
+        f.core
+            .handle(Request::SendMessage {
+                thread_id: thread.id.clone(),
+                text: text.into(),
+                attachments: vec![],
+            })
+            .await
+            .unwrap();
+        wait_for(&f.core, &thread.id, turn_done).await;
+    };
+
+    // Two commands at once: one card, which says what a yes allows.
+    let look = async {
+        wait_for(&f.core, &thread.id, |t, _| {
+            t.status == ThreadStatus::WaitingApproval
+        })
+        .await;
+        let (_, _, _, requests) = thread_snapshot(&f.core, &thread.id);
+        let open: Vec<_> = requests
+            .iter()
+            .filter(|r| r.status == RequestStatus::Open)
+            .collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            open[0].title,
+            "Agentloft: use bank.example in this project's browser"
+        );
+        assert_eq!(
+            open[0].options,
+            [
+                DecisionKind::AllowOnce,
+                DecisionKind::AllowSession,
+                DecisionKind::Deny
+            ]
+        );
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce).await;
+    };
+    let (first, second, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        gate.ask(bank.clone(), false),
+        look
+    );
+    first.unwrap();
+    second.unwrap();
+    assert!(gate.allows(&site("https://bank.example/account")));
+    assert!(!gate.allows(&site("https://shop.example")));
+    assert!(!f.core.site_gate(&other.id).allows(&bank));
+
+    // Until the turn ends.
+    turn("one").await;
+    assert!(!gate.allows(&bank));
+
+    // Also when the answer comes between two turns.
+    let (late, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    late.unwrap();
+    f.core
+        .handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "slow a b c d e f g h".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &thread.id, |t, _| {
+        t.status == ThreadStatus::Running
+    })
+    .await;
+    assert!(!gate.allows(&bank));
+    f.core
+        .handle(Request::Interrupt {
+            thread_id: thread.id.clone(),
+        })
+        .await
+        .unwrap();
+    wait_for(&f.core, &thread.id, turn_done).await;
+
+    // A no isn't asked about again in the same turn.
+    let (no, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::Deny)
+    );
+    let said = no.unwrap_err();
+    assert!(said.contains("bank.example"), "{said}");
+    gate.ask(bank.clone(), false).await.unwrap_err();
+    assert_eq!(
+        thread_snapshot(&f.core, &thread.id).0.status,
+        ThreadStatus::Idle
+    );
+
+    // For the session: past the turn's end, until the cookies are cleared.
+    turn("two").await;
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowSession)
+    );
+    yes.unwrap();
+    turn("three").await;
+    assert!(gate.allows(&bank));
+    f.core.forget_sites();
+    assert!(!gate.allows(&bank));
+
+    // An agent that may do anything on this computer isn't asked.
+    f.core
+        .handle(Request::SetPermissionMode {
+            thread_id: thread.id.clone(),
+            mode: Some(PermissionMode::FullAccess),
+        })
+        .await
+        .unwrap();
+    assert!(gate.allows(&bank));
+    gate.ask(bank, false).await.unwrap();
+}
+
+/// A yes for a site given while a turn runs goes when that turn ends, not
+/// only when the next one starts.
+#[tokio::test]
+async fn a_yes_for_a_site_ends_with_its_turn() {
+    let (f, thread, ends) = handed().await;
+    let gate = f.core.site_gate(&thread.id);
+    let bank = crate::sites::Site::of("https://bank.example/").unwrap();
+    let (yes, ()) = tokio::join!(
+        gate.ask(bank.clone(), false),
+        answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce)
+    );
+    yes.unwrap();
+    assert!(gate.allows(&bank));
+    ends.emit(loft_harness::HarnessEvent::TurnCompleted {
+        status: TurnStatus::Completed,
+        usage: None,
+        error: None,
+    });
+    wait_for(&f.core, &thread.id, turn_done).await;
+    assert!(!gate.allows(&bank));
+}
+
+/// A project's browser keeps its sign-ins in a folder of its own, which
+/// goes when the project does.
+#[tokio::test]
+async fn each_project_has_a_browser_profile_that_goes_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            paths: Some(loft_config::Paths::new(dir.path())),
+            ..Default::default()
+        },
+    );
+    let (a, again, b) = (
+        new_thread(&core, &one).await,
+        new_thread(&core, &one).await,
+        new_thread(&core, &two).await,
+    );
+    let profile = |t: &Thread| core.browser_setup(&t.id).unwrap().0;
+    assert_eq!(profile(&a), profile(&again));
+    assert_ne!(profile(&a), profile(&b));
+    let (first, second) = (profile(&a), profile(&b));
+    // In the folder agents are told to keep out of.
+    let projects = dir.path().join("private/browser/projects");
+    for kept in [&first, &second] {
+        assert!(kept.starts_with(&projects));
+        std::fs::create_dir_all(kept.join("Default")).unwrap();
+        std::fs::write(kept.join("Default").join("Cookies"), "x").unwrap();
+    }
+    core.handle(Request::RemoveProject {
+        project_id: a.project_id.clone(),
+    })
+    .await
+    .unwrap();
+    assert!(!first.exists());
+    assert!(second.join("Default").join("Cookies").exists());
 }
 
 /// Out-of-band secret delivery: prompts even in FullAccess, writes directly to
@@ -4020,7 +4223,7 @@ async fn only_images_become_project_icons() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(home.join("config.toml")),
+            paths: Some(Paths::new(&home)),
             ..Default::default()
         },
     );
@@ -4059,10 +4262,21 @@ async fn only_images_become_project_icons() {
 /// thread has full access.
 #[tokio::test]
 async fn only_full_access_opens_any_local_file() {
-    let f = fixture();
+    let mut f = fixture();
+    let paths = scratch_paths(&f._dir.path().join("home"));
+    let private = paths.private_dir();
+    f.core = Core::new(
+        Store::open(&f.db).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            paths: Some(paths),
+            ..Default::default()
+        },
+    );
     let thread = new_thread(&f.core, f._dir.path()).await;
     let options = f.core.drive_options(Some(&thread));
     assert!(!options.any_local_file);
+    assert_eq!(options.private_dir, Some(private));
     assert!(
         options
             .file_roots
@@ -4110,7 +4324,8 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
         .unwrap();
         config += &format!("[harness.{name}]\npath = \"{}\"\n", script.display());
     }
-    let config_file = dir.path().join("config.toml");
+    let paths = scratch_paths(dir.path());
+    let config_file = paths.config_file();
     std::fs::write(&config_file, config).unwrap();
     // An empty PATH: never this computer's real agent CLIs.
     let empty = dir.path().join("empty-bin");
@@ -4119,7 +4334,7 @@ async fn one_off_prompts_go_on_stdin_never_the_command_line() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(config_file),
+            paths: Some(paths),
             env: Arc::new([("PATH".to_owned(), empty.display().to_string())].into()),
             ..Default::default()
         },
@@ -5187,7 +5402,7 @@ async fn prompts_save_list_and_delete_round_trip() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(home.join("config.toml")),
+            paths: Some(Paths::new(&home)),
             chats_dir: home.join("chats"),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
@@ -5419,7 +5634,7 @@ fn core_with_prices(dir: &std::path::Path, fetch: impl Fn() + Send + Sync + 'sta
         Store::open(&dir.join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            config_file: Some(dir.join("config.toml")),
+            paths: Some(scratch_paths(dir)),
             fetch_prices: Some(Arc::new(move |url| {
                 assert_eq!(url, loft_config::UsageConfig::default().price_catalog);
                 fetch();
@@ -5474,7 +5689,7 @@ async fn prices_are_fetched_only_to_be_shown() {
         }
     });
     let configure = async |text: &str| {
-        std::fs::write(dir.path().join("config.toml"), text).unwrap();
+        std::fs::write(dir.path().join("private/config.toml"), text).unwrap();
         core.handle(Request::ReloadConfig).await.unwrap();
     };
 
@@ -5708,6 +5923,60 @@ async fn session_uses_updated_login_env_after_cold_boot() {
 
     let seen = seen_paths.lock().unwrap().clone();
     assert_eq!(seen, vec!["/fresh/login/bin:/usr/bin:/bin".to_owned()]);
+    core.shutdown().await;
+}
+
+/// An agent is told which folder is the engine's own, by the name the
+/// computer has for it.
+#[tokio::test]
+async fn a_session_is_told_the_private_folder() {
+    struct Telling(tokio::sync::mpsc::UnboundedSender<Option<PathBuf>>);
+
+    impl Harness for Telling {
+        fn id(&self) -> HarnessId {
+            FakeHarness.id()
+        }
+
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            FakeHarness.capabilities()
+        }
+
+        fn open_session(
+            &self,
+            cfg: loft_harness::SessionConfig,
+        ) -> anyhow::Result<loft_harness::SessionHandle> {
+            self.0.send(cfg.private_dir.clone()).unwrap();
+            FakeHarness.open_session(cfg)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let real = scratch_paths(&home).private_dir();
+    #[cfg(unix)]
+    let home = {
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        link
+    };
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel();
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(Telling(tell))],
+        CoreOptions {
+            paths: Some(Paths::new(home)),
+            ..Default::default()
+        },
+    );
+    let thread = new_thread(&core, dir.path()).await;
+    let hello = Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "hello".into(),
+        attachments: vec![],
+    };
+    core.handle(hello).await.unwrap();
+    let told = told.recv().await.unwrap();
+    assert_eq!(told, Some(loft_config::canonicalize(real).unwrap()));
     core.shutdown().await;
 }
 

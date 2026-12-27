@@ -1,0 +1,10 @@
+{
+  "name": "the-agents-programs",
+  "description": "What crates/loftd/tests/real_agents.rs runs, in .github/workflows/agents.yml.",
+  "private": true,
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.358",
+    "@openai/codex": "0.180.0",
+    "opencode-ai": "1.19.6"
+  }
+}

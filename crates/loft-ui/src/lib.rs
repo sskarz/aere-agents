@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Agentloft GPUI views. All state comes from `agentloftd` through
 //! [`store::AppStore`]; views never spawn processes or touch storage.
 
@@ -26,6 +27,7 @@ mod host_ui;
 mod image_preview;
 mod inbox;
 mod info_cards;
+mod ink;
 mod issue_picker;
 mod items;
 pub mod keymap;

@@ -34,7 +34,7 @@ async fn start_with(extra: &str) -> Fixture {
 async fn start_seeded(extra: &str, seed: impl FnOnce(&Paths)) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path().join("home"));
-    std::fs::create_dir_all(&paths.home).unwrap();
+    std::fs::create_dir_all(paths.private_dir()).unwrap();
     std::fs::write(
         paths.config_file(),
         format!("[web]\nenabled = true\nport = 0\n{extra}\n"),

@@ -37,7 +37,7 @@ impl Env {
     async fn start_with(prepare: impl FnOnce(&Paths)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
-        std::fs::create_dir_all(&paths.home).unwrap();
+        paths.ensure_dirs().unwrap();
         // The stand-in agent has no program of its own that says its version.
         let program = env!("CARGO_BIN_EXE_agentloftd");
         let agent = format!("[[harness.acp]]\nid = \"fake\"\ncommand = {program:?}\n");
