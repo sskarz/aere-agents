@@ -454,7 +454,7 @@ async fn read_stream(
                 Ok(n) => n?,
                 Err(_) => {
                     pending = false;
-                    send((Vec::new(), splitter.flush())).await?;
+                    send((Vec::new(), splitter.flush()?)).await?;
                     continue;
                 }
             }
@@ -462,7 +462,7 @@ async fn read_stream(
             out.read(&mut chunk).await?
         };
         if n == 0 {
-            return send((Vec::new(), splitter.flush())).await;
+            return send((Vec::new(), splitter.flush()?)).await;
         }
         bytes = chunk[..n].to_vec();
     }

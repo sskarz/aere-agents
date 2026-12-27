@@ -44,6 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How long a good `support()` answer is kept.
@@ -52,6 +53,8 @@ const SUPPORT_KEPT: Duration = Duration::from_secs(60);
 const BOOT_TIME: Duration = Duration::from_secs(300);
 /// How long the helper may take to attach.
 const ATTACH_TIME: Duration = Duration::from_secs(20);
+/// Requests that may wait for a simulator's helper to read them.
+const MAX_REQUESTS: usize = 1024;
 
 /// How to start the simulator helper: `agentloftd simulator` for the
 /// daemon.
@@ -1407,7 +1410,7 @@ struct IosScreen {
     screen_id: Arc<Mutex<Option<u32>>>,
     /// Accessibility frames are outlined in its pictures.
     outlining: Mutex<bool>,
-    requests: mpsc::UnboundedSender<String>,
+    requests: mpsc::Sender<String>,
     waiting: Waiting,
     next_id: AtomicU64,
     stop: Mutex<Option<oneshot::Sender<()>>>,

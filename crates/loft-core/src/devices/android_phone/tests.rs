@@ -118,7 +118,7 @@ fn cuts_h264_into_pictures() {
         units.extend(splitter.push(std::slice::from_ref(b)).unwrap());
     }
     assert!(!splitter.pending_key());
-    units.extend(splitter.flush());
+    units.extend(splitter.flush().unwrap());
     assert_eq!(
         units,
         vec![
@@ -146,7 +146,7 @@ fn cuts_h264_into_pictures() {
     let units = splitter.push(&stream).unwrap();
     assert_eq!(units.len(), 2);
     assert_eq!(
-        splitter.flush(),
+        splitter.flush().unwrap(),
         vec![
             Unit::Frame {
                 nals: vec![p1.to_vec(), p1b.to_vec()],
@@ -167,20 +167,20 @@ fn cuts_h264_into_pictures() {
     again.extend_from_slice(&[0, 0, 1, 0x65, 0x88]);
     let units = splitter.push(&again).unwrap();
     assert!(units.is_empty(), "{units:?}");
-    let units = splitter.flush();
+    let units = splitter.flush().unwrap();
     assert!(matches!(&units[..], [Unit::Frame { key: true, .. }]));
     assert!(!splitter.take_broken());
 
     // A picture in two parts with a pause between: given out at the pause,
     // then found broken when the rest comes.
     splitter.push(&[0, 0, 0, 1, 0x41, 0x9a, 0x10]).unwrap();
-    assert_eq!(splitter.flush().len(), 1);
+    assert_eq!(splitter.flush().unwrap().len(), 1);
     splitter.push(&[0x22, 0x33]).unwrap();
     assert!(splitter.take_broken());
     assert!(!splitter.take_broken());
     // The next picture after a pause is not.
     splitter.push(&[0, 0, 1, 0x41, 0x9a]).unwrap();
-    splitter.flush();
+    splitter.flush().unwrap();
     splitter.push(&[0]).unwrap();
     splitter.push(&[0, 0, 1, 0x41, 0x9a]).unwrap();
     assert!(!splitter.take_broken());
@@ -200,6 +200,15 @@ fn a_picture_without_an_end_is_refused() {
         let pushes = (0..200_000).take_while(|_| splitter.push(more).is_ok());
         assert!(pushes.count() < 2000);
     }
+    // Parameters that are too long, and that change all the time.
+    let long = [&[0, 0, 1, 0x67][..], &[7; 65 << 10], &[0, 0, 1]].concat();
+    assert!(Splitter::default().push(&long).is_err());
+    let mut many = vec![0, 0, 1, 0x67, 7];
+    for i in 0..100 {
+        many.extend([0, 0, 1, 0x68, 1 + i % 2]);
+    }
+    assert!(Splitter::default().push(&many).is_err());
+    assert!(Splitter::default().push(&many[..30]).is_ok());
 }
 
 #[test]

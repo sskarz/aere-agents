@@ -17,6 +17,9 @@ const MAX_PICTURE: usize = 8 << 20;
 /// The most slices of a picture, and bytes of a parameter set.
 const MAX_SLICES: usize = 1024;
 const MAX_PARAMS: usize = 64 << 10;
+/// How often a phone's parameters may change in one piece of its stream.
+const MAX_CHANGES: usize = 8;
+const TOO_LARGE: &str = "the phone's video has a picture that is too large";
 
 /// What the decoder gets, in order.
 #[derive(Debug, Clone, PartialEq)]

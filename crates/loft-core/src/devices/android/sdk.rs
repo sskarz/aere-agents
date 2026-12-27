@@ -521,6 +521,11 @@ mod tests {
         sdk.running_dirs = vec![running];
         let found: Vec<u32> = sdk.running().iter().map(|r| r.pid).collect();
         assert_eq!(found, [5]);
+
+        // A folder that isn't ours: whose a link is, it doesn't say.
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("link")).unwrap();
+        sdk.running_dirs = vec![dir.path().join("link/avd/running")];
+        assert!(sdk.running().is_empty());
     }
 
     #[test]

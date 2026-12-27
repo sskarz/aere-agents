@@ -575,6 +575,59 @@ mod tests {
         assert!(unframe(&mut buf).unwrap().is_none());
     }
 
+    /// Input an emulator doesn't take waits with who sends it.
+    #[tokio::test]
+    async fn input_waits_for_the_emulator() {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let emulator = tokio::spawn(async move {
+            let mut server = h2::server::Builder::new()
+                .initial_window_size(10)
+                .handshake::<_, Bytes>(theirs)
+                .await
+                .unwrap();
+            let (request, _answer) = server.accept().await.unwrap().unwrap();
+            let mut body = request.into_body();
+            let mut read = 0;
+            // The connection goes on while the body is read.
+            let reading = async {
+                while let Some(part) = body.data().await {
+                    let part = part.unwrap();
+                    read += part.len();
+                    body.flow_control().release_capacity(part.len()).unwrap();
+                }
+            };
+            tokio::select! {
+                () = reading => {}
+                _ = std::future::poll_fn(|cx| server.poll_closed(cx)) => {}
+            }
+            read
+        });
+        let (mut client, connection) = h2::client::handshake(ours).await.unwrap();
+        tokio::spawn(connection);
+        let request = http::Request::post("http://emulator/").body(()).unwrap();
+        let (_answer, body) = client.send_request(request, false).unwrap();
+        let mut sender = Sender { body };
+        let key = KeyboardEvent {
+            text: "x".repeat(100),
+            ..Default::default()
+        };
+        let mut waited = 0;
+        for _ in 0..20 {
+            let mut sending = Box::pin(sender.send(&key));
+            tokio::select! {
+                biased;
+                sent = &mut sending => sent.unwrap(),
+                () = std::future::ready(()) => {
+                    waited += 1;
+                    sending.await.unwrap();
+                }
+            }
+        }
+        assert!(waited > 10, "{waited}");
+        drop(sender);
+        assert_eq!(emulator.await.unwrap(), 20 * frame(&key).len());
+    }
+
     #[test]
     fn a_length_alone_takes_no_memory() {
         let said = |len: u32| {
