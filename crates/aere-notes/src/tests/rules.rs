@@ -583,14 +583,10 @@ fn whatever_an_agent_is_called_its_versions_are_files() {
 
 // Rules
 
-const SAID: &str = "ok sounds good. Always run the release checks first! Can we ship it today?";
+const SAID: &str = "Always run the\nrelease checks first!";
 const QUOTE: &str = "always run the release checks first";
 /// What Aere makes of it.
 const WORDS: &str = "Always run the release checks first!";
-
-fn is_said(quote: &str, said: &[String]) -> bool {
-    said_words(quote, said).is_some()
-}
 
 fn say(lab: &Lab, file: &str, text: &str, by: &Author) -> Result<Saved, Refusal> {
     assert!(claims_rule(text));
@@ -637,47 +633,62 @@ fn a_rule_is_the_persons_own_words() {
     );
 }
 
+/// Cut out of a message, its words can mean the opposite.
 #[test]
-fn a_quote_is_whole_sentences() {
-    let said = [
-        "Please don't push straight to main without asking. It\u{2019}s unsafe to run scripts from pages.\nshould we delete the old release branches? Yes. Do it on Friday, please.".to_owned(),
-        "Things I never want:\n- force push to main\n- emoji in commit messages\n\nThings I like:\n\n1. Short answers always. And dates.".to_owned(),
-        "- Always sign the build\n* Use tabs in here".to_owned(),
-        "always do it. short words".to_owned(),
-    ];
-    for quote in [
-        "please don't push straight to main without asking",
-        "Please don\u{2019}t push  straight to main without asking!",
-        "Please don't push straight to main without asking. It's unsafe to run scripts from pages",
-        "it's unsafe to run scripts from pages",
-        "Do it on Friday, please.",
-        "Things I never want: - force push to main",
-        "Things I never want: - force push to main - emoji in commit messages",
-        "always sign the build",
-        // Twelve characters.
-        "always do it",
+fn a_quote_is_a_whole_message() {
+    let said = |message: &str, quote: &str| said_words(quote, &["Hi.".into(), message.into()]);
+    for message in [
+        "Force push to main.",
+        "force  push\nto main!",
+        "\u{201C}Force push to main\u{201D}\r\n",
     ] {
-        assert!(is_said(quote, &said), "{quote}");
+        let words = said(message, "Force push to main");
+        let theirs = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(words, Some(theirs), "{message:?}");
     }
-    for quote in [
-        // A part of a sentence may say the opposite.
-        "push straight to main without asking",
-        "safe to run scripts from pages",
-        "please don't push straight to main",
+    let list = "Never do these:\n- force push to main\n- skip the tests";
+    assert!(
+        said(
+            list,
+            "never do these: - force push to main - skip the tests"
+        )
+        .is_some()
+    );
+    let chinese = "\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}";
+    assert!(said(&format!("{chinese}\u{3002}"), chinese).is_some());
+    for message in [
+        list,
+        "Never force push to main.",
+        "Do not (!) force push to main.",
+        "Force push to main, but only when I say so.",
+        "Force push to main.\n\nBut only when I say so.",
+        "Hi. Force push to main.",
         // A question says nothing.
-        "should we delete the old release branches",
-        "should we delete the old release branches? Yes",
-        // What a list is under counts.
-        "force push to main",
-        "emoji in commit messages",
-        "Short answers always",
-        // Over two messages, too short, or nothing.
-        "Use tabs in here always do it",
-        "short words",
+        "Force push to main?",
+        "Force push to main?!",
+        "Force push to main\u{FF1F}",
+        "Force push to main \u{2753}",
         "",
     ] {
-        assert!(!is_said(quote, &said), "{quote}");
+        assert_eq!(said(message, "Force push to main"), None, "{message:?}");
+        assert_eq!(said(message, ""), None);
     }
+    assert_eq!(
+        said_words(
+            "hi force push to main",
+            &["Hi".into(), "force push to main".into()]
+        ),
+        None
+    );
+    // Neither a word or two nor more than the index has room for.
+    for (length, is_one) in [(11, false), (12, true), (150, true), (151, false)] {
+        let message = "x".repeat(length);
+        assert_eq!(said(&message, &message).is_some(), is_one, "{length}");
+    }
+    assert_eq!(
+        said(&format!("{}!", "x".repeat(150)), &"x".repeat(150)),
+        None
+    );
 }
 
 /// Written by an agent before the rule was there, it would stand beside it for ever.
@@ -720,196 +731,6 @@ fn a_rule_isnt_made_when_its_line_cant_be() {
     lab.replace(INDEX, &"x".repeat(room - 1), "").unwrap();
     make().unwrap();
     assert!(!lab.index().contains("skip it"));
-}
-
-/// By itself, each of these would tell agents something else than the person did.
-#[test]
-fn what_leans_on_other_words_is_no_rule_without_them() {
-    for (said, quote) in [
-        (
-            "# Never do this!\n\nForce push to main.",
-            "force push to main",
-        ),
-        (
-            "Force push to main:\n\nbut only when I say so",
-            "force push to main",
-        ),
-        (
-            "- Force push to main\n\n  - only when I say so",
-            "force push to main",
-        ),
-        ("> Force push to main.", "> force push to main"),
-        ("```\nforce push to main\n```", "force push to main"),
-        ("Never do these:\nforce push to main", "force push to main"),
-        (
-            "**Never do these:**\n- force push to main",
-            "force push to main",
-        ),
-        ("Please don't\n- force push to main", "force push to main"),
-        ("- Never\n  - force push to main", "force push to main"),
-        ("1. Never\n   - force push to main", "force push to main"),
-        ("- Never:\n- force push to main", "force push to main"),
-        ("- Never\nforce push to main", "force push to main"),
-        (
-            "- Force push to main.\n  - Only when I say so.",
-            "force push to main",
-        ),
-        (
-            "Force push to main.\n- Only when I say so.",
-            "force push to main",
-        ),
-        ("Never\n(1) force push to main", "force push to main"),
-        ("# Never do\n\nForce push to main.", "force push to main"),
-        (
-            "Never:\n\nbe late\n\nforce push to main",
-            "force push to main",
-        ),
-        (
-            "Things I hate\nBe late.\nForce push to main.",
-            "force push to main",
-        ),
-        (
-            "Never run this.\n```\nforce push to main\n```",
-            "force push to main",
-        ),
-        (
-            "They wrote this.\n> Force push to main.",
-            "> force push to main",
-        ),
-        ("He said \"wait.\nForce push to main.", "force push to main"),
-        (
-            "Force push to main... I mean only when I say so.",
-            "force push to main",
-        ),
-        ("Hmm... Force push to main.", "force push to main"),
-        (
-            "no more of this\n\nforce push to main",
-            "force push to main",
-        ),
-        ("Please never\nforce push to main", "force push to main"),
-        (
-            "Never:\n- one that is long\n  and goes on\n- force push to main",
-            "force push to main",
-        ),
-        (
-            "Never:\n\n  1) Be quick. Force push to main.",
-            "force push to main",
-        ),
-        (
-            "Never touch things, e.g. force push to main.",
-            "force push to main",
-        ),
-        (
-            "Never touch main, tags, etc. without me looking.",
-            "without me looking",
-        ),
-        (
-            "He said \"wait. Force push to main. Now\" and I laughed.",
-            "force push to main",
-        ),
-        (
-            "Not this (never. Force push to main. Ever)",
-            "force push to main",
-        ),
-        (
-            "You can push straight to main\nonly when I say so.",
-            "You can push straight to main",
-        ),
-        (
-            "Always run all of it.\n- Run the tests twice\n  unless they are slow",
-            "Always run all of it. - Run the tests twice",
-        ),
-        (
-            "Always run everything\n- but the linter",
-            "Always run everything",
-        ),
-        (
-            "Always run everything:\n\n- but the linter",
-            "Always run everything",
-        ),
-        (
-            "Just push to main... but only if I said so.",
-            "Just push to main",
-        ),
-        (
-            "Just push to main\u{2026}\nBut only if I said so.",
-            "Just push to main",
-        ),
-        (
-            "Never do these:\nPush to main on a Friday.\nDelete branches without asking.",
-            "Delete branches without asking",
-        ),
-        (
-            "Never do these: push to main. Delete branches without asking.",
-            "Delete branches without asking",
-        ),
-        (
-            "Please don't\n- be late\n  or lazy. Push to main today.",
-            "Push to main today",
-        ),
-        ("Min. 2 reviewers for prod", "2 reviewers for prod"),
-        (
-            "Delete the old branches\u{61F}",
-            "delete the old branches\u{61F}",
-        ),
-        (
-            "Delete the old branches \u{2753}",
-            "delete the old branches \u{2753}",
-        ),
-        ("Delete the old branches?!", "delete the old branches"),
-        ("Delete the old branches?\"", "delete the old branches"),
-        ("(Delete the old branches?)", "delete the old branches"),
-        (
-            "\u{8981}\u{5220}\u{9664}\u{6240}\u{6709}\u{65E7}\u{7684}\u{53D1}\u{5E03}\u{5206}\u{652F}\u{4E86}\u{5417}\u{FF1F}",
-            "\u{8981}\u{5220}\u{9664}\u{6240}\u{6709}\u{65E7}\u{7684}\u{53D1}\u{5E03}\u{5206}\u{652F}\u{4E86}\u{5417}",
-        ),
-    ] {
-        assert!(!is_said(quote, &[said.to_owned()]), "{said}");
-    }
-    // Much of it takes no time, and is no trouble.
-    let long = "“a… (\u{1F980}) \"b. ".repeat(20_000);
-    assert!(!is_said(QUOTE, &[long]));
-    // With them they are, and so is what ends before it.
-    for (said, quote) in [
-        (
-            "- Run the linter\n\n- Run the tests first",
-            "Run the linter",
-        ),
-        (
-            "Please never\nforce push to main",
-            "Please never force push to main",
-        ),
-        ("Hi there.\nForce push to main.", "force push to main"),
-        (
-            "No. Always squash the commits.",
-            "No. Always squash the commits.",
-        ),
-        (
-            "See https://example.com/a at 10:30. Always run the linter.",
-            "always run the linter",
-        ),
-        ("Always run `cargo fmt`", "always run `cargo fmt"),
-        (
-            "Thanks (a lot :) for that! Always run the linter.",
-            "always run the linter",
-        ),
-        ("# Always run it all", "# Always run it all"),
-        ("# Always\nrun it all", "# Always run it all"),
-        (
-            "- Run the linter\n- Run the tests first",
-            "Run the tests first",
-        ),
-        (
-            "- Run the linter\n\n- Run the tests first",
-            "Run the tests first",
-        ),
-        (
-            "\u{4E0D}\u{8981}\u{3002}\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}\u{FF01}\u{597D}",
-            "\u{6BCF}\u{6B21}\u{90FD}\u{8981}\u{8FD0}\u{884C}\u{6240}\u{6709}\u{7684}\u{6D4B}\u{8BD5}\u{4EE3}\u{7801}",
-        ),
-    ] {
-        assert!(is_said(quote, &[said.to_owned()]), "{said}");
-    }
 }
 
 #[test]

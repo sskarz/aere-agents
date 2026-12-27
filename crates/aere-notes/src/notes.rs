@@ -215,7 +215,7 @@ impl Notes {
 
     /// Makes a note, or the index if there is none. A new note gets its line in the index.
     ///
-    /// `said` is what the person wrote themselves in this project's chats, for a note that says it is their rule; without
+    /// `said` are the messages, each whole, that the person wrote themselves in this project's chats, for a note that says it is their rule; without
     /// [`crate::claims_rule`] it isn't looked at. What they pasted isn't their words.
     pub fn create(
         &self,

@@ -1,6 +1,6 @@
 //! What may be saved.
 
-use std::{collections::BTreeSet, iter, sync::LazyLock};
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use regex::Regex;
 
@@ -308,7 +308,7 @@ pub fn claims_rule(text: &str) -> bool {
 
 pub(crate) fn rule_refusal() -> Refusal {
     Refusal::new(format!(
-        "Only the person makes rules. A note with type: rule needs source: with the person's exact words from their chats here (one or more whole sentences as they wrote them, at least {MIN_QUOTE_CHARACTERS} characters, no question; after a heading, a list, a colon or a line without a full stop, quote from the start of their message or ask them to say it in a message of its own), and the note's text must be those words (at most a label like \"Rule: \" before them); otherwise save it as an ordinary note, without type: rule."
+        "Only the person makes rules. A note with type: rule needs source: with the person's exact words from their chats here (one whole message of theirs, not a part of it, {MIN_QUOTE_CHARACTERS} to {MAX_DESCRIPTION_CHARACTERS} characters long and no question; if they said it among other things, ask them to send it by itself), and the note's text must be those words (at most a label like \"Rule: \" before them); otherwise save it as an ordinary note, without type: rule."
     ))
 }
 
@@ -319,166 +319,27 @@ pub(crate) fn plain_quote(text: &str) -> String {
         .replace(['\u{2019}', '\u{2018}'], "'")
         .replace(['\u{201C}', '\u{201D}'], "\"");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    text.trim_matches(|c: char| "\"' .,;:!?。！？*_`".contains(c))
+    text.trim_matches(|c: char| "\"' .,;:!?。！？".contains(c))
         .to_owned()
 }
 
-/// A sentence of the person's, or a line without an end.
-struct Sentence<'a> {
-    text: &'a str,
-    /// Something before it in the message may turn what it says.
-    leans_on_others: bool,
-    /// What comes right before it isn't whole without it.
-    goes_on: bool,
-    is_question: bool,
-}
-
-/// By itself, a sentence says what the person meant only when everything before it in the message is whole sentences too. After
-/// a heading, a colon, a list, code, an open quote or a line without an end it may say the opposite ("Never do these"), and nobody
-/// can tell where that ends. So from there on nothing counts by itself. Only the entries of a list that the message begins with
-/// do. In doubt a rule is refused, not bent: the person can always say it in a message of its own.
-fn sentences(said: &str) -> Vec<Sentence<'_>> {
-    static END: LazyLock<Regex> =
-        LazyLock::new(|| pattern(r#"[.!?…]+["'”’)*_`]*\s+|[。！？]+["'”’」)*_`]*\s*"#));
-    static ENTRY: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(r"^\s*(?:[-*+•–—◦▪‣·]|\(?(?:[0-9]{1,3}|[A-Za-z]|[ivxIVX]{1,4})[.)])\s+")
-    });
-    static SHORT: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(
-            r"(?i)(?:\b\w|\b(?:etc|vs|dr|mr|mrs|ms|st|no|nr|approx|incl|excl|esp|cf|ca|min|max))\.$",
-        )
-    });
-    // Not `10:30` and not `:)`.
-    static COLON: LazyLock<Regex> = LazyLock::new(|| pattern(r#":["'”’*_`]*(?:\s|$)|："#));
-    const AROUND: [char; 10] = ['"', '\'', '”', '’', '」', ')', '*', '_', '`', '»'];
-    // Not `;`, which Greek has for it too: most write it for something else.
-    const OTHER_QUESTIONS: [char; 9] = ['؟', '\u{37E}', '՞', '⸮', '❓', '❔', '⁇', '⁈', '⁉'];
-    let is_open = |text: &str| {
-        let text = text.trim_end().trim_end_matches(AROUND);
-        text.ends_with("..") || text.ends_with('…')
-    };
-    let mut sentences: Vec<Sentence<'_>> = Vec::new();
-    let mut leans = false;
-    // How far in the entries are, while there is nothing else.
-    let mut only_list = None;
-    let mut last_entry = None;
-    let mut goes_on = false;
-    let mut ends_in_colon = false;
-    let (mut quotes, mut brackets) = (0_usize, 0_usize);
-    for line in said.lines() {
-        if line.trim().is_empty() {
-            goes_on = ends_in_colon;
-            continue;
-        }
-        let start_of_line = line.trim_start();
-        let depth = line.len() - start_of_line.len();
-        let entry = ENTRY.find(line);
-        let is_more = match (entry, last_entry) {
-            // One below another isn't about it, unless it stands further in.
-            (Some(_), Some(last)) => depth > last,
-            (Some(_), None) => !sentences.is_empty(),
-            (None, _) => goes_on,
-        };
-        let is_first_line = sentences.is_empty();
-        if entry.is_some() && (is_first_line || only_list == Some(depth)) {
-            only_list = Some(depth);
-            leans = false;
-        } else if entry.is_some() {
-            leans = true;
-        } else {
-            // What goes on below an entry, or comes after the list, isn't one.
-            leans |= only_list.take().is_some();
-        }
-        // The words of others, and what isn't words.
-        leans |= ["```", "~~~", ">", "|"]
-            .iter()
-            .any(|mark| start_of_line.starts_with(mark));
-        leans |= start_of_line.starts_with('#') && !is_first_line;
-        // The mark of an entry that stands for itself isn't part of what it says.
-        let text = match entry {
-            Some(mark) if !leans => &line[mark.end()..],
-            _ => line,
-        };
-        let ends = END.find_iter(text).map(|end| end.end()).filter(|end| {
-            let before = text[..*end].trim_end();
-            // The longest of them is shorter than this.
-            !SHORT.is_match(&before[before.floor_char_boundary(before.len().saturating_sub(16))..])
-        });
-        let mut start = 0;
-        let mut is_more = is_more;
-        for end in ends.chain(iter::once(text.len())) {
-            let sentence = text[start..end].trim();
-            start = end;
-            let is_inside = quotes % 2 == 1 || brackets > 0;
-            for c in sentence.chars() {
-                match c {
-                    '"' => quotes += 1,
-                    '“' | '„' | '«' | '「' | '『' | '(' => brackets += 1,
-                    '”' | '»' | '」' | '』' | ')' => brackets = brackets.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            if !plain_quote(sentence).is_empty() {
-                let after = sentence.trim_end_matches(|c: char| !c.is_alphanumeric());
-                sentences.push(Sentence {
-                    text: sentence,
-                    leans_on_others: leans || is_inside,
-                    goes_on: is_more,
-                    is_question: sentence[after.len()..].contains(['?', '？'])
-                        || sentence.contains(OTHER_QUESTIONS),
-                });
-            }
-            // "Push it... but only on Mondays"
-            is_more = is_open(sentence);
-            leans |= is_more || COLON.is_match(sentence);
-        }
-        let end = line.trim_end().trim_end_matches(AROUND);
-        ends_in_colon = end.ends_with([':', '：']);
-        goes_on = is_open(end) || !end.ends_with(['.', '!', '?', '。', '！', '？']);
-        // The entries of one list have no ends.
-        leans |= goes_on && entry.is_none() || start_of_line.starts_with('#');
-        if leans {
-            only_list = None;
-        }
-        last_entry = entry.map(|_| depth);
-    }
-    sentences
-}
-
-/// What the person wrote that `quote` is, in their own spelling. It has to be whole: a part of a sentence may say the opposite,
-/// and a question says nothing.
+/// The person's message that `quote` is, on one line in their own spelling. Only a whole one: "Never force push" or "but only when
+/// I say so" may stand anywhere before or after a part of it. And a question says nothing.
 pub(crate) fn said_words(quote: &str, said: &[String]) -> Option<String> {
+    // `;` in Greek isn't here: most write it for something else.
+    const QUESTIONS: [char; 11] = [
+        '?', '？', '؟', '\u{37E}', '՞', '⸮', '❓', '❔', '⁇', '⁈', '⁉',
+    ];
     let quote = plain_quote(quote);
-    if characters(&quote) < MIN_QUOTE_CHARACTERS {
+    // A longer one would be cut in the index, which is all that some agents read.
+    if !(MIN_QUOTE_CHARACTERS..=MAX_DESCRIPTION_CHARACTERS).contains(&characters(&quote)) {
         return None;
     }
-    said.iter().find_map(|said| {
-        let sentences = sentences(said);
-        (0..sentences.len()).find_map(|start| {
-            if sentences[start].leans_on_others {
-                return None;
-            }
-            let mut whole = String::new();
-            for (at, sentence) in sentences.iter().enumerate().skip(start) {
-                if sentence.is_question {
-                    return None;
-                }
-                if !whole.is_empty() {
-                    whole.push(' ');
-                }
-                whole += sentence.text;
-                let so_far = plain_quote(&whole);
-                if so_far == quote {
-                    let is_whole = sentences.get(at + 1).is_none_or(|next| !next.goes_on);
-                    return is_whole.then_some(whole);
-                }
-                if !quote.starts_with(&so_far) {
-                    return None;
-                }
-            }
-            None
-        })
-    })
+    said.iter()
+        .filter(|said| said.len() <= MAX_NOTE_BYTES && !said.contains(QUESTIONS))
+        .find(|said| plain_quote(said) == quote)
+        .map(|said| said.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|said| characters(said) <= MAX_DESCRIPTION_CHARACTERS)
 }
 
 /// Whether a rule's text is the quote, with at most a label before it.
