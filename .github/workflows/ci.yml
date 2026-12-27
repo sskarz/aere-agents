@@ -54,12 +54,12 @@ jobs:
         run: zig fetch "git+https://github.com/Vexu/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b"
       - name: Format
         run: cargo fmt --all --check
-      # `loft-terminal/test-support`: its view tests run on GPUI's test
+      # `loft-ui/test-support`: the tests that open a window run on GPUI's test
       # platform, which is a feature (crates/loft-terminal/Cargo.toml).
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --features loft-terminal/test-support -- -D warnings
+        run: cargo clippy --workspace --all-targets --features loft-ui/test-support -- -D warnings
       - name: Test
-        run: cargo test --workspace --features loft-terminal/test-support
+        run: cargo test --workspace --features loft-ui/test-support
       # A test that fails once in 25 runs is broken (docs/rules.md).
       - name: The same tests in a release build, on one thread, and 25 times over
         run: |
@@ -84,6 +84,9 @@ jobs:
           -p loft-protocol -p loft-config -p loft-store -p loft-git -p loft-harness
           -p loft-harness-acp -p loft-harness-claude -p loft-harness-codex -p loft-core -p loft-client
           -p loft-docs -p loftd
+      # Chrome's scroll bars take up room here and not on a Mac.
+      - name: Pictures of pages, in the runner's Chrome
+        run: cargo test -p loft-core --lib live_screenshot -- --ignored
       # The runner's own Chrome: that a page or an agent can't act on a site
       # the person didn't allow (ADR-0017 §11).
       - name: Test the browser's questions with a real Chrome

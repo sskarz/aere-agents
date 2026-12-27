@@ -138,11 +138,6 @@ pub fn codex_builtin_commands() -> Vec<SlashCommandInfo> {
             "[objective | pause | resume | clear]",
             "Set a goal Codex keeps working toward until it is done (no argument: show it)",
         ),
-        c(
-            "init",
-            "",
-            "Create an AGENTS.md with instructions for this repository",
-        ),
         c("status", "", "Account, limits and this thread's token use"),
         c("model", "", "Choose the model and reasoning effort"),
         c("diff", "", "Show this thread's changes"),
@@ -270,6 +265,10 @@ pub struct HarnessSessionState {
     /// Effort last used by this harness on this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// A mode was picked for it and then taken back: the harness may still
+    /// have it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_mode: bool,
 }
 
 impl Thread {

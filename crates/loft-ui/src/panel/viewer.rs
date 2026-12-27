@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! File viewer: syntax-highlighted code, rendered Markdown and HTML previews
 //! (with a source toggle), images, office documents and PDFs (with notes for
 //! the agent), and an external-open fallback.
@@ -11,13 +12,13 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::input::Rope;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter, Focusable as _, FontWeight,
-    Image, ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
+    ImageFormat, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription,
+    Task, WeakEntity, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{FileContent, FsRoot, Request, Response};
 use std::sync::Arc;
@@ -37,7 +38,7 @@ enum Content {
         source: Option<Entity<EditorState>>,
         text: Arc<str>,
     },
-    Image(Arc<Image>),
+    Image(crate::pictures::SafeImage),
     /// A video or a sound, played (streamed) from where it is on this
     /// machine, however big.
     Media(std::path::PathBuf),
@@ -357,7 +358,12 @@ impl FileViewer {
         }
         self.shown = Some(read);
         self.content = if let Some(format) = image_format(&ext) {
-            Content::Image(Arc::new(Image::from_bytes(format, bytes)))
+            match crate::pictures::SafeImage::new(format, bytes) {
+                Some(image) => Content::Image(image),
+                None => {
+                    Content::External(format!("Can't show it here ({}).", human_size(file.size)))
+                }
+            }
         } else if let Some(kind) = doc_kind(&self.rel_path) {
             let name = self.rel_path.clone();
             let doc = cx.new(|cx| DocPreview::new(kind, &name, bytes, window, cx));
@@ -1006,12 +1012,7 @@ impl Render for FileViewer {
                         .relative()
                         .child(
                             div().absolute().inset_0().px_6().py_4().child(
-                                TextView::new(preview)
-                                    // A repository's Markdown: its links are
-                                    // its author's, not the user's.
-                                    .on_link_click(|url, _, _, cx| {
-                                        crate::file_links::open_outside(url, cx)
-                                    })
+                                crate::text::view(preview)
                                     .selectable(true)
                                     .scrollable(true)
                                     .size_full(),

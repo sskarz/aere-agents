@@ -47,9 +47,9 @@ fn main() -> Result<()> {
         ])),
         "ci" => {
             run(cargo().args(["fmt", "--all", "--check"]))?;
-            // loft-terminal's view tests need GPUI's test platform, which
+            // The tests that open a window need GPUI's test platform, which
             // is a feature (crates/loft-terminal/Cargo.toml says why).
-            const VIEW_TESTS: &str = "loft-terminal/test-support";
+            const VIEW_TESTS: &str = "loft-ui/test-support";
             run(cargo().args([
                 "clippy",
                 "--workspace",

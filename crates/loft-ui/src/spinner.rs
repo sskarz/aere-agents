@@ -53,7 +53,7 @@ impl Global for Clock {}
 
 /// Have the view now being drawn drawn again at the clock's next tick (or
 /// the one after, with nothing fading), starting the clock if it stopped.
-fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
+pub(crate) fn keep_drawing(fading: bool, window: &Window, cx: &mut App) {
     if cx.reduce_motion() {
         return;
     }

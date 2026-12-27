@@ -2,6 +2,7 @@
 //! Timeline rows: user bubbles, assistant prose, collapsible reasoning,
 //! grouped tool activity with first-class approval prompts, turn footers.
 
+use crate::command_text;
 use crate::ink;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, Row, ThreadState, WorkStats};
@@ -18,7 +19,7 @@ use gpui_kit::{
 use loft_client::model::ThreadModel;
 use loft_protocol::{
     DecisionKind, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, RequestKind,
-    RuntimeRequest, ThreadStatus, ToolKind, TurnStatus,
+    RuntimeRequest, ThreadRole, ThreadStatus, ToolKind, TurnStatus,
 };
 
 const OUTPUT_PREVIEW_LINES: usize = 14;
@@ -33,14 +34,30 @@ pub(crate) fn local_image_path(raw: &str, cwd: &str) -> Option<std::path::PathBu
         return None;
     }
     let path = raw.strip_prefix("file://").unwrap_or(raw);
-    Some(match path.strip_prefix("~/") {
+    let path = match path.strip_prefix("~/") {
         Some(rest) => crate::host::user_home().join(rest),
         None => std::path::Path::new(cwd).join(path),
-    })
+    };
+    (!on_another_computer(&path, std::path::Path::new(cwd))).then_some(path)
+}
+
+/// Whether opening `path` would connect to another computer (or a device) that
+/// the thread's folder isn't on: `\\computer\share\…` on Windows.
+fn on_another_computer(path: &std::path::Path, cwd: &std::path::Path) -> bool {
+    use std::path::{Component, Prefix};
+    let prefix = |path: &std::path::Path| match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => None,
+            _ => Some(prefix.as_os_str().to_ascii_lowercase()),
+        },
+        _ => None,
+    };
+    let there = prefix(path);
+    there.is_some() && there != prefix(cwd)
 }
 
 /// Where Markdown images in a reply come from: files on this Mac load
-/// from disk (see [`local_image_path`]); web addresses load as usual.
+/// from disk (see [`local_image_path`]); nothing is loaded from the web.
 pub(crate) fn local_images(
     cwd: String,
     thread: Option<loft_protocol::ThreadId>,
@@ -49,7 +66,8 @@ pub(crate) fn local_images(
         // From this computer's disk, or through the daemon in a browser or
         // a window on another computer.
         Some(path) => crate::host::image_or_blank(&path, thread.as_ref()),
-        None => gpui_kit::ImageSource::from(uri.clone()),
+        // What an agent says never makes the app fetch an address by itself.
+        None => crate::host::blank_image(),
     }
 }
 
@@ -66,6 +84,8 @@ pub(crate) fn image_ratio(path: &std::path::Path) -> Option<f32> {
             .borrow_mut()
             .entry(path.to_path_buf())
             .or_insert_with(|| {
+                // Opening a pipe would wait for its other end.
+                std::fs::metadata(path).ok().filter(|file| file.is_file())?;
                 let size = imagesize::size(path).ok()?;
                 (size.width > 0 && size.height > 0).then(|| size.width as f32 / size.height as f32)
             })
@@ -476,6 +496,24 @@ pub(crate) fn plain_markdown(text: &str) -> String {
     out
 }
 
+/// How many rows, and ticks beside them, were built for each chat, and requests answered in it.
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) mod built {
+    use loft_protocol::ThreadId;
+    use std::{cell::RefCell, collections::HashMap};
+
+    thread_local!(static BUILT: RefCell<HashMap<(ThreadId, &'static str), usize>> = Default::default());
+
+    pub(crate) fn one(thread: &ThreadId, what: &'static str) {
+        BUILT.with_borrow_mut(|built| *built.entry((thread.clone(), what)).or_default() += 1);
+    }
+
+    /// Since it was asked last.
+    pub(crate) fn take(thread: &ThreadId, what: &'static str) -> usize {
+        BUILT.with_borrow_mut(|built| built.remove(&(thread.clone(), what)).unwrap_or(0))
+    }
+}
+
 pub fn render_row(
     thread: &Entity<ThreadState>,
     store: &Entity<AppStore>,
@@ -484,6 +522,8 @@ pub fn render_row(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    #[cfg(all(test, feature = "test-support"))]
+    built::one(&thread.read(cx).id, "row");
     // A view's page is made the first time its row is drawn.
     crate::view::ensure(thread, store, ix, window, cx);
     // Lazily parse Markdown only when an assistant reply enters the viewport.
@@ -506,6 +546,9 @@ pub fn render_row(
         && matches!(state.rows.get(ix - 1), Some(Row::Item(j))
             if crate::store::is_steer(&model.items, *j));
     let content = match row {
+        Row::Item(i) if crate::store::is_news(&model.items[*i].body) => {
+            render_news(thread, store, state, model, &model.items[*i], p, cx)
+        }
         // Your messages say where they're drawn (the turn map lights the
         // ticks of those in view).
         Row::Item(i) if matches!(model.items[*i].body, ItemBody::UserMessage { .. }) => {
@@ -682,7 +725,7 @@ fn render_item_spaced(
                             .text_sm()
                             .text_color(p.muted_foreground)
                             .child(
-                                TextView::markdown(
+                                crate::text::markdown(
                                     SharedString::from(format!("context-md-{}", item.id)),
                                     text.clone(),
                                 )
@@ -830,7 +873,7 @@ fn render_item_spaced(
                             })
                             .child(
                                 div().text_sm().text_color(p.muted_foreground).child(
-                                    TextView::markdown(
+                                    crate::text::markdown(
                                         SharedString::from(format!("handoff-md-{}", item.id)),
                                         text.clone(),
                                     )
@@ -962,8 +1005,8 @@ fn render_item_spaced(
                     // Its own document once find in the conversation has
                     // looked in it (to highlight what it found).
                     let view = match state.markdown.get(&item.id) {
-                        Some(md) => TextView::new(md),
-                        None => TextView::markdown(
+                        Some(md) => crate::text::view(md),
+                        None => crate::text::markdown(
                             SharedString::from(format!("user-md-{}", item.id)),
                             sized_images(&user_markdown(text)).into_owned(),
                         )
@@ -1060,10 +1103,12 @@ fn render_item_spaced(
                 .unwrap_or_default();
             let thread_id = state.model.as_ref().map(|m| m.thread.id.clone());
             match state.markdown.get(&item.id) {
-                Some(md) => reply_text_view(TextView::new(md).stream_fade(true), cwd, thread_id)
-                    .into_any_element(),
+                Some(md) => {
+                    reply_text_view(crate::text::view(md).stream_fade(true), cwd, thread_id)
+                        .into_any_element()
+                }
                 None => reply_text_view(
-                    TextView::markdown(
+                    crate::text::markdown(
                         SharedString::from(format!("md-{}", item.id)),
                         sized_images(text).into_owned(),
                     ),
@@ -1175,6 +1220,133 @@ fn render_item_spaced(
         // Tool calls are rendered as groups (`Row::ToolGroup`).
         ItemBody::ToolCall { .. } => div().into_any_element(),
     }
+}
+
+/// What a thread told its coordinator: a quiet line, "Title: its words",
+/// whose title opens the thread. A press unfolds a long one.
+fn render_news(
+    thread: &Entity<ThreadState>,
+    store: &Entity<AppStore>,
+    state: &ThreadState,
+    model: &ThreadModel,
+    item: &Item,
+    p: &Palette,
+    cx: &App,
+) -> AnyElement {
+    let ItemBody::UserMessage {
+        text,
+        from: Some(from),
+        ..
+    } = &item.body
+    else {
+        return div().into_any_element();
+    };
+    let sender = match from {
+        MessageFrom::Thread { number } => {
+            let threads = &store.read(cx).workspace.threads;
+            sender(threads, &model.thread.project_id, *number)
+        }
+        _ => None,
+    };
+    let title = sender.map(|t| plain(&t.title).trim().to_owned());
+    let title = title.filter(|t| !t.is_empty());
+    let title = title.map_or_else(|| written_by(from), SharedString::from);
+    let name = div()
+        .id(SharedString::from(format!("news-from-{}", item.id)))
+        .flex_none()
+        .max_w(relative(0.4))
+        .truncate()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(SharedString::from(format!("{title}:")));
+    #[cfg(all(test, feature = "test-support"))]
+    let name = name.debug_selector(|| "news from".into());
+    let name = match sender.map(|t| t.id.clone()) {
+        Some(id) => {
+            let store = store.clone();
+            name.cursor_pointer()
+                .hover(|d| d.text_color(p.foreground).underline())
+                .on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    store.update(cx, |s, cx| s.select_thread(id, cx));
+                })
+        }
+        None => name,
+    };
+
+    let text = text.trim();
+    let is_long = text.lines().count() > NEWS_LINES || text.chars().count() > NEWS_CHARS;
+    let key = loft_protocol::ItemId(format!("fold:{}", item.id.0));
+    let is_open = state.is_expanded(&key, false);
+    let toggle = {
+        let thread = thread.clone();
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            let key = key.clone();
+            thread.update(cx, |t, cx| t.toggle(key, false, cx));
+        }
+    };
+    let words = v_flex()
+        .id(SharedString::from(format!("news-{}", item.id)))
+        .flex_1()
+        .min_w_0();
+    #[cfg(all(test, feature = "test-support"))]
+    let words = words.debug_selector(|| "news".into());
+    let words = if is_long && !is_open {
+        // Only what can be seen of it is laid out.
+        let start: String = plain(text).chars().take(2 * NEWS_CHARS).collect();
+        words
+            .line_clamp(NEWS_LINES)
+            .cursor_pointer()
+            .hover(|d| d.text_color(p.foreground))
+            .on_click(toggle)
+            .child(start)
+    } else {
+        let view = match state.markdown.get(&item.id) {
+            Some(read) => crate::text::view(read),
+            None => crate::text::markdown(
+                SharedString::from(format!("news-md-{}", item.id)),
+                sized_images(&user_markdown(text)).into_owned(),
+            )
+            .selectable(true),
+        };
+        let (cwd, id) = (model.thread.cwd.clone(), model.thread.id.clone());
+        words
+            .child(reply_text_view(view, cwd, Some(id)))
+            .when(is_long, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("fold-{}", item.id)))
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(p.foreground))
+                        .child("Show less")
+                        .on_click(toggle),
+                )
+            })
+    };
+    h_flex()
+        .items_start()
+        .gap_1p5()
+        .text_sm()
+        .text_color(p.muted_foreground)
+        .child(name)
+        .child(words)
+        .into_any_element()
+}
+
+/// How much of a thread's news shows until it is unfolded.
+const NEWS_LINES: usize = 3;
+const NEWS_CHARS: usize = 280;
+
+/// The project's thread with this number.
+fn sender<'a>(
+    threads: &'a [loft_protocol::Thread],
+    project: &loft_protocol::ProjectId,
+    number: u32,
+) -> Option<&'a loft_protocol::Thread> {
+    threads.iter().find(|t| {
+        t.project_id == *project
+            && matches!(t.role, Some(ThreadRole::Thread { number: n, .. }) if n == number)
+    })
 }
 
 /// Who wrote a message that the person didn't.
@@ -3199,6 +3371,16 @@ fn shortened(text: &str, max: usize) -> String {
 /// What a yes to `req` allows, from the call itself: its command or file,
 /// then whatever else is in it. `None` when it says nothing but a title.
 pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
+    if let Some(brought) = project_files(req) {
+        // As a project's commands are shown.
+        let shown = |(name, what): (&str, &serde_json::Value)| {
+            let what = what.as_str().map(command_text::shown);
+            (command_text::shown(name), serde_json::json!(what))
+        };
+        let brought: Vec<_> = brought.into_iter().map(shown).collect();
+        let fields = brought.iter().map(|(name, what)| (name.as_str(), what));
+        return Some(field_lines(fields.collect(), 3 * ASKED_FIELDS).join("\n"));
+    }
     let input = req.detail.get("input").filter(|v| !v.is_null())?;
     let Some(input) = input.as_object() else {
         return Some(shortened(&input.to_string(), ASKED_COMMAND_CHARS));
@@ -3241,8 +3423,27 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
             _ => !value.is_null(),
         })
         .map(|(key, value)| (key.as_str(), value));
-    let more: Vec<_> = more.collect();
-    for (key, value) in more.iter().take(ASKED_FIELDS) {
+    lines.extend(field_lines(more.collect(), ASKED_FIELDS));
+    if let Some(diff) = diff.and_then(|diff| diff.as_str()) {
+        lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// What a project's own files bring, when `req` asks about that: each
+/// thing's name, and what it is.
+fn project_files(req: &RuntimeRequest) -> Option<Vec<(&str, &serde_json::Value)>> {
+    let brought = req.detail.get("project_files")?.as_array()?;
+    let named = brought
+        .iter()
+        .map(|b| Some((b.get(0)?.as_str()?, b.get(1)?)));
+    named.collect()
+}
+
+/// A line for each of the first `most` fields, and the names of the rest.
+fn field_lines(fields: Vec<(&str, &serde_json::Value)>, most: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (key, value) in fields.iter().take(most) {
         let value = match value.as_str() {
             Some(s) => s.to_owned(),
             None => value.to_string(),
@@ -3253,15 +3454,12 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
         let value = shortened(&value, ASKED_FIELD_CHARS);
         lines.push(format!("{key}: {}", value.replace('\n', "\n    ")));
     }
-    if more.len() > ASKED_FIELDS {
-        let names: Vec<&str> = more[ASKED_FIELDS..].iter().map(|(key, _)| *key).collect();
+    if fields.len() > most {
+        let names: Vec<&str> = fields[most..].iter().map(|(key, _)| *key).collect();
         let names = shortened(&names.join(", "), ASKED_FIELD_CHARS);
-        lines.push(format!("… and {} more: {names}", more.len() - ASKED_FIELDS));
+        lines.push(format!("… and {} more: {names}", fields.len() - most));
     }
-    if let Some(diff) = diff.and_then(|diff| diff.as_str()) {
-        lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
-    }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    lines
 }
 
 /// All of what a yes to `req` allows, when it fits a line: only then can it
@@ -3298,7 +3496,8 @@ fn shows_its_command(req: &RuntimeRequest) -> bool {
 /// Whose request a card is, when a subagent asks: the title is an agent's.
 pub(crate) fn subagent_asks(title: &str) -> String {
     // Nor does it end the quotes it stands in.
-    let title = title.replace('\n', " ⏎ ").replace(['“', '”'], "\"");
+    const QUOTES: [char; 10] = ['“', '”', '„', '‟', '❝', '❞', '〝', '〞', '〟', '\u{ff02}'];
+    let title = title.replace('\n', " ⏎ ").replace(QUOTES, "\"");
     let title = shortened(&title, 120);
     format!("Subagent “{title}” asks")
 }
@@ -3333,13 +3532,25 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     let shell = ["Bash", "Shell"].contains(&tool);
     let command = req.detail.pointer("/input/command");
     let runs = shell || (command.is_some_and(|c| c.is_string()) && !tool.starts_with("mcp__"));
+    // The agent's words keep to their line: a break in them could pass for
+    // another line of the card.
+    let line = |text: &str, max| shortened(&text.replace('\n', " ⏎ "), max);
+    // The engine's own question. An agent's always has the call with it.
+    let own = text("ask").filter(|_| {
+        !["tool", "input"]
+            .iter()
+            .any(|k| req.detail.get(k).is_some())
+    });
     let headline = match req.kind {
         RequestKind::Question => format!("{agent} has a question"),
         RequestKind::Plan => format!("{agent} has a plan"),
         RequestKind::Secret => format!("{agent} requests a secret"),
         _ if runs => "Run this command?".to_owned(),
+        _ if project_files(req).is_some() => "Use this project's settings?".to_owned(),
         RequestKind::FileChangeApproval => "Edit this file?".to_owned(),
-        RequestKind::ToolApproval => "Use this tool?".to_owned(),
+        RequestKind::ToolApproval => {
+            own.map_or_else(|| "Use this tool?".to_owned(), |ask| line(ask, 200))
+        }
     };
     let asks = matches!(
         req.kind,
@@ -3351,10 +3562,7 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     let again = first.is_some_and(|first| {
         shell && req.title.split_once(": ").map(|(_, t)| single_line(t, 160)) == Some(first)
     });
-    // The agent's words keep to their line: a break in them could pass for
-    // another line of the card.
-    let line = |text: &str, max| shortened(&text.replace('\n', " ⏎ "), max);
-    let title = (!again).then(|| line(&req.title, 300));
+    let title = (!again && own.is_none()).then(|| line(&req.title, 300));
     let mut notes = Vec::new();
     if asks {
         // Under what name the agent asks, when that isn't the call.
@@ -3475,6 +3683,8 @@ pub(crate) fn approval_card(
             DecisionKind::Deny => button.secondary(),
             DecisionKind::DenyAndStop => button.ghost(),
         };
+        #[cfg(all(test, feature = "test-support"))]
+        let button = button.debug_selector(|| format!("{decision:?}"));
         buttons = buttons.child(button.on_click(move |_, _, cx| {
             let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
             store.update(cx, |s, cx| s.respond(thread_id, request_id, decision, cx));
@@ -3484,6 +3694,7 @@ pub(crate) fn approval_card(
     h_flex()
         .relative()
         .child(mark_seen(store, &req.id, cx))
+        .child(crate::just_came::guard(store, &req.id, cx))
         .mt_2()
         .p(px(18.))
         .gap(px(14.))
@@ -3503,6 +3714,8 @@ pub(crate) fn approval_card(
                         .child(crate::brand::agent_logo(harness.as_str(), px(17.), p))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(asked.headline),
                         ),
@@ -4302,6 +4515,27 @@ mod tests {
             decision_words(&req, DecisionKind::AllowSession),
             DecisionKind::AllowSession.label()
         );
+        // The engine's own question is the headline, for as long as it is.
+        let mut own = asks(
+            RequestKind::ToolApproval,
+            "Agentloft: use a.example",
+            json!({"ask": "Use a.example?\nYes\u{202e}", "decision_reason": "why",
+                   "covers": "a.example"}),
+        );
+        own.options.push(DecisionKind::AllowSession);
+        let lines = asked_lines(&own, "/w", "Codex");
+        assert_eq!(lines.headline, "Use a.example? ⏎ Yes\\u{202e}");
+        assert_eq!((lines.title, lines.body), (None, None));
+        let notes = ["why", "“Allow for session” covers a.example"];
+        assert_eq!(lines.notes, notes);
+        // An agent's never is.
+        for call in ["tool", "input"] {
+            own.detail[call] = serde_json::Value::Null;
+            let lines = asked_lines(&own, "/w", "Codex");
+            assert_eq!(lines.headline, "Use this tool?");
+            assert_eq!(lines.title.unwrap(), "Agentloft: use a.example");
+            own.detail.as_object_mut().unwrap().remove(call);
+        }
         // Only a title.
         req.detail = json!({"tool": "Shell", "input": {}});
         let lines = asked_lines(&req, "/w", "Codex");
@@ -4317,6 +4551,30 @@ mod tests {
         assert_eq!(lines.notes, notes);
         req.title = "MCP: x · delete".into();
         assert_eq!(asked_lines(&req, "/w", "Codex").notes[0], "Tool: wipe");
+    }
+
+    #[test]
+    fn what_a_project_brings_is_listed_on_its_card() {
+        use serde_json::json;
+        let brings = json!([[".mcp.json · db", "npx db"], ["a.toml", "x = 1\ny = 2"]]);
+        let detail = json!({"project_files": brings, "decision_reason": "why"});
+        let mut req = asks(RequestKind::ToolApproval, "Project settings", detail);
+        let lines = asked_lines(&req, "/w", "Codex");
+        assert_eq!(lines.headline, "Use this project's settings?");
+        assert_eq!(lines.title.unwrap(), "Project settings");
+        let body = ".mcp.json · db: npx db\na.toml: x = 1\n    y = 2";
+        assert_eq!(lines.body.unwrap(), body);
+        assert_eq!(lines.notes, ["why"]);
+        // Not to be answered from a list, and none of it hides.
+        assert_eq!(asked_in_a_line(&req, "/w"), None);
+        let many = 3 * ASKED_FIELDS + 1;
+        req.detail["project_files"] = (0..many).map(|n| json!([format!("k{n}"), "x"])).collect();
+        let body = asked_for(&req, "/w").unwrap();
+        assert!(body.ends_with("k59: x\n… and 1 more: k60"), "{body}");
+        let far = format!("a{}b\u{200b}", " ".repeat(99));
+        req.detail["project_files"] = json!([["k", far]]);
+        let body = asked_for(&req, "/w").unwrap();
+        assert_eq!(body, "k: a [99 blanks] b\\u{200b}");
     }
 
     #[test]

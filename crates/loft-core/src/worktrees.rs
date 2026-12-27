@@ -614,14 +614,17 @@ impl Core {
             })
             .await;
         }
-        // Its uploaded images, and a chat's own folder.
+        // Its uploaded images, what its tabs' tools saved, and a chat's own
+        // folder.
         let attachments = self.opts().attachments_dir.join(id.as_str());
         let chats = self.opts().chats_dir.clone();
         let cwd = PathBuf::from(&thread.cwd);
         let own_chat_dir = cwd.file_name().is_some_and(|n| n == id.as_str())
             && cwd.parent().is_some_and(|parent| same_dir(parent, &chats));
+        let of_thread = id.clone();
         let _ = blocking(move || {
             let _ = std::fs::remove_dir_all(&attachments);
+            crate::pages::capture::delete_all(&of_thread);
             if own_chat_dir {
                 let _ = std::fs::remove_dir_all(&cwd);
             }

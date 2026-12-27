@@ -95,7 +95,9 @@ One pull request each, from the list in the project's files. And read what nobod
 
 ### 11. Agents as Aere treats them: `crates/loft-harness*`, `loft-core/src/thread.rs`
 
-Aere never changes how an agent behaves. Off by default: compacting while idle, suggesting what comes next, a standing note to Codex, `--allow-dangerously-skip-permissions` for Claude Code. Modes, models and commands are read from the agent, never written into the code. Add Copilot and check Antigravity and OpenCode against `Aere AgentKit/AgentAdapterCopies` and the rest of today's list. An agent that has nothing to do is ended after a while and comes back with the next message (today: 10 minutes; not while something runs in the background).
+Aere never changes how an agent behaves. Off by default: compacting while idle, suggesting what comes next, a standing note to Codex, `--allow-dangerously-skip-permissions` for Claude Code. Modes, models and commands are read from the agent, never written into the code. Add Copilot. An agent that has nothing to do is ended after a while and comes back with the next message (today: 10 minutes; not while something runs in the background).
+
+[`agents.md`](agents.md) says what Aere does and doesn't do to an agent. Two pull requests: the first has everything but the modes; the second reads the modes from the agent, so that a thread keeps the agent's own mode instead of one from a fixed list.
 
 ### 12. The coordinator, notes, artifacts and tools in the engine: `crates/loft-core`, `crates/loftd`
 
@@ -104,6 +106,15 @@ After 2 to 5 and 7. A project has a coordinator that stays, is woken by its thre
 ### 13. The door for the iPhone and other machines: `crates/aere-door`
 
 After 1 and 7. Speaks today's language (`aere-wire`) over the secure line and over SSH, and turns it into the engine's own requests. It has the sockets and the clock for `aere-secure`, whose first page says what whoever uses it has to do, and finds the other machines (Bonjour, Tailscale). A phone may do what `aere-wire` lets it. **Done when** the recorded lines of today's iPhone app are answered as the Mac answers them, and a device nobody allowed gets nothing.
+
+### 13a. Switching a chat to another agent: `loft-core/src/limits.rs`, `thread.rs`, `loft-ui/src/items.rs`
+
+After 11. It just goes on (picked by Sanskar on 2026-12-26): no window that asks and no long message in the chat.
+
+- **Does:** picking another agent hands over at once. The chat stays one chat in the list and gets one short line, the old agent's logo, a pen stroke, the new one's and "Codex picks up"; pressing it shows what the new agent was told. If the old agent was cut off (a limit, an error, a stop), the new one carries on at once; otherwise nothing is sent before the person's next message, and switching back before that takes the line away. The menu says that the picked agent reads this chat, and who makes it. If the old chat can't be read, the line says so.
+- **Near a limit:** the chat offers the agent with the most left. A setting lets the person have it go on by itself, to the one with the most left or to one they name; asking stays the default.
+- **Holds:** the new agent never has a freer mode, yeses given to the old one don't pass over, an open question isn't answered by it, only the person's setting starts it, and it stops and says so when every agent is near its limit.
+- **Done when** each of these has a test, and the hand-over looks the same by hand and by itself.
 
 ### Then the app and the way to people
 
@@ -115,9 +126,16 @@ Agentloft becomes Aere Agents wherever a person or the system sees it: program n
 
 Aere's ink look, light and dark, motion, few words. **Spec:** `docs/features/logo-and-design-system.md`, `smooth-transitions.md`, `less-text`; `Aere Browser/Design`; `phone/Shared/Ink.swift`. Mockups are Sanskar's to pick before it is built.
 
+Since the first part went in, picked by Sanskar on 2026-12-26, for the Mac browser's pane and for this app alike:
+
+- **Cue moves** (the "Playful" version): he answers a tap, a drag and what the app does. In: `crates/aere-cue` (how he moves and looks), `crates/loft-ui/src/cue.rs` (where he is shown). Nothing moves at rest, loops go with the spinners' clock, and with less motion set in the system a pose only fades. He leans the same way towards "Allow" and "Deny". **Spec:** `docs/features/cue-mascot.md` and the shared `CuePlay.swift` in aere-browser.
+- **A long, busy chat opens and switches at once.** In the Mac browser every row of a chat was built anew each time one came back to it. Measured there on 2026-12-27: with 390 rows the app stood still for 1.0 s on the way to the chat and 0.65 s on the way out, with a short chat for less than 0.1 s. What cost the time: a view for every row, made on coming and thrown away on leaving; all of them restyled just before they were dropped; laying them out and freeing them. Reading Markdown and measuring text cost little. Here only the rows on the screen are drawn (GPUI's `ListState`), and an answer's Markdown is read when its row shows, then kept. Every change to the chat, in a project's page, a coordinator's chat and the side panel too, keeps these: build only what is on the screen; coming back to a chat builds nothing that is still there, and finds the place where one was; leaving a chat does nothing that grows with its length, and nothing to what is about to go; what an agent writes touches its own row alone, and nothing that isn't on the screen. **Done when** a test opens, leaves and comes back to a chat of 5,000 rows with an agent writing in it, and fails if the number of rows built grows with the length of the chat. A count, not a time: a time would be unsteady.
+
 ### 16. Projects in the app: `crates/loft-ui`
 
 After 12, on 15. The project's page with its coordinator and threads, the question cards, notes, artifacts with versions and comments.
+
+The Context tab shows tools and skills as pictures (picked 2026-12-26): the instructions on top, then a grid of icons with the marketplace as the last tile, then folders and notes in one list by name and last change. Pressing the instructions opens the project's settings. An icon gets a white tile, because many are black and vanish on a dark one; an entry without one shows its first letter. **Spec:** the Context tab and `ProjectPluginCatalog` in aere-browser, once they have it. The project's page keeps to piece 15's rules for long chats.
 
 ### 17. First start and settings: `crates/loft-ui`
 

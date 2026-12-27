@@ -434,7 +434,7 @@ impl Core {
         let title = start.title.unwrap_or_else(|| message.text.clone());
         let title = one_line(&plain(&title), limits::THREAD_TITLE);
         let mut thread = self
-            .new_thread(&caller.project, harness, Some(title))
+            .new_thread(ThreadId::new(), &caller.project, harness, Some(title))
             .map_err(trouble)?;
         let root = PathBuf::from(&caller.project.root_path);
         let has_commits = {

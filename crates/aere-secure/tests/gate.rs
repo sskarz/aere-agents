@@ -243,20 +243,29 @@ fn another_machine_under_the_same_name_is_noticed() {
     let (mac, real) = (someone(), someone());
     let mut other = Machine::new();
     let line = binding();
-    let mut guest = other.gate.guest(direct(&line)).unwrap();
-    let known = Some(real.id().to_owned());
-    let mut device = DeviceHandshake::new(mac, "MacBook", DeviceKind::Mac, known, Some(line));
-    let Step::Send(challenge) = other.gate.hear(&mut guest, &device.hello(), None, at(0)) else {
-        panic!("the hello is refused")
+    let new = |known| {
+        let line = Some(line.clone());
+        DeviceHandshake::new(mac.clone(), "MacBook", DeviceKind::Mac, known, line)
     };
-    let name = "Mini".to_owned();
-    assert_eq!(device.receive(&challenge), DeviceStep::OtherHost { name });
-    // It proves nothing to that one, and shows no digits.
-    let waiting = Greeting::Waiting {
-        code: "111 111".into(),
-    };
-    let wrong = DeviceStep::Refused(Refusal::WrongProof);
-    assert_eq!(device.receive(&waiting), wrong);
+    // By its key, or by the mark that the person picked.
+    for mut device in [
+        new(Some(real.id().to_owned())),
+        new(None).only(Some(sign_of(real.id()))),
+    ] {
+        let mut guest = other.gate.guest(direct(&line)).unwrap();
+        let Step::Send(challenge) = other.gate.hear(&mut guest, &device.hello(), None, at(0))
+        else {
+            panic!("the hello is refused")
+        };
+        let name = "Mini".to_owned();
+        assert_eq!(device.receive(&challenge), DeviceStep::OtherHost { name });
+        // It proves nothing to that one, and shows no digits.
+        let waiting = Greeting::Waiting {
+            code: "111 111".into(),
+        };
+        let wrong = DeviceStep::Refused(Refusal::WrongProof);
+        assert_eq!(device.receive(&waiting), wrong);
+    }
 }
 
 #[test]
@@ -513,6 +522,43 @@ fn strangers_leave_tries_for_the_persons_own_machines() {
     assert_eq!(asked, Ok(ASK));
     // Five in all, however they came.
     assert_eq!(hello_only(&mut mini.gate, Way::Ssh, at(0)), later);
+}
+
+#[test]
+fn it_is_known_until_when_nobody_new_may_ask() {
+    let mut mini = Machine::sharing(true);
+    mini.gate.set_looking(true);
+    let full = |mini: &Machine, now| mini.gate.full_until(at(now));
+    let time = TRIES_TIME.as_secs();
+    for one in 0..MAX_STRANGER_TRIES as u64 {
+        assert_eq!(full(&mini, one), None);
+        hello_only(&mut mini.gate, direct(&binding()), at(one));
+    }
+    // With the first of them there is room for one again.
+    assert_eq!(full(&mini, 10), Some(at(time).steady));
+    let first = MAX_STRANGER_TRIES as u64;
+    for one in first..MAX_TRIES as u64 {
+        hello_only(&mut mini.gate, Way::Ssh, at(one));
+    }
+    assert_eq!(full(&mini, 10), Some(at(time).steady));
+    assert_eq!(full(&mini, time - 1), Some(at(time).steady));
+    assert_eq!(full(&mini, time), None);
+    let step = hello_only(&mut mini.gate, direct(&binding()), at(time));
+    assert!(matches!(step, Step::Send(_)));
+    assert_eq!(full(&mini, time), Some(at(time + 1).steady));
+
+    // Over SSH alone, and after a no.
+    let mut mini = Machine::sharing(true);
+    for one in 0..MAX_TRIES as u64 {
+        assert_eq!(full(&mini, one), None);
+        hello_only(&mut mini.gate, Way::Ssh, at(one));
+    }
+    assert_eq!(full(&mini, 10), Some(at(time).steady));
+    let mut mini = Machine::sharing(true);
+    assert_eq!(visit(&mut mini.gate, &someone(), Way::Ssh, at(0)), Ok(ASK));
+    press(&mut mini.gate, false, at(3));
+    assert_eq!(full(&mini, 12), Some(at(13).steady));
+    assert_eq!(full(&mini, 13), None);
 }
 
 /// A device that is known isn't slowed down by somebody else's tries, nor counted.

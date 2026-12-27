@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How much an agent may write to the person it hands a tab to, in letters.
+const MAX_REASON: usize = 4000;
+
 /// How long one `browser_handoff` call waits when not told, and at most.
 const HANDOFF_WAIT: Duration = Duration::from_secs(600);
 const HANDOFF_WAIT_MAX: Duration = Duration::from_secs(3600);
@@ -85,6 +88,10 @@ impl Core {
         let thread = self
             .with_store(|s| s.thread(thread_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such thread"))?;
+        // A script goes on after its agent: up to its next step.
+        if self.sites.agent_left(thread_id) {
+            return Err(crate::agent_role::over());
+        }
         let tab = tab.map(str::trim).filter(|t| !t.is_empty());
         let gate = self.site_gate(thread_id);
         match command {
@@ -382,7 +389,7 @@ impl Core {
         reason: String,
         timeout_secs: Option<u64>,
     ) -> CoreResult<BrowserReply> {
-        let reason = reason.trim().to_owned();
+        let reason = crate::agent_limits::shorten(reason.trim(), MAX_REASON);
         if reason.is_empty() {
             return Err(bad(match kind {
                 HandoffKind::Handoff => "`reason` is required: say what the user should do.",

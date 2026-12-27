@@ -7,6 +7,7 @@
 
 pub mod automation;
 pub mod devices;
+pub mod door;
 pub mod ids;
 pub mod model;
 pub mod pages;
@@ -16,6 +17,7 @@ pub mod workbench;
 
 pub use automation::*;
 pub use devices::*;
+pub use door::*;
 pub use ids::*;
 pub use model::*;
 pub use pages::*;
@@ -80,6 +82,10 @@ pub enum ClientMsg {
     Key {
         key: SecretString,
     },
+    /// Instead of [`ClientMsg::Hello`], from the person's own program: another
+    /// machine of theirs is on this connection (`agentloftd attach`). From
+    /// here on each frame, both ways, is one line of `aere-wire`.
+    Attach,
     Hello(Hello),
     Request {
         id: u64,
@@ -851,6 +857,31 @@ pub enum Request {
     },
     /// Sign every browser out (the pairing link keeps working).
     WebRevokeAllSessions,
+    // -- the door for the person's iPhone and other machines ----------------
+    /// Let the devices that were allowed come in, or send them all away.
+    DoorShare {
+        on: bool,
+    },
+    /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw.
+    DoorAnswer {
+        allow: bool,
+        code: String,
+    },
+    /// Take a device out of the list ([`DoorDevice::id`]).
+    DoorRemove {
+        id: String,
+    },
+    /// Connect another machine from here. `to`: [`DoorFound::sign`], or the text of the code on that machine's page.
+    DoorConnect {
+        to: String,
+    },
+    /// Allow, or Don't Allow and Cancel, for the machine in [`DoorStatus::connecting`]. `code`: the digits the person saw. Also once it is
+    /// over, when the person has read why.
+    DoorConfirm {
+        allow: bool,
+        #[serde(default)]
+        code: String,
+    },
     /// Agent-facing thread queries (ADR-0013). agentloft's own, kept for
     /// merges from there, as `SpawnThread` is.
     ListThreads {
@@ -1097,11 +1128,18 @@ pub enum Request {
         arguments: serde_json::Value,
     },
     /// Run one or all `[[verify]]` verification gates in `thread_id`'s working
-    /// directory (`Response::VerifyResults`).
+    /// directory (`Response::VerifyResults`). None runs while the person has
+    /// not allowed every one of them (`Response::VerifyAsk`).
     RunVerify {
         thread_id: ThreadId,
         #[serde(default)]
         check: Option<String>,
+    },
+    /// The person was shown these commands of a project's checks or actions
+    /// and allowed them, to the letter, from now on.
+    AllowCommands {
+        project_id: ProjectId,
+        commands: Vec<String>,
     },
 }
 
@@ -1146,6 +1184,10 @@ pub enum Topic {
     /// Pictures and state of one simulator or emulator. Watching it is
     /// what makes it stream; it doesn't boot it.
     Device(DeviceId),
+    /// Who may come in from other machines ([`DoorStatus`]).
+    Door,
+    /// The same, for the page about it: while somebody follows this, a device that is new may ask.
+    DoorPage,
 }
 
 // ---------------------------------------------------------------------------
@@ -1446,6 +1488,11 @@ pub enum Response {
     VerifyResults {
         results: Vec<VerifyCheckResult>,
     },
+    /// The checks whose commands the person has to allow first
+    /// (`Request::AllowCommands`), then ask for the run again.
+    VerifyAsk {
+        checks: Vec<VerifyCheckSpec>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1526,6 +1573,8 @@ pub enum Snapshot {
         devices: Vec<DeviceInfo>,
         support: DeviceSupport,
     },
+    /// Comes again whenever something changed.
+    Door { status: DoorStatus },
     /// A device as it is now, with its latest picture if it has one.
     Device {
         seq: u64,
@@ -1551,7 +1600,7 @@ pub struct EventEnvelope {
     pub event: Event,
 }
 
-/// Domain events. Persisted in the daemon's event log and fanned out to
+/// Domain events. Applied to what the daemon keeps and fanned out to
 /// subscribers. Each variant carries the full new state of the entity it
 /// touches, so clients can apply them without extra queries.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

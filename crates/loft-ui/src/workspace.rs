@@ -304,6 +304,8 @@ pub struct WorkspaceView {
     /// how much of the margin it takes, which the conversation keeps clear.
     /// Zero when it docks as a column beside the panes instead.
     details_inset: f32,
+    /// Cue, in the chat that has the focus.
+    pub(crate) cue: Entity<crate::cue::CueView>,
     /// The card floats over the conversation (one pane) rather than
     /// docking as a column. Apart from the inset, which may be zero while
     /// it floats: the card's own width must not change the room measured.
@@ -332,6 +334,17 @@ pub struct WorkspaceView {
     /// Last window title set (the native tab label).
     window_title: String,
     _subs: Vec<Subscription>,
+}
+
+/// The most ticks beside a chat, one for each message of yours: about as many as fit.
+const TICKS: usize = 90;
+
+/// Which of so many ticks are drawn: those around the one that is lit.
+fn ticks_shown(count: usize, lit: usize) -> std::ops::Range<usize> {
+    let first = lit
+        .saturating_sub(TICKS / 2)
+        .min(count.saturating_sub(TICKS));
+    first..count.min(first + TICKS)
 }
 
 impl WorkspaceView {
@@ -519,6 +532,10 @@ impl WorkspaceView {
             details_slide: Slide::default(),
             details_amount: 0.,
             details_inset: 0.,
+            cue: {
+                let p = Palette::of(cx);
+                cx.new(|cx| crate::cue::CueView::new(&p, cx))
+            },
             details_float: false,
             panel_width: std::rc::Rc::new(std::cell::Cell::new(0.)),
             details_card: None,
@@ -1687,6 +1704,11 @@ impl WorkspaceView {
                     let t = thread_id.clone();
                     self.float_device(&t, None, window, cx);
                 }
+                // As if less motion were set in the system.
+                "lessmotion" => {
+                    self.panel_open = false;
+                    cx.set_reduce_motion(true);
+                }
                 // Another browser tab, as the panel's + menu opens one.
                 "browsertab" => {
                     self.panel_open = true;
@@ -2435,7 +2457,13 @@ impl WorkspaceView {
     ) -> Entity<TextareaState> {
         let id = thread.read(cx).id.clone();
         if !self.observed.contains_key(&id) {
-            let sub = cx.observe(thread, |_, _, cx| cx.notify());
+            // (An agent may write in a chat that isn't on the screen any more. The inbox shows something of every chat.)
+            let sub = cx.observe(thread, |this, thread, cx| {
+                let store = this.store.read(cx);
+                if store.inbox_open || store.panes().contains(&thread.read(cx).id) {
+                    cx.notify();
+                }
+            });
             self.observed.insert(id.clone(), sub);
         }
         let placeholder_now = thread
@@ -2743,6 +2771,7 @@ impl WorkspaceView {
         let text = parts.join("\n\n");
         composer.update(cx, |c, cx| c.set_value("", window, cx));
         let message = crate::store::Outgoing::new(text, images);
+        self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
         if self.is_running(thread_id, cx) {
             self.store.update(cx, |store, cx| {
@@ -2763,7 +2792,7 @@ impl WorkspaceView {
     /// The thread at a glance: a tick per message you sent, down the left
     /// edge. Hover one to peek at it and its reply; click to go there.
     fn turn_map(
-        &self,
+        &mut self,
         thread: &Entity<ThreadState>,
         p: &Palette,
         cx: &mut Context<Self>,
@@ -2780,6 +2809,7 @@ impl WorkspaceView {
             .iter()
             .enumerate()
             .filter(|(_, o)| first.is_none_or(|first| o.message.ordinal < first))
+            .filter(|(_, o)| !crate::store::is_news(&o.message.body))
             .map(|(outline, o)| TurnMark::Earlier {
                 outline,
                 id: o.message.id.clone(),
@@ -2796,7 +2826,7 @@ impl WorkspaceView {
                         if matches!(
                             items[*i].body,
                             loft_protocol::ItemBody::UserMessage { .. }
-                        ) =>
+                        ) && !crate::store::is_news(&items[*i].body) =>
                     {
                         Some(TurnMark::Row {
                             row: row_ix,
@@ -2855,6 +2885,10 @@ impl WorkspaceView {
         let mut rail = v_flex()
             .w(px(if compact { 22. } else { 34. }))
             .items_start();
+        let shown = ticks_shown(marks.len(), lit.first().copied().unwrap_or(0));
+        // (Nothing says that the pointer left a tick that went away.)
+        self.peek
+            .take_if(|(thread, ix)| *thread == tid && !shown.contains(ix));
         // The card's words are made for the tick under the pointer alone:
         // they take a walk through the thread's items, and this runs for
         // every tick on every paint.
@@ -2872,7 +2906,12 @@ impl WorkspaceView {
                 };
                 Some((*ix, peek))
             });
-        for (ix, mark) in marks.into_iter().enumerate() {
+        for (ix, mark) in (marks.into_iter().enumerate())
+            .skip(shown.start)
+            .take(shown.len())
+        {
+            #[cfg(all(test, feature = "test-support"))]
+            crate::items::built::one(&tid, "tick");
             let peek = peeked.as_ref().filter(|(peeked, _)| *peeked == ix);
             let hovered = peek.is_some();
             let is_current = lit.contains(&ix);
@@ -3093,6 +3132,8 @@ impl WorkspaceView {
                 *there = moved;
             }
         }
+        // Somebody is here, again or still: what comes for it stays.
+        self.went.remove(to);
         let moved = self.store.update(cx, |s, _| {
             let here = s.moved.as_ref().is_some_and(|(_, place)| place == to);
             here.then(|| s.moved.take()).flatten()
@@ -3126,18 +3167,20 @@ impl WorkspaceView {
             d.thread_id = to.clone();
         }
         self.went.insert(from.clone(), to.clone());
-        self.store.update(cx, |s, cx| s.moved_over(from, to, cx));
+        let shown = self.panel.read(cx).existing_browser(&from, cx);
+        let shown = shown.and_then(|view| view.read(cx).tab_id().cloned());
+        self.store
+            .update(cx, |s, cx| s.moved_over(from, to, shown, cx));
     }
 
     /// Where files picked in the chat `id` belong once they are read: it may
     /// have moved meanwhile.
     fn place_of(&self, mut id: ThreadId, cx: &App) -> ThreadId {
-        // Somebody came back to it.
-        if self.store.read(cx).selected.as_ref() != Some(&id) {
-            // It never moves into one that was there before: no circles.
-            while let Some(to) = self.went.get(&id) {
-                id = to.clone();
-            }
+        let store = self.store.read(cx);
+        let begun = |id: &ThreadId| store.workspace.thread(id).is_some_and(|t| t.is_started());
+        // It never moves into one that was there before: no circles.
+        while let Some(to) = self.went.get(&id).filter(|_| !begun(&id)) {
+            id = to.clone();
         }
         id
     }
@@ -3338,6 +3381,11 @@ impl WorkspaceView {
         else {
             return;
         };
+        let just_came = self.store.read(cx).requests_just_came.clone();
+        let now = cx.background_executor().now();
+        if just_came.borrow().is_too_soon(&req.id, 1, now) {
+            return;
+        }
         // Questions and plans answer through their form (the answers, the
         // feedback typed).
         if let Some(form) = self.ask_forms.get(&req.id).cloned() {
@@ -3721,6 +3769,14 @@ impl WorkspaceView {
             });
         }
         cx.notify();
+    }
+
+    /// Files were dropped on a chat.
+    fn cue_swallows(&mut self, thread: &ThreadId, cx: &mut Context<Self>) {
+        // (He stands in the one that has the focus.)
+        if self.store.read(cx).selected.as_ref() == Some(thread) {
+            self.cue.update(cx, |cue, cx| cue.swallowed(cx));
+        }
     }
 
     /// Attach dropped or picked files (images, PDFs, videos, any file), read off-thread.
@@ -4934,8 +4990,12 @@ impl WorkspaceView {
         // Open approvals whose card isn't on screen (a background subagent's
         // step, or a step inside folded work) are pinned above the composer.
         // Only these two kinds of rows draw one.
-        let shown_items: std::collections::HashSet<usize> = state
-            .rows
+        // (A walk through the whole chat: only when something is open.)
+        let rows = match model.open_requests().next() {
+            Some(_) => state.rows.as_slice(),
+            None => &[],
+        };
+        let shown_items: std::collections::HashSet<usize> = rows
             .iter()
             .flat_map(|r| match r {
                 crate::store::Row::ToolGroup { members } => members.clone(),
@@ -5054,6 +5114,17 @@ impl WorkspaceView {
         // Room for all of its words under the message (0: not drawn yet).
         let column = tl_width.get();
         let roomy = column == 0. || column >= 620.;
+        let cue = self.rendering_focused.then(|| {
+            let there = self.store.read(cx).conn == crate::store::ConnState::Connected;
+            let typed = composer.read(cx).value().chars().count();
+            let now = chrono::Utc::now().timestamp_millis();
+            aere_cue::News {
+                below: !pinned.is_empty(),
+                ..crate::cue::news(model, empty, there, typed, now)
+            }
+        });
+        // Further up in a chat its words are where he would be.
+        let cue_aside = !empty && !following;
         // Clear of the details card floating over the right margin.
         let inset = self.details_inset;
         let side_pad = if narrow { 12. } else { 24. };
@@ -5147,6 +5218,12 @@ impl WorkspaceView {
                             .pl(px(0.))
                             .pr(px(inset)),
                     )
+                    // Under the last line: Cue's place.
+                    .with_list_style(gpui_kit::StyleRefinement::default().pb(px(if roomy {
+                        crate::cue::ROOM
+                    } else {
+                        8.
+                    })))
                     // The jump button's row spans the width; a right margin
                     // of the card's inset centres it on the rows instead.
                     .with_jump_button_style(gpui_kit::StyleRefinement::default().mr(px(inset)))
@@ -5302,6 +5379,8 @@ impl WorkspaceView {
                             // As wide as the words over it.
                             .max_w(p.content_width - px(2. * side_pad))
                             .gap_1()
+                            // Cue looks over whatever is on top here.
+                            .children(cue.is_some().then(|| self.cue.read(cx).edge()))
                             .when(!pinned.is_empty(), |d| {
                                 // A long one scrolls: its buttons and the box
                                 // below stay in the window.
@@ -5340,17 +5419,6 @@ impl WorkspaceView {
                                         })
                                     }),
                             )
-                            .when(empty && roomy, |d| {
-                                d.child(
-                                    div().relative().w_full().child(
-                                        div()
-                                            .absolute()
-                                            .right(px(32.))
-                                            .bottom(px(-5.))
-                                            .child(ink::cue(p)),
-                                    ),
-                                )
-                            })
                             .child(
                                 v_flex()
                                     .id("composer-card")
@@ -5463,6 +5531,7 @@ impl WorkspaceView {
                                         let id = thread_id.clone();
                                         cx.listener(
                                             move |this, paths: &gpui_kit::ExternalPaths, _, cx| {
+                                                this.cue_swallows(&id, cx);
                                                 this.attach_paths(
                                                     id.clone(),
                                                     paths.paths().to_vec(),
@@ -5591,6 +5660,11 @@ impl WorkspaceView {
                         .size_full(),
                 )
             })
+            .children(cue.map(|news| {
+                self.cue
+                    .update(cx, |cue, cx| cue.tell(&news, roomy, cue_aside, p, cx));
+                self.cue.clone()
+            }))
             .children(preview)
             .into_any_element()
     }
@@ -5811,6 +5885,7 @@ impl WorkspaceView {
         Some(
             v_flex()
                 .absolute()
+                .occlude()
                 .right(at.x)
                 .bottom(at.y)
                 .w(px(W + 2.))
@@ -6378,7 +6453,9 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::panel::page::frame_drawn(window);
         // The cards this frame draws say so again.
-        self.store.read(cx).requests_on_screen.borrow_mut().clear();
+        let store = self.store.read(cx);
+        store.requests_on_screen.borrow_mut().clear();
+        store.requests_just_came.borrow_mut().next_frame();
         let p = Palette::of(cx);
         if std::mem::take(&mut self.pending_add_project) {
             cx.defer_in(window, |this, window, cx| {
@@ -7203,6 +7280,7 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
         HarnessId::OPENCODE => "OpenCode",
         HarnessId::ANTIGRAVITY => "Antigravity",
         HarnessId::KIRO => "Kiro",
+        HarnessId::COPILOT => "Copilot",
         HarnessId::FAKE => "Echo",
         _ => "Agent",
     }
@@ -7582,7 +7660,6 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::dialog::{DialogClose, DialogFooter};
-    use gpui_kit::component::text::TextView;
     let lines = text.lines().count();
     let size = human_bytes(text.len());
     let body = crate::items::plain_markdown(&text);
@@ -7603,7 +7680,7 @@ fn show_pasted(text: String, window: &mut Window, cx: &mut gpui_kit::App) {
                     .bg(p.muted)
                     .font_family(p.mono.clone())
                     .text_sm()
-                    .child(TextView::markdown("pasted-text", body.clone()).selectable(true)),
+                    .child(crate::text::markdown("pasted-text", body.clone()).selectable(true)),
             )
             .footer(
                 DialogFooter::new().child(
@@ -8600,6 +8677,13 @@ fn dev_click(spec: String, window: &mut Window, cx: &mut Context<WorkspaceView>)
 #[cfg(test)]
 mod tests {
     use super::pretty_model;
+
+    #[test]
+    fn the_ticks_drawn_are_those_around_the_lit_one() {
+        let shown = [(10, 0), (1000, 0), (1000, 500), (1000, 999), (0, 0)]
+            .map(|(count, lit)| super::ticks_shown(count, lit));
+        assert_eq!(shown, [0..10, 0..90, 455..545, 910..1000, 0..0]);
+    }
 
     #[test]
     fn a_first_chat_is_with_an_agent_that_is_there() {

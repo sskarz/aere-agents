@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Agentloft MCP server's device tools (ADR-0020): agents use the iOS
 //! simulators and Android emulators on the daemon's computer, the same ones
 //! the user watches in the Device panel. Points are pixels of the latest
@@ -39,7 +40,8 @@ your latest screenshot of that device. `device_settings` reads a device's settin
 `device_set` changes them (appearance, text size, contrast, reduce motion, screen reader, \
 accessibility frames, network, orientation, location); `device_fold` folds a foldable; \
 `device_permission` grants or revokes an app's permission and `device_push` sends it a test \
-notification. The same things are available in your shell as `agent-device` (`agent-device \
+notification. The user is asked before you use a phone of theirs, or install or remove an app or \
+change its permissions on any device, and the call waits for their answer. The same things are available in your shell as `agent-device` (`agent-device \
 help`).";
 
 /// The size of the last screenshot of each device given to one thread's

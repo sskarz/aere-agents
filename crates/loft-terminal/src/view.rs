@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! [`TerminalView`]: the entity that owns the VT engine, turns PTY output
 //! into frames and keyboard, mouse and clipboard input into
 //! [`TerminalEvent::Input`] bytes for the PTY.
@@ -87,7 +88,13 @@ pub enum TerminalEvent {
     /// ([`AddSelectionToMessage`]). The terminal doesn't know what a
     /// message is; the host puts it there.
     AddToMessage(String),
+    /// The program asked for this text to be put on the clipboard (OSC 52).
+    /// Whatever prints to a terminal can: the host asks the person first.
+    CopyOffered(String),
 }
+
+/// The longest text a program may offer for the clipboard, in bytes.
+const MAX_OFFER: usize = 1024 * 1024;
 
 /// Marks the key bindings as registered.
 struct Bindings;
@@ -340,9 +347,8 @@ impl TerminalView {
     }
 
     /// Start over from a terminal's history (output the program wrote
-    /// before). Clipboard writes in it (OSC 52) were made when it was
-    /// first shown: replayed, they would set the clipboard again each time
-    /// a window attaches, to whatever an old program or file put there.
+    /// before). What it offered for the clipboard (OSC 52) was offered when
+    /// it was first shown, and isn't again each time a window attaches.
     pub fn replay(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.reset(cx);
         self.replay_left = bytes.len();
@@ -414,7 +420,9 @@ impl TerminalView {
                 Effect::TitleChanged(title) => cx.emit(TerminalEvent::TitleChanged(title)),
                 Effect::PwdChanged(_) => {}
                 Effect::ClipboardWrite(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if !text.is_empty() && text.len() <= MAX_OFFER {
+                        cx.emit(TerminalEvent::CopyOffered(text));
+                    }
                 }
             }
         }

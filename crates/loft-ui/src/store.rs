@@ -44,6 +44,14 @@ fn is_said(item: &loft_protocol::Item) -> bool {
     matches!(item.body, ItemBody::UserMessage { .. })
 }
 
+/// News from the project's threads: a quiet line, never a message of the
+/// person's.
+pub fn is_news(body: &ItemBody) -> bool {
+    use loft_protocol::MessageFrom::{Thread, Updates};
+    matches!(body, ItemBody::UserMessage { from: Some(Thread { .. } | Updates), attachments, .. }
+        if attachments.is_empty())
+}
+
 /// What of a turn's `work` stays in view while it is folded under "Worked
 /// for …": what the user said along the way (a steer is part of the
 /// conversation, not of the agent's work), agents still at work, and views
@@ -62,7 +70,7 @@ fn shown_when_folded(
 /// Whether item `ix` is something the user said into a turn already under
 /// way (a steer), not the message that started it.
 pub fn is_steer(items: &[loft_protocol::Item], ix: usize) -> bool {
-    let Some(item) = items.get(ix).filter(|item| is_said(item)) else {
+    let Some(item) = (items.get(ix)).filter(|item| is_said(item) && !is_news(&item.body)) else {
         return false;
     };
     let Some(turn) = &item.turn_id else {
@@ -126,6 +134,14 @@ mod steer_tests {
         assert!(!is_steer(&items, 1), "not something the user said");
         assert!(!is_steer(&items, 5), "the next turn's own prompt");
         assert!(!is_steer(&items, 99));
+
+        // News from a thread isn't the person's word.
+        let mut told = items.clone();
+        if let ItemBody::UserMessage { from, .. } = &mut told[2].body {
+            *from = Some(loft_protocol::MessageFrom::Thread { number: 3 });
+        }
+        assert!(is_news(&told[2].body) && !is_steer(&told, 2));
+        assert_eq!(shown_when_folded(&told, &[1, 2, 3], |_| false), [2]);
 
         // Folded, the steer shows and the agent's steps don't.
         let work = [1, 2, 3];
@@ -396,6 +412,49 @@ mod steer_tests {
         assert!(!is_blank(&thread, &none));
         (thread.draft, thread.started_at_ms) = (None, Some(1));
         assert!(!is_blank(&thread, &none));
+    }
+
+    #[test]
+    fn threads_set_aside_by_another_window_stay_so() {
+        let ids: Vec<ThreadId> = (0..300).map(|n| ThreadId(format!("{n:03}"))).collect();
+        let there = vec![ids[2].clone(), ids[0].clone()];
+        let here = HashSet::from([ids[1].clone(), ids[2].clone()]);
+        // Not known in this window is no reason to drop one.
+        assert_eq!(still_aside(there.clone(), &here, |_| false), ids[..3]);
+        assert_eq!(still_aside(there, &here, |id| *id == ids[2]), ids[..2]);
+        assert_eq!(still_aside(ids.clone(), &here, |_| false), ids[100..]);
+    }
+
+    #[test]
+    fn a_browser_tab_goes_along_unless_it_is_empty() {
+        let page = |url: &str| -> loft_protocol::PageInfo {
+            serde_json::from_value(serde_json::json!({
+                "id": "p1", "thread_id": "old", "url": url, "title": "", "loading": false,
+                "can_go_back": false, "can_go_forward": false,
+                "width": 800, "height": 600, "scale": 2.0,
+            }))
+            .expect("a page")
+        };
+        let to = ThreadId("new".into());
+        for empty in ["", "about:blank", "chrome-error://chromewebdata/"] {
+            assert!(same_page(&page(empty), &to).is_none());
+        }
+        let Some(Request::PageOpen {
+            thread_id,
+            url,
+            width: 800,
+            height: 600,
+            tab: None,
+            new_tab: true,
+            ..
+        }) = same_page(&page("http://shop.example/a"), &to)
+        else {
+            panic!("opens as a tab of its own");
+        };
+        assert_eq!(
+            (thread_id, url.as_deref()),
+            (to, Some("http://shop.example/a"))
+        );
     }
 
     #[test]
@@ -785,6 +844,38 @@ fn is_blank(t: &Thread, set_aside: &HashSet<ThreadId>) -> bool {
         && !set_aside.contains(&t.id)
 }
 
+/// The threads set aside that are written down: those there and those of this
+/// window, the newest ones, without what is known to have begun since.
+fn still_aside(
+    mut all: Vec<ThreadId>,
+    here: &HashSet<ThreadId>,
+    begun: impl Fn(&ThreadId) -> bool,
+) -> Vec<ThreadId> {
+    const KEPT: usize = 200;
+    all.extend(here.iter().cloned());
+    all.retain(|id| !begun(id));
+    // Their ids are in the order they were made.
+    all.sort();
+    all.dedup();
+    all.split_off(all.len().saturating_sub(KEPT))
+}
+
+/// What opens a browser tab of another thread in `to`; nothing for one that
+/// is empty or shows that its page couldn't be loaded.
+fn same_page(page: &loft_protocol::PageInfo, to: &ThreadId) -> Option<Request> {
+    let empty =
+        ["", "about:blank"].contains(&page.url.as_str()) || page.url.starts_with("chrome-error:");
+    (!empty).then(|| Request::PageOpen {
+        thread_id: to.clone(),
+        url: Some(page.url.clone()),
+        width: page.width,
+        height: page.height,
+        scale: page.scale,
+        tab: None,
+        new_tab: true,
+    })
+}
+
 /// How much a mode lets an agent do without asking, in order. Unset is
 /// asking.
 fn freedom(mode: Option<PermissionMode>) -> u8 {
@@ -863,6 +954,8 @@ pub struct AppStore {
     pub requests_on_screen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
     /// The requests whose card was in view with its top at some time.
     pub request_tops_seen: std::rc::Rc<std::cell::RefCell<HashSet<loft_protocol::RequestId>>>,
+    /// The requests' cards that take no press yet.
+    pub requests_just_came: std::rc::Rc<std::cell::RefCell<crate::just_came::JustCame>>,
     /// The Needs-Attention Inbox page is showing in this window's main area.
     pub inbox_open: bool,
     /// The Kanban Board page is showing in this window's main area.
@@ -960,6 +1053,35 @@ impl AppStore {
         remote: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut this = Self::unconnected(runtime, paths, remote, cx);
+        this.connect(cx);
+        this.watch_settings(cx);
+        // Agents' new releases: the daemon asks npm or Homebrew at most
+        // every six hours, so a long-open window asks it that often too.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(6 * 60 * 60))
+                    .await;
+                if this
+                    .update(cx, |store, cx| store.probe_harnesses(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        this
+    }
+
+    /// Without a daemon, and without looking for one.
+    fn unconnected(
+        runtime: crate::host::Runtime,
+        paths: Paths,
+        remote: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let unfolded_projects = load_list::<ProjectId>(&paths, "unfolded_projects");
         let set_aside = load_list::<ThreadId>(&paths, "set_aside");
         let folded_threads = load_folded_threads(&paths);
@@ -998,6 +1120,7 @@ impl AppStore {
             automations_open: false,
             requests_on_screen: Default::default(),
             request_tops_seen: Default::default(),
+            requests_just_came: Default::default(),
             inbox_open: false,
             board_open: false,
             actions: Default::default(),
@@ -1035,24 +1158,6 @@ impl AppStore {
             daemon_pid: None,
         };
         this.reload_agent_prefs(cx);
-        this.connect(cx);
-        this.watch_settings(cx);
-        // Agents' new releases: the daemon asks npm or Homebrew at most
-        // every six hours, so a long-open window asks it that often too.
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(6 * 60 * 60))
-                    .await;
-                if this
-                    .update(cx, |store, cx| store.probe_harnesses(cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
         this
     }
 
@@ -1347,6 +1452,7 @@ impl AppStore {
             (HarnessId::OPENCODE, &config.harness.opencode),
             (HarnessId::ANTIGRAVITY, &config.harness.antigravity),
             (HarnessId::KIRO, &config.harness.kiro),
+            (HarnessId::COPILOT, &config.harness.copilot),
         ] {
             if !h.enabled {
                 self.disabled_agents.insert(id.to_owned());
@@ -1369,6 +1475,7 @@ impl AppStore {
             (HarnessId::OPENCODE, "OpenCode"),
             (HarnessId::ANTIGRAVITY, "Antigravity"),
             (HarnessId::KIRO, "Kiro"),
+            (HarnessId::COPILOT, "GitHub Copilot"),
         ] {
             if self
                 .harness_status
@@ -1418,6 +1525,7 @@ impl AppStore {
             HarnessId::OPENCODE,
             HarnessId::ANTIGRAVITY,
             HarnessId::KIRO,
+            HarnessId::COPILOT,
         ]
         .into_iter()
         .map(|h| HarnessId(h.into()))
@@ -2133,6 +2241,7 @@ impl AppStore {
         // Somewhere else than where it was going: it stays where it is.
         if let Some((_, to)) = self.moved.take_if(|(_, to)| *to != id) {
             self.set_aside.insert(to);
+            self.save_sidebar();
         }
         self.automations_open = false;
         self.inbox_open = false;
@@ -2277,10 +2386,11 @@ impl AppStore {
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
-        let set_aside: Vec<&str> = (self.set_aside.iter())
-            .filter(|id| self.is_unstarted(id))
-            .map(|id| id.as_str())
-            .collect();
+        // Other windows write the same file.
+        let there = load_list::<ThreadId>(&self.paths, "set_aside");
+        let set_aside = still_aside(there, &self.set_aside, |id| {
+            self.workspace.thread(id).is_some_and(|t| t.is_started())
+        });
         let inbox_read: HashMap<&str, i64> = self
             .inbox_read
             .iter()
@@ -2717,6 +2827,7 @@ impl AppStore {
             .map(|p| p.id.clone())
             .collect();
         let from = from.filter(|from| self.is_unstarted(from));
+        self.hear_of_set_aside();
         let blank = self
             .workspace
             .threads
@@ -2763,6 +2874,7 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         let from = from.filter(|from| self.is_unstarted(from));
+        self.hear_of_set_aside();
         let blank = self
             .workspace
             .threads
@@ -2800,6 +2912,12 @@ impl AppStore {
         );
     }
 
+    /// Another window may have set some aside meanwhile.
+    fn hear_of_set_aside(&mut self) {
+        let there = load_list::<ThreadId>(&self.paths, "set_aside");
+        self.set_aside.extend(there);
+    }
+
     fn is_unstarted(&self, id: &ThreadId) -> bool {
         self.workspace.thread(id).is_some_and(|t| !t.is_started())
     }
@@ -2816,6 +2934,7 @@ impl AppStore {
         };
         let revision = self.selection_revision;
         self.set_aside.insert(to.id.clone());
+        self.save_sidebar();
         self.one_by_one(steps.into_iter(), cx, move |store, cx| {
             if store.selection_revision != revision || !store.is_unstarted(&from) {
                 return;
@@ -2828,7 +2947,14 @@ impl AppStore {
     }
 
     /// What was begun in `from` is in `to` now.
-    pub fn moved_over(&mut self, from: ThreadId, to: &ThreadId, cx: &mut Context<Self>) {
+    /// `shown`: the browser tab it showed.
+    pub fn moved_over(
+        &mut self,
+        from: ThreadId,
+        to: &ThreadId,
+        shown: Option<loft_protocol::PageId>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(picked) = self.picked.remove(&from) {
             self.picked.insert(to.clone(), picked);
         }
@@ -2836,8 +2962,66 @@ impl AppStore {
         if thread.is_some_and(|t| t.draft_text().is_some()) {
             self.set_draft(from.clone(), String::new(), cx);
         }
-        self.set_aside.insert(from);
+        self.set_aside.insert(from.clone());
         self.save_sidebar();
+        self.move_pages(from, to.clone(), shown, cx);
+    }
+
+    /// The browser tabs of `from` open in `to` and close where they were:
+    /// each project has a browser of its own, which runs while it has a tab.
+    /// They load anew there, signed in to what that project is.
+    fn move_pages(
+        &mut self,
+        from: ThreadId,
+        to: ThreadId,
+        shown: Option<loft_protocol::PageId>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pages_allowed() {
+            return;
+        }
+        let list = Request::PageList {
+            thread_id: from.clone(),
+        };
+        self.request_result(list, cx, move |store, answer, cx| {
+            let Ok(Response::Pages { mut pages }) = answer else {
+                return;
+            };
+            // A message was on its way there: its agent may be using them.
+            if store.is_unstarted(&from) {
+                // The last one opened is the one an agent is asked about.
+                pages.sort_by_key(|p| Some(&p.id) == shown.as_ref());
+                store.next_page(pages.into_iter(), to, cx);
+            }
+        });
+    }
+
+    fn next_page(
+        &mut self,
+        mut pages: std::vec::IntoIter<loft_protocol::PageInfo>,
+        to: ThreadId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = pages.next() else {
+            return;
+        };
+        let close = Request::PageClose {
+            id: page.id.clone(),
+        };
+        let Some(open) = same_page(&page, &to) else {
+            // On its way to an address that isn't known yet: it stays.
+            if !page.loading {
+                self.request_result(close, cx, |_, _, _| {});
+            }
+            return self.next_page(pages, to, cx);
+        };
+        self.request_result(open, cx, move |store, opened, cx| {
+            // One that can't open there stays.
+            if opened.is_ok() {
+                store.request_result(close, cx, |_, _, _| {});
+            }
+            store.next_page(pages, to, cx);
+        });
     }
 
     /// Each once the one before is done; `then`, if none failed.
@@ -3460,11 +3644,11 @@ impl AppStore {
     /// Compact idle threads before a message (`threads.compact_when_idle`,
     /// for every thread); the daemon reads it at the next message.
     pub fn set_compact_when_idle(&mut self, on: bool, cx: &mut Context<Self>) {
-        // On is the default.
+        // Off is the default.
         let value = if on {
-            loft_config::SettingValue::Unset
+            loft_config::SettingValue::Bool(true)
         } else {
-            loft_config::SettingValue::Bool(false)
+            loft_config::SettingValue::Unset
         };
         if let Err(err) =
             crate::host::write_setting(&self.paths, &["threads", "compact_when_idle"], value)
@@ -3535,6 +3719,13 @@ impl AppStore {
         reply: Option<loft_protocol::RequestReply>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(all(test, feature = "test-support"))]
+        crate::items::built::one(&thread_id, "answer");
+        self.requests_just_came.borrow_mut().start_over();
+        let allowed = matches!(
+            decision,
+            DecisionKind::AllowOnce | DecisionKind::AllowSession
+        );
         self.request(
             Request::RespondRequest {
                 thread_id,
@@ -3543,7 +3734,13 @@ impl AppStore {
                 reply,
             },
             cx,
-            |_, _, _| {},
+            move |s, _, _| {
+                if allowed {
+                    // It may have been for the project's own commands: the
+                    // daemon is asked again, which keeps them.
+                    s.commands.retain(|_, listed| listed.is_none());
+                }
+            },
         );
     }
 
@@ -5501,3 +5698,7 @@ pub(crate) fn push_runs(rows: &mut Vec<Row>, items: &[loft_protocol::Item], ixs:
         }
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "window_tests.rs"]
+mod window_tests;

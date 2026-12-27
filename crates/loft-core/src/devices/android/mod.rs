@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Android emulators (ADR-0020), through the SDK's own tools: the AVDs are
 //! read from their files, an emulator is started headless with its gRPC
 //! control service on (`-grpc-use-token`), and a running one is driven
@@ -15,7 +16,7 @@ mod input;
 mod sdk;
 mod settings;
 
-use super::{Backend, BoxFut, Picture, Screen};
+use super::{Backend, BoxFut, Picture, Screen, limits};
 use anyhow::{Context as _, anyhow, bail};
 use grpc::Grpc;
 use input::{Finger, ScrollDrag, Turn};
@@ -28,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// The longest side of a streamed picture, in pixels.
@@ -94,7 +95,8 @@ impl Adb {
     ) -> anyhow::Result<String> {
         let mut cmd = self.command(serial)?;
         cmd.args(args);
-        let out = tokio::time::timeout(timeout, cmd.output())
+        let run = async { limits::output(cmd.spawn()?).await };
+        let out = tokio::time::timeout(timeout, run)
             .await
             .map_err(|_| {
                 anyhow!(
@@ -618,7 +620,9 @@ impl Backend for AndroidBackend {
                         )
                         .await?;
                     let (w, h, turn) = image.dims();
-                    let (w, h) = Turn::from_skin(turn).size(w, h);
+                    let (w, h) = limits::size(w, h)
+                        .map(|(w, h)| Turn::from_skin(turn).size(w, h))
+                        .ok_or_else(|| anyhow!("the emulator didn't say its screen's size"))?;
                     (w, h, avd.as_ref().map_or(0, |a| a.density))
                 }
             };
@@ -883,7 +887,12 @@ struct InputState {
     /// Where several fingers are down (`DeviceInput::Touches`).
     fingers: Vec<(f32, f32)>,
     scroll: ScrollDrag,
+    /// When the emulator last didn't take an event.
+    stuck: Option<Instant>,
 }
+
+/// For so long after that, events are dropped.
+const STUCK: Duration = Duration::from_secs(2);
 
 /// The finger that touches, the one that scrolls, and the first of
 /// several touching together.
@@ -900,17 +909,26 @@ async fn send_events(
     state: &mut InputState,
     events: Vec<grpc::Input>,
 ) -> anyhow::Result<()> {
+    // What waited behind an event that wasn't taken goes with it.
+    if state.stuck.is_some_and(|at| at.elapsed() < STUCK) {
+        bail!("the emulator takes no input");
+    }
     for event in events {
         let message = grpc::InputEvent { input: Some(event) };
-        let sent = match state.sender.as_mut() {
-            Some(sender) => sender.send(&message).is_ok(),
-            None => false,
+        let mut sender = match state.sender.take() {
+            Some(sender) => sender,
+            None => conn.client_stream("streamInputEvent").await?,
         };
-        if !sent {
-            let mut sender = conn.client_stream("streamInputEvent").await?;
-            sender.send(&message)?;
-            state.sender = Some(sender);
+        let mut sent = sender.send(&message).await;
+        if sent.as_ref().is_err_and(|err| !grpc::took_too_long(err)) {
+            sender = conn.client_stream("streamInputEvent").await?;
+            sent = sender.send(&message).await;
         }
+        if let Err(err) = sent {
+            state.stuck = grpc::took_too_long(&err).then(Instant::now);
+            return Err(err);
+        }
+        state.sender = Some(sender);
     }
     Ok(())
 }
@@ -1296,11 +1314,8 @@ async fn stream_pictures(
                     .format
                     .as_ref()
                     .and_then(|f| f.folded_display.as_ref())
-                    .filter(|f| f.width > 0 && f.height > 0);
-                *lock(&shared.screen) = match folded {
-                    Some(f) => (f.width, f.height),
-                    None => (shared.width, shared.height),
-                };
+                    .and_then(|f| limits::size(f.width, f.height));
+                *lock(&shared.screen) = folded.unwrap_or((shared.width, shared.height));
             }
             let picture = if width == 0 || height == 0 {
                 // The display is off (the power button): a dark screen of
@@ -1313,7 +1328,9 @@ async fn stream_pictures(
                     width: last.0,
                     height: last.1,
                 }
-            } else if image.image.len() == (width * height * 3) as usize {
+            } else if limits::size(width, height)
+                .is_some_and(|(w, h)| image.image.len() == (w * h * 3) as usize)
+            {
                 last = (width, height);
                 Raw {
                     rgb: image.image,

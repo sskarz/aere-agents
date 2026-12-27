@@ -1,0 +1,56 @@
+//! Where the person's iPhone and their other machines come in. They speak the language of today's iPhone app (`aere-wire`), over a line of
+//! their own (`aere-secure`) or over SSH, and what they ask becomes the engine's own requests.
+//!
+//! | | |
+//! |---|---|
+//! | [`Door`] | The port, the lines, the clock and the file with the devices. Does what the host says |
+//! | `host` | What a device that came in sees and does. No socket, no clock: a test takes every step |
+//! | `jobs` | What takes a moment: a message, a new chat, a folder |
+//! | `work`, `chat`, `steps`, `asks`, `agents` | The engine's projects, chats, steps, questions and agents, as a phone shows them |
+//! | `files`, `folders` | What a phone sends, and where a project may be |
+//! | `nearby`, `notices`, `tailscale` | Where this machine is, how devices find it, and which of them are the person's own |
+//! | `reach`, `finder`, `seen` | The other way: the machines that this one opens, and how they are found and connected |
+//!
+//! # Who gets what
+//!
+//! - One that nobody allowed gets the greeting, and nothing of what is here. The person sees six digits on both sides and says yes on
+//!   this machine. `aere-secure` decides about that, and counts the tries.
+//! - Before each thing that a device asks for it is looked at whether it is still allowed.
+//! - A phone may do less than another machine: allow a step once, never for good; add only the folders it is offered; make none.
+//! - Whatever is asked, the engine behind [`Engine`] refuses what is no device's business.
+//!
+//! # When it does nothing
+//!
+//! It listens only while the page for it is open, or once a device was allowed that comes without SSH. It follows the engine only while a
+//! device is here, and ten minutes longer. It keeps lines to other machines only while somebody looks at them ([`Door::watch`]). Otherwise
+//! it waits. Only while it listens, it looks once a minute whether this machine is on
+//! another network.
+
+mod agents;
+mod asks;
+mod chat;
+mod door;
+mod engine;
+mod files;
+mod finder;
+mod folders;
+mod host;
+mod jobs;
+mod nearby;
+mod net;
+mod notices;
+mod reach;
+mod seen;
+mod steps;
+mod tailscale;
+mod text;
+mod work;
+
+#[cfg(test)]
+mod tests;
+
+pub use door::{Door, Looking, PORTS, Seat, Settings, Unsaved};
+pub use engine::{Change, Engine, Made, NewChat};
+pub use host::Machine;
+pub use nearby::is_this_machine;
+pub use tailscale::FindProgram;

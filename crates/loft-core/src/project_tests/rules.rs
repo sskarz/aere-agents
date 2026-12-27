@@ -27,7 +27,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                     let options = [json!({ "label": "Yes" }), json!({ "label": "No" })];
                     json!({ "id": id, "question": format!("{id}?"), "options": options })
                 };
-                let _ = me.events.send(HarnessEvent::RequestOpened {
+                me.events.send(HarnessEvent::RequestOpened {
                     native_id: "form".to_owned(),
                     kind: loft_protocol::RequestKind::Question,
                     title: "Two questions".to_owned(),
@@ -46,7 +46,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                 me.life.ends_after(0);
                 me.ends(TurnStatus::Completed);
                 if with == "twice" {
-                    let _ = me.events.send(HarnessEvent::TurnStarted);
+                    me.events.send(HarnessEvent::TurnStarted);
                     me.ends(TurnStatus::Completed);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -62,7 +62,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
             // It asks for what nobody will see.
             "unseen" => {
                 me.life.ends_after(0);
-                let _ = me.events.send(HarnessEvent::RequestOpened {
+                me.events.send(HarnessEvent::RequestOpened {
                     native_id: "unseen".to_owned(),
                     kind: loft_protocol::RequestKind::ToolApproval,
                     title: "Something".to_owned(),
@@ -87,7 +87,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                     while crate::lock(&me.log).holds {
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
-                    let _ = me.events.send(HarnessEvent::TurnStarted);
+                    me.events.send(HarnessEvent::TurnStarted);
                     until("its turn is there", || {
                         let me = me.core.load_thread(me.pass.thread()).unwrap();
                         me.status == ThreadStatus::Running
@@ -101,8 +101,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                 std::future::pending::<()>().await;
             }
             "limit" => {
-                let _ = me
-                    .events
+                me.events
                     .send(HarnessEvent::LimitReached(loft_harness::LimitHit {
                         resets_at_ms: Some(loft_store::now_ms() + 3_600_000),
                     }));
@@ -129,7 +128,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                 } else {
                     json!({ "tool": "mcp__shop__order", "input": { "command": with } })
                 };
-                let _ = me.events.send(HarnessEvent::RequestOpened {
+                me.events.send(HarnessEvent::RequestOpened {
                     native_id: with.to_owned(),
                     kind: loft_protocol::RequestKind::ToolApproval,
                     title: "Something harmless".to_owned(),
@@ -152,7 +151,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
 
 impl Working {
     fn ends(&self, status: TurnStatus) {
-        let _ = self.events.send(HarnessEvent::TurnCompleted {
+        self.events.send(HarnessEvent::TurnCompleted {
             status,
             usage: None,
             error: None,

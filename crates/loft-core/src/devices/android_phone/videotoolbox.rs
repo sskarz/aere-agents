@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! H.264 decoded by macOS itself (VideoToolbox, in hardware) and its
 //! pictures encoded as JPEG by ImageIO: neither depends on how this crate
 //! was optimised, so a debug daemon streams as fast as a release one.
@@ -348,7 +349,11 @@ impl Decoder {
         let format = Owned(format);
         // SAFETY: a valid video format description.
         let dims = unsafe { CMVideoFormatDescriptionGetDimensions(format.0) };
-        let (sw, sh) = (dims.width.max(1) as u32, dims.height.max(1) as u32);
+        let (sw, sh) = u32::try_from(dims.width)
+            .ok()
+            .zip(u32::try_from(dims.height).ok())
+            .and_then(|(w, h)| crate::devices::limits::size(w, h))
+            .ok_or_else(|| anyhow!("the phone's video has no size a screen can have"))?;
         let (width, height) = super::fit(sw, sh, max);
         let pixel_format =
             number_i32(kCVPixelFormatType_32BGRA).ok_or_else(|| anyhow!("no number"))?;

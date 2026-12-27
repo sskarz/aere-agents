@@ -63,10 +63,15 @@ impl Core {
     /// Fails, with all left as it is, if it knows of something that can't be
     /// written down now.
     pub(crate) async fn stop_thread_actor(self: &Arc<Self>, id: &ThreadId) -> CoreResult<()> {
+        // Before the next actor can be asked for something.
+        self.sites.stopping(id);
         let is_there = lock(&self.threads).get(id).is_some_and(|h| !h.is_closed());
         if is_there {
-            self.thread_call(id, |reply| ThreadCmd::Settle { reply })
-                .await?;
+            let settle = |reply| ThreadCmd::Settle { reply };
+            if let Err(err) = self.thread_call(id, settle).await {
+                self.sites.stays(id);
+                return Err(err);
+            }
         }
         let handle = lock(&self.threads).remove(id);
         if let Some(handle) = handle {

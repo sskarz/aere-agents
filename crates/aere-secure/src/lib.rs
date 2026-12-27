@@ -65,8 +65,8 @@ pub use handshake::{DeviceHandshake, DeviceStep};
 pub use identity::{Identity, is_presence, is_sign, sign_of};
 pub use keys::{KeyProblem, KeyStore};
 pub use line::{Channel, Frame, FrameKind, Problem, SecureLine, Side};
-pub use links::{Invite, LINK_LIFETIME, LinkProblem, SetupLink, clean_route};
-pub use names::clean_name;
+pub use links::{Invite, LINK_LIFETIME, LinkProblem, SetupLink, clean_kind, clean_route};
+pub use names::{clean_name, is_blank};
 pub use ssh::{OwnKeyRoute, SshKey, SshPublicKey, authorized_keys};
 
 use zeroize::Zeroizing;

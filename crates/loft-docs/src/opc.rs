@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Open Packaging Conventions: the zip container, part lookup and relationships
 //! shared by docx and pptx.
 
@@ -361,6 +362,8 @@ pub fn mime_for(name: &str) -> &'static str {
 pub struct ImageSet {
     by_part: HashMap<String, String>,
     used_names: std::collections::HashSet<String>,
+    /// How many pictures had this name in their own folder.
+    same_names: HashMap<String, usize>,
     pub images: Vec<crate::EmbeddedImage>,
 }
 
@@ -377,14 +380,17 @@ impl ImageSet {
         let base = part.rsplit('/').next().unwrap_or(part);
         let base = if base.is_empty() { "image" } else { base };
         let mut name = base.to_string();
-        let mut n = 2;
-        while self.used_names.contains(&name) {
-            name = match base.rsplit_once('.') {
-                Some((stem, ext)) => format!("{stem}-{n}.{ext}"),
-                None => format!("{base}-{n}"),
-            };
-            n += 1;
+        // Not from the start each time: a document may have thousands of one
+        // name.
+        let n = self.same_names.entry(name.clone()).or_insert(1);
+        if *n > 1 {
+            name = numbered(base, *n);
         }
+        while self.used_names.contains(&name) {
+            *n += 1;
+            name = numbered(base, *n);
+        }
+        *n += 1;
         self.used_names.insert(name.clone());
         self.by_part.insert(part.to_string(), name.clone());
         if let Some(bytes) = pkg.read_image(part) {
@@ -395,6 +401,14 @@ impl ImageSet {
             });
         }
         Some(name)
+    }
+}
+
+/// `picture.png` → `picture-2.png`
+fn numbered(name: &str, n: usize) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}-{n}.{ext}"),
+        None => format!("{name}-{n}"),
     }
 }
 
@@ -422,6 +436,25 @@ mod tests {
             "word/media/my pic.png"
         );
         assert_eq!(resolve_target("a", "../../../x"), "x");
+    }
+
+    #[test]
+    fn pictures_of_one_name_get_names_of_their_own() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let parts = ["a/p.png", "b/p.png", "c/p-3.png", "d/p.png", "e/p", "f/p"];
+        for part in parts {
+            zip.start_file(part, zip::write::SimpleFileOptions::default())
+                .unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let mut package = Package::open(&bytes).unwrap();
+        let mut images = ImageSet::default();
+        let names = parts.map(|part| images.add(&mut package, part).unwrap());
+        assert_eq!(
+            names,
+            ["p.png", "p-2.png", "p-3.png", "p-4.png", "p", "p-2"]
+        );
+        assert_eq!(images.add(&mut package, "b/p.png").unwrap(), "p-2.png");
     }
 
     #[test]

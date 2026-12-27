@@ -128,7 +128,8 @@ pub struct Asking {
     /// The page for connecting isn't open here, so the person may not expect it: what Tailscale calls the machine. Say so.
     pub unasked_from: Option<String>,
     pub until: Instant,
-    is_direct: bool,
+    /// Otherwise it came over SSH, with the person's own login.
+    pub is_direct: bool,
 }
 
 /// A machine that was allowed here a moment ago, on a direct line, and whose own person hasn't said yes yet.
@@ -564,8 +565,8 @@ impl Gate {
         });
     }
 
-    /// The person here allowed that machine: the list alone can be written by any program of this user.
-    fn is_vouched(&self, device: &str) -> bool {
+    /// The person here allowed that machine: the list alone can be written by any program of this user. Only such a one is opened by itself.
+    pub fn is_vouched(&self, device: &str) -> bool {
         self.devices.iter().any(|known| {
             known.id == device
                 && known.kind == DeviceKind::Mac
@@ -658,6 +659,27 @@ impl Gate {
     }
 
     // Time
+
+    /// Until when no device that is new here may ask, because so many tried or the person said no. Those who are known come in all the
+    /// same.
+    pub fn full_until(&self, now: Now) -> Option<Instant> {
+        // When there is room again, once `count` of these are `limit` at most.
+        let room =
+            |tries: Vec<Instant>, limit: usize| tries.get(tries.len().checked_sub(limit)?).copied();
+        let of = |only_strangers: bool| {
+            let tries = self.tries.iter();
+            let tries = tries.filter(|(_, is_stranger)| *is_stranger || !only_strangers);
+            let ends = tries.map(|(began, _)| *began + TRIES_TIME);
+            ends.filter(|end| *end > now.steady).collect::<Vec<_>>()
+        };
+        let quiet = self.quiet_until.filter(|until| *until > now.steady);
+        let all = [
+            room(of(false), MAX_TRIES),
+            room(of(true), MAX_STRANGER_TRIES),
+            quiet,
+        ];
+        all.into_iter().flatten().max()
+    }
 
     /// When something has waited long enough.
     pub fn deadline(&self) -> Option<Instant> {

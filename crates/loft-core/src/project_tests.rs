@@ -146,7 +146,7 @@ struct Working {
     session: String,
     life: Life,
     log: Arc<Mutex<Log>>,
-    events: tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
+    events: loft_harness::events::EventSender,
 }
 
 impl Working {
@@ -169,7 +169,7 @@ impl Working {
         // the real ones.
         let answer = call(&self.core, &self.pass, name, arguments.clone()).await;
         self.live().await;
-        let _ = self.events.send(HarnessEvent::ItemStarted {
+        self.events.send(HarnessEvent::ItemStarted {
             native_id: id.clone(),
             body: ItemBody::ToolCall {
                 tool: format!("mcp__agentloft__{name}"),
@@ -182,7 +182,7 @@ impl Working {
             },
             parent: None,
         });
-        let _ = self.events.send(HarnessEvent::ItemCompleted {
+        self.events.send(HarnessEvent::ItemCompleted {
             native_id: id,
             body: None,
             tool_result: None,

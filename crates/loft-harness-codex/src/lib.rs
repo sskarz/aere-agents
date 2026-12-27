@@ -3,18 +3,22 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod project_files;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
+use loft_harness::events::Input;
+use loft_harness::process::{
+    Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
+};
 use loft_harness::{
-    Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
+    Brought, Capabilities, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
+    SessionEnds, SessionHandle,
 };
 use loft_protocol::HarnessId;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use translate::{Out, Translator};
 
@@ -57,6 +61,8 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
         cwd: &str,
+        // Asking for skills starts none of a project's servers or hooks.
+        _files: ProjectFiles,
     ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
         let binary = match binary {
             Some(b) => b,
@@ -85,6 +91,14 @@ impl Harness for CodexHarness {
         probe_plan_limits(&binary, env).map(Some)
     }
 
+    fn project_files(
+        &self,
+        cwd: &std::path::Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::find(cwd, env)
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
         let binary = resolve_binary(&cfg)?;
         let mut cmd = Command::new(&binary);
@@ -106,21 +120,7 @@ impl Harness for CodexHarness {
         if let Some(stderr) = child.stderr.take() {
             tail.collect(stderr, cfg.thread_label.clone());
         }
-        let mut translator = Translator::new(
-            cfg.cwd.to_string_lossy().into_owned(),
-            cfg.model.clone(),
-            cfg.permission_mode,
-            cfg.resume.clone(),
-        );
-        translator.effort = cfg.effort.clone();
-        translator.fork_from = cfg.fork_from.clone();
-        translator.fork_at = cfg.fork_at.clone();
-        translator.auto_allow_mcp = cfg
-            .mcp_servers
-            .iter()
-            .filter(|s| allowed(&cfg, s))
-            .map(|s| s.name.clone())
-            .collect();
+        let translator = translator_for(&cfg);
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         tokio::spawn(async move {
@@ -132,8 +132,10 @@ impl Harness for CodexHarness {
                     tracing::info!("codex app-server stopped");
                 }
                 RunEnd::Eof => {
+                    // It may only have closed its output.
+                    stop_child(&mut child, Duration::from_secs(30), Duration::from_secs(5)).await;
                     let status = child.wait().await.ok();
-                    let _ = events.send(HarnessEvent::Exited {
+                    events.send(HarnessEvent::Exited {
                         code: status.and_then(|s| s.code()),
                         stderr_tail: tail.snapshot(),
                     });
@@ -145,39 +147,67 @@ impl Harness for CodexHarness {
 }
 
 enum RunEnd {
-    Shutdown(ChildStdin),
+    Shutdown(Input),
     Eof,
+}
+
+/// What `cfg` says, in Codex's words.
+fn translator_for(cfg: &SessionConfig) -> Translator {
+    let mut translator = Translator::new(
+        cfg.cwd.to_string_lossy().into_owned(),
+        cfg.model.clone(),
+        cfg.permission_mode,
+        cfg.resume.clone(),
+    );
+    translator.effort = cfg.effort.clone();
+    translator.left_mode = cfg.left_mode;
+    translator.fork_from = cfg.fork_from.clone();
+    translator.fork_at = cfg.fork_at.clone();
+    translator.standing_note = cfg.standing_note.clone();
+    translator.auto_allow_mcp = cfg
+        .mcp_servers
+        .iter()
+        .filter(|s| allowed(cfg, s))
+        .map(|s| s.name.clone())
+        .collect();
+    translator
 }
 
 async fn run(
     mut ends: SessionEnds,
     mut t: Translator,
-    mut stdin: ChildStdin,
+    stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
 ) -> RunEnd {
+    let stdin = Input::new(stdin);
     let events = ends.events.clone();
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = Lines::new(stdout, MAX_LINE);
     let mut waiting: std::collections::HashMap<
         u64,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     > = std::collections::HashMap::new();
     let init = t.initialize();
-    if write_json(&mut stdin, &init).await.is_err() {
+    if write_json(&stdin, &init).is_err() {
         return RunEnd::Eof;
     }
     loop {
         tokio::select! {
-            line = lines.next_line() => {
+            line = events.next_line(&mut lines) => {
                 let line = match line {
                     Ok(Some(line)) => line,
-                    Ok(None) | Err(_) => return RunEnd::Eof,
+                    Ok(None) => return RunEnd::Eof,
+                    Err(err) => {
+                        tracing::warn!(%err, "couldn't read what the agent said; ending it");
+                        return RunEnd::Eof;
+                    }
                 };
                 if line.trim().is_empty() {
                     continue;
                 }
-                if dispatch(&events, &mut stdin, &mut waiting, t.on_line(&line)).await.is_err() {
+                if dispatch(&events, &stdin, &mut waiting, t.on_line(&line)).is_err() {
                     return RunEnd::Eof;
                 }
+                events.end_of_line(line.len());
             }
             cmd = ends.commands.recv() => {
                 let outs = match cmd {
@@ -208,14 +238,11 @@ async fn run(
                         t.respond(&native_request_id, decision, reply)
                     }
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
-                    Some(SessionCommand::SetEffort(effort)) => {
-                        t.effort = effort; // applied on the next turn/start
-                        vec![]
-                    }
+                    Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
                     Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
-                if dispatch(&events, &mut stdin, &mut waiting, outs).await.is_err() {
+                if dispatch(&events, &stdin, &mut waiting, outs).is_err() {
                     return RunEnd::Eof;
                 }
             }
@@ -223,9 +250,9 @@ async fn run(
     }
 }
 
-async fn dispatch(
-    events: &tokio::sync::mpsc::UnboundedSender<HarnessEvent>,
-    stdin: &mut ChildStdin,
+fn dispatch(
+    events: &loft_harness::events::EventSender,
+    stdin: &Input,
     waiting: &mut std::collections::HashMap<
         u64,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
@@ -235,9 +262,9 @@ async fn dispatch(
     for out in outs {
         match out {
             Out::Event(e) => {
-                let _ = events.send(e);
+                events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v).await?,
+            Out::Send(v) => write_json(stdin, &v)?,
             Out::Reply { query, result } => {
                 if let Some(reply) = waiting.remove(&query) {
                     let _ = reply.send(result);
@@ -248,11 +275,10 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(stdin: &mut ChildStdin, v: &serde_json::Value) -> std::io::Result<()> {
+fn write_json(stdin: &Input, v: &serde_json::Value) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
     line.push(b'\n');
-    stdin.write_all(&line).await?;
-    stdin.flush().await
+    stdin.send(line)
 }
 
 /// Ask a short-lived `codex app-server` for `model/list`.
@@ -271,7 +297,7 @@ fn app_server_call(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
         .env_clear()
@@ -284,19 +310,7 @@ fn app_server_call(
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let wait_for = |id: u64| -> Result<serde_json::Value> {
         loop {
@@ -339,7 +353,7 @@ fn probe_plan_limits(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<serde_json::Value> {
-    use std::io::{BufRead as _, Write as _};
+    use std::io::Write as _;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("app-server")
         .env_clear()
@@ -351,19 +365,7 @@ fn probe_plan_limits(
         Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
+    let rx = answers(stdout);
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let recv = || -> Result<serde_json::Value> {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
@@ -465,6 +467,9 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         }
     }
     args.extend(cfg.extra_args.iter().cloned());
+    if let Some(trust) = project_files::trust(cfg) {
+        args.extend(["-c".into(), trust]);
+    }
     args
 }
 
@@ -483,7 +488,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    fn cfg() -> SessionConfig {
+    pub(crate) fn cfg() -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),
@@ -504,8 +509,33 @@ mod tests {
                 env: vec!["OUR_PASS".into()],
             }],
             allowed_tools: vec![],
+            project_files: ProjectFiles::BringNothing,
+            standing_note: None,
+            left_mode: false,
             private_dir: None,
         }
+    }
+
+    #[test]
+    fn a_folder_is_trusted_for_the_session_only_as_the_person_said() {
+        let trust = |files, mode| {
+            let mut c = cfg();
+            c.cwd = "/no such/\"folder\"".into();
+            c.permission_mode = mode;
+            c.project_files = files;
+            let args = build_args(&c);
+            args.into_iter().rfind(|a| a.starts_with("projects="))
+        };
+        let level = |level| {
+            let folder = r#"projects={"/no such/\"folder\""={trust_level=""#;
+            Some(format!("{folder}{level}\"}}}}"))
+        };
+        let mode = Some(loft_protocol::PermissionMode::AskAll);
+        assert_eq!(trust(ProjectFiles::LeftOut, mode), level("untrusted"));
+        assert_eq!(trust(ProjectFiles::LeftOut, None), level("untrusted"));
+        assert_eq!(trust(ProjectFiles::Allowed, mode), level("trusted"));
+        assert_eq!(trust(ProjectFiles::BringNothing, mode), level("trusted"));
+        assert_eq!(trust(ProjectFiles::BringNothing, None), None);
     }
 
     #[test]
@@ -531,6 +561,13 @@ mod tests {
         // One tool allowed isn't all of them.
         cfg.allowed_tools = vec!["mcp__agentloft__list_threads".into()];
         assert!(!build_args(&cfg).iter().any(|a| a == approve));
+        assert_eq!(translator_for(&cfg).standing_note, None);
+        assert!(!translator_for(&cfg).left_mode);
+        cfg.left_mode = true;
+        assert!(translator_for(&cfg).left_mode);
+        cfg.standing_note = Some("Be brief.".into());
+        let note = translator_for(&cfg).standing_note;
+        assert_eq!(note.as_deref(), Some("Be brief."));
     }
 
     /// Codex as the engine starts it, with our own tools allowed.

@@ -1585,7 +1585,12 @@ impl Core {
             ));
         }
         let harness = self.projects_harness(&project, harness);
-        let mut thread = self.new_thread(&project, harness, Some("Coordinator".to_owned()))?;
+        let mut thread = self.new_thread(
+            ThreadId::new(),
+            &project,
+            harness,
+            Some("Coordinator".to_owned()),
+        )?;
         thread.role = Some(ThreadRole::Coordinator);
         // It works right in the project's folder: it does next to nothing
         // there itself.
@@ -2015,7 +2020,7 @@ impl Core {
         };
         let answer = answer.filter(|a| !a.answers.is_empty());
         let step_done = Some(step.clone());
-        let given = self.respond(thread, request_id, decision, answer, step_done);
+        let given = self.respond(thread, request_id, decision, answer, step_done, false);
         if let Err(err) = given.await {
             self.put_form_back(step, ask, taken);
             return Err(err);
@@ -2032,6 +2037,7 @@ impl Core {
         decision: DecisionKind,
         answer: Option<RequestReply>,
         step: Option<StepDone>,
+        is_elsewhere: bool,
     ) -> CoreResult<Response> {
         // The answer to a question that outlives its turn begins one, and
         // the thread's folder may have been put away since.
@@ -2048,6 +2054,7 @@ impl Core {
             decision,
             answer,
             step,
+            is_elsewhere,
             reply,
         })
         .await

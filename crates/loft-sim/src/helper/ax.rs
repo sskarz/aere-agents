@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What accessibility sees on a simulator's screen: the frame of every
 //! element of the app in front, for the accessibility frames overlay.
 //!
@@ -37,6 +38,8 @@ const TRANSLATION: &str = "/System/Library/PrivateFrameworks/AccessibilityPlatfo
 const ANSWER_TIME: Duration = Duration::from_secs(3);
 /// The tree is cut off here (a long list has hundreds of rows).
 const MOST_ELEMENTS: usize = 600;
+/// Counting those that show nothing.
+const MOST_SEEN: usize = 5000;
 const DEEPEST: usize = 40;
 
 /// A frame, in points of the screen as the interface shows it.
@@ -165,7 +168,7 @@ impl Accessibility {
                     msg_send![&*self.translator, macPlatformElementFromTranslation: &*app]
                 };
                 let mut frames = Vec::new();
-                walk(&*root?, 0, &mut frames);
+                walk(&*root?, 0, &mut 0, &mut frames);
                 Some(frames)
             })
         })
@@ -200,10 +203,12 @@ fn ask(
     rx.recv_timeout(ANSWER_TIME).ok().and_then(|r| r.0)
 }
 
-fn walk(element: &AnyObject, depth: usize, frames: &mut Vec<Frame>) {
-    if frames.len() >= MOST_ELEMENTS || depth > DEEPEST {
+/// `seen`: how many elements were looked at, those without a frame too.
+fn walk(element: &AnyObject, depth: usize, seen: &mut usize, frames: &mut Vec<Frame>) {
+    if frames.len() >= MOST_ELEMENTS || *seen >= MOST_SEEN || depth > DEEPEST {
         return;
     }
+    *seen += 1;
     // SAFETY: NSAccessibility's `accessibilityFrame`, which every
     // AXPMacPlatformElement has.
     let rect: NSRect = unsafe { msg_send![element, accessibilityFrame] };
@@ -222,9 +227,9 @@ fn walk(element: &AnyObject, depth: usize, frames: &mut Vec<Frame>) {
     let Some(children) = children else { return };
     // SAFETY: NSArray.
     let count: usize = unsafe { msg_send![&*children, count] };
-    for i in 0..count {
+    for i in 0..count.min(MOST_SEEN) {
         // SAFETY: NSArray, within its count.
         let child: Retained<AnyObject> = unsafe { msg_send![&*children, objectAtIndex: i] };
-        walk(&child, depth + 1, frames);
+        walk(&child, depth + 1, seen, frames);
     }
 }
