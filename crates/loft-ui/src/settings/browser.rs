@@ -12,7 +12,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, v_flex};
 use gpui_kit::{AnyElement, Context, Div, IntoElement as _, ParentElement as _, Styled as _, div};
 use loft_config::{SEARCH_ENGINES, SettingValue};
-use loft_protocol::{BrowserAppAction, BrowserSetup};
+use loft_protocol::{BrowserAppAction, BrowserCopy, BrowserSetup};
 
 #[derive(Default)]
 pub(super) struct BrowserPage {
@@ -148,12 +148,14 @@ impl SettingsView {
             let bar = progress("browser-settings-cancel", &app.setup, &self.store, p);
             ("Setting up a browser".to_owned(), bar)
         } else if let Some(program) = &app.program {
-            let own = app.copy.as_ref().filter(|copy| copy.used);
-            let hint = match own {
-                Some(copy) => format!("Chrome {}, from {}", copy.version, copy.from),
-                None => crate::workspace::tilde_path(std::path::Path::new(program)),
-            };
-            (hint, div().into_any_element())
+            match app.copy.as_ref().filter(|copy| copy.used) {
+                Some(copy) => (name_of(copy), self.remove_button()),
+                None => {
+                    let program = std::path::Path::new(program);
+                    let hint = crate::workspace::tilde_path(program);
+                    (hint, div().into_any_element())
+                }
+            }
         } else if let Some(problem) = app.problem {
             (problem, div().into_any_element())
         } else if app.refused.is_some() {
@@ -165,7 +167,7 @@ impl SettingsView {
         } else {
             let hint = match app.setup {
                 BrowserSetup::Failed { reason } => reason,
-                _ => "None yet. This downloads Google's Chrome (about 200 MB).".into(),
+                _ => "None yet. Downloads Google's Chrome, about 200 MB.".into(),
             };
             let button =
                 set_up_button("browser-settings-set-up", "Set up browser", &self.store).outline();
@@ -178,24 +180,12 @@ impl SettingsView {
                 p,
             ))
             .child(self.setting_row("In use", &hint, control, p));
-        if let Some(copy) = app.copy {
-            let store = self.store.clone();
-            let remove = Button::new("browser-remove")
-                .cursor_pointer()
-                .outline()
-                .small()
-                .label("Remove")
-                .on_click(move |_, _, cx| {
-                    store.update(cx, |s, cx| s.browser_app(BrowserAppAction::Remove, cx));
-                })
-                .into_any_element();
-            let hint = format!("Chrome {}, from {}", copy.version, copy.from);
-            page = page
-                .child(self.setting_row("Set up by Aere Agents", &hint, remove, p))
-                .child(
+        match app.copy {
+            Some(copy) if copy.used => {
+                page = page.child(
                     self.toggle_row(
                         "Keep it updated",
-                        "Looks for a new version once a day while it is used.",
+                        "Once a day, while it is used.",
                         Switch::new("browser-keep-updated")
                             .cursor_pointer()
                             .checked(self.config.browser.keep_updated())
@@ -212,6 +202,13 @@ impl SettingsView {
                         p,
                     ),
                 );
+            }
+            // Another one was installed since, or named below.
+            Some(copy) => {
+                let row = self.setting_row("Not in use", &name_of(&copy), self.remove_button(), p);
+                page = page.child(row);
+            }
+            None => {}
         }
         page.child(self.setting_row(
             "Use another one",
@@ -220,4 +217,21 @@ impl SettingsView {
             p,
         ))
     }
+    /// Deletes the one that was set up.
+    fn remove_button(&self) -> AnyElement {
+        let store = self.store.clone();
+        Button::new("browser-remove")
+            .cursor_pointer()
+            .outline()
+            .small()
+            .label("Remove")
+            .on_click(move |_, _, cx| {
+                store.update(cx, |s, cx| s.browser_app(BrowserAppAction::Remove, cx));
+            })
+            .into_any_element()
+    }
+}
+
+fn name_of(copy: &BrowserCopy) -> String {
+    format!("Chrome {}, from {}", copy.version, copy.from)
 }

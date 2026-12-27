@@ -33,7 +33,7 @@ pub const NEWEST: &str =
 /// Where the versions themselves are.
 const FILES: &str = "https://storage.googleapis.com/chrome-for-testing-public";
 /// The person is told where it came from.
-pub const FROM: &str = "storage.googleapis.com";
+pub const FROM: &str = "Google";
 
 /// Well above what it is (about 0.2 GB), well below what fills a disk.
 const LARGEST: u64 = 1 << 30;

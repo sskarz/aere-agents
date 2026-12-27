@@ -486,7 +486,9 @@ fn lets_the_sandbox_in(program: &Path) {
         let may = std::process::Command::new("icacls").arg(program).output();
         let may = String::from_utf8_lossy(&may.unwrap().stdout).into_owned();
         println!("{may}");
-        assert!(may.contains("APPLICATION PACKAGES"), "{may}");
+        // What Google's program calls "chromeInstallFiles" and its sibling: a
+        // right of these containers, which nothing but it puts there.
+        assert!(may.contains("S-1-15-3-1024-"), "{may}");
     }
 }
 

@@ -253,7 +253,7 @@ async fn a_press_sets_one_up_and_another_takes_it_away() {
     assert_eq!(app.setup, BrowserSetup::Idle);
     let copy = app.copy.unwrap();
     assert_eq!((copy.version.as_str(), copy.used), (OLD, true));
-    assert_eq!(copy.from, "storage.googleapis.com");
+    assert_eq!(copy.from, "Google");
     assert!(PathBuf::from(app.program.unwrap()).starts_with(lab.folder()));
     assert_eq!(lab.google.asked(), 2);
     // Pressed in a window that doesn't know yet, there is nothing to do.

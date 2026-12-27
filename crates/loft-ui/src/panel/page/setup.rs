@@ -74,8 +74,7 @@ impl PageView {
                 button.into_any_element(),
             )
         } else {
-            let detail =
-                "Downloads Google's Chrome (about 200 MB). Your own browser stays as it is.";
+            let detail = "Downloads Google's Chrome, about 200 MB.";
             let button = set_up_button("browser-set-up", "Set up browser", &self.store).primary();
             (
                 "No browser yet",
