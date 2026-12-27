@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What a browser tab's toolbar offers beyond going somewhere: zoom, other
 //! screens, a picture for the composer, notes for the agent, and clearing
 //! what sites stored.
@@ -23,14 +24,17 @@ const MAX_ZOOM: f32 = 5.0;
 impl Pages {
     fn tab(&self, id: &PageId) -> Result<(Arc<Browser>, Arc<Page>), ErrorBody> {
         let (browser, page) = self.page(id)?;
-        if page.view.is_some() {
-            return Err(bad("A view isn't a browser tab."));
+        if page.is_closed_off() {
+            return Err(bad("That isn't a browser tab."));
         }
         Ok((browser, page))
     }
 
     pub async fn zoom(&self, id: &PageId, zoom: f32) -> Result<(), ErrorBody> {
-        let (browser, page) = self.tab(id)?;
+        let (browser, page) = self.page(id)?;
+        if page.view.is_some() {
+            return Err(bad("A view isn't a browser tab."));
+        }
         let zoom = if zoom.is_finite() {
             zoom.clamp(MIN_ZOOM, MAX_ZOOM)
         } else {

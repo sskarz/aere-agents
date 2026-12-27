@@ -537,3 +537,247 @@ async fn comments_that_do_not_arrive_are_unsent_again() {
     let two = there.iter().find(|c| c.body == "And how.").unwrap();
     assert_eq!(two.sent, None);
 }
+
+impl Lead {
+    async fn asks(&self, request: Request) -> Result<Response, loft_protocol::ErrorBody> {
+        self.core().handle(request).await
+    }
+
+    async fn saved(&self, of: &ArtifactInfo, format: ArtifactFormat, to: &Path) -> bool {
+        let save = Request::SaveArtifact {
+            artifact_id: of.id.clone(),
+            version: 1,
+            format,
+            to: to.to_str().unwrap().to_owned(),
+        };
+        self.asks(save).await.is_ok()
+    }
+}
+
+#[tokio::test]
+async fn it_is_saved_where_the_person_says() {
+    let lead = Lead::new(rest).await;
+    let mate = lead.mate();
+    let site = lead.machine.path("work/site");
+    std::fs::create_dir_all(&site).unwrap();
+    std::fs::write(site.join("index.html"), "<p>hi").unwrap();
+    std::fs::write(site.join("a.css"), "p{}").unwrap();
+    let mut jpeg = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(900, 600)
+        .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+        .unwrap();
+    std::fs::write(lead.machine.path("work/photo.jpg"), jpeg.get_ref()).unwrap();
+    mate.does("create_artifact", doc("Prices")).await;
+    for (title, kind, path) in [("Site", "page", "site"), ("Photo", "image", "photo.jpg")] {
+        let made = json!({ "title": title, "kind": kind, "path": path });
+        mate.does("create_artifact", made).await;
+    }
+    let found = all(lead.core(), &lead.project).await;
+    let of = |title: &str| found.iter().find(|one| one.title == title).unwrap();
+    let to = tempfile::tempdir().unwrap();
+    let to = |name: &str| to.path().join(name);
+
+    // Over what is there, as the person was asked.
+    std::fs::write(to("x.md"), "a longer text that was there before").unwrap();
+    assert!(
+        lead.saved(of("Prices"), ArtifactFormat::Markdown, &to("x.md"))
+            .await
+    );
+    assert_eq!(std::fs::read_to_string(to("x.md")).unwrap(), PRICES);
+    assert!(
+        lead.saved(of("Photo"), ArtifactFormat::Image, &to("p.jpg"))
+            .await
+    );
+    assert_eq!(&std::fs::read(to("p.jpg")).unwrap(), jpeg.get_ref());
+    assert!(
+        lead.saved(of("Photo"), ArtifactFormat::Png, &to("p.png"))
+            .await
+    );
+    let png = image::open(to("p.png")).unwrap();
+    assert_eq!((png.width(), png.height()), (900, 600));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let as_usual = std::fs::metadata(to("p.jpg")).unwrap().permissions().mode();
+        std::fs::write(to("usual"), "").unwrap();
+        let usual = std::fs::metadata(to("usual")).unwrap().permissions().mode();
+        assert_eq!(as_usual, usual);
+        std::fs::remove_file(to("usual")).unwrap();
+    }
+    // A folder never.
+    assert!(
+        lead.saved(of("Site"), ArtifactFormat::Folder, &to("s"))
+            .await
+    );
+    assert_eq!(std::fs::read(to("s").join("a.css")).unwrap(), b"p{}");
+    assert!(
+        !lead
+            .saved(of("Site"), ArtifactFormat::Folder, &to("s"))
+            .await
+    );
+
+    // Not as something else, nor nowhere.
+    assert!(
+        !lead
+            .saved(of("Site"), ArtifactFormat::Html, &to("no"))
+            .await
+    );
+    assert!(
+        !lead
+            .saved(of("Prices"), ArtifactFormat::Image, &to("no"))
+            .await
+    );
+    assert!(
+        !lead
+            .saved(of("Prices"), ArtifactFormat::Markdown, Path::new("no"))
+            .await
+    );
+    let nowhere = to("no").join("where.md");
+    assert!(
+        !lead
+            .saved(of("Prices"), ArtifactFormat::Markdown, &nowhere)
+            .await
+    );
+    let mut there: Vec<_> = std::fs::read_dir(to("s").parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    there.sort();
+    assert_eq!(there, ["p.jpg", "p.png", "s", "x.md"]);
+}
+
+#[tokio::test]
+async fn a_picture_has_a_small_one_for_lists() {
+    let lead = Lead::new(rest).await;
+    let file = lead.machine.path("work/photo.png");
+    image::RgbImage::new(900, 600).save(&file).unwrap();
+    std::fs::write(lead.machine.path("work/broken.png"), b"\x89PNG\r\n\x1a\nno").unwrap();
+    let mate = lead.mate();
+    for name in ["photo", "broken"] {
+        let path = format!("{name}.png");
+        let made = json!({ "title": name, "kind": "image", "path": path });
+        mate.does("create_artifact", made).await;
+    }
+    mate.does("create_artifact", doc("Prices")).await;
+    let found = all(lead.core(), &lead.project).await;
+    let picture = async |title: &str| {
+        let one = found.iter().find(|one| one.title == title).unwrap();
+        let artifact_id = one.id.clone();
+        lead.asks(Request::ArtifactPicture { artifact_id }).await
+    };
+    for _ in 0..2 {
+        let Ok(Response::Picture { png }) = picture("photo").await else {
+            panic!("no picture");
+        };
+        let small = image::load_from_memory(&png.0).unwrap();
+        assert_eq!((small.width(), small.height()), (450, 300));
+    }
+    assert_eq!(
+        picture("broken").await.unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    // There is no browser in these tests, and there may be one later.
+    let none = picture("Prices").await.unwrap_err();
+    assert_eq!(none.code, ErrorCode::Unsupported);
+}
+
+/// Needs Chrome: `cargo test -p loft-core --lib live_an_artifact_opens --
+/// --ignored`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a real browser"]
+async fn live_an_artifact_opens_and_its_agent_hears_what_went_wrong() {
+    let home = tempfile::tempdir().unwrap();
+    let mut machine = Machine::new(rest, rest);
+    machine.paths = Some(loft_config::Paths::new(home.path().to_owned()));
+    let lead = Lead::on(machine).await;
+    let mate = lead.mate();
+    let page = json!({
+        "title": "Site",
+        "kind": "page",
+        "content": "<h1 style=\"margin:0;height:50px\">Prices</h1><script>missing()</script>",
+    });
+    mate.does("create_artifact", page).await;
+    let one = all(lead.core(), &lead.project).await.remove(0);
+    let open = |version| Request::ArtifactOpen {
+        artifact_id: one.id.clone(),
+        version,
+        width: 800,
+        height: 600,
+        scale: 1.,
+        is_dark: true,
+    };
+    let Ok(Response::Page { page }) = lead.asks(open(None)).await else {
+        panic!("no page");
+    };
+    let gone = lead.asks(open(Some(2))).await.unwrap_err();
+    assert_eq!(gone.code, ErrorCode::NotFound);
+    let watched = loft_protocol::Topic::Page(page.id.clone());
+    let from_afar = crate::RemotePolicy {
+        allow_terminal: false,
+        allow_browser: false,
+    };
+    (lead.core().check_remote_topic(&watched, &from_afar)).unwrap();
+    let read = async || {
+        mate.does("read_artifact", json!({ "artifact": "a1" }))
+            .await
+    };
+    let said = async {
+        while !read().await.contains("missing is not defined (line 1)") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, said).await.unwrap();
+
+    // The person comments on what they see, and finds it again.
+    let at = Request::ArtifactAt {
+        id: page.id.clone(),
+        x: 10.,
+        y: 10.,
+        to: None,
+    };
+    let Ok(Response::ArtifactSpot { spot: Some(spot) }) = lead.asks(at).await else {
+        panic!("nothing there");
+    };
+    assert_eq!(spot.place, "On the heading “Prices”");
+    let add = Request::AddArtifactComment {
+        artifact_id: one.id.clone(),
+        version: 1,
+        anchor: spot.anchor,
+        body: "Shorter".into(),
+    };
+    let (_, _, comments) = whole(lead.core(), add).await;
+    assert_eq!(comments[0].place, spot.place);
+    let pins = Request::ArtifactPins {
+        id: page.id.clone(),
+    };
+    let Ok(Response::ArtifactPins { pins }) = lead.asks(pins).await else {
+        panic!("no pins");
+    };
+    assert_eq!(
+        (&pins[0].id, pins[0].rect),
+        (&comments[0].id, Some(spot.rects[0]))
+    );
+
+    let artifact_id = one.id.clone();
+    let picture = lead.asks(Request::ArtifactPicture { artifact_id }).await;
+    assert!(
+        matches!(picture, Ok(Response::Picture { .. })),
+        "{picture:?}"
+    );
+    let to = home.path().join("it.pdf");
+    assert!(lead.saved(&one, ArtifactFormat::Pdf, &to).await);
+    assert!(std::fs::read(&to).unwrap().starts_with(b"%PDF"));
+
+    // Deleted, it shows no more.
+    let artifact_id = one.id.clone();
+    lead.asks(Request::DeleteArtifact { artifact_id })
+        .await
+        .unwrap();
+    assert!(
+        lead.core()
+            .check_remote_topic(&watched, &from_afar)
+            .is_err()
+    );
+    lead.asks(open(None)).await.unwrap_err();
+    lead.core().shutdown().await;
+}

@@ -6,7 +6,6 @@
 //! - a project's own tools (`list_threads`, `start_thread`, `report`, …) are
 //!   the daemon's: it says which this chat has, and does what they ask;
 //! - `read_chat` / `get_thread_diff` read other chats;
-//! - `show_ui` shows a page of the agent's own HTML in the chat (ADR-0018).
 //! - `device_*` use the iOS simulators and Android emulators the user sees in
 //!   the Device panel (ADR-0020, `mcp_devices.rs`).
 //!
@@ -199,31 +198,12 @@ Agentloft's settings and projects are the user's: tell them what to change. \
 Automations: `create_automation` has Agentloft start a new thread with a prompt on a schedule \
 (every N minutes, daily at a time, cron, or once); `list_automations`, `update_automation` (also \
 pauses and resumes), `run_automation` and `delete_automation` manage them. \
-`show_ui` shows a live page you write (HTML, CSS, JavaScript) in the chat: use it when something \
-is better seen or tried than read, such as results, a diagram, options to pick from, a small tool; \
-plain answers stay text. \
 Secrets: never ask the user to paste passwords, API keys, or tokens into chat. Call \
 `request_secret` instead: Agentloft prompts the user with a masked input (on desktop and mobile \
 web) showing the exact host destination and writes the secret directly on the host machine \
 (`ephemeral_file`, `file`, or `env_file`) without ever putting the value into chat history, logs, \
 or your context. Read the file directly from local commands without printing its contents, and \
 call `delete_secret` to remove an ephemeral secret file as soon as you finish using it.";
-
-/// What `show_ui` tells agents: the whole component reference, since this
-/// is all they get to go on.
-const SHOW_UI: &str = r#"Show the user a live page in the chat, written by you: HTML with its own CSS and JavaScript. Use it when something is better seen or tried than read: results, a comparison, a diagram, options to pick from, a calculator, a small tool or game. Be creative; keep plain answers as text. The page appears as you write it and stays in the thread.
-
-html: a fragment (`<div>…</div><style>…</style><script>…</script>`) or a whole document. It is as wide as the chat column (about 700px, narrower on small windows, so lay out fluidly) and as tall as its content, up to 1400px. It starts with base styles that match the app, so plain headings, tables, buttons (`<button class="primary">`), inputs and code already look right. Colours and fonts are CSS variables, light or dark as the user has it: --bg --fg --muted --border --surface --accent --accent-fg --success --warning --danger --font --mono. Prefer them to colours of your own.
-
-The page has no network: no fetch, no images or frames from the web. Put data in the page and draw with HTML, CSS, SVG or canvas. Scripts, styles and fonts may load from cdn.jsdelivr.net, unpkg.com, cdnjs.cloudflare.com, esm.sh, cdn.tailwindcss.com, d3js.org, cdn.plot.ly and Google Fonts.
-
-window.agentloft talks to the app:
-- agentloft.send(text): say `text` to you as the user's next message (a button that picks an option, a form's answer). Works only from the user's own click or key press.
-- agentloft.setState(obj) / agentloft.state: remember JSON (slider positions, what was typed) so the page comes back as it was left.
-- agentloft.copy(text), agentloft.open(urlOrProjectFile): on a click. Links open for the user the same way.
-- agentloft.theme: { dark, background, foreground, accent, … }; `agentloft:theme` fires on window when it changes.
-
-The result tells you if the page's script threw or a load was refused: fix it and call again. Don't repeat the page's contents in text."#;
 
 async fn write(out: &mut tokio::io::Stdout, v: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(v)?;
@@ -360,15 +340,6 @@ pub fn tools() -> Vec<Value> {
                 "baseline": { "type": "string", "description": "Keep it under this name for browser_screenshot_diff." }
             }),
             &[],
-        ),
-        tool(
-            loft_view::TOOL,
-            SHOW_UI,
-            json!({
-                "title": { "type": "string", "description": "A short title shown over the page" },
-                "html": { "type": "string", "description": "The page: HTML with its CSS and JavaScript" }
-            }),
-            &["html"],
         ),
         tool(
             "read_chat",
@@ -934,9 +905,6 @@ async fn call_tool(
             Err(err) => text_result(err.message, true),
         };
     }
-    if name == loft_view::TOOL {
-        return show_ui(client, thread, args).await;
-    }
     if let Some(result) = crate::mcp_automations::call(client, thread, name, args).await {
         return result;
     }
@@ -1097,56 +1065,6 @@ fn parse_secret_request(thread: &ThreadId, args: &Value) -> std::result::Result<
         reason,
         target,
     })
-}
-
-/// `show_ui`: the daemon checks the page, loads it once in its browser and
-/// says what went wrong there, so the agent can fix what it can't see.
-async fn show_ui(client: &Client, thread: &ThreadId, args: &Value) -> Value {
-    let view = match loft_view::parse(args) {
-        Ok(view) => view,
-        Err(problem) => {
-            return text_result(
-                format!("Not shown, fix this and call again: {problem}"),
-                true,
-            );
-        }
-    };
-    let shown = client
-        .request(Request::ShowView {
-            thread_id: thread.clone(),
-            title: view.title,
-            html: view.html,
-        })
-        .await;
-    match shown {
-        Ok(Response::Json { value }) => text_result(shown_text(&value), false),
-        Ok(other) => text_result(format!("unexpected response: {other:?}"), true),
-        Err(err) => text_result(format!("Not shown: {}", err.message), true),
-    }
-}
-
-/// What the agent hears back about a view that was shown.
-fn shown_text(report: &Value) -> String {
-    let problems: Vec<&str> = report["problems"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    if !problems.is_empty() {
-        return format!(
-            "Shown in the chat, but the page has problems. Fix them and call show_ui again with the whole page:\n- {}",
-            problems.join("\n- ")
-        );
-    }
-    match report["unchecked"].as_str() {
-        // It is in the thread; it just couldn't be loaded to look for errors.
-        Some(why) => format!(
-            "Shown in the chat (not checked for script errors: {why}). No need to repeat its contents in text."
-        ),
-        None => "Shown in the chat; the page loaded without errors. No need to repeat its contents in text."
-            .into(),
-    }
 }
 
 /// Where this agent's own thread stands, and what it runs with.
@@ -1323,57 +1241,6 @@ mod tests {
             assert!(t["name"].as_str().unwrap().len() < 64);
             assert_eq!(t["inputSchema"]["type"], "object");
         }
-    }
-
-    #[test]
-    fn show_ui_says_what_to_fix() {
-        let fine = shown_text(&json!({ "item_id": "i", "problems": [], "unchecked": null }));
-        assert!(
-            fine.starts_with("Shown in the chat; the page loaded without errors"),
-            "{fine}"
-        );
-        let broken = shown_text(&json!({ "problems": [
-            "Script error: ReferenceError: Chart is not defined",
-            "Blocked https://example.com/x.png: a view has no network.",
-        ] }));
-        assert!(
-            broken.contains("has problems") && broken.contains("- Script error: ReferenceError")
-        );
-        assert!(
-            broken.contains("- Blocked https://example.com/x.png"),
-            "{broken}"
-        );
-        let blind = shown_text(&json!({ "problems": [], "unchecked": "No browser was found." }));
-        assert!(
-            blind.contains("not checked for script errors: No browser was found."),
-            "{blind}"
-        );
-        // What the description promises is what the page gets.
-        for host in [
-            "cdn.jsdelivr.net",
-            "unpkg.com",
-            "cdn.tailwindcss.com",
-            "d3js.org",
-        ] {
-            assert!(
-                SHOW_UI.contains(host) && loft_view::ALLOWED_HOSTS.contains(&host),
-                "{host}"
-            );
-        }
-        for name in [
-            "--bg",
-            "--fg",
-            "--accent",
-            "agentloft.send",
-            "agentloft.setState",
-        ] {
-            assert!(SHOW_UI.contains(name), "{name}");
-        }
-        let schema = tools()
-            .into_iter()
-            .find(|t| t["name"] == loft_view::TOOL)
-            .unwrap();
-        assert_eq!(schema["inputSchema"]["required"], json!(["html"]));
     }
 
     #[test]

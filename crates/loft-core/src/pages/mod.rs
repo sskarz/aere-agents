@@ -15,6 +15,7 @@
 //!   the page as real input, in the order it was sent.
 
 mod agents;
+mod artifact;
 mod automation;
 pub(crate) mod capture;
 mod cdp;
@@ -37,6 +38,7 @@ mod interact;
 mod uploads;
 
 pub use agents::{HandoffOutcome, Handover, normalize_origins, seen_url, valid_name};
+pub use artifact::{ArtifactHost, ArtifactRequest, Drawing};
 pub use automation::{AGENT_PAGE_SIZE, DriveOptions, is_file_url};
 pub use programs::{Installed, Programs};
 pub use views::{StateKeeper, ViewRequest};
@@ -133,7 +135,7 @@ const PREVIEW_RETRY: Duration = Duration::from_millis(700);
 const PREVIEW_PATIENCE: Duration = Duration::from_secs(45);
 /// A browser tab nobody watches or uses is closed after this long.
 const UNUSED_TAB: Duration = Duration::from_secs(60 * 60);
-/// A file preview page nobody watches is closed after this long.
+/// A file preview or an artifact nobody watches is closed after this long.
 const IDLE_PREVIEW: Duration = Duration::from_secs(120);
 const UNUSED_CHECK: Duration = Duration::from_secs(60);
 /// A paste or an input method's text is cut off here.
@@ -252,14 +254,29 @@ struct Page {
     preview: bool,
     /// Set when the page draws a view an agent made rather than a site.
     view: Option<views::ViewPage>,
+    /// Set when the page shows an artifact.
+    artifact: Option<artifact::ArtifactPage>,
 }
 
 impl Page {
     /// Whether this is a browser tab of its thread (listed in `PageList`,
     /// tracked as `current`, usable by agents), as opposed to an agent-drawn
-    /// view or a file-viewer HTML preview.
+    /// view, an artifact or a file-viewer HTML preview.
     pub(super) fn is_tab(&self) -> bool {
-        self.view.is_none() && !self.preview
+        self.view.is_none() && self.artifact.is_none() && !self.preview
+    }
+
+    /// Whether it shows what an agent made, and reaches nothing.
+    fn is_closed_off(&self) -> bool {
+        self.view.is_some() || self.artifact.is_some()
+    }
+
+    /// What such a page runs first in every document of it.
+    fn guard(&self) -> &'static str {
+        match self.artifact {
+            Some(_) => artifact::guard(),
+            None => loft_view::GUARD_JS,
+        }
     }
 }
 
@@ -320,6 +337,33 @@ struct State {
 }
 
 impl State {
+    fn of(info: PageInfo) -> Self {
+        Self {
+            asked: (info.width, info.height, info.scale),
+            info,
+            frame: None,
+            seq: 0,
+            viewers: 0,
+            motion: 0,
+            last_cast: 0,
+            main_frame: None,
+            actor: None,
+            picturing: false,
+            changed_again: false,
+            last_shot: 0,
+            sent: 0,
+            used: Instant::now(),
+            page_scale: 1.0,
+            here: Vec::new(),
+            heard_last: true,
+            cast: Pictures::Sent,
+            pointer_at: None,
+            pointer_checking: false,
+            behind: false,
+            catching_up: false,
+        }
+    }
+
     /// Whether the page's sound may play on this computer's speakers.
     fn loud(&self) -> bool {
         !self.here.is_empty() && self.heard_last
@@ -786,7 +830,7 @@ impl Pages {
     fn open_tabs(&self) -> usize {
         let count = |browser: &Arc<Browser>| {
             let pages = lock(&browser.pages);
-            pages.values().filter(|p| p.view.is_none()).count()
+            pages.values().filter(|p| !p.is_closed_off()).count()
         };
         self.running().iter().map(count).sum()
     }
@@ -930,6 +974,9 @@ impl Pages {
 
     pub async fn navigate(&self, id: &PageId, nav: PageNav) -> Result<(), ErrorBody> {
         let (browser, page) = self.page(id)?;
+        if page.artifact.is_some() {
+            return browser.navigate_artifact(&page, &nav).await;
+        }
         browser.navigate(&page, nav).await
     }
 
@@ -1409,6 +1456,7 @@ impl Browser {
         };
         // Its own session, and a view's frames' (`views::on_view_frame`).
         lock(&self.sessions).retain(|_, of| of != id);
+        self.leave_artifact(&page);
         self.gone(&page.target);
         // Its page can't send the windows it opened anywhere now; one that
         // isn't a tab yet still counts as its (`agents::adopt_popup`).
@@ -1604,32 +1652,10 @@ impl Browser {
             session: session.clone(),
             input,
             shaping: tokio::sync::Mutex::new(()),
-            state: Mutex::new(State {
-                info: info.clone(),
-                frame: None,
-                seq: 0,
-                viewers: 0,
-                motion: 0,
-                last_cast: 0,
-                main_frame: None,
-                actor: None,
-                picturing: false,
-                changed_again: false,
-                last_shot: 0,
-                asked: (width, height, scale),
-                sent: 0,
-                used: Instant::now(),
-                page_scale: 1.0,
-                here: Vec::new(),
-                heard_last: true,
-                cast: Pictures::Sent,
-                pointer_at: None,
-                pointer_checking: false,
-                behind: false,
-                catching_up: false,
-            }),
+            state: Mutex::new(State::of(info.clone())),
             preview,
             view: None,
+            artifact: None,
         });
         lock(&self.sessions).insert(session.clone(), page.id.clone());
         lock(&self.pages).insert(page.id.clone(), page.clone());
@@ -1958,6 +1984,10 @@ impl Browser {
         page: Arc<Page>,
         mut inputs: mpsc::UnboundedReceiver<PageInput>,
     ) {
+        // Not held while there is none, or it would never end: the page has
+        // the other end of `inputs`.
+        let its = Arc::downgrade(&page);
+        drop(page);
         let mut next = None;
         loop {
             let mut input = match next.take() {
@@ -1966,6 +1996,9 @@ impl Browser {
                     Some(input) => input,
                     None => break,
                 },
+            };
+            let Some(page) = its.upgrade() else {
+                break;
             };
             while let Ok(queued) = inputs.try_recv() {
                 match merge(&input, &queued) {
@@ -2140,7 +2173,7 @@ impl Browser {
                     }
                     let tabs = lock(&self.pages)
                         .values()
-                        .filter(|p| p.view.is_none())
+                        .filter(|p| !p.is_closed_off())
                         .count();
                     if tabs >= MAX_PAGES {
                         self.close_window(target);
@@ -2151,6 +2184,10 @@ impl Browser {
                     lock(&self.popups).insert(target.clone(), popup);
                     tokio::spawn(self.clone().adopt_popup(target, opener, driver));
                     return;
+                }
+                if opener.artifact.is_some() {
+                    // Its links are told otherwise (`artifact.rs`).
+                    return self.close_window(target);
                 }
                 // A view's: it has no tab here, so the link opens for the
                 // viewer once its address is known.
@@ -2200,6 +2237,9 @@ impl Browser {
 
     async fn on_page_event(self: &Arc<Self>, page: Arc<Page>, event: Event) {
         if page.view.is_some() && self.on_view_event(&page, &event).await {
+            return;
+        }
+        if self.on_artifact_event(&page, &event) {
             return;
         }
         self.observe_for_agents(&page, &event);
@@ -2373,7 +2413,7 @@ impl Browser {
                 return;
             }
             // A tab an agent named, or one waiting for a person, stays.
-            let limit = if page.preview {
+            let limit = if page.preview || page.artifact.is_some() {
                 IDLE_PREVIEW
             } else {
                 UNUSED_TAB

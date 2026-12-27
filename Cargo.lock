@@ -5813,7 +5813,6 @@ dependencies = [
  "loft-protocol",
  "loft-sim",
  "loft-store",
- "loft-view",
  "loft-voice",
  "miniz_oxide 0.8.9",
  "rcgen",

@@ -119,6 +119,19 @@ impl Anchor {
         }
     }
 
+    /// What [`crate::eyes_script`] needs to find it again. `None`: only its place on the screen is known.
+    pub fn for_page(&self) -> Option<Value> {
+        (!self.on_screen).then(|| {
+            json!({
+                "selector": self.selector,
+                "text": self.text,
+                "nth": self.nth,
+                "quoted": self.quoted,
+                "spot": self.spot,
+            })
+        })
+    }
+
     pub fn selector(&self) -> &str {
         &self.selector
     }
@@ -189,7 +202,8 @@ impl Anchor {
         }
     }
 
-    fn to_json(&self) -> String {
+    /// All of it, for whoever keeps it for a while.
+    pub fn to_value(&self) -> Value {
         let mut out = Map::new();
         out.insert("what".into(), self.what.into());
         out.insert("text".into(), self.text.clone().into());
@@ -204,19 +218,26 @@ impl Anchor {
         if let Some(spot) = self.spot {
             out.insert("spot".into(), spot.to_vec().into());
         }
-        Value::Object(out).to_string()
+        Value::Object(out)
+    }
+
+    fn to_json(&self) -> String {
+        self.to_value().to_string()
+    }
+
+    fn from_json(text: &str) -> Self {
+        Self::from_value(&serde_json::from_str(text).unwrap_or(Value::Null))
     }
 
     /// (Held to the same rules as when it came from the page.)
-    fn from_json(text: &str) -> Self {
-        let found = serde_json::from_str(text).unwrap_or(Value::Null);
+    pub fn from_value(found: &Value) -> Self {
         let on_screen = found
             .get("on_screen")
             .and_then(Value::as_bool)
             .unwrap_or_default();
         Self {
             on_screen,
-            ..Self::from_page(&found)
+            ..Self::from_page(found)
         }
     }
 }

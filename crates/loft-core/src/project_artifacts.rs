@@ -7,12 +7,13 @@
 //! folder that an agent names is read only inside its own working folder and
 //! its project's, never in Aere's own folder.
 
+use crate::pages::{ArtifactHost, ArtifactRequest, Drawing};
 use crate::project_tools::{Done, agent, nonce};
 use crate::thread::{Outgoing, ThreadCmd};
 use crate::{BusMsg, Core, CoreResult, Way, internal, lock};
 use aere_artifacts::{
-    Anchor, Artifact, Artifacts, Change, Comment, CommentState, Edit, Folder, Format, Kind, Look,
-    Maker, Payload, Place, Problem, Reach, Saved, Update,
+    Anchor, Answer, Artifact, Artifacts, Change, Comment, CommentState, Edit, Folder, Format, Kind,
+    Look, Maker, Origin, Payload, Place, Problem, Reach, Saved, Shown, Update,
 };
 use aere_tools::answer::artifacts as words;
 use aere_tools::{ArtifactKind as ToolKind, Call, Content, Refusal};
@@ -20,18 +21,23 @@ use aere_wire::ArtifactCard;
 use base64::Engine as _;
 use loft_protocol::{
     ArtifactComment, ArtifactCommentId, ArtifactCommentSent, ArtifactFormat, ArtifactId,
-    ArtifactInfo, ArtifactKind, ArtifactVersion, ErrorBody, ErrorCode, Event, HarnessId, ItemBody,
-    Project, ProjectId, Response, Thread, ThreadId, ThreadStatus, TurnStatus,
+    ArtifactInfo, ArtifactKind, ArtifactPin, ArtifactSpot, ArtifactVersion, ErrorBody, ErrorCode,
+    Event, HarnessId, ItemBody, PageId, Project, ProjectId, Response, Thread, ThreadId,
+    ThreadStatus, TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
 /// The longer side of a picture that an agent looks at.
 const SEEN_BY_AGENT: u32 = 1_568;
+/// The most a picture in a list is, in pixels.
+const SMALL: (u32, u32) = (480, 300);
 /// What a picture may take in memory once it is unpacked.
 const UNPACKED: u64 = 256 * 1_024 * 1_024;
 
@@ -44,6 +50,58 @@ pub(crate) struct Shelf {
     /// Deleted ones that the person can still have back, each with the number
     /// of its deletion.
     leaving: Mutex<HashMap<Uuid, u64>>,
+    /// Held while a page is drawn unseen: one at a time.
+    drawing: tokio::sync::Mutex<()>,
+    /// Versions whose small picture couldn't be drawn, and isn't tried again.
+    undrawn: Mutex<HashMap<Uuid, u32>>,
+    wrongs: Wrongs,
+}
+
+/// What went wrong in the page of an artifact's latest version, by its
+/// scripts' own words.
+type Wrongs = Arc<Mutex<HashMap<Uuid, (u32, Vec<String>)>>>;
+
+/// How many of an artifact are kept.
+const WRONGS: usize = 20;
+
+/// An artifact's version, for the page that shows it.
+struct Showing {
+    core: Weak<Core>,
+    shown: Shown,
+    wrongs: Wrongs,
+}
+
+impl ArtifactHost for Showing {
+    fn answer(
+        &self,
+        method: String,
+        address: String,
+    ) -> Pin<Box<dyn Future<Output = Answer> + Send>> {
+        let (core, shown) = (self.core.upgrade(), self.shown.clone());
+        Box::pin(async move {
+            let Some(core) = core else {
+                return Answer::Refused;
+            };
+            let answer = core.on_shelf(move |all| all.answer(&shown, &method, &address));
+            answer.await.unwrap_or_else(|why| {
+                tracing::warn!(%why, "an artifact's page doesn't get a file");
+                Answer::Refused
+            })
+        })
+    }
+
+    fn went_wrong(&self, problem: String) {
+        let mut wrongs = lock(&self.wrongs);
+        let Some((version, problems)) = wrongs.get_mut(&self.shown.artifact()) else {
+            return;
+        };
+        if *version == self.shown.version()
+            && problems.len() < WRONGS
+            && !problems.contains(&problem)
+        {
+            problems.push(problem);
+        }
+    }
 }
 
 /// An agent that calls.
@@ -54,6 +112,7 @@ struct By {
     began_ms: i64,
     turn_began_ms: Option<i64>,
     reads: Folders,
+    wrongs: Wrongs,
 }
 
 /// Where an agent's files may come from.
@@ -262,22 +321,70 @@ fn as_told(artifact: &Artifact, version: u32, bytes: Option<u64>) -> words::Vers
 
 /// A picture for an agent: a PNG in Base64, no larger than one looks at.
 fn picture(data: &[u8]) -> Result<String, Problem> {
-    let unreadable = || Problem::Refused("Aere can't open that picture.".to_owned());
+    let mut picture = unpacked(data)?;
+    if picture.width().max(picture.height()) > SEEN_BY_AGENT {
+        picture = picture.thumbnail(SEEN_BY_AGENT, SEEN_BY_AGENT);
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(png(picture)?))
+}
+
+/// The same for a list.
+fn small(data: &[u8]) -> Result<Vec<u8>, Problem> {
+    let (width, height) = SMALL;
+    let picture = unpacked(data)?;
+    png(if picture.width() > width || picture.height() > height {
+        picture.thumbnail(width, height)
+    } else {
+        picture
+    })
+}
+
+/// A picture that isn't a PNG, as one.
+fn as_png(data: &[u8]) -> Result<Vec<u8>, Problem> {
+    if data.starts_with(b"\x89PNG") {
+        return Ok(data.to_vec());
+    }
+    png(unpacked(data)?)
+}
+
+fn unreadable() -> Problem {
+    Problem::Refused("Aere can't open that picture.".to_owned())
+}
+
+fn unpacked(data: &[u8]) -> Result<image::DynamicImage, Problem> {
     let reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format();
     let mut reader = reader.map_err(|_| unreadable())?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(UNPACKED);
     reader.limits(limits);
-    let mut picture = reader.decode().map_err(|_| unreadable())?;
-    if picture.width().max(picture.height()) > SEEN_BY_AGENT {
-        picture = picture.thumbnail(SEEN_BY_AGENT, SEEN_BY_AGENT);
-    }
+    reader.decode().map_err(|_| unreadable())
+}
+
+fn png(picture: image::DynamicImage) -> Result<Vec<u8>, Problem> {
     let mut png = std::io::Cursor::new(Vec::new());
     // (A PNG has no colours in floating point.)
     image::DynamicImage::from(picture.into_rgba8())
         .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|_| unreadable())?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
+    Ok(png.into_inner())
+}
+
+/// Writes a file of the person's, whole or not at all. What was there goes:
+/// they were asked.
+fn write(to: &Path, data: &[u8]) -> std::io::Result<()> {
+    let folder = to.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut new = tempfile::Builder::new();
+    new.prefix(".aere-");
+    #[cfg(unix)]
+    {
+        // As any program's: what the person's settings leave of it.
+        use std::os::unix::fs::PermissionsExt as _;
+        new.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut new = new.tempfile_in(folder)?;
+    std::io::Write::write_all(&mut new, data)?;
+    new.persist(to)?;
+    Ok(())
 }
 
 /// What an agent's call did to an artifact.
@@ -473,6 +580,7 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<aere_tools::Answer, 
                 seconds_ago: seconds_since(one.created_ms),
                 note: one.note.clone(),
             });
+            let wrongs = lock(&by.wrongs).get(&found.id).cloned();
             let read = words::Read {
                 version: as_told(&found, version, None),
                 latest: found.latest as usize,
@@ -480,7 +588,10 @@ fn look(all: &mut Artifacts, by: &By, call: Call) -> Result<aere_tools::Answer, 
                 body,
                 files: all.files(found.id, version)?,
                 history: past.collect(),
-                page_errors: Vec::new(),
+                page_errors: wrongs
+                    .filter(|(of, _)| *of == version)
+                    .map(|(_, wrongs)| wrongs)
+                    .unwrap_or_default(),
             };
             Ok(words::read(read, nonce()))
         }
@@ -572,6 +683,7 @@ impl Core {
             began_ms,
             turn_began_ms: turns.last().map(|turn| turn.started_at_ms),
             reads: self.folders_of(me, project),
+            wrongs: self.shelf.wrongs.clone(),
         };
         if matches!(call, Call::ListArtifacts { .. } | Call::ReadArtifact { .. }) {
             let looked = self.on_shelf(move |all| look(all, &by, call)).await;
@@ -730,6 +842,8 @@ impl Core {
             Ok(())
         })
         .await?;
+        self.pages.close_artifact(id);
+        lock(&self.shelf.wrongs).remove(&id);
         self.artifact_changed(&project, id, None);
         let core = Arc::downgrade(self);
         let undo = self.opts().artifact_undo;
@@ -815,6 +929,240 @@ impl Core {
         .await
     }
 
+    // MARK: Its page
+
+    /// What a page needs to show `version` (`None`: the latest), and the
+    /// browser it is shown in: its project's, though it shares nothing there.
+    async fn showing(
+        self: &Arc<Self>,
+        artifact: &Artifact,
+        version: Option<u32>,
+    ) -> CoreResult<(ArtifactRequest, PathBuf, Option<String>)> {
+        let project = self.project_of_place(artifact.place)?.id;
+        let profile = self.browser_profile(&project).ok_or_else(|| {
+            ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
+        })?;
+        let (id, version) = (artifact.id, version.unwrap_or(artifact.latest));
+        let shown = self.for_person(move |all| all.show(id, version, Origin::Web));
+        let shown = shown.await?.ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::NotFound,
+                format!("There is no version {version}."),
+            )
+        })?;
+        if version == artifact.latest {
+            let mut wrongs = lock(&self.shelf.wrongs);
+            if wrongs.get(&id).is_none_or(|(of, _)| *of != version) {
+                wrongs.insert(id, (version, Vec::new()));
+            }
+        }
+        let host = Showing {
+            core: Arc::downgrade(self),
+            shown: shown.clone(),
+            wrongs: self.shelf.wrongs.clone(),
+        };
+        let request = ArtifactRequest {
+            thread: ThreadId(artifact.chat.to_string()),
+            shown,
+            host: Arc::new(host),
+            width: 0,
+            height: 0,
+            scale: 1.,
+            is_dark: false,
+        };
+        let (profile, program) = self.browser_with(profile)?;
+        Ok((request, profile, program))
+    }
+
+    pub(crate) async fn open_artifact(
+        self: &Arc<Self>,
+        id: &ArtifactId,
+        version: Option<u32>,
+        (width, height, scale): (u32, u32, f32),
+        is_dark: bool,
+    ) -> CoreResult<Response> {
+        let artifact = self.artifact(id).await?;
+        let (request, profile, program) = self.showing(&artifact, version).await?;
+        let request = ArtifactRequest {
+            width,
+            height,
+            scale,
+            is_dark,
+            ..request
+        };
+        let bus = self.bus.clone();
+        let open = (self.pages).open_artifact(request, program.as_deref(), &profile, bus);
+        let page = open.await?;
+        // It may have been deleted meanwhile.
+        if let Err(gone) = self.artifact(id).await {
+            self.pages.close_artifact(artifact.id);
+            return Err(gone);
+        }
+        Ok(Response::Page { page })
+    }
+
+    async fn draw_artifact(
+        self: &Arc<Self>,
+        artifact: &Artifact,
+        version: u32,
+        what: Drawing,
+    ) -> CoreResult<Vec<u8>> {
+        let within = Duration::from_secs(if what == Drawing::Small { 5 } else { 15 });
+        let (request, profile, program) = self.showing(artifact, Some(version)).await?;
+        let (program, bus) = (program.as_deref(), self.bus.clone());
+        self.pages
+            .draw_artifact(request, what, within, program, &profile, bus)
+            .await
+    }
+
+    pub(crate) async fn artifact_picture(
+        self: &Arc<Self>,
+        id: &ArtifactId,
+    ) -> CoreResult<Response> {
+        let none = || ErrorBody::new(ErrorCode::NotFound, "It has no picture.");
+        let _one_at_a_time = self.shelf.drawing.lock().await;
+        // (Whoever drew before may have drawn this one.)
+        let artifact = self.artifact(id).await?;
+        let (id, version) = (artifact.id, artifact.latest);
+        let kept = self.for_person(move |all| all.picture(id)).await?;
+        if let Some(png) = kept {
+            return Ok(Response::Picture { png: png.into() });
+        }
+        if lock(&self.shelf.undrawn).get(&id) == Some(&version) {
+            return Err(none());
+        }
+        let drawn = if artifact.kind == Kind::Image {
+            let small = move |all: &mut Artifacts| {
+                let payload = all.payload(id, version)?;
+                small(
+                    payload
+                        .files()
+                        .get(payload.entry())
+                        .ok_or_else(unreadable)?,
+                )
+            };
+            let small = self.for_person(small).await;
+            small.map_err(|err| internal(err.message))
+        } else {
+            self.draw_artifact(&artifact, version, Drawing::Small).await
+        };
+        let png = match drawn {
+            Ok(png) => png,
+            // It has nothing to do with this one, and may be over soon.
+            Err(err) if err.code != ErrorCode::Internal => return Err(err),
+            Err(err) => {
+                tracing::debug!(err = %err.message, "an artifact has no picture");
+                lock(&self.shelf.undrawn).insert(id, version);
+                return Err(none());
+            }
+        };
+        let picture = png.clone();
+        self.for_person(move |all| all.set_picture(id, version, &picture))
+            .await?;
+        Ok(Response::Picture { png: png.into() })
+    }
+
+    pub(crate) async fn save_artifact(
+        self: &Arc<Self>,
+        id: &ArtifactId,
+        version: u32,
+        format: ArtifactFormat,
+        to: PathBuf,
+    ) -> CoreResult<Response> {
+        if !to.is_absolute() {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "It needs a place."));
+        }
+        let artifact = self.artifact(id).await?;
+        let (id, kind) = (artifact.id, artifact.kind);
+        let payload = self.for_person(move |all| all.payload(id, version)).await?;
+        let can = aere_artifacts::formats(kind, payload.entry(), payload.files().len());
+        if !can.into_iter().any(|can| format_of(can) == format) {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "It can't be saved as that.",
+            ));
+        }
+        let drawing = match format {
+            ArtifactFormat::Pdf => Some(Drawing::Pdf),
+            ArtifactFormat::Png if kind != Kind::Image => Some(Drawing::Png),
+            _ => None,
+        };
+        let drawn = match drawing {
+            Some(what) => {
+                let _one_at_a_time = self.shelf.drawing.lock().await;
+                Some(self.draw_artifact(&artifact, version, what).await?)
+            }
+            None => None,
+        };
+        let saved = tokio::task::spawn_blocking(move || {
+            if format == ArtifactFormat::Folder {
+                return aere_artifacts::write_folder(&payload, &to, Uuid::new_v4());
+            }
+            let own = || payload.files().get(payload.entry()).ok_or_else(unreadable);
+            let data = match drawn {
+                Some(drawn) => drawn,
+                None if format == ArtifactFormat::Png => as_png(own()?)?,
+                None => own()?.clone(),
+            };
+            write(&to, &data)
+                .map_err(|why| Problem::Failed(format!("Aere couldn’t save it: {why}.")))
+        });
+        saved.await.map_err(internal)?.map_err(for_person)?;
+        Ok(Response::Ok)
+    }
+
+    pub(crate) async fn artifact_at(
+        &self,
+        id: &PageId,
+        (x, y): (f64, f64),
+        to: Option<(f64, f64)>,
+    ) -> CoreResult<Response> {
+        let is_point = |(x, y): (f64, f64)| x.is_finite() && y.is_finite();
+        if !is_point((x, y)) || !to.is_none_or(is_point) {
+            return Err(ErrorBody::new(ErrorCode::BadRequest, "That is no point."));
+        }
+        // (That it is an artifact's.)
+        self.pages.artifact_shown(id)?;
+        let (anchor, rects) = match self.pages.artifact_at(id, (x, y), to).await? {
+            Ok(None) => return Ok(Response::ArtifactSpot { spot: None }),
+            Ok(Some((found, rects))) => (Anchor::from_page(&found), rects),
+            Err(()) => {
+                let page = self.pages.info(id).ok_or_else(isnt_there)?;
+                let part = |at: f64, of: u32| at / f64::from(of.max(1));
+                let anchor = Anchor::on_screen(part(x, page.width), part(y, page.height));
+                (anchor, Vec::new())
+            }
+        };
+        Ok(Response::ArtifactSpot {
+            spot: Some(ArtifactSpot {
+                place: anchor.place(),
+                anchor: anchor.to_value(),
+                rects,
+            }),
+        })
+    }
+
+    pub(crate) async fn artifact_pins(&self, id: &PageId) -> CoreResult<Response> {
+        let artifact = self.pages.artifact_shown(id)?.artifact();
+        let comments = self.for_person(move |all| all.comments(artifact)).await?;
+        let (mut ids, mut anchors) = (Vec::new(), Vec::new());
+        let mut pins = Vec::new();
+        for comment in comments {
+            let id = ArtifactCommentId(comment.id.to_string());
+            match comment.anchor.for_page() {
+                Some(anchor) => {
+                    ids.push(id);
+                    anchors.push(anchor);
+                }
+                None => pins.push(ArtifactPin { id, rect: None }),
+            }
+        }
+        let places = self.pages.artifact_pins(id, anchors).await?;
+        let found = ids.into_iter().zip(places);
+        pins.extend(found.map(|(id, rect)| ArtifactPin { id, rect }));
+        Ok(Response::ArtifactPins { pins })
+    }
+
     // MARK: Comments
 
     pub(crate) async fn add_artifact_comment(
@@ -825,7 +1173,7 @@ impl Core {
         body: String,
     ) -> CoreResult<Response> {
         self.change_artifact(id, move |all, one| {
-            let anchor = Anchor::from_page(&anchor);
+            let anchor = Anchor::from_value(&anchor);
             if !all.versions(one.id)?.iter().any(|v| v.version == version) {
                 return Err(Problem::Refused(format!("There is no version {version}.")));
             }
