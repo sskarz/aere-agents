@@ -7,13 +7,14 @@ use std::borrow::Cow;
 use percent_encoding::percent_decode_str;
 use uuid::Uuid;
 
-use crate::artifacts::{Look, file_of};
+use crate::artifacts::{Look, file_of, name_of};
 use crate::kit::notebook_css;
-use crate::payload::{Kind, extension, is_safe_name};
+use crate::payload::{Kind, extension, is_safe_name, is_wide};
 use crate::problem::Problem;
 use crate::render::{encoded, view_html};
 use crate::store::Artifacts;
 use crate::svg::{starts, stripped};
+use crate::words::is_unseen;
 
 const SCHEME: &str = "aere-artifact";
 /// The host of Aere's stylesheet for pages, `aere-artifact://kit/notebook.css`: what agents are told to link to.
@@ -35,6 +36,10 @@ pub const LIBRARIES: [&str; 5] = [
     "fonts.googleapis.com",
     "fonts.gstatic.com",
 ];
+
+/// A drawing that is opened by itself, which no view of Aere's does, runs nothing and loads nothing either.
+const DRAWING_POLICY: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox";
 
 /// How the browser that shows a page reaches its files. Either way each version is an origin of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +140,8 @@ impl Shown {
         address.split('#').next() == Some(self.address().as_str())
     }
 
-    /// The policy that goes with every answer.
+    /// The policy that goes with every answer but a drawing's. No workers: a service worker would answer the page's next load itself, without
+    /// any policy.
     pub fn policy(&self) -> String {
         match self.origin {
             Origin::Scheme => self.page_policy(),
@@ -159,7 +165,7 @@ impl Shown {
              script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; \
              style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net{kit}; \
              font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' data: blob:; \
-             connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+             connect-src 'none'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
         )
     }
 
@@ -204,7 +210,14 @@ impl Shown {
                 format!("{mime}{}", if is_text { "; charset=utf-8" } else { "" }),
             ),
             ("Content-Length", body.len().to_string()),
-            ("Content-Security-Policy", self.policy()),
+            (
+                "Content-Security-Policy",
+                if mime == "image/svg+xml" {
+                    DRAWING_POLICY.into()
+                } else {
+                    self.policy()
+                },
+            ),
             ("X-Content-Type-Options", "nosniff".into()),
             ("X-DNS-Prefetch-Control", "off".into()),
             ("Referrer-Policy", "no-referrer".into()),
@@ -307,7 +320,11 @@ impl Artifacts {
         if self.look(shown.artifact)? == Look::Gone {
             return Ok(None);
         }
-        let stored = |name: &str| file_of(&self.db, shown.artifact, shown.version, name);
+        let (id, version) = (shown.artifact, shown.version);
+        let stored = |name: &str| match name_of(&self.db, id, version, name)? {
+            Some(name) => file_of(&self.db, id, version, &name),
+            None => Ok(None),
+        };
         Ok(match file {
             KIT_FILE => Some(("text/css", Cow::Borrowed(notebook_css().as_bytes()))),
             SCRIPT_FILE => Some((
@@ -366,14 +383,6 @@ fn mime(file: &str) -> &'static str {
     }
 }
 
-/// Begins with the mark of UTF-16 or UTF-32.
-fn is_wide(data: &[u8]) -> bool {
-    matches!(
-        data,
-        [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] | [0, 0, 0xFE, 0xFF, ..]
-    )
-}
-
 /// Where a leading doctype (after spaces and comments) ends. 0: there is none. Comments end where the HTML parser ends them (`<!-->` is a
 /// whole one), so nothing that the page holds is ever taken for part of a comment. One pass.
 fn doctype_end(html: &[u8]) -> usize {
@@ -427,7 +436,8 @@ pub fn guard_script() -> &'static str {
 
 /// Whether a link may leave the view, once the person said so: to the web or to a mail address.
 pub fn opens_outside(address: &str) -> bool {
-    if address.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    // (Or it could be shown as another one.)
+    if address.chars().any(|c| is_unseen(c) || c.is_whitespace()) {
         return false;
     }
     let Some((scheme, rest)) = address.split_once(':') else {
@@ -594,7 +604,7 @@ mod tests {
             "default-src 'none'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com; \
              style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net aere-artifact://kit; \
              font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' data: blob:; \
-             connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
+             connect-src 'none'; worker-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'"
         );
         let web = shown(Origin::Web).policy();
         assert_eq!(
@@ -776,8 +786,45 @@ mod tests {
             "smb://x/y",
             "ssh://-oProxyCommand=x",
             "mailto:a\0b",
+            "https://x.test/a b",
+            "https://x.test/\u{202E}moc.knab",
+            "https://x.test/\u{200B}",
         ] {
             assert!(!opens_outside(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_policy_lets_no_worker_in() {
+        // A service worker would answer the page's next load by itself, without a policy.
+        for origin in [Origin::Scheme, Origin::Web] {
+            assert!(shown(origin).policy().contains("; worker-src 'none';"));
+            assert!(shown(origin).page_policy().contains("; worker-src 'none';"));
+        }
+    }
+
+    #[test]
+    fn a_file_is_what_its_name_says() {
+        for (name, is) in [
+            ("a.HTM", "text/html"),
+            ("a.html", "text/html"),
+            ("a.mjs", "text/javascript"),
+            ("a.svg", "image/svg+xml"),
+            ("a.html.txt", "text/plain"),
+            ("html", "application/octet-stream"),
+            ("a.xhtml", "application/octet-stream"),
+            ("a.xml", "application/octet-stream"),
+        ] {
+            assert_eq!(mime(name), is, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_guard_takes_what_no_policy_covers() {
+        let script = guard_script();
+        assert!(
+            script.contains("/^(webkit|moz)?RTC|^WebTransport/")
+                && script.contains("delete window[name]")
+        );
     }
 }

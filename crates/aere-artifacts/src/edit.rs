@@ -15,13 +15,19 @@ pub fn apply(edits: &[Edit], text: &str, name: &str) -> Result<String, Problem> 
         return Err(Problem::Slip(format!("Give 1 to {} edits.", limits::EDITS)));
     }
     let mut text = text.to_owned();
-    for (index, edit) in edits.iter().enumerate() {
+    for (index, given) in edits.iter().enumerate() {
         let number = index + 1;
-        if edit.old.is_empty() {
+        if given.old.is_empty() {
             return Err(Problem::Slip(format!(
                 "Edit {number}: needs old_text and new_text."
             )));
         }
+        // Which line ends a file has doesn't show, and agents write "\n".
+        let edit = if given.old.contains('\n') && !text.contains(&given.old) {
+            &with_windows_ends(given)
+        } else {
+            given
+        };
         let Some(place) = text.find(&edit.old) else {
             return Err(Problem::Slip(format!(
                 "Edit {number}: old_text isn't in {name} (the latest). Read it again with read_artifact."
@@ -46,6 +52,14 @@ pub fn apply(edits: &[Edit], text: &str, name: &str) -> Result<String, Problem> 
         text.replace_range(place..place + edit.old.len(), &edit.new);
     }
     Ok(text)
+}
+
+fn with_windows_ends(edit: &Edit) -> Edit {
+    let ends = |text: &str| text.replace("\r\n", "\n").replace('\n', "\r\n");
+    Edit {
+        old: ends(&edit.old),
+        new: ends(&edit.new),
+    }
 }
 
 /// How often `old` starts after the place it was found, overlapping ones too ("aa" is twice in "aaa"). Stops at 100: that is enough to say
@@ -120,5 +134,18 @@ mod tests {
             matches!(&words, Problem::Refused(words) if words.starts_with("Edit 2")),
             "{words:?}"
         );
+    }
+
+    #[test]
+    fn lines_that_end_as_on_windows_are_found() {
+        let made = |old: &str, new: &str| apply(&[edit(old, new)], "a\r\nb\r\nc\n", "a1 v1");
+        assert_eq!(made("a\nb", "x\ny\r\nz").unwrap(), "x\r\ny\r\nz\r\nc\n");
+        assert_eq!(
+            made("a\r\nb", "x\ny").unwrap(),
+            "x\ny\r\nc\n",
+            "as it was asked"
+        );
+        assert_eq!(made("c\n", "d\n").unwrap(), "a\r\nb\r\nd\n");
+        assert!(made("b\na", "x").is_err());
     }
 }

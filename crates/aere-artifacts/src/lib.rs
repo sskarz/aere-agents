@@ -15,10 +15,12 @@
 //! # What the host has to do
 //!
 //! - One [`Artifacts`] at a time per store: opening it settles what the last run left.
-//! - Hand in [`Reach::roots`] as the person chose them, never as an agent names them.
+//! - Hand in [`Reach::roots`] as the person chose them, never as an agent names them, and make each [`Folder`] once, then.
 //! - Give a page nothing but [`Artifacts::answer`], for every request of every frame, and run [`guard_script`] before any script of any frame.
 //!   The headers alone don't cover all that a page can start: WebRTC, WebTransport, connecting or looking up a name ahead of time. Those
 //!   have to be off in the browser itself.
+//! - Intercept a page's service workers' requests like its own, or have the browser pass them by (`Network.setBypassServiceWorker`): the policy
+//!   allows none, and one that got in would answer the page's next load without any policy.
 //! - In Chrome, also give the view's browser context a proxy that leads nowhere, for every address but [`LIBRARIES`] (this computer's own too:
 //!   `<-loopback>`). Speculation rules load pages past both the policy and the host's interception, and only that stops them.
 //! - Let a view load only [`Shown::address`] ([`Shown::may_go_to`]; answer any other with 204, so that the page stays), give it storage that is thrown away, and refuse new windows, downloads,
@@ -48,7 +50,7 @@ pub use export::{Format, copy_title, file_name, folder_name, formats, write_fold
 pub use kit::notebook_css;
 pub use payload::{Kind, Payload, is_safe_name};
 pub use problem::Problem;
-pub use reach::Reach;
+pub use reach::{Folder, Reach};
 pub use render::{doc_html, view_html};
 pub use serve::{
     Answer, KIT_FILE, LIBRARIES, MERMAID_FILE, Origin, Response, SCRIPT_FILE, Served, Shown,

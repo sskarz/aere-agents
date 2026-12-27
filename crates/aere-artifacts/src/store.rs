@@ -103,12 +103,16 @@ pub struct Artifacts {
 
 impl Artifacts {
     /// Opens the store at `path`, or makes it: in a folder and a file that only this person can read. Comments that were on their way when
-    /// the last run ended are unsent again: nobody is bringing them there any more.
+    /// the last run ended are unsent again: nobody is bringing them there any more. (The folder is refused if it is a link or another
+    /// person's: give the place it leads to.)
     pub fn open(path: &Path) -> Result<Self, Problem> {
         let failed = |error: std::io::Error| {
             Problem::Failed(format!("Aere couldn’t open its artifacts: {error}."))
         };
-        if let Some(folder) = path.parent() {
+        if let Some(folder) = path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+        {
             loft_config::private_dir(folder).map_err(failed)?;
         }
         // Made here and not by SQLite, which would let others read it. (Its journal gets what the file has.)
@@ -126,6 +130,8 @@ impl Artifacts {
         // (Not the write-ahead log: a version is up to 25 MB, and it would be written twice.)
         db.pragma_update(None, "journal_mode", "DELETE")?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        // On a Mac, only this empties the disk's own memory too, which a power cut would.
+        db.pragma_update(None, "fullfsync", true)?;
         db.pragma_update(None, "foreign_keys", true)?;
         migrate(&mut db)?;
         let mut store = Self {
@@ -310,6 +316,8 @@ mod tests {
     const PATH: &str = "AERE_ARTIFACTS_TEST_STORE";
     const STEP: &str = "AERE_ARTIFACTS_TEST_STEP";
     const STOPPED: &str = "stopped here";
+    /// How often each save is stopped.
+    const KILLS: usize = 6;
 
     #[test]
     #[ignore = "the next test runs it, in a process of its own"]
@@ -356,32 +364,29 @@ mod tests {
         }
 
         // Every save is stopped at its first step, its last and some between.
-        let mut kills = vec![];
+        let mut kills: Vec<u32> = vec![];
         let mut start = 0;
         for end in ends {
             let length = end - start;
             kills.extend(
-                [
-                    1,
-                    length / 5,
-                    length * 2 / 5,
-                    length * 3 / 5,
-                    length * 4 / 5,
-                    length,
-                ]
-                .map(|at| start + at.max(1)),
+                [0, 1, 2, 3, 4, 5]
+                    .map(|part| length * part / 5)
+                    .map(|at| start + at.max(1)),
             );
             start = end;
         }
         let kills: Vec<_> = kills.into_iter().enumerate().collect();
         let halfway = AtomicU32::new(0);
+        let whole = folder.path().join("prepared/artifacts.db");
+        drop(prepared(&whole));
         std::thread::scope(|scope| {
             for some in kills.chunks(kills.len().div_ceil(4)) {
-                let (states, folder, halfway) = (&states, folder.path(), &halfway);
+                let (states, folder, whole, halfway) = (&states, folder.path(), &whole, &halfway);
                 scope.spawn(move || {
                     for (number, step) in some {
                         let path = folder.join(number.to_string()).join("artifacts.db");
-                        drop(prepared(&path));
+                        std::fs::create_dir(path.parent().unwrap()).unwrap();
+                        std::fs::copy(whole, &path).unwrap();
                         let mut child = Command::new(std::env::current_exe().unwrap())
                             .args([
                                 "--exact",
@@ -396,8 +401,10 @@ mod tests {
                             .spawn()
                             .unwrap();
                         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+                        // (Before the last step of all, it may already be done.)
+                        let is_last = number + 1 == states.len().saturating_sub(1) * KILLS;
                         assert!(
-                            lines.any(|line| line.unwrap() == STOPPED),
+                            lines.any(|line| line.unwrap() == STOPPED) || is_last,
                             "it ended before step {step}"
                         );
                         child.kill().unwrap();
@@ -410,7 +417,7 @@ mod tests {
                             Ordering::Relaxed,
                         );
                         let state = told(&Artifacts::open(&path).unwrap());
-                        let save = number / 6;
+                        let save = number / KILLS;
                         assert!(
                             state == states[save] || state == states[save + 1],
                             "after step {step}, in save {save}:\n{state}"

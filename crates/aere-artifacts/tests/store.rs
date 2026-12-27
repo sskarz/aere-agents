@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use aere_artifacts::{
-    Anchor, Answer, Artifact, Artifacts, Change, CommentState, Edit, Kind, Look, Maker, Origin,
-    Payload, Place, Problem, Saved, Update, limits, matches,
+    Anchor, Answer, Artifact, Artifacts, Change, CommentState, Edit, Folder, Kind, Look, Maker,
+    Origin, Payload, Place, Problem, Saved, Update, limits, matches,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -15,8 +15,9 @@ const NOW: i64 = 1_800_000_000_000;
 const MINUTE: i64 = 60_000;
 
 struct Scratch {
-    folder: tempfile::TempDir,
+    // (Dropped first: Windows deletes no folder with an open file in it.)
     store: Artifacts,
+    folder: tempfile::TempDir,
     ids: u128,
 }
 
@@ -221,10 +222,7 @@ fn what_an_agent_writes_is_one_line_of_a_size() {
         s.store.versions(id).unwrap()[1].note.len(),
         limits::NOTE_CHARACTERS
     );
-    assert_eq!(
-        s.store.rename(id, "\u{200B}\n", NOW).unwrap().title,
-        "Untitled"
-    );
+    assert_eq!(s.store.rename(id, "\u{200B}\n").unwrap().title, "Untitled");
 }
 
 #[test]
@@ -485,9 +483,9 @@ fn edits_make_a_version_or_nothing() {
 fn an_image_is_replaced_not_edited() {
     let mut s = Scratch::new();
     std::fs::write(s.folder.path().join("a.png"), b"\x89PNG").unwrap();
-    let roots = [s.folder.path().to_owned()];
+    let roots = [Folder::chosen(s.folder.path()).unwrap()];
     let reach = aere_artifacts::Reach {
-        base: Some(&roots[0]),
+        base: Some(roots[0].path()),
         home: None,
         roots: &roots,
     };
@@ -537,6 +535,24 @@ fn old_versions_go_but_never_the_first() {
         refusal(s.store.make_latest(made.id, 4, NOW)),
         "That version isn't kept any more."
     );
+    // And what they took goes back to the disk, as with a deleted project.
+    let size = |s: &Scratch| std::fs::metadata(s.path()).unwrap().len();
+    let big = s.make(&"x".repeat(1_900_000));
+    let full = size(&s);
+    for n in 0..limits::VERSIONS_KEPT as i64 {
+        let kept = format!("{n}");
+        s.update(big.id, &kept, NOW + n * MINUTE).unwrap();
+    }
+    assert!(size(&s) >= full - 100_000, "the first version stays");
+    s.update(made.id, &"y".repeat(1_900_000), NOW + 1_000 * MINUTE)
+        .unwrap();
+    for n in 0..limits::VERSIONS_KEPT as i64 {
+        s.update(made.id, &format!("{n}"), NOW + (2_000 + n) * MINUTE)
+            .unwrap();
+    }
+    assert!(size(&s) < full + 500_000);
+    s.store.delete_project(PROJECT).unwrap();
+    assert!(size(&s) < 200_000);
 }
 
 #[test]
@@ -575,13 +591,18 @@ fn an_old_version_comes_forward_as_a_new_one() {
         )
         .contains("too large")
     );
+    assert!(
+        s.store
+            .set_picture(made.id, 3, &vec![0; limits::PICTURE_BYTES])
+            .unwrap()
+    );
 }
 
 #[test]
 fn a_copy_is_the_persons() {
     let mut s = Scratch::new();
     let made = s.make("one");
-    s.store.rename(made.id, &"é".repeat(80), NOW).unwrap();
+    s.store.rename(made.id, &"é".repeat(80)).unwrap();
     s.update(made.id, "two", NOW).unwrap();
     let new = s.id();
     let copy = s.store.duplicate(made.id, 1, new, NOW).unwrap();
@@ -596,6 +617,90 @@ fn a_copy_is_the_persons() {
     );
     assert_eq!(copy.title, "é".repeat(75) + " copy");
     assert_eq!(s.text(new, 1).unwrap(), "one");
+    // They don't count as the agent's, nor does what a clock that was set back left in the future.
+    for _ in 0..limits::CREATES_PER_MINUTE {
+        let new = s.id();
+        s.store.duplicate(made.id, 1, new, NOW).unwrap();
+    }
+    for _ in 1..limits::CREATES_PER_MINUTE {
+        s.make("x");
+    }
+    assert!(refusal(s.try_make("x", &thread(), NOW)).contains("this minute"));
+    assert!(s.try_make("x", &thread(), NOW - 90 * MINUTE).is_ok());
+}
+
+#[test]
+fn another_name_is_no_change_of_the_artifact() {
+    let mut s = Scratch::new();
+    let made = s.make("one");
+    let other = s.try_make("two", &thread(), NOW + 1).unwrap();
+    s.store.set_picture(made.id, 1, b"png").unwrap();
+    let named = s.store.rename(made.id, "New").unwrap();
+    assert_eq!(
+        (named.title.as_str(), named.updated_ms, named.latest),
+        ("New", NOW, 1)
+    );
+    assert_eq!(s.store.list(None).unwrap(), [other, named]);
+    assert!(s.store.picture(made.id).unwrap().is_some());
+}
+
+#[test]
+fn a_file_is_found_as_the_disk_of_a_mac_or_of_windows_finds_it() {
+    let mut s = Scratch::new();
+    let site = s.folder.path().join("site");
+    std::fs::create_dir(&site).unwrap();
+    for name in ["index.html", "Logo.txt", "cafe\u{301}.txt"] {
+        std::fs::write(site.join(name), name).unwrap();
+    }
+    let roots = [Folder::chosen(&site).unwrap()];
+    let reach = aere_artifacts::Reach {
+        base: Some(roots[0].path()),
+        home: None,
+        roots: &roots,
+    };
+    let id = s.id();
+    let payload = reach.read(".", Kind::Page).unwrap();
+    let made = s
+        .store
+        .create(id, "s", "", &payload, &thread(), NOW)
+        .unwrap();
+    for (asked, found) in [
+        ("Logo.txt", true),
+        ("LOGO.TXT", true),
+        ("caf\u{E9}.txt", true),
+        ("cafe.txt", false),
+        ("logo", false),
+    ] {
+        assert_eq!(
+            s.store.read(&made, None, Some(asked)).is_ok(),
+            found,
+            "{asked}"
+        );
+    }
+    let edit = [Edit {
+        old: "Logo".into(),
+        new: "x".into(),
+    }];
+    s.store
+        .edit(id, Some("logo.txt"), &edit, "", &thread(), NOW)
+        .unwrap();
+    assert_eq!(s.store.files(id, 2).unwrap().len(), 3);
+    assert_eq!(s.store.file(id, 2, "Logo.txt").unwrap().unwrap(), b"x.txt");
+}
+
+#[test]
+fn a_very_long_label_is_cut() {
+    let mut s = Scratch::new();
+    let long = "x".repeat(1_000);
+    let by = Maker {
+        agent: long.clone(),
+        ..maker(Place::Chats, 1, &long)
+    };
+    let made = s.try_make("x", &by, NOW).unwrap();
+    let version = &s.store.versions(made.id).unwrap()[0];
+    for words in [&made.made_by, &made.agent, &version.made_by, &version.agent] {
+        assert_eq!(words.len(), limits::MAKER_CHARACTERS);
+    }
 }
 
 #[test]
@@ -645,9 +750,20 @@ fn a_runaway_agent_is_held_up_for_a_minute() {
 #[test]
 fn a_place_holds_only_so_many() {
     let mut s = Scratch::new();
-    for n in 0..limits::PER_PLACE {
-        s.try_make("", &thread(), NOW + n as i64 * MINUTE).unwrap();
-    }
+    s.make("");
+    // All but the last at once: each save waits for the disk.
+    let id = "printf('00000000-0000-0000-0001-%012d', n)";
+    let copies = format!(
+        "WITH RECURSIVE numbers (n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM numbers WHERE n < {most})
+         INSERT INTO artifacts SELECT {id}, place, chat, n, title, kind, summary, made_by, agent, latest, created_ms, updated_ms, picture
+         FROM artifacts, numbers;
+         UPDATE places SET last_number = {most};",
+        most = limits::PER_PLACE - 1
+    );
+    let db = rusqlite::Connection::open(s.path()).unwrap();
+    db.execute_batch(&copies).unwrap();
+    drop(db);
+    s.try_make("", &thread(), NOW + MINUTE).unwrap();
     let later = NOW + 1_000 * MINUTE;
     let words = refusal(s.try_make("", &thread(), later));
     assert_eq!(
@@ -677,7 +793,7 @@ fn what_is_hidden_is_nowhere_until_its_undo() {
         let words = "a1 was deleted by the person.";
         assert_eq!(refusal(s.store.named("a1", &thread())), words);
         assert_eq!(refusal(s.update(made.id, "three", NOW)), words);
-        assert_eq!(refusal(s.store.rename(made.id, "x", NOW)), words);
+        assert_eq!(refusal(s.store.rename(made.id, "x")), words);
         assert_eq!(refusal(s.store.make_latest(made.id, 1, NOW)), words);
         assert_eq!(refusal(s.store.payload(made.id, 1)), words);
         assert_eq!(s.store.show(made.id, 1, Origin::Scheme).unwrap(), None);
@@ -765,9 +881,14 @@ fn a_file_is_read_in_part_if_it_is_long() {
         )
     );
     assert!(!s.store.read(&made, Some(1), None).unwrap().is_cut());
+    // Few characters, and yet more bytes than are given.
+    s.update(made.id, &"👨‍👩‍👧‍👦".repeat(45_000), NOW).unwrap();
+    let family = s.store.named("a1", &thread()).unwrap();
+    let read = s.store.read(&family, None, None).unwrap();
+    assert!(read.is_cut() && read.total == 45_000);
     assert_eq!(
         refusal(s.store.read(&made, Some(9), None)),
-        "a1 has no v9 (kept: v1, v2)."
+        "a1 has no v9 (kept: v1, v2, v3)."
     );
     assert_eq!(
         refusal(s.store.read(&made, None, Some("../x"))),
@@ -790,7 +911,7 @@ fn a_file_that_is_no_text_is_not_read() {
     let reach = aere_artifacts::Reach {
         base: None,
         home: None,
-        roots: std::slice::from_ref(&site),
+        roots: &[Folder::chosen(&site).unwrap()],
     };
     let id = s.id();
     let made = s
@@ -833,7 +954,7 @@ fn the_newest_change_is_listed_first_and_a_search_needs_every_word() {
     assert_eq!(numbers(&s), [2, 1]);
     s.update(first.id, "3", NOW + 1).unwrap();
     assert_eq!(numbers(&s), [1, 2]);
-    let named = s.store.rename(second.id, "Größe der Pläne", NOW).unwrap();
+    let named = s.store.rename(second.id, "Größe der Pläne").unwrap();
     for (query, found) in [
         ("grosse", false),
         ("GRÖSSE", false),
@@ -988,6 +1109,26 @@ fn comments_on_their_way_come_back_when_nobody_takes_them() {
         s.bodies(&made),
         [("a".into(), false), ("b".into(), true), ("c".into(), true)]
     );
+    // One that was answered first is done, whatever is said of its way there.
+    let fourth = s.comment(&made, "d");
+    s.store
+        .mark_sent(&[fourth], "t3", Some(RECIPIENT), true, NOW)
+        .unwrap();
+    let late = Update {
+        chat: Some(RECIPIENT),
+        began_ms: NOW + 1,
+        turn_began_ms: Some(NOW + 1),
+    };
+    s.store.agent_updated(made.id, &late).unwrap();
+    assert_eq!(s.store.settle_sent(&[fourth, third], false).unwrap(), 0);
+    let second = s.comment(&made, "b");
+    let third = s.comment(&made, "c");
+    s.store
+        .mark_sent(&[second], "t3", Some(RECIPIENT), false, NOW + 2)
+        .unwrap();
+    s.store
+        .mark_sent(&[third], "t3", Some(RECIPIENT), true, NOW + 2)
+        .unwrap();
     let s = s.reopened();
     assert_eq!(
         s.bodies(&made),
@@ -1026,6 +1167,15 @@ fn an_undo_brings_a_comment_back_as_it_would_be_by_now() {
         s.bodies(&made),
         [("a".into(), false), ("c".into(), false)],
         "the one in between was answered"
+    );
+
+    s.store.remove_comments(&[unsent], NOW).unwrap();
+    s.store.remove_comments(&[], NOW + 9 * MINUTE).unwrap();
+    s.store.restore_comments(&[unsent]).unwrap();
+    assert_eq!(
+        s.bodies(&made).len(),
+        2,
+        "nine minutes later it is still there"
     );
 
     s.store.remove_comments(&[unsent], NOW).unwrap();
@@ -1072,6 +1222,12 @@ fn a_note_is_rewritten_but_not_one_that_was_sent() {
         (new, CommentState::Unsent, heading("One"))
     );
     assert_eq!(s.bodies(&made), [("b".into(), true), ("c".into(), false)]);
+    // Nor one that was removed.
+    let third = s.id();
+    s.store.remove_comments(&[new], NOW).unwrap();
+    assert_eq!(s.store.rewrite_comment(new, "d", third, NOW).unwrap(), None);
+    s.store.restore_comments(&[new]).unwrap();
+    assert_eq!(s.bodies(&made)[1], ("c".into(), false));
 }
 
 #[test]

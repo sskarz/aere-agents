@@ -111,7 +111,9 @@ fn safe(name: &str, bytes: usize) -> String {
         return "Untitled".into();
     }
     if is_device(name) {
-        format!("{name}_")
+        // (Before the first dot: after it, the name would still be the device's.)
+        let (base, rest) = name.split_at(name.find('.').unwrap_or(name.len()));
+        format!("{base}_{rest}")
     } else {
         name.into()
     }
@@ -141,9 +143,9 @@ fn is_windows_name(part: &str) -> bool {
         && !is_device(part)
 }
 
-/// Writes a version's files into a new folder `to`: beside it first (in a folder named by `id`, a new one), then moved into place. Never over
-/// something that is there, even if the person was asked about replacing it: the name that was suggested is the artifact's title, which an
-/// agent picks, and a folder that is replaced is gone.
+/// Writes a version's files into a new folder `to`, all or none: beside it first (in a folder named by `id`, a new one), then moved into
+/// place. Never over something that is there, even if the person was asked about replacing it: the name that was suggested is the artifact's
+/// title, which an agent picks, and a folder that is replaced is gone.
 pub fn write_folder(payload: &Payload, to: &Path, id: Uuid) -> Result<(), Problem> {
     write_folder_as(payload, to, id, cfg!(windows))
 }
@@ -163,15 +165,30 @@ fn write_folder_as(
         return Problem::refused(format!("Windows can’t save a file named “{name}”."));
     }
     refuse_existing(to)?;
-    let failed =
-        |error: io::Error| Problem::Failed(format!("Aere couldn’t save the folder: {error}."));
+    if on_windows {
+        // Windows would move a folder into a file's place, and not at all while another program looks into it. So it is written where it
+        // belongs, in a folder that is certainly new. (Only a computer that stops meanwhile leaves half of it.)
+        return write_new(payload, to).map_err(failed);
+    }
     let beside = to.with_file_name(format!(".aere-{id}"));
-    fs::create_dir(&beside).map_err(failed)?;
-    let written = write_files(payload, &beside)
-        .map_err(failed)
-        .and_then(|()| place(&beside, to));
-    if written.is_err() {
+    write_new(payload, &beside).map_err(failed)?;
+    let placed = place(&beside, to);
+    if placed.is_err() {
         let _ = fs::remove_dir_all(&beside);
+    }
+    placed
+}
+
+fn failed(error: io::Error) -> Problem {
+    Problem::Failed(format!("Aere couldn’t save the folder: {error}."))
+}
+
+/// Makes `folder` with the files in it. On an error nothing of them is left.
+fn write_new(payload: &Payload, folder: &Path) -> io::Result<()> {
+    fs::create_dir(folder)?;
+    let written = write_files(payload, folder);
+    if written.is_err() {
+        let _ = fs::remove_dir_all(folder);
     }
     written
 }
@@ -192,22 +209,7 @@ fn write_files(payload: &Payload, folder: &Path) -> io::Result<()> {
 fn place(from: &Path, to: &Path) -> Result<(), Problem> {
     refuse_existing(to)?;
     // A folder is moved only onto nothing or an empty folder (never a file, a link or anything in a folder), whatever appeared meanwhile.
-    // Windows would put it in a file's place, so there its files are moved, into a folder that is certainly new.
-    let moved = if cfg!(windows) {
-        move_files(from, to)
-    } else {
-        fs::rename(from, to)
-    };
-    moved.map_err(|error| Problem::Failed(format!("Aere couldn’t save the folder: {error}.")))
-}
-
-fn move_files(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        fs::rename(entry.path(), to.join(entry.file_name()))?;
-    }
-    fs::remove_dir(from)
+    fs::rename(from, to).map_err(failed)
 }
 
 fn refuse_existing(to: &Path) -> Result<(), Problem> {
@@ -216,9 +218,7 @@ fn refuse_existing(to: &Path) -> Result<(), Problem> {
         Ok(_) => "something",
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            return Err(Problem::Failed(format!(
-                "Aere couldn’t save the folder: {error}."
-            )));
+            return Err(failed(error));
         }
     };
     let name = to.file_name().unwrap_or_default().to_string_lossy();
@@ -321,7 +321,9 @@ mod tests {
             (".pdf", "Untitled.pdf"),
             ("\u{200B}\u{301}", "Untitled.pdf"),
             ("con", "con_.pdf"),
-            ("Aux.old", "Aux.old_.pdf"),
+            ("Aux.old", "Aux_.old.pdf"),
+            ("COM1.notes", "COM1_.notes.pdf"),
+            ("nul .x", "nul _.x.pdf"),
             ("ends. ", "ends.pdf"),
         ] {
             assert_eq!(file_name(title, "pdf"), name, "{title:?}");
@@ -395,21 +397,42 @@ mod tests {
         fs::create_dir(&to).unwrap();
         fs::write(to.join("theirs"), "x").unwrap();
         assert!(place(&from, &to).is_err());
-        assert!(move_files(&from, &to).is_err());
+        let empty = all.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(place(&from, &empty).is_err());
+        assert!(write_new(&payload(&[]), &to).is_err());
         #[cfg(unix)]
         assert!(fs::rename(&from, &to).is_err(), "the system itself refuses");
         assert_eq!(fs::read(to.join("theirs")).unwrap(), b"x");
     }
 
     #[test]
-    fn files_are_moved_into_a_new_folder() {
+    fn what_fails_halfway_leaves_nothing() {
+        for on_windows in [false, true] {
+            let all = tempfile::tempdir().unwrap();
+            // A file and a folder of one name, as on a disk that takes "A" and "a" for one.
+            let problem = write_folder_as(
+                &payload(&["0", "a", "a/b"]),
+                &all.path().join("site"),
+                ID,
+                on_windows,
+            );
+            assert!(matches!(problem, Err(Problem::Failed(_))));
+            assert!(all.path().read_dir().unwrap().next().is_none());
+        }
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a"), "mine").unwrap();
+        assert!(write_files(&payload(&["a"]), folder.path()).is_err());
+        assert_eq!(fs::read(folder.path().join("a")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn a_folder_is_written_in_place_on_windows() {
         let all = tempfile::tempdir().unwrap();
-        let (from, to) = (all.path().join("from"), all.path().join("to"));
-        fs::create_dir_all(from.join("a")).unwrap();
-        fs::write(from.join("a/b"), "x").unwrap();
-        move_files(&from, &to).unwrap();
-        assert_eq!(fs::read(to.join("a/b")).unwrap(), b"x");
-        assert!(!from.exists());
+        let to = all.path().join("site");
+        write_folder_as(&payload(&["css/b.css"]), &to, ID, true).unwrap();
+        assert_eq!(fs::read(to.join("css/b.css")).unwrap(), b"css/b.css");
+        assert_eq!(all.path().read_dir().unwrap().count(), 1);
     }
 
     #[test]
@@ -418,6 +441,15 @@ mod tests {
         for name in [
             "a:b",
             "what?.png",
+            "a*",
+            "a\"b",
+            "a<b",
+            "a>b",
+            "a|b",
+            "LPT1",
+            "com¹.txt",
+            "conin$",
+            "CONOUT$.x",
             "aux",
             "css/NUL.txt",
             "com1.js",

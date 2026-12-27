@@ -32,13 +32,46 @@ pub struct Reach<'a> {
     /// What "~" stands for.
     pub home: Option<&'a Path>,
     /// The folders it may read in. The first is the one a refusal names.
-    pub roots: &'a [PathBuf],
+    pub roots: &'a [Folder],
+}
+
+/// A folder that a chat's agent may read in. Made when the person chooses it, before the agent runs: where it really is, is settled then. A
+/// link that the agent puts in its place later, or in that of a folder above it, is not followed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder(PathBuf);
+
+impl Folder {
+    pub fn chosen(path: &Path) -> Result<Self, Problem> {
+        match loft_config::canonicalize(path) {
+            Ok(place) => Ok(Self(place)),
+            Err(error) => Err(Problem::Failed(format!(
+                "Aere can’t use the folder {}: {error}.",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Where it really is.
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Goes there one folder at a time, so that none on the way is a link.
+    fn open(&self) -> io::Result<Dir> {
+        let is_top =
+            |part: &Component<'_>| matches!(part, Component::Prefix(_) | Component::RootDir);
+        let top: PathBuf = self.0.components().take_while(is_top).collect();
+        let mut dir = Dir::open_ambient_dir(top, ambient_authority())?;
+        for part in self.0.components().skip_while(is_top) {
+            dir = dir.open_dir_nofollow(part.as_os_str())?;
+        }
+        Ok(dir)
+    }
 }
 
 /// One of the roots, open.
-struct Root {
-    /// Where it really is.
-    place: PathBuf,
+struct Root<'a> {
+    place: &'a Path,
     dir: Dir,
 }
 
@@ -56,7 +89,7 @@ struct Walk {
     found: Vec<Found>,
 }
 
-impl Reach<'_> {
+impl<'a> Reach<'a> {
     /// The file or folder at `path`, as a version of a `kind`.
     pub fn read(&self, path: &str, kind: Kind) -> Result<Payload, Problem> {
         self.read_with(path, kind, &mut || {})
@@ -83,12 +116,18 @@ impl Reach<'_> {
             Ok(place) => place,
             Err(_) => {
                 // Whether something is there is only said of its own folders.
-                let above = given
-                    .ancestors()
-                    .skip(1)
-                    .find_map(|above| loft_config::canonicalize(above).ok());
+                let mut missing = given.as_path();
+                let above = given.ancestors().skip(1).find_map(|above| {
+                    let place = loft_config::canonicalize(above).ok();
+                    if place.is_none() {
+                        missing = above;
+                    }
+                    place
+                });
+                // (A link to nothing is no different from one that leads out.)
+                let is_link = missing.symlink_metadata().is_ok();
                 return Err(match above {
-                    Some(above) if self.root_of(&above).is_some() => {
+                    Some(above) if !is_link && self.root_of(&above).is_some() => {
                         Problem::Refused(format!("Nothing at {}.", shown_name(path)))
                     }
                     _ => self.outside(),
@@ -96,9 +135,7 @@ impl Reach<'_> {
             }
         };
         let root = self.open_root(&place)?;
-        let inside = place
-            .strip_prefix(&root.place)
-            .map_err(|_| self.outside())?;
+        let inside = place.strip_prefix(root.place).map_err(|_| self.outside())?;
         let name = place.file_name().map_or_else(
             || path.to_owned(),
             |name| name.to_string_lossy().into_owned(),
@@ -151,7 +188,9 @@ impl Reach<'_> {
             Some(Component::Prefix(found))
                 if !matches!(found.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) =>
             {
-                self.roots.iter().any(|root| prefix(root) == prefix(path))
+                self.roots
+                    .iter()
+                    .any(|root| prefix(root.path()) == prefix(path))
             }
             _ => true,
         }
@@ -161,24 +200,27 @@ impl Reach<'_> {
         let shown = self
             .roots
             .first()
-            .map(|root| format!(" ({})", root.display()))
+            .map(|root| format!(" ({})", root.path().display()))
             .unwrap_or_default();
         Problem::Refused(format!("path is outside your working folder{shown}."))
     }
 
-    /// The root that `place` (its links followed) is in, where that root really is.
-    fn root_of(&self, place: &Path) -> Option<PathBuf> {
+    /// The root that `place` (its links followed) is in.
+    fn root_of(&self, place: &Path) -> Option<&'a Folder> {
         self.roots
             .iter()
-            .filter_map(|root| loft_config::canonicalize(root).ok())
-            .find(|root| place.starts_with(root))
+            .find(|root| place.starts_with(root.path()))
     }
 
-    fn open_root(&self, place: &Path) -> Result<Root, Problem> {
+    fn open_root(&self, place: &Path) -> Result<Root<'a>, Problem> {
         let root = self.root_of(place).ok_or_else(|| self.outside())?;
-        let dir = Dir::open_ambient_dir(&root, ambient_authority())
+        let dir = root
+            .open()
             .map_err(|error| couldnt_read("your working folder", &error))?;
-        Ok(Root { place: root, dir })
+        Ok(Root {
+            place: root.path(),
+            dir,
+        })
     }
 
     fn folder(
@@ -217,7 +259,7 @@ impl Reach<'_> {
                 Some(target) => {
                     let root = self.open_root(target)?;
                     let inside = target
-                        .strip_prefix(&root.place)
+                        .strip_prefix(root.place)
                         .map_err(|_| self.outside())?;
                     bytes(&root.dir, inside, &found.name, found.limit)?
                 }
@@ -287,21 +329,19 @@ impl Reach<'_> {
             }
             // A link in the folder may lead to a file, and only to one inside a folder the agent may use.
             let (link, size) = if is.is_symlink() {
-                let Ok(target) = loft_config::canonicalize(place.join(&file_name)) else {
+                let target = loft_config::canonicalize(place.join(&file_name))
+                    .ok()
+                    .filter(|target| self.root_of(target).is_some());
+                // (Which of the two isn't said: it would tell what there is outside.)
+                let Some(target) = target else {
                     return Problem::refused(format!(
-                        "{} is a link to nothing.",
+                        "{} is a link to nothing, or to a place outside your working folder.",
                         shown_name(&name)
                     ));
                 };
-                if self.root_of(&target).is_none() {
-                    return Problem::refused(format!(
-                        "{} links outside your working folder.",
-                        shown_name(&name)
-                    ));
-                }
                 let root = self.open_root(&target)?;
                 let inside = target
-                    .strip_prefix(&root.place)
+                    .strip_prefix(root.place)
                     .map_err(|_| self.outside())?;
                 let facts = root
                     .dir
@@ -470,7 +510,8 @@ mod tests {
     impl Scratch {
         fn new() -> Self {
             let all = tempfile::tempdir().unwrap();
-            let (work, out) = (all.path().join("work"), all.path().join("out"));
+            let place = loft_config::canonicalize(all.path()).unwrap();
+            let (work, out) = (place.join("work"), place.join("out"));
             fs::create_dir(&work).unwrap();
             fs::create_dir(&out).unwrap();
             fs::write(out.join("secret.html"), "secret").unwrap();
@@ -498,7 +539,7 @@ mod tests {
             kind: Kind,
             between: &mut dyn FnMut(),
         ) -> Result<Payload, Problem> {
-            let roots = [self.work.clone()];
+            let roots = [Folder::chosen(&self.work).unwrap()];
             Reach {
                 base: Some(&self.work),
                 home: Some(&self.out),
@@ -609,10 +650,11 @@ mod tests {
     fn without_a_working_folder_a_path_has_to_be_whole() {
         let s = Scratch::new();
         let path = s.put("a.html", "x");
+        let roots = [Folder::chosen(&s.work).unwrap()];
         let reach = Reach {
             base: None,
             home: None,
-            roots: std::slice::from_ref(&s.work),
+            roots: &roots,
         };
         assert!(refusal(reach.read("a.html", Kind::Page)).contains("must be absolute"));
         assert!(refusal(reach.read("~/a.html", Kind::Page)).contains("must be absolute"));
@@ -696,7 +738,7 @@ mod tests {
         );
         sized("drawing.svg", limits::SVG_BYTES + 1);
         assert!(s.refusal("drawing.svg", Kind::Diagram).contains("SVG 2 MB"));
-        sized("huge.md", 1 << 40);
+        sized("huge.md", limits::FILE_BYTES + 1);
         assert!(s.refusal("huge.md", Kind::Doc).contains("over the limit"));
 
         let deep = |folders: usize| format!("deep{folders}{}", "/d".repeat(folders));
@@ -717,14 +759,26 @@ mod tests {
     #[test]
     fn a_folder_with_endless_things_that_are_skipped_is_refused() {
         let s = Scratch::new();
-        s.put("site/index.html", "");
-        for n in 0..limits::FOLDER_ENTRIES {
-            fs::write(s.work.join(format!("site/.{n}")), "").unwrap();
-        }
-        assert!(
-            s.refusal("site", Kind::Page)
-                .contains("more than 10000 things")
-        );
+        s.put("index.html", "");
+        s.put(".one", "");
+        s.put("node_modules/x", "");
+        let roots = [Folder::chosen(&s.work).unwrap()];
+        let reach = Reach {
+            base: None,
+            home: None,
+            roots: &roots,
+        };
+        let after = |seen: usize| {
+            let mut walk = Walk {
+                seen,
+                bytes: 0,
+                found: Vec::new(),
+            };
+            reach.walk(&roots[0].open().unwrap(), &s.work, "", 0, &mut walk)
+        };
+        assert!(after(limits::FOLDER_ENTRIES - 3).is_ok());
+        let problem = after(limits::FOLDER_ENTRIES - 2).unwrap_err();
+        assert!(problem.words().contains("more than 10000 things"));
     }
 
     #[cfg(unix)]
@@ -782,14 +836,20 @@ mod tests {
         link(s.out.join("secret.html"), s.work.join("site/secret.html"));
         assert_eq!(
             s.refusal("site", Kind::Page),
-            "secret.html links outside your working folder."
+            "secret.html is a link to nothing, or to a place outside your working folder."
         );
         fs::remove_file(s.work.join("site/secret.html")).unwrap();
         link(s.work.join("nothing"), s.work.join("site/gone"));
-        assert_eq!(s.refusal("site", Kind::Page), "gone is a link to nothing.");
+        assert!(
+            s.refusal("site", Kind::Page)
+                .starts_with("gone is a link to nothing, or")
+        );
         fs::remove_file(s.work.join("site/gone")).unwrap();
         link("loop", s.work.join("site/loop"));
-        assert_eq!(s.refusal("site", Kind::Page), "loop is a link to nothing.");
+        assert!(
+            s.refusal("site", Kind::Page)
+                .starts_with("loop is a link to nothing, or")
+        );
         fs::remove_file(s.work.join("site/loop")).unwrap();
         link(s.work.join("shared"), s.work.join("site/shared"));
         assert_eq!(
@@ -806,7 +866,8 @@ mod tests {
         s.put("a.html", "x");
         let other = s.work.with_file_name("by-another-name");
         link(&s.work, &other);
-        let roots = [other.clone()];
+        let roots = [Folder::chosen(&other).unwrap()];
+        assert_eq!(roots[0].path(), s.work);
         let reach = Reach {
             base: Some(&other),
             home: None,
@@ -836,6 +897,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn what_is_no_file_is_refused_without_waiting_for_it() {
+        // On a thread of its own: if it waited, it would wait for ever.
+        let (done, is_done) = std::sync::mpsc::channel();
+        let reading = std::thread::spawn(move || {
+            what_is_no_file();
+            let _ = done.send(());
+        });
+        let waited = is_done.recv_timeout(std::time::Duration::from_secs(60));
+        assert_ne!(waited, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+        reading.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn what_is_no_file() {
         let s = Scratch::new();
         s.put("site/index.html", "x");
         for at in ["pipe.html", "site/pipe"] {
@@ -851,10 +925,11 @@ mod tests {
         );
         assert_eq!(s.refusal("site", Kind::Page), "pipe isn't a regular file.");
         // /dev/zero never ends.
+        let roots = [Folder::chosen(Path::new("/dev")).unwrap()];
         let reach = Reach {
             base: None,
             home: None,
-            roots: &[PathBuf::from("/dev")],
+            roots: &roots,
         };
         assert_eq!(
             refusal(reach.read("/dev/zero", Kind::Image)),
@@ -980,6 +1055,108 @@ mod tests {
             assert!(
                 s.refusal(path, Kind::Page).starts_with("path is outside"),
                 "{path}"
+            );
+            let reach = |roots| Reach {
+                base: None,
+                home: None,
+                roots,
+            };
+            let local = [Folder(s.work.clone())];
+            assert!(!reach(&local).is_on_a_disk(Path::new(path)));
+            assert!(reach(&local).is_on_a_disk(&s.work));
+            // Unless the person chose a folder there.
+            assert!(reach(&[Folder(path.into())]).is_on_a_disk(Path::new(path)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_became_a_link_later_leads_nowhere() {
+        let s = Scratch::new();
+        s.put("tree/in/index.html", "mine");
+        s.put("site/index.html", "mine");
+        let roots = ["", "tree", "tree/in"].map(|name| Folder::chosen(&s.work.join(name)).unwrap());
+        let reach = |roots| Reach {
+            base: Some(&s.work),
+            home: None,
+            roots,
+        };
+        assert!(reach(&roots).read("tree", Kind::Page).is_err());
+        assert!(reach(&roots).read("tree/in", Kind::Page).is_ok());
+        fs::rename(s.work.join("tree"), s.work.join("was")).unwrap();
+        link(&s.out, s.work.join("tree"));
+        link(s.out.join("secret.html"), s.work.join("site/a.html"));
+        fs::create_dir(s.out.join("in")).unwrap();
+        fs::write(s.out.join("in/index.html"), "secret").unwrap();
+        for path in ["site", "tree/secret.html", "tree/in", "tree"] {
+            for roots in [&roots[..], &roots[1..]] {
+                assert!(reach(roots).read(path, Kind::Page).is_err(), "{path}");
+            }
+        }
+        assert!(roots[1].open().is_err() && roots[2].open().is_err());
+        assert!(Folder::chosen(&s.work.join("nothing")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whether_something_is_outside_is_not_said() {
+        let s = Scratch::new();
+        link(s.out.join("secret.html"), s.work.join("a.html"));
+        link(s.out.join("nothing.html"), s.work.join("b.html"));
+        link(s.out.join("nothing"), s.work.join("c"));
+        let words = s.refusal("a.html", Kind::Page);
+        assert!(words.starts_with("path is outside"));
+        assert_eq!(s.refusal("b.html", Kind::Page), words);
+        assert_eq!(s.refusal("c/x.html", Kind::Page), words);
+    }
+
+    #[test]
+    fn only_the_persons_own_home_has_a_short_name() {
+        let s = Scratch::new();
+        s.put("~name/a.html", "x");
+        s.put("~", "x");
+        assert!(s.read("~name/a.html", Kind::Page).is_ok());
+        assert!(s.refusal("~", Kind::Page).starts_with("path is outside"));
+        let roots = [Folder::chosen(&s.out).unwrap()];
+        let reach = Reach {
+            base: None,
+            home: Some(&s.out),
+            roots: &roots,
+        };
+        assert!(reach.read("~/secret.html", Kind::Page).is_ok());
+    }
+
+    #[test]
+    fn why_a_file_could_not_be_read() {
+        use io::{Error, ErrorKind};
+        let own = Error::new(ErrorKind::PermissionDenied, "escape");
+        assert!(couldnt_read("a", &own).words().contains("outside"));
+        let code = if cfg!(windows) { 5 } else { 13 };
+        let systems = Error::from_raw_os_error(code);
+        assert_eq!(
+            couldnt_read("a", &systems).words(),
+            "Aere couldn't read a: it isn't allowed."
+        );
+        let gone = Error::from(ErrorKind::NotFound);
+        assert!(
+            couldnt_read("a", &gone)
+                .words()
+                .contains("isn't there any more")
+        );
+    }
+
+    #[test]
+    fn text_that_is_not_utf_8_is_refused_with_the_way_out() {
+        let s = Scratch::new();
+        for (name, kind) in [
+            ("a.md", Kind::Doc),
+            ("a.html", Kind::Page),
+            ("a.svg", Kind::Diagram),
+        ] {
+            s.put(name, b"\xFF\xFEa\0");
+            assert!(
+                s.refusal(name, kind)
+                    .ends_with("is UTF-16 text. Save it as UTF-8.")
             );
         }
     }

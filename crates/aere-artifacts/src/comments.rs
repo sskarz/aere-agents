@@ -844,7 +844,8 @@ mod tests {
         ] {
             assert!(is_plain(good), "{good}");
         }
-        let long = format!("a.{}", "x".repeat(40));
+        assert!(is_plain(&format!("a.{}", "x".repeat(31))));
+        let long = format!("a.{}", "x".repeat(32));
         for bad in [
             "",
             "a .b",
@@ -967,5 +968,84 @@ mod tests {
         );
         assert!(!answers(Some(other), after, Some(after), true));
         assert!(!answers(None, after, None, false));
+    }
+
+    #[test]
+    fn a_selection_may_be_longer_than_an_elements_words() {
+        let characters = |found: Value| Anchor::from_page(&found).text.chars().count();
+        let words = "word ".repeat(100);
+        assert_eq!(
+            characters(json!({"text": words})),
+            limits::ANCHOR_CHARACTERS
+        );
+        assert_eq!(
+            characters(json!({"text": words, "quoted": true})),
+            limits::QUOTE_CHARACTERS
+        );
+    }
+
+    #[test]
+    fn what_came_at_the_moment_of_the_send_can_be_its_answer() {
+        let (chat, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut sent = comment(json!({}), "x", 1);
+        sent.state = CommentState::Sent {
+            to: "t3".into(),
+            chat: Some(chat),
+            number: 1,
+            at_ms: 100,
+            is_on_way: false,
+        };
+        let answers = |chat, began_ms, turn_began_ms| {
+            Update {
+                chat: Some(chat),
+                began_ms,
+                turn_began_ms,
+            }
+            .answers(&sent)
+        };
+        assert!(answers(chat, 100, None) && !answers(chat, 99, None));
+        assert!(answers(other, 100, Some(100)) && !answers(other, 100, Some(99)));
+    }
+
+    #[test]
+    fn an_answered_comment_is_gone_from_the_file_after_a_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("home/a.db");
+        let mut store = Artifacts::open(&path).unwrap();
+        let (id, chat, one) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let maker = crate::artifacts::Maker {
+            place: Place::Chats,
+            chat,
+            label: "chat".into(),
+            agent: "x".into(),
+            earlier: vec![],
+        };
+        let page = crate::payload::Payload::from_content("x", Kind::Page).unwrap();
+        store.create(id, "a", "", &page, &maker, 0).unwrap();
+        store
+            .add_comment(one, id, 1, &Anchor::on_screen(0.0, 0.0), "x", 0)
+            .unwrap();
+        store
+            .mark_sent(&[one], "chat", Some(chat), false, 0)
+            .unwrap();
+        store
+            .agent_updated(
+                id,
+                &Update {
+                    chat: Some(chat),
+                    began_ms: 1,
+                    turn_began_ms: None,
+                },
+            )
+            .unwrap();
+        let rows = |store: &Artifacts| {
+            store
+                .db
+                .query_row("SELECT count(*) FROM comments", [], |row| size(row, 0))
+                .unwrap()
+        };
+        assert_eq!(rows(&store), 1, "an Undo may still ask for it");
+        drop(store);
+        assert_eq!(rows(&Artifacts::open(&path).unwrap()), 0);
     }
 }

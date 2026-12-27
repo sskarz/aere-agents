@@ -10,7 +10,7 @@ use crate::limits;
 use crate::payload::{Kind, Payload};
 use crate::problem::Problem;
 use crate::store::{Artifacts, size, uuid};
-use crate::words::{first_characters, folded, line, shown_name};
+use crate::words::{as_on_disk, first_characters, folded, line, shown_name};
 
 const MINUTE: i64 = 60_000;
 
@@ -172,11 +172,12 @@ pub struct ReadText {
     pub text: String,
     /// The characters of the whole file.
     pub total: usize,
+    is_cut: bool,
 }
 
 impl ReadText {
     pub fn is_cut(&self) -> bool {
-        self.total > limits::READ_CHARACTERS
+        self.is_cut
     }
 }
 
@@ -244,6 +245,28 @@ pub(crate) fn file_of(
         .optional()?)
 }
 
+/// The name of a version's file that `name` means: that very one, or else the only one that the disk of a Mac or of Windows takes for the
+/// same (other capitals, an accent written another way). There the agent's page worked.
+pub(crate) fn name_of(
+    db: &Connection,
+    id: Uuid,
+    version: u32,
+    name: &str,
+) -> Result<Option<String>, Problem> {
+    let mut rows =
+        db.prepare_cached("SELECT name FROM files WHERE artifact = ?1 AND version = ?2")?;
+    let names = rows
+        .query_map(params![id.to_string(), version], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    if names.iter().any(|one| one == name) {
+        return Ok(Some(name.to_owned()));
+    }
+    let wanted = as_on_disk(name);
+    let mut same = names.into_iter().filter(|one| as_on_disk(one) == wanted);
+    let found = same.next();
+    Ok(found.filter(|_| same.next().is_none()))
+}
+
 /// All files of a version, to copy it or to change one of them.
 fn payload_of(
     db: &Connection,
@@ -265,9 +288,10 @@ fn payload_of(
 }
 
 fn check_storage(db: &Connection, adding: usize, limit: u64) -> Result<(), Problem> {
-    let used = db
-        .prepare_cached("SELECT coalesce(sum(bytes), 0) FROM versions")?
-        .query_row([], |row| size(row, 0))?;
+    // What the store really takes on the disk: names, comments and pictures too.
+    let pragma = |name: &str| db.query_row(&format!("PRAGMA {name}"), [], |row| size(row, 0));
+    let pages = pragma("page_count")?.saturating_sub(pragma("freelist_count")?);
+    let used = pages.saturating_mul(pragma("page_size")?);
     if (used as u64).saturating_add(adding as u64) > limit {
         return Problem::refused(STORAGE_FULL);
     }
@@ -442,7 +466,11 @@ impl Artifacts {
             ));
         };
         let file = file.unwrap_or(&entry);
-        let Some(data) = file_of(&self.db, artifact.id, number, file)? else {
+        let data = match name_of(&self.db, artifact.id, number, file)? {
+            Some(name) => file_of(&self.db, artifact.id, number, &name)?,
+            None => None,
+        };
+        let Some(data) = data else {
             return Problem::refused(format!(
                 "{handle} v{number} has no file {}.",
                 shown_name(file)
@@ -454,11 +482,12 @@ impl Artifacts {
         let total =
             unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true).count();
         // (A character may be thousands of marks long, so its bytes have a limit of their own.)
-        let mut text = first_characters(&text, limits::READ_CHARACTERS);
-        text = &text[..text.floor_char_boundary(16 * limits::READ_CHARACTERS)];
+        let mut start = first_characters(&text, limits::READ_CHARACTERS);
+        start = &start[..start.floor_char_boundary(16 * limits::READ_CHARACTERS)];
         Ok(ReadText {
-            text: text.to_owned(),
+            text: start.to_owned(),
             total,
+            is_cut: start.len() < text.len(),
         })
     }
 
@@ -614,7 +643,8 @@ impl Artifacts {
             }
             let latest = payload_of(db, artifact, artifact.latest)?
                 .ok_or_else(|| files_missing(artifact))?;
-            let file = file.unwrap_or(latest.entry()).to_owned();
+            let file = file.unwrap_or(latest.entry());
+            let file = name_of(db, id, artifact.latest, file)?.unwrap_or_else(|| file.to_owned());
             let name = format!("{} v{}", artifact.handle(), artifact.latest);
             let Some(text) = latest
                 .files()
@@ -667,15 +697,14 @@ impl Artifacts {
         )
     }
 
-    /// (The person) Another title; no new version.
-    pub fn rename(&mut self, id: Uuid, title: &str, now: i64) -> Result<Artifact, Problem> {
-        let person = Maker::person(&self.kept(&self.db, id)?);
-        let change = Change {
-            title: Some(title),
-            ..Change::default()
-        };
-        self.update(id, &change, &person, now)
-            .map(|saved| saved.artifact().clone())
+    /// (The person) Another title; no new version, and no change that a list of the newest ones shows.
+    pub fn rename(&mut self, id: Uuid, title: &str) -> Result<Artifact, Problem> {
+        let mut artifact = self.kept(&self.db, id)?;
+        artifact.title = title_line(title);
+        self.db
+            .prepare_cached("UPDATE artifacts SET title = ?2 WHERE id = ?1")?
+            .execute([&id.to_string(), &artifact.title])?;
+        Ok(artifact)
     }
 
     /// Keeps `picture` (a small PNG or JPEG) of `version`, unless there is a newer version by now. Whether it was kept.
@@ -724,7 +753,7 @@ impl Artifacts {
                     given.kind().name()
                 ));
             }
-            // (Version by version: a latest one that lost its files is no reason to keep a new one out.)
+            // (A latest one that lost its files is no reason to keep a new one out.)
             if payload_of(&tx, &old, old.latest).ok().flatten().as_ref() == Some(given) {
                 payload = None;
             }
@@ -906,4 +935,109 @@ fn not_kept() -> Problem {
 
 fn files_missing(artifact: &Artifact) -> Problem {
     Problem::Failed(format!("{}'s files are missing.", artifact.handle()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: Uuid = Uuid::from_u128(1);
+    const NEW: Uuid = Uuid::from_u128(2);
+
+    fn maker() -> Maker {
+        Maker {
+            place: Place::Chats,
+            chat: Uuid::from_u128(9),
+            label: "chat".into(),
+            agent: "claude".into(),
+            earlier: vec![],
+        }
+    }
+
+    fn page(bytes: usize) -> Payload {
+        Payload::from_content(&"x".repeat(bytes), Kind::Page).unwrap()
+    }
+
+    fn opened() -> (Artifacts, tempfile::TempDir) {
+        let folder = tempfile::tempdir().unwrap();
+        (
+            Artifacts::open(&folder.path().join("home/a.db")).unwrap(),
+            folder,
+        )
+    }
+
+    #[test]
+    fn a_full_store_takes_nothing_more() {
+        let (mut store, _folder) = opened();
+        store
+            .create(ID, "a", "", &page(100_000), &maker(), 0)
+            .unwrap();
+        let used = |store: &Artifacts| {
+            let count = |of: &str| -> u64 {
+                let sql = format!("PRAGMA {of}");
+                let found = store.db.query_row(&sql, [], |row| size(row, 0));
+                found.unwrap() as u64
+            };
+            (count("page_count") - count("freelist_count")) * 4_096
+        };
+        store.storage_limit = used(&store) + 50_000;
+        let full = |result: Result<(), Problem>| assert_eq!(result, Problem::refused(STORAGE_FULL));
+        let payload = page(50_001);
+        let change = Change {
+            payload: Some(&payload),
+            title: Some("b"),
+            ..Change::default()
+        };
+        full(store.create(NEW, "a", "", &payload, &maker(), 0).map(drop));
+        full(store.update(ID, &change, &maker(), 0).map(drop));
+        full(store.duplicate(ID, 1, NEW, 0).map(drop));
+        let list = store.list(None).unwrap();
+        assert_eq!(
+            (list.len(), list[0].latest, list[0].title.as_str()),
+            (1, 1, "a")
+        );
+        let fits = page(50_000);
+        let change = Change {
+            payload: Some(&fits),
+            ..Change::default()
+        };
+        assert!(store.update(ID, &change, &maker(), 0).is_ok());
+        store.storage_limit = used(&store);
+        full(store.create(NEW, "a", "", &page(1), &maker(), 0).map(drop));
+        store.delete(ID).unwrap();
+        assert!(
+            store.create(NEW, "a", "", &payload, &maker(), 0).is_ok(),
+            "there is room again"
+        );
+    }
+
+    #[test]
+    fn names_take_room_too() {
+        let (mut store, _folder) = opened();
+        let files = (0..150)
+            .map(|n| (format!("{n:0>1000}"), vec![]))
+            .chain([("index.html".to_owned(), vec![])])
+            .collect();
+        let names = Payload::checked(Kind::Page, "index.html".into(), files).unwrap();
+        store.storage_limit = 300_000;
+        store.create(ID, "a", "", &names, &maker(), 0).unwrap();
+        assert_eq!(store.used_bytes(None).unwrap(), 0);
+        assert!(store.create(NEW, "a", "", &names, &maker(), 0).is_err());
+    }
+
+    #[test]
+    fn a_version_that_lost_its_files_keeps_no_new_one_out() {
+        let (mut store, _folder) = opened();
+        store.create(ID, "a", "", &page(1), &maker(), 0).unwrap();
+        store.db.execute("DELETE FROM files", []).unwrap();
+        assert!(store.payload(ID, 1).is_err());
+        let payload = page(1);
+        let change = Change {
+            payload: Some(&payload),
+            ..Change::default()
+        };
+        let saved = store.update(ID, &change, &maker(), 0).unwrap();
+        assert!(matches!(saved, Saved::Version(Artifact { latest: 2, .. })));
+        assert_eq!(store.payload(ID, 2).unwrap(), payload);
+    }
 }

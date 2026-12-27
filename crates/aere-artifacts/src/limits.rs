@@ -6,6 +6,8 @@ pub const VERSION_BYTES: usize = 25 * 1_024 * 1_024;
 pub const FILES_PER_VERSION: usize = 200;
 pub const FILE_BYTES: usize = 20 * 1_024 * 1_024;
 pub const SVG_BYTES: usize = 2 * 1_024 * 1_024;
+/// A document or a diagram's text, which is read whole to be drawn.
+pub const TEXT_BYTES: usize = 2 * 1_024 * 1_024;
 /// The first version always stays; of the others the oldest go first.
 pub const VERSIONS_KEPT: usize = 50;
 /// In a project, or in all chats outside projects together.

@@ -1,8 +1,8 @@
 //! A page that tries each way out, against what its view is given.
 
 use aere_artifacts::{
-    Answer, Artifacts, Change, Kind, LIBRARIES, Maker, Origin, Payload, Place, Reach, Response,
-    Shown,
+    Answer, Artifacts, Change, Folder, Kind, LIBRARIES, Maker, Origin, Payload, Place, Reach,
+    Response, Shown,
 };
 use uuid::Uuid;
 
@@ -11,8 +11,9 @@ const PAGE: Uuid = Uuid::from_u128(1);
 const OTHER: Uuid = Uuid::from_u128(2);
 
 struct Scratch {
-    _folder: tempfile::TempDir,
+    // (Dropped first: Windows deletes no folder with an open file in it.)
     store: Artifacts,
+    _folder: tempfile::TempDir,
 }
 
 fn maker() -> Maker {
@@ -41,12 +42,13 @@ impl Scratch {
             ("img/a b.svg", b"<svg onload=\"a()\"/>"),
             ("img/a.png", b"\x89PNG"),
             ("data", b"?"),
+            ("cafe\u{301}.txt", b"e"),
         ] {
             std::fs::write(site.join(name), data).unwrap();
         }
-        let roots = [site];
+        let roots = [Folder::chosen(&site).unwrap()];
         let read = Reach {
-            base: Some(&roots[0]),
+            base: Some(roots[0].path()),
             home: None,
             roots: &roots,
         }
@@ -108,8 +110,11 @@ fn a_view_gets_its_files_with_the_rules_on_each() {
         let own = shown.origin();
         for (file, mime, body) in [
             ("a.js", "text/javascript; charset=utf-8", "x()"),
-            ("img/a%20b.svg", "image/svg+xml; charset=utf-8", "<svg/>"),
+            ("img/a%20b.svg", "image/svg+xml; charset=utf-8", "<svg  />"),
             ("data", "application/octet-stream", "?"),
+            // As the disk of a Mac or of Windows takes it.
+            ("IMG/A%20b.svg", "image/svg+xml; charset=utf-8", "<svg  />"),
+            ("caf%C3%A9.txt", "text/plain; charset=utf-8", "e"),
             ("wide.html", "text/plain; charset=utf-8", ""),
             (".aere-mermaid.js", "text/javascript; charset=utf-8", ""),
             (".aere-kit.css", "text/css; charset=utf-8", ""),
@@ -118,12 +123,20 @@ fn a_view_gets_its_files_with_the_rules_on_each() {
         ] {
             let response = s.response(&shown, &format!("{own}/{file}"));
             assert_eq!(header(&response, "Content-Type"), mime, "{file}");
-            assert_eq!(header(&response, "Content-Security-Policy"), shown.policy());
+            let policy = header(&response, "Content-Security-Policy");
+            if mime.starts_with("image/svg") {
+                assert!(policy.starts_with("default-src 'none'") && policy.ends_with("; sandbox"));
+            } else {
+                assert_eq!(policy, shown.policy());
+            }
             assert_eq!(header(&response, "X-Content-Type-Options"), "nosniff");
             assert_eq!(header(&response, "X-DNS-Prefetch-Control"), "off");
             assert_eq!(header(&response, "Referrer-Policy"), "no-referrer");
             assert_eq!(header(&response, "Cache-Control"), "no-store");
-            assert!(header(&response, "Permissions-Policy").contains("camera=()"));
+            assert_eq!(
+                header(&response, "Permissions-Policy"),
+                "camera=(), microphone=(), geolocation=(), display-capture=()"
+            );
             assert_eq!(
                 header(&response, "Content-Length"),
                 response.body.len().to_string()

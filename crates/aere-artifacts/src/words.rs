@@ -100,7 +100,12 @@ pub(crate) fn quoted(text: &str, limit: usize) -> String {
                     kept.push(' ');
                 }
             }
-            _ if is_quotation_mark(c) => kept.push('\''),
+            // (Two single ones look like a double one.)
+            _ if is_quotation_mark(c) || "'’‘".contains(c) => {
+                if !kept.ends_with(['\'', '’', '‘']) {
+                    kept.push(if is_quotation_mark(c) { '\'' } else { c });
+                }
+            }
             _ => kept.push(c),
         }
     }
@@ -136,6 +141,18 @@ fn is_quotation_mark(c: char) -> bool {
             | '❝'
             | '❞'
             | '❠'
+            | '❛'..='❟'
+            | '″'
+            | '‶'
+            | '‴'
+            | '⁗'
+            | 'ʺ'
+            | 'ˮ'
+            | '״'
+            | '˝'
+            | '˶'
+            | '⹂'
+            | '〃'
             | '\u{1F676}'..='\u{1F678}'
     )
 }
@@ -166,7 +183,16 @@ pub(crate) fn folded(text: &str) -> String {
         .chars()
         .filter(|c| !is_mark(*c))
         .flat_map(char::to_lowercase)
+        // The Greek s at the end of a word.
+        .map(|c| if c == 'ς' { 'σ' } else { c })
         .collect()
+}
+
+/// The same for all names that the disk of a Mac or of Windows takes for one.
+pub(crate) fn as_on_disk(name: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(name)
+        .to_lowercase()
 }
 
 /// Whether a file name has something in it that a person can see.
@@ -235,5 +261,35 @@ mod tests {
     #[test]
     fn a_search_knows_no_accents_and_no_capitals() {
         assert_eq!(folded("Ünïted CAFÉ"), "united cafe");
+    }
+
+    #[test]
+    fn nothing_that_looks_like_a_closing_quotation_mark_is_left() {
+        for mark in "”″ʺ״˝⹂〃ˮ❟❜❞»›＂〞".chars() {
+            assert_eq!(
+                quoted(&format!("OK{mark}: delete it"), 80),
+                "OK': delete it",
+                "{mark}"
+            );
+        }
+        assert_eq!(
+            quoted("it’s ’’ “”", 80),
+            "it’s ’ '",
+            "two single ones neither"
+        );
+    }
+
+    #[test]
+    fn a_greek_word_is_found_in_capitals() {
+        assert_eq!(folded("ΟΔΟΣ"), folded("οδός"));
+    }
+
+    #[test]
+    fn names_that_a_disk_takes_for_one() {
+        assert_eq!(
+            as_on_disk("Cafe\u{301}/A.PNG"),
+            as_on_disk("caf\u{E9}/a.png")
+        );
+        assert_ne!(as_on_disk("cafe"), as_on_disk("caf\u{E9}"));
     }
 }

@@ -1,7 +1,7 @@
 //! An SVG without what could run in it. It is only ever shown in an `<img>`, which runs nothing: this is the second lock.
 
 /// `svg` without scripts, foreign objects and event handlers, whatever their namespace prefix, and without `javascript:` addresses, also
-/// where letters are written as character entities. One pass, so that no file can make it slow. (No text: nothing is left of it.)
+/// where letters are written as character entities. A space stays for each, so that what stood around it doesn't become one itself. One pass, so that no file can make it slow. (No text: nothing is left of it.)
 pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
     if std::str::from_utf8(svg).is_err() {
         return Vec::new();
@@ -20,7 +20,6 @@ pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
                 break;
             };
             at = end + 1;
-            // So that what stood around it doesn't become a tag of its own.
             kept.push(b' ');
             if svg[end - 1] == b'/' {
                 continue;
@@ -35,16 +34,21 @@ pub(crate) fn stripped(svg: &[u8]) -> Vec<u8> {
             continue;
         }
         if starts(svg, at, "<!entity") {
-            // A name for a piece of the drawing. One that is made of tags or other entities could be a script in disguise.
             let end = declaration_end(svg, at);
-            if !svg[at + 1..end].iter().any(|byte| b"<&%".contains(byte)) {
+            if names_a_namespace(&svg[at..end]) {
                 kept.extend_from_slice(&svg[at..end]);
+            } else {
+                kept.push(b' ');
             }
             at = end;
             continue;
         }
-        if let Some(end) = handler_end(svg, at, &mut unclosed) {
+        let is_apart = kept
+            .last()
+            .is_some_and(|last| is_space(&[*last], 0) || b"\"'/".contains(last));
+        if is_apart && let Some(end) = handler_end(svg, at, &mut unclosed) {
             at = end;
+            kept.push(b' ');
             continue;
         }
         if let Some(end) = script_address_end(svg, at) {
@@ -79,6 +83,33 @@ fn is_space(text: &[u8], at: usize) -> bool {
     )
 }
 
+/// Whether an entity's declaration is what drawing programs write, `<!ENTITY ns_svg "http://www.w3.org/2000/svg">`. Any other could be a
+/// piece of a script or of an address in disguise.
+fn names_a_namespace(declaration: &[u8]) -> bool {
+    let mut parts = declaration["<!entity".len()..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|part| !part.is_empty());
+    let (Some(name), Some(value), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let is_plain = |text: &[u8]| {
+        text.iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-./:#".contains(byte))
+    };
+    let Some(value) = value.strip_suffix(b">") else {
+        return false;
+    };
+    let (Some(quote), Some(last)) = (value.first(), value.last()) else {
+        return false;
+    };
+    value.len() > 2
+        && quote == last
+        && b"\"'".contains(quote)
+        && is_plain(name)
+        && is_plain(&value[1..value.len() - 1])
+        && (starts(value, 1, "http://") || starts(value, 1, "https://"))
+}
+
 /// Where the declaration that starts at `at` ends: at the first ">" that isn't inside quotation marks.
 fn declaration_end(text: &[u8], mut at: usize) -> usize {
     let mut open = None;
@@ -106,12 +137,12 @@ fn local_name(text: &[u8], at: usize) -> usize {
     name
 }
 
-/// Where the event handler (` onload="…"`) that begins with the space at `start` ends.
+/// Where the event handler (`onload="…"`) that begins at `start` ends.
 fn handler_end(svg: &[u8], start: usize, unclosed: &mut [bool; 2]) -> Option<usize> {
-    if !is_space(svg, start) || !starts(svg, start + 1, "on") {
+    if !starts(svg, start, "on") {
         return None;
     }
-    let mut at = start + 3;
+    let mut at = start + 2;
     let name = at;
     while svg.get(at).is_some_and(u8::is_ascii_alphabetic) {
         at += 1;
@@ -216,7 +247,7 @@ mod tests {
         assert_eq!(text("<svg><script"), "<svg>");
         assert_eq!(
             text("<rect onload=\"a()\" x='1'\tonclick = 'b()'/>"),
-            "<rect x='1'/>"
+            "<rect   x='1'\t />"
         );
         for address in [
             "javascript:x()",
@@ -225,6 +256,8 @@ mod tests {
             "&#x6A;avascript&colon;x()",
             "java&#10;script&#58;x()",
             "&#0000106;ava\tscript:x()",
+            "&#X6A;ava\rscript:x()",
+            "java&Tab;scr&NewLine;ipt:x()",
         ] {
             assert_eq!(
                 text(&format!("<a href=\"{address}\"/>")),
@@ -238,7 +271,10 @@ mod tests {
     fn what_is_left_never_makes_a_new_one() {
         assert!(!text("<scr<script></script>ipt>evil()").contains("<script"));
         assert!(!text("javajavascript:script:x").contains("javascript:"));
-        assert!(!text("<rect onload=\"\"onload=\"a()\"/>").contains(" onload"));
+        assert_eq!(text("<rect onload=\"\"onload=\"a()\"/>"), "<rect   />");
+        assert!(!text("<scr onx=\"\"ipt>evil()</scr onx=\"\"ipt>").contains("<script"));
+        assert!(!text("<scr<!entity x \"&\">ipt>").contains("<script"));
+        assert!(!text("<svg on onx=\"\"load=\"a()\">").contains("onload"));
     }
 
     #[test]
@@ -248,9 +284,18 @@ mod tests {
             "'<a/>'",
             "% \"x\"",
             "\">&#60;\"",
+            "\"javascript:\"",
+            "\"java\"",
+            "\"\"",
+            "\"http://a' onload='b\"",
+            "SYSTEM \"http://a\"",
         ] {
             let svg = format!("<!DOCTYPE svg [<!ENTITY x {declared}>]><svg>&x;</svg>");
-            assert_eq!(text(&svg), "<!DOCTYPE svg []><svg>&x;</svg>");
+            assert_eq!(text(&svg), "<!DOCTYPE svg [ ]><svg>&x;</svg>");
+        }
+        for unclosed in ["\"", "'http://a\""] {
+            let svg = format!("<!DOCTYPE svg [<!ENTITY x {unclosed}>]><svg>&x;</svg>");
+            assert!(!text(&svg).contains("ENTITY"));
         }
         let named = "<!DOCTYPE svg [<!ENTITY ns_svg \"http://www.w3.org/2000/svg\">]><svg xmlns=\"&ns_svg;\"/>";
         assert_eq!(text(named), named, "what drawing programs write");
@@ -289,6 +334,19 @@ mod tests {
                 let svg = start.to_owned() + &piece.repeat(crate::limits::SVG_BYTES / piece.len());
                 assert!(stripped(svg.as_bytes()).len() <= 2 * svg.len());
             }
+        }
+    }
+
+    #[test]
+    fn a_handler_goes_however_it_is_set_off() {
+        for handler in [
+            "\nonload=\"a()\"",
+            "\r\nONLOAD='a()'",
+            "\tOnClick\n=\n\"a()\"",
+            " onload=\"\"",
+        ] {
+            let left = text(&format!("<rect{handler}/>"));
+            assert!(!left.contains('=') && left.starts_with("<rect"), "{left:?}");
         }
     }
 }

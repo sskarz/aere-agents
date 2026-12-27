@@ -62,13 +62,15 @@ pub(crate) fn encoded(path: &str) -> String {
 /// Aere's view of an artifact whose own file `entry` holds `data`. A page's is the page itself.
 pub fn view_html(kind: Kind, entry: &str, data: &[u8]) -> String {
     let text = String::from_utf8_lossy(data);
+    // (The mark that Windows' programs put before UTF-8 is no part of it.)
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
     match kind {
-        Kind::Page => text.into_owned(),
+        Kind::Page => text.to_owned(),
         Kind::Doc => document(
-            &format!("<main class=\"doc\">\n{}</main>", doc_html(&text)),
+            &format!("<main class=\"doc\">\n{}</main>", doc_html(text)),
             "doc",
         ),
-        Kind::Diagram if extension(entry) != "svg" => document(&mermaid_html(&text), "diagram"),
+        Kind::Diagram if extension(entry) != "svg" => document(&mermaid_html(text), "diagram"),
         Kind::Diagram | Kind::Image => document(
             &format!(
                 "<img class=\"picture\" alt=\"\" src=\"{}\">",
@@ -368,7 +370,7 @@ impl Writer {
             let end = from
                 .find(|c: char| c.is_whitespace() || "<>\"'`".contains(c))
                 .unwrap_or(from.len());
-            let address = from[..end].trim_end_matches(|c| ".,;:!?)]*_".contains(c));
+            let address = without_its_sentence(&from[..end]);
             if opens_outside(address) {
                 let address = escape(address);
                 self.out
@@ -381,6 +383,29 @@ impl Writer {
         }
         push_escaped(&mut self.out, text);
     }
+}
+
+/// An address without the marks of the sentence around it. A ")" that closes one in the address is its own: ".../Rust_(language)".
+fn without_its_sentence(address: &str) -> &str {
+    let mut open = 0_i64;
+    let mut whole = 0;
+    for (at, c) in address.char_indices() {
+        let is_its_own = match c {
+            '(' => {
+                open += 1;
+                false
+            }
+            ')' => {
+                open -= 1;
+                open >= 0
+            }
+            c => !".,;:!?]*_".contains(c),
+        };
+        if is_its_own {
+            whole = at + c.len_utf8();
+        }
+    }
+    &address[..whole]
 }
 
 fn address_start(text: &str) -> Option<usize> {
@@ -452,8 +477,16 @@ fn with_nested_fences(markdown: &str) -> String {
     let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
     let mut out = String::with_capacity(markdown.len() + 16);
     let mut at = 0;
+    let mut in_list = false;
     while at < lines.len() {
-        let Some(mut fence) = Fence::opening(lines[at]) else {
+        let line = lines[at];
+        let start = fence_start(line, in_list);
+        if !line.trim().is_empty() && (has_list_mark(line) || !line.starts_with([' ', '\t'])) {
+            in_list = has_list_mark(line);
+        }
+        let Some((start, mut fence)) =
+            start.and_then(|start| Some((start, Fence::opening(&line[start..])?)))
+        else {
             out.push_str(lines[at]);
             at += 1;
             continue;
@@ -467,7 +500,11 @@ fn with_nested_fences(markdown: &str) -> String {
                     .repeat(fence.longest_inner.max(fence.first()) + 1 - fence.first());
                 for (index, line) in lines[at..=end].iter().enumerate() {
                     if index == 0 || index == end - at {
-                        let start = line.len() - line.trim_start().len();
+                        let start = if index == 0 {
+                            start
+                        } else {
+                            line.len() - line.trim_start().len()
+                        };
                         out.push_str(&line[..start]);
                         out.push_str(&more);
                         out.push_str(&line[start..]);
@@ -488,6 +525,38 @@ fn with_nested_fences(markdown: &str) -> String {
         }
     }
     out
+}
+
+/// Where a line's own words begin: after what makes it an item of a list ("- ", "2. "), also of one in another.
+fn after_list_marks(line: &str) -> usize {
+    let mut at = 0;
+    loop {
+        let rest = line[at..].trim_start_matches([' ', '\t']);
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let mark = match rest.as_bytes().get(digits) {
+            Some(b'-' | b'*' | b'+') if digits == 0 => 1,
+            Some(b'.' | b')') if (1..=9).contains(&digits) => digits + 1,
+            _ => return at,
+        };
+        if !rest[mark..].starts_with([' ', '\t']) {
+            return at;
+        }
+        at = line.len() - rest.len() + mark;
+    }
+}
+
+fn has_list_mark(line: &str) -> bool {
+    after_list_marks(line) > 0
+}
+
+/// Where a code block's fence could begin in a line. None: it is so far in that the line itself is code.
+fn fence_start(line: &str, in_list: bool) -> Option<usize> {
+    let from = after_list_marks(line);
+    let rest = &line[from..];
+    let start = rest.trim_start_matches([' ', '\t']);
+    let gap = &rest[..rest.len() - start.len()];
+    let is_code = !in_list && from == 0 && (gap.contains('\t') || gap.len() > 3);
+    (!is_code).then(|| line.len() - start.len())
 }
 
 /// An open code block's fences.
@@ -525,7 +594,9 @@ impl Fence {
 
     /// Reads the block's next line. Whether it closes the block.
     fn closes(&mut self, line: &str) -> bool {
-        let line = line.trim();
+        // An item of a list may begin with a block, never with a block's end.
+        let marks = after_list_marks(line);
+        let line = line[marks..].trim();
         let info = line.trim_start_matches(self.mark);
         let run = line.len() - info.len();
         let Some((least, nests)) = self
@@ -537,13 +608,16 @@ impl Fence {
             return false;
         };
         debug_assert!(least >= 3);
-        if info.is_empty() {
+        if info.is_empty() && marks == 0 {
             if self.levels.len() == 1 {
                 return true;
             }
             self.longest_inner = self.longest_inner.max(run);
             self.levels.pop();
-        } else if nests && info.starts_with(char::is_alphabetic) && !info.contains(self.mark) {
+        } else if nests
+            && (info.is_empty() || info.starts_with(char::is_alphabetic))
+            && !info.contains(self.mark)
+        {
             // "```json" opens a block in this one; "```npm i``` first" and "``` ends it" are words.
             self.longest_inner = self.longest_inner.max(run);
             self.levels.push((run, Self::nests(info)));
@@ -795,6 +869,11 @@ mod tests {
             "```\na\n```\n```\nb\n```",
             "```npm i``` first\n```\na\n```",
             "a\r\n```\r\nb\r\n```\r\n",
+            // A block in a list, and lines that are code because of the room before them.
+            "- ```js\n  a\n  ```\n\ntext\n\n```js\nb\n```\n\ntext\n\n```\nc\n```\n\n# After\n",
+            "1. 2) ```\n  a\n  ```\n\n```\nc\n```\n\n```js\nd\n```\n",
+            "    ```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
+            "\t```\n\n```js\na\n```\n\n```\nb\n```\n\n# After\n",
         ] {
             assert_eq!(with_nested_fences(as_it_is), as_it_is);
         }
@@ -895,5 +974,50 @@ mod tests {
         let html = doc_html(&"&&&&&&&& &&&&&&&&\n\n".repeat(600_000));
         assert!(html.len() < HTML_BYTES + 1_000);
         assert!(html.trim_end().ends_with("too long to show.</p>"));
+    }
+
+    #[test]
+    fn a_text_with_code_blocks_in_a_list() {
+        let html = doc_html("- ```md\n  a\n  ```sh\n  ls\n  ```\n  b\n  ```\n\nafter");
+        assert!(
+            html.contains("<code>a\n```sh\nls\n```\nb\n</code>")
+                && html.ends_with("<p>after</p>\n"),
+            "{html}"
+        );
+        let html = doc_html("```md\n- ```sh\n  ls\n  ```\nb\n```\nafter");
+        assert!(
+            html.contains("ls\n  ```\nb\n</code>") && html.ends_with("<p>after</p>\n"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_mark_before_a_text_is_no_part_of_it() {
+        let html = view_html(Kind::Doc, "doc.md", "\u{FEFF}# Title".as_bytes());
+        assert!(html.contains(">Title</h1>"));
+        assert!(
+            !view_html(Kind::Diagram, "diagram.mmd", "\u{FEFF}graph TD".as_bytes())
+                .contains('\u{FEFF}')
+        );
+    }
+
+    #[test]
+    fn a_bracket_that_the_address_opened_is_its_own() {
+        for (text, address) in [
+            (
+                "https://x.test/Rust_(language)",
+                "https://x.test/Rust_(language)",
+            ),
+            ("(https://x.test/a)", "https://x.test/a"),
+            ("(https://x.test/a_(b)).", "https://x.test/a_(b)"),
+            ("https://x.test/a_(b),", "https://x.test/a_(b)"),
+            ("https://x.test/a)))", "https://x.test/a"),
+        ] {
+            assert!(
+                inline(text).contains(&format!("<a href=\"{address}\">{address}</a>")),
+                "{text}: {}",
+                inline(text)
+            );
+        }
     }
 }

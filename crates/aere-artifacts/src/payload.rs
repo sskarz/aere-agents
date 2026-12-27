@@ -110,6 +110,24 @@ impl Payload {
                 return Problem::refused(over_file_limit(name));
             }
         }
+        if matches!(kind, Kind::Doc | Kind::Diagram)
+            && files
+                .get(&entry)
+                .is_some_and(|data| data.len() > limits::TEXT_BYTES)
+        {
+            return Problem::refused(format!(
+                "{} is over 2 MB, the limit for a {}'s text.",
+                shown_name(&entry),
+                kind.name()
+            ));
+        }
+        // (PowerShell writes it with ">". A page in it would be shown as its text.)
+        if kind != Kind::Image && files.get(&entry).is_some_and(|data| is_wide(data)) {
+            return Problem::refused(format!(
+                "{} is UTF-16 text. Save it as UTF-8.",
+                shown_name(&entry)
+            ));
+        }
         let payload = Self { kind, entry, files };
         if payload.bytes() > limits::VERSION_BYTES {
             return Problem::refused("Over 25 MB, the limit for one version.");
@@ -188,6 +206,14 @@ fn looks_like_svg(text: &str) -> bool {
         .collect::<String>()
         .to_ascii_lowercase();
     head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
+}
+
+/// Begins with the mark of UTF-16 or UTF-32.
+pub(crate) fn is_wide(data: &[u8]) -> bool {
+    matches!(
+        data,
+        [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..] | [0, 0, 0xFE, 0xFF, ..]
+    )
 }
 
 /// What a picture is by its first bytes, whatever its name says: "png", "jpg", "gif" or "webp".
@@ -348,5 +374,40 @@ mod tests {
     fn its_debug_words_hold_nothing_of_it() {
         let payload = Payload::from_content("a secret", Kind::Doc).unwrap();
         assert_eq!(format!("{payload:?}"), "Payload(doc, 1 files, 8 bytes)");
+    }
+
+    #[test]
+    fn a_file_that_is_changed_is_held_to_the_limits_too() {
+        let files = BTreeMap::from([
+            ("index.html".to_owned(), vec![]),
+            ("a.svg".to_owned(), vec![]),
+            ("b".to_owned(), vec![0; limits::FILE_BYTES]),
+        ]);
+        let page = Payload::checked(Kind::Page, "index.html".into(), files).unwrap();
+        let drawing = |bytes: usize| page.clone().with("a.svg", vec![b'x'; bytes]);
+        assert!(drawing(limits::SVG_BYTES).is_ok());
+        assert!(refusal(drawing(limits::SVG_BYTES + 1)).contains("a.svg is over the limit"));
+        let left = limits::VERSION_BYTES - limits::FILE_BYTES;
+        assert!(page.clone().with("index.html", vec![b'x'; left]).is_ok());
+        assert!(refusal(page.with("index.html", vec![b'x'; left + 1])).contains("Over 25 MB"));
+    }
+
+    #[test]
+    fn what_aere_draws_has_a_smaller_limit() {
+        let text = |kind, bytes| Payload::single(kind, "a", vec![b'x'; bytes]);
+        for kind in [Kind::Doc, Kind::Diagram] {
+            assert!(text(kind, limits::TEXT_BYTES).is_ok());
+            assert!(refusal(text(kind, limits::TEXT_BYTES + 1)).contains("is over 2 MB"));
+        }
+        assert!(text(Kind::Page, limits::TEXT_BYTES + 1).is_ok());
+    }
+
+    #[test]
+    fn the_longest_names_and_heads() {
+        assert!(is_safe_name(&"a".repeat(limits::NAME_BYTES)));
+        assert!(!is_safe_name(&"a".repeat(limits::NAME_BYTES + 1)));
+        let head = |gap: usize| format!("<?xml{}<svg/>", " ".repeat(gap));
+        assert!(looks_like_svg(&head(500)));
+        assert!(!looks_like_svg(&head(600)));
     }
 }
