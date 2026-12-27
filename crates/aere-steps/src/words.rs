@@ -80,6 +80,17 @@ impl Words {
         Self { link, ..self }
     }
 
+    /// (Cut before it, so that it always stands there.)
+    pub(crate) fn and_deleting(self, what: &str) -> Self {
+        let rest = one_line(&self.rest, 100);
+        Self {
+            rest: format!("{rest} and deleting {what}")
+                .trim_start()
+                .to_owned(),
+            ..self
+        }
+    }
+
     fn vague(self) -> Self {
         Self {
             is_vague: true,
@@ -102,12 +113,21 @@ pub fn words(step: Step) -> Words {
         .cloned();
     match step.kind {
         Kind::Command => {
-            if let Some(own) = input(&["description"]) {
-                return described(&own, Group::Command);
-            }
             let whole = (["command", "cmd", "CommandLine", "command_line"].iter())
                 .find_map(|key| step.input.get(*key)?.as_str());
-            match whole.or(named.as_deref()) {
+            let command = whole.or(named.as_deref());
+            if let Some(own) = input(&["description"]) {
+                let words = described(&own, Group::Command);
+                let own = own.to_lowercase();
+                let is_said = ["delet", "remov", "clean", "trash"]
+                    .iter()
+                    .any(|word| own.contains(word));
+                return match command.and_then(shell::deletion).filter(|_| !is_said) {
+                    Some(what) => words.and_deleting(&what),
+                    None => words,
+                };
+            }
+            match command {
                 Some(command) => shell::words(command),
                 None => say("Running", "a command", Group::Command).vague(),
             }

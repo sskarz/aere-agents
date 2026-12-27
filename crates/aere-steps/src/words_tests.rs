@@ -337,6 +337,33 @@ fn a_command_is_said_in_plain_words() {
         ("head -n 5 a.txt", "Reading a.txt"),
         ("rg --files", "Listing files"),
         ("rm a b", "Deleting files"),
+        // One that deletes is said wherever it stands.
+        ("ls; rm -rf /a/build", "Listing files and deleting build"),
+        (
+            "rg x && sudo rm a b",
+            "Searching for “x” and deleting files",
+        ),
+        ("rm a; ls; rm b", "Deleting files"),
+        ("rm a && ls", "Deleting a"),
+        (
+            "bash -lc 'ls | xargs rm'",
+            "Listing files and deleting files",
+        ),
+        ("find . -name '*.o' -delete", "Deleting files"),
+        (
+            "git status; git clean -fd",
+            "Checking the changes and deleting files",
+        ),
+        (
+            "for f in *; do rm $f; done",
+            "Running a command and deleting files",
+        ),
+        ("ls; (rm a)", "Listing files and deleting a"),
+        ("echo $(rm a)", "Printing a message and deleting a"),
+        ("cat rm; grep rm a", "Reading rm"),
+        ("find . -name rm", "Finding files"),
+        ("find . -exec rm {} +", "Deleting files"),
+        ("git commit -m clean", "Saving a commit"),
         ("sed -i s/a/b/ a.rs", "Editing a.rs"),
         ("npm install x", "Installing packages"),
         ("npm run test:unit", "Running the tests"),
@@ -372,6 +399,18 @@ fn an_agents_own_sentence_goes_on() {
     ] {
         let input = json!({ "description": own, "command": "x" });
         assert_eq!(said(Kind::Command, "Bash", "x", input), expected);
+    }
+    // What it doesn't say itself.
+    let long = "Look at files ".repeat(30);
+    for (own, expected) in [
+        ("List files", "Listing files and deleting build"),
+        ("Tidy", "Tidy and deleting build"),
+        ("Remove the old build", "Removing the old build"),
+        (&long, "and deleting build"),
+    ] {
+        let input = json!({ "description": own, "command": "ls; rm -rf build" });
+        let said = said(Kind::Command, "Bash", "x", input);
+        assert!(said.ends_with(expected), "{said}");
     }
 }
 

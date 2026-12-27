@@ -1,6 +1,6 @@
 //! A shell line in plain words: what its main command does ("Listing files", from `cd src && ls -la`), never the line itself.
 
-use crate::words::{Group, Words, beginning, last_part, page, quoted, say};
+use crate::words::{Group, Words, beginning, last_part, one_line, page, quoted, say};
 
 /// One command of a line, without the quotes.
 #[derive(Debug, Default)]
@@ -10,7 +10,64 @@ struct Command {
     writes: Option<String>,
 }
 
+/// What its first command does. One that deletes is said wherever it stands: "Listing files and deleting build".
 pub(crate) fn words(line: &str) -> Words {
+    let commands = programs(line);
+    let Some((program, args, writes)) = commands.first() else {
+        return say("Running", "a command", Group::Command);
+    };
+    let first = command_words(program, args, writes.as_deref());
+    match deleted(&commands) {
+        Some(what) if deletes(program, args) => say("Deleting", what, Group::Command),
+        Some(what) => first.and_deleting(&what),
+        None => first,
+    }
+}
+
+/// What a line deletes, if it does.
+pub(crate) fn deletion(line: &str) -> Option<String> {
+    deleted(&programs(line))
+}
+
+type Program = (String, Vec<String>, Option<String>);
+
+fn deleted(commands: &[Program]) -> Option<String> {
+    let mut all = commands
+        .iter()
+        .filter(|(program, args, _)| deletes(program, args));
+    let (program, args, _) = all.next()?;
+    let mut names = args.iter().filter(|arg| !arg.starts_with('-'));
+    match (names.next(), names.next(), all.next()) {
+        // (A name that the shell fills in says nothing.)
+        (Some(name), None, None)
+            if DELETE.contains(&program.as_str()) && !name.contains(['$', '*']) =>
+        {
+            Some(one_line(&last_part(name), 40))
+        }
+        _ => Some("files".to_owned()),
+    }
+}
+
+const DELETE: [&str; 5] = ["rm", "rmdir", "trash", "unlink", "shred"];
+
+fn deletes(program: &str, args: &[String]) -> bool {
+    let has = |word: &str| args.iter().any(|arg| arg == word);
+    match program {
+        "xargs" => DELETE.iter().any(|word| has(word)),
+        // (Not a name it looks for, or a commit's words.)
+        "find" | "fd" => {
+            let runs = ["-exec", "-execdir", "-ok", "-x", "-X"];
+            has("-delete")
+                || (args.windows(2))
+                    .any(|two| runs.contains(&two[0].as_str()) && DELETE.contains(&two[1].as_str()))
+        }
+        "git" => (args.windows(2)).any(|two| two[0] == "clean" && two[1].starts_with('-')),
+        _ => DELETE.contains(&program),
+    }
+}
+
+/// The programs a line runs, each with its words and the file it writes, without what only prepares them (`cd …`, `env`).
+fn programs(line: &str) -> Vec<Program> {
     let mut commands = split(beginning(line.trim()));
     // What a shell was given to run: `/bin/zsh -lc 'ls -la'`.
     if let [only] = commands.as_slice()
@@ -21,25 +78,21 @@ pub(crate) fn words(line: &str) -> Words {
     {
         commands = split(inner);
     }
-    for command in &commands {
-        let mut words = command.words.as_slice();
-        while let Some((first, rest)) = words.split_first() {
-            let is_before = ["env", "sudo", "time", "nohup"].contains(&first.as_str())
-                || first.contains('=') && !first.starts_with('-');
-            if !is_before {
-                break;
-            }
-            words = rest;
-        }
-        let Some((first, args)) = words.split_first() else {
-            continue;
-        };
-        let program = last_part(first);
-        if !["cd", "export", "source", "set"].contains(&program.as_str()) {
-            return command_words(&program, args, command.writes.as_deref());
-        }
-    }
-    say("Running", "a command", Group::Command)
+    let is_before = |word: &String| {
+        [
+            "env", "sudo", "time", "nohup", "do", "then", "else", "{", "!",
+        ]
+        .contains(&word.as_str())
+            || word.contains('=') && !word.starts_with('-')
+    };
+    (commands.into_iter())
+        .filter_map(|command| {
+            let mut words = command.words.into_iter().skip_while(is_before);
+            let program = last_part(&words.next()?);
+            Some((program, words.collect(), command.writes))
+        })
+        .filter(|(program, ..)| !["cd", "export", "source", "set"].contains(&program.as_str()))
+        .collect()
 }
 
 /// The commands of a line. One that was cut may end inside a quote. What follows a line with "<<" is text, not commands.
@@ -55,7 +108,7 @@ fn split(line: &str) -> Vec<Command> {
         let c = letters.next();
         let is_arrow = quote.is_none()
             && (matches!(c, Some('<' | '>')) || c == Some('&') && letters.peek() == Some(&'>'));
-        let is_end = quote.is_none() && c.is_some_and(|c| c.is_whitespace() || ";&|".contains(c));
+        let is_end = quote.is_none() && c.is_some_and(|c| c.is_whitespace() || ";&|()".contains(c));
         let (Some(c), false) = (c, is_arrow || is_end) else {
             let command = commands.last_mut().expect("there is always one");
             // (The 2 of "2>" belongs to the arrow.)
@@ -81,7 +134,7 @@ fn split(line: &str) -> Vec<Command> {
                 }
                 has_text |= arrow.starts_with("<<") && !arrow.starts_with("<<<");
                 goes = Some(is_output && arrow.contains('>') && !arrow.ends_with('&'));
-            } else if ";&|\n".contains(c) {
+            } else if ";&|()\n".contains(c) {
                 if c == '\n' && has_text {
                     break;
                 }
@@ -153,8 +206,6 @@ fn command_words(program: &str, args: &[String], writes: Option<&str>) -> Words 
         "grep" | "rg" | "ag" | "ack" | "egrep" | "fgrep" => say("Searching", "files"),
         "find" | "fd" | "mdfind" | "locate" => say("Finding", "files"),
         "mkdir" => say("Making", "a folder"),
-        "rm" | "rmdir" | "trash" if plain.len() == 1 => say("Deleting", &named("files")),
-        "rm" | "rmdir" | "trash" => say("Deleting", "files"),
         "cp" | "rsync" | "ditto" => say("Copying", "files"),
         "mv" => say("Moving", "files"),
         "touch" => say("Creating", &named("a file")),
