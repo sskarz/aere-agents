@@ -12226,6 +12226,7 @@ dependencies = [
  "tracing-core",
  "typenum",
  "ureq",
+ "usvg 0.46.0",
  "uuid",
  "winnow 0.7.15",
  "writeable",
