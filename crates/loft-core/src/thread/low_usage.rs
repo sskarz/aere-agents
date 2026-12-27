@@ -327,6 +327,12 @@ impl ThreadActor {
     /// mistake or a stop. Else it waits for the next message.
     fn go_on_if_cut_off(&mut self) -> CoreResult<Response> {
         self.look.choosing = None;
+        if let Some(left) = &mut self.thread.left
+            && left.picked_at_ms != 0
+        {
+            left.picked_at_ms = 0;
+            self.save_quietly()?;
+        }
         if !self.carries_on && self.in_the_way().is_none() && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
         }

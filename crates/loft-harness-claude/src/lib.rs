@@ -460,12 +460,7 @@ fn probe_models(
     env: &std::collections::HashMap<String, String>,
 ) -> Result<Vec<loft_protocol::ModelInfo>> {
     // An empty folder of the user's own, not the shared `/tmp` (on Linux).
-    let v = probe_initialize(
-        binary,
-        env,
-        &loft_config::private_temp_dir("agentloft-ask")?,
-        &[],
-    )?;
+    let v = probe_initialize(binary, env, &loft_config::ask_dir()?, &[])?;
     let models = translate::models(&v);
     anyhow::ensure!(!models.is_empty(), "no models in the initialize response");
     Ok(models)
@@ -483,7 +478,7 @@ fn probe_modes(
     const MAX_HELP: u64 = 1 << 20;
     let mut cmd = std::process::Command::new(binary);
     cmd.arg("--help")
-        .current_dir(loft_config::private_temp_dir("agentloft-ask")?)
+        .current_dir(loft_config::ask_dir()?)
         .env_clear()
         .envs(
             env.iter()
@@ -589,7 +584,7 @@ fn probe_plan_limits(
     env: &std::collections::HashMap<String, String>,
 ) -> Result<serde_json::Value> {
     use std::io::Write as _;
-    let cwd = loft_config::private_temp_dir("agentloft-ask")?;
+    let cwd = loft_config::ask_dir()?;
     let mut child = spawn_probe(binary, env, &cwd, &["--disable-slash-commands"])?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;

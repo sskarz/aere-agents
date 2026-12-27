@@ -1207,6 +1207,24 @@ struct There {
     config: loft_config::Config,
 }
 
+/// Whether a thread that changed from one status to another has come to an
+/// end the person hears of. With each is whether a limit had stopped it.
+fn has_finished(
+    before: Option<(loft_protocol::ThreadStatus, bool)>,
+    after: (loft_protocol::ThreadStatus, bool),
+) -> bool {
+    use loft_protocol::ThreadStatus::*;
+    // One that a limit stopped goes on by itself, or fails a little later.
+    // Another that was at rest and says now that it failed did so long ago,
+    // and was opened again.
+    match (before, after) {
+        (Some((Running | WaitingApproval, _)), (Idle, limited)) => !limited,
+        (Some((Running | WaitingApproval, _)), (Error, _)) => true,
+        (Some((Idle, had_limit)), (Error, limited)) => had_limit || limited,
+        _ => false,
+    }
+}
+
 impl AppStore {
     pub fn new(
         runtime: crate::host::Runtime,
@@ -2115,7 +2133,7 @@ impl AppStore {
                             .threads
                             .iter()
                             .find(|t| t.id == thread.id)
-                            .map(|t| t.status),
+                            .map(|t| (t.status, t.limit.is_some())),
                         _ => None,
                     };
                     let had_session = match &event.event {
@@ -2154,7 +2172,8 @@ impl AppStore {
                             // models this agent offers (ACP).
                             let session_started =
                                 !had_session && thread.native_session_id.is_some();
-                            let turn_ended = before == Some(loft_protocol::ThreadStatus::Running)
+                            let turn_ended = before.map(|(status, _)| status)
+                                == Some(loft_protocol::ThreadStatus::Running)
                                 && thread.status != loft_protocol::ThreadStatus::Running;
                             if (session_started || turn_ended)
                                 && self.models.get(&thread.harness).is_none_or(Vec::is_empty)
@@ -2285,18 +2304,14 @@ impl AppStore {
     fn on_status_change(
         &mut self,
         id: &ThreadId,
-        before: Option<loft_protocol::ThreadStatus>,
+        before: Option<(loft_protocol::ThreadStatus, bool)>,
         after: loft_protocol::ThreadStatus,
         cx: &mut Context<Self>,
     ) {
         use loft_protocol::ThreadStatus::*;
-        // One that a limit stopped goes on by itself, or fails a little later.
-        let goes_on = after == Idle
-            && (self.workspace.threads.iter()).any(|t| &t.id == id && t.limit.is_some());
-        let finished = matches!(
-            (before, after),
-            (Some(Running | WaitingApproval), Idle | Error) | (Some(Idle), Error)
-        ) && !goes_on;
+        let has_limit = (self.workspace.threads.iter()).any(|t| &t.id == id && t.limit.is_some());
+        let finished = has_finished(before, (after, has_limit));
+        let before = before.map(|(status, _)| status);
         let needs_you = after == WaitingApproval && before != Some(WaitingApproval);
         if finished && self.selected.as_ref() != Some(id) {
             self.unread.insert(id.clone());

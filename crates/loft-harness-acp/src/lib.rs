@@ -423,7 +423,7 @@ fn probe_session(
 ) -> Result<Offered> {
     // An empty folder of the user's own, not the shared `/tmp` (on Linux)
     // whose project settings anyone could have planted.
-    let cwd = loft_config::private_temp_dir("agentloft-ask")?;
+    let cwd = loft_config::ask_dir()?;
     let mut probe = AcpProbe::spawn(binary, args, env, &cwd, auth_hint)?;
     let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
     let mut initial_models = None;
@@ -509,7 +509,7 @@ fn probe_commands(
     let workdir = if !cwd.is_empty() && Path::new(cwd).is_dir() {
         PathBuf::from(cwd)
     } else {
-        loft_config::private_temp_dir("agentloft-ask")?
+        loft_config::ask_dir()?
     };
     let mut probe = AcpProbe::spawn(binary, args, env, &workdir, auth_hint)?;
     let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
@@ -840,7 +840,7 @@ fn probe_antigravity_usage(
     commands_wait: Duration,
     zone: &impl chrono::TimeZone,
 ) -> Result<serde_json::Value> {
-    let cwd = loft_config::private_temp_dir("agentloft-ask")?;
+    let cwd = loft_config::ask_dir()?;
     let mut env = env.clone();
     env.insert("ANTIGRAVITY_REMOTE_OOB_AUTH".into(), "1".into());
     // It works for no thread, and gets no key to the engine.

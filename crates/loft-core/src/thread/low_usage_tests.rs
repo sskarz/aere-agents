@@ -2936,6 +2936,22 @@ async fn nobody_is_waited_for_for_ever_to_choose_an_agent() {
     d.turns(2).await;
 }
 
+/// Who is done choosing has said so for good, also when what runs for the
+/// chat is started anew.
+#[tokio::test]
+async fn who_is_done_choosing_is_not_waited_for_again() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    assert_ne!(d.thread().left.unwrap().picked_at_ms, 0);
+    d.hand_off(Some(CODEX)).await.unwrap();
+    let left = d.thread().left;
+    assert!(left.is_none_or(|left| left.picked_at_ms == 0));
+    d.turns(2).await;
+}
+
 /// Who stops a chat while they choose an agent for it has stopped it.
 #[tokio::test]
 async fn a_stop_ends_the_choosing_too() {

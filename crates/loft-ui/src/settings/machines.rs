@@ -14,9 +14,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FontWeight, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window, div, img, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FontWeight,
+    Image, ImageFormat, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use loft_protocol::{
     DoorAsking, DoorConnecting, DoorDevice, DoorFound, DoorMachineState, DoorStatus, Request,
@@ -194,9 +194,20 @@ impl MachinesView {
         }
     }
 
+    fn id_of(code: &str) -> RequestId {
+        RequestId::from(format!("machine-{code}"))
+    }
+
+    /// Whether a key pressed this card's button that was meant for what was there before.
+    fn ignores(&self, code: &str, pressed: &ClickEvent, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        matches!(pressed, ClickEvent::Keyboard(_))
+            && (self.just_came.borrow_mut()).ignores_key(&Self::id_of(code), now)
+    }
+
     /// A card that waits for the person.
     fn card(&self, code: &str, content: gpui_kit::Div, p: &Palette) -> AnyElement {
-        let id = RequestId::from(format!("machine-{code}"));
+        let id = Self::id_of(code);
         let card = v_flex()
             .relative()
             .w_full()
@@ -237,7 +248,10 @@ impl MachinesView {
     ) -> AnyElement {
         let answer = |allow: bool| {
             let code = asking.code.clone();
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, pressed, _, cx| {
+                if this.ignores(&code, pressed, cx) {
+                    return;
+                }
                 let code = code.clone();
                 this.ask(Request::DoorAnswer { allow, code }, cx)
             })
@@ -285,7 +299,10 @@ impl MachinesView {
         let shown = new.code.clone().unwrap_or_default();
         let answer = |allow: bool| {
             let code = shown.clone();
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, pressed, _, cx| {
+                if this.ignores(&code, pressed, cx) {
+                    return;
+                }
                 let code = code.clone();
                 this.ask(Request::DoorConfirm { allow, code }, cx)
             })

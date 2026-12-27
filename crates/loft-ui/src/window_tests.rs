@@ -29,6 +29,21 @@ struct Shown<'a> {
     cx: &'a mut VisualTestContext,
 }
 
+#[test]
+fn only_what_ends_now_is_told() {
+    use loft_protocol::ThreadStatus::*;
+    let told = |before, after| has_finished(Some(before), after);
+    assert!(told((Running, false), (Idle, false)));
+    assert!(told((WaitingApproval, false), (Error, false)));
+    // Another agent goes on with it, or didn't.
+    assert!(!told((Running, false), (Idle, true)));
+    assert!(told((Idle, true), (Error, false)));
+    // It failed long ago, and was opened again.
+    assert!(!told((Idle, false), (Error, false)));
+    assert!(!told((Error, false), (Idle, false)));
+    assert!(!has_finished(None, (Error, false)));
+}
+
 /// A chat with so many rows, the way the engine sends one: a question, an answer, and the line under them, over and over; an agent writes the
 /// last answer.
 fn chat(id: &str, rows: usize) -> Snapshot {

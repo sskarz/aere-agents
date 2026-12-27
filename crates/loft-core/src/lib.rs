@@ -3675,9 +3675,12 @@ impl Core {
             // settings (MCP servers, plugins, instructions) from where it
             // runs, and on Linux the temporary folder is shared with every
             // account on the computer.
-            let dir = loft_config::private_temp_dir("agentloft-ask")
-                .context("a private folder to ask in")?;
-            let answer_file = dir.join(format!("agentloft-ask-{}.txt", uuid::Uuid::new_v4()));
+            let dir = loft_config::ask_dir().context("a private folder to ask in")?;
+            let answer_file = dir.join(format!(
+                "{}{}.txt",
+                loft_config::ANSWER_FILE,
+                uuid::Uuid::new_v4()
+            ));
             let mut cmd = tokio::process::Command::new(&binary);
             loft_harness::process::configure_group(&mut cmd);
             // Its `Group` ends it.
