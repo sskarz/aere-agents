@@ -9,12 +9,12 @@
 use gpui_kit::component::text::{TextView, TextViewState};
 use gpui_kit::{ElementId, Entity, SharedString};
 
-#[expect(clippy::disallowed_methods, reason = "what `careful` is for")]
+#[allow(clippy::disallowed_methods, reason = "`careful` follows; allowed in a browser")]
 pub fn markdown(id: impl Into<ElementId>, text: impl Into<SharedString>) -> TextView {
     careful(TextView::markdown(id, text))
 }
 
-#[expect(clippy::disallowed_methods, reason = "what `careful` is for")]
+#[allow(clippy::disallowed_methods, reason = "`careful` follows; allowed in a browser")]
 pub fn view(state: &Entity<TextViewState>) -> TextView {
     careful(TextView::new(state))
 }
