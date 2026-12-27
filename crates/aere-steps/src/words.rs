@@ -118,11 +118,10 @@ pub fn words(step: Step) -> Words {
             let command = whole.or(named.as_deref());
             if let Some(own) = input(&["description"]) {
                 let words = described(&own, Group::Command);
-                let own = own.to_lowercase();
-                let is_said = ["delet", "remov", "clean", "trash"]
-                    .iter()
-                    .any(|word| own.contains(word));
-                return match command.and_then(shell::deletion).filter(|_| !is_said) {
+                return match command
+                    .and_then(shell::deletion)
+                    .filter(|_| !says_it_deletes(&own))
+                {
                     Some(what) => words.and_deleting(&what),
                     None => words,
                 };
@@ -328,6 +327,26 @@ const VERBS: [(&str, &str); 73] = [
     ("verify", "Verifying"), ("view", "Viewing"), ("wait", "Waiting"), ("watch", "Watching"), ("write", "Writing"),
 ];
 
+/// "Remove the old build", but not "Check that the working tree is clean".
+fn says_it_deletes(sentence: &str) -> bool {
+    let sentence = sentence.to_lowercase();
+    let words = sentence
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|word| !word.is_empty());
+    let mut before = "";
+    words.into_iter().any(|word| {
+        let before = std::mem::replace(&mut before, word);
+        match word {
+            "delete" | "deletes" | "deleting" | "remove" | "removes" | "removing" | "trash"
+            | "erase" => true,
+            "clean" | "cleans" | "cleaning" => {
+                !["is", "are", "be", "was", "stays", "tree", "a", "the", "if"].contains(&before)
+            }
+            _ => false,
+        }
+    })
+}
+
 /// Verbs that are as often nouns or adjectives.
 #[rustfmt::skip]
 const OFTEN_NOUNS: [&str; 31] = [
@@ -407,6 +426,11 @@ pub(crate) fn last_part(path: &str) -> String {
     if path.contains("://") {
         return page(path).unwrap_or_else(|| "a page".to_owned());
     }
+    // (An address without its beginning.)
+    let path = match path.split_once('?') {
+        Some((page, query)) if query.contains('=') => page,
+        _ => path,
+    };
     let is_slash = |c| c == '/' || c == '\\';
     let name = path.trim_end_matches(is_slash).rsplit(is_slash).next();
     one_line(name.filter(|name| !name.is_empty()).unwrap_or(path), 80)
@@ -423,10 +447,11 @@ pub(crate) fn page(address: &str) -> Option<String> {
     let rest = rest.split(['?', '#', ';']).next()?;
     let (site, path) = rest.split_once('/').unwrap_or((rest, ""));
     let site = site.rsplit('@').next()?;
-    let host = site.split_once(':').map_or(site, |(host, _)| host);
+    let (host, port) = site.split_once(':').unwrap_or((site, ""));
     let host = host.strip_prefix("www.").unwrap_or(host);
-    // (A longer one is no site: a password whose "@" was cut off.)
-    if host.is_empty() || host.len() > 253 {
+    // (Else it is no site: a password whose "@" was cut off, or comes after a "/".)
+    let is_port = port.chars().all(|c| c.is_ascii_digit());
+    if host.is_empty() || host.len() > 253 || !is_port {
         return None;
     }
     let may_be_key = |part: &str| {
@@ -439,7 +464,9 @@ pub(crate) fn page(address: &str) -> Option<String> {
     let mut said = host.to_owned();
     for part in path.split('/').filter(|part| !part.is_empty()) {
         said.push('/');
-        if may_be_key(part) {
+        // Another address in it, or a query in disguise ("%3F").
+        let is_odd = part.contains([':', '%']) || part.rfind('@').is_some_and(|at| at > 0);
+        if is_odd || may_be_key(part) {
             said.push('…');
             break;
         }
@@ -453,17 +480,24 @@ fn without_addresses(text: &str) -> String {
     if !text.contains("://") {
         return text.to_owned();
     }
-    let ends = |c: char| c.is_whitespace() || "\"'<>“”‘’()`,".contains(c);
-    text.split_inclusive(ends)
-        .map(|part| {
-            let word = part.trim_end_matches(ends);
-            match page(word) {
-                Some(page) => page + &part[word.len()..],
-                None if word.contains("://") => "a page".to_owned() + &part[word.len()..],
-                None => part.to_owned(),
-            }
-        })
-        .collect()
+    let ends = |c: char| c.is_whitespace() || "\"<>“”".contains(c);
+    let is_scheme = |c: char| c.is_ascii_alphanumeric() || "+-.".contains(c);
+    let mut said = String::new();
+    for part in text.split_inclusive(ends) {
+        let word = part.trim_end_matches(ends);
+        let Some(at) = word.find("://") else {
+            said.push_str(part);
+            continue;
+        };
+        let start = word[..at].trim_end_matches(is_scheme).len();
+        // What ends the sentence around it, not the address.
+        let end = word.trim_end_matches(|c| ",.;:!)]}'‘’`".contains(c)).len();
+        let end = end.max(at);
+        said.push_str(&word[..start]);
+        said.push_str(&page(&word[start..end]).unwrap_or_else(|| "a page".to_owned()));
+        said.push_str(&part[end..]);
+    }
+    said
 }
 
 /// Several of a kind at once: "Searching the web for 4 things".

@@ -311,7 +311,7 @@ fn a_command_is_said_in_plain_words() {
         ("sed -n 1,20p src/a.rs", "Reading a.rs"),
         ("sed s/token=abc/x/", "Reading text"),
         ("tar -xzf a.tar.gz", "Unpacking files"),
-        ("git frobnicate secret", "Using git"),
+        ("git frobnicate secret", "Running git frobnicate"),
         ("frobnicate --key abc", "Running a command"),
         ("export A=1; B=2", "Running a command"),
         // Where it goes to, or comes from, is no part of it.
