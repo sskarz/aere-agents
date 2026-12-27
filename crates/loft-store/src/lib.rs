@@ -14,11 +14,12 @@ use loft_protocol::{
     Automation, AutomationId, Event, EventEnvelope, Item, ItemId, Project, ProjectId,
     RuntimeRequest, Thread, ThreadId, Turn,
 };
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MIGRATIONS: &[&str] = &[
     // 1: initial schema
@@ -143,6 +144,8 @@ const MIGRATIONS: &[&str] = &[
     "#,
 ];
 
+/// How long the copy made before an upgrade is kept.
+const KEEP_COPY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// The most messages one search looks at.
 const MAX_FOUND: usize = 10_000;
 /// The longest text that is searched for, in letters.
@@ -200,8 +203,9 @@ impl Store {
             "a newer version of the app has written here: update the app to open it"
         );
         if version == MIGRATIONS.len() {
-            // The upgrade before this start went well.
-            self.drop_copy();
+            if self.copy.as_deref().is_some_and(is_old) {
+                self.drop_copy();
+            }
             return Ok(());
         }
         if version > 0
@@ -217,6 +221,11 @@ impl Store {
             tx.pragma_update(None, "user_version", (i + 1) as i64)?;
             tx.commit()?;
             tracing::info!(version = i + 1, "applied migration");
+        }
+        if version > 0 {
+            // What was deleted before `secure_delete` is still in the unused
+            // parts of the file.
+            self.conn.execute_batch("VACUUM")?;
         }
         self.empty_log();
         Ok(())
@@ -525,7 +534,7 @@ impl Store {
             .prepare_cached("SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal DESC")?;
         let mut rows = stmt.query([thread.as_str()])?;
         while let Some(row) = rows.next()? {
-            let Some(item) = read(row.get_ref(0)?.as_str()?) else {
+            let Some(item) = read(row.get_ref(0)?) else {
                 continue;
             };
             if let Some(found) = pick(item) {
@@ -544,7 +553,8 @@ impl Store {
     }
 
     /// Messages (yours and the agent's) whose stored form mentions `text`
-    /// (case-insensitive for ASCII), in timeline order per thread. A coarse
+    /// (case-insensitive for ASCII), in timeline order per thread, the thread
+    /// that changed last first. A coarse
     /// prefilter: callers check the text itself. Only messages are read out:
     /// tool calls match most short searches and hold most of the bytes. `found`
     /// gets them one by one, at most [`MAX_FOUND`].
@@ -566,15 +576,17 @@ impl Store {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id FROM items WHERE data LIKE ?1 ESCAPE '|'
                AND json_extract(data, '$.body.kind') IN ('user_message', 'assistant_message')
-             ORDER BY thread_id, ordinal LIMIT ?2",
+             ORDER BY (SELECT updated_at_ms FROM threads WHERE threads.id = thread_id) DESC,
+                 thread_id, ordinal
+             LIMIT ?2",
         )?;
         let ids = stmt
             .query_map(params![pattern, MAX_FOUND as i64], |r| r.get(0))?
             .collect::<Result<Vec<String>, _>>()?;
         for id in ids {
-            if let Some(item) = self.query_one("SELECT data FROM items WHERE id = ?1", [id])? {
-                found(item);
-            }
+            self.query_data("SELECT data FROM items WHERE id = ?1", [id])?
+                .into_iter()
+                .for_each(&mut found);
         }
         Ok(())
     }
@@ -643,10 +655,10 @@ impl Store {
         p: P,
     ) -> Result<Vec<T>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
-        let rows = stmt.query_map(p, |r| r.get::<_, String>(0))?;
+        let mut rows = stmt.query(p)?;
         let mut out = Vec::new();
-        for row in rows {
-            out.extend(read(&row?));
+        while let Some(row) = rows.next()? {
+            out.extend(read(row.get_ref(0)?));
         }
         Ok(out)
     }
@@ -690,9 +702,15 @@ fn thread_exists(conn: &Connection, thread: &ThreadId) -> Result<bool> {
         .exists([thread.as_str()])?)
 }
 
+/// Whether the copy at `path` has been there for longer than [`KEEP_COPY`].
+fn is_old(path: &Path) -> bool {
+    let changed = std::fs::metadata(path).and_then(|m| m.modified());
+    changed.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > KEEP_COPY))
+}
+
 /// `None` for what can't be read. Its text stays out of the log.
-fn read<T: DeserializeOwned>(data: &str) -> Option<T> {
-    serde_json::from_str(data)
+fn read<T: DeserializeOwned>(data: ValueRef<'_>) -> Option<T> {
+    serde_json::from_slice(data.as_bytes().unwrap_or_default())
         .inspect_err(|err| {
             let (what, line, column) = (err.classify(), err.line(), err.column());
             tracing::warn!(?what, line, column, "a row of the database can't be read");
@@ -1022,6 +1040,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("db.sqlite")).unwrap();
         let p = project();
+        let project_id = p.id.clone();
         let mut t = thread(&p);
         t.draft = Some("a draft about zebras".into());
         // A short one, and one that takes pages of its own; each as it was
@@ -1052,6 +1071,10 @@ mod tests {
             .unwrap();
         assert!(!on_disk(dir.path(), "zebra"));
         assert!(on_disk(dir.path(), "/tmp/p"));
+        store
+            .commit(vec![Event::ProjectRemoved { project_id }])
+            .unwrap();
+        assert!(!on_disk(dir.path(), "/tmp/p"));
     }
 
     #[test]
@@ -1133,11 +1156,38 @@ mod tests {
                 [bad.id.as_str()],
             )
             .unwrap();
-        assert_eq!(store.threads().unwrap(), [good]);
+        // Nor does one that isn't text.
+        let mut worse = good.clone();
+        worse.id = ThreadId::new();
+        let id = worse.id.to_string();
+        let events = vec![
+            Event::ThreadCreated { thread: worse },
+            Event::ItemUpserted {
+                item: item(&good, 0, "said"),
+            },
+            Event::ItemUpserted {
+                item: item(&good, 1, "said too"),
+            },
+        ];
+        store.commit(events).unwrap();
+        let broken = r#"UPDATE threads SET data = CAST(replace(data, '"t"', '"' || x'ff' || '"') AS TEXT)
+            WHERE id = ?1"#;
+        store.conn.execute(broken, [id]).unwrap();
+        assert_eq!(store.threads().unwrap(), std::slice::from_ref(&good));
+        // Nor is it in the way of a search.
+        let broken = "UPDATE items SET data = json_remove(data, '$.thread_id') WHERE ordinal = 0";
+        store.conn.execute(broken, []).unwrap();
+        let mut found = Vec::new();
+        store
+            .messages_mentioning("said", |item| found.push(item.ordinal))
+            .unwrap();
+        assert_eq!(found, [1]);
+        let last = store.find_item_newest_first(&good.id, |item| (item.ordinal == 0).then_some(()));
+        assert_eq!(last.unwrap(), None);
     }
 
     #[test]
-    fn an_upgrade_keeps_a_copy_until_the_next_start() {
+    fn an_upgrade_keeps_a_copy_for_a_while() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
         let copy = dir.path().join("db.sqlite.before-upgrade");
@@ -1152,10 +1202,28 @@ mod tests {
                 "DROP TABLE last_event; {EVENTS} PRAGMA user_version = 6;"
             ))
             .unwrap();
+        // Said and deleted while nothing was wiped.
+        store
+            .conn
+            .execute_batch(
+                "PRAGMA secure_delete=OFF;
+                 CREATE TABLE said (text TEXT);
+                 INSERT INTO said VALUES ('a zebra'), (printf('%.9000c', 'z') || 'a zebra');
+                 DELETE FROM said;
+                 INSERT INTO events(payload) VALUES ('a gnu');",
+            )
+            .unwrap();
         drop(store);
+        assert!(on_disk(dir.path(), "a zebra"));
 
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.max_seq().unwrap(), 2);
+        assert_eq!(store.max_seq().unwrap(), 3);
+        // The copy has what was in the log, the store no more.
+        let main = std::fs::read(&path).unwrap();
+        assert!(!main.windows(5).any(|part| part == b"a gnu"));
+        let log = std::fs::metadata(dir.path().join("db.sqlite-wal"));
+        assert!(log.is_ok_and(|log| log.len() == 0));
+        assert!(!on_disk(dir.path(), "a zebra"));
         let before = Connection::open(&copy).unwrap();
         let version: i64 = before
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -1163,6 +1231,12 @@ mod tests {
         assert_eq!(version, 6);
         drop((store, before));
 
+        Store::open(&path).unwrap();
+        assert!(copy.exists());
+        let file = std::fs::File::options().write(true).open(&copy).unwrap();
+        file.set_modified(SystemTime::now() - KEEP_COPY - Duration::from_secs(60))
+            .unwrap();
+        drop(file);
         Store::open(&path).unwrap();
         assert!(!copy.exists());
     }
@@ -1195,13 +1269,24 @@ mod tests {
         let mut store = Store::open_in_memory().unwrap();
         let p = project();
         let t = thread(&p);
-        let mut events = vec![
+        let mut newer = thread(&p);
+        newer.updated_at_ms = 2;
+        let events = vec![
             Event::ProjectAdded { project: p },
             Event::ThreadCreated { thread: t.clone() },
+            Event::ThreadCreated {
+                thread: newer.clone(),
+            },
+            Event::ItemUpserted {
+                item: item(&newer, 7, "the newest 100%"),
+            },
         ];
+        store.commit(events).unwrap();
+        let mut events = Vec::new();
         for (ordinal, text) in ["100% done", "nothing", "\"100%\" again"]
             .iter()
             .enumerate()
+            .rev()
         {
             let item = item(&t, ordinal as u64, text);
             events.push(Event::ItemUpserted { item });
@@ -1214,7 +1299,7 @@ mod tests {
                 .unwrap();
             found
         };
-        assert_eq!(found("100%"), [0, 2]);
+        assert_eq!(found("100%"), [7, 0, 2]);
         assert_eq!(found("DONE"), [0]);
         assert_eq!(found("1_0"), [0u64; 0]);
         assert_eq!(found(&"x".repeat(100_000)), [0u64; 0]);
