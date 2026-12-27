@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The workbench panel beside the conversation, per thread: one strip of
 //! tabs of any kind (files, changes, terminals, browser pages, open files,
 //! subagents) and a + menu to open more.
@@ -20,6 +21,7 @@ use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, ThreadState};
 use crate::theme::Palette;
+use crate::title_bar::MovesWindow as _;
 use agent::AgentView;
 use changes::ChangesView;
 use files::{FileTree, FileTreeEvent};
@@ -162,6 +164,8 @@ pub enum PanelEvent {
     ShowDock,
     /// Hide the dock (its last shell closed or moved away, or asked to).
     HideDock,
+    /// Show or hide the dock.
+    ToggleDock,
     /// `thread`'s browser left annotation mode.
     AnnotatingStopped(ThreadId),
     /// A note left on a document open in `thread`'s panel: the file's path
@@ -197,6 +201,12 @@ pub struct WorkbenchPanel {
     /// panel has its place (set by the workspace while laying out). There
     /// is no "back beside the conversation" to offer then.
     pub(crate) cramped: bool,
+    /// The panel stands beside the conversation, up to the window's upper
+    /// edge: its strip is part of the title bar, and keeps this much clear
+    /// for what the workspace draws in the corner.
+    pub(crate) corner: Option<f32>,
+    /// The terminals are out (the dock is the workspace's).
+    pub(crate) dock_open: bool,
     /// A tab being renamed in place: its thread, its view, and the field.
     renaming: Option<(
         ThreadId,
@@ -274,6 +284,8 @@ impl WorkbenchPanel {
             shown: None,
             maximized: false,
             cramped: false,
+            corner: None,
+            dock_open: false,
             renaming: None,
             ports: HashMap::new(),
         }
@@ -1266,21 +1278,24 @@ impl WorkbenchPanel {
         cx: &mut Context<Self>,
     ) {
         use loft_browser::menu::{self, Entry};
-        let count = self.threads.get(thread_id).map_or(0, |p| p.tabs.len());
+        let kinds: Vec<Tab> = (self.threads.get(thread_id)).map_or(Vec::new(), |p| kinds(&p.tabs));
+        let (count, right) = (kinds.len(), right_of(&kinds, ix));
         let panel = cx.weak_entity();
-        let item = |label: &str, icon: IconName, pred: fn(usize, usize) -> bool| {
+        let item = |label: &str, icon: IconName, close: Vec<usize>| {
             let (panel, id) = (panel.clone(), thread_id.clone());
+            let none = close.is_empty();
             Entry::item(label.to_owned(), icon, move |cx| {
-                _ = panel.update(cx, |p, cx| p.close_where(&id, |i| pred(i, ix), cx));
+                _ = panel.update(cx, |p, cx| p.close_where(&id, |i| close.contains(&i), cx));
             })
+            .disabled(none)
         };
+        let others = (0..count).filter(|i| *i != ix).collect();
         let mut entries = vec![
-            item("Close", IconName::X, |i, ix| i == ix),
-            item("Close Others", IconName::Minus, |i, ix| i != ix).disabled(count < 2),
-            item("Close to the Right", IconName::ArrowRight, |i, ix| i > ix)
-                .disabled(ix + 1 >= count),
+            item("Close", IconName::X, vec![ix]),
+            item("Close Others", IconName::Minus, others),
+            item("Close to the Right", IconName::ArrowRight, right),
             Entry::Separator,
-            item("Close All", IconName::Trash, |_, _| true),
+            item("Close All", IconName::Trash, (0..count).collect()),
         ];
         // A shell can move under the conversation.
         if let Some(Open::Terminal { .. }) =
@@ -1332,6 +1347,88 @@ impl WorkbenchPanel {
         menu::open_at(window, at, entries, cx);
     }
 
+    /// An open tab in the strip.
+    fn tab(
+        &self,
+        thread_id: &ThreadId,
+        ix: usize,
+        renaming: Option<Entity<gpui_kit::component::input::InputState>>,
+        touch: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = &self.threads[thread_id];
+        let active = ix == panel.active;
+        let tab = &panel.tabs[ix];
+        // There anyway: nothing to close, and its name says it all.
+        let always = matches!(tab, Open::Changes | Open::Files);
+        let is_device = matches!(tab, Open::Device { .. });
+        let (icon, label) = tab_face(tab, p, cx);
+        let label = match renaming {
+            Some(field) => div()
+                .min_w_0()
+                .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
+                    if e.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.finish_rename(false, cx);
+                    }
+                }))
+                .child(
+                    gpui_kit::component::input::Input::new(&field)
+                        .xsmall()
+                        .appearance(false),
+                ),
+            None => div()
+                .min_w_0()
+                .relative()
+                .child(div().truncate().child(label))
+                .when(active, |d| d.child(crate::ink::underline(p))),
+        };
+        let (tid, cid, mid) = (thread_id.clone(), thread_id.clone(), thread_id.clone());
+        tab_shape(SharedString::from(format!("panel-tab-{ix}")), active, p)
+            .when(!always, |d| {
+                d.pr(px(4.)).child(div().flex_none().child(icon))
+            })
+            .child(label)
+            .when(!always, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("panel-tab-x-{ix}")))
+                        .flex_none()
+                        .p(px(2.))
+                        .rounded(px(4.))
+                        .when(!touch, |d| {
+                            d.invisible().group_hover("panel-tab", |d| d.visible())
+                        })
+                        .hover(|d| d.bg(p.hover))
+                        .child(Icon::new(IconName::X).xsmall())
+                        .claims_press()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close(&cid, ix, cx);
+                        })),
+                )
+            })
+            .on_click(
+                cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
+                    // A Device tab is renamed with a double-click.
+                    if is_device && e.click_count() == 2 {
+                        this.start_rename(&tid, ix, window, cx);
+                    } else {
+                        this.activate(&tid, ix, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.tab_menu(&mid, ix, event.position, window, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
     /// The + menu: open a new tab of any kind.
     fn add_menu(&self, thread_id: &ThreadId, window: &Window, cx: &mut Context<Self>) {
         use loft_browser::menu::{self, Entry};
@@ -1361,6 +1458,68 @@ impl WorkbenchPanel {
         }
         menu::open(window, at, entries, cx);
     }
+}
+
+/// The tabs as the strip has them: Changes, Files and Browser first, there
+/// even while nothing of the kind is open (`Err`), then the others.
+fn strip_order(open: &[Tab]) -> Vec<Result<usize, Tab>> {
+    let of = |kind: &Tab| {
+        (0..open.len())
+            .filter(|ix| open[*ix] == *kind)
+            .collect::<Vec<_>>()
+    };
+    let always = [Tab::Changes, Tab::Files, Tab::Browser];
+    let mut order = Vec::with_capacity(open.len() + always.len());
+    for kind in &always {
+        let there = of(kind);
+        if there.is_empty() {
+            order.push(Err(kind.clone()));
+        }
+        order.extend(there.into_iter().map(Ok));
+    }
+    order.extend(
+        (0..open.len())
+            .filter(|ix| !always.contains(&open[*ix]))
+            .map(Ok),
+    );
+    order
+}
+
+fn kinds(tabs: &[Open]) -> Vec<Tab> {
+    tabs.iter().map(Open::kind).collect()
+}
+
+/// The open tabs that stand right of tab `ix` in the strip.
+fn right_of(open: &[Tab], ix: usize) -> Vec<usize> {
+    (strip_order(open).into_iter().flatten())
+        .skip_while(|i| *i != ix)
+        .skip(1)
+        .collect()
+}
+
+/// One tab: words, and the red pen under those of the one shown.
+fn tab_shape(id: SharedString, active: bool, p: &Palette) -> gpui_kit::Stateful<gpui_kit::Div> {
+    h_flex()
+        .id(id)
+        .group("panel-tab")
+        .flex_shrink(1.)
+        .max_w(px(190.))
+        .h(px(28.))
+        .pl(px(10.))
+        .pr(px(10.))
+        .gap(px(6.))
+        .items_center()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .claims_press()
+        .map(|d| {
+            if active {
+                d.font_weight(FontWeight::SEMIBOLD)
+            } else {
+                d.text_color(p.muted_foreground)
+                    .hover(|d| d.text_color(p.foreground))
+            }
+        })
 }
 
 /// The first unused reattach key: the thread's main one, then `#2`, `#3`…
@@ -1478,6 +1637,10 @@ impl Render for WorkbenchPanel {
         }
         let tab_scroll = self.tab_scroll.clone();
         self.ensure(&thread_id, &thread, window, cx);
+        // Nothing opened yet, or the last tab closed.
+        if self.threads[&thread_id].tabs.is_empty() {
+            self.add(&thread_id, Tab::Changes, window, cx);
+        }
         let renaming: Vec<_> = self.threads[&thread_id]
             .tabs
             .iter()
@@ -1489,113 +1652,46 @@ impl Render for WorkbenchPanel {
         let panel = &self.threads[&thread_id];
         let active = panel.active;
 
-        let mut tabs = h_flex()
+        let tabs = h_flex()
             .id("panel-tabs")
             .flex_shrink(1.)
             .min_w_0()
             .h_full()
-            .gap_1()
             .items_center()
             .overflow_x_scroll()
             .track_scroll(&tab_scroll);
-        for (ix, tab) in panel.tabs.iter().enumerate() {
-            let is_active = ix == active;
-            let (icon, label) = tab_face(tab, &p, cx);
-            let is_device = matches!(tab, Open::Device { .. });
-            let label: AnyElement = match renaming.get(ix).cloned().flatten() {
-                Some(field) => div()
-                    .flex_1()
-                    .min_w_0()
-                    .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, _, cx| {
-                        if e.keystroke.key == "escape" {
-                            cx.stop_propagation();
-                            this.finish_rename(false, cx);
-                        }
-                    }))
-                    .child(
-                        gpui_kit::component::input::Input::new(&field)
-                            .xsmall()
-                            .appearance(false),
-                    )
-                    .into_any_element(),
-                None => div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(label)
-                    .into_any_element(),
-            };
-            let (tid, cid, mid) = (thread_id.clone(), thread_id.clone(), thread_id.clone());
-            tabs = tabs.child(
-                h_flex()
-                    .id(SharedString::from(format!("panel-tab-{ix}")))
-                    .group("panel-tab")
-                    .flex_shrink(1.)
-                    .w(px(180.))
-                    .min_w(px(76.))
-                    .h(px(26.))
-                    .pl_2()
-                    .pr_1()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded(px(7.))
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(is_active, |d| {
-                        d.bg(p.background)
-                            .text_color(p.foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                            .border_1()
-                            .border_color(p.border)
-                    })
-                    .when(!is_active, |d| {
-                        d.text_color(p.muted_foreground)
-                            .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    })
-                    .child(div().flex_none().child(icon))
-                    .child(label)
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("panel-tab-x-{ix}")))
-                            .flex_none()
-                            .cursor_pointer()
-                            .p(px(2.))
-                            .rounded(px(4.))
-                            .when(!is_active, |d| {
-                                d.invisible().group_hover("panel-tab", |d| d.visible())
-                            })
-                            .hover(|d| d.bg(p.border))
-                            .child(Icon::new(IconName::X).xsmall())
-                            .claims_press()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.close(&cid, ix, cx);
-                            })),
-                    )
-                    .on_click(
-                        cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
-                            // A Device tab is renamed with a double-click.
-                            if is_device && e.click_count() == 2 {
-                                this.start_rename(&tid, ix, window, cx);
-                            } else {
-                                this.activate(&tid, ix, window, cx);
-                            }
-                        }),
-                    )
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Right,
-                        cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.tab_menu(&mid, ix, event.position, window, cx);
-                        }),
-                    ),
-            );
-        }
+        let strip = strip_order(&kinds(&panel.tabs));
+        let place = strip.iter().position(|at| *at == Ok(active));
+        let touch = window.last_input_was_touch();
+        let faces: Vec<AnyElement> = strip
+            .into_iter()
+            .map(|at| match at {
+                Ok(ix) => {
+                    let field = renaming.get(ix).cloned().flatten();
+                    self.tab(&thread_id, ix, field, touch, &p, cx)
+                }
+                Err(kind) => {
+                    let id = thread_id.clone();
+                    let label = match kind {
+                        Tab::Changes => "Changes",
+                        Tab::Files => "Files",
+                        _ => "Browser",
+                    };
+                    tab_shape(SharedString::from(format!("panel-tab-{label}")), false, &p)
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.add(&id, kind.clone(), window, cx)
+                        }))
+                        .into_any_element()
+                }
+            })
+            .collect();
+        let tabs = tabs.children(faces);
         // A new or picked tab scrolls into view.
         let shown = Some((thread_id.clone(), active));
         if self.shown != shown {
             self.shown = shown;
-            self.tab_scroll.scroll_to_item(active);
+            self.tab_scroll.scroll_to_item(place.unwrap_or(0));
         }
         let anchor = self.add_anchor.clone();
         let add_id = thread_id.clone();
@@ -1605,12 +1701,13 @@ impl Render for WorkbenchPanel {
             .child(
                 div()
                     .id("panel-tab-add")
-                    .p(px(5.))
-                    .rounded(px(6.))
+                    .p(px(6.))
+                    .rounded(px(8.))
                     .cursor_pointer()
-                    .text_color(p.muted_foreground)
-                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    .child(Icon::new(IconName::Plus).small())
+                    .text_color(p.foreground)
+                    .hover(|d| d.bg(p.hover))
+                    .claims_press()
+                    .child(Icon::new(IconName::Plus).size(px(16.)))
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.add_menu(&add_id, window, cx)),
                     ),
@@ -1660,38 +1757,53 @@ impl Render for WorkbenchPanel {
                     })),
             );
         }
+        let tool = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .p(px(6.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .text_color(p.foreground)
+                .hover(|d| d.bg(p.hover))
+                .claims_press()
+        };
         let strip = h_flex()
-            .h(px(38.))
+            .id("panel-strip")
             .flex_shrink_0()
-            .px_1p5()
-            .gap_1()
+            .pl(px(10.))
+            .gap(px(2.))
             .items_center()
-            .border_b_1()
-            .border_color(p.border)
-            .bg(p.sidebar)
+            .map(|d| match self.corner {
+                Some(corner) => d
+                    .h(px(crate::workspace::HEADER_HEIGHT))
+                    .pr(px(corner))
+                    .on_click(crate::workspace::titlebar_double_click)
+                    .moves_window(),
+                None => d.h(px(40.)).pr_2(),
+            })
             .child(tabs)
             .child(add)
             .child(div().flex_1())
             .child(port_pills)
+            .child(
+                tool("panel-terminal")
+                    .when(self.dock_open, |d| d.bg(p.selected))
+                    .child(Icon::new(IconName::SquareTerminal).size(px(16.)))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PanelEvent::ToggleDock))),
+            )
             // With no room beside the conversation there is nothing to
             // fill or go back to: the panel is all there is.
             .when(!self.cramped, |strip| {
                 strip.child(
-                    div()
-                        .id("panel-maximize")
-                        .flex_none()
-                        .p(px(5.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_color(p.muted_foreground)
-                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
+                    tool("panel-maximize")
                         .child(
                             Icon::new(if self.maximized {
                                 IconName::Minimize2
                             } else {
                                 IconName::Maximize2
                             })
-                            .small(),
+                            .size(px(16.)),
                         )
                         .tooltip({
                             let label = if self.maximized {
@@ -1723,10 +1835,7 @@ impl Render for WorkbenchPanel {
             }
             Some(Open::File { viewer, .. }) => viewer.clone().into_any_element(),
             Some(Open::Agent { view, .. }) => view.clone().into_any_element(),
-            None => {
-                let devices = self.store.read(cx).pages_allowed();
-                empty_state(&thread_id, devices, &p, cx)
-            }
+            None => div().into_any_element(),
         };
         v_flex()
             .size_full()
@@ -1737,64 +1846,43 @@ impl Render for WorkbenchPanel {
     }
 }
 
-/// No tabs open: offer the kinds.
-fn empty_state(
-    thread_id: &ThreadId,
-    devices: bool,
-    p: &Palette,
-    cx: &mut Context<WorkbenchPanel>,
-) -> AnyElement {
-    let mut list = v_flex().gap_1().w(px(240.));
-    for (kind, icon, label, key) in [
-        (Tab::Browser, IconName::Globe, "Browser", "B"),
-        (Tab::Device, IconName::Smartphone, "Device", "P"),
-        (Tab::Terminal, IconName::SquareTerminal, "Terminal", "T"),
-        (Tab::Files, IconName::FolderTree, "Files", "F"),
-        (Tab::Changes, IconName::GitCompare, "Changes", "D"),
-        (Tab::Btw, IconName::Sparkles, "Side-chat (/btw)", "/"),
-    ]
-    .into_iter()
-    .filter(|(kind, ..)| devices || *kind != Tab::Device)
-    {
-        let id = thread_id.clone();
-        list = list.child(
-            h_flex()
-                .id(SharedString::from(format!("panel-empty-{label}")))
-                .h(px(34.))
-                .px_3()
-                .gap_2()
-                .items_center()
-                .rounded(px(8.))
-                .text_sm()
-                .cursor_pointer()
-                .text_color(p.foreground)
-                .hover(|d| d.bg(p.hover))
-                .child(Icon::new(icon).small().text_color(p.muted_foreground))
-                .child(div().flex_1().child(label))
-                .child(div().text_xs().text_color(p.faint_foreground).child(key))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.add(&id, kind.clone(), window, cx)),
-                ),
-        );
-    }
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .child(
-            div()
-                .text_sm()
-                .text_color(p.muted_foreground)
-                .child("Open a tab"),
-        )
-        .child(list)
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::{host, next_terminal_key, terminal_title};
+
+    #[test]
+    fn what_stands_right_of_a_tab_goes_by_the_strip() {
+        use super::{Tab, right_of};
+        let open = [Tab::Terminal, Tab::Changes, Tab::Browser];
+        assert_eq!(right_of(&open, 0), [0; 0]);
+        assert_eq!(right_of(&open, 1), [2, 0]);
+        assert_eq!(right_of(&open, 2), [0]);
+        assert_eq!(right_of(&open, 9), [0; 0]);
+    }
+
+    #[test]
+    fn changes_files_and_browser_are_always_there() {
+        use super::{Tab, strip_order};
+        let (changes, files, browser) = (Tab::Changes, Tab::Files, Tab::Browser);
+        assert_eq!(
+            strip_order(&[]),
+            [
+                Err(changes.clone()),
+                Err(files.clone()),
+                Err(browser.clone())
+            ]
+        );
+        // Pages take the Browser's place, all of them; the rest follows as opened.
+        let open = [
+            Tab::Terminal,
+            browser.clone(),
+            files.clone(),
+            browser,
+            Tab::Btw,
+        ];
+        let shown = [Err(changes), Ok(2), Ok(1), Ok(3), Ok(0), Ok(4)];
+        assert_eq!(strip_order(&open), shown);
+    }
 
     #[test]
     fn terminal_keys_fill_in_order() {

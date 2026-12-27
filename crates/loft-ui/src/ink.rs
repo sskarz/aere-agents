@@ -1,0 +1,249 @@
+// Changed for Aere Agents: new here.
+//! Aere's pen, on the screen: puts the pieces of `aere-ink` where a view wants a line. Each is a sprite that GPUI makes once and keeps.
+
+use crate::theme::Palette;
+use aere_ink::{Corners, Piece, Placed};
+use gpui_kit::{
+    AnyElement, App, Bounds, Hsla, IntoElement, ParentElement as _, Pixels, Point, SharedString,
+    Styled as _, TransformationMatrix, Window, canvas, checkerboard, div, point, px, quad, size,
+};
+
+/// How far a sheet's shadow falls.
+const SHADE: f32 = 3.;
+
+fn place(at: Point<Pixels>, placed: &Placed, color: Hsla, window: &mut Window, cx: &App) {
+    // In whole pixels of the screen: pieces that touch keep touching.
+    let scale = window.scale_factor();
+    let on = |v: Pixels| (f32::from(v) * scale).round();
+    let ends = |start: Pixels, length: f32| (on(start), on(start + px(length)));
+    let (left, right) = ends(at.x + px(placed.x), placed.width);
+    let (top, bottom) = ends(at.y + px(placed.y), placed.height);
+    let (width, height) = (
+        (placed.piece.width * scale).round(),
+        (placed.piece.height * scale).round(),
+    );
+    // The drawing is made at its own size and lies at the piece's upper left; from there it is stretched and turned over.
+    let axis = |from: f32, to: f32, own: f32, flip: bool| {
+        let by = (to - from) / own;
+        if flip {
+            (-by, to + by * from)
+        } else {
+            (by, from - by * from)
+        }
+    };
+    let (x, y) = (
+        axis(left, right, width, placed.flip_x),
+        axis(top, bottom, height, placed.flip_y),
+    );
+    let there = TransformationMatrix {
+        rotation_scale: [[x.0, 0.], [0., y.0]],
+        translation: [x.1, y.1],
+    };
+    let bounds = Bounds::new(
+        point(px(left / scale), px(top / scale)),
+        size(px(width / scale), px(height / scale)),
+    );
+    let Piece { name, svg, .. } = placed.piece;
+    if let Err(err) = window.paint_svg(
+        bounds,
+        SharedString::new_static(name),
+        Some(svg.as_bytes()),
+        there,
+        color,
+        cx,
+    ) {
+        tracing::warn!("{name}: {err:#}");
+    }
+}
+
+/// Something drawn over the whole of the (`relative`) element it is in.
+fn drawn(
+    draw: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
+) -> impl IntoElement + gpui_kit::Styled {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| draw(bounds, window, cx),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// The outline of the element it is in.
+pub(crate) fn outline(corners: Corners, color: Hsla) -> AnyElement {
+    drawn(move |bounds, window, cx| {
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        for placed in aere_ink::outline(width, height, corners) {
+            place(bounds.origin, &placed, color, window, cx);
+        }
+    })
+    .into_any_element()
+}
+
+/// A sheet of paper under what the element holds, with its outline and a hard, checkered shadow.
+pub(crate) fn sheet(outlined: Hsla, p: &Palette) -> AnyElement {
+    let (paper, shade) = (p.background, p.foreground);
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(drawn(move |bounds, window, _| {
+            let radius = px(Corners::Card.radius());
+            let mut under = bounds;
+            under.origin += point(px(SHADE), px(SHADE));
+            let checks = checkerboard(shade, 1.5);
+            for (bounds, fill) in [(under, checks), (bounds, paper.into())] {
+                window.paint_quad(quad(
+                    bounds,
+                    radius,
+                    fill,
+                    px(0.),
+                    gpui_kit::transparent_black(),
+                    Default::default(),
+                ));
+            }
+        }))
+        .child(outline(Corners::Card, outlined))
+        .into_any_element()
+}
+
+/// The line between two parts of the window, on the left edge of the element it is in.
+pub(crate) fn rule(p: &Palette) -> AnyElement {
+    let color = p.foreground;
+    drawn(move |bounds, window, cx| {
+        for placed in aere_ink::rule(f32::from(bounds.size.height)) {
+            place(bounds.origin, &placed, color, window, cx);
+        }
+    })
+    .into_any_element()
+}
+
+/// One piece at its own size.
+pub(crate) fn mark(piece: &'static Piece, color: Hsla) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            place(bounds.origin, &whole(piece, 0.), color, window, cx);
+        },
+    )
+    .flex_none()
+    .w(px(piece.width))
+    .h(px(piece.height))
+    .into_any_element()
+}
+
+fn whole(piece: &'static Piece, x: f32) -> Placed {
+    Placed {
+        piece,
+        x,
+        y: 0.,
+        width: piece.width,
+        height: piece.height,
+        flip_x: false,
+        flip_y: false,
+    }
+}
+
+/// The red stroke under the words of the (`relative`) element it is in.
+pub(crate) fn underline(p: &Palette) -> AnyElement {
+    let color = p.red;
+    drawn(move |bounds, window, cx| {
+        let pen = &aere_ink::PEN;
+        let stroke = Placed {
+            x: -3.,
+            y: f32::from(bounds.size.height) - 2.,
+            width: f32::from(bounds.size.width) + 6.,
+            ..whole(pen, 0.)
+        };
+        place(bounds.origin, &stroke, color, window, cx);
+    })
+    .into_any_element()
+}
+
+/// Words in the hand of Aere's titles.
+pub(crate) fn title(size: f32) -> gpui_kit::Div {
+    div()
+        .font_family(aere_ink::TITLE_FONT)
+        .font_weight(gpui_kit::FontWeight::BOLD)
+        .italic()
+        .text_size(px(size))
+        .line_height(px((size * 1.35).round()))
+}
+
+/// Somebody has to answer: a red stamp.
+pub(crate) fn needs_you(p: &Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .rounded_full()
+        .bg(p.red)
+        .child(mark(&aere_ink::BANG, p.background))
+        .into_any_element()
+}
+
+/// Wet ink running along: an agent is at work in the chat that is open.
+pub(crate) fn wave(p: &Palette) -> AnyElement {
+    const WIDTH: f32 = 50.;
+    /// From one crest to the next.
+    const CREST: f32 = 24.;
+    const STEPS: u64 = 8;
+    let color = p.red;
+    crate::spinner::stepping(move |step| {
+        let along = (step % STEPS) as f32 / STEPS as f32;
+        div()
+            .relative()
+            .flex_none()
+            .w(px(WIDTH + 6.))
+            .h(px(aere_ink::WAVE.height))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .h_full()
+                    .w(px(WIDTH))
+                    .overflow_hidden()
+                    .child(drawn(move |bounds, window, cx| {
+                        let wave = whole(&aere_ink::WAVE, -CREST * along);
+                        place(bounds.origin, &wave, color, window, cx);
+                    })),
+            )
+            // The drop at its end rides the wave.
+            .child({
+                let height = aere_ink::WAVE.height / 2.
+                    - 4.2 * ((WIDTH / CREST + along) * std::f32::consts::TAU).sin();
+                div()
+                    .absolute()
+                    .left(px(WIDTH - 2.5))
+                    .top(px(height - 2.8))
+                    .size(px(5.6))
+                    .rounded_full()
+                    .bg(color)
+            })
+            .into_any_element()
+    })
+    .into_any_element()
+}
+
+/// Cue, looking over the upper edge of what comes under him.
+pub(crate) fn cue(p: &Palette) -> AnyElement {
+    let layers = [
+        (&aere_ink::CUE_SHADE, p.foreground),
+        (&aere_ink::CUE_PAPER, p.background),
+        (&aere_ink::CUE_BAND, p.red),
+        (&aere_ink::CUE_INK, p.foreground),
+        (&aere_ink::CUE_GLINT, p.background),
+    ];
+    div()
+        .relative()
+        .flex_none()
+        .w(px(aere_ink::CUE_INK.width))
+        .h(px(aere_ink::CUE_INK.height))
+        .children(
+            layers
+                .into_iter()
+                .map(|(piece, color)| div().absolute().top_0().left_0().child(mark(piece, color))),
+        )
+        .into_any_element()
+}

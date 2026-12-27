@@ -897,7 +897,7 @@ impl WorktreeConfig {
 pub struct UiConfig {
     /// `system` | `light` | `dark`
     pub theme: String,
-    /// Colour theme: a built-in id (`loft`, `fjord`, …) or `custom:<file>`
+    /// Colour theme: a built-in id (`paper`, `loft`, …) or `custom:<file>`
     /// for one in `~/.agentloft/themes/`.
     pub palette: String,
     /// `soft` | `normal` | `high`: how strongly borders and secondary text
@@ -905,9 +905,10 @@ pub struct UiConfig {
     pub contrast: String,
     /// Accent color as `#rrggbb`; `None` = theme default.
     pub accent: Option<String>,
-    /// UI font family; `None` = system UI font.
+    /// UI font family; `None` = the app's own, Inter.
     pub font_family: Option<String>,
-    /// Monospace font family for code and tool output.
+    /// Monospace font family for code and tool output; `None` = the app's
+    /// own, JetBrains Mono.
     pub mono_font_family: Option<String>,
     /// Base UI font size in px.
     pub font_size: f32,
@@ -917,9 +918,6 @@ pub struct UiConfig {
     pub density: String,
     /// Max width of the conversation column in px.
     pub content_width: f32,
-    /// Sidebar: `threads` (one list, most recent first, each with its
-    /// project) | `projects` (threads grouped under their project).
-    pub sidebar: String,
     /// Shortcuts changed from their defaults: shortcut id → keys
     /// (`"cmd-shift-t"`; `""` turns it off).
     pub keys: std::collections::BTreeMap<String, String>,
@@ -929,7 +927,7 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "system".into(),
-            palette: "loft".into(),
+            palette: "paper".into(),
             contrast: "normal".into(),
             accent: None,
             font_family: None,
@@ -938,7 +936,6 @@ impl Default for UiConfig {
             mono_font_size: 12.5,
             density: "comfortable".into(),
             content_width: 780.0,
-            sidebar: "threads".into(),
             keys: Default::default(),
         }
     }

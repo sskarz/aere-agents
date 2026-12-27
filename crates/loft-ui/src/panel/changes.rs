@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Changes view: the diff of the last turn, the whole thread, or uncommitted
 //! work, from git checkpoints (ADR-0008), rendered with gpui-kit's Diff.
 //!
@@ -11,11 +12,13 @@ use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
-    Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffHoverHighlight, DiffLinePosition,
-    DiffLineRange, DiffMode, DiffSide, DiffState,
+    Diff, DiffAnnotation, DiffDecoration, DiffFile, DiffFileStatus, DiffHoverHighlight,
+    DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, Focusable as _, FontWeight,
@@ -105,9 +108,10 @@ pub enum ChangesEvent {
 struct DiffHunk {
     id: usize,
     path: String,
-    header: String,
     anchor_side: DiffSide,
     anchor_line: usize,
+    /// Which lines it is about: "Line 7", "Lines 21–22".
+    lines: String,
     patch: String,
 }
 
@@ -201,6 +205,17 @@ impl ChangesView {
         request_in(&self.store, body, cx, |this, result, cx| {
             this.loading = false;
             match result {
+                // Nothing to compare the branch with: what is there to see
+                // is what isn't committed.
+                Ok(Response::Diff { diff })
+                    if this.result.is_none()
+                        && this.scope == DiffScope::Origin
+                        && diff.scope == DiffScope::Origin
+                        && diff.base.is_none() =>
+                {
+                    this.set_scope(DiffScope::WorkingTree, cx);
+                    return;
+                }
                 Ok(Response::Diff { diff }) => {
                     this.error = None;
                     this.action_error = None;
@@ -211,6 +226,7 @@ impl ChangesView {
                     this.file_hashes = hashes;
                     this.hunks = parse_hunks(&diff.patch);
                     this.confirm_discard_hunk = None;
+                    this.confirm_discard = None;
                     // Asked again after every turn, and most turns leave the
                     // diff as it was: the one showing stays then, with where
                     // it is scrolled to and what is folded in it.
@@ -573,7 +589,7 @@ impl Render for ChangesView {
             .map_or_else(|| "vs origin".to_owned(), |b| format!("vs {b}"));
         let mut scopes = vec![
             (DiffScope::Origin, origin),
-            (DiffScope::Thread, "This thread".to_owned()),
+            (DiffScope::Thread, "This chat".to_owned()),
             (DiffScope::LastTurn, "Last turn".to_owned()),
             (DiffScope::WorkingTree, "Uncommitted".to_owned()),
         ];
@@ -581,27 +597,39 @@ impl Render for ChangesView {
         if let Some(label) = self.turn_label(cx) {
             scopes.push((self.scope.clone(), label));
         }
-        let mut segmented = h_flex().p(px(2.)).gap(px(2.)).rounded(px(8.)).bg(p.muted);
-        for (scope, label) in scopes {
-            let active = self.scope == scope;
-            segmented = segmented.child(
-                div()
-                    .id(SharedString::from(format!("scope-{label}")))
-                    .px_2()
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(active, |d| {
-                        d.bg(p.background)
-                            .text_color(p.foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!active, |d| d.text_color(p.muted_foreground))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_scope(scope.clone(), cx))),
-            );
-        }
+        let shown = (scopes.iter())
+            .find(|(scope, _)| *scope == self.scope)
+            .map_or_else(|| self.current_scope_label(cx), |(_, label)| label.clone());
+        let view = cx.entity().downgrade();
+        let chosen = self.scope.clone();
+        let scope_menu = Button::new("scope")
+            .cursor_pointer()
+            .ghost()
+            .small()
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_sm()
+                    .child(shown)
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .xsmall()
+                            .text_color(p.muted_foreground),
+                    ),
+            )
+            .dropdown_menu(move |mut menu, _, _| {
+                for (scope, label) in scopes.clone() {
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(label).checked(scope == chosen).on_click(
+                        move |_, _, cx| {
+                            let scope = scope.clone();
+                            let _ = view.update(cx, |this, cx| this.set_scope(scope, cx));
+                        },
+                    ));
+                }
+                menu
+            });
         let stats = self.result.as_ref().map(|r| {
             let added: u32 = r.files.iter().map(|f| f.added).sum();
             let removed: u32 = r.files.iter().map(|f| f.removed).sum();
@@ -619,22 +647,19 @@ impl Render for ChangesView {
             .unwrap_or_default();
 
         let header = h_flex()
-            .h(px(40.))
+            .h(px(38.))
             .flex_shrink_0()
-            .px_3()
+            .px(px(12.))
             .gap_2()
             .items_center()
-            .border_b_1()
-            .border_color(p.border)
-            .child(segmented)
-            .child(div().flex_1())
+            .child(scope_menu)
             .when_some(
                 stats.filter(|(f, _, _)| *f > 0),
                 |d, (files, added, removed)| {
                     d.child(
                         h_flex()
                             .gap_1p5()
-                            .text_xs()
+                            .text_sm()
                             .child(div().text_color(p.muted_foreground).child(
                                 if viewed_count > 0 {
                                     format!("{viewed_count}/{files} viewed")
@@ -647,6 +672,7 @@ impl Render for ChangesView {
                     )
                 },
             )
+            .child(div().flex_1())
             .when(note_count > 0, |d| {
                 d.child(
                     h_flex()
@@ -671,186 +697,78 @@ impl Render for ChangesView {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(ChangesEvent::SendNotes))),
                 )
             })
-            .child({
-                let running = self.verify.running;
-                let failed_n = self.verify.results.iter().filter(|r| !r.passed).count();
-                let all_passed = !self.verify.results.is_empty() && failed_n == 0 && !running;
-                h_flex()
-                    .id("verify-checks")
-                    .gap_1()
-                    .items_center()
-                    .px_2()
-                    .py(px(3.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(if failed_n > 0 {
-                        p.danger.opacity(0.45)
-                    } else if all_passed {
-                        p.success.opacity(0.45)
-                    } else {
-                        p.border
-                    })
-                    .when(failed_n > 0, |d| {
-                        d.bg(p.danger.opacity(0.1)).text_color(p.danger)
-                    })
-                    .when(all_passed, |d| {
-                        d.bg(p.success.opacity(0.1)).text_color(p.success)
-                    })
-                    .when(failed_n == 0 && !all_passed, |d| d.text_color(p.foreground))
-                    .text_xs()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.hover))
-                    .child(if running {
-                        Spinner::new().xsmall().color(p.accent).into_any_element()
-                    } else if failed_n > 0 {
-                        Icon::new(IconName::CircleAlert).xsmall().into_any_element()
-                    } else if all_passed {
-                        Icon::new(IconName::Check).xsmall().into_any_element()
-                    } else {
-                        Icon::new(IconName::Play).xsmall().into_any_element()
-                    })
-                    .child(if running {
-                        "Verifying…".to_owned()
-                    } else if failed_n > 0 {
-                        format!("{failed_n} failed")
-                    } else if all_passed {
-                        "Verified".to_owned()
-                    } else {
-                        "Verify".to_owned()
-                    })
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(
-                            "Run [[verify]] checks from .agentloft/config.toml",
-                        )
-                        .build(window, cx)
-                    })
-                    .claims_press()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.verify.running {
-                            this.verify.open = !this.verify.open;
-                            cx.notify();
-                        } else if this.verify.open && !this.verify.results.is_empty() {
-                            this.verify.open = false;
-                            cx.notify();
-                        } else {
-                            this.run_verify(None, cx);
-                        }
-                    }))
-            })
-            .when(has_files, |d| {
-                let files = changed_files.clone();
-                let label = scope_label.clone();
-                d.child(
-                    h_flex()
-                        .id("review-changes")
-                        .gap_1()
-                        .items_center()
-                        .px_2()
-                        .py(px(3.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(p.border)
-                        .text_xs()
-                        .text_color(p.foreground)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(p.hover))
-                        .child(Icon::new(IconName::Sparkles).xsmall())
-                        .child("Review")
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(
-                                "Ask the agent to review these changes for bugs and regressions",
-                            )
-                            .build(window, cx)
-                        })
-                        .claims_press()
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(ChangesEvent::ReviewChanges {
-                                scope_label: label.clone(),
-                                files: files.clone(),
-                            });
-                        })),
-                )
-            })
-            .when(self.diff.is_some(), |d| {
-                d.child(
-                    div()
-                        .id("prev-change")
-                        .p_1()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_color(p.muted_foreground)
-                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                        .child(Icon::new(IconName::ChevronUp).small())
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Previous change")
-                                .build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(diff) = &this.diff {
-                                diff.update(cx, |d, cx| d.previous_change(cx));
-                            }
-                        })),
-                )
-                .child(
-                    div()
-                        .id("next-change")
-                        .p_1()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_color(p.muted_foreground)
-                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                        .child(Icon::new(IconName::ChevronDown).small())
-                        .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Next change")
-                                .build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(diff) = &this.diff {
-                                diff.update(cx, |d, cx| d.next_change(cx));
-                            }
-                        })),
-                )
-            })
-            .child(
-                div()
-                    .id("split-toggle")
-                    .p_1()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_color(p.muted_foreground)
-                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    .child(
-                        Icon::new(if self.split {
-                            IconName::Rows2
-                        } else {
-                            IconName::Columns2
-                        })
-                        .small(),
-                    )
-                    .tooltip({
-                        let split = self.split;
-                        move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(if split {
-                                "Unified diff"
+            .when(
+                self.verify.running || !self.verify.results.is_empty(),
+                |d| {
+                    let running = self.verify.running;
+                    let failed_n = self.verify.results.iter().filter(|r| !r.passed).count();
+                    let all_passed = !self.verify.results.is_empty() && failed_n == 0 && !running;
+                    d.child(
+                        h_flex()
+                            .id("verify-checks")
+                            .gap_1()
+                            .items_center()
+                            .px_2()
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if failed_n > 0 {
+                                p.danger.opacity(0.45)
+                            } else if all_passed {
+                                p.success.opacity(0.45)
                             } else {
-                                "Side-by-side diff"
+                                p.border
                             })
-                            .build(window, cx)
-                        }
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
+                            .when(failed_n > 0, |d| {
+                                d.bg(p.danger.opacity(0.1)).text_color(p.danger)
+                            })
+                            .when(all_passed, |d| {
+                                d.bg(p.success.opacity(0.1)).text_color(p.success)
+                            })
+                            .when(failed_n == 0 && !all_passed, |d| d.text_color(p.foreground))
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(|d| d.bg(p.hover))
+                            .child(if running {
+                                Spinner::new().xsmall().color(p.accent).into_any_element()
+                            } else if failed_n > 0 {
+                                Icon::new(IconName::CircleAlert).xsmall().into_any_element()
+                            } else if all_passed {
+                                Icon::new(IconName::Check).xsmall().into_any_element()
+                            } else {
+                                Icon::new(IconName::Play).xsmall().into_any_element()
+                            })
+                            .child(if running {
+                                "Verifying…".to_owned()
+                            } else if failed_n > 0 {
+                                format!("{failed_n} failed")
+                            } else if all_passed {
+                                "Verified".to_owned()
+                            } else {
+                                "Verify".to_owned()
+                            })
+                            .tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(
+                                    "Run [[verify]] checks from .agentloft/config.toml",
+                                )
+                                .build(window, cx)
+                            })
+                            .claims_press()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.verify.running {
+                                    this.verify.open = !this.verify.open;
+                                    cx.notify();
+                                } else if this.verify.open && !this.verify.results.is_empty() {
+                                    this.verify.open = false;
+                                    cx.notify();
+                                } else {
+                                    this.run_verify(None, cx);
+                                }
+                            })),
+                    )
+                },
             )
-            .child(
-                div()
-                    .id("refresh-diff")
-                    .p_1()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_color(p.muted_foreground)
-                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                    .child(Icon::new(IconName::RefreshCw).small())
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            );
+            .child(self.more_menu(has_files, scope_label, changed_files, &p, cx));
 
         let note = self.result.as_ref().and_then(|r| r.note.clone());
         let body = if let Some(err) = &self.error {
@@ -931,14 +849,16 @@ impl Render for ChangesView {
             let diff_el = Diff::new(diff)
                 .size_full()
                 .hover_highlight(DiffHoverHighlight::Both)
+                .hunk_separator(DiffHunkSeparator::Simple)
                 .annotations(annotations)
                 .decorations(decorations)
                 .on_add_annotation(move |range, window, cx| {
                     let range = range.clone();
                     let _ = view_add.update(cx, |this, cx| this.open_draft(range, window, cx));
                 })
-                .render_annotation(move |ann, _window, cx| {
+                .render_annotation(move |ann, window, cx| {
                     let p = Palette::of(cx);
+                    let touch = window.last_input_was_touch();
                     let id_str = ann.id().to_string();
                     if id_str == "diff-draft-comment"
                         && let Some((range, input)) = &draft_info
@@ -1092,23 +1012,28 @@ impl Render for ChangesView {
                         let patch_stage = hunk.patch.clone();
                         let patch_discard = hunk.patch.clone();
                         let confirming = confirm_discard_hunk == Some(hunk_id);
+                        // Room between two hunks; its buttons come with the
+                        // pointer.
+                        let quiet = |d: gpui_kit::Stateful<gpui_kit::Div>| {
+                            d.when(!confirming && !touch, |d| {
+                                d.invisible().group_hover("hunk", |d| d.visible())
+                            })
+                        };
                         return h_flex()
+                            .id(SharedString::from(format!("hunk-{hunk_id}")))
+                            .group("hunk")
                             .px_3()
                             .py(px(3.))
                             .gap_2()
                             .items_center()
-                            .bg(p.muted.opacity(0.45))
-                            .border_y_1()
-                            .border_color(p.border.opacity(0.7))
+                            .justify_end()
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
+                                    .id(SharedString::from(format!("hunk-lines-{hunk_id}")))
                                     .text_xs()
-                                    .font_family(p.mono.clone())
-                                    .text_color(p.faint_foreground)
-                                    .child(hunk.header.clone()),
+                                    .text_color(p.muted_foreground)
+                                    .child(hunk.lines.clone())
+                                    .map(quiet),
                             )
                             .child(
                                 div()
@@ -1120,7 +1045,8 @@ impl Render for ChangesView {
                                     .text_color(p.muted_foreground)
                                     .cursor_pointer()
                                     .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .child("Stage hunk")
+                                    .child("Stage")
+                                    .map(quiet)
                                     .claims_press()
                                     .on_click(move |_, _, cx| {
                                         let _ = view_stage.update(cx, |this, cx| {
@@ -1145,13 +1071,15 @@ impl Render for ChangesView {
                                         d.text_color(p.muted_foreground)
                                             .hover(|d| d.bg(p.hover).text_color(p.danger))
                                     })
-                                    .child(if confirming {
-                                        "Discard hunk?"
-                                    } else {
-                                        "Discard hunk"
-                                    })
+                                    .child(if confirming { "Discard?" } else { "Discard" })
+                                    .map(quiet)
                                     .claims_press()
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |e, _, cx| {
+                                        // The second half of a double click
+                                        // is no answer.
+                                        if e.click_count() > 1 {
+                                            return;
+                                        }
                                         let _ = view_discard.update(cx, |this, cx| {
                                             if this.confirm_discard_hunk == Some(hunk_id) {
                                                 this.apply_hunk(
@@ -1171,165 +1099,87 @@ impl Render for ChangesView {
                     }
                     div().into_any_element()
                 })
-                .render_header_suffix(move |file, _window, cx| {
+                .render_header(move |file, window, cx| {
                     let p = Palette::of(cx);
                     let path = file.path().to_string();
-                    let is_viewed = viewed_snapshot.contains_key(&path);
+                    let viewed = viewed_snapshot.contains_key(&path);
                     let confirming = confirm_discard.as_deref() == Some(path.as_str());
-                    let view_open = view_hdr.clone();
-                    let view_viewed = view_hdr.clone();
-                    let view_stage = view_hdr.clone();
-                    let view_unstage = view_hdr.clone();
-                    let view_discard = view_hdr.clone();
-                    let path_open = path.clone();
-                    let path_viewed = path.clone();
-                    let path_stage = path.clone();
-                    let path_unstage = path.clone();
-                    let path_discard = path.clone();
+                    let name = match (file.original_path(), file.modified_path()) {
+                        (Some(old), Some(new)) if old != new => format!("{old} → {new}"),
+                        _ => path.clone(),
+                    };
                     h_flex()
-                        .gap_1()
+                        .group("file")
+                        .w_full()
+                        .h(px(30.))
+                        .gap_2()
                         .items_center()
-                        .when(is_working_tree, |d| {
+                        .text_sm()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if viewed {
+                                    p.muted_foreground
+                                } else {
+                                    p.foreground
+                                })
+                                .child(name),
+                        )
+                        .children(
+                            match file.status() {
+                                DiffFileStatus::Added => Some("new"),
+                                DiffFileStatus::Deleted => Some("deleted"),
+                                DiffFileStatus::Copied => Some("copied"),
+                                DiffFileStatus::Conflicted => Some("conflict"),
+                                _ => None,
+                            }
+                            .map(|word| div().text_color(p.muted_foreground).child(word)),
+                        )
+                        .when(file.additions() > 0, |d| {
                             d.child(
                                 div()
-                                    .id(SharedString::from(format!("stage-{path}")))
-                                    .px_1p5()
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .text_xs()
-                                    .text_color(p.muted_foreground)
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .child("Stage")
-                                    .claims_press()
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = view_stage.update(cx, |this, cx| {
-                                            this.run_file_action(
-                                                path_stage.clone(),
-                                                GitFileActionKind::Stage,
-                                                cx,
-                                            )
-                                        });
-                                    }),
+                                    .text_color(p.success)
+                                    .child(format!("+{}", file.additions())),
                             )
-                            .child(
+                        })
+                        .when(file.deletions() > 0, |d| {
+                            d.child(
                                 div()
-                                    .id(SharedString::from(format!("unstage-{path}")))
-                                    .px_1p5()
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .text_xs()
-                                    .text_color(p.muted_foreground)
-                                    .cursor_pointer()
-                                    .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                    .child("Unstage")
-                                    .claims_press()
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = view_unstage.update(cx, |this, cx| {
-                                            this.run_file_action(
-                                                path_unstage.clone(),
-                                                GitFileActionKind::Unstage,
-                                                cx,
-                                            )
-                                        });
-                                    }),
+                                    .text_color(p.danger)
+                                    .child(format!("−{}", file.deletions())),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("discard-{path}")))
-                                    .px_1p5()
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .text_xs()
+                        })
+                        .when(viewed, |d| {
+                            d.child(Icon::new(IconName::Check).xsmall().text_color(p.success))
+                        })
+                        .child(div().flex_1())
+                        .when(confirming, |d| {
+                            let (view, path) = (view_hdr.clone(), path.clone());
+                            d.child(
+                                Button::new(SharedString::from(format!("discard-{path}")))
                                     .cursor_pointer()
-                                    .when(confirming, |d| {
-                                        d.bg(p.danger.opacity(0.15))
-                                            .text_color(p.danger)
-                                            .font_weight(FontWeight::MEDIUM)
-                                    })
-                                    .when(!confirming, |d| {
-                                        d.text_color(p.muted_foreground)
-                                            .hover(|d| d.bg(p.hover).text_color(p.danger))
-                                    })
-                                    .child(if confirming { "Discard?" } else { "Discard" })
+                                    .danger()
+                                    .xsmall()
+                                    .label("Discard?")
                                     .claims_press()
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
-                                        let _ = view_discard.update(cx, |this, cx| {
-                                            if this.confirm_discard.as_deref()
-                                                == Some(path_discard.as_str())
-                                            {
-                                                this.run_file_action(
-                                                    path_discard.clone(),
-                                                    GitFileActionKind::Discard,
-                                                    cx,
-                                                );
-                                            } else {
-                                                this.confirm_discard = Some(path_discard.clone());
-                                                cx.notify();
-                                            }
+                                        let (discard, path) =
+                                            (GitFileActionKind::Discard, path.clone());
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.run_file_action(path, discard, cx)
                                         });
                                     }),
                             )
                         })
                         .child(
                             div()
-                                .id(SharedString::from(format!("open-file-{path}")))
-                                .p(px(3.))
-                                .rounded(px(5.))
-                                .text_color(p.muted_foreground)
-                                .cursor_pointer()
-                                .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                .child(Icon::new(IconName::FileCode).xsmall())
-                                .tooltip(|window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new("Open file")
-                                        .build(window, cx)
+                                .when(!window.last_input_was_touch(), |d| {
+                                    d.invisible().group_hover("file", |d| d.visible())
                                 })
-                                .claims_press()
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = view_open.update(cx, |_, cx| {
-                                        cx.emit(ChangesEvent::OpenFile(path_open.clone()))
-                                    });
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .id(SharedString::from(format!("viewed-{path}")))
-                                .gap_1()
-                                .items_center()
-                                .px_1p5()
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .text_xs()
-                                .cursor_pointer()
-                                .when(is_viewed, |d| {
-                                    d.bg(p.success.opacity(0.15))
-                                        .text_color(p.success)
-                                        .font_weight(FontWeight::MEDIUM)
-                                })
-                                .when(!is_viewed, |d| {
-                                    d.text_color(p.muted_foreground)
-                                        .hover(|d| d.bg(p.hover).text_color(p.foreground))
-                                })
-                                .child(
-                                    Icon::new(if is_viewed {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Eye
-                                    })
-                                    .xsmall(),
-                                )
-                                .child("Viewed")
-                                .claims_press()
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let _ = view_viewed.update(cx, |this, cx| {
-                                        this.toggle_viewed(path_viewed.clone(), cx)
-                                    });
-                                }),
+                                .child(file_menu(path, is_working_tree, viewed, view_hdr.clone())),
                         )
                 });
 
@@ -1375,7 +1225,131 @@ impl Render for ChangesView {
     }
 }
 
+/// What can be done with one file, behind its ···.
+fn file_menu(
+    path: String,
+    is_working_tree: bool,
+    viewed: bool,
+    view: gpui_kit::WeakEntity<ChangesView>,
+) -> impl IntoElement {
+    Button::new(SharedString::from(format!("file-menu-{path}")))
+        .cursor_pointer()
+        .icon(IconName::Ellipsis)
+        .ghost()
+        .xsmall()
+        .claims_press()
+        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+            let act = |run: fn(&mut ChangesView, String, &mut Context<ChangesView>)| {
+                let (view, path) = (view.clone(), path.clone());
+                move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+                    let path = path.clone();
+                    let _ = view.update(cx, |this, cx| run(this, path, cx));
+                }
+            };
+            menu = menu
+                .item(PopupMenuItem::new("Open").on_click(act(|_, path, cx| {
+                    cx.emit(ChangesEvent::OpenFile(path));
+                })))
+                .item(
+                    PopupMenuItem::new("Viewed")
+                        .checked(viewed)
+                        .on_click(act(ChangesView::toggle_viewed)),
+                );
+            if is_working_tree {
+                menu = menu
+                    .separator()
+                    .item(PopupMenuItem::new("Stage").on_click(act(|this, path, cx| {
+                        this.run_file_action(path, GitFileActionKind::Stage, cx)
+                    })))
+                    .item(
+                        PopupMenuItem::new("Unstage").on_click(act(|this, path, cx| {
+                            this.run_file_action(path, GitFileActionKind::Unstage, cx)
+                        })),
+                    )
+                    // Asked once more, on the file's own line.
+                    .item(
+                        PopupMenuItem::new("Discard…").on_click(act(|this, path, cx| {
+                            this.confirm_discard = Some(path);
+                            cx.notify();
+                        })),
+                    );
+            }
+            menu
+        })
+}
+
 impl ChangesView {
+    /// What is needed now and then, behind the strip's ···.
+    fn more_menu(
+        &self,
+        has_files: bool,
+        scope_label: String,
+        files: Vec<String>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let (split, diff) = (self.split, self.diff.clone());
+        Button::new("changes-more")
+            .cursor_pointer()
+            .icon(Icon::new(IconName::Ellipsis).text_color(p.foreground))
+            .ghost()
+            .small()
+            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |mut menu, _, _| {
+                let act = |run: fn(&mut ChangesView, &mut Context<ChangesView>)| {
+                    let view = view.clone();
+                    move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+                        let _ = view.update(cx, run);
+                    }
+                };
+                if has_files {
+                    let (view, scope_label, files) =
+                        (view.clone(), scope_label.clone(), files.clone());
+                    menu = menu.item(
+                        PopupMenuItem::new("Ask the agent to review")
+                            .icon(IconName::Sparkles)
+                            .on_click(move |_, _, cx| {
+                                let (scope_label, files) = (scope_label.clone(), files.clone());
+                                let _ = view.update(cx, |_, cx| {
+                                    cx.emit(ChangesEvent::ReviewChanges { scope_label, files })
+                                });
+                            }),
+                    );
+                }
+                menu = menu.item(
+                    PopupMenuItem::new("Run the project's checks")
+                        .icon(IconName::Play)
+                        .on_click(act(|this, cx| this.run_verify(None, cx))),
+                );
+                if let Some(diff) = &diff {
+                    let step = |label, icon, run: fn(&mut DiffState, &mut Context<DiffState>)| {
+                        let diff = diff.clone();
+                        PopupMenuItem::new(label)
+                            .icon(icon)
+                            .on_click(move |_, _, cx| diff.update(cx, run))
+                    };
+                    menu = menu
+                        .separator()
+                        .item(step("Next change", IconName::ChevronDown, |d, cx| {
+                            d.next_change(cx);
+                        }))
+                        .item(step("Previous change", IconName::ChevronUp, |d, cx| {
+                            d.previous_change(cx);
+                        }))
+                        .item(
+                            PopupMenuItem::new("Side by side")
+                                .checked(split)
+                                .on_click(act(ChangesView::toggle_split)),
+                        );
+                }
+                menu.item(
+                    PopupMenuItem::new("Refresh")
+                        .icon(IconName::RefreshCw)
+                        .on_click(act(ChangesView::refresh)),
+                )
+            })
+    }
+
     fn render_verify_drawer(&self, p: &Palette, cx: &Context<Self>) -> gpui_kit::AnyElement {
         let failed_count = self.verify.results.iter().filter(|r| !r.passed).count();
         let mut box_el = v_flex()
@@ -1710,15 +1684,25 @@ fn parse_hunks(patch: &str) -> Vec<DiffHunk> {
             out.push(DiffHunk {
                 id: next_id,
                 path: path.clone(),
-                header: hunk_header.to_owned(),
                 anchor_side,
                 anchor_line,
+                lines: match (new_count, old_count) {
+                    (0, _) => line_words(old_start, old_count),
+                    _ => line_words(new_start, new_count),
+                },
                 patch: single,
             });
             next_id += 1;
         }
     }
     out
+}
+
+fn line_words(start: usize, count: usize) -> String {
+    match count {
+        0 | 1 => format!("Line {start}"),
+        n => format!("Lines {start}–{}", start + n - 1),
+    }
 }
 
 /// Parse `@@ -old_start[,old_count] +new_start[,new_count] @@...`.
@@ -1897,6 +1881,9 @@ mod tests {
         assert!(hunks[0].patch.contains("+fn b() {}"));
         assert!(!hunks[0].patch.contains("let x = 2;"));
 
+        assert_eq!(hunks[0].lines, "Lines 1–3");
+        assert_eq!(hunks[1].lines, "Lines 21–22");
+        assert_eq!(line_words(7, 1), "Line 7");
         assert_eq!(hunks[1].anchor_line, 22);
         assert!(hunks[1].patch.contains("+++ b/src/lib.rs"));
         assert!(hunks[1].patch.contains("+let x = 2;"));
