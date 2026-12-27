@@ -6244,7 +6244,7 @@ async fn a_spawned_thread_takes_its_agents_title() {
 
 #[test]
 fn each_agent_has_its_own_idle_time() {
-    let mut config = Config::default();
+    let mut config = loft_config::Config::default();
     config.harness.codex.idle_timeout_minutes = 3;
     config.harness.claude.idle_timeout_minutes = 0;
     config.harness.copilot.idle_timeout_minutes = u64::MAX;
