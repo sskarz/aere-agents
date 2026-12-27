@@ -73,9 +73,9 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `interrupt` | |
 | `respond_request` | A phone: allows once, never for good. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
-| `set_model` | |
-| `set_effort` | |
-| `set_permission_mode` | A phone: not full access, nor the default while that is full access. A new chat of a phone asks first then |
+| `set_model` | It says whose model was picked, and is refused if the thread has another agent by then |
+| `set_effort` | The same |
+| `set_permission_mode` | It says whose mode was picked, and is refused if the thread has another agent by then. A phone: only modes of Claude Code and Codex known to ask, or as the agent is by itself where new chats begin so. A new chat of a phone asks first where the default is full access |
 | `set_thread_workspace` | For a new chat |
 | `rename_thread` | |
 | `archive_thread` | |
@@ -112,6 +112,7 @@ Besides, it can start a chat, and add a project. To pick a folder it sees the na
 - A program an agent starts reads what the person can read: a script that opens the file isn't held back by any of this.
 - The folder is marked to be left out by searches (`.ignore`) and by git (`.gitignore`), for a project that holds it: no diff or checkpoint has it.
 - The agents' browser uploads nothing from it, and opens nothing in it below full access.
+- A chat that goes on with another agent (`threads.when_low`, or by hand) keeps out of the folder only as far as that agent can be told: what holds for Claude Code no longer does once Codex has the chat.
 - A question asked on the side (a title, a suggestion) runs without this.
 - A home that has these files where agentloft keeps them (beside `private`, not in it) is left as it is: it may be agentloft's own. The engine starts new in `private` and reads nothing of the old ones.
 - What the real programs make of it is tried by `crates/loftd/tests/real_agents.rs`, on each system, with the versions in `tools/real-agents`.
@@ -179,7 +180,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `move_queued` | no | yes | |
 | `send_queued` | no | yes | |
 | `resume_at_reset` | no | yes | |
-| `interrupt` | no | yes | Stops the running turn |
+| `hand_off` | no | yes | It only answers the card: the agent, the mode and the setting stay the engine's. |
+| `interrupt` | no | yes | Stops the running turn; or, where the agent has to start again and only waits for its background work, that work |
 | `stop_subagent` | no | yes | |
 | `respond_request` | no | yes | The person's answer to an approval or a question. Elsewhere: no yes to setting up a browser |
 | `list_threads` | no | no | agentloft's own, as above |

@@ -304,6 +304,79 @@ pub(crate) fn code_blocks(view: TextView) -> TextView {
 /// without a size at text height).
 const REPLY_IMAGE_WIDTH: u32 = 360;
 
+/// As much of a reply that is still being written as can be read: without the
+/// link or picture its last line ends in the middle of. `[name](</a long/pa`
+/// would stand there as it is until the rest has come.
+pub(crate) fn arrived(text: &str) -> &str {
+    /// Longer than any link: more isn't kept back.
+    const MOST: usize = 2000;
+    let line = &text[text.rfind('\n').map_or(0, |at| at + 1)..];
+    let start = match line.rfind("](") {
+        Some(at) if link_end(&line[at + 2..]).is_none() => {
+            let mut open = 1;
+            line[..at].rfind(|c| {
+                open += i32::from(c == ']') - i32::from(c == '[');
+                open == 0
+            })
+        }
+        _ => {
+            let at = line.rfind('[');
+            at.filter(|&at| {
+                line[at..]
+                    .find(']')
+                    .is_none_or(|end| at + end + 1 == line.len())
+            })
+        }
+    };
+    let Some(start) = start.filter(|at| line.len() - at <= MOST) else {
+        return text;
+    };
+    let before = &line[..start];
+    if ends_in_a_fence(text) || before.matches('`').count() % 2 == 1 {
+        // Code, which shows whole.
+        return text;
+    }
+    let before = before.strip_suffix('!').unwrap_or(before);
+    // The mark of a list alone would make a heading of the line above it.
+    let shown = if before.trim() == "-" {
+        0
+    } else {
+        before.len()
+    };
+    &text[..text.len() - line.len() + shown]
+}
+
+/// Whether `text` ends inside a block of code.
+fn ends_in_a_fence(text: &str) -> bool {
+    let mut open: Option<(char, usize)> = None;
+    for line in text.lines() {
+        // In a list or a quote too.
+        let line = line.trim_start_matches([' ', '\t', '>', '-', '*', '+']);
+        let Some(mark) = line.chars().next().filter(|c| matches!(c, '`' | '~')) else {
+            continue;
+        };
+        let rest = line.trim_start_matches(mark);
+        let long = line.len() - rest.len();
+        match open {
+            None if long >= 3 && !(mark == '`' && rest.contains('`')) => open = Some((mark, long)),
+            Some((m, n)) if mark == m && long >= n && rest.trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.is_some()
+}
+
+/// Where a link's address ends (its `)`), `rest` being what follows `](`.
+/// Codex writes the address between `<` and `>`, so that it can have spaces.
+fn link_end(rest: &str) -> Option<usize> {
+    let from = if rest.starts_with('<') {
+        rest.find('>')?
+    } else {
+        0
+    };
+    rest[from..].find(')').map(|at| from + at)
+}
+
 /// Give each Markdown image in a reply a line of its own and a width, so
 /// it shows as a picture rather than a text-sized glyph. Code is left alone.
 pub(crate) fn sized_images(text: &str) -> std::borrow::Cow<'_, str> {
@@ -338,13 +411,14 @@ pub(crate) fn sized_images(text: &str) -> std::borrow::Cow<'_, str> {
             if !in_code
                 && rest.starts_with("![")
                 && let Some(close) = rest.find("](")
-                && let Some(end) = rest[close + 2..].find(')')
+                && let Some(end) = link_end(&rest[close + 2..])
             {
                 let alt = &rest[2..close];
-                let url = rest[close + 2..close + 2 + end]
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("");
+                let address = &rest[close + 2..close + 2 + end];
+                let url = match address.strip_prefix('<').and_then(|a| a.split_once('>')) {
+                    Some((url, _)) => url,
+                    None => address.split_whitespace().next().unwrap_or(""),
+                };
                 if !alt.contains(']') && !url.is_empty() {
                     let len = out.trim_end_matches([' ', '\t']).len();
                     out.truncate(len);
@@ -620,6 +694,7 @@ pub fn render_row(
         Row::Waiting => render_waiting(&model.thread.waiting_on, p),
         Row::Card(ix) => crate::info_cards::render(thread, store, state, *ix, p),
         Row::Limit => render_limit(&state.id, store, model, p),
+        Row::PicksUp => crate::picks_up::waiting_line(model, p),
         Row::Worktree => {
             let cfg = store.read(cx).worktrees_config.clone();
             render_worktree(&state.id, store, model, &cfg, p)
@@ -735,154 +810,10 @@ fn render_item_spaced(
                 })
                 .into_any_element()
         }
-        ItemBody::Handoff {
-            from_harness,
-            from_model,
-            to_harness,
-            to_model,
-            strategy,
-            selected_items,
-            omitted_items,
-            delivery,
-            text,
-        } => {
+        ItemBody::Handoff { .. } => {
             let open = state.is_expanded(&item.id, false);
-            let key = item.id.clone();
-            let thread = thread.clone();
-            let failed = item.status == ItemStatus::Failed;
-            let tone = if failed { p.danger } else { p.muted_foreground };
-            let endpoint_label = |h: &loft_protocol::HarnessId, m: &Option<String>| match m {
-                Some(m) if !m.trim().is_empty() => crate::workspace::pretty_model(m),
-                _ => crate::workspace::harness_name(h).to_owned(),
-            };
-            let from_label = endpoint_label(from_harness, from_model);
-            let to_label = endpoint_label(to_harness, to_model);
-            let mut meta_parts = Vec::new();
-            if *strategy == loft_protocol::HandoffStrategy::Delta {
-                meta_parts.push("delta".to_owned());
-            }
-            if *selected_items > 0 || *omitted_items > 0 {
-                let item_word = if *selected_items == 1 {
-                    "item"
-                } else {
-                    "items"
-                };
-                let mut count = format!("{selected_items} {item_word}");
-                if *omitted_items > 0 {
-                    count.push_str(&format!(", {omitted_items} omitted"));
-                }
-                meta_parts.push(count);
-            }
-            if let Some(d) = delivery {
-                meta_parts.push(match d {
-                    loft_protocol::HandoffDelivery::Injected => "native".to_owned(),
-                    loft_protocol::HandoffDelivery::Inline => "inline".to_owned(),
-                });
-            }
-            let meta = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
-            v_flex()
-                .w_full()
-                .gap_2()
-                .py_1()
-                .child(
-                    h_flex()
-                        .id(SharedString::from(format!("handoff-{}", item.id)))
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(tone)
-                        .hover(|d| d.text_color(if failed { p.danger } else { p.foreground }))
-                        .on_click(move |_, _, cx| {
-                            thread.update(cx, |t, cx| t.toggle(key.clone(), false, cx));
-                        })
-                        .child(div().flex_1().h(px(1.)).bg(p.border))
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_1p5()
-                                .items_center()
-                                .px_2()
-                                .py(px(2.))
-                                .rounded(px(999.))
-                                .border_1()
-                                .border_color(if failed {
-                                    p.danger.opacity(0.4)
-                                } else {
-                                    p.border
-                                })
-                                .bg(p.elevated)
-                                .child(Icon::new(IconName::GitCompare).xsmall())
-                                .child(if failed {
-                                    "Context handoff failed"
-                                } else {
-                                    "Context handoff"
-                                })
-                                .child(div().text_color(p.faint_foreground).child("·"))
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(crate::brand::agent_logo(
-                                            from_harness.as_str(),
-                                            px(12.),
-                                            p,
-                                        ))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.foreground)
-                                                .child(from_label),
-                                        ),
-                                )
-                                .child(
-                                    Icon::new(IconName::ArrowRight)
-                                        .xsmall()
-                                        .text_color(p.faint_foreground),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(crate::brand::agent_logo(
-                                            to_harness.as_str(),
-                                            px(12.),
-                                            p,
-                                        ))
-                                        .child(
-                                            div()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.foreground)
-                                                .child(to_label),
-                                        ),
-                                )
-                                .child(chevron(open)),
-                        )
-                        .child(div().flex_1().h(px(1.)).bg(p.border)),
-                )
-                .when(open, |d| {
-                    d.child(
-                        v_flex()
-                            .gap_1p5()
-                            .pl_3()
-                            .border_l_1()
-                            .border_color(p.border)
-                            .when_some(meta, |d, meta| {
-                                d.child(div().text_xs().text_color(p.faint_foreground).child(meta))
-                            })
-                            .child(
-                                div().text_sm().text_color(p.muted_foreground).child(
-                                    crate::text::markdown(
-                                        SharedString::from(format!("handoff-md-{}", item.id)),
-                                        text.clone(),
-                                    )
-                                    .selectable(true),
-                                ),
-                            ),
-                    )
-                })
-                .into_any_element()
+            let folder = state.model.as_ref().map_or("", |m| &m.thread.cwd);
+            crate::picks_up::line(thread, item, open, folder, p)
         }
         ItemBody::UserMessage {
             text,
@@ -2131,6 +2062,8 @@ fn render_worktree(
 /// say what it's waiting on.
 fn render_waiting(tasks: &[String], p: &Palette) -> AnyElement {
     let what = match tasks {
+        // They are done, and it says next what came of them.
+        [] => "the agent's word on its background work".to_owned(),
         [one] => one.clone(),
         many => format!("{} background tasks", many.len()),
     };
@@ -3897,6 +3830,7 @@ fn render_turn_footer(
     let ended = match turn.status {
         TurnStatus::Completed => None,
         TurnStatus::Interrupted => Some((IconName::CircleStop, "Stopped", p.muted_foreground)),
+        TurnStatus::Failed if crate::picks_up::went_on(model, turn_ix) => None,
         TurnStatus::Failed => Some((IconName::CircleX, "Failed", p.danger)),
         TurnStatus::Running => return div().into_any_element(),
     };
@@ -4165,7 +4099,7 @@ fn status_icon(running: bool, failed: bool, declined: bool, p: &Palette) -> AnyE
     }
 }
 
-fn chevron(open: bool) -> AnyElement {
+pub(crate) fn chevron(open: bool) -> AnyElement {
     Icon::new(if open {
         IconName::ChevronDown
     } else {
@@ -4255,6 +4189,49 @@ mod tests {
         assert_eq!(sized_images("`![x](y)`"), "`![x](y)`");
         assert_eq!(sized_images("```\n![x](y)\n```\n"), "```\n![x](y)\n```\n");
         assert_eq!(sized_images("no images"), "no images");
+        // As Codex writes a path with spaces.
+        assert_eq!(
+            sized_images("![x](</my (own)/a b.png>)"),
+            sized_images("![x](/A)").replace("/A", "/my (own)/a b.png")
+        );
+    }
+
+    #[test]
+    fn a_link_shows_once_it_is_whole() {
+        let whole = "See [a](/b), [the \u{e4} page](</my (own) site/index.html>)";
+        let shown = |upto: usize| arrived(&whole[..upto]);
+        for upto in (0..whole.len()).filter(|&at| whole.is_char_boundary(at)) {
+            let expected = match upto {
+                0..=4 => &whole[..upto],
+                5..=10 => "See ",
+                11..=13 => &whole[..upto],
+                _ => "See [a](/b), ",
+            };
+            assert_eq!(shown(upto), expected, "{upto}");
+        }
+        assert_eq!(arrived(whole), whole);
+        for (text, expected) in [
+            ("Look: ![x](/a.p", "Look: "),
+            ("Files:\n- [a](</b", "Files:\n"),
+            ("1. [a](</b", "1. "),
+            ("[![x](/a.png)](https://a.exa", ""),
+            ("- [ ] to do", "- [ ] to do"),
+            ("a [1] b", "a [1] b"),
+            ("a[0", "a"),
+            ("`a[0", "`a[0"),
+            ("`a` [b", "`a` "),
+            ("```\nx = a[0", "```\nx = a[0"),
+            ("```\na\n```\n[b", "```\na\n```\n"),
+            ("- ```\n  a\n  ```\n[b", "- ```\n  a\n  ```\n"),
+            ("````\n```\na[0", "````\n```\na[0"),
+            ("a] (b", "a] (b"),
+            ("a](b", "a](b"),
+            ("[open\nnext", "[open\nnext"),
+        ] {
+            assert_eq!(arrived(text), expected);
+        }
+        let long = format!("[{}", "a".repeat(3000));
+        assert_eq!(arrived(&long), long);
     }
 
     #[test]

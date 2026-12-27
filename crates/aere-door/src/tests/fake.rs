@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! An engine that keeps its chats in memory, and remembers what it was asked.
 
 use std::collections::VecDeque;
@@ -30,7 +31,8 @@ pub struct State {
     pub queues: Vec<(ThreadId, Vec<QueuedMessage>)>,
     pub asked: Vec<Request>,
     pub changes: VecDeque<Change>,
-    pub usual_mode: Option<PermissionMode>,
+    /// `None`: it asks first.
+    pub usual_mode: Option<Option<PermissionMode>>,
     /// Messages wait behind others.
     pub is_queueing: bool,
     /// The next request with this in its `{:?}` is refused.
@@ -186,7 +188,16 @@ impl State {
                     { "id": "opus", "display_name": "Opus", "resolved_id": "claude-opus-5-6" },
                 ]);
                 let models = serde_json::from_value(models).expect("models");
-                Response::Models { models }
+                let modes = json!([
+                    { "id": "plan", "name": "Plan", "level": "read-only" },
+                    { "id": "default", "name": "Manual", "level": "ask-all" },
+                    { "id": "auto", "name": "Auto", "level": "auto" },
+                    { "id": "build", "name": "Build", "level": "ask-all", "at_least": true },
+                    { "id": "mine", "name": "Mine" },
+                    { "name": "Bypass", "level": "full-access" },
+                ]);
+                let modes = serde_json::from_value(modes).expect("modes");
+                Response::Models { models, modes }
             }
             Request::ListCommands { .. } => Response::Commands {
                 commands: vec![SlashCommandInfo {
@@ -311,8 +322,9 @@ impl Engine for Fake {
             .into()
     }
 
-    fn usual_mode(&self, _: &HarnessId) -> PermissionMode {
-        self.state().usual_mode.unwrap_or(PermissionMode::AskAll)
+    fn usual_mode(&self, _: &HarnessId) -> Option<PermissionMode> {
+        let usual = self.state().usual_mode;
+        usual.unwrap_or(Some(PermissionMode::AskAll))
     }
 
     fn is_chats(&self, project: &Project) -> bool {

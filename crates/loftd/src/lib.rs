@@ -212,10 +212,11 @@ impl Daemon {
         // status asked at once is true; then it follows the config.
         web.follow().await;
         let web_task = web.follow_config();
+        // A chat goes back to its agent before what waits in it is sent.
+        let limits_task = core.spawn_limit_resumes();
         let projects_task = core.spawn_projects();
         let cleanup_task = core.spawn_archive_cleanup();
         let automations_task = core.spawn_automations();
-        let limits_task = core.spawn_limit_resumes();
         let pull_requests_task = core.spawn_pull_requests();
         Ok(Self {
             core,

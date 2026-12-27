@@ -39,6 +39,7 @@ mod model_picker;
 mod new_in;
 mod palette;
 pub mod panel;
+mod picks_up;
 mod pictures;
 mod plan_limits;
 mod press;

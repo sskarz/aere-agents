@@ -1056,12 +1056,14 @@ impl SettingsView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(selectable(label.to_owned())),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.muted_foreground)
-                                .child(selectable(hint.to_owned())),
-                        ),
+                        .when(!hint.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted_foreground)
+                                    .child(selectable(hint.to_owned())),
+                            )
+                        }),
                 )
                 .child(div().w_full().min_w_0().child(control))
                 .into_any_element()
@@ -1645,12 +1647,14 @@ pub(super) fn row(label: &str, hint: &str, control: AnyElement, p: &Palette) -> 
                         .font_weight(FontWeight::MEDIUM)
                         .child(selectable(label.to_owned())),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted_foreground)
-                        .child(selectable(hint.to_owned())),
-                ),
+                .when(!hint.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child(selectable(hint.to_owned())),
+                    )
+                }),
         )
         .child(div().flex_shrink_0().child(control))
 }

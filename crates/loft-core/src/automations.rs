@@ -19,7 +19,7 @@ use chrono::{
 use loft_protocol::{
     Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId, MessageFrom,
     PermissionMode, Project, Response, Schedule, StartedBy, Thread, ThreadId, ThreadStatus,
-    ThreadWorkspace,
+    ThreadWorkspace, Writer,
 };
 use loft_store::now_ms;
 use std::path::Path;
@@ -70,7 +70,7 @@ impl Core {
             return Ok(None);
         };
         Ok(self.with_store(|s| s.thread(last))?.filter(|t| {
-            let has = self.mode_or_default(&t.harness, t.permission_mode);
+            let has = agent_limits::thread_reach(t);
             t.status != ThreadStatus::Archived
                 && t.project_id == a.spec.project_id
                 && (a.spec.permission_mode.filter(|_| a.saved_by_agent))
@@ -237,7 +237,8 @@ impl Core {
                         && (matches!(
                             t.status,
                             ThreadStatus::Running | ThreadStatus::WaitingApproval
-                        ) || t.is_waiting())
+                        ) || t.is_waiting()
+                            || self.plan_use.is_changing(id))
                 })
             });
             if busy {
@@ -287,8 +288,8 @@ impl Core {
     /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
         if let Some(prev) = self.goes_on_in(a)? {
-            let message = prompt_of(a);
-            self.send_in(&prev.id, message, Way::Send).await?;
+            let message = prompt_of(a, &prev.harness);
+            self.send_in(&prev.id, message, Way::Scheduled).await?;
             return Ok(self.with_store(|s| s.thread(&prev.id))?.unwrap_or(prev));
         }
         let project = self
@@ -325,6 +326,9 @@ impl Core {
                 .or_else(|| project.defaults.model.clone().filter(|_| own))
                 .or(model),
             permission_mode: a.spec.permission_mode.or(mode),
+            mode_id: None,
+            mode_open: a.spec.permission_mode.is_none() && crate::mode_open(mode),
+            mode_unsure: false,
             effort: a
                 .spec
                 .effort
@@ -343,6 +347,10 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
+            left: None,
+            starts_again: false,
             automation_id: Some(a.id.clone()),
             pull_request: None,
             landed: false,
@@ -365,8 +373,8 @@ impl Core {
         // prompt; then the message starts the turn.
         let sent = async {
             self.ensure_workspace(&id, &a.spec.name).await?;
-            let message = prompt_of(a);
-            self.send_in(&id, message, Way::Send).await
+            let message = prompt_of(a, &thread.harness);
+            self.send_in(&id, message, Way::Scheduled).await
         }
         .await;
         if let Err(err) = sent {
@@ -461,10 +469,14 @@ impl Core {
 
 /// The message of a run. What an agent wrote isn't the person's word, also
 /// when they allowed the automation.
-fn prompt_of(a: &Automation) -> Outgoing {
+fn prompt_of(a: &Automation, agent: &HarnessId) -> Outgoing {
     Outgoing {
         from: a.saved_by_agent.then_some(MessageFrom::Automation),
-        most: a.spec.permission_mode.filter(|_| a.saved_by_agent),
+        most: (a.spec.permission_mode.filter(|_| a.saved_by_agent)).map(|mode| Writer {
+            agent: agent.clone(),
+            mode: Some(mode),
+            mode_id: None,
+        }),
         ..Outgoing::typed(a.spec.prompt.clone(), Vec::new())
     }
 }

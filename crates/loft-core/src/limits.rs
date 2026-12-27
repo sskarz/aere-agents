@@ -43,6 +43,19 @@ impl Core {
         // What was waiting when the daemon last stopped.
         match self.with_store(|s| s.threads()) {
             Ok(threads) => {
+                let live = threads
+                    .iter()
+                    .filter(|t| t.status != ThreadStatus::Archived);
+                for t in live.filter(|t| crate::thread::starts(t)) {
+                    match self.thread_handle(&t.id) {
+                        Ok(handle) => {
+                            let _ = handle.send(ThreadCmd::StartCutOff);
+                        }
+                        Err(err) => {
+                            tracing::warn!(thread = %t.id, err = %err.message, "who has the chat");
+                        }
+                    }
+                }
                 let mut resumes = lock(&self.limit_resumes);
                 for t in threads {
                     if t.status != ThreadStatus::Archived

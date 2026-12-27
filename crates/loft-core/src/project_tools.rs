@@ -7,7 +7,7 @@
 //! has itself (`agent_limits`). What it writes to others is marked as an
 //! agent's, by the app.
 
-use crate::agent_limits::{one_line, rank};
+use crate::agent_limits::{one_line, thread_level, writer};
 use crate::projects::{sender, wire};
 use crate::thread::{Outgoing, Room, ThreadCmd};
 use crate::worktrees::blocking;
@@ -421,7 +421,7 @@ impl Core {
                 text: task,
                 attachments: Vec::new(),
                 from: Some(MessageFrom::Coordinator),
-                most: Some(self.mode_or_default(&caller.me.harness, caller.me.permission_mode)),
+                most: Some(writer(&caller.me)),
             },
             Some(persons) => Outgoing {
                 from: Some(MessageFrom::Forwarded {
@@ -456,10 +456,7 @@ impl Core {
         } else {
             ThreadWorkspace::Local
         };
-        // Never more rights than the coordinator has.
-        let mine = self.mode_or_default(&caller.me.harness, caller.me.permission_mode);
-        let its = self.mode_or_default(&thread.harness, thread.permission_mode);
-        thread.permission_mode = Some(if rank(its) > rank(mine) { mine } else { its });
+        self.hold_to(&mut thread, &caller.me);
 
         self.create_with_message(&mut thread, message)?;
         if let Some(id) = wire(thread.id.as_str()).filter(|_| forwarded) {
@@ -494,6 +491,27 @@ impl Core {
             has_task,
         };
         Ok(words::started(&started, nonce()))
+    }
+
+    /// The new `thread` gets no more rights than `me`, whose agent starts it.
+    fn hold_to(&self, thread: &mut Thread, me: &Thread) {
+        let usual = thread.permission_mode;
+        // What `me` has is the most: not left to the agent, which could find
+        // itself a freer one with another model.
+        thread.mode_open = false;
+        if thread.harness != me.harness {
+            // Left unset, another agent would go by its own habits.
+            let mine = thread_level(me.permission_mode);
+            thread.permission_mode = Some(mine.min(thread_level(usual)));
+            return;
+        }
+        let mine = me.permission_mode.filter(|_| !me.mode_unsure);
+        let is_less = matches!((usual, mine), (Some(usual), Some(mine)) if usual < mine);
+        if !is_less {
+            thread.permission_mode = me.permission_mode;
+            thread.mode_id.clone_from(&me.mode_id);
+            thread.mode_unsure = me.mode_unsure;
+        }
     }
 
     /// Whether a project's coordinator has as many threads open as it may.
@@ -619,10 +637,9 @@ impl Core {
             return Err(Problem::ItsYou.into());
         }
         // The person may have given it more since.
-        let mode = self.mode_or_default(&to.harness, to.permission_mode);
-        self.check_agent_grants(&caller.me.id, mode, "the thread it writes to")
+        self.check_agent_reaches(&caller.me.id, to, "the thread it writes to")
             .map_err(trouble)?;
-        let most = Some(self.mode_or_default(&caller.me.harness, caller.me.permission_mode));
+        let most = Some(writer(&caller.me));
         let text = plain(&text);
         let project = &caller.project.id;
         let message = if forward {
@@ -711,8 +728,7 @@ impl Core {
             .and_then(|id| self.load_thread(&id).ok())
             .filter(Thread::is_started)
             .ok_or_else(|| refused(OtherProject::NoCoordinator(other.name.clone())))?;
-        let mode = self.mode_or_default(&to.harness, to.permission_mode);
-        self.check_agent_grants(&caller.me.id, mode, "the coordinator it writes to")
+        self.check_agent_reaches(&caller.me.id, &to, "the coordinator it writes to")
             .map_err(trouble)?;
         let text = plain(&text);
         match self.may_send(&caller.me, &to.id, Some(&other.id), &text) {
@@ -733,7 +749,7 @@ impl Core {
             from: Some(MessageFrom::OtherProject {
                 name: caller.project.name.clone(),
             }),
-            most: Some(self.mode_or_default(&caller.me.harness, caller.me.permission_mode)),
+            most: Some(writer(&caller.me)),
         };
         match self.deliver(&to.id, message).await {
             Ok(true) => Ok(words::sent_to_project(&other.name, words::Reached::Busy)),

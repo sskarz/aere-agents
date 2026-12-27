@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Added for Aere Agents.
 //! Every request there is, from each kind of caller, against the list people
 //! read (`docs/who-may.md`). The person's own program, which may make them
@@ -226,6 +227,8 @@ impl Fixture {
             .handle(Request::SetPermissionMode {
                 thread_id: self.me.id.clone(),
                 mode: Some(mode),
+                id: None,
+                agent: None,
             })
             .await
             .unwrap();
@@ -640,6 +643,14 @@ async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
     };
     let allowed = || f.core.setup_approved(&me.project_id, "echo > ran.txt");
     for decision in [DecisionKind::AllowOnce, DecisionKind::Deny] {
+        // Also with the agent left to its own habits.
+        let unset = Request::SetPermissionMode {
+            thread_id: me.id.clone(),
+            mode: (decision == DecisionKind::Deny).then_some(PermissionMode::Auto),
+            id: None,
+            agent: None,
+        };
+        f.core.handle(unset).await.unwrap();
         let apart = json!({ "agent": "codex", "task": "look", "workplace": "own_copy" });
         let started = call(&f.core, &agent, "start_thread", apart).await;
         assert!(!started.is_error, "{}", started.text);
@@ -696,45 +707,74 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
         let first = thread_in(f.core.handle(run()).await);
         f.at_rest(&first).await;
         spec.prompt = "the agent's own words".into();
+        // None picked is the automatic one: more than the agent has.
         spec.permission_mode = None;
+        let more = f
+            .core
+            .handle_agent(save(Some(&made.id), spec.clone()), &agent);
+        assert_eq!(more.await.unwrap_err().code, ErrorCode::Forbidden);
+        spec.permission_mode = Some(PermissionMode::AskAll);
         let (saved, _) = f.with_a_yes(save(Some(&made.id), spec), &agent).await;
         let saved = automation_in(saved);
         assert_eq!(saved.spec.permission_mode, Some(PermissionMode::AskAll));
-        let next = thread_in(f.core.handle(run()).await);
-        assert_eq!(next.permission_mode, Some(PermissionMode::AskAll));
-        assert_eq!(next.id == first.id, goes_on, "{had:?}");
-        f.at_rest(&next).await;
-        // The person gives that thread more: it is for what they do there.
-        f.core
-            .handle(Request::SetPermissionMode {
-                thread_id: next.id.clone(),
-                mode: Some(PermissionMode::FullAccess),
-            })
-            .await
-            .unwrap();
-        let after = thread_in(f.core.handle(run()).await);
-        assert_ne!(after.id, next.id);
+        let mut after = thread_in(f.core.handle(run()).await);
         assert_eq!(after.permission_mode, Some(PermissionMode::AskAll));
+        assert_eq!(after.id == first.id, goes_on, "{had:?}");
         f.at_rest(&after).await;
+        // The person gives that thread more, or perhaps more: it is for what
+        // they do there.
+        let mine = loft_protocol::ModeInfo {
+            id: Some("mine".into()),
+            ..Default::default()
+        };
+        f.core.set_modes(&after.harness, vec![mine]);
+        for (mode, id) in [
+            (Some(PermissionMode::FullAccess), None),
+            (None, Some("mine")),
+        ] {
+            f.core
+                .handle(Request::SetPermissionMode {
+                    thread_id: after.id.clone(),
+                    mode,
+                    id: id.map(str::to_owned),
+                    agent: None,
+                })
+                .await
+                .unwrap();
+            let next = thread_in(f.core.handle(run()).await);
+            assert_ne!(after.id, next.id, "{mode:?}");
+            assert_eq!(next.permission_mode, Some(PermissionMode::AskAll));
+            f.at_rest(&next).await;
+            after = next;
+        }
         // One with the person's own words goes on wherever they let it.
         let mut spec = saved.spec.clone();
         spec.prompt = "the person's own words".into();
         automation_in(f.core.handle(save(Some(&made.id), spec)).await);
-        f.core
-            .handle(Request::SetPermissionMode {
-                thread_id: after.id.clone(),
-                mode: Some(PermissionMode::AcceptEdits),
-            })
-            .await
-            .unwrap();
-        let theirs = thread_in(f.core.handle(run()).await);
-        assert_eq!(theirs.id, after.id);
-        f.at_rest(&theirs).await;
-        // What the person reads is what that thread runs with.
-        let (_, asked) = f.with_a_yes(run(), &agent).await;
-        let said = asked.detail["decision_reason"].as_str().unwrap();
-        for part in ["thread of its last run", "fake-model", "accept-edits"] {
-            assert!(said.contains(part), "{part}: {said}");
+        for (mode, id, words) in [
+            (Some(PermissionMode::AcceptEdits), None, "accept-edits"),
+            (None, Some("mine"), "permissions of its own"),
+        ] {
+            f.core
+                .handle(Request::SetPermissionMode {
+                    thread_id: after.id.clone(),
+                    mode,
+                    id: id.map(str::to_owned),
+                    agent: None,
+                })
+                .await
+                .unwrap();
+            let theirs = thread_in(f.core.handle(run()).await);
+            assert_eq!(theirs.id, after.id);
+            f.at_rest(&theirs).await;
+            // What the person reads is what that thread runs with.
+            let (ran, asked) = f.with_a_yes(run(), &agent).await;
+            f.at_rest(&thread_in(ran)).await;
+            let said = asked.detail["decision_reason"].as_str().unwrap();
+            for part in ["thread of its last run", "fake-model", words] {
+                assert!(said.contains(part), "{part}: {said}");
+            }
+            assert!(!said.contains("read-only"), "{said}");
         }
     }
 }
@@ -762,8 +802,11 @@ impl loft_harness::Harness for Another {
         &self,
         _env: &std::collections::HashMap<String, String>,
         _binary: Option<std::path::PathBuf>,
-    ) -> anyhow::Result<Vec<ModelInfo>> {
-        Ok(vec![model("asked anew")])
+    ) -> anyhow::Result<loft_harness::Offered> {
+        Ok(loft_harness::Offered {
+            models: vec![model("asked anew")],
+            ..Default::default()
+        })
     }
 }
 
@@ -811,7 +854,7 @@ async fn an_agent_hears_little_of_the_agents_set_up() {
             false => f.core.handle_agent(list, &agent).await,
         };
         match answer.unwrap() {
-            Response::Models { models } => models[0].id.clone(),
+            Response::Models { models, .. } => models[0].id.clone(),
             other => panic!("{other:?}"),
         }
     };
@@ -827,15 +870,30 @@ async fn an_agent_hears_little_of_the_agents_set_up() {
 async fn another_agent_is_told_its_mode() {
     let f = Fixture::new().await;
     f.at_rest(&f.me).await;
-    let unset = f.core.load_thread(&f.me.id).unwrap().permission_mode;
-    assert_eq!(unset, None);
+    let to_another = || {
+        let mut req = spawn(&f.me);
+        if let Request::SpawnThread { harness, .. } = &mut req {
+            *harness = Some(HarnessId("another".into()));
+        }
+        req
+    };
+    // Nobody picked one yet: the agent's own automatic mode. For an agent it
+    // starts that is the most, not left to that one.
+    let auto = Some(PermissionMode::Auto);
     let same = thread_in(f.core.handle(spawn(&f.me)).await);
-    assert_eq!(same.permission_mode, None);
-    let mut req = spawn(&f.me);
-    if let Request::SpawnThread { harness, .. } = &mut req {
-        *harness = Some(HarnessId("another".into()));
-    }
-    let other = thread_in(f.core.handle(req).await);
+    assert_eq!((same.permission_mode, same.mode_open), (auto, false));
+    let other = thread_in(f.core.handle(to_another()).await);
+    assert_eq!((other.permission_mode, other.mode_open), (auto, false));
+    let unset = Request::SetPermissionMode {
+        thread_id: f.me.id.clone(),
+        mode: None,
+        id: None,
+        agent: None,
+    };
+    f.core.handle(unset).await.unwrap();
+    let same = thread_in(f.core.handle(spawn(&f.me)).await);
+    assert_eq!((same.permission_mode, same.mode_open), (None, false));
+    let other = thread_in(f.core.handle(to_another()).await);
     assert_eq!(other.permission_mode, Some(PermissionMode::AskAll));
 }
 

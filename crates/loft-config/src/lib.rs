@@ -494,6 +494,11 @@ pub struct ThreadsConfig {
     /// A thread its agent's usage limit stopped carries on by itself when
     /// the limit resets (each thread can also be told to, one at a time).
     pub resume_at_reset: bool,
+    /// An agent is nearly out of its plan, or its limit stopped it: `ask`
+    /// whether another goes on, or hand the thread over without a question,
+    /// to the one with the most left (`most_left`) or to one agent (its
+    /// id). The other agent's maker then gets the conversation.
+    pub when_low: String,
     /// After each turn, offer the agent's guess at the next message in the
     /// empty composer (Tab takes it). The agent is asked once, the way
     /// thread titles are written. Off unless asked for: it is a request
@@ -514,6 +519,7 @@ impl Default for ThreadsConfig {
             compact_idle_minutes: 60,
             compact_min_tokens: 100_000,
             resume_at_reset: false,
+            when_low: "ask".into(),
             suggest_next: false,
             codex_note: false,
         }
@@ -1040,7 +1046,9 @@ pub struct HarnessConfig {
     pub path: String,
     /// `"auto"` = the harness's own default model.
     pub default_model: String,
-    /// `"harness-default"` or one of the canonical modes.
+    /// One of the canonical modes: `"auto"` is the agent's own mode for
+    /// working by itself, or what it has by itself if it lists none.
+    /// `"harness-default"` = always what it has by itself.
     pub default_permission_mode: String,
     /// Reasoning effort for new threads; `"auto"` = the model's default.
     pub default_effort: String,
@@ -1062,7 +1070,7 @@ impl Default for HarnessConfig {
         Self {
             path: "auto".into(),
             default_model: "auto".into(),
-            default_permission_mode: "harness-default".into(),
+            default_permission_mode: "auto".into(),
             default_effort: "auto".into(),
             idle_timeout_minutes: 10,
             extra_args: Vec::new(),

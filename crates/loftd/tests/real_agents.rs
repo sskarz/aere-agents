@@ -12,6 +12,7 @@
 //! `.github/workflows/agents.yml` does it on each system. Run it with an
 //! agent's new release before relying on that.
 
+use loft_harness::modes::Picked;
 use loft_harness::{
     Harness, HarnessEvent, SessionCommand, SessionConfig, SessionHandle, TurnInput,
 };
@@ -326,6 +327,10 @@ impl Computer {
             mcp_servers: vec![],
             allowed_tools: vec![],
             standing_note: None,
+            mode_id: None,
+            mode_open: false,
+            modes: vec![],
+            own_mode: None,
             left_mode: false,
             private_dir: Some(self.path("aere/private")),
             project_files: loft_harness::ProjectFiles::BringNothing,
@@ -438,18 +443,7 @@ async fn a_command_in_codex_s_sandbox_does_not_reach_the_engine() {
     let there = tokio::time::timeout(HUNG, coming.recv()).await;
     assert_eq!(there, Ok(Some(())), "it gets there outside the sandbox");
 
-    // Said outright: on Windows Codex asks the system where home is.
-    let codex_home = computer.path("person").join(".codex");
-    std::fs::create_dir_all(&codex_home).unwrap();
-    let home = codex_home.to_str().unwrap().to_owned();
-    computer.env.insert("CODEX_HOME".into(), home);
-    let settings = format!(
-        "model = \"m\"\nmodel_provider = \"s\"\n[model_providers.s]\nname = \"s\"\n\
-         base_url = \"{model}/v1\"\nenv_key = \"STAND_IN\"\nwire_api = \"responses\"\n\
-         [windows]\nsandbox = \"unelevated\"\n"
-    );
-    std::fs::write(codex_home.join("config.toml"), settings).unwrap();
-    computer.env.insert("STAND_IN".into(), "none".into());
+    codex_settings(&mut computer, &model);
     let call = if cfg!(windows) { "& " } else { "" };
     let command = format!("{call}'{program}' --home '{}' web", computer.text("aere"));
     computer.calls(
@@ -484,16 +478,7 @@ async fn a_command_in_codex_s_sandbox_does_not_reach_the_engine() {
 async fn claude_code_keeps_out_of_the_private_folder() {
     use PermissionMode::*;
     let (mut computer, model) = Computer::new().await;
-    for (name, value) in [
-        ("ANTHROPIC_BASE_URL", model.as_str()),
-        ("ANTHROPIC_API_KEY", "none"),
-        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-        ("ENABLE_TOOL_SEARCH", "false"),
-        // Full access is refused to the root user of a container otherwise.
-        ("IS_SANDBOX", "1"),
-    ] {
-        computer.env.insert(name.into(), value.into());
-    }
+    claude_settings(&mut computer, &model);
     let read = |file: &str| json!({ "file_path": computer.text(file) });
     let claude = loft_harness_claude::ClaudeHarness;
     for mode in [
@@ -606,6 +591,114 @@ async fn opencode_keeps_the_person_s_rules() {
     let heard = session.turn(&computer).await;
     session.close().await;
     assert!(!heard.is_empty() && !heard.contains(KEPT), "{heard}");
+}
+
+/// Each agent in modes of its own, picked by its own names for them: as it
+/// starts, and while it runs.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
+    let codex = loft_harness_codex::CodexHarness;
+    let claude = loft_harness_claude::ClaudeHarness;
+    let opencode = loft_harness_acp::AcpHarness::opencode();
+    /// How it is told to write a file: with its path, or a command for that.
+    type Write = fn(&str, &str) -> Value;
+    let agents: [(&'static dyn Harness, &str, &str, Write); 3] = [
+        (
+            Box::leak(Box::new(codex)),
+            ":read-only",
+            ":workspace",
+            |_, command| json!({ "cmd": command, "command": command }),
+        ),
+        (
+            Box::leak(Box::new(claude)),
+            "plan",
+            "acceptEdits",
+            |path, _| json!({ "file_path": path, "content": "x" }),
+        ),
+        (
+            Box::leak(Box::new(opencode)),
+            "plan",
+            "build",
+            |path, _| json!({ "filePath": path, "content": "x" }),
+        ),
+    ];
+    for (agent, reads, writes, input) in agents {
+        let (mut computer, model) = Computer::new().await;
+        codex_settings(&mut computer, &model);
+        claude_settings(&mut computer, &model);
+        opencode_settings(&mut computer, &model, "project", json!({}));
+        let env = computer.env.clone();
+        let list = tokio::task::spawn_blocking(move || agent.list_models(&env, None));
+        let modes = list.await.unwrap().unwrap().modes;
+        let pick = |id: &str| {
+            let mode = modes.iter().find(|m| m.id.as_deref() == Some(id));
+            Picked::by_id(mode.unwrap_or_else(|| panic!("no {id} in {modes:?}")))
+        };
+
+        let mut cfg = computer.session(None);
+        let first = pick(reads);
+        (cfg.permission_mode, cfg.mode_id) = (first.level, first.id);
+        cfg.modes = modes.clone();
+        cfg.new_session_id = Some(uuid());
+        let mut session = Session::open(agent, cfg);
+        // Whatever it asks: what it may do by itself is what counts here.
+        session.answer = DecisionKind::Deny;
+        for (n, mode) in [reads, writes, reads].into_iter().enumerate() {
+            if n > 0 {
+                let mode = SessionCommand::SetPermissionMode(pick(mode));
+                session.handle.commands.send(mode).unwrap();
+            }
+            let file = computer.path(&format!("project/new-{n}"));
+            let path = file.to_str().unwrap();
+            let command = match cfg!(windows) {
+                true => format!("Set-Content -Path '{path}' -Value x"),
+                false => format!("echo x > '{path}'"),
+            };
+            computer.calls(
+                &["Write", "write", "exec_command", "shell_command"],
+                input(path, &command),
+            );
+            let heard = session.turn(&computer).await;
+            assert!(!heard.is_empty(), "{mode}: {:#?}", session.seen);
+            assert_eq!(
+                file.exists(),
+                mode == writes,
+                "{} in {mode}: {heard}, {:#?}",
+                agent.id().as_str(),
+                session.seen
+            );
+        }
+        session.close().await;
+    }
+}
+
+fn codex_settings(computer: &mut Computer, model: &str) {
+    // Said outright: on Windows Codex asks the system where home is.
+    let codex_home = computer.path("person").join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    let home = codex_home.to_str().unwrap().to_owned();
+    computer.env.insert("CODEX_HOME".into(), home);
+    let settings = format!(
+        "model = \"m\"\nmodel_provider = \"s\"\n[model_providers.s]\nname = \"s\"\n\
+         base_url = \"{model}/v1\"\nenv_key = \"STAND_IN\"\nwire_api = \"responses\"\n\
+         [windows]\nsandbox = \"unelevated\"\n"
+    );
+    std::fs::write(codex_home.join("config.toml"), settings).unwrap();
+    computer.env.insert("STAND_IN".into(), "none".into());
+}
+
+fn claude_settings(computer: &mut Computer, model: &str) {
+    for (name, value) in [
+        ("ANTHROPIC_BASE_URL", model),
+        ("ANTHROPIC_API_KEY", "none"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("ENABLE_TOOL_SEARCH", "false"),
+        // Full access is refused to the root user of a container otherwise.
+        ("IS_SANDBOX", "1"),
+    ] {
+        computer.env.insert(name.into(), value.into());
+    }
 }
 
 fn opencode_settings(computer: &mut Computer, model: &str, project: &str, theirs: Value) {

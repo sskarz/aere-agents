@@ -154,8 +154,22 @@ pub struct Thread {
     /// Working directory the agent runs in (repo root or worktree).
     pub cwd: String,
     pub model: Option<String>,
-    /// `None` = the harness's own default (decided; PLAN §2.7).
+    /// How much its agent may do. `None` = whatever the agent has by itself.
+    /// With a `mode_id` whose level isn't known, the least there is.
     pub permission_mode: Option<PermissionMode>,
+    /// The agent's own mode that was picked (`ModeInfo::id`). `None` = the
+    /// one that fits `permission_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    /// Nobody picked the mode: the agent works in its own Auto, or as it does
+    /// by itself if it has none. `permission_mode` and `mode_id` say in which
+    /// one it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_open: bool,
+    /// The agent's mode may let it do more than `permission_mode` says: one
+    /// of its own that nobody knows, or that it works in by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_unsure: bool,
     /// Reasoning effort (`low` … `max`); `None` = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -187,10 +201,25 @@ pub struct Thread {
     /// is): with no turn running, the thread is waiting on these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
+    /// Its agent has to be started again once those are done and it has said
+    /// what came of them, and takes no message before. `Request::Interrupt` ends them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starts_again: bool,
     /// The last turn was stopped by the agent's usage limit. Gone when the
     /// next turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<LimitStop>,
+    /// The agent has nearly used up its plan, or a limit stopped it: which
+    /// agents could go on in its place (`Request::HandOff`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low: Option<LowUsage>,
+    /// The person's setting has just changed the agent, because the one
+    /// before ran low: said with the next message (`ItemBody::Handoff`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ran_low: bool,
+    /// The agent it had before, as long as the one it has now hasn't worked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Box<LeftAgent>>,
     /// Started by this automation (one of its runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_id: Option<AutomationId>,
@@ -269,12 +298,21 @@ pub struct HarnessSessionState {
     /// have it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_mode: bool,
+    /// The mode this harness's conversation began in by itself, for an agent
+    /// that keeps the last one it was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_mode: Option<String>,
+    /// The modes the agent offers in this conversation, where they aren't
+    /// the ones `ListModels` answers with (OpenCode's differ by project).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<crate::ModeInfo>,
 }
 
 impl Thread {
-    /// Idle, but waiting on background work it started.
+    /// Idle, but waiting on background work it started, or for its word on it.
     pub fn is_waiting(&self) -> bool {
-        !self.waiting_on.is_empty() && matches!(self.status, ThreadStatus::Idle)
+        (!self.waiting_on.is_empty() || self.starts_again)
+            && matches!(self.status, ThreadStatus::Idle)
     }
 }
 
@@ -321,6 +359,9 @@ impl Thread {
             cwd,
             model,
             permission_mode,
+            mode_id,
+            mode_open,
+            mode_unsure,
             effort,
             native_session_id,
             status,
@@ -333,7 +374,11 @@ impl Thread {
             started_at_ms,
             draft,
             waiting_on,
+            starts_again,
             limit,
+            low,
+            ran_low,
+            left,
             automation_id,
             pull_request,
             landed,
@@ -350,6 +395,9 @@ impl Thread {
             cwd: cwd.clone(),
             model: model.clone(),
             permission_mode: *permission_mode,
+            mode_id: mode_id.clone(),
+            mode_open: *mode_open,
+            mode_unsure: *mode_unsure,
             effort: effort.clone(),
             native_session_id: native_session_id.clone(),
             status: *status,
@@ -362,7 +410,11 @@ impl Thread {
             started_at_ms: *started_at_ms,
             draft: draft.clone(),
             waiting_on: waiting_on.clone(),
+            starts_again: *starts_again,
             limit: *limit,
+            low: low.clone(),
+            ran_low: *ran_low,
+            left: left.clone(),
             automation_id: automation_id.clone(),
             pull_request: pull_request.clone(),
             landed: *landed,
@@ -514,6 +566,89 @@ pub struct LimitStop {
     pub resume: bool,
 }
 
+/// The agent that worked last in a thread, and the thread as it was with it
+/// (`Thread::left`): whoever goes back to it finds everything so.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeftAgent {
+    pub agent: HarnessId,
+    /// As in `Thread`, and so the next three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_open: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_unsure: bool,
+    /// The person has picked a mode since: that one counts, or where `limit`
+    /// is set the lower of the two.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_is_old: bool,
+    /// The limit that stopped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LimitStop>,
+    #[serde(default)]
+    pub stage: LeftStage,
+}
+
+/// How far the agent after it has come.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftStage {
+    /// It is picked, and waits for a message.
+    #[default]
+    Picked,
+    /// It is to go on with the turn that was cut off.
+    Starts,
+    /// It has taken that up.
+    Began,
+    /// It can't before the person picks another mode, and does then.
+    NeedsMode,
+}
+
+/// What an agent that takes over was told, in short (`ItemBody::Handoff`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Told {
+    /// The first thing the person asked for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked: String,
+    /// The last, if there was more than one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last: String,
+    /// What the agent before said last.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub got_to: String,
+}
+
+/// `Thread::low`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LowUsage {
+    /// Percent used of the limit that ends its work first. `None`: a limit
+    /// stopped it, and that is all it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u8>,
+    /// When that limit resets, if the agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    /// Who could go on, the one with the most left first. Empty: nobody
+    /// has enough.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<OtherAgent>,
+    /// The person stays with this agent: not offered again before the limit
+    /// has reset or stops the agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staying: bool,
+}
+
+/// An agent that could go on with a thread (`LowUsage::others`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OtherAgent {
+    pub harness: HarnessId,
+    /// Percent of its plan left; `None`: the agent doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u8>,
+}
+
 /// A message waiting in a thread's queue: sent, in order, as each turn
 /// completes. The daemon holds it, so it outlives the window that typed it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -527,13 +662,24 @@ pub struct QueuedMessage {
     /// Who wrote it, when that wasn't the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<MessageFrom>,
-    /// An agent wrote it, with this mode. While the thread has more, the
-    /// message waits for the person to send it.
+    /// The agent that wrote it. While the thread may do more than that one,
+    /// the message waits for the person to send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub most: Option<PermissionMode>,
+    pub most: Option<Writer>,
     /// It does so now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_held: bool,
+}
+
+/// An agent that wrote to another, and the mode it was in then
+/// (`Thread::permission_mode`, `Thread::mode_id`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Writer {
+    pub agent: HarnessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
 }
 
 /// Who a message to an agent comes from, when it isn't the person. The
@@ -721,8 +867,9 @@ pub enum ThreadStatus {
     Archived,
 }
 
-/// Agentloft's canonical permission modes (PLAN §2.7).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// Agentloft's canonical permission modes (PLAN §2.7), from the one that lets
+/// an agent do the least to the one that lets it do everything.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
     ReadOnly,
@@ -761,7 +908,7 @@ pub struct Turn {
     pub acted: bool,
     /// Of the message it is about: [`QueuedMessage::most`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub most: Option<PermissionMode>,
+    pub most: Option<Writer>,
     /// How full the agent's context was at its latest step in this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUse>,
@@ -870,6 +1017,20 @@ pub enum ItemBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<HandoffDelivery>,
         text: String,
+        /// `text` in short, for the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        told: Option<Box<Told>>,
+        /// The person's setting changed the agent, because the one before
+        /// ran low (`[threads] when_low`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ran_low: bool,
+        /// The new agent goes on with a turn that was cut off: the message
+        /// after this is the engine's, not the person's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        carries_on: bool,
+        /// A limit had ended that turn, not a mistake or a stop.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        after_limit: bool,
     },
     UserMessage {
         text: String,

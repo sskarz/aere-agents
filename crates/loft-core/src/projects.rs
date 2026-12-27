@@ -233,6 +233,8 @@ struct Known {
     is_resolved: bool,
     tasks: usize,
     tasks_ended: Option<Duration>,
+    /// Its agent has to start again, and takes no message before.
+    starts_again: bool,
     turn: Option<TurnId>,
     /// The person wrote the message of the running turn.
     is_persons: bool,
@@ -495,6 +497,7 @@ impl Known {
             is_resolved: is_put_away(thread),
             tasks: 0,
             tasks_ended: None,
+            starts_again: false,
             turn: None,
             is_persons: false,
             is_quiet: false,
@@ -525,7 +528,7 @@ impl Known {
 
     /// For a coordinator: a message may go to it.
     fn is_free(&self) -> bool {
-        self.turn.is_none() && self.queue == 0 && self.rests.is_none()
+        self.turn.is_none() && !self.starts_again && self.queue == 0 && self.rests.is_none()
     }
 }
 
@@ -910,6 +913,9 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
                 Rest::after(turn)
             };
             true
+        }
+        Event::ThreadUpdated { thread } => {
+            std::mem::replace(&mut known.starts_again, thread.starts_again) != thread.starts_again
         }
         Event::QueueUpdated { queue, .. } => {
             known.queue = in_line(queue);
@@ -2102,17 +2108,15 @@ impl Core {
                 self.with_store(|s| Ok((s.thread(id)?, s.items(id)?, s.queue(id)?)))?;
             let Some(thread) = thread else { continue };
             let Some(role) = &thread.role else { continue };
-            let mode = self.mode_or_default(&thread.harness, thread.permission_mode);
             // What the person put into the turn themselves is theirs.
-            let most = |from: &Option<MessageFrom>| turn.most.filter(|_| from.is_some());
+            let most = |from: &Option<MessageFrom>| turn.most.clone().filter(|_| from.is_some());
             let queued = |text: String, attachments, from| QueuedMessage {
                 id: self.next_queued_id(),
                 text,
                 attachments,
                 queued_at_ms: now_ms(),
                 most: most(&from),
-                is_held: most(&from)
-                    .is_some_and(|most| agent_limits::rank(mode) > agent_limits::rank(most)),
+                is_held: most(&from).is_some_and(|by| agent_limits::has_more(&thread, &by)),
                 from,
             };
             let mut resumed: Vec<QueuedMessage> =
@@ -2342,6 +2346,19 @@ pub(crate) fn after_cut_off(
     };
     // One that the agent began by itself has none to give again.
     let has_message = of_turn().any(|i| matches!(i.body, ItemBody::UserMessage { .. }));
+    // Another agent was to go on for one at its limit: that one has the chat
+    // back (`ThreadCmd::StartCutOff`), and nobody goes on by themselves.
+    let is_given_back = of_turn().any(|item| {
+        let ItemBody::Handoff {
+            carries_on,
+            after_limit,
+            ..
+        } = item.body
+        else {
+            return false;
+        };
+        carries_on && after_limit
+    });
     let has_begun = turn.acted
         || !has_message
         || of_turn().any(|item| match &item.body {
@@ -2350,6 +2367,7 @@ pub(crate) fn after_cut_off(
             _ => false,
         });
     Ok(match role {
+        _ if !has_begun && is_given_back => AfterCutOff::Rests,
         _ if !has_begun => AfterCutOff::Again,
         ThreadRole::Coordinator => AfterCutOff::Looks,
         ThreadRole::Thread { .. } => AfterCutOff::Rests,

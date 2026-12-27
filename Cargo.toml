@@ -25,6 +25,7 @@ aere-inbox = { path = "crates/aere-inbox" }
 aere-wire = { path = "crates/aere-wire" }
 aere-notes = { path = "crates/aere-notes" }
 aere-ink = { path = "crates/aere-ink" }
+aere-limits = { path = "crates/aere-limits" }
 aere-cue = { path = "crates/aere-cue" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
@@ -66,6 +67,7 @@ bytes = "1"
 
 # data
 serde = { version = "1", features = ["derive"] }
+shlex = "2.0.1"
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 unicode-normalization = "0.1"

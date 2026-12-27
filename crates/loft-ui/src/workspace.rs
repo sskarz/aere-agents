@@ -4216,9 +4216,14 @@ impl WorkspaceView {
     }
 
     pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.store.read(cx).selected.clone()
-            && self.is_running(&id, cx)
-        {
+        let store = self.store.read(cx);
+        let Some(id) = store.selected.clone() else {
+            return;
+        };
+        let starts_again = (store.threads.get(&id))
+            .and_then(|t| t.read(cx).model.as_ref())
+            .is_some_and(|m| m.thread.starts_again);
+        if starts_again || self.is_running(&id, cx) {
             self.store.update(cx, |s, cx| s.interrupt(id, cx));
         }
     }
@@ -5091,6 +5096,9 @@ impl WorkspaceView {
             .collect();
         let asked = model.open_requests().count();
         let waiting = pinned.is_empty() && asked > 0;
+        let pinned: Vec<AnyElement> = (pinned.into_iter())
+            .chain(crate::picks_up::low_card(model, &self.store, p))
+            .collect();
         // Nothing said yet, and nothing waiting to be.
         let empty = model.items.is_empty()
             && !state
@@ -5131,7 +5139,15 @@ impl WorkspaceView {
             .effort
             .as_deref()
             .map(|e| crate::model_picker::effort_label(e).to_owned());
-        let current_mode = model.thread.permission_mode;
+        let current_mode = {
+            use crate::model_picker::mode_name;
+            use loft_protocol::mode_of;
+            let modes = self.store.read(cx).modes_of(&model.thread);
+            let (level, id) = mode_of(&model.thread, modes);
+            // One of unknown reach is shown by its name alone.
+            let known = level.filter(|_| !model.thread.mode_unsure);
+            level.map(|_| (known, mode_name(modes, level, id)))
+        };
         let harness = model.thread.harness.clone();
         let scroller_state = state.scroller.clone();
         let following = scroller_state.read(cx).is_following_tail();
@@ -5269,7 +5285,7 @@ impl WorkspaceView {
         };
 
         let drop_accent = p.accent;
-        let action = if running {
+        let action = if running || model.thread.starts_again {
             let id = thread_id.clone();
             let stop = div().size(px(11.)).rounded(px(2.)).bg(p.background);
             let tip = if stop_hint.is_empty() {
@@ -6022,17 +6038,23 @@ impl WorkspaceView {
         let store = self.store.clone();
         let id = thread_id.clone();
         let picker = cx.new(|cx| crate::model_picker::ModelPicker::new(store, id, window, cx));
-        let sub = cx.subscribe_in(&picker, window, |this, _, event, window, cx| match event {
-            crate::model_picker::PickerEvent::Close => {
-                this.picker_open = false;
-                if let Some(id) = this.store.read(cx).selected.clone()
-                    && let Some(composer) = this.composers.get(&id)
-                {
-                    composer.update(cx, |c, cx| c.focus(window, cx));
+        let sub = cx.subscribe_in(
+            &picker,
+            window,
+            |this, picker, event, window, cx| match event {
+                crate::model_picker::PickerEvent::Close => {
+                    this.picker_open = false;
+                    let id = picker.read(cx).thread_id().clone();
+                    this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
+                    if let Some(id) = this.store.read(cx).selected.clone()
+                        && let Some(composer) = this.composers.get(&id)
+                    {
+                        composer.update(cx, |c, cx| c.focus(window, cx));
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        });
+            },
+        );
         // Only threads still shown keep theirs.
         let layout = &self.store.read(cx).layout;
         self.model_pickers
@@ -6051,7 +6073,7 @@ impl WorkspaceView {
         harness: &HarnessId,
         model_name: String,
         effort_name: Option<String>,
-        mode: Option<loft_protocol::PermissionMode>,
+        mode: Option<(Option<loft_protocol::PermissionMode>, SharedString)>,
         roomy: bool,
         p: &Palette,
         window: &mut Window,
@@ -6067,10 +6089,10 @@ impl WorkspaceView {
             (roomy || model_name == agent).then(|| (agent.to_owned(), p.foreground)),
             (model_name != agent).then_some((model_name, p.foreground)),
             // The permission mode, when one is chosen.
-            mode.map(|chosen| {
-                let full = chosen == loft_protocol::PermissionMode::FullAccess;
+            mode.map(|(level, name)| {
+                let full = level == Some(loft_protocol::PermissionMode::FullAccess);
                 let color = if full { p.warning } else { p.foreground };
-                (crate::model_picker::mode_short(mode).to_owned(), color)
+                (name.to_string(), color)
             }),
             effort_name.map(|effort| (effort, p.foreground)),
         ];
@@ -6127,6 +6149,9 @@ impl WorkspaceView {
                     this.picker_open = *open;
                     if *open {
                         picker.update(cx, |p, cx| p.reset(window, cx));
+                    } else {
+                        let id = picker.read(cx).thread_id().clone();
+                        this.store.update(cx, |s, cx| s.agent_chosen(id, cx));
                     }
                     cx.notify();
                 }
@@ -7138,7 +7163,7 @@ fn round_button(
 pub(crate) fn mode_label(mode: Option<loft_protocol::PermissionMode>) -> &'static str {
     use loft_protocol::PermissionMode::*;
     match mode {
-        None => "Default permissions",
+        None => "The agent's own default",
         Some(ReadOnly) => "Read-only (plan)",
         Some(AskAll) => "Ask before acting",
         Some(AcceptEdits) => "Auto-accept edits",
@@ -8408,7 +8433,7 @@ const SETTINGS_TEMPLATE: &str = r##"# Agentloft settings — changes apply live.
 
 [harness.claude]
 # path = "auto"
-# default_permission_mode = "harness-default"
+# default_permission_mode = "auto"
 "##;
 
 /// A thread's numbers over all its turns: how full the context is now,

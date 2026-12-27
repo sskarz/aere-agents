@@ -967,6 +967,8 @@ impl Lead {
         let set = Request::SetPermissionMode {
             thread_id: chat.clone(),
             mode: Some(mode),
+            id: None,
+            agent: None,
         };
         self.daemon.core.handle(set).await.unwrap();
     }

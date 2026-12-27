@@ -457,11 +457,11 @@ impl Render for BoardPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use loft_protocol::{HarnessId, PullRequest, PullRequestChecks, ThreadId};
 
-    fn thread(status: ThreadStatus) -> Thread {
+    pub(crate) fn thread(status: ThreadStatus) -> Thread {
         Thread {
             id: ThreadId::new(),
             project_id: ProjectId("p".into()),
@@ -470,6 +470,9 @@ mod tests {
             cwd: "/tmp".into(),
             model: None,
             permission_mode: None,
+            mode_id: None,
+            mode_open: false,
+            mode_unsure: false,
             effort: None,
             native_session_id: None,
             status,
@@ -483,6 +486,10 @@ mod tests {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
+            left: None,
+            starts_again: false,
             automation_id: None,
             pull_request: None,
             landed: false,
