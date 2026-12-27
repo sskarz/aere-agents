@@ -84,9 +84,6 @@ impl Paths {
     pub fn db_file(&self) -> PathBuf {
         self.private_dir().join("agentloft.db")
     }
-    pub fn backups_dir(&self) -> PathBuf {
-        self.private_dir().join("backups")
-    }
     pub fn run_dir(&self) -> PathBuf {
         self.home.join("run")
     }
@@ -184,7 +181,7 @@ impl Paths {
     /// Create the directory layout. `private/` and `run/` are the person's
     /// alone (0700).
     pub fn ensure_dirs(&self) -> Result<()> {
-        for dir in [&self.home, &self.logs_dir(), &self.backups_dir()] {
+        for dir in [&self.home, &self.logs_dir()] {
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         // The user's only: it holds every conversation, agents' API keys

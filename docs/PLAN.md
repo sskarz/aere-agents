@@ -522,7 +522,7 @@ Layout uses gpui-kit `Resizable` and `Dock`. The right dock can be split. The bo
 private/                      # the engine's own (docs/who-may.md):
   config.toml                 # user config (hand-editable; UI writes via toml_edit preserving comments)
   agentloft.db (+ -wal, -shm) # SQLite, owned exclusively by agentloftd
-  backups/                    # pre-migration VACUUM INTO snapshots (keep last 5)
+  agentloft.db.before-upgrade # as it was before the last migration
   logs/agentloftd.log  logs/agentloft.log   # tracing JSON, daily rotation, 7 days
   app.key  web/  browser/     # who may control the engine; the agents' browser
   login-env.json  setup-approved.json  commands-allowed.json

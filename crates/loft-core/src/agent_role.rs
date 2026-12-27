@@ -12,14 +12,14 @@
 //! What an agent may then do with a request it is allowed, given its
 //! thread's permission mode, is in `agent_limits`.
 
-use crate::agent_limits::{label as mode_label, one_line, shorten};
+use crate::agent_limits::{label as mode_label, one_line, quoted, shorten};
 use crate::devices::check_install_path;
 use crate::sites::Wanted;
 use crate::{Core, CoreResult};
 use loft_protocol::{
-    Automation, AutomationId, AutomationSpec, DeviceApp, DeviceId, DevicePlatform, DeviceSetting,
-    ErrorBody, ErrorCode, ForkKind, MAX_AGENT_FRAME_LEN, PermissionMode, Request, Response,
-    Schedule, SecretString, Thread, ThreadId, thread_ref,
+    Automation, AutomationId, AutomationSpec, DeviceApp, DeviceId, DeviceInfo, DevicePlatform,
+    DeviceSetting, ErrorBody, ErrorCode, ForkKind, MAX_AGENT_FRAME_LEN, PermissionMode, Request,
+    Response, Schedule, SecretString, Thread, ThreadId, thread_ref,
 };
 use std::sync::{Arc, Mutex, PoisonError};
 use subtle::ConstantTimeEq as _;
@@ -329,7 +329,7 @@ impl Core {
                     let title = self.load_thread(thread_id)?.title;
                     self.ask(
                         agent,
-                        format!("stop the thread “{}”", one_line(&title, MAX_NAME)),
+                        format!("stop the thread {}", quoted(&title, MAX_NAME)),
                         "The agent asked to stop another thread's running turn, one it \
                          didn't start."
                             .into(),
@@ -539,11 +539,11 @@ impl Core {
         if id.phone_serial().is_none() {
             return Ok(());
         }
-        let name = self.device_name(id).await?;
+        let device = self.device_asked_about(id).await?;
         self.ask_about_device(
             agent,
             Wanted::Phone(id.clone()),
-            format!("use your phone “{name}”"),
+            format!("use {}", named(&device)),
             "The agent sees and does there what you can.",
         )
         .await
@@ -551,7 +551,7 @@ impl Core {
 
     /// What is on a device, and what it may do there.
     async fn ask_about_apps(self: &Arc<Self>, agent: &AgentPass, id: &DeviceId) -> CoreResult<()> {
-        let name = self.device_name(id).await?;
+        let device = self.device_asked_about(id).await?;
         // Nothing the agent is held in holds what it installs there.
         let reason = match id.platform() {
             Some(DevicePlatform::Ios) => {
@@ -562,7 +562,10 @@ impl Core {
         self.ask_about_device(
             agent,
             Wanted::Apps(id.clone()),
-            format!("install and remove apps on “{name}”, and set what they may do there"),
+            format!(
+                "install and remove apps on {}, and set what they may do there",
+                named(&device)
+            ),
             reason,
         )
         .await
@@ -584,16 +587,13 @@ impl Core {
         if agent.is_over() { Err(over()) } else { Ok(()) }
     }
 
-    /// What a card calls device `id`.
-    async fn device_name(&self, id: &DeviceId) -> CoreResult<String> {
+    async fn device_asked_about(&self, id: &DeviceId) -> CoreResult<DeviceInfo> {
         if self.devices.info(id).is_none() {
             self.devices.refresh().await;
         }
-        let device = self
-            .devices
+        self.devices
             .info(id)
-            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))?;
-        Ok(one_line(&device.name, MAX_NAME))
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such device"))
     }
 
     /// An automation an agent wants to create (`id: None`) or change.
@@ -636,14 +636,14 @@ impl Core {
         }
         let title = match &before {
             Some(before) if before.spec.name != spec.name => format!(
-                "change the automation “{}” (now “{}”)",
-                one_line(&before.spec.name, MAX_NAME),
-                one_line(&spec.name, MAX_NAME)
+                "change the automation {} (now {})",
+                quoted(&before.spec.name, MAX_NAME),
+                quoted(&spec.name, MAX_NAME)
             ),
             before => format!(
-                "{} the automation “{}”",
+                "{} the automation {}",
                 if before.is_some() { "change" } else { "create" },
-                one_line(&spec.name, MAX_NAME)
+                quoted(&spec.name, MAX_NAME)
             ),
         };
         let goes_on = match before.clone() {
@@ -735,10 +735,10 @@ impl Core {
         what: &str,
     ) -> CoreResult<()> {
         let asked = self.agents_automation(agent.thread(), id)?;
-        let name = one_line(&asked.spec.name, MAX_NAME);
+        let name = quoted(&asked.spec.name, MAX_NAME);
         self.ask(
             agent,
-            format!("{what} the automation “{name}”"),
+            format!("{what} the automation {name}"),
             self.automation_in_words(&asked.spec, self.goes_on_in(&asked)?)?,
         )
         .await?;
@@ -748,6 +748,18 @@ impl Core {
         }
         Ok(())
     }
+}
+
+/// What a card calls a device: whether it is the person's own phone comes
+/// first, as an emulator may have the same name.
+fn named(device: &DeviceInfo) -> String {
+    let what = match device.platform {
+        _ if device.id.phone_serial().is_some() => "your phone",
+        DevicePlatform::Ios => "the simulator",
+        DevicePlatform::Android => "the emulator",
+    };
+    let os = one_line(&device.os, MAX_NAME);
+    format!("{what} {} ({os})", quoted(&device.name, MAX_NAME))
 }
 
 fn changed_meanwhile() -> ErrorBody {

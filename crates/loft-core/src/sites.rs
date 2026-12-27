@@ -199,9 +199,16 @@ struct Answers {
     declined: Vec<Wanted>,
     /// The cards that are up, with who waits for them.
     asking: Vec<(Wanted, watch::Receiver<Option<bool>>)>,
-    /// Since when a card is up, and how long others were.
+    /// Since when a card about a site is up, and how long others were.
     since: Option<Instant>,
     waited: Duration,
+}
+
+impl Answers {
+    fn allow(&self, wanted: &Wanted) -> bool {
+        let mut allowed = self.session.iter().chain(&self.turn);
+        allowed.any(|allowed| allowed.covers(wanted))
+    }
 }
 
 /// Every thread's answers.
@@ -222,14 +229,10 @@ enum Standing {
 
 impl Sites {
     pub(crate) fn allows(&self, thread: &ThreadId, wanted: &Wanted) -> bool {
-        lock(&self.0).get(thread).is_some_and(|a| {
-            a.session
-                .iter()
-                .chain(&a.turn)
-                .any(|allowed| allowed.covers(wanted))
-        })
+        lock(&self.0).get(thread).is_some_and(|a| a.allow(wanted))
     }
 
+    /// How long cards about sites were up: what a browser command waits for.
     fn waited(&self, thread: &ThreadId) -> Duration {
         lock(&self.0).get(thread).map_or(Duration::ZERO, |a| {
             a.waited + a.since.map_or(Duration::ZERO, |since| since.elapsed())
@@ -238,11 +241,11 @@ impl Sites {
 
     /// Where `wanted` stands; from now on a card is up if it was unasked.
     fn want(&self, thread: &ThreadId, wanted: &Wanted) -> Standing {
-        if self.allows(thread, wanted) {
-            return Standing::Allowed;
-        }
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
+        if answers.allow(wanted) {
+            return Standing::Allowed;
+        }
         if let Some((_, answer)) = answers.asking.iter().find(|(asked, _)| asked == wanted) {
             return Standing::Asked(answer.clone());
         }
@@ -254,7 +257,9 @@ impl Sites {
         }
         let (say, answer) = watch::channel(None);
         answers.asking.push((wanted.clone(), answer.clone()));
-        answers.since.get_or_insert_with(Instant::now);
+        if matches!(wanted, Wanted::Site(_)) {
+            answers.since.get_or_insert_with(Instant::now);
+        }
         Standing::Unasked(say, answer)
     }
 
@@ -263,7 +268,8 @@ impl Sites {
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
         answers.asking.retain(|(asked, _)| asked != wanted);
-        if answers.asking.is_empty()
+        let of_a_site = |(asked, _): &(Wanted, _)| matches!(asked, Wanted::Site(_));
+        if !answers.asking.iter().any(of_a_site)
             && let Some(since) = answers.since.take()
         {
             answers.waited += since.elapsed();
@@ -724,6 +730,9 @@ mod tests {
         sites.answered(&thread, &here, Some(DecisionKind::AllowOnce));
         let waited = sites.waited(&thread);
         assert!(waited >= first + Duration::from_millis(5) && waited <= began.elapsed());
+        // A card about something else keeps no browser command waiting.
+        let apps = Wanted::Apps(DeviceId::android("Pixel_8"));
+        assert!(unasked(&sites, &thread, &apps));
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(sites.waited(&thread), waited);
     }

@@ -1212,7 +1212,6 @@ async fn agent_device_runs_the_device_tools_from_a_shell() {
     let env = setup_with(vec![phone.clone(), fold.clone()]).await;
     let thread = fake_thread(&env).await;
     give_full_access(&env, &thread).await;
-    give_full_access(&env, &thread).await;
     let home = env.paths.home.clone();
     let thread_id = thread.id.clone();
     let key = env.agents.key(&env.paths, &thread.id).await;

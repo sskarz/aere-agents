@@ -1240,6 +1240,11 @@ async fn every_use_of_a_phone_is_asked_about() {
     }
     assert_eq!(wanted, 7);
     assert!(phone.log().is_empty());
+    let (_, _, _, cards) = thread_snapshot(&core, &me.id);
+    for card in cards {
+        // An emulator may have the same name.
+        assert!(card.title.contains("use your phone “"), "{}", card.title);
+    }
 }
 
 /// Apps come and go, and are allowed things, only once the person said so,
@@ -1295,6 +1300,13 @@ async fn an_agent_asks_before_it_changes_a_devices_apps() {
         core.sites_turn_ended(&me.id);
     }
     assert_eq!(changed(), 0);
+    let (_, _, _, cards) = thread_snapshot(&core, &me.id);
+    assert_eq!(cards.len(), 3);
+    for card in cards {
+        let title = "Agentloft: install and remove apps on the simulator “Fake Phone” (iOS 0.0), \
+                     and set what they may do there";
+        assert_eq!(card.title, title);
+    }
     // Starting one that is there isn't asked about.
     let launch = core.handle_agent(app(DeviceApp::Launch { app: name() }), &agent);
     let launched = tokio::time::timeout(Duration::from_secs(30), launch).await;
