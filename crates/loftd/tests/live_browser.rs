@@ -185,12 +185,15 @@ fn serve(told: Told) -> String {
                     }
                     // The script gives the title: the page has to run.
                     let script = if path == "/microphone" {
-                        "fetch('/told/asks');
-                         navigator.permissions.query({ name: 'microphone' }).then(
-                             (may) => fetch('/told/may-' + may.state));
-                         navigator.mediaDevices.getUserMedia({ audio: true }).then(
+                        "navigator.mediaDevices.getUserMedia({ audio: true }).then(
                              () => fetch('/told/listens'),
-                             (error) => fetch('/told/' + error.name))"
+                             (error) => fetch('/told/' + error.name));
+                         navigator.mediaDevices.getUserMedia({ video: true }).then(
+                             () => fetch('/told/sees'),
+                             (error) => fetch('/told/' + error.name));
+                         for (const name of ['microphone', 'camera'])
+                             navigator.permissions.query({ name }).then(
+                                 (may) => fetch('/told/' + name + '-' + may.state))"
                             .to_owned()
                     } else {
                         format!("document.title = '{TITLE}'")
@@ -403,13 +406,12 @@ async fn live_a_computer_with_a_browser() {
     lab.core.shutdown().await;
 }
 
-/// The person sees no question of a browser's, and the system's would be in
-/// the app's name: neither comes up, and a page gets no microphone. Where
-/// there is none, `AERE_INSTALLED` can be a script that starts a Chrome with
+/// macOS would ask for them in the app's name: it is never asked, and a page
+/// gets neither the microphone nor the camera. Where there are none, `AERE_INSTALLED` can be a script that starts a Chrome with
 /// `--use-fake-device-for-media-stream`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Chrome"]
-async fn live_a_page_gets_no_microphone() {
+async fn live_a_page_gets_no_microphone_or_camera() {
     let chosen = chosen();
     let sets_up = chosen.is_none();
     let lab = lab(chosen.unwrap_or_else(none)).await;
@@ -419,30 +421,20 @@ async fn live_a_page_gets_no_microphone() {
     let mut page = lab.page.clone();
     page.push_str("microphone");
     lab.open_at(page).await.unwrap();
-    // Refused, or never answered: five seconds are long enough for a yes
-    // that nobody gave.
     let began = Instant::now();
-    let mut asked = None;
     let told = loop {
-        let told = lab.told.lock().unwrap().clone();
-        if told.len() > 2 {
+        let mut told = lab.told.lock().unwrap().clone();
+        if told.len() == 4 {
+            told.sort();
             break told;
         }
-        if !told.is_empty() {
-            let asked = asked.get_or_insert_with(Instant::now);
-            if asked.elapsed() > Duration::from_secs(5) {
-                break told;
-            }
-        }
-        assert!(began.elapsed() < Duration::from_secs(120), "it never ran");
+        assert!(began.elapsed() < Duration::from_secs(120), "{told:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     println!("the page: {told:?}");
-    assert!(
-        // Asked in no order: by `fetch`, all at once.
-        !told.iter().any(|t| t == "may-granted" || t == "listens"),
-        "{told:?}"
-    );
+    // The first two say why it has neither.
+    assert!(told[..2].iter().all(|t| t.ends_with("Error")), "{told:?}");
+    assert_eq!(told[2..], ["camera-denied", "microphone-denied"]);
     lab.core.shutdown().await;
 }
 

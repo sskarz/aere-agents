@@ -72,7 +72,9 @@ jobs:
           done
       # Downloads Google's Chrome, as a person's press does (ADR-0017 §1).
       - name: Set up a browser where there is none
-        run: cargo test -p loftd --locked --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
+        run: |
+          cargo test -p loftd --locked --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
+          cargo test -p loftd --locked --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
 
   linux-headless:
     name: Linux (headless crates)
@@ -104,7 +106,7 @@ jobs:
           # This machine has no microphone: Chrome plays one.
           printf '#!/bin/sh\nexec google-chrome --use-fake-device-for-media-stream "$@"\n' > "$RUNNER_TEMP/chrome"
           chmod +x "$RUNNER_TEMP/chrome"
-          AERE_INSTALLED="$RUNNER_TEMP/chrome" live live_a_page_gets_no_microphone
+          AERE_INSTALLED="$RUNNER_TEMP/chrome" live live_a_page_gets_no_microphone_or_camera
 
   # The desktop app and daemon on the other two platforms the releases are
   # built for.

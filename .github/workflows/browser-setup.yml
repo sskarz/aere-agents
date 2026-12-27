@@ -58,10 +58,10 @@ jobs:
         run: $LIVE --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
       - name: A page that wants the microphone
         run: |
-          $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone
+          $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
           printf '#!/bin/sh\nexec google-chrome --use-fake-device-for-media-stream "$@"\n' > "$RUNNER_TEMP/chrome"
           chmod +x "$RUNNER_TEMP/chrome"
-          AERE_INSTALLED="$RUNNER_TEMP/chrome" $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone
+          AERE_INSTALLED="$RUNNER_TEMP/chrome" $LIVE --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
       - name: The tests without a network, many times
         run: |
           for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
@@ -98,7 +98,7 @@ jobs:
       - name: With one that doesn't start
         run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
       - name: A page that wants the microphone
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
       - name: The tests without a network, many times
         run: |
           for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
@@ -126,7 +126,7 @@ jobs:
       - name: With one that doesn't start
         run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_whose_browser_does_not_start
       - name: A page that wants the microphone
-        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture --exact live_a_page_gets_no_microphone_or_camera
       - name: What macOS was asked, and in whose name
         run: |
           log show --last 15m --style compact --predicate 'process == "tccd" OR process == "syspolicyd" OR process == "nehelper" OR process == "CoreServicesUIAgent"' > "$RUNNER_TEMP/asked.log" 2>/dev/null || true
@@ -135,6 +135,9 @@ jobs:
           wc -l < ids
           echo "What was asked for:"
           grep -E "service=|AUTHREQ_RESULT|PROMPT" asked.log | grep -wFf ids | grep -oE "AUTHREQ_[A-Z]+|service=[A-Za-z]+|preflight=[a-z]+|authValue=[0-9]+|authReason=[0-9]+" | paste -sd' ' - | sed 's/ AUTHREQ/\nAUTHREQ/g' | sort | uniq -c || true
+          echo "Asked for in earnest:"
+          grep "preflight=no" asked.log | grep -wFf ids | cut -c1-230 || true
+          if grep "preflight=no" asked.log | grep -wFf ids | grep -qE "kTCCService(Microphone|Camera)"; then echo "::error::macOS was asked for a page"; exit 1; fi
           echo "In whose name:"
           grep AUTHREQ_ATTRIBUTION asked.log | grep -wFf ids | grep -oE "(responsible|requesting|accessing)=.TCCDProcess: identifier=[^,]+" | sort | uniq -c || true
           echo "Any question put up:"

@@ -1263,6 +1263,9 @@ impl Browser {
                 .await
                 .map_err(|e| internal(format!("the browser didn't start: {e}")))?;
         }
+        self.refuse_devices(json!({}))
+            .await
+            .map_err(|e| internal(format!("the browser didn't start: {e}")))?;
         // Nothing lands on this machine's disk because a page said so.
         let _ = self
             .cdp
@@ -1272,6 +1275,20 @@ impl Browser {
                 None,
             )
             .await;
+        Ok(())
+    }
+
+    /// No page of this browser context gets the microphone or the camera. A
+    /// page's wish for them would else reach macOS, which asks the person in
+    /// the app's name: a yes would be one for all the app runs.
+    async fn refuse_devices(&self, mut params: Value) -> Result<(), String> {
+        params["setting"] = "denied".into();
+        for name in ["microphone", "camera"] {
+            params["permission"] = json!({ "name": name });
+            self.cdp
+                .send("Browser.setPermission", params.clone(), None)
+                .await?;
+        }
         Ok(())
     }
 

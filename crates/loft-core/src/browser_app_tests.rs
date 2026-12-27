@@ -34,6 +34,8 @@ struct Google {
     breaks: AtomicBool,
     /// While true, no byte of a file arrives, or nothing at all.
     holds: Mutex<Holds>,
+    /// Somebody waits for that to end.
+    waited_for: AtomicBool,
     let_go: Condvar,
 }
 
@@ -52,6 +54,7 @@ impl Google {
             gone: AtomicBool::new(false),
             breaks: AtomicBool::new(false),
             holds: Mutex::new(Holds::Nothing),
+            waited_for: AtomicBool::new(false),
             let_go: Condvar::new(),
         })
     }
@@ -69,6 +72,7 @@ impl Google {
     fn wait(&self, what: Holds) {
         let mut holds = lock(&self.holds);
         while *holds >= what {
+            self.waited_for.store(true, Ordering::SeqCst);
             holds = self.let_go.wait(holds).unwrap();
         }
     }
@@ -796,7 +800,10 @@ async fn an_update_ends_with_the_browser_it_is_for() {
     lab.google.hold(true);
     let asked = lab.google.asked();
     lab.core.update_browser();
-    lab.until(|_| lab.google.asked() == asked + 2).await;
+    // Not only asked for: before it waits for the first byte, it would hear
+    // at once that it is to stop.
+    lab.until(|_| lab.google.waited_for.load(Ordering::SeqCst))
+        .await;
     let removing = tokio::spawn({
         let core = lab.core.clone();
         let action = BrowserAppAction::Remove;
