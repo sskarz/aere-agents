@@ -1,0 +1,63 @@
+//! How Aere's machines know each other, and the encrypted line between them. The same as in today's Mac browser and iPhone app
+//! (`Remote…` in sskarz/aere-browser), so each opens what the other seals.
+//!
+//! Nothing here has a socket, a window or a clock: bytes and the time come in, bytes and what to do go out.
+//!
+//! | | |
+//! |---|---|
+//! | [`SecureLine`] | Two machines without SSH: new keys for each line (X25519, HKDF-SHA256), every frame sealed with a counter (ChaCha20-Poly1305) |
+//! | [`DirectLine`] | One such line used both ways at once, each way with its own handshake |
+//! | [`Identity`] | A machine's lasting key (Ed25519), what it signs, and its short mark |
+//! | [`DeviceHandshake`], [`Gate`] | The greeting: both prove their keys, and both people see the same six digits. The gate decides who comes in, and counts the tries |
+//! | [`Invite`], [`SetupLink`] | What a machine shows as a code, and what is read from something pasted |
+//! | [`SshKey`], [`OwnKeyRoute`], [`authorized_keys`] | The same over SSH, for a machine that was set up with a link |
+//! | [`KeyStore`] | Keys in files that only the person can read |
+//!
+//! # What keeps somebody in between out
+//!
+//! They have a line of their own with each side. Both sides sign what was said together with the keys of their line
+//! ([`SecureLine::binding`]), so a signature can't be passed on, and the digits are made of the same: the two people see different
+//! ones. Each side fixes its random bytes before it knows the other's, so the digits can't be chosen. But a device can work them out
+//! before anybody is asked, and could begin again until they fit: one chance in a million each time. [`Gate`] counts these.
+//!
+//! # What this can't do
+//!
+//! A program that runs as the person, outside any sandbox, can read the person's files, the keys here too. The keys keep machines
+//! and other accounts out, not such a program.
+//!
+//! Nothing that holds a key has a `{:?}`, and keys are wiped from memory when they are let go.
+
+mod direct;
+mod gate;
+mod handshake;
+mod identity;
+mod keys;
+mod line;
+mod links;
+mod names;
+mod ssh;
+
+#[cfg(test)]
+mod tests;
+
+pub use direct::{DirectLine, Heard, MAX_STRANGER_ASKS, Over, Said};
+pub use gate::{
+    ANSWER_TIME, Allowed, Asking, Gate, Guest, MAX_TRIES, MAX_UNASKED_NOES, Next, Now, Pairing,
+    Step, TRIES_TIME, Way,
+};
+pub use handshake::{DeviceHandshake, DeviceStep};
+pub use identity::{Identity, is_presence, is_sign, sign_of};
+pub use keys::{KeyName, KeyProblem, KeyStore};
+pub use line::{Channel, Frame, FrameKind, Problem, SecureLine, Side};
+pub use links::{Invite, LINK_LIFETIME, LinkProblem, SetupLink, clean_route};
+pub use names::clean_name;
+pub use ssh::{OwnKeyRoute, SshKey, authorized_keys};
+
+use zeroize::Zeroizing;
+
+/// From the system. Going on with anything else would be worse than ending here, and no system Aere runs on fails at it.
+fn random() -> Zeroizing<[u8; 32]> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    getrandom::fill(&mut *bytes).expect("the system has no random bytes");
+    bytes
+}

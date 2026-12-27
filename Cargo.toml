@@ -13,6 +13,7 @@ publish = false
 
 [workspace.dependencies]
 # internal: crates named loft-* came from agentloft (Apache-2.0, README.md), those named aere-* are ours (GPL-3.0)
+aere-secure = { path = "crates/aere-secure" }
 aere-wire = { path = "crates/aere-wire" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
