@@ -19,6 +19,7 @@ use super::fake::{
     CHAT, COORDINATOR, PROJECT, coordinator, item, numbered, project, request, thread, turn,
 };
 use super::room::{Phone, Room};
+use crate::asks::NOT_WAITING;
 
 const SECOND: Duration = Duration::from_secs(1);
 const CARD: &str = "AB12CD34-0000-4000-8000-00000000000A";
@@ -299,7 +300,7 @@ async fn the_first_message_to_a_project_begins_its_coordinator() {
         (DeviceKind::Mac, PermissionMode::FullAccess, false),
     ] {
         let mut room = Room::new();
-        room.engine.state().usual_mode = Some(usual);
+        room.engine.state().usual_mode = Some(Some(usual));
         let conn = room.come_in(&Phone::new(kind)).await;
         room.wait(SECOND).await;
         room.events(conn);
@@ -310,6 +311,8 @@ async fn the_first_message_to_a_project_begins_its_coordinator() {
         let ask = Request::SetPermissionMode {
             thread_id: ThreadId(COORDINATOR.into()),
             mode: Some(PermissionMode::AskAll),
+            id: None,
+            agent: Some(HarnessId("claude".into())),
         };
         let expected: Vec<_> = asks_first.then_some(ask).into_iter().collect();
         assert_eq!(told, expected, "{kind:?}, {usual:?}");
@@ -331,24 +334,34 @@ async fn one_that_was_written_to_stays_as_it_is() {
 /// Opened on the computer and never written to: it is the phone that begins it.
 #[tokio::test]
 async fn one_that_was_only_opened_asks_first_too() {
-    let mut room = with_coordinator();
-    {
-        let own = &mut room.engine.state().threads[2];
-        own.permission_mode = Some(PermissionMode::FullAccess);
-        own.started_at_ms = None;
-    }
-    let conn = room.phone().await;
-    room.engine.told();
-    assert_eq!(room.press(conn, &to_coordinator()).await, None);
-    let told = room.engine.told();
-    assert!(
-        matches!(
+    use PermissionMode::{AskAll, FullAccess};
+    // A mode that somebody picked and nobody knows may never ask either.
+    for (mode, is_unsure, asks_first) in [
+        (FullAccess, false, true),
+        (AskAll, true, true),
+        (AskAll, false, false),
+    ] {
+        let mut room = with_coordinator();
+        {
+            let own = &mut room.engine.state().threads[2];
+            own.permission_mode = Some(mode);
+            own.mode_unsure = is_unsure;
+            own.started_at_ms = None;
+        }
+        let conn = room.phone().await;
+        room.engine.told();
+        assert_eq!(room.press(conn, &to_coordinator()).await, None);
+        let mut told = room.engine.told();
+        assert!(opens(&told.remove(0)) && writes(&told.pop().expect("the message")));
+        let is_told = matches!(
             &told[..],
-            [open, Request::SetPermissionMode { mode: Some(PermissionMode::AskAll), .. }, write]
-                if opens(open) && writes(write)
-        ),
-        "{told:?}"
-    );
+            [Request::SetPermissionMode {
+                mode: Some(AskAll),
+                ..
+            }]
+        );
+        assert!(is_told == asks_first && told.len() <= 1, "{told:?}");
+    }
 }
 
 /// Each project has its own, with the agent it was begun with.
@@ -413,7 +426,7 @@ async fn what_the_coordinator_cant_be_told_is_said() {
         ("OpenCoordinator", ErrorCode::Internal),
         ("SetPermissionMode", ErrorCode::Internal),
     ] {
-        room.engine.state().usual_mode = Some(PermissionMode::FullAccess);
+        room.engine.state().usual_mode = Some(Some(PermissionMode::FullAccess));
         room.engine.state().refuses = Some((part, ErrorBody::new(code, "a secret place")));
         room.engine.told();
         let press = json!({ "send": { "id": part, "project": PROJECT, "text": "Hi" } });
@@ -658,12 +671,19 @@ async fn a_card_that_cant_be_pressed_does_nothing() {
     let problem = room.press(conn, &always).await;
     assert_eq!(problem.as_deref(), Some(ONLY_ON_THE_HOST));
 
-    // The engine doesn't take it: it was answered meanwhile, or the card doesn't show all of it.
-    let gone = ErrorBody::new(ErrorCode::NotFound, "that isn't waiting");
-    room.engine.state().refuses = Some(("PressCard", gone));
-    let yes = press(2, COORDINATOR, button("allowOnce"));
-    let problem = room.press(conn, &yes).await.expect("a problem");
-    assert!(problem.contains("answer it there"), "{problem}");
+    // The engine doesn't take it.
+    for (n, code, why) in [
+        // The card doesn't show all of it.
+        (2, ErrorCode::Unsupported, "answer it there"),
+        // It was answered meanwhile.
+        (12, ErrorCode::Conflict, NOT_WAITING),
+    ] {
+        let no = ErrorBody::new(code, "a secret place");
+        room.engine.state().refuses = Some(("PressCard", no));
+        let yes = press(n, COORDINATOR, button("allowOnce"));
+        let problem = room.press(conn, &yes).await.expect("a problem");
+        assert!(problem.contains(why), "{problem}");
+    }
     room.engine.told();
 
     // The same card in a thread's own chat is no coordinator's.
@@ -729,8 +749,8 @@ async fn threads_are_resolved_and_the_coordinator_stays() {
     use ThreadStatus::{Error, Running};
     for (status, why) in [
         (Running, "still working"),
-        (Idle, "message still waits"),
-        (Error, "message still waits"),
+        (Idle, "message still waits there"),
+        (Error, "message still waits there"),
     ] {
         let mut room = with_coordinator();
         room.engine.state().threads[0] = one(false, status);

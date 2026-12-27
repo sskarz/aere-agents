@@ -17,7 +17,9 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{HarnessId, ModelInfo, PermissionMode, ThreadId};
+use loft_protocol::{
+    HarnessId, ModeInfo, ModelInfo, PermissionMode, ThreadId, mode_of, picked_mode,
+};
 
 pub enum PickerEvent {
     Close,
@@ -48,6 +50,8 @@ struct Snapshot {
     current_model: Option<String>,
     current_effort: Option<String>,
     current_mode: Option<PermissionMode>,
+    current_mode_id: Option<String>,
+    modes: Vec<ModeInfo>,
     models: Vec<ModelInfo>,
     models_loading: bool,
     agents: Vec<(String, String)>,
@@ -84,6 +88,10 @@ impl ModelPicker {
         }
     }
 
+    pub fn thread_id(&self) -> &ThreadId {
+        &self.thread_id
+    }
+
     pub fn search_focus(&self, cx: &App) -> FocusHandle {
         self.search.read(cx).focus_handle(cx)
     }
@@ -113,23 +121,25 @@ impl ModelPicker {
             .and_then(|t| t.read(cx).model.as_ref())
             .map(|m| {
                 let started = !m.turns.is_empty() || !m.items.is_empty();
-                let waiting_bg = !m.thread.waiting_on.is_empty();
+                let waiting_bg = !m.thread.waiting_on.is_empty() || m.thread.starts_again;
                 let running = m.running_turn().is_some() || waiting_bg;
                 (m.thread.clone(), started, running, waiting_bg)
             });
-        let (harness, started, running, waiting_bg, current_model, current_effort, current_mode) =
-            match thread {
-                Some((t, started, running, waiting_bg)) => (
-                    t.harness,
-                    started,
-                    running,
-                    waiting_bg,
-                    t.model,
-                    t.effort,
-                    t.permission_mode,
-                ),
-                None => (HarnessId::claude(), false, false, false, None, None, None),
-            };
+        let modes = thread
+            .as_ref()
+            .map(|(t, ..)| store.modes_of(t).to_vec())
+            .unwrap_or_default();
+        let (current_mode, current_mode_id) = match &thread {
+            Some((t, ..)) => mode_of(t, &modes),
+            None => (None, None),
+        };
+        let current_mode_id = current_mode_id.map(str::to_owned);
+        let (harness, started, running, waiting_bg, current_model, current_effort) = match thread {
+            Some((t, started, running, waiting_bg)) => {
+                (t.harness, started, running, waiting_bg, t.model, t.effort)
+            }
+            None => (HarnessId::claude(), false, false, false, None, None),
+        };
         let all = store.models.get(&harness).cloned().unwrap_or_default();
         let hidden = store
             .hidden_models
@@ -151,6 +161,8 @@ impl ModelPicker {
             .collect();
         let models_loading = store.is_models_loading(&harness);
         Snapshot {
+            current_mode_id,
+            modes,
             harness,
             started,
             running,
@@ -238,12 +250,13 @@ impl ModelPicker {
                 .filter(|e| model.efforts.contains(e))
         });
         let effort_changed = effort != snap.current_effort;
+        let agent = snap.harness.clone();
         self.store.update(cx, |s, cx| {
             if !current {
-                s.set_model(thread_id.clone(), target, cx);
+                s.set_model(thread_id.clone(), target, agent.clone(), cx);
             }
             if effort_changed {
-                s.set_effort(thread_id, effort, cx);
+                s.set_effort(thread_id, effort, agent, cx);
             }
         });
     }
@@ -293,7 +306,7 @@ impl ModelPicker {
             let locked = snap.running && !active;
             let waiting_bg = snap.waiting_bg;
             let handoff_tip = !active && !locked && snap.started;
-            let tip_name = name.clone();
+            let tip = crate::picks_up::reads(id, name);
             let click_id = id.clone();
             row = row.child(
                 h_flex()
@@ -317,10 +330,8 @@ impl ModelPicker {
                     })
                     .when(handoff_tip, |d| {
                         d.tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(format!(
-                                "Switch to {tip_name} (hands off conversation context)"
-                            ))
-                            .build(window, cx)
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                .build(window, cx)
                         })
                     })
                     .when(locked, |d| {
@@ -608,36 +619,61 @@ impl ModelPicker {
 }
 
 impl ModelPicker {
-    /// Permission modes as an icon strip, the chosen one named.
+    /// The modes the agent offers, the chosen one named: an icon for one
+    /// whose name says how much it allows, else its name.
     fn render_permissions(
         &self,
         snap: &Snapshot,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let picked = picked_mode(
+            &snap.modes,
+            snap.current_mode,
+            snap.current_mode_id.as_deref(),
+        );
+        // What the agent has by itself comes first.
+        let own = ModeInfo {
+            name: crate::workspace::mode_label(None).into(),
+            ..Default::default()
+        };
         let mut strip = h_flex()
+            .flex_wrap()
+            .min_w_0()
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(8.))
             .bg(p.background);
-        for mode in MODES {
-            let active = mode == snap.current_mode;
+        for (ix, mode) in std::iter::once(&own).chain(&snap.modes).enumerate() {
+            let is_own = ix == 0;
+            let active = if is_own {
+                snap.current_mode.is_none()
+            } else {
+                picked == Some(mode)
+            };
+            let name = SharedString::from(mode.shown_name());
+            let mut tip = match &mode.description {
+                Some(what) => format!("{name}: {what}"),
+                None => name.to_string(),
+            };
+            if !is_own && (mode.level.is_none() || mode.at_least) {
+                tip.push_str(" (how much it allows isn't known)");
+            }
+            let tip = SharedString::from(tip);
+            let (level, id) = (mode.level.filter(|_| !mode.at_least), mode.id.clone());
+            let agent = snap.harness.clone();
             strip = strip.child(
                 div()
-                    .id(SharedString::from(format!(
-                        "picker-mode-{}",
-                        mode_short(mode)
-                    )))
+                    .id(("picker-mode", ix))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(28.))
                     .h(px(22.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .when(active, |d| {
                         d.bg(p.elevated)
-                            .text_color(if mode == Some(PermissionMode::FullAccess) {
+                            .text_color(if level == Some(PermissionMode::FullAccess) {
                                 p.warning
                             } else {
                                 p.accent
@@ -648,17 +684,23 @@ impl ModelPicker {
                         d.text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
-                    .child(Icon::new(mode_icon(mode)).small())
+                    .map(|d| {
+                        if is_own || level.is_some() {
+                            d.w(px(28.)).child(Icon::new(mode_icon(level)).small())
+                        } else {
+                            d.px_1p5()
+                                .child(div().max_w(px(96.)).truncate().child(name.clone()))
+                        }
+                    })
                     .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(crate::workspace::mode_label(
-                            mode,
-                        ))
-                        .build(window, cx)
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let t = this.thread_id.clone();
-                        this.store
-                            .update(cx, |s, cx| s.set_permission_mode(t, mode, cx));
+                        let (id, agent) = (id.clone(), agent.clone());
+                        this.store.update(cx, |s, cx| {
+                            s.set_permission_mode(t, level, id, agent, cx);
+                        });
                     })),
             );
         }
@@ -688,13 +730,31 @@ impl ModelPicker {
                     .truncate()
                     .text_right()
                     .text_color(p.foreground)
-                    .child(crate::workspace::mode_label(snap.current_mode)),
+                    .child(mode_name(
+                        &snap.modes,
+                        snap.current_mode,
+                        snap.current_mode_id.as_deref(),
+                    )),
             )
             .into_any_element()
     }
 }
 
-/// Every permission mode, `None` (the agent's default) first.
+/// What a thread's mode is called: by its agent, if that says so.
+pub fn mode_name(
+    modes: &[ModeInfo],
+    level: Option<PermissionMode>,
+    id: Option<&str>,
+) -> SharedString {
+    match (picked_mode(modes, level, id), id) {
+        (Some(mode), _) => mode.shown_name().into(),
+        (None, Some(id)) => id.to_owned().into(),
+        (None, None) => crate::workspace::mode_label(level).into(),
+    }
+}
+
+/// Every level new threads can start in, `None` (what the agent has by
+/// itself) first.
 pub const MODES: [Option<PermissionMode>; 6] = [
     None,
     Some(PermissionMode::ReadOnly),
@@ -788,6 +848,19 @@ impl Render for ModelPicker {
                         ),
                     )
                     .child(self.render_agents(&snap, &p, cx)),
+            )
+            .when(
+                snap.started && !snap.running && snap.agents.len() > 1,
+                |d| {
+                    d.child(
+                        div()
+                            .px_3()
+                            .pt_2()
+                            .text_xs()
+                            .text_color(p.muted_foreground)
+                            .child("The agent you pick reads this chat"),
+                    )
+                },
             )
             .child(
                 div()
@@ -979,6 +1052,71 @@ fn tag(text: &'static str, p: &Palette) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_goes_by_its_agents_name() {
+        use PermissionMode::*;
+        let mode = |id: Option<&str>, name: &str, level| ModeInfo {
+            id: id.map(str::to_owned),
+            name: name.into(),
+            level,
+            ..Default::default()
+        };
+        let modes = [
+            mode(Some("plan"), "Plan", Some(ReadOnly)),
+            mode(Some("mine"), "Reviewer", None),
+            mode(Some("auto"), "Auto mode", Some(Auto)),
+            mode(None, "Full access", Some(FullAccess)),
+        ];
+        let name = |level, id| mode_name(&modes, level, id).to_string();
+        assert_eq!(name(Some(Auto), None), "Auto mode", "picked by its level");
+        // Never by the level one of unknown reach counts as.
+        assert_eq!(name(Some(ReadOnly), Some("mine")), "Reviewer");
+        assert_eq!(name(Some(ReadOnly), Some("gone")), "gone");
+        assert_eq!(name(Some(FullAccess), None), "Full access");
+        assert_eq!(name(Some(AcceptEdits), None), "Auto-accept edits");
+        assert_eq!(name(None, None), "The agent's own default");
+        assert_eq!(mode_name(&[], Some(Auto), None).to_string(), "Auto");
+        // One that says it asks, and may do more without.
+        let build = ModeInfo {
+            at_least: true,
+            ..mode(Some("build"), "Build", Some(AskAll))
+        };
+        let yolo = mode(Some("yolo"), "YOLO", Some(FullAccess));
+        let modes = [build, yolo];
+        let name = |level, id| mode_name(&modes, level, id).to_string();
+        assert_eq!(name(Some(AskAll), None), "Ask before acting");
+        assert_eq!(name(Some(FullAccess), None), "YOLO (full access)");
+        let sly = [mode(None, "No full access", Some(FullAccess))];
+        let name = mode_name(&sly, Some(FullAccess), None);
+        assert_eq!(name.to_string(), "No full access (full access)");
+    }
+
+    /// A mode nobody picked isn't said to be automatic when the agent has no
+    /// such mode.
+    #[test]
+    fn a_mode_nobody_picked_is_what_the_agent_has() {
+        use PermissionMode::*;
+        let mut thread = crate::board::tests::thread(loft_protocol::ThreadStatus::Idle);
+        thread.permission_mode = Some(Auto);
+        thread.mode_open = true;
+        let has = |level| {
+            [ModeInfo {
+                level: Some(level),
+                ..Default::default()
+            }]
+        };
+        assert_eq!(mode_of(&thread, &has(ReadOnly)), (None, None));
+        assert_eq!(mode_of(&thread, &has(AcceptEdits)), (Some(Auto), None));
+        assert_eq!(mode_of(&thread, &[]), (Some(Auto), None));
+        // It said which.
+        thread.mode_id = Some("build".into());
+        let said = (Some(Auto), Some("build"));
+        assert_eq!(mode_of(&thread, &has(ReadOnly)), said);
+        thread.mode_id = None;
+        thread.mode_open = false;
+        assert_eq!(mode_of(&thread, &has(ReadOnly)), (Some(Auto), None));
+    }
 
     fn model(id: &str, resolved: Option<&str>, default: bool) -> ModelInfo {
         ModelInfo {

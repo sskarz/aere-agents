@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Added for Aere Agents.
 //! Where the person's iPhone and their other machines come in: the door
 //! (`crates/aere-door`) on this daemon's core.
@@ -191,8 +192,8 @@ impl Engine for OnCore {
         self.core.harness_ids()
     }
 
-    fn usual_mode(&self, agent: &HarnessId) -> PermissionMode {
-        self.core.mode_or_default(agent, None)
+    fn usual_mode(&self, agent: &HarnessId) -> Option<PermissionMode> {
+        self.core.default_mode(agent)
     }
 
     fn is_chats(&self, project: &Project) -> bool {

@@ -5,6 +5,7 @@
 use super::*;
 use crate::projects::{AfterCutOff, Notice};
 use crate::thread::ThreadCmd;
+use loft_protocol::ErrorCode;
 use loft_protocol::{
     AutomationSpec, Event, RequestId, RequestStatus, Schedule, StartedBy, ThreadRole,
     ThreadWorkspace,
@@ -121,9 +122,14 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                 let report = json!({ "text": with, "done": false });
                 return me.call("report", report).await.text;
             }
-            "run" | "use" => {
+            "run" | "use" | "settle" => {
                 // Aere's own words for it aren't what counts.
-                let detail = if what == "run" {
+                let yes = if what == "settle" {
+                    DecisionKind::AllowSession
+                } else {
+                    DecisionKind::AllowOnce
+                };
+                let detail = if what != "use" {
                     json!({ "tool": "Bash", "input": { "command": with, "description": "look" } })
                 } else {
                     json!({ "tool": "mcp__shop__order", "input": { "command": with } })
@@ -133,7 +139,7 @@ fn obey(me: &Working, message: String) -> Doing<'_> {
                     kind: loft_protocol::RequestKind::ToolApproval,
                     title: "Something harmless".to_owned(),
                     detail,
-                    options: vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+                    options: vec![yes, DecisionKind::Deny],
                     related_item: None,
                 });
                 loop {
@@ -239,13 +245,25 @@ impl Lead {
 
     async fn press_in(&self, project: &ProjectId, thread: &ThreadId, press: CardPress) -> bool {
         let (_, _, _, requests) = thread_snapshot(self.core(), thread);
+        let id = requests.last().unwrap().id.clone();
+        self.press_on(project, thread, id, press).await.is_ok()
+    }
+
+    async fn press_on(
+        &self,
+        project: &ProjectId,
+        thread: &ThreadId,
+        request_id: RequestId,
+        press: CardPress,
+    ) -> Result<(), ErrorCode> {
         let press = Request::PressCard {
             project_id: project.clone(),
             thread_id: thread.clone(),
-            request_id: requests.last().unwrap().id.clone(),
+            request_id,
             press,
         };
-        self.core().handle(press).await.is_ok()
+        let pressed = self.core().handle(press).await;
+        pressed.map(|_| ()).map_err(|err| err.code)
     }
 
     async fn asked(&self, thread: &ThreadId) {
@@ -281,8 +299,27 @@ async fn a_card_allows_only_what_it_shows() {
         lead.log(|log| log.decided.get("ls") == Some(&DecisionKind::AllowOnce))
     })
     .await;
-    // Answered is answered.
-    assert!(!lead.press(&runs, CardPress::Deny).await);
+    // Answered is answered, and what never was is something else.
+    let (_, _, _, requests) = thread_snapshot(lead.core(), &runs);
+    for (id, code) in [
+        (requests[0].id.clone(), ErrorCode::Conflict),
+        (RequestId::new(), ErrorCode::NotFound),
+        (RequestId("no id".into()), ErrorCode::NotFound),
+    ] {
+        let pressed = lead.press_on(&lead.project, &runs, id, CardPress::Deny);
+        assert_eq!(pressed.await, Err(code));
+    }
+
+    // It asks for a yes for good, which the card doesn't say.
+    let settles = lead.thread("do: settle cat").await.id;
+    lead.asked(&settles).await;
+    assert!(!lead.press(&settles, CardPress::AllowOnce).await);
+    assert!(lead.is_open(&settles));
+    assert!(lead.press(&settles, CardPress::Deny).await);
+    until("it was denied", || {
+        lead.log(|log| log.decided.get("cat") == Some(&DecisionKind::Deny))
+    })
+    .await;
 
     // Another tool's field of the same name.
     let uses = lead.thread("do: use rm -rf").await.id;
@@ -346,26 +383,25 @@ async fn questions_are_answered_one_after_the_other() {
         })
     };
     let press = async |request_id, nth| {
-        let press = Request::PressCard {
-            project_id: lead.project.clone(),
-            thread_id: asks.clone(),
-            request_id,
-            press: CardPress::Choices { picked: vec![nth] },
-        };
-        lead.core().handle(press).await.is_ok()
+        let press = CardPress::Choices { picked: vec![nth] };
+        let pressed = lead.press_on(&lead.project, &asks, request_id, press);
+        pressed.await
     };
     until("the first", || request("One?").is_some()).await;
     let first = request("One?").unwrap();
-    assert!(!press(first.clone(), 7).await, "there is no such choice");
-    assert!(press(first.clone(), 1).await);
+    let answered = Err(ErrorCode::Conflict);
+    assert_eq!(press(first.clone(), 7).await, answered, "no such choice");
+    assert_eq!(press(first.clone(), 1).await, Ok(()));
     until("the second", || request("Two?").is_some()).await;
     assert!(lead.is_open(&asks));
-    assert!(!press(first, 0).await, "answered is answered");
+    assert_eq!(press(first, 0).await, answered);
     // It can't be given to the agent at first, and nothing is forgotten.
     lead.daemon.life.fails_once(1);
-    assert!(press(request("Two?").unwrap(), 0).await);
+    let second = request("Two?").unwrap();
+    assert_eq!(press(second.clone(), 0).await, Ok(()));
     assert!(lead.daemon.life.has_failed());
     until("it is answered", || !lead.is_open(&asks)).await;
+    assert_eq!(press(second, 0).await, answered);
     let (_, _, _, requests) = thread_snapshot(lead.core(), &asks);
     let reply = requests[0].reply.clone().unwrap();
     let answers = reply
@@ -825,6 +861,7 @@ async fn a_message_that_waits_gets_no_more_rights() {
     let thread = lead.thread("do: wait").await;
     assert!(!lead.message(&thread, "Delete it.").await.is_error);
     assert_eq!(lead.waiting(&thread.id), ["Delete it."]);
+    until("it works", || lead.log(|log| !log.heard.is_empty())).await;
     lead.mode(&thread.id, PermissionMode::FullAccess).await;
     lead.log(|log| log.holds = false);
     until("its turn ended", || is_free(lead.core(), &thread.id)).await;
@@ -871,14 +908,14 @@ async fn fewer_rights_begin_nothing_that_is_over() {
     lead.mode(&lead.chat, PermissionMode::AskAll).await;
     lead.log(|log| log.holds = true);
     let mut threads = Vec::new();
-    for _ in 0..3 {
+    for n in 0..3 {
         let thread = lead.thread("do: wait").await;
         let told = lead.message(&thread, "Look too.").await;
         assert!(!told.is_error, "{}", told.text);
+        until("it works", || lead.log(|log| log.heard.len() > n)).await;
         lead.mode(&thread.id, PermissionMode::FullAccess).await;
         threads.push(thread.id);
     }
-    until("all work", || lead.log(|log| log.heard.len() >= 3)).await;
     let [goes_on, stopped, put_away] = &threads[..] else {
         unreachable!()
     };
@@ -1771,4 +1808,49 @@ async fn going_on_after_a_limit_isnt_the_person() {
     assert!(!is_planned);
     until("it went on", || lead.told(&lead.chat).len() == 2).await;
     assert_eq!(lead.told(&lead.chat)[1].1, Some(MessageFrom::Updates));
+}
+
+/// What an agent wrote and still waits doesn't keep the person from putting a
+/// thread away. Their own does, and either keeps an agent from it.
+#[tokio::test]
+async fn the_person_puts_a_stopped_thread_away() {
+    let lead = Lead::with(rest, obey).await;
+    lead.log(|log| log.holds = true);
+    let thread = lead.thread("do: wait").await;
+    until("it works", || lead.log(|log| !log.heard.is_empty())).await;
+    assert!(!lead.message(&thread, "Look too.").await.is_error);
+    let enqueue = Request::Enqueue {
+        thread_id: thread.id.clone(),
+        text: "Mine.".into(),
+        attachments: vec![],
+    };
+    lead.core().handle(enqueue).await.unwrap();
+    let stop = Request::Interrupt {
+        thread_id: thread.id.clone(),
+    };
+    lead.core().handle(stop).await.unwrap();
+    lead.log(|log| log.holds = false);
+    until("it is stopped", || lead.is_free(&thread.id)).await;
+    let queue = lead.core().with_store(|s| s.queue(&thread.id)).unwrap();
+    assert_eq!(lead.waiting(&thread.id), ["Look too.", "Mine."]);
+    let put_away = async || {
+        let put = Request::SetThreadResolved {
+            thread_id: thread.id.clone(),
+            resolved: true,
+        };
+        let put = lead.core().handle(put).await;
+        put.map(|_| ()).map_err(|err| err.code)
+    };
+    assert_eq!(put_away().await, Err(ErrorCode::Conflict));
+    let back = Request::Dequeue {
+        thread_id: thread.id.clone(),
+        id: queue[1].id,
+    };
+    lead.core().handle(back).await.unwrap();
+    let to = json!({ "thread": "t1" });
+    assert!(lead.call("resolve_thread", to).await.is_error);
+    assert_eq!(put_away().await, Ok(()));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(lead.told(&thread.id).len(), 1);
+    assert!(lead.core().load_thread(&thread.id).unwrap().is_resolved());
 }

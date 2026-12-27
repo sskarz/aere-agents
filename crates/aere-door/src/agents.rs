@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What each agent on this machine offers: models, modes, commands, and what is left of its plan.
 
 use std::collections::BTreeMap;
@@ -7,8 +8,8 @@ use aere_wire::{
     PickOption, Usage, phone_may_pick,
 };
 use loft_protocol::{
-    HarnessId, HarnessStatus, ModelInfo, PermissionMode, Request, SlashCommandInfo, Thread,
-    ThreadId,
+    HarnessId, HarnessStatus, ModeInfo, ModelInfo, PermissionMode, Request, SlashCommandInfo,
+    Thread, automatic_mode, mode_of, picked_mode,
 };
 use serde_json::Value;
 
@@ -19,12 +20,18 @@ pub(crate) const MODE: &str = "mode";
 pub(crate) const THINKING: &str = "thought_level";
 /// What the agent uses when the person picked nothing.
 const USUAL: &str = "default";
+/// Before what isn't the agent's own word for a mode: agents have modes called "default" and "auto" too.
+const OURS: &str = "aere.";
+/// What the agent has by itself, by the person's settings for it.
+pub(crate) const OWN: &str = "aere.own";
 
 #[derive(Default)]
 pub(crate) struct Agent {
     pub is_installed: bool,
     pub is_signed_out: bool,
     pub models: Vec<ModelInfo>,
+    /// Those it was last heard to offer. A chat may have others.
+    pub modes: Vec<ModeInfo>,
     pub commands: Vec<SlashCommandInfo>,
     /// Plan name and allowances. `None`: it never said.
     pub limits: Option<(Option<String>, Vec<Limits>)>,
@@ -39,8 +46,13 @@ impl Agent {
         self.is_signed_out = status.auth.as_ref().is_some_and(|auth| !auth.signed_in);
     }
 
-    /// `thread`: what stands picked in that chat. `None`: for the next new one. `usual`: the mode of one where nothing was picked.
-    pub fn options(&self, thread: Option<&Thread>, usual: PermissionMode) -> Vec<PickOption> {
+    /// `thread`: what stands picked in that chat. `None`: for the next new one. `usual`: what new ones begin with ([`crate::Engine`]).
+    pub fn options(
+        &self,
+        kind: &HarnessId,
+        thread: Option<&Thread>,
+        usual: Option<PermissionMode>,
+    ) -> Vec<PickOption> {
         let mut options = Vec::new();
         let picked = thread.and_then(|thread| thread.model.as_deref());
         let model = self.model(picked);
@@ -74,13 +86,73 @@ impl Agent {
             keep_current(&mut choices, &value);
             options.push(pick(THINKING, "Thinking", value, choices));
         }
-        let modes = MODES.map(|(mode, name)| OptionChoice {
-            only_there: never_asks(mode.unwrap_or(usual)).then_some(true),
-            ..choice(&mode_word(mode), name)
-        });
-        let mode = mode_word(thread.and_then(|thread| thread.permission_mode));
-        options.push(pick(MODE, "Permissions", mode, modes.to_vec()));
+        options.push(self.mode(kind, thread, usual));
         options
+    }
+
+    /// What the agent has by itself, and the modes it says it has. A phone gets a chat into those that are known to ask, of an agent
+    /// that was seen to, and into what new chats begin with.
+    fn mode(
+        &self,
+        kind: &HarnessId,
+        thread: Option<&Thread>,
+        usual: Option<PermissionMode>,
+    ) -> PickOption {
+        let of_chat = thread
+            .and_then(|thread| thread.harness_sessions.get(thread.harness.as_str()))
+            .map(|session| &session.modes)
+            .filter(|modes| !modes.is_empty());
+        let modes = of_chat.unwrap_or(&self.modes);
+        let is_automatic = usual == Some(PermissionMode::Auto);
+        // An agent that has no automatic mode stays as it is.
+        let begins_as_it_is = usual.is_none()
+            || is_automatic
+                && automatic_mode(modes).is_none()
+                && !(modes.is_empty() && thread.is_some());
+        let (level, id) = match thread {
+            Some(thread) => mode_of(thread, modes),
+            None if begins_as_it_is => (None, None),
+            None => {
+                let automatic = automatic_mode(modes).filter(|_| is_automatic);
+                let level = automatic.map_or(usual, |mode| mode.level);
+                (level, automatic.and_then(|mode| mode.id.as_deref()))
+            }
+        };
+        let picked = picked_mode(modes, level, id);
+        let value = match (picked, level, id) {
+            (Some(mode), ..) => mode_value(mode),
+            (None, Some(_), Some(id)) => id.to_owned(),
+            (None, Some(level), None) => level_value(level),
+            (None, None, _) => OWN.into(),
+        };
+        let mut choices = vec![OptionChoice {
+            only_there: (!begins_as_it_is).then_some(true),
+            ..choice(OWN, "Default")
+        }];
+        choices.extend(
+            modes
+                .iter()
+                // One that says it is another.
+                .filter(|mode| !mode.id.as_deref().is_some_and(|id| id.starts_with(OURS)))
+                .take(PickOption::MAX_CHOICES)
+                .map(|mode| OptionChoice {
+                    line: mode.description.as_deref().and_then(short),
+                    only_there: (!(kind.is_seen_to_ask() && is_sure_to_ask(mode))).then_some(true),
+                    ..choice(&mode_value(mode), &mode.shown_name())
+                }),
+        );
+        // What it is on is never the one that isn't in the list.
+        if !choices.iter().any(|choice| choice.value == value) {
+            let level = level.filter(|_| id.is_none());
+            let asks = kind.is_seen_to_ask()
+                && level.is_some_and(|level| level < PermissionMode::FullAccess);
+            let name = level.map(level_name).unwrap_or(&value);
+            choices.push(OptionChoice {
+                only_there: (!asks).then_some(true),
+                ..choice(&value, name)
+            });
+        }
+        pick(MODE, "Permissions", value, choices)
     }
 
     fn model(&self, picked: Option<&str>) -> Option<&ModelInfo> {
@@ -97,12 +169,12 @@ impl Agent {
         &self,
         kind: &HarnessId,
         thread: Option<(&Thread, Id)>,
-        usual: PermissionMode,
+        usual: Option<PermissionMode>,
     ) -> Options {
         Options {
             agent: kind.to_string(),
             chat: thread.map(|(_, id)| id),
-            options: self.options(thread.map(|(thread, _)| thread), usual),
+            options: self.options(kind, thread.map(|(thread, _)| thread), usual),
             is_coming: self.is_coming.then_some(true),
         }
     }
@@ -149,25 +221,37 @@ impl Agent {
     }
 }
 
-const MODES: [(Option<PermissionMode>, &str); 6] = [
-    (None, "Default"),
-    (Some(PermissionMode::ReadOnly), "Plan"),
-    (Some(PermissionMode::AskAll), "Ask"),
-    (Some(PermissionMode::AcceptEdits), "Accept edits"),
-    (Some(PermissionMode::Auto), "Auto"),
-    (Some(PermissionMode::FullAccess), "Full access"),
-];
-
-/// A phone doesn't get a chat into it.
-pub(crate) fn never_asks(mode: PermissionMode) -> bool {
-    mode == PermissionMode::FullAccess
+/// One that nobody knows may never ask: a phone doesn't get a chat into it.
+fn is_sure_to_ask(mode: &ModeInfo) -> bool {
+    let level = mode.level.filter(|_| !mode.at_least);
+    level.is_some_and(|level| level < PermissionMode::FullAccess)
 }
 
-pub(crate) fn mode_word(mode: Option<PermissionMode>) -> String {
-    let word = mode.and_then(|mode| serde_json::to_value(mode).ok());
-    match word {
-        Some(Value::String(word)) => word,
-        _ => USUAL.into(),
+fn mode_value(mode: &ModeInfo) -> String {
+    match (&mode.id, mode.level) {
+        (Some(id), _) => id.clone(),
+        (None, Some(level)) => level_value(level),
+        (None, None) => OWN.into(),
+    }
+}
+
+/// Of a mode that was picked by how much it allows.
+pub(crate) fn level_value(level: PermissionMode) -> String {
+    let word = match serde_json::to_value(level) {
+        Ok(Value::String(word)) => word,
+        _ => String::new(),
+    };
+    format!("{OURS}{word}")
+}
+
+/// Where the agent has no mode, and so no name, for it.
+fn level_name(level: PermissionMode) -> &'static str {
+    match level {
+        PermissionMode::ReadOnly => "Plan",
+        PermissionMode::AskAll => "Ask",
+        PermissionMode::AcceptEdits => "Accept edits",
+        PermissionMode::Auto => "Auto",
+        PermissionMode::FullAccess => "Full access",
     }
 }
 
@@ -237,24 +321,34 @@ pub(crate) fn problem(
 }
 
 /// `None`: nothing the engine could be told.
-pub(crate) fn set(thread_id: &ThreadId, option: &str, value: &str) -> Option<Request> {
-    let thread_id = thread_id.clone();
+pub(crate) fn set(thread: &Thread, option: &str, value: &str) -> Option<Request> {
+    let thread_id = thread.id.clone();
     let picked = (value != USUAL).then(|| value.to_owned());
     match option {
         MODEL => Some(Request::SetModel {
             thread_id,
             model: picked,
+            agent: Some(thread.harness.clone()),
         }),
         THINKING => Some(Request::SetEffort {
             thread_id,
             effort: picked,
+            agent: Some(thread.harness.clone()),
         }),
         MODE => {
-            let mode = match picked {
-                None => None,
-                Some(word) => Some(serde_json::from_value(Value::String(word)).ok()?),
+            let (mode, id) = match value.strip_prefix(OURS) {
+                _ if value == OWN => (None, None),
+                Some(level) => (Some(serde_json::from_value(level.into()).ok()?), None),
+                // How much it allows is what the agent's list says there.
+                None => (None, Some(value.to_owned())),
             };
-            Some(Request::SetPermissionMode { thread_id, mode })
+            Some(Request::SetPermissionMode {
+                thread_id,
+                mode,
+                id,
+                // The one whose modes were looked at.
+                agent: Some(thread.harness.clone()),
+            })
         }
         _ => None,
     }
@@ -374,5 +468,117 @@ mod tests {
         let plan = |name: &str| limits(&claude, &json!({ "subscription_type": name })).0;
         assert_eq!(plan("max").as_deref(), Some("Max"));
         assert_eq!(plan("somebody@example.com's Organization"), None);
+    }
+
+    /// Every mode is one the agent said it has, by its own name, and the one a chat is in is always there.
+    #[test]
+    fn modes_are_the_agents_own() {
+        use PermissionMode::*;
+        let mode = |id: &str, level, at_least| ModeInfo {
+            id: Some(id.into()),
+            name: id.to_uppercase(),
+            level,
+            at_least,
+            ..ModeInfo::default()
+        };
+        let claude = vec![
+            mode("default", Some(AskAll), false),
+            mode("auto", Some(Auto), false),
+            mode("aere.own", Some(AskAll), false),
+        ];
+        let opencode = vec![
+            mode("build", Some(AskAll), true),
+            mode("plan", Some(ReadOnly), false),
+        ];
+        let mut thread = crate::tests::fake::thread("t", "p");
+        let shown_of = |kind: &str, modes: &[ModeInfo], thread: Option<&Thread>, usual| {
+            let agent = Agent {
+                modes: modes.to_vec(),
+                ..Agent::default()
+            };
+            let mode = agent
+                .options(&HarnessId(kind.into()), thread, usual)
+                .pop()
+                .expect("the modes");
+            let choices = mode.choices.iter().map(|choice| {
+                let only = if choice.only_there.is_some() { "!" } else { "" };
+                format!("{only}{}={}", choice.value, choice.name)
+            });
+            (mode.value, choices.collect::<Vec<_>>().join(" "))
+        };
+        let shown = |modes: &[ModeInfo], thread: Option<&Thread>, usual| {
+            shown_of(HarnessId::CLAUDE, modes, thread, usual)
+        };
+        let is = |value: &str, choices: &str| (value.to_owned(), choices.to_owned());
+        let all = "default=DEFAULT auto=AUTO";
+        for (modes, usual, want) in [
+            (
+                &claude,
+                Some(Auto),
+                is("auto", &format!("!aere.own=Default {all}")),
+            ),
+            (
+                &claude,
+                None,
+                is("aere.own", &format!("aere.own=Default {all}")),
+            ),
+            (
+                &claude,
+                Some(ReadOnly),
+                is(
+                    "aere.read-only",
+                    &format!("!aere.own=Default {all} aere.read-only=Plan"),
+                ),
+            ),
+            (
+                &claude,
+                Some(FullAccess),
+                is(
+                    "aere.full-access",
+                    &format!("!aere.own=Default {all} !aere.full-access=Full access"),
+                ),
+            ),
+            // It has no automatic one.
+            (
+                &opencode,
+                Some(Auto),
+                is("aere.own", "aere.own=Default !build=BUILD plan=PLAN"),
+            ),
+            (&Vec::new(), Some(Auto), is("aere.own", "aere.own=Default")),
+        ] {
+            assert_eq!(shown(modes, None, usual), want);
+        }
+        // The same names, but nobody has seen whether these ask.
+        for kind in [HarnessId::ANTIGRAVITY, HarnessId::COPILOT] {
+            let none = "!default=DEFAULT !auto=AUTO";
+            assert_eq!(
+                shown_of(kind, &claude, None, Some(ReadOnly)),
+                is(
+                    "aere.read-only",
+                    &format!("!aere.own=Default {none} !aere.read-only=Plan")
+                )
+            );
+            assert_eq!(
+                shown_of(kind, &claude, None, None),
+                is("aere.own", &format!("aere.own=Default {none}"))
+            );
+        }
+        // Its list isn't known: going back to what the person's settings for it say may be more than new chats begin with.
+        thread.permission_mode = Some(ReadOnly);
+        let of = |thread: &Thread, modes: &[ModeInfo]| shown(modes, Some(thread), Some(Auto));
+        assert_eq!(
+            of(&thread, &[]),
+            is("aere.read-only", "!aere.own=Default aere.read-only=Plan")
+        );
+        // One that is gone from the list.
+        thread.mode_id = Some("old".into());
+        let old = format!("!aere.own=Default {all} !old=old");
+        assert_eq!(of(&thread, &claude), is("old", &old));
+        // A conversation has its own.
+        let own = thread.harness_sessions.entry("claude".into()).or_default();
+        own.modes = opencode;
+        thread.mode_id = Some("build".into());
+        let build = "aere.own=Default !build=BUILD plan=PLAN";
+        assert_eq!(of(&thread, &claude), is("build", build));
     }
 }

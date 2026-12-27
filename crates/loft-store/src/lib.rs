@@ -162,6 +162,13 @@ const MIGRATIONS: &[&str] = &[
         thread_id TEXT PRIMARY KEY,
         command   TEXT NOT NULL
     );
+    -- As in 5, and those whose agent has to start again.
+    DROP INDEX IF EXISTS threads_active_recovery;
+    CREATE INDEX threads_active_recovery
+        ON threads(id) WHERE json_extract(data, '$.status') IN ('running', 'waiting_approval')
+            OR json_array_length(data, '$.waiting_on') > 0
+            OR json_extract(data, '$.starts_again')
+            OR json_extract(data, '$.handover') IS NOT NULL;
     "#,
 ];
 
@@ -717,13 +724,14 @@ impl Store {
     }
 
     /// Threads that were running, waiting for approval, waiting on background
-    /// work, or handed over at shutdown (used by `Core::recover` so startup
+    /// work or for their agent to start again, or handed over at shutdown (used by `Core::recover` so startup
     /// never deserializes every idle thread's commands).
     pub fn threads_needing_recovery(&self) -> Result<Vec<Thread>> {
         self.query_data(
             "SELECT data FROM threads
              WHERE json_extract(data, '$.status') IN ('running', 'waiting_approval')
                 OR json_array_length(data, '$.waiting_on') > 0
+                OR json_extract(data, '$.starts_again')
                 OR json_extract(data, '$.handover') IS NOT NULL",
             [],
         )
@@ -1133,6 +1141,9 @@ mod tests {
             cwd: project.root_path.clone(),
             model: None,
             permission_mode: None,
+            mode_id: None,
+            mode_open: false,
+            mode_unsure: false,
             effort: None,
             native_session_id: None,
             status: ThreadStatus::Idle,
@@ -1146,6 +1157,10 @@ mod tests {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
+            left: None,
+            starts_again: false,
             automation_id: None,
             pull_request: None,
             landed: false,

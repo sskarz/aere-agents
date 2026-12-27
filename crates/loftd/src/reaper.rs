@@ -10,7 +10,14 @@ use std::time::Duration;
 pub(crate) fn reap_orphans(store: &Store) {
     let Ok(procs) = store.processes() else { return };
     for (pid, kind, recorded_ms) in procs {
-        if started_after(pid, recorded_ms) {
+        let started = started_ms(pid);
+        let is_later = started.is_some_and(|at| at > recorded_ms + SLACK_MS);
+        // A setup can be any program, so only its beginning tells it from
+        // another: it was recorded right then. (Not so if the clock was
+        // changed since: then it is left alone.)
+        let is_other =
+            kind == loft_core::SETUP && started.is_none_or(|at| at < recorded_ms - SLACK_MS);
+        if is_later || is_other {
             // Not the process recorded (it was running when recorded): the
             // pid went to another program since, maybe the user's own
             // `claude` in a terminal.
@@ -31,25 +38,20 @@ pub(crate) fn reap_orphans(store: &Store) {
     }
 }
 
-/// Whether `pid`'s process started after `recorded_ms` (with a few
-/// seconds' slack for `ps`'s whole seconds): then it isn't the one that
-/// was recorded, which was already running.
-fn started_after(pid: u32, recorded_ms: i64) -> bool {
-    let Some(elapsed) = Command::new("ps")
+/// For `ps`'s whole seconds.
+const SLACK_MS: i64 = 5_000;
+
+/// When `pid`'s process started, by the clock as it is now. One that did so
+/// after it was recorded isn't the one that was, which was already running.
+fn started_ms(pid: u32) -> Option<i64> {
+    let out = Command::new("ps")
         .args(["-p", &pid.to_string(), "-o", "etime="])
         .output()
         .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| elapsed_secs(String::from_utf8_lossy(&o.stdout).trim()))
-    else {
-        return false;
-    };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let started_ms = now_ms - elapsed * 1000;
-    started_ms > recorded_ms + 5_000
+        .filter(|o| o.status.success())?;
+    let elapsed = elapsed_secs(String::from_utf8_lossy(&out.stdout).trim())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    Some(now.ok()?.as_millis() as i64 - elapsed * 1000)
 }
 
 /// `ps`'s elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
@@ -99,6 +101,11 @@ fn process_matches(pid: u32, kind: &str) -> bool {
 fn matches_command(cmd: &str, kind: &str) -> bool {
     use loft_protocol::HarnessId;
 
+    if kind == loft_core::SETUP {
+        // Any shell with any command.
+        return !cmd.is_empty();
+    }
+
     let acp_binaries: &[&str] = match kind {
         HarnessId::ANTIGRAVITY => &["agy", "antigravity"],
         HarnessId::KIRO => &["kiro-cli"],
@@ -127,6 +134,8 @@ mod tests {
         assert!(matches_command("/path with spaces/agy acp --sandbox", kind));
         assert!(!matches_command("/bin/agy --version", kind));
         assert!(!matches_command("/bin/sleep agy acp", kind));
+        assert!(matches_command("/bin/bash -lc npm ci", loft_core::SETUP));
+        assert!(!matches_command("", loft_core::SETUP));
     }
 
     #[test]
@@ -202,6 +211,41 @@ mod tests {
             Some(2 * 86_400 + 3 * 3600 + 4 * 60 + 5)
         );
         assert!(store.processes().unwrap().is_empty(), "records cleared");
+    }
+
+    /// Only one that began when the setup was recorded is it.
+    #[test]
+    fn reaps_a_setup_and_nobody_elses_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let sleeps = || {
+            let mut sleep = std::process::Command::new("sleep");
+            sleep.arg("300").process_group(0).spawn().unwrap()
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let (mut setup, mut later, mut earlier) = (sleeps(), sleeps(), sleeps());
+        store
+            .record_process(setup.id(), loft_core::SETUP, None)
+            .unwrap();
+        // The clock was wrong when it was recorded, one way and the other.
+        for (other, hours) in [(&later, -8), (&earlier, 8)] {
+            store
+                .record_process_at(other.id(), loft_core::SETUP, now + hours * 3_600_000)
+                .unwrap();
+        }
+
+        reap_orphans(&store);
+
+        assert!(!setup.wait().unwrap().success());
+        for other in [&mut later, &mut earlier] {
+            assert!(other.try_wait().unwrap().is_none());
+            other.kill().unwrap();
+            other.wait().unwrap();
+        }
+        assert!(store.processes().unwrap().is_empty());
     }
 
     #[test]

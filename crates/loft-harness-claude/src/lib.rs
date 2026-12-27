@@ -11,15 +11,15 @@ use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
-    Brought, Capabilities, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
-    SessionEnds, SessionHandle,
+    Brought, Capabilities, Harness, HarnessEvent, Offered, ProjectFiles, SessionCommand,
+    SessionConfig, SessionEnds, SessionHandle,
 };
 use loft_protocol::{HarnessId, PermissionMode};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{ChildStdin, Command};
-use translate::{Out, Translator, permission_mode_arg};
+use translate::{Out, Translator, start_mode};
 
 /// Environment variables that make a nested `claude` think it runs inside
 /// another Claude Code session.
@@ -67,13 +67,26 @@ impl Harness for ClaudeHarness {
         &self,
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
-    ) -> Result<Vec<loft_protocol::ModelInfo>> {
+    ) -> Result<Offered> {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("claude", env.get("PATH").map(String::as_str).unwrap_or(""))
                 .context("`claude` not found on PATH")?,
         };
-        probe_models(&binary, env)
+        // Two programs that know nothing of each other: at the same time.
+        std::thread::scope(|s| {
+            let modes = s.spawn(|| probe_modes(&binary, env, Duration::from_secs(15)));
+            let models = probe_models(&binary, env)?;
+            let modes = modes.join().ok().and_then(|modes| {
+                modes
+                    .inspect_err(|e| tracing::warn!("claude's modes: {e:#}"))
+                    .ok()
+            });
+            Ok(Offered {
+                models,
+                modes: modes.unwrap_or_default(),
+            })
+        })
     }
 
     fn list_commands(
@@ -147,9 +160,11 @@ impl Harness for ClaudeHarness {
 
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
+        let mut t = Translator::new();
+        t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
             let events = ends.events.clone();
-            match run(ends, stdin, stdout).await {
+            match run(ends, stdin, stdout, t).await {
                 RunEnd::Shutdown(stdin) => {
                     drop(stdin);
                     stop_child(&mut child, Duration::from_secs(2), Duration::from_secs(5)).await;
@@ -195,10 +210,10 @@ async fn run(
     mut ends: SessionEnds,
     stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
+    mut t: Translator,
 ) -> RunEnd {
     let stdin = Input::new(stdin);
     let events = ends.events.clone();
-    let mut t = Translator::new();
     let mut waiting: std::collections::HashMap<
         String,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
@@ -249,13 +264,18 @@ async fn run(
                         waiting.insert(id, reply);
                         vec![translate::Out::Send(v)]
                     }
+                    Some(SessionCommand::Limits { reply }) => {
+                        let (id, v) = t.limits();
+                        waiting.insert(id, reply);
+                        vec![translate::Out::Send(v)]
+                    }
                     Some(SessionCommand::Respond { native_request_id, decision, reply }) => {
                         t.respond(&native_request_id, decision, reply)
                     }
                     Some(SessionCommand::SetModel(model)) => t.set_model(model.as_deref()),
                     // The core restarts the session with `--effort` instead.
                     Some(SessionCommand::SetEffort(_)) => vec![],
-                    Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
+                    Some(SessionCommand::SetPermissionMode(picked)) => t.set_picked(picked),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
                 if dispatch(&events, &stdin, &mut waiting, outs).is_err() {
@@ -368,8 +388,8 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         args.extend(["--effort".into(), effort.clone()]);
     }
     // Only when the user chose one; otherwise Claude's own default applies.
-    if let Some(mode) = cfg.permission_mode {
-        args.extend(["--permission-mode".into(), permission_mode_arg(mode).into()]);
+    if let Some(mode) = start_mode(&cfg.picked(), &cfg.modes) {
+        args.extend(["--permission-mode".into(), mode]);
     }
     // Claude Code hands its own environment on to the servers it starts, so
     // what they need of it (`McpServer::env`) isn't named here.
@@ -449,6 +469,42 @@ fn probe_models(
     let models = translate::models(&v);
     anyhow::ensure!(!models.is_empty(), "no models in the initialize response");
     Ok(models)
+}
+
+/// The modes this `claude` takes, from its `--help`: the only place that
+/// lists them.
+fn probe_modes(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    limit: Duration,
+) -> Result<Vec<loft_protocol::ModeInfo>> {
+    use std::io::Read as _;
+    /// Its help is some 20 KB.
+    const MAX_HELP: u64 = 1 << 20;
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("--help")
+        .current_dir(loft_config::private_temp_dir("agentloft-ask")?)
+        .env_clear()
+        .envs(
+            env.iter()
+                .filter(|(k, _)| !SCRUBBED_ENV.contains(&k.as_str())),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child =
+        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
+    let stdout = child.stdout.take().context("stdout")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut help = Vec::new();
+        let _ = stdout.take(MAX_HELP).read_to_end(&mut help);
+        let _ = tx.send(help);
+    });
+    let help = rx.recv_timeout(limit);
+    drop(child);
+    let help = help.context("claude --help didn't end")?;
+    Ok(translate::modes(&String::from_utf8_lossy(&help)))
 }
 
 /// Whether an administrator's `managed-mcp.json` exists: Claude exits before
@@ -645,6 +701,10 @@ mod tests {
             cwd: ".".into(),
             model: None,
             permission_mode: None,
+            mode_id: None,
+            mode_open: false,
+            modes: Vec::new(),
+            own_mode: None,
             effort: None,
             resume: None,
             new_session_id: Some("abc".into()),
@@ -748,6 +808,66 @@ mod tests {
         assert!(!restart(Some(Auto), Some(ReadOnly)));
     }
 
+    /// Asks the installed `claude` (nothing is sent to a model): `cargo test
+    /// -p loft-harness-claude -- --ignored live_modes --nocapture`.
+    #[test]
+    #[ignore = "runs the real `claude`"]
+    fn live_modes() {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let modes = ClaudeHarness.list_models(&env, None).unwrap().modes;
+        let known = |id: &str| {
+            let mode = modes.iter().find(|m| m.id.as_deref() == Some(id));
+            mode.unwrap_or_else(|| panic!("no {id} in {modes:?}")).level
+        };
+        assert_eq!(known("auto"), Some(loft_protocol::PermissionMode::Auto));
+        assert_eq!(known("plan"), Some(loft_protocol::PermissionMode::ReadOnly));
+        println!("{modes:#?}");
+    }
+
+    #[test]
+    fn a_picked_mode_goes_by_claudes_own_name() {
+        let mut c = cfg();
+        c.permission_mode = Some(PermissionMode::ReadOnly);
+        c.mode_id = Some("dontAsk".into());
+        let args = build_args(&c);
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--permission-mode", "dontAsk"])
+        );
+        c.permission_mode = None;
+        c.mode_id = None;
+        assert!(!build_args(&c).contains(&"--permission-mode".to_owned()));
+    }
+
+    /// A stand-in `claude` that lists modes, and one that never stops
+    /// talking or never ends is cut off.
+    #[cfg(unix)]
+    #[test]
+    fn modes_are_asked_of_the_program() {
+        let dir = loft_config::private_temp_dir(&format!(
+            "agentloft-claude-modes-{}",
+            std::process::id()
+        ))
+        .unwrap();
+        let claude = dir.join("claude");
+        let probe = |claude: &std::path::Path, script: &str, limit| {
+            loft_config::write_program(claude, format!("#!/bin/sh\n{script}\n")).unwrap();
+            let env = HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+            probe_modes(claude, &env, limit)
+        };
+        let list = |script: &str| probe(&claude, script, Duration::from_secs(60));
+        let line = r#"  --permission-mode <mode>  Mode (choices: "auto", "new one")"#;
+        // Asked with `--help` and nothing else.
+        let modes = list(&format!("[ \"$*\" = --help ] && echo '{line}'")).unwrap();
+        let ids: Vec<_> = modes.iter().filter_map(|m| m.id.as_deref()).collect();
+        assert_eq!(ids, ["auto", "new one"]);
+        assert!(list(&format!("echo '{line}'; exec yes")).unwrap().len() == 2);
+        assert!(list("exit 1").unwrap().is_empty());
+        let late = probe(&claude, "exec sleep 600", Duration::from_millis(300));
+        assert!(late.is_err(), "{late:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn mcp_servers_become_inline_config() {
         let mut c = cfg();
@@ -849,6 +969,28 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_running_agent_says_what_is_left_of_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("claude");
+        let script = r#"#!/bin/sh
+while read -r line; do case "$line" in *get_usage*)
+  id=${line#*'"request_id":"'}; id=${id%%'"'*}
+  printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"rate_limits":{"limits":[]}}}}\n' "$id";;
+esac; done
+"#;
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.path().to_owned();
+        c.binary = Some(binary);
+        let session = ClaudeHarness.open_session(c).unwrap();
+        let (reply, said) = tokio::sync::oneshot::channel();
+        let _ = session.commands.send(SessionCommand::Limits { reply });
+        assert!(said.await.unwrap().unwrap()["rate_limits"].is_object());
+        let _ = session.commands.send(SessionCommand::Shutdown);
+    }
+
     /// Claude Code as the engine starts it, with our own tools allowed.
     #[cfg(unix)]
     #[tokio::test]
@@ -892,6 +1034,55 @@ mod tests {
         }
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The picked mode, and each one picked later, reach the program.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_picked_mode_reaches_the_program() {
+        use loft_harness::fake::was_told;
+        use loft_protocol::{ModeInfo, PermissionMode};
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-claude-mode-{}", std::process::id()))
+                .unwrap();
+        let hello = r#"{"type":"control_response","response":{"subtype":"success","request_id":"loft_1","response":{"current_permission_mode":"new"}}}"#;
+        let modes = ["plan", "new", "newer"].map(|id| ModeInfo {
+            id: Some(id.into()),
+            name: id.into(),
+            level: loft_harness::modes::level(id),
+            ..Default::default()
+        });
+        for open in [false, true] {
+            let log = dir.join(format!("told-{open}"));
+            let _ = std::fs::remove_file(&log);
+            let binary = dir.join("claude");
+            let script = loft_harness::fake::recorder(&[(r#""initialize""#, hello)], &log);
+            loft_config::write_program(&binary, script).unwrap();
+            let mut c = cfg();
+            c.cwd = dir.clone();
+            c.binary = Some(binary);
+            c.mode_id = Some("new".into());
+            c.mode_open = open;
+            c.modes = modes.to_vec();
+            let session = ClaudeHarness.open_session(c).unwrap();
+            was_told(&log, &[r#""initialize""#]).await;
+            let told = std::fs::read_to_string(&log).unwrap();
+            // Left to the agent, and it has no automatic one.
+            assert_eq!(told.contains("--permission-mode new\n"), !open, "{told}");
+            let pick = |level, id: Option<&str>| {
+                let pick = SessionCommand::SetPermissionMode(loft_harness::modes::Picked {
+                    level,
+                    id: id.map(str::to_owned),
+                    ..Default::default()
+                });
+                session.commands.send(pick).unwrap();
+            };
+            pick(None, Some("newer"));
+            pick(Some(PermissionMode::ReadOnly), None);
+            was_told(&log, &[r#""mode":"newer""#, r#""mode":"plan""#]).await;
+            let _ = session.commands.send(SessionCommand::Shutdown);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

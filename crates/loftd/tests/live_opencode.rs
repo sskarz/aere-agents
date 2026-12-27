@@ -212,6 +212,7 @@ async fn live_opencode_turn_approval_interrupt_mcp_resume() {
         .request(Request::SetEffort {
             thread_id: thread.id.clone(),
             effort: Some("high".into()),
+            agent: None,
         })
         .await
         .unwrap();
@@ -337,7 +338,7 @@ async fn live_opencode_turn_approval_interrupt_mcp_resume() {
 #[ignore = "drives the real opencode CLI"]
 fn live_opencode_lists_models_before_any_session() {
     let env = loft_config::capture_login_env(Duration::from_secs(5));
-    let models = loft_harness_acp::AcpHarness::opencode()
+    let loft_harness::Offered { models, modes } = loft_harness_acp::AcpHarness::opencode()
         .list_models(&env, None)
         .unwrap();
     println!(
@@ -345,6 +346,7 @@ fn live_opencode_lists_models_before_any_session() {
         models.len(),
         models.iter().find(|m| m.is_default).map(|m| &m.id)
     );
+    assert!(modes.iter().any(|m| m.id.as_deref() == Some("plan")));
     assert!(models.len() > 1, "{models:?}");
     assert!(models.iter().any(|m| m.is_default), "{models:?}");
     let with_effort: Vec<_> = models

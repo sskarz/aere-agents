@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What a device asked for, told to the engine step by step. Each answers `None` when it is done, or why it wasn't, in words for the
 //! person who is somewhere else.
 
@@ -11,11 +12,12 @@ use aere_wire::{
     Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP,
 };
 use loft_protocol::{
-    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ModelInfo, PermissionMode, ProjectId,
-    Request, RequestId, Response, Snapshot, Thread, ThreadId, ThreadStatus, Topic, TurnStatus,
+    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ModeInfo, ModelInfo, PermissionMode,
+    ProjectId, Request, RequestId, Response, Snapshot, Thread, ThreadId, ThreadStatus, Topic,
+    TurnStatus,
 };
 
-use crate::agents::{self, Agent, MODE};
+use crate::agents::{self, Agent, MODE, OWN};
 use crate::asks::NOT_WAITING;
 use crate::chat::{self, engine_id};
 use crate::engine::{Engine, Made, NewChat};
@@ -32,9 +34,7 @@ pub(crate) const CANT_DO: &str = "That couldn\u{2019}t be done on that machine."
 pub(crate) const NO_AGENT: &str = "No agent is ready on that machine. Set one up there first.";
 const CANT_START: &str = "The chat couldn't be started on that machine.";
 const AT_WORK: &str = "It\u{2019}s still working. Stop it first.";
-/// One from another agent isn't shown on a device.
-const MESSAGE_WAITS: &str =
-    "A message still waits for that thread. Send or remove it on the computer it runs on first.";
+const MESSAGE_WAITS: &str = "A message still waits there. Send or remove it first.";
 const CANT_THAT_WAY: &str =
     "That question can't be answered that way from here. Open its thread and answer it there.";
 const CANT_ANSWER_HERE: &str =
@@ -138,9 +138,12 @@ pub(crate) async fn send_to_coordinator(
     };
     // As with every other chat that a phone begins.
     if is_phone && !thread.is_started() {
-        let usual = engine.usual_mode(&thread.harness);
-        if agents::never_asks(thread.permission_mode.unwrap_or(usual))
-            && let Some(request) = agents::set(&thread.id, MODE, &ask_first())
+        // Its mode is the usual one, or was picked here already.
+        let never_asks = thread.permission_mode == Some(PermissionMode::FullAccess)
+            || thread.mode_unsure && !thread.mode_open;
+        let ask_first = agents::level_value(PermissionMode::AskAll);
+        if never_asks
+            && let Some(request) = agents::set(&thread, MODE, &ask_first)
             && let Err(error) = engine.ask(request).await
         {
             return Some(why(&error, CANT_START));
@@ -238,7 +241,11 @@ pub(crate) async fn press_card(
         press,
     };
     let took = engine.ask(request).await;
-    took.err().map(|_| otherwise.to_owned())
+    took.err().map(|error| {
+        // Somebody was faster.
+        let is_answered = error.code == ErrorCode::Conflict;
+        if is_answered { NOT_WAITING } else { otherwise }.to_owned()
+    })
 }
 
 fn answer_on_card(
@@ -290,6 +297,7 @@ pub(crate) struct Start {
     pub agent: HarnessId,
     /// As far as they are known. Empty: the agent is asked.
     pub models: Vec<ModelInfo>,
+    pub modes: Vec<ModeInfo>,
     pub picks: BTreeMap<String, String>,
     pub own_copy: Option<bool>,
     pub is_phone: bool,
@@ -345,13 +353,18 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     }
     let mut agent = Agent {
         models: start.models,
+        modes: start.modes,
         ..Agent::default()
     };
-    if agent.models.is_empty() && start.picks.keys().any(|pick| pick != MODE) {
-        agent.models = models(&*engine, start.agent.clone()).await;
+    let is_unknown = |(option, value): (&String, &String)| match option.as_str() {
+        MODE => agent.modes.is_empty() && value != OWN,
+        _ => agent.models.is_empty(),
+    };
+    if start.picks.iter().any(is_unknown) {
+        (agent.models, agent.modes) = offers(&*engine, start.agent.clone()).await;
     }
     let usual = engine.usual_mode(&start.agent);
-    let offered = agent.options(None, usual);
+    let offered = agent.options(&start.agent, None, usual);
     if let Some(problem) = agents::problem(&start.picks, &offered, &start.agent, start.is_phone) {
         return Some(problem);
     }
@@ -392,12 +405,16 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     for option in &offered {
         let picked = start.picks.get(&option.id).filter(|value| {
             let mut choices = option.choices.iter();
-            choices.any(|choice| choice.value == **value)
+            // A new chat is as the agent is by itself without being told.
+            let is_so = **value == OWN && option.value == OWN;
+            !is_so && choices.any(|choice| choice.value == **value)
         });
-        requests.extend(picked.and_then(|value| agents::set(&thread.id, &option.id, value)));
+        requests.extend(picked.and_then(|value| agents::set(&thread, &option.id, value)));
     }
-    if start.is_phone && agents::never_asks(usual) && !start.picks.contains_key(MODE) {
-        requests.extend(agents::set(&thread.id, MODE, &ask_first()));
+    let never_asks = usual == Some(PermissionMode::FullAccess);
+    if start.is_phone && never_asks && !start.picks.contains_key(MODE) {
+        let ask_first = agents::level_value(PermissionMode::AskAll);
+        requests.extend(agents::set(&thread, MODE, &ask_first));
     }
     let mut problem = None;
     for request in requests {
@@ -418,10 +435,6 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
             .ok();
     }
     problem
-}
-
-fn ask_first() -> String {
-    agents::mode_word(Some(PermissionMode::AskAll))
 }
 
 /// The device asks for a chat that is there: it didn't hear the answer, or the person wrote more meanwhile.
@@ -532,11 +545,15 @@ pub(crate) async fn take_part(
     })
 }
 
-pub(crate) async fn models(engine: &dyn Engine, harness: HarnessId) -> Vec<ModelInfo> {
+/// The models and modes of an agent.
+pub(crate) async fn offers(
+    engine: &dyn Engine,
+    harness: HarnessId,
+) -> (Vec<ModelInfo>, Vec<ModeInfo>) {
     let refresh = false;
     match engine.ask(Request::ListModels { harness, refresh }).await {
-        Ok(Response::Models { models }) => models,
-        _ => Vec::new(),
+        Ok(Response::Models { models, modes }) => (models, modes),
+        _ => Default::default(),
     }
 }
 

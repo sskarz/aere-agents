@@ -42,7 +42,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 
 **A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has none. With them an agent
 
-- lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart. A name that no project has is answered with the names there are, 40 at most.
+- lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart, when a card or the project's setup held it up, and when it would go on by itself after a limit. A name that no project has is answered with the names there are, 40 at most.
 - asks its coordinator something, if it is a thread, whatever the coordinator's mode is. The question says that an agent wrote it.
 - starts threads and puts them away, if it is the coordinator. Six that it started are open at once at most, those it opens again among them; the person's own don't count. After 24 without a word from the person it starts no more. It stops one at work only in a turn that the person's own message began.
 - has a thread work in the folder its coordinator works in, or in a copy of it. What two threads write in the same folder, each can read.
@@ -54,7 +54,7 @@ A coordinator can ask another project's something, and that one answers from wha
 
 The person's Stop on a coordinator holds: nothing but their own message has it go on. It doesn't stop the coordinator's threads, which each have a Stop of their own.
 
-A card in the coordinator's chat is allowed only if it shows all that is asked for: a shell command, or a tool with nothing to it. Any other says that there is more, and can be denied there or answered in the thread.
+A card in the coordinator's chat is allowed only if it shows all that is asked for: a shell command, or a tool with nothing to it. Any other says that there is more, and can be denied there or answered in the thread. So does one that offers a yes for good and none for once.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 
@@ -68,21 +68,21 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | Request | |
 |---|---|
 | `enqueue` | Speaks as the person. Only files that the device itself sent go with it |
-| `send_queued` | |
-| `dequeue` | |
+| `send_queued` | Only what the person wrote: the device doesn't show what agents left in line |
+| `dequeue` | The same |
 | `interrupt` | |
 | `respond_request` | A phone: allows once, never for good. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
-| `set_model` | |
-| `set_effort` | |
-| `set_permission_mode` | A phone: not full access, nor the default while that is full access. A new chat of a phone asks first then |
+| `set_model` | It says whose model was picked, and is refused if the thread has another agent by then |
+| `set_effort` | The same |
+| `set_permission_mode` | It says whose mode was picked, and is refused if the thread has another agent by then. A phone: only modes of Claude Code and Codex known to ask, or as the agent is by itself where new chats begin so. A new chat of a phone asks first where the default is full access |
 | `set_thread_workspace` | For a new chat |
 | `rename_thread` | |
 | `archive_thread` | |
 | `unarchive_thread` | |
 | `delete_thread` | |
 | `open_coordinator` | For the first message to a project's own chat. From a phone it asks first there, as in every chat a phone begins |
-| `press_card` | On a card in that chat. Only what the card shows all of can be allowed, once, and never setting up a browser |
+| `press_card` | On a card in that chat. Only what the card shows all of can be allowed, and never setting up a browser. A yes from there counts once |
 | `set_thread_resolved` | |
 | `rename_project` | |
 | `remove_project` | Its files stay |
@@ -115,6 +115,7 @@ Besides, it can start a chat, and add a project. To pick a folder it sees the na
 - A program an agent starts reads what the person can read: a script that opens the file isn't held back by any of this.
 - The folder is marked to be left out by searches (`.ignore`) and by git (`.gitignore`), for a project that holds it: no diff or checkpoint has it.
 - The agents' browser uploads nothing from it, and opens nothing in it below full access.
+- A chat that goes on with another agent (`threads.when_low`, or by hand) keeps out of the folder only as far as that agent can be told: what holds for Claude Code no longer does once Codex has the chat.
 - A question asked on the side (a title, a suggestion) runs without this.
 - A home that has these files where agentloft keeps them (beside `private`, not in it) is left as it is: it may be agentloft's own. The engine starts new in `private` and reads nothing of the old ones.
 - What the real programs make of it is tried by `crates/loftd/tests/real_agents.rs`, on each system, with the versions in `tools/real-agents`.
@@ -182,7 +183,8 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `move_queued` | no | yes | |
 | `send_queued` | no | yes | |
 | `resume_at_reset` | no | yes | |
-| `interrupt` | no | yes | Stops the running turn |
+| `hand_off` | no | yes | It only answers the card: the agent, the mode and the setting stay the engine's. |
+| `interrupt` | no | yes | Stops the running turn; or, where the agent has to start again and only waits for its background work, that work |
 | `stop_subagent` | no | yes | |
 | `respond_request` | no | yes | The person's answer to an approval or a question. Elsewhere: no yes to setting up a browser |
 | `list_threads` | no | no | agentloft's own, as above |

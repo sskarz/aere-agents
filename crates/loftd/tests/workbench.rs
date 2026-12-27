@@ -561,6 +561,8 @@ async fn give_full_access(env: &Env, thread: &Thread) {
     let mode = Request::SetPermissionMode {
         thread_id: thread.id.clone(),
         mode: Some(PermissionMode::FullAccess),
+        id: None,
+        agent: None,
     };
     env.client.request(mode).await.unwrap();
 }
@@ -1889,6 +1891,8 @@ async fn live_a_script_types_and_pastes_into_an_editor() {
         .request(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::FullAccess),
+            id: None,
+            agent: None,
         })
         .await
         .unwrap();
@@ -2162,6 +2166,8 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
         env.client.request(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(mode),
+            id: None,
+            agent: None,
         })
     };
     set_mode(PermissionMode::AcceptEdits).await.unwrap();

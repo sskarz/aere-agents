@@ -202,6 +202,9 @@ pieces! {
     /// A stroke of wet ink with its drop: at work.
     pub WORKING: 20.0 x 10.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><path d="M1.2 6.5C3 1.5 5 1.5 7 5s4 3.5 6 0 2.5-3 3.5-1.5" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="17.5" cy="4.5" r="1.9"/></svg>"##;
+    /// From the agent that stopped to the one that goes on.
+    pub SWITCH: 34.0 x 14.0,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="34" height="14"><path d="M2 8.5C7 3 10 4 13 7.5s6 3.5 9.5 0c2-2 4-1.5 9-.5M27.5 3.5L31.8 7 27.3 11" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
     /// The mark in the red stamp.
     pub BANG: 17.0 x 17.0,
         r##"<svg xmlns="http://www.w3.org/2000/svg" width="17" height="17"><path d="M8.5 4.6V9M8.5 12.2v.1" fill="none" stroke="#000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;

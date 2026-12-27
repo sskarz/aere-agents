@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! An engine that keeps its chats in memory, and remembers what it was asked.
 
 use std::collections::VecDeque;
@@ -31,7 +32,8 @@ pub struct State {
     pub queues: Vec<(ThreadId, Vec<QueuedMessage>)>,
     pub asked: Vec<Request>,
     pub changes: VecDeque<Change>,
-    pub usual_mode: Option<PermissionMode>,
+    /// `None`: it asks first.
+    pub usual_mode: Option<Option<PermissionMode>>,
     /// None is installed.
     pub has_no_agents: bool,
     /// Messages wait behind others.
@@ -217,7 +219,16 @@ impl State {
                     { "id": "opus", "display_name": "Opus", "resolved_id": "claude-opus-5-6" },
                 ]);
                 let models = serde_json::from_value(models).expect("models");
-                Response::Models { models }
+                let modes = json!([
+                    { "id": "plan", "name": "Plan", "level": "read-only" },
+                    { "id": "default", "name": "Manual", "level": "ask-all" },
+                    { "id": "auto", "name": "Auto", "level": "auto" },
+                    { "id": "build", "name": "Build", "level": "ask-all", "at_least": true },
+                    { "id": "mine", "name": "Mine" },
+                    { "name": "Bypass", "level": "full-access" },
+                ]);
+                let modes = serde_json::from_value(modes).expect("modes");
+                Response::Models { models, modes }
             }
             Request::ListCommands { .. } => Response::Commands {
                 commands: vec![SlashCommandInfo {
@@ -262,7 +273,8 @@ impl State {
                     return Ok(Response::Thread { thread });
                 }
                 let mut made = coordinator(project_id.as_str());
-                (made.started_at_ms, made.permission_mode) = (None, None);
+                made.started_at_ms = None;
+                made.permission_mode = self.usual_mode.unwrap_or(Some(PermissionMode::AskAll));
                 made.harness = harness;
                 let thread = made.clone();
                 self.happen(Event::ThreadCreated { thread });
@@ -376,8 +388,9 @@ impl Engine for Fake {
             .into()
     }
 
-    fn usual_mode(&self, _: &HarnessId) -> PermissionMode {
-        self.state().usual_mode.unwrap_or(PermissionMode::AskAll)
+    fn usual_mode(&self, _: &HarnessId) -> Option<PermissionMode> {
+        let usual = self.state().usual_mode;
+        usual.unwrap_or(Some(PermissionMode::AskAll))
     }
 
     fn is_chats(&self, project: &Project) -> bool {

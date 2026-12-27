@@ -115,26 +115,24 @@ impl Core {
         }
         // Never more than the spawning thread's own mode: its agent's tools
         // here can run without a question (`agent_limits`).
-        let have = self.mode_or_default(&parent.harness, parent.permission_mode);
+        let same = harness == parent.harness;
         let permission_mode = match spec.permission_mode {
             Some(wanted) => {
                 self.check_agent_grants(&parent.id, wanted, "the new thread")?;
                 Some(wanted)
             }
+            None if same => parent.permission_mode,
+            // Left unset, another agent would go by its own habits.
             None => {
-                let inherited = parent.permission_mode;
-                let would = self.mode_or_default(&harness, inherited);
-                if crate::agent_limits::rank(would) > crate::agent_limits::rank(have) {
-                    Some(have)
-                } else if harness != parent.harness {
-                    // Left unset, another agent would go by its own habits.
-                    Some(would)
-                } else {
-                    inherited
-                }
+                let have = crate::agent_limits::thread_level(parent.permission_mode);
+                Some(have.min(self.mode_or_default(&harness, parent.permission_mode)))
             }
         };
-        let same = harness == parent.harness;
+        let mode_unsure = same && spec.permission_mode.is_none() && parent.mode_unsure;
+        // The parent's own mode by the agent's name for it, for the same agent.
+        let mode_id = (same && spec.permission_mode.is_none())
+            .then(|| parent.mode_id.clone())
+            .flatten();
         let (default_model, _, default_effort) = crate::thread_defaults(&self.config(), &harness);
         let model = spec.model.or_else(|| {
             if same {
@@ -198,6 +196,11 @@ impl Core {
             cwd,
             model,
             permission_mode,
+            mode_id,
+            // What the parent has is the most: not left to the agent, which
+            // could find itself a freer one with another model.
+            mode_open: false,
+            mode_unsure,
             effort,
             native_session_id: None,
             status: ThreadStatus::Idle,
@@ -216,6 +219,10 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
+            left: None,
+            starts_again: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -352,6 +359,15 @@ impl Core {
             self.fork_workspace(&parent, &id, start).await?
         };
         let now = now_ms();
+        // The model and the mode are of the parent's agent now, which needn't
+        // be the one of the turn it forks from. Another one gets no more than
+        // that has, as when it goes on in the same thread.
+        let same = harness == parent.harness;
+        let permission_mode = if same {
+            parent.permission_mode
+        } else {
+            Some(self.level_there(&parent, &harness))
+        };
         let thread = Thread {
             id,
             project_id: parent.project_id.clone(),
@@ -359,7 +375,10 @@ impl Core {
             harness,
             cwd,
             model: same.then(|| parent.model.clone()).flatten(),
-            permission_mode: same.then_some(parent.permission_mode).flatten(),
+            permission_mode,
+            mode_id: same.then(|| parent.mode_id.clone()).flatten(),
+            mode_open: same && parent.mode_open,
+            mode_unsure: same && parent.mode_unsure,
             effort: same.then(|| parent.effort.clone()).flatten(),
             native_session_id: None,
             status: ThreadStatus::Idle,
@@ -393,6 +412,10 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
+            left: None,
+            starts_again: false,
             automation_id: None,
             pull_request: None,
             landed: false,

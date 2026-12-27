@@ -78,6 +78,25 @@ impl Core {
                 press: CardPress::AllowOnce,
                 ..
             } if self.asks_for_a_browser(thread_id, request_id)? => return Err(no(NOT_A_BROWSER)),
+            Request::PressCard {
+                project_id,
+                thread_id,
+                request_id,
+                press,
+            } => {
+                return self
+                    .press_card(&project_id, &thread_id, &request_id, &press, true)
+                    .await;
+            }
+            // The device doesn't show who wrote it.
+            Request::SendQueued { ref thread_id, id } | Request::Dequeue { ref thread_id, id }
+                if self
+                    .with_store(|s| s.queue(thread_id))?
+                    .iter()
+                    .any(|one| one.id == id && one.from.is_some()) =>
+            {
+                return Err(no("An agent wrote that message"));
+            }
             other => other,
         };
         self.handle(request).await

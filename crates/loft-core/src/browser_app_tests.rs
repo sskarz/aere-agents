@@ -503,6 +503,8 @@ async fn full_access_is_asked_too() {
         .handle(Request::SetPermissionMode {
             thread_id: lab.thread.clone(),
             mode: Some(PermissionMode::FullAccess),
+            id: None,
+            agent: None,
         })
         .await
         .unwrap();

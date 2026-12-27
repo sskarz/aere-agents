@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Added for Aere Agents.
 //! What a project's own files have an agent start or allow by itself, and
 //! what the person said to that.
@@ -94,7 +95,7 @@ impl Core {
         let full = here.any(|t| {
             t.status != ThreadStatus::Archived
                 && t.harness == id
-                && self.mode_or_default(&id, t.permission_mode) == PermissionMode::FullAccess
+                && t.permission_mode == Some(PermissionMode::FullAccess)
         });
         if full || project.is_some_and(|p| self.files_approved(&p, &id, &brought)) {
             return Some(ProjectFiles::Allowed);
@@ -321,10 +322,13 @@ mod tests {
                 .unwrap();
         }
 
-        async fn mode(&self, thread: &Thread, mode: PermissionMode) {
-            let thread_id = thread.id.clone();
-            let mode = Some(mode);
-            let set = Request::SetPermissionMode { thread_id, mode };
+        async fn mode(&self, thread: &Thread, mode: impl Into<Option<PermissionMode>>) {
+            let set = Request::SetPermissionMode {
+                thread_id: thread.id.clone(),
+                mode: mode.into(),
+                id: None,
+                agent: None,
+            };
             self.core.handle(set).await.unwrap();
         }
 
@@ -388,6 +392,7 @@ mod tests {
             let effort = Request::SetEffort {
                 thread_id: thread.id.clone(),
                 effort: Some(effort.into()),
+                agent: None,
             };
             self.core.handle(effort).await.unwrap();
         }
@@ -757,6 +762,8 @@ mod tests {
         let ask_all = Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::AskAll),
+            id: None,
+            agent: None,
         };
         let answer = bench.core.handle(ask_all).await;
         let (now, _, _, _) = thread_snapshot(&bench.core, &thread.id);
@@ -768,6 +775,36 @@ mod tests {
             // This computer was so slow that they are done.
             Ok(_) => assert!(now.waiting_on.is_empty()),
         }
+    }
+
+    /// New threads have full access here. One that is left to the agent
+    /// itself has not.
+    #[tokio::test]
+    async fn an_agent_left_to_itself_is_asked_about_whatever_new_threads_may() {
+        let bench = Bench::new(false);
+        let project = bench.project("project", "serve");
+        let full = Request::ChangeSetting {
+            key: "harness.claude.default_permission_mode".into(),
+            value: serde_json::json!("full-access"),
+        };
+        bench.core.handle(full).await.unwrap();
+        let thread = new_thread(&bench.core, &project).await;
+        let other = Request::SetThreadHarness {
+            thread_id: thread.id.clone(),
+            harness: HarnessId::claude(),
+            model: None,
+            effort: None,
+        };
+        bench.core.handle(other).await.unwrap();
+        let (thread, _, _, _) = thread_snapshot(&bench.core, &thread.id);
+        assert_eq!(thread.permission_mode, Some(PermissionMode::FullAccess));
+        bench.mode(&thread, None).await;
+        let commands = bench.commands_of(HarnessId::claude(), &project).await;
+        assert_eq!(commands, "LeftOut");
+        bench.send(&thread).await;
+        bench.answer(&thread, DecisionKind::Deny).await;
+        assert_eq!(bench.ended(&thread).await, (TurnStatus::Completed, 1));
+        assert_eq!(bench.started(), [ProjectFiles::LeftOut]);
     }
 
     #[tokio::test]

@@ -64,7 +64,7 @@ pub(crate) async fn coordinator(core: &Arc<Core>, project: &ProjectId) -> Thread
     coordinator_of(core, project, HarnessId::FAKE).await
 }
 
-async fn coordinator_of(core: &Arc<Core>, project: &ProjectId, agent: &str) -> Thread {
+pub(crate) async fn coordinator_of(core: &Arc<Core>, project: &ProjectId, agent: &str) -> Thread {
     let open = Request::OpenCoordinator {
         project_id: project.clone(),
         harness: HarnessId(agent.into()),
@@ -967,6 +967,8 @@ impl Lead {
         let set = Request::SetPermissionMode {
             thread_id: chat.clone(),
             mode: Some(mode),
+            id: None,
+            agent: None,
         };
         self.daemon.core.handle(set).await.unwrap();
     }
