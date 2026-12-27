@@ -65,7 +65,7 @@ const MAX_REMOTE_SUBSCRIPTIONS: usize = 256;
 /// Serve a local client on the daemon's socket (`loft_client::local`).
 /// `app_key` is what the person's own programs show.
 pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<SecretString>) {
-    let mut stream = Stalled::new(stream, WRITE_TIMEOUT);
+    let mut stream = Stalled::new(stream, WRITE_TIMEOUT).hanging_up(loft_client::local::hang_up);
     let first = inbox::message(&mut stream, MAX_KEY_FRAME_LEN);
     let peer = match tokio::time::timeout(KEY_TIME, first).await {
         Ok(Ok(first)) => who(&first, &app_key, &hub.core),
