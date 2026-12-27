@@ -17,7 +17,8 @@ pub fn clean_name(name: &str) -> String {
 fn is_blank(character: char) -> bool {
     matches!(
         character,
-        '\u{34F}' | '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+        '\u{34F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'
+            ..='\u{180F}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
     )
 }
 
@@ -50,11 +51,9 @@ pub(crate) fn clean(text: &str) -> String {
         end = start + character.len();
     }
     let line = line[..end].trim();
-    // These alone show nothing either (they choose how an emoji looks).
-    if line
-        .chars()
-        .all(|one| ('\u{FE00}'..='\u{FE0F}').contains(&one))
-    {
+    // These alone show nothing either (they choose how an emoji or a Japanese letter looks).
+    let is_choice = |one| matches!(one, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}');
+    if line.chars().all(|one| is_choice(one) || one == ' ') {
         return String::new();
     }
     line.to_owned()

@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use aere_secure::{
     ANSWER_TIME, Allowed, DeviceHandshake, DeviceStep, GREETING_TIME, Gate, Guest, Identity,
-    MAX_TRIES, MAX_UNASKED_NOES, Next, Now, Pairing, SecureLine, Side, Step, TRIES_TIME, Way,
-    sign_of,
+    MAX_STRANGER_TRIES, MAX_TRIES, MAX_UNASKED_NOES, Next, Now, Pairing, REACHING_TIME, SecureLine,
+    Side, Step, TRIES_TIME, Way, sign_of,
 };
 use aere_wire::{DeviceKind, Greeting, Refusal};
 
@@ -143,7 +143,7 @@ fn press(gate: &mut Gate, allow: bool, now: Now) -> (u64, Step) {
 fn connected(mini: &mut Machine, mac: &Arc<Identity>, now: Now) {
     assert_eq!(visit(&mut mini.gate, mac, direct(&binding()), now), Ok(ASK));
     let (guest, _) = press(&mut mini.gate, true, now);
-    mini.gate.is_mutual(guest);
+    mini.gate.is_mutual(guest, at(0));
 }
 
 // The digits
@@ -445,16 +445,22 @@ fn the_persons_own_machine_asks_without_the_page() {
 
 // Guessing
 
+/// It says hello and nothing more.
+fn hello_only(gate: &mut Gate, way: Way, now: Now) -> Step {
+    let line = match &way {
+        Way::Ssh => None,
+        Way::Direct { binding, .. } => Some(binding.clone()),
+    };
+    let mut guest = gate.guest(way).unwrap();
+    let device = DeviceHandshake::new(someone(), "x", DeviceKind::Mac, None, line);
+    gate.hear(&mut guest, &device.hello(), None, now)
+}
+
 /// Each greeting that gets this machine's bytes can work out the digits, whatever comes of it: a new key, a new line, or no proof.
 #[test]
 fn a_few_tries_and_then_it_has_to_wait() {
     let mut mini = Machine::new();
-    let hello = |gate: &mut Gate, now| {
-        let line = binding();
-        let mut guest = gate.guest(direct(&line)).unwrap();
-        let device = DeviceHandshake::new(someone(), "x", DeviceKind::Mac, None, Some(line));
-        gate.hear(&mut guest, &device.hello(), None, now)
-    };
+    let hello = |gate: &mut Gate, now| hello_only(gate, own(&binding()), now);
     for one in 0..MAX_TRIES as u64 {
         assert!(matches!(hello(&mut mini.gate, at(one)), Step::Send(_)));
     }
@@ -475,15 +481,38 @@ fn a_few_tries_and_then_it_has_to_wait() {
 fn only_a_yes_clears_the_tries() {
     let mut mini = Machine::new();
     let ask = |gate: &mut Gate, now| visit(gate, &someone(), direct(&binding()), now);
-    for one in 0..MAX_TRIES as u64 - 1 {
+    for one in 0..MAX_STRANGER_TRIES as u64 - 1 {
         assert_eq!(ask(&mut mini.gate, at(one)), Ok(ASK));
         let guest = mini.gate.asking().unwrap().guest;
         mini.gate.left(guest);
     }
     assert_eq!(ask(&mut mini.gate, at(10)), Ok(ASK));
     let (guest, _) = press(&mut mini.gate, true, at(10));
-    mini.gate.is_mutual(guest);
+    mini.gate.is_mutual(guest, at(10));
     assert_eq!(ask(&mut mini.gate, at(11)), Ok(ASK));
+}
+
+/// Whoever is on the same network can use up the tries of others like them, and no more.
+#[test]
+fn strangers_leave_tries_for_the_persons_own_machines() {
+    let mut mini = Machine::sharing(true);
+    mini.gate.set_looking(true);
+    let later = Step::Refuse(Refusal::TryLater);
+    for one in 0..20 {
+        let step = hello_only(&mut mini.gate, direct(&binding()), at(0));
+        let is_in_time = one < MAX_STRANGER_TRIES;
+        assert_eq!(matches!(step, Step::Send(_)), is_in_time);
+        assert_eq!(step == later, !is_in_time);
+    }
+    let guest = |gate: &mut Gate| gate.asking().unwrap().guest;
+    let asked = visit(&mut mini.gate, &someone(), Way::Ssh, at(0));
+    assert_eq!(asked, Ok(ASK));
+    let first = guest(&mut mini.gate);
+    mini.gate.left(first);
+    let asked = visit(&mut mini.gate, &someone(), own(&binding()), at(0));
+    assert_eq!(asked, Ok(ASK));
+    // Five in all, however they came.
+    assert_eq!(hello_only(&mut mini.gate, Way::Ssh, at(0)), later);
 }
 
 /// A device that is known isn't slowed down by somebody else's tries, nor counted.
@@ -732,7 +761,7 @@ struct Two {
 /// The person pressed Connect on `mac`; both machines show digits.
 fn asks(mut mac: Machine, mut mini: Machine) -> Two {
     let sign = sign_of(mini.id());
-    let (line, before) = mac.gate.connect(Some(sign));
+    let (line, before) = mac.gate.connect(Some(sign), at(0));
     assert_eq!(before, Next::Nothing);
     assert_eq!(*mac.gate.pairing(), Pairing::Reaching);
     let (kind, way) = (DeviceKind::Mac, direct(&binding()));
@@ -771,9 +800,9 @@ fn both_people_say_yes_and_both_machines_open_each_other() {
         } else {
             "000 000"
         };
-        assert_eq!(two.mac.gate.say_yes(other), Next::Nothing);
+        assert_eq!(two.mac.gate.say_yes(other, at(0)), Next::Nothing);
         if mac_is_first {
-            assert_eq!(two.mac.gate.say_yes(&two.code), Next::Nothing);
+            assert_eq!(two.mac.gate.say_yes(&two.code, at(0)), Next::Nothing);
         }
         let answer = two.mini.gate.answer(true, &two.code, at(5));
         let mac_in = welcome(&two.mac.identity, DeviceKind::Mac);
@@ -783,7 +812,7 @@ fn both_people_say_yes_and_both_machines_open_each_other() {
             next
         } else {
             assert_eq!(next, Next::Nothing);
-            two.mac.gate.say_yes(&two.code)
+            two.mac.gate.say_yes(&two.code, at(0))
         };
         assert_eq!(last, Next::CheckItIsThere);
         assert!(two.mac.gate.devices().is_empty(), "not before it answered");
@@ -792,7 +821,7 @@ fn both_people_say_yes_and_both_machines_open_each_other() {
             two.mac.gate.is_there(two.line, true, at(6)),
             Next::Done { host }
         );
-        two.mini.gate.is_mutual(two.guest);
+        two.mini.gate.is_mutual(two.guest, at(0));
         assert_eq!(*two.mac.gate.pairing(), Pairing::Idle);
         assert_eq!(two.mac.gate.deadline(), None);
         // Each lets the other in from now on, after a restart too.
@@ -816,7 +845,7 @@ fn the_other_machine_is_told_when_nothing_comes_of_it() {
     let ends: [(End, Option<Refusal>); 3] = [
         (|gate| gate.cancel(), None),
         (|gate| gate.tick(at(305)).1, Some(Refusal::Unanswered)),
-        (|gate| gate.connect(None).1, None),
+        (|gate| gate.connect(None, at(0)).1, None),
     ];
     for (end, why) in ends {
         let mut two = asks(Machine::new(), Machine::new());
@@ -826,14 +855,14 @@ fn the_other_machine_is_told_when_nothing_comes_of_it() {
         two.mac.gate.reached(two.line, &two.welcome, at(5));
         assert_eq!(end(&mut two.mac.gate), Next::ForgetMe(why), "after its yes");
         assert!(two.mac.gate.devices().is_empty() && !two.mac.gate.is_sharing());
-        assert_eq!(two.mac.gate.say_yes(&two.code), Next::Nothing);
+        assert_eq!(two.mac.gate.say_yes(&two.code, at(0)), Next::Nothing);
     }
 }
 
 #[test]
 fn a_machine_that_fell_asleep_isnt_kept() {
     let mut two = asks(Machine::new(), Machine::new());
-    two.mac.gate.say_yes(&two.code);
+    two.mac.gate.say_yes(&two.code, at(0));
     two.mac.gate.reached(two.line, &two.welcome, at(5));
     let next = two.mac.gate.is_there(two.line, false, at(6));
     assert_eq!(next, Next::Lost);
@@ -888,7 +917,7 @@ fn an_unknown_machine_that_says_welcome_has_to_show_digits() {
         name: "Mini".into(),
         app: "1".into(),
     };
-    let (line, _) = mac.gate.connect(None);
+    let (line, _) = mac.gate.connect(None, at(0));
     let Next::AskAgain { line: new } = mac.gate.reached(line, &step, at(0)) else {
         panic!("{:?}", mac.gate.pairing())
     };
@@ -909,7 +938,7 @@ fn an_unknown_machine_that_says_welcome_has_to_show_digits() {
         name,
         app,
     };
-    let (line, _) = mac.gate.connect(None);
+    let (line, _) = mac.gate.connect(None, at(0));
     let next = mac.gate.reached(line, &step, at(1));
     assert_eq!(next, Next::CheckItIsThere);
 }
@@ -936,8 +965,8 @@ fn both_press_connect_at_once() {
     if low.id() > high.id() {
         std::mem::swap(&mut low, &mut high);
     }
-    low.gate.connect(Some(sign_of(high.id())));
-    high.gate.connect(Some(sign_of(low.id())));
+    low.gate.connect(Some(sign_of(high.id())), at(0));
+    high.gate.connect(Some(sign_of(low.id())), at(0));
     let refused = visit(&mut low.gate, &high.identity, direct(&binding()), at(0));
     assert_eq!(refused, Err(Refusal::TryLater));
     let asked = visit(&mut high.gate, &low.identity, direct(&binding()), at(0));
@@ -953,10 +982,10 @@ fn the_question_that_is_up_already_goes_on() {
     let asked = visit(&mut low.gate, &high.identity, direct(&binding()), at(0));
     assert_eq!(asked, Ok(ASK));
     let later = DeviceStep::Refused(Refusal::TryLater);
-    let (line, _) = low.gate.connect(Some(sign_of(high.id())));
+    let (line, _) = low.gate.connect(Some(sign_of(high.id())), at(0));
     let next = low.gate.reached(line, &later, at(0));
     assert_eq!(next, Next::Leave(None));
-    let (line, _) = low.gate.connect(Some(sign_of(someone().id())));
+    let (line, _) = low.gate.connect(Some(sign_of(someone().id())), at(0));
     let next = low.gate.reached(line, &later, at(0));
     assert_eq!(next, Next::Leave(Some(Refusal::TryLater)));
     assert!(low.gate.asking().is_some());
@@ -1074,7 +1103,8 @@ fn a_refusal_is_passed_on() {
 /// 25 pairs of tries in five minutes, one chance in 40,000: the numbers are the rule.
 #[test]
 fn the_limits_that_the_digits_rest_on() {
-    assert_eq!((MAX_TRIES, MAX_UNASKED_NOES), (5, 3));
+    assert_eq!((MAX_TRIES, MAX_STRANGER_TRIES), (5, 3));
+    assert_eq!(MAX_UNASKED_NOES, 3);
     let five_minutes = Duration::from_secs(300);
     assert_eq!((TRIES_TIME, ANSWER_TIME), (five_minutes, five_minutes));
     assert_eq!(GREETING_TIME, Duration::from_secs(20));
@@ -1202,7 +1232,7 @@ fn only_the_one_that_asks_ends_its_question() {
     assert_eq!(mini.gate.asking().unwrap().device, mac.id());
     // Allowed, its own yes missing: somebody else's doesn't count for it.
     press(&mut mini.gate, true, at(0));
-    mini.gate.is_mutual(other.number());
+    mini.gate.is_mutual(other.number(), at(0));
     assert!(mini.gate.devices()[0].is_unconfirmed && !mini.gate.is_sharing());
     // Removed meanwhile: the next one may ask.
     mini.gate.remove(mac.id());
@@ -1263,16 +1293,26 @@ fn asked_again_only_on_a_direct_line_and_kept_once() {
     mini.gate.ask_again(mac.id());
     let ssh = visit(&mut mini.gate, &mac, Way::Ssh, at(1));
     assert_eq!(ssh, Ok(welcome(&mac, DeviceKind::Mac)));
-    // Sharing off is as if nobody had been allowed: half a yes leaves nothing, a whole one a single entry.
+    // Sharing off: the person is asked. Half a yes changes nothing, and a whole one leaves a single entry.
     mini.gate.stop_sharing();
     mini.gate.set_looking(true);
     assert_eq!(
         visit(&mut mini.gate, &mac, direct(&binding()), at(1)),
         Ok(ASK)
     );
-    press(&mut mini.gate, true, at(1));
+    let (guest, _) = press(&mut mini.gate, true, at(1));
+    assert!(mini.gate.is_still_allowed(mac.id()) && !mini.gate.is_sharing());
+    mini.gate.left(guest);
     assert_eq!(mini.gate.devices().len(), 1);
-    assert!(mini.gate.devices()[0].is_unconfirmed);
+    assert!(!mini.gate.is_still_allowed(mac.id()) && !mini.gate.is_sharing());
+    assert_eq!(
+        visit(&mut mini.gate, &mac, direct(&binding()), at(2)),
+        Ok(ASK)
+    );
+    let (guest, _) = press(&mut mini.gate, true, at(2));
+    mini.gate.is_mutual(guest, at(2));
+    assert_eq!(mini.gate.devices().len(), 1);
+    assert!(mini.gate.is_still_allowed(mac.id()) && mini.gate.is_sharing());
 }
 
 #[test]
@@ -1295,8 +1335,23 @@ fn a_forged_entry_doesnt_replace_the_digits() {
     let (mut mac, mini, phone) = (Machine::new(), Machine::new(), someone());
     connected(&mut mac, &mini.identity, at(0));
     let real = mac.gate.devices()[0].clone();
-    let kind = DeviceKind::Phone;
-    let voucher = mac.identity.voucher(phone.id(), kind);
+    // The key of a phone, which may do less: neither made a Mac here, nor connected to as one.
+    let voucher = mac.identity.voucher(phone.id(), DeviceKind::Phone);
+    let as_phone = Allowed {
+        id: phone.id().into(),
+        kind: DeviceKind::Phone,
+        voucher: voucher.clone(),
+        ..real.clone()
+    };
+    let mut gate = Gate::new(mac.identity.clone(), "Mac", vec![as_phone], true);
+    let (line, _) = gate.connect(None, at(0));
+    gate.reached(line, &DeviceStep::ShowCode("111 111".into()), at(0));
+    gate.say_yes("111 111", at(0));
+    let (host, name, app) = (phone.id().into(), "Mini".into(), "1".into());
+    let next = gate.reached(line, &DeviceStep::Welcome { host, name, app }, at(1));
+    assert_eq!(next, Next::Leave(Some(Refusal::WrongProof)));
+    assert_eq!(gate.devices()[0].kind, DeviceKind::Phone);
+
     let stranger = someone();
     let forged = [
         Allowed {
@@ -1305,7 +1360,6 @@ fn a_forged_entry_doesnt_replace_the_digits() {
         },
         Allowed {
             id: phone.id().into(),
-            kind,
             voucher,
             ..real
         },
@@ -1313,7 +1367,7 @@ fn a_forged_entry_doesnt_replace_the_digits() {
     for one in forged {
         let host = one.id.clone();
         let mut gate = Gate::new(mac.identity.clone(), "Mac", vec![one], true);
-        let (line, _) = gate.connect(None);
+        let (line, _) = gate.connect(None, at(0));
         let (name, app) = ("Mini".into(), "1".into());
         let step = DeviceStep::Welcome { host, name, app };
         let next = gate.reached(line, &step, at(1));
@@ -1324,7 +1378,7 @@ fn a_forged_entry_doesnt_replace_the_digits() {
     let asked = visit(&mut mac.gate, &mini.identity, direct(&binding()), at(0));
     assert_eq!(asked, Ok(ASK));
     press(&mut mac.gate, true, at(0));
-    let (line, _) = mac.gate.connect(None);
+    let (line, _) = mac.gate.connect(None, at(0));
     let (host, name, app) = (mini.id().into(), "Mini".into(), "1".into());
     let step = DeviceStep::Welcome { host, name, app };
     let next = mac.gate.reached(line, &step, at(1));
@@ -1334,7 +1388,7 @@ fn a_forged_entry_doesnt_replace_the_digits() {
 #[test]
 fn what_is_kept_of_a_machine_that_was_connected() {
     let mut two = asks(Machine::new(), Machine::new());
-    two.mac.gate.say_yes(&two.code);
+    two.mac.gate.say_yes(&two.code, at(0));
     // The digits are said again: neither the yes nor the time begins anew.
     let again = DeviceStep::ShowCode(two.code.clone());
     assert_eq!(
@@ -1362,7 +1416,7 @@ fn what_is_kept_of_a_machine_that_was_connected() {
 #[test]
 fn a_ping_that_is_never_answered_ends_too() {
     let mut two = asks(Machine::new(), Machine::new());
-    two.mac.gate.say_yes(&two.code);
+    two.mac.gate.say_yes(&two.code, at(0));
     two.mac.gate.reached(two.line, &two.welcome, at(5));
     let next = two.mac.gate.tick(at(305)).1;
     assert_eq!(next, Next::ForgetMe(Some(Refusal::Unanswered)));
@@ -1385,7 +1439,7 @@ fn the_first_of_two_deadlines_counts() {
 #[test]
 fn try_later_from_an_unknown_machine_is_said() {
     let mut mac = Machine::new();
-    let (line, _) = mac.gate.connect(None);
+    let (line, _) = mac.gate.connect(None, at(0));
     let why = Refusal::TryLater;
     let next = mac.gate.reached(line, &DeviceStep::Refused(why), at(0));
     assert_eq!(next, Next::Leave(Some(why)));
@@ -1399,7 +1453,7 @@ fn a_third_machine_never_gets_in_between() {
     let [low, mut middle, high] = three;
     let target = sign_of(someone().id());
     for third in [&low, &high] {
-        middle.gate.connect(Some(target.clone()));
+        middle.gate.connect(Some(target.clone()), at(0));
         let asked = visit(&mut middle.gate, &third.identity, direct(&binding()), at(0));
         assert_eq!(asked, Err(Refusal::TryLater));
         assert_eq!(*middle.gate.pairing(), Pairing::Reaching);
@@ -1421,7 +1475,7 @@ fn a_known_device_connects_directly_from_now_on() {
         !mini.gate.devices()[0].is_direct,
         "not before its person said yes"
     );
-    mini.gate.is_mutual(guest);
+    mini.gate.is_mutual(guest, at(0));
     assert!(mini.gate.devices()[0].is_direct);
 }
 
@@ -1569,11 +1623,11 @@ fn no_sharing_ends_everything_that_goes_on() {
     let mut two = asks(Machine::new(), Machine::new());
     two.mini.gate.answer(true, &two.code, at(1)).unwrap();
     assert_eq!(two.mini.gate.stop_sharing(), Next::Nothing);
-    two.mini.gate.is_mutual(two.guest);
+    two.mini.gate.is_mutual(two.guest, at(0));
     assert!(two.mini.gate.devices().is_empty() && !two.mini.gate.is_sharing());
     // The machine that is being connected from here.
     assert_eq!(two.mac.gate.stop_sharing(), Next::Leave(None));
-    assert_eq!(two.mac.gate.say_yes(&two.code), Next::Nothing);
+    assert_eq!(two.mac.gate.say_yes(&two.code, at(0)), Next::Nothing);
     let next = two.mac.gate.reached(two.line, &two.welcome, at(1));
     assert_eq!(next, Next::Leave(None));
     // One that is in.
@@ -1590,7 +1644,7 @@ fn what_an_old_line_says_doesnt_count() {
     let mut two = asks(Machine::new(), Machine::new());
     let old = two.line;
     let target = Some(sign_of(someone().id()));
-    let (line, before) = two.mac.gate.connect(target);
+    let (line, before) = two.mac.gate.connect(target, at(0));
     assert_eq!(before, Next::Leave(None));
     for step in [
         two.welcome,
@@ -1615,4 +1669,213 @@ fn a_machine_isnt_asked_about_itself() {
     let itself = mini.identity.clone();
     let refused = visit(&mut mini.gate, &itself, direct(&binding()), at(0));
     assert_eq!(refused, Err(Refusal::WrongProof));
+}
+
+/// Half a yes for one opens nothing to another that is in the list while sharing is off.
+#[test]
+fn half_a_yes_is_for_that_one_alone() {
+    let (mut mini, old, new) = (Machine::new(), someone(), someone());
+    connected(&mut mini, &old, at(0));
+    mini.gate.stop_sharing();
+    let asked = visit(&mut mini.gate, &new, direct(&binding()), at(1));
+    assert_eq!(asked, Ok(ASK));
+    press(&mut mini.gate, true, at(1));
+    assert!(mini.gate.is_still_allowed(new.id()));
+    assert!(!mini.gate.is_still_allowed(old.id()));
+}
+
+#[test]
+fn a_greeting_over_ssh_doesnt_wait_for_ever_either() {
+    let mut mini = Machine::sharing(true);
+    let (mut visitor, proof) = halfway(&mut mini.gate, &someone(), Way::Ssh);
+    let late = at(GREETING_TIME.as_secs());
+    let step = mini.gate.hear(&mut visitor.guest, &proof, None, late);
+    assert_eq!(step, Step::Refuse(Refusal::TryLater));
+}
+
+#[test]
+fn a_mac_isnt_a_phone_because_another_one_is() {
+    let (mut mini, phone) = (Machine::new(), someone());
+    let way = direct(&binding());
+    visit_as(&mut mini.gate, &phone, DeviceKind::Phone, way, at(0)).unwrap();
+    press(&mut mini.gate, true, at(0));
+    let asked = visit(&mut mini.gate, &someone(), direct(&binding()), at(1));
+    assert_eq!(asked, Ok(ASK));
+    assert_eq!(mini.gate.asking().unwrap().kind, DeviceKind::Mac);
+}
+
+/// The person's yes is this machine's own word, whatever stood in the list before.
+#[test]
+fn a_yes_replaces_a_forged_entry() {
+    let (mut mini, mac) = (Machine::new(), someone());
+    connected(&mut mini, &mac, at(0));
+    let mut forged = mini.gate.devices()[0].clone();
+    forged.voucher = String::new();
+    mini.gate = Gate::new(mini.identity.clone(), "Mini", vec![forged], true);
+    mini.gate.set_looking(true);
+    connected(&mut mini, &mac, at(1));
+    let known = visit(&mut mini.gate, &mac, direct(&binding()), at(2));
+    assert_eq!(known, Ok(welcome(&mac, DeviceKind::Mac)));
+}
+
+/// It had asked to be asked about, and then the person here connected it.
+#[test]
+fn connecting_it_from_here_ends_asking_again() {
+    let (mut mac, mini) = (Machine::new(), Machine::new());
+    connected(&mut mac, &mini.identity, at(0));
+    mac.gate.ask_again(mini.id());
+    let mut two = asks(mac, mini);
+    two.mac.gate.say_yes(&two.code, at(0));
+    two.mac.gate.reached(two.line, &two.welcome, at(5));
+    two.mac.gate.is_there(two.line, true, at(6));
+    let way = direct(&binding());
+    let known = visit(&mut two.mac.gate, &two.mini.identity, way, at(7));
+    assert_eq!(known, Ok(welcome(&two.mini.identity, DeviceKind::Mac)));
+}
+
+/// An answer to a ping that nobody asked for is no yes, and one on a line from before is none either.
+#[test]
+fn a_ping_replaces_nobodys_yes() {
+    let mut two = asks(Machine::new(), Machine::new());
+    let next = two.mac.gate.reached(two.line, &two.welcome, at(5));
+    assert_eq!(next, Next::Nothing, "the person here hasn't said yes");
+    let next = two.mac.gate.is_there(two.line, true, at(5));
+    assert_eq!(next, Next::Leave(None));
+    assert!(two.mac.gate.devices().is_empty());
+    assert_eq!(two.mac.gate.say_yes(&two.code, at(0)), Next::CheckItIsThere);
+    let next = two.mac.gate.is_there(two.line - 1, true, at(6));
+    assert_eq!(next, Next::Leave(None));
+    assert!(two.mac.gate.devices().is_empty());
+}
+
+/// It may say so on another of its connections, over SSH say.
+#[test]
+fn forget_me_counts_on_any_of_its_connections() {
+    let (mut mini, mac) = (Machine::new(), someone());
+    connected(&mut mini, &mac, at(0));
+    mini.gate.ask_again(mac.id());
+    assert_eq!(
+        visit(&mut mini.gate, &mac, direct(&binding()), at(1)),
+        Ok(ASK)
+    );
+    let (guest, _) = press(&mut mini.gate, true, at(1));
+    mini.gate.forget_me(guest + 1, mac.id());
+    assert!(mini.gate.devices().is_empty() && mini.gate.unconfirmed().is_none());
+}
+
+#[test]
+fn a_machine_connected_from_here_isnt_forgotten_with_its_old_question() {
+    let mut two = asks(Machine::new(), Machine::new());
+    // Mini had asked here and was allowed; then it fell asleep, and its line still counts as open.
+    let (mac, mini) = (&mut two.mac, &two.mini);
+    mac.gate.cancel();
+    assert_eq!(
+        visit(&mut mac.gate, &mini.identity, direct(&binding()), at(0)),
+        Ok(ASK)
+    );
+    let (guest, _) = press(&mut mac.gate, true, at(0));
+    let (line, _) = mac.gate.connect(Some(sign_of(mini.id())), at(0));
+    mac.gate
+        .reached(line, &DeviceStep::ShowCode(two.code.clone()), at(20));
+    mac.gate.say_yes(&two.code, at(0));
+    mac.gate.reached(line, &two.welcome, at(21));
+    assert!(matches!(
+        mac.gate.is_there(line, true, at(22)),
+        Next::Done { .. }
+    ));
+    assert_eq!(mac.gate.tick(at(305)).0, None);
+    mac.gate.left(guest);
+    assert!(mac.gate.is_still_allowed(mini.id()));
+}
+
+#[test]
+fn stopping_before_a_known_machine_answered_changes_nothing_there() {
+    let (mut mac, mini) = (Machine::new(), Machine::new());
+    connected(&mut mac, &mini.identity, at(0));
+    let (line, _) = mac.gate.connect(Some(sign_of(mini.id())), at(0));
+    let (host, name, app) = (mini.id().into(), "Mini".into(), "1".into());
+    let step = DeviceStep::Welcome { host, name, app };
+    assert_eq!(mac.gate.reached(line, &step, at(1)), Next::CheckItIsThere);
+    assert_eq!(mac.gate.deadline(), Some(at(60).steady));
+    assert_eq!(
+        mac.gate.cancel(),
+        Next::Leave(None),
+        "nobody said yes for this"
+    );
+}
+
+/// It took the line and says nothing: others may ask here again after a while.
+#[test]
+fn a_silent_machine_isnt_waited_for_for_ever() {
+    let mut mac = Machine::new();
+    mac.gate.connect(None, at(10));
+    let end = at(10 + REACHING_TIME.as_secs());
+    assert_eq!(mac.gate.deadline(), Some(end.steady));
+    let refused = visit(&mut mac.gate, &someone(), direct(&binding()), at(11));
+    assert_eq!(refused, Err(Refusal::TryLater));
+    let gone = Next::Leave(Some(Refusal::Unanswered));
+    assert_eq!(mac.gate.tick(end), (None, gone));
+    let asked = visit(&mut mac.gate, &someone(), direct(&binding()), end);
+    assert_eq!(asked, Ok(ASK));
+}
+
+#[test]
+fn a_yes_after_the_end_is_none() {
+    // Nobody called `tick` yet.
+    let mut two = asks(Machine::new(), Machine::new());
+    assert_eq!(two.mac.gate.say_yes(&two.code, at(305)), Next::Nothing);
+    let next = two.mac.gate.reached(two.line, &two.welcome, at(305));
+    assert_eq!(next, Next::Nothing, "the yes didn't count");
+    two.mini.gate.answer(true, &two.code, at(5)).unwrap();
+    two.mini.gate.is_mutual(two.guest, at(310));
+    assert!(!two.mini.gate.is_sharing());
+    two.mini.gate.is_mutual(two.guest, at(309));
+    assert!(two.mini.gate.is_sharing());
+}
+
+/// This one was allowed a moment ago, then the person here pressed Connect as well.
+#[test]
+fn a_machine_that_was_just_allowed_goes_on() {
+    let (mut mac, mini) = (Machine::new(), Machine::new());
+    let asked = visit(&mut mac.gate, &mini.identity, direct(&binding()), at(0));
+    assert_eq!(asked, Ok(ASK));
+    press(&mut mac.gate, true, at(0));
+    let (line, _) = mac.gate.connect(Some(sign_of(mini.id())), at(1));
+    let later = DeviceStep::Refused(Refusal::TryLater);
+    assert_eq!(mac.gate.reached(line, &later, at(1)), Next::Leave(None));
+    assert_eq!(mac.gate.unconfirmed(), Some(mini.id()));
+}
+
+/// Its key alone, which it didn't prove, gets no word out of this machine and uses up no try.
+#[test]
+fn whoever_says_a_known_key_needs_the_page_where_it_is_asked_about() {
+    let (mut mini, mac) = (Machine::new(), someone());
+    connected(&mut mini, &mac, at(0));
+    mini.gate.ask_again(mac.id());
+    mini.gate.set_looking(false);
+    let refused = visit(&mut mini.gate, &mac, direct(&binding()), at(1));
+    assert_eq!(refused, Err(Refusal::NotLooking));
+}
+
+#[test]
+fn names_of_machines_are_shown_clean() {
+    let (mut mini, mac, line) = (Machine::sharing(false), someone(), binding());
+    let way = Way::Direct {
+        binding: line,
+        is_to_connect: true,
+        own_machine: Some("a\u{202E}b\n".into()),
+    };
+    assert_eq!(visit(&mut mini.gate, &mac, way, at(0)), Ok(ASK));
+    let asking = mini.gate.asking().unwrap();
+    assert_eq!(asking.unasked_from.as_deref(), Some("ab"));
+    // And this one's own, as it is now.
+    let mut mini = Machine::new();
+    mini.gate.set_name("Studio\n");
+    let mut guest = mini.gate.guest(direct(&binding())).unwrap();
+    let device = DeviceHandshake::new(mac, "x", DeviceKind::Mac, None, None);
+    let step = mini.gate.hear(&mut guest, &device.hello(), None, at(0));
+    assert!(
+        matches!(&step, Step::Send(Greeting::Challenge { name, .. }) if name == "Studio"),
+        "{step:?}"
+    );
 }

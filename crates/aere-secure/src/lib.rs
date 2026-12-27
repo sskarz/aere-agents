@@ -32,10 +32,12 @@
 //! # What whoever uses this has to do
 //!
 //! - Close a connection that is silent, or whose greeting isn't done within [`GREETING_TIME`], and keep only so many at once.
-//! - Close a line when it is told to: a [`Step::Refuse`], a [`Next::Leave`]. What comes on it after that is still somebody else's.
+//! - Close a line when it is told to: a [`Step::Refuse`], a [`Next::Leave`]. What comes on it after that is still somebody else's. Only
+//!   where [`DirectLine::peer`] is that device already, [`DirectLine::end_answering`] is enough: the other way goes on.
 //! - Let no connection from this same machine ask, nor one from a program that a chat's agent started: an agent could bring up a question.
 //! - Give a [`DeviceHandshake`] the host's key wherever it is known, after a [`SetupLink`] too. Over SSH nothing else ties it to the line.
-//! - Before it does what a device asks, look at [`Gate::is_still_allowed`], and at [`Gate::devices`] for whether it is a phone.
+//! - Before it does what a device asks, look at [`Gate::is_still_allowed`], and at the kind that [`Step::Welcome`] said: a phone may do less.
+//! - Take a device's key out of `authorized_keys` where it leaves [`Gate::devices`], and the one of a link where sharing stops.
 //! - Never log a link, a key or a pasted text.
 
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -55,8 +57,8 @@ mod tests;
 
 pub use direct::{DirectLine, Heard, MAX_STRANGER_ASKS, Over, Said};
 pub use gate::{
-    ANSWER_TIME, Allowed, Asking, GREETING_TIME, Gate, Guest, MAX_TRIES, MAX_UNASKED_NOES, Next,
-    Now, Pairing, Step, TRIES_TIME, Way,
+    ANSWER_TIME, Allowed, Asking, GREETING_TIME, Gate, Guest, MAX_STRANGER_TRIES, MAX_TRIES,
+    MAX_UNASKED_NOES, Next, Now, Pairing, REACHING_TIME, Step, TRIES_TIME, Way,
 };
 pub use handshake::{DeviceHandshake, DeviceStep};
 pub use identity::{Identity, is_presence, is_sign, sign_of};

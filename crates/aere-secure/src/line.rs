@@ -9,7 +9,7 @@ use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::{Digest as _, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// The line's own version, apart from [`aere_wire::VERSION`]: how the keys are made and what a frame looks like.
 const SPOKEN: u8 = 1;
@@ -129,8 +129,8 @@ impl SecureLine {
     }
 
     #[cfg(test)]
-    pub(crate) fn room(&self) -> usize {
-        self.buffer.capacity()
+    pub(crate) fn has_room(&mut self, bytes: usize) -> bool {
+        self.buffer.try_reclaim(bytes)
     }
 
     /// The one that dials sends this first.
@@ -251,7 +251,9 @@ impl SecureLine {
             .chain_update(first)
             .chain_update(second)
             .finalize();
-        let made = Hkdf::<Sha256>::new(Some(&both), secret.as_bytes());
+        // As `new` does, which would leave what both keys are made of in memory.
+        let (mut source, made) = Hkdf::<Sha256>::extract(Some(&both), secret.as_bytes());
+        source.as_mut_slice().zeroize();
         let key = |from: &str| {
             let mut key = Zeroizing::new([0; 32]);
             let words = format!("aere-direct from the one that {from}");

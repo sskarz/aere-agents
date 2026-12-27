@@ -21,7 +21,11 @@ pub fn make_folder(folder: &Path) -> io::Result<()> {
     if !is_ours(fs::symlink_metadata(folder)?) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    // And another one may stand there by now.
     let opened = private(OpenOptions::new().read(true)).open(folder)?;
+    if !is_ours(opened.metadata()?) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if opened.metadata()?.mode() & OTHERS != 0 {
         opened.set_permissions(Permissions::from_mode(0o700))?;
     }

@@ -16,6 +16,8 @@ use crate::ssh::{SshKey, SshPublicKey};
 pub const LINK_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// The two machines' clocks differ. The host's own decides.
 const LATE: f64 = 60.0;
+/// "mac", "linux", or what comes after them.
+const MAX_KIND: usize = 20;
 const MAX_LINK_CHARACTERS: usize = 8_000;
 /// With all the spaces around and in it.
 const MAX_PASTED_BYTES: usize = 100_000;
@@ -96,6 +98,7 @@ impl Invite {
         invite.name = clean_name(&invite.name);
         // One of a few words. An app draws one that it doesn't know as a Mac.
         invite.kind.retain(|one| one.is_ascii_alphanumeric());
+        invite.kind.truncate(MAX_KIND);
         Ok(invite)
     }
 }
@@ -131,16 +134,20 @@ struct SetupText {
     #[serde(rename = "n")]
     name: String,
     #[serde(rename = "s")]
-    secret: String,
+    secret: Wiped,
     #[serde(rename = "u")]
     user: String,
     #[serde(rename = "v")]
     version: i64,
 }
 
-impl Drop for SetupText {
+/// Also where what stands after it can't be read.
+#[derive(Serialize, Deserialize)]
+struct Wiped(String);
+
+impl Drop for Wiped {
     fn drop(&mut self) {
-        self.secret.zeroize();
+        self.0.zeroize();
     }
 }
 
@@ -154,7 +161,7 @@ impl SetupLink {
             host: self.host.clone(),
             host_key: self.host_key.line().to_owned(),
             name: self.name.clone(),
-            secret: self.key.secret_text(),
+            secret: Wiped(self.key.secret_text()),
             user: self.user.clone(),
             version: 1,
         };
@@ -213,7 +220,7 @@ impl SetupLink {
                 user: text.user.clone(),
                 addresses,
                 host_key: SshPublicKey::read(&text.host_key)?,
-                key: SshKey::from_secret(&*read_32(&text.secret)?),
+                key: SshKey::from_secret(&*read_32(&text.secret.0)?),
                 expires: text.expires,
             })
         };

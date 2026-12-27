@@ -293,6 +293,14 @@ fn what_an_invite_says_hides_nothing() {
     let invite = Invite::new("a\u{202E}b\n".into(), "li\u{1b}nux\n".into(), sign, route);
     let read = Invite::read(&invite.text()).unwrap().unwrap();
     assert_eq!((&*read.name, &*read.kind), ("ab", "linux"));
+    let route = Route {
+        addresses: vec!["mini".into()],
+        port: 47_371,
+    };
+    let sign = sign_of(Identity::new().id());
+    let invite = Invite::new("a".into(), "x".repeat(1_000), sign, route);
+    let read = Invite::read(&invite.text()).unwrap().unwrap();
+    assert_eq!(read.kind, "x".repeat(20));
 }
 
 #[test]
@@ -414,4 +422,32 @@ fn openssh_reads_the_key() {
     let line = String::from_utf8(said.stdout).unwrap();
     assert!(line.starts_with(key.public().line()));
     assert!(key.private_file().lines().all(|line| line.len() <= 64));
+}
+
+#[test]
+fn addresses_have_plain_digits_and_a_paste_may_be_in_any_language() {
+    let route = |address: &str| Route {
+        addresses: vec![address.into()],
+        port: 47_371,
+    };
+    assert_eq!(clean_route(&route("10.0.0.\u{663}")), None);
+    let route = route("mini");
+    let sign = sign_of(Identity::new().id());
+    let invite = Invite::new("Mini".into(), "mac".into(), sign, route).text();
+    // Characters count, not bytes.
+    assert!(matches!(
+        Invite::read(&format!("{} {invite}", "\u{8a9e}".repeat(5_000))),
+        Some(Ok(_))
+    ));
+}
+
+#[test]
+fn the_years_that_can_be_written() {
+    let key = SshKey::new().public();
+    for fine in [0, 253_402_300_799] {
+        assert!(
+            authorized_keys::setup_line(&key, "/a/aere", fine).is_some(),
+            "{fine}"
+        );
+    }
 }

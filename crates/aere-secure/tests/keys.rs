@@ -290,8 +290,12 @@ mod on_unix {
         let store = KeyStore::open(&folder).unwrap();
         let first = id(&store);
         assert_eq!(id(&store), first);
-        chmod("everyone deny delete", &folder.join("identity"));
+        chmod("everyone deny write", &folder.join("identity"));
         assert_eq!(id(&store), first, "that lets nobody in");
+        // Given to the folder since: a new file has it, until there is something in it.
+        chmod(rule, &folder);
+        store.save_ssh_key(MACHINE, &SshKey::new()).unwrap();
+        assert!(store.ssh_key(MACHINE).unwrap().is_some());
         chmod("everyone allow read", &folder.join("identity"));
         assert_eq!(mode(&folder.join("identity")), 0o600);
         let problem = store.identity().err();
@@ -377,4 +381,47 @@ mod on_windows {
         assert!(store.save_ssh_key(MACHINE, &SshKey::new()).is_err());
         assert!(names(&folder).iter().all(|name| name == "lock"));
     }
+
+    /// The same with a lock that stays closed: now it is the new file that is looked at.
+    #[test]
+    fn a_new_file_that_others_could_read_gets_no_key() {
+        let (_outer, folder) = folder();
+        let store = KeyStore::open(&folder).unwrap();
+        id(&store);
+        icacls(&folder.join("lock"), &["/inheritance:d"]);
+        icacls(&folder, &["/grant", &format!("{EVERYONE}:(OI)(CI)(R)")]);
+        assert!(store.save_ssh_key(MACHINE, &SshKey::new()).is_err());
+        assert_eq!(names(&folder), ["identity", "lock"]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn every_way_to_write_looks_at_the_lock() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_outer, folder) = folder();
+    let store = KeyStore::open(&folder).unwrap();
+    store.save_ssh_key(MACHINE, &SshKey::new()).unwrap();
+    fs::set_permissions(folder.join("lock"), fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(store.save_ssh_key(MACHINE, &SshKey::new()).is_err());
+    assert!(store.remove_ssh_key(MACHINE).is_err());
+    assert!(store.ssh_key(MACHINE).unwrap().is_some());
+}
+
+/// Only root can give a file away, so elsewhere this says nothing.
+#[cfg(unix)]
+#[test]
+fn what_is_somebody_elses_is_refused() {
+    use std::os::unix::fs::chown;
+    let (_outer, folder) = folder();
+    let store = KeyStore::open(&folder).unwrap();
+    id(&store);
+    if chown(folder.join("identity"), Some(1), None).is_err() {
+        return;
+    }
+    let problem = store.identity().err();
+    assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
+    chown(&folder, Some(1), None).unwrap();
+    let problem = KeyStore::open(&folder).err();
+    assert!(matches!(problem, Some(KeyProblem::OpenToOthers(_))));
 }

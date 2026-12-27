@@ -567,6 +567,92 @@ fn the_other_machines_name_is_shown_clean() {
     assert_eq!(device.name, "Mini");
 }
 
+/// A challenge with every signature right.
+fn challenge_of(host: &Identity, device: &Identity, device_nonce: &str, nonce: &str) -> Greeting {
+    let sealed = Sha256::new()
+        .chain_update(b"aere-attach nonce ")
+        .chain_update(device_nonce);
+    let sealed = STANDARD.encode(sealed.finalize());
+    let mut hash = Sha256::new();
+    let parts = [
+        "aere-attach",
+        "2",
+        device.id(),
+        "M",
+        &sealed,
+        host.id(),
+        "Mini",
+        nonce,
+        "mac",
+    ];
+    for part in parts {
+        hash.update((part.len() as u32).to_be_bytes());
+        hash.update(part);
+    }
+    Greeting::Challenge {
+        version: 2,
+        host: host.id().into(),
+        name: "Mini".into(),
+        nonce: nonce.into(),
+        signature: host.sign(&[&b"aere-attach host "[..], &hash.finalize()].concat()),
+    }
+}
+
+/// Signed as it has to be, so only the rule itself refuses it.
+#[test]
+fn a_right_signature_isnt_enough_for_a_challenge() {
+    let (mac, mini) = (Arc::new(Identity::new()), Identity::new());
+    let nonce = STANDARD.encode([1; 32]);
+    let answer = |challenge: Greeting| {
+        DeviceHandshake::with_nonce(mac.clone(), "M", DeviceKind::Mac, None, None, nonce.clone())
+            .receive(&challenge)
+    };
+    let fine = answer(challenge_of(&mini, &mac, &nonce, &nonce));
+    assert!(matches!(fine, DeviceStep::Send(_)));
+    let wrong = DeviceStep::Refused(Refusal::WrongProof);
+    assert_eq!(
+        answer(challenge_of(&mac, &mac, &nonce, &nonce)),
+        wrong,
+        "itself"
+    );
+    assert_eq!(
+        answer(challenge_of(&mini, &mac, &nonce, "x")),
+        wrong,
+        "no nonce"
+    );
+}
+
+#[test]
+fn the_other_machines_version_is_shown_clean() {
+    let (mac, mini) = (Arc::new(Identity::new()), Identity::new());
+    let nonce = STANDARD.encode([1; 32]);
+    let mut device =
+        DeviceHandshake::with_nonce(mac.clone(), "M", DeviceKind::Mac, None, None, nonce.clone());
+    device.receive(&challenge_of(&mini, &mac, &nonce, &nonce));
+    let app = "1\u{202E}.2\n".into();
+    let DeviceStep::Welcome { app, .. } = device.receive(&Greeting::Welcome { app }) else {
+        panic!()
+    };
+    assert_eq!(app, "1.2");
+}
+
+#[test]
+fn letters_that_show_as_nothing_are_no_name() {
+    for blank in [
+        "\u{1160}",
+        "\u{FFA0}",
+        "\u{FE00}",
+        "\u{17B4}",
+        "\u{17B5}",
+        "\u{180B}",
+        "\u{180F}",
+        "\u{E0100}",
+        "\u{FE0F} \u{E01EF}",
+    ] {
+        assert_eq!(clean_name(blank), "Unnamed Mac", "{blank:?}");
+    }
+}
+
 /// A machine has many lines, and most of them say little most of the time.
 #[test]
 fn the_room_a_long_chat_took_is_given_back() {
@@ -575,14 +661,59 @@ fn the_room_a_long_chat_took_is_given_back() {
     let answer = b.take(a.opening()).unwrap().unwrap().to_vec();
     a.take(&answer).unwrap();
     b.trust();
-    let frame = Frame {
-        channel: Channel::Asks,
-        kind: FrameKind::Line,
-        payload: vec![b'x'; 1_000_000],
+    let mut seal = |length| {
+        a.seal(Channel::Asks, FrameKind::Line, &vec![b'x'; length])
+            .unwrap()
     };
-    let sealed = a.seal(frame.channel, frame.kind, &frame.payload).unwrap();
-    b.take(&sealed).unwrap();
-    assert_eq!(b.next_frame().unwrap(), Some(frame));
-    assert_eq!(b.next_frame(), Ok(None));
-    assert!(b.room() < 100_000, "{}", b.room());
+    // A short one right behind it.
+    let both = [seal(1_000_000), seal(1)].concat();
+    b.take(&both).unwrap();
+    while b.next_frame().unwrap().is_some() {}
+    assert!(!b.has_room(500_000));
+}
+
+/// The line is signed in every version, or somebody in between could pass an old greeting on.
+#[test]
+fn an_old_greeting_names_its_line_too() {
+    let (mac, mini) = (Arc::new(Identity::new()), Identity::new());
+    let nonce = STANDARD.encode([1; 32]);
+    let sealed = Sha256::new()
+        .chain_update(b"aere-attach nonce ")
+        .chain_update(&nonce);
+    let sealed = STANDARD.encode(sealed.finalize());
+    let answer = |signed: &[&str], line: Option<&str>| {
+        let mut hash = Sha256::new();
+        let parts = [
+            "aere-attach",
+            "1",
+            mac.id(),
+            "M",
+            &sealed,
+            mini.id(),
+            "Mini",
+            &nonce,
+        ];
+        for part in parts.iter().chain(signed) {
+            hash.update((part.len() as u32).to_be_bytes());
+            hash.update(part);
+        }
+        let challenge = Greeting::Challenge {
+            version: 1,
+            host: mini.id().into(),
+            name: "Mini".into(),
+            nonce: nonce.clone(),
+            signature: mini.sign(&[&b"aere-attach host "[..], &hash.finalize()].concat()),
+        };
+        let line = line.map(str::to_owned);
+        DeviceHandshake::with_nonce(mac.clone(), "M", DeviceKind::Mac, None, line, nonce.clone())
+            .receive(&challenge)
+    };
+    assert!(matches!(answer(&[], None), DeviceStep::Send(_)));
+    assert!(matches!(
+        answer(&["direct", "a"], Some("a")),
+        DeviceStep::Send(_)
+    ));
+    let wrong = DeviceStep::Refused(Refusal::WrongProof);
+    assert_eq!(answer(&[], Some("a")), wrong);
+    assert_eq!(answer(&["direct", "b"], Some("a")), wrong);
 }

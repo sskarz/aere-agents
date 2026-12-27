@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::handshake::{Device, DeviceStep, HostHandshake, HostStep, new_nonce};
 use crate::identity::{Identity, sign_of};
+use crate::names::clean_name;
 
 /// How long a new device's question waits for the person.
 pub const ANSWER_TIME: Duration = Duration::from_secs(300);
@@ -15,6 +16,9 @@ pub const ANSWER_TIME: Duration = Duration::from_secs(300);
 pub const GREETING_TIME: Duration = Duration::from_secs(20);
 /// This many greetings that would end in a question may begin within [`TRIES_TIME`].
 pub const MAX_TRIES: usize = 5;
+/// So many of them may be on direct lines from machines that nobody knows. The rest is left for the person's own and for SSH: a stranger
+/// on the same network can't keep those out.
+pub const MAX_STRANGER_TRIES: usize = 3;
 pub const TRIES_TIME: Duration = Duration::from_secs(300);
 /// Questions that came up without the page and got no yes. After these the page has to be open.
 pub const MAX_UNASKED_NOES: usize = 3;
@@ -23,6 +27,9 @@ const PAUSE: Duration = Duration::from_secs(10);
 const MAX_PAUSE: Duration = Duration::from_secs(300);
 /// The other machine's question may have begun a little later than this one's.
 const PAIRING_TIME: Duration = Duration::from_secs(305);
+
+/// A machine that is being connected has this long until there are digits, or until it is in if it is known.
+pub const REACHING_TIME: Duration = Duration::from_secs(60);
 
 /// The time, handed in.
 #[derive(Clone, Copy, Debug)]
@@ -169,7 +176,8 @@ pub enum Next {
     AskAgain {
         line: u64,
     },
-    /// Ping it, and say with [`Gate::is_there`] whether it answered: it may have fallen asleep since its person said yes.
+    /// Ping it, and say within a few seconds with [`Gate::is_there`] whether it answered: it may have fallen asleep since its person said
+    /// yes.
     CheckItIsThere,
     /// Save [`Gate::devices`], then say [`aere_wire::Request::Mutual`]. Each opens the other's projects now.
     Done {
@@ -198,7 +206,8 @@ pub struct Gate {
     asking: Option<Asking>,
     unconfirmed: Option<Unconfirmed>,
     to_ask_again: BTreeSet<String>,
-    tries: Vec<Instant>,
+    /// When each began, and whether it was a stranger's.
+    tries: Vec<(Instant, bool)>,
     noes: u32,
     quiet_until: Option<Instant>,
     unasked_noes: usize,
@@ -277,6 +286,11 @@ impl Gate {
         self.stop(None)
     }
 
+    /// This machine has another name now.
+    pub fn set_name(&mut self, name: &str) {
+        self.name = name.to_owned();
+    }
+
     /// The page for connecting machines is open here.
     pub fn set_looking(&mut self, is_looking: bool) {
         self.is_looking = is_looking;
@@ -299,6 +313,7 @@ impl Gate {
                 if !self.is_sharing && !self.is_looking && own_machine.is_none() {
                     return Err(Refusal::NotLooking);
                 }
+                let own_machine = own_machine.map(|name| clean_name(&name));
                 (Some(binding), is_to_connect, own_machine)
             }
         };
@@ -364,9 +379,7 @@ impl Gate {
         if peer.is_some_and(|peer| peer != device.id) {
             return Err(Refusal::WrongProof);
         }
-        // Once a phone, always one, whatever it says it is now.
-        let is_phone = |known: &Allowed| known.id == device.id && known.kind == DeviceKind::Phone;
-        let kind = if self.devices.iter().any(is_phone) {
+        let kind = if self.is_phone(&device.id) {
             DeviceKind::Phone
         } else {
             device.kind
@@ -414,6 +427,13 @@ impl Gate {
         })
     }
 
+    /// Once a phone, always one, whatever it says it is now.
+    fn is_phone(&self, device: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|known| known.id == device && known.kind == DeviceKind::Phone)
+    }
+
     /// Its person pressed Connect there, and the person here has the page open, or it is another machine of their own.
     fn may_be_new(&self, guest: &Guest) -> bool {
         let is_own = guest.own_machine.is_some() && self.unasked_noes < MAX_UNASKED_NOES;
@@ -421,8 +441,7 @@ impl Gate {
     }
 
     fn may_ask(&self, device: &str, guest: &Guest) -> bool {
-        let is_listed = self.devices.iter().any(|known| known.id == device);
-        self.may_be_new(guest) || self.is_sharing && is_listed
+        self.may_be_new(guest) || self.known(device, guest).is_some()
     }
 
     /// It is allowed here and needn't be asked about: its place in the list. With sharing off it is as if nobody had ever been allowed:
@@ -450,11 +469,13 @@ impl Gate {
             return true;
         }
         self.tries
-            .retain(|began| now.steady.saturating_duration_since(*began) < TRIES_TIME);
-        if self.tries.len() >= MAX_TRIES {
+            .retain(|(began, _)| now.steady.saturating_duration_since(*began) < TRIES_TIME);
+        let is_stranger = guest.is_direct && guest.own_machine.is_none();
+        let strangers = self.tries.iter().filter(|(_, is)| *is).count();
+        if self.tries.len() >= MAX_TRIES || is_stranger && strangers >= MAX_STRANGER_TRIES {
             return false;
         }
-        self.tries.push(now.steady);
+        self.tries.push((now.steady, is_stranger));
         guest.is_counted = true;
         true
     }
@@ -480,7 +501,7 @@ impl Gate {
         // A Mac is asked back by its own person; a phone only opens this one.
         let is_unconfirmed = asked.is_direct && asked.kind == DeviceKind::Mac;
         if is_unconfirmed {
-            let was_known = self.is_sharing && self.is_vouched(&asked.device);
+            let was_known = self.is_vouched(&asked.device);
             self.unconfirmed = Some(Unconfirmed {
                 guest: asked.guest,
                 device: asked.device.clone(),
@@ -554,8 +575,9 @@ impl Gate {
 
     /// The guest with this number, which is in, said [`aere_wire::Request::Mutual`]: its person allowed this machine too. Save
     /// [`Self::devices`] and [`Self::is_sharing`].
-    pub fn is_mutual(&mut self, guest: u64) {
-        let Some(one) = self.unconfirmed.take_if(|one| one.guest == guest) else {
+    pub fn is_mutual(&mut self, guest: u64, now: Now) {
+        let is_it = |one: &mut Unconfirmed| one.guest == guest && now.steady < one.until;
+        let Some(one) = self.unconfirmed.take_if(is_it) else {
             return;
         };
         self.is_sharing = true;
@@ -672,13 +694,14 @@ impl Gate {
     /// The person pressed Connect. `sign`: the machine's mark, where it was found by it. What it returns: the number of the new line, and
     /// what to do with the one before. Then dial, say [`aere_wire::DirectWord::Connects`], greet with a [`crate::DeviceHandshake`] and tell
     /// [`Self::reached`] each step of it.
-    pub fn connect(&mut self, sign: Option<String>) -> (u64, Next) {
+    pub fn connect(&mut self, sign: Option<String>, now: Now) -> (u64, Next) {
         let before = self.stop(None);
         self.lines += 1;
         self.connecting = Connecting {
             state: Pairing::Reaching,
             sign,
             line: self.lines,
+            until: Some(now.steady + REACHING_TIME),
             ..Connecting::default()
         };
         (self.lines, before)
@@ -718,7 +741,8 @@ impl Gate {
             return Next::Nothing;
         }
         let is_it = |sign: &String| *sign == sign_of(host);
-        if !self.connecting.sign.as_ref().is_none_or(is_it) {
+        // A phone has nothing to connect to: somebody has its key.
+        if !self.connecting.sign.as_ref().is_none_or(is_it) || self.is_phone(host) {
             return self.stop(Some(Refusal::WrongProof));
         }
         let is_known = self.is_vouched(host);
@@ -753,7 +777,14 @@ impl Gate {
     }
 
     /// Allow was pressed here. `code`: the digits they saw.
-    pub fn say_yes(&mut self, code: &str) -> Next {
+    pub fn say_yes(&mut self, code: &str, now: Now) -> Next {
+        if self
+            .connecting
+            .until
+            .is_some_and(|until| now.steady >= until)
+        {
+            return Next::Nothing;
+        }
         match &mut self.connecting.state {
             Pairing::Asks {
                 code: shown,
@@ -780,6 +811,8 @@ impl Gate {
             return Next::Leave(None);
         };
         self.is_sharing = true;
+        // What it asked here before is answered with this.
+        self.unconfirmed.take_if(|one| one.device == host);
         self.allow(host.clone(), name, DeviceKind::Mac, true, false, now);
         Next::Done { host }
     }
@@ -802,7 +835,7 @@ impl Gate {
         let old = std::mem::take(&mut self.connecting);
         if old.state == Pairing::Idle {
             Next::Nothing
-        } else if old.host.is_some() {
+        } else if old.host.is_some_and(|(host, _)| !self.is_vouched(&host)) {
             Next::ForgetMe(why)
         } else {
             Next::Leave(why)
@@ -810,8 +843,10 @@ impl Gate {
     }
 
     fn is_asked_by_it(&self) -> bool {
-        let asking = self.asking.as_ref().map(|asking| sign_of(&asking.device));
-        asking.is_some() && asking == self.connecting.sign
+        let asking = self.asking.as_ref().map(|asking| &*asking.device);
+        // Or it was allowed here a moment ago.
+        let device = asking.or(self.unconfirmed());
+        device.is_some() && device.map(sign_of) == self.connecting.sign
     }
 
     /// Both people pressed Connect at once: one question is enough. The machine with the lower key goes on with its own, and this one's gives
