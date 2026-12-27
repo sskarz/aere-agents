@@ -1,6 +1,6 @@
 //! A host with devices around it, and no socket and no clock: every step is taken by the test.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 use aere_secure::{DeviceHandshake, DeviceStep, Gate, Identity, Now, Way};
 use aere_wire::{DeviceKind, Event, Greeting, Numbered, Refusal, Request as Asked};
 
+use futures::future::BoxFuture;
+
 use super::fake::Fake;
-use crate::host::{Host, Machine, Out};
+use crate::host::{Done, Host, Machine, Out};
 
 pub struct Room {
     pub host: Host,
@@ -21,7 +23,12 @@ pub struct Room {
     sent: HashMap<u64, Vec<Vec<u8>>>,
     pub ended: Vec<u64>,
     conns: u64,
-    pub saves: usize,
+    direct: HashSet<u64>,
+    /// Whether the engine takes its time: then what it is asked waits for [`Room::go_on`].
+    pub is_slow: bool,
+    waits: Vec<BoxFuture<'static, Done>>,
+    /// What a direct line says when it is asked whether it is this device's.
+    pub is_its_line: bool,
     _folder: tempfile::TempDir,
 }
 
@@ -29,6 +36,17 @@ pub struct Room {
 pub struct Phone {
     pub identity: Arc<Identity>,
     pub kind: DeviceKind,
+}
+
+const LINE: &str = "a line";
+
+/// Somebody pressed Connect there.
+pub fn directly() -> Way {
+    Way::Direct {
+        binding: LINE.into(),
+        is_to_connect: true,
+        own_machine: None,
+    }
 }
 
 impl Phone {
@@ -64,7 +82,10 @@ impl Room {
             sent: HashMap::new(),
             ended: Vec::new(),
             conns: 0,
-            saves: 0,
+            direct: HashSet::new(),
+            is_slow: false,
+            waits: Vec::new(),
+            is_its_line: true,
             _folder: folder,
         }
     }
@@ -77,9 +98,10 @@ impl Room {
                 is_quiet = false;
                 match out {
                     Out::Send { conn, line } => self.sent.entry(conn).or_default().push(line),
-                    Out::Welcome { conn, .. } => self.host.is_now(conn, true, self.now),
+                    Out::Welcome { conn, .. } => self.host.is_now(conn, self.is_its_line, self.now),
                     Out::End { conn } => self.ended.push(conn),
-                    Out::Save => self.saves += 1,
+                    Out::Save => {}
+                    Out::Start(job) if self.is_slow => self.waits.push(job),
                     Out::Start(job) => {
                         let done = job.await;
                         self.tell_changes();
@@ -94,6 +116,17 @@ impl Room {
                 return;
             }
         }
+    }
+
+    /// The engine does what waited, in the order it came.
+    pub async fn go_on(&mut self) {
+        self.is_slow = false;
+        for job in std::mem::take(&mut self.waits) {
+            let done = job.await;
+            self.tell_changes();
+            self.host.done(done, self.now);
+        }
+        self.settle().await;
     }
 
     /// Whether there were any.
@@ -120,6 +153,9 @@ impl Room {
 
     pub fn open(&mut self, way: Way) -> u64 {
         self.conns += 1;
+        if matches!(way, Way::Direct { .. }) {
+            self.direct.insert(self.conns);
+        }
         self.host.open(self.conns, way, self.now);
         self.conns
     }
@@ -136,7 +172,8 @@ impl Room {
     /// Greets until it is in, asked about, or refused.
     pub async fn greet(&mut self, conn: u64, phone: &Phone) -> Result<Option<String>, Refusal> {
         let identity = phone.identity.clone();
-        let mut device = DeviceHandshake::new(identity, "Phone", phone.kind, None, None);
+        let line = self.direct.contains(&conn).then(|| LINE.to_owned());
+        let mut device = DeviceHandshake::new(identity, "Phone", phone.kind, None, line);
         let mut next = vec![device.hello()];
         while let Some(greeting) = next.pop() {
             self.line(conn, &aere_wire::line(&greeting)).await;
@@ -161,7 +198,11 @@ impl Room {
     /// Asked about and allowed, or let in as one that is known.
     pub async fn come_in(&mut self, phone: &Phone) -> u64 {
         self.host.share(true, self.now);
-        let conn = self.open(Way::Ssh);
+        self.come_in_by(Way::Ssh, phone).await
+    }
+
+    pub async fn come_in_by(&mut self, way: Way, phone: &Phone) -> u64 {
+        let conn = self.open(way);
         if let Some(code) = self.greet(conn, phone).await.expect("not refused") {
             assert!(self.host.answer(true, &code, self.now));
             self.settle().await;

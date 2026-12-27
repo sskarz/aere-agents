@@ -27,13 +27,8 @@ async fn prepared(lines: &[String], line: &str) -> (Room, u64) {
         let detail = json!({ "questions": [
             { "id": "q", "question": "Which one?", "multi_select": true, "allow_other": true,
               "options": [{ "label": "a" }, { "label": "b" }] },
-            { "id": "r", "question": "And then?", "options": [{ "label": "c" }] },
         ] });
-        // Two questions together are shown as "….0" and "….1": the lines ask about a single one, unless they go back.
-        let mut asks = request("ask-1", RequestKind::Question, detail);
-        if let Some(questions) = asks.detail["questions"].as_array_mut() {
-            questions.truncate(1);
-        }
+        let asks = request("ask-1", RequestKind::Question, detail);
         state.requests.push(asks);
         let mut chat: Thread = thread(CHAT, super::fake::PROJECT);
         chat.status = match line {
@@ -53,14 +48,9 @@ async fn prepared(lines: &[String], line: &str) -> (Room, u64) {
     let conn = room.phone().await;
     if !line.starts_with("{\"file\"") {
         let file = lines.iter().find(|line| line.starts_with("{\"file\""));
-        for (from, id) in [(0, "f1")] {
-            let mut part: serde_json::Value =
-                serde_json::from_str(file.expect("the file's line")).expect("JSON");
-            // All of it at once: the recorded one says as many bytes as it has.
-            part["file"]["id"] = json!(id);
-            part["file"]["_1"]["from"] = json!(from);
-            room.line(conn, part.to_string().as_bytes()).await;
-        }
+        // The recorded line has all of the file.
+        room.line(conn, file.expect("the file's line").as_bytes())
+            .await;
     }
     room.events(conn);
     room.engine.told();
@@ -97,12 +87,21 @@ fn words(event: &Event) -> String {
     }
 }
 
-fn told(request: &Request) -> String {
-    let words = format!("{request:?}");
-    let end = words.find([' ', '{']).unwrap_or(words.len());
-    words[..end].to_owned()
+/// All that the engine is asked, with what differs each time left out.
+fn told(request: &Request, places: &[String]) -> String {
+    let mut words = serde_json::to_string(request).expect("JSON");
+    for place in places {
+        words = words.replace(place, "..");
+    }
+    // Windows has others between its folders. And every file has a name of its own.
+    let words = words.replace("\\\\", "/");
+    match words.split_once("../received/") {
+        Some((before, after)) => format!("{before}../received/..{}", &after[36..]),
+        None => words,
+    }
 }
 
+/// The answers stand in answers.txt, one line for each, with where the Mac app has the same (at cd617f7) or why this is another one.
 #[tokio::test]
 async fn every_line_is_answered_as_the_mac_answers_it() {
     let lines = lines();
@@ -111,41 +110,38 @@ async fn every_line_is_answered_as_the_mac_answers_it() {
         let (mut room, conn) = prepared(&lines, line).await;
         let asked = aere_wire::read::<Asked>(line.as_bytes()).expect("a line this door knows");
         let events = room.ask(conn, &asked).await;
-        assert!(room.ended.is_empty() || line.contains("orgetMe") || line.contains("askAgain"));
-        let mut said: Vec<_> = events
-            .iter()
-            // What stands around an answer, and has tests of its own.
-            .filter(|event| {
-                !matches!(
-                    event,
-                    Event::Projects { .. }
-                        | Event::Options { .. }
-                        | Event::Commands { .. }
-                        | Event::Usage { .. }
-                )
-            })
-            .map(words)
-            .collect();
-        said.extend(room.engine.told().iter().map(told));
-        if room.ended.contains(&conn) {
-            said.push("closed".into());
-        }
-        let name: String = line.chars().take_while(|it| *it != ':').collect();
-        found.push(format!(
-            "{} {}",
-            name.trim_matches(['{', '"']),
-            said.join(" | ")
-        ));
+        // The lists that stand around an answer have tests of their own.
+        let is_list = |event: &&Event| {
+            use Event::*;
+            matches!(
+                event,
+                Projects { .. } | Options { .. } | Commands { .. } | Usage { .. }
+            )
+        };
+        let events = events.iter().filter(|event| !is_list(event));
+        let mut said: Vec<_> = events.map(words).collect();
+        let device = room.host.gate.devices()[0].id.clone();
+        let folder = room.home.parent().expect("a folder");
+        let folder = serde_json::to_string(folder).expect("JSON");
+        let places = [folder.trim_matches('"').to_owned(), device];
+        let asked = room.engine.told();
+        said.extend(asked.iter().map(|asked| told(asked, &places)));
+        assert!(room.ended.is_empty(), "{line}");
+        let name = line.split('"').nth(1).expect("its name");
+        found.push(format!("{name}: {}", said.join(" | ")));
     }
-    let expected = include_str!("answers.txt");
-    let found = found.join("\n") + "\n";
-    if found != expected {
-        println!("{found}");
+    let expected: Vec<_> = include_str!("answers.txt").lines().collect();
+    for (n, line) in lines.iter().enumerate() {
+        let (answer, why) = expected[n].split_once(" // ").expect("why it is so");
+        assert_eq!(
+            found[n].trim_end(),
+            answer.trim_end(),
+            "line {}: {line}",
+            n + 1
+        );
+        assert!(why.starts_with("Mac: ") || why.starts_with("Ours: "));
     }
-    for (n, (found, expected)) in found.lines().zip(expected.lines()).enumerate() {
-        assert_eq!(found, expected, "line {}: {}", n + 1, lines[n]);
-    }
-    assert_eq!(expected.lines().count(), lines.len());
+    assert_eq!(expected.len(), lines.len());
 }
 
 #[tokio::test]

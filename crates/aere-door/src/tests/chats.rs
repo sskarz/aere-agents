@@ -268,3 +268,73 @@ async fn a_phone_sees_what_can_be_picked_and_how_much_is_left() {
     let events = room.ask(conn, &asked(json!({ "usage": {} }))).await;
     assert_eq!(events, []);
 }
+
+#[tokio::test]
+async fn one_that_comes_back_gets_only_what_it_missed() {
+    let mut room = Room::new();
+    room.engine.state().items = (1..=5)
+        .map(|n| answer(&format!("i{n}"), n, ItemStatus::Completed, "Words"))
+        .collect();
+    let conn = room.phone().await;
+    let mut chat = seen(&mut room, conn).await;
+    room.host.closed(conn, room.now);
+    let item = answer("i6", 6, ItemStatus::Completed, "Meanwhile");
+    room.engine.happen(EngineEvent::ItemUpserted { item });
+    room.settle().await;
+
+    let conn = room.phone().await;
+    let have = json!({ "stream": chat.stream, "revision": chat.revision });
+    let again = asked(json!({ "watch": { "chat": CHAT, "have": have } }));
+    let mut changes = 0;
+    for event in room.ask(conn, &again).await {
+        match event {
+            Event::Changed { change } => {
+                assert!(chat.apply(&change), "it fits");
+                changes += 1;
+            }
+            Event::Chat { .. } => panic!("it has all the rest"),
+            _ => {}
+        }
+    }
+    assert!(changes > 0);
+    let last = chat.entries.last().map(|one| one.text.as_str());
+    assert_eq!((last, chat.entries.len()), (Some("Meanwhile"), 6));
+
+    // One that lost it asks for the end of it.
+    let end = asked(json!({ "watch": { "chat": CHAT, "most": 2 } }));
+    let events = room.ask(conn, &end).await;
+    let end = events.iter().find_map(|event| match event {
+        Event::Chat { chat } => Some(chat),
+        _ => None,
+    });
+    let end = end.expect("the chat");
+    let ids: Vec<_> = end.entries.iter().map(|one| one.id).collect();
+    assert_eq!((ids, end.hidden), (vec![5, 6], Some(4)));
+}
+
+#[tokio::test]
+async fn a_choice_with_hidden_characters_is_shown_and_answered_as_the_agent_wrote_it() {
+    let mut room = Room::new();
+    let detail = json!({ "questions": [
+        { "id": "a", "question": "Which\u{202e}?", "multi_select": true,
+          "options": [{ "label": "Yes\u{200b}" }, { "label": "No" }] },
+    ] });
+    let ask = request("r", RequestKind::Question, detail);
+    room.engine.state().requests.push(ask);
+    let conn = room.phone().await;
+    let ask = seen(&mut room, conn).await.state.ask.expect("a question");
+    let question = ask.question.expect("what is asked");
+    assert_eq!(question.text, "Which\u{fffd}?");
+    let shown = question.options[0].label.clone();
+    assert_eq!(shown, "Yes\u{fffd}");
+    room.engine.told();
+    let press = json!({ "id": "p", "chat": CHAT, "request": ask.id, "words": [shown, "No"] });
+    let press = asked(json!({ "answer": press }));
+    assert_eq!(room.press(conn, &press).await, None);
+    let told = room.engine.told();
+    let [Request::RespondRequest { reply, .. }] = &told[..] else {
+        panic!("{told:?}");
+    };
+    let answers = &reply.as_ref().expect("answers").answers;
+    assert_eq!(answers[0].answers, ["Yes\u{200b}", "No"]);
+}

@@ -40,6 +40,8 @@ Settings of agentloft's website and tunnel (`website`, `tunnel`, `cloudflared_cl
 
 An iPhone or another machine of the person's connects to this computer, never the other way round (`crates/aere-door`). It opens one port, 47370 or one of the three after it, on every network this computer is in, only while the page for it is open or once such a device was allowed. The line is encrypted, nobody gets in without the person's yes on this computer, and nothing passes a server of anybody's. Over SSH it needs no port of its own.
 
+While it listens it also says on the local networks, though not over Tailscale, that it is there (Bonjour, `src/notices.rs`): once when that changes, and when somebody asks. It keeps nothing of what others say there. Once a minute it looks whether this computer is on another network; that asks nobody.
+
 ## How it is tested
 
 `crates/loftd/tests/no_network.rs` starts the real engine and runs a chat with the stand-in agent in a plain folder:

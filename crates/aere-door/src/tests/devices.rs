@@ -4,11 +4,14 @@ use std::time::Duration;
 
 use aere_secure::Way;
 use aere_wire::{DeviceKind, Ending, Event, Greeting, Id, Refusal, Request as Asked};
-use loft_protocol::{ErrorBody, ErrorCode, Event as EngineEvent, Request, RequestKind, ThreadId};
+use loft_protocol::{
+    DecisionKind, ErrorBody, ErrorCode, Event as EngineEvent, PermissionMode, Request, RequestKind,
+    ThreadId, ThreadStatus, TurnStatus,
+};
 use serde_json::json;
 
 use super::fake::{CHAT, PROJECT, request, thread};
-use super::room::{Phone, Room};
+use super::room::{Phone, Room, directly};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -143,6 +146,106 @@ async fn nobody_comes_in_while_sharing_is_off() {
 }
 
 #[tokio::test]
+async fn one_that_is_asked_about_waits_and_does_nothing_yet() {
+    let mut room = Room::new();
+    let phone = Phone::new(DeviceKind::Phone);
+    room.host.share(true, room.now);
+    let conn = room.open(Way::Ssh);
+    let code = room.greet(conn, &phone).await.expect("asked");
+    let code = code.expect("digits");
+    room.line(conn, &aere_wire::line(&new_chat("a", json!({}))))
+        .await;
+    // Longer than a greeting may take.
+    room.wait(Duration::from_secs(120)).await;
+    assert!(room.engine.state().asked.is_empty() && room.ended.is_empty());
+
+    assert!(room.host.answer(true, &code, room.now));
+    room.settle().await;
+    room.wait(SECOND).await;
+    assert!(room.host.is_here(phone.identity.id()));
+    assert_eq!(room.engine.told(), []);
+    assert_eq!(room.engine.state().threads.len(), 2);
+    room.lines(conn);
+    assert_eq!(room.press(conn, &new_chat("a", json!({}))).await, None);
+}
+
+#[tokio::test]
+async fn directly_somebody_new_comes_only_while_the_page_is_open() {
+    let mut room = Room::new();
+    let phone = Phone::new(DeviceKind::Phone);
+    room.host.share(true, room.now);
+    let conn = room.open(directly());
+    let refused = room.greet(conn, &phone).await;
+    assert_eq!(refused, Err(Refusal::NotLooking));
+    assert_eq!(room.ended, [conn]);
+
+    room.host.gate.set_looking(true);
+    let conn = room.come_in_by(directly(), &phone).await;
+    assert!(room.host.is_here(phone.identity.id()));
+    room.host.closed(conn, room.now);
+    // It is known now.
+    room.host.gate.set_looking(false);
+    let conn = room.open(directly());
+    assert_eq!(room.greet(conn, &phone).await, Ok(None));
+    assert!(room.host.is_here(phone.identity.id()));
+}
+
+#[tokio::test]
+async fn a_line_that_is_somebody_elses_lets_nobody_in() {
+    let mut room = Room::new();
+    let phone = Phone::new(DeviceKind::Phone);
+    room.host.gate.set_looking(true);
+    room.is_its_line = false;
+    let conn = room.come_in_by(directly(), &phone).await;
+    assert_eq!(room.ended, [conn]);
+    assert!(room.lines(conn).is_empty() && !room.follows());
+}
+
+#[tokio::test]
+async fn a_direct_device_leaves_or_asks_again_and_one_over_ssh_cant() {
+    let mut room = Room::new();
+    let phone = Phone::new(DeviceKind::Phone);
+    let conn = room.come_in(&phone).await;
+    for asked in [Asked::ForgetMe {}, Asked::AskAgain {}] {
+        room.line(conn, &aere_wire::line(&asked)).await;
+    }
+    assert!(room.ended.is_empty());
+    assert_eq!(room.host.gate.devices().len(), 1);
+
+    let direct = Phone::new(DeviceKind::Phone);
+    room.host.gate.set_looking(true);
+    let conn = room.come_in_by(directly(), &direct).await;
+    room.line(conn, &aere_wire::line(&Asked::AskAgain {})).await;
+    assert_eq!(room.ended, [conn]);
+    let conn = room.open(directly());
+    let code = room.greet(conn, &direct).await.expect("not refused");
+    let code = code.expect("digits, though it is known");
+    assert!(room.host.answer(true, &code, room.now));
+    room.settle().await;
+    // Over SSH this time.
+    let conn = room.come_in(&direct).await;
+    room.line(conn, &aere_wire::line(&Asked::ForgetMe {})).await;
+    let left: Vec<_> = room.host.gate.devices().iter().map(|one| &one.id).collect();
+    assert_eq!(left, [phone.identity.id()]);
+    assert!(!room.host.is_here(direct.identity.id()));
+}
+
+#[tokio::test]
+async fn a_device_has_only_so_many_connections() {
+    let mut room = Room::new();
+    let phone = Phone::new(DeviceKind::Phone);
+    let first = room.come_in(&phone).await;
+    for _ in 0..3 {
+        room.come_in(&phone).await;
+    }
+    assert!(room.ended.is_empty());
+    let another = room.come_in(&Phone::new(DeviceKind::Mac)).await;
+    room.come_in(&phone).await;
+    assert_eq!(room.ended, [first]);
+    assert!(another > first);
+}
+
+#[tokio::test]
 async fn one_that_was_removed_is_sent_away_and_what_it_asked_for_last_isnt_done() {
     let mut room = Room::new();
     let phone = Phone::new(DeviceKind::Phone);
@@ -216,32 +319,216 @@ async fn presses_are_done_in_their_order_and_stop_waits_for_none() {
 }
 
 #[tokio::test]
-async fn a_phone_never_allows_for_good_and_another_machine_may() {
-    for (kind, may) in [(DeviceKind::Phone, false), (DeviceKind::Mac, true)] {
+async fn stop_waits_for_the_chat_that_it_is_about() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.engine.told();
+    let chat = "AB12CD34-0000-4000-8000-0000000000EE";
+    for asked in [
+        new_chat("a", json!({})),
+        asked(json!({ "stop": { "id": "b", "chat": chat } })),
+    ] {
+        room.host
+            .heard(conn, &aere_wire::line(&asked), None, room.now);
+    }
+    room.settle().await;
+    let told = room.engine.told();
+    assert!(
+        matches!(&told[..], [Request::Enqueue { .. }, Request::Interrupt { thread_id }]
+            if thread_id.as_str() == chat.to_lowercase()),
+        "{told:?}"
+    );
+    // One that isn't there has nothing to stop.
+    let nowhere = asked(json!({ "stop": { "id": "c", "chat": PROJECT } }));
+    assert_eq!(room.press(conn, &nowhere).await, None);
+    assert_eq!(room.engine.told(), []);
+}
+
+#[tokio::test]
+async fn only_so_much_waits_for_the_engine() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.engine.told();
+    room.is_slow = true;
+    for n in 0..102 {
+        let send = send(&format!("p{n}"), "Hi");
+        room.host
+            .heard(conn, &aere_wire::line(&send), None, room.now);
+    }
+    for n in 0..9 {
+        let look = asked(json!({ "folders": { "id": format!("f{n}") } }));
+        room.host
+            .heard(conn, &aere_wire::line(&look), None, room.now);
+    }
+    room.settle().await;
+    let busy = room.events(conn);
+    let [
+        Event::Done {
+            id,
+            problem: Some(_),
+        },
+        Event::Folders { id: look, folders },
+    ] = &busy[..]
+    else {
+        panic!("{busy:?}");
+    };
+    // One is being sent and a hundred wait.
+    assert_eq!((id.as_str(), look.as_str()), ("p101", "f8"));
+    assert!(folders.problem.is_some());
+    room.go_on().await;
+    assert_eq!(room.engine.told().len(), 101);
+    assert_eq!(room.events(conn).len(), 101 + 8);
+}
+
+#[tokio::test]
+async fn what_was_asked_for_is_done_though_the_device_left() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.engine.told();
+    room.is_slow = true;
+    for asked in [send("a", "one"), send("b", "two")] {
+        room.host
+            .heard(conn, &aere_wire::line(&asked), None, room.now);
+    }
+    room.settle().await;
+    room.host.closed(conn, room.now);
+    room.wait(Duration::from_secs(700)).await;
+    assert!(room.follows());
+    room.go_on().await;
+    assert_eq!(room.engine.told().len(), 2);
+    assert!(!room.follows());
+}
+
+#[tokio::test]
+async fn a_message_wakes_a_chat() {
+    let mut room = Room::new();
+    room.engine.state().threads[0].status = ThreadStatus::Archived;
+    let conn = room.phone().await;
+    room.engine.told();
+    assert_eq!(room.press(conn, &send("a", "Go on")).await, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(
+            &told[..],
+            [Request::UnarchiveThread { .. }, Request::Enqueue { .. }]
+        ),
+        "{told:?}"
+    );
+}
+
+/// After a turn that failed they wait for the person.
+#[tokio::test]
+async fn a_message_takes_those_along_that_waited_before_it() {
+    let waits = |id: u64, text: &str| loft_protocol::QueuedMessage {
+        id,
+        text: text.into(),
+        attachments: Vec::new(),
+        queued_at_ms: 1,
+    };
+    for (status, goes) in [(TurnStatus::Failed, true), (TurnStatus::Running, false)] {
         let mut room = Room::new();
-        let ask = request(
-            "r1",
-            RequestKind::ToolApproval,
-            json!({ "command": "git push" }),
-        );
-        room.engine.state().requests.push(ask);
-        room.engine.state().threads[0].status = loft_protocol::ThreadStatus::WaitingApproval;
+        {
+            let mut state = room.engine.state();
+            state.is_queueing = true;
+            state.turns = vec![super::fake::turn(1, status)];
+            let queue = vec![waits(7, "before"), waits(8, "Go on")];
+            state.queues.push((ThreadId(CHAT.into()), queue));
+        }
+        let conn = room.phone().await;
+        room.engine.told();
+        assert_eq!(room.press(conn, &send("a", "Go on")).await, None);
+        let told = room.engine.told();
+        let first = told.iter().find_map(|one| match one {
+            Request::SendQueued { id, .. } => Some(*id),
+            _ => None,
+        });
+        assert_eq!(first, goes.then_some(7), "{told:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_phone_never_allows_for_good_and_another_machine_may() {
+    use DecisionKind::*;
+    for kind in [DeviceKind::Phone, DeviceKind::Mac] {
+        let options = [
+            ("allow", AllowOnce),
+            ("allowSession", AllowSession),
+            ("deny", Deny),
+            ("denyAndStop", DenyAndStop),
+        ];
+        for (option, means) in options {
+            let mut room = Room::new();
+            // As the engine has it of an agent that wants to run something.
+            let detail = json!({
+                "input": { "command": "git push\nrm x\u{202e}y", "description": "Looks around" },
+                "decision_reason": "It leaves\u{200b} the folder",
+            });
+            let ask = request("r1", RequestKind::ToolApproval, detail);
+            room.engine.state().requests.push(ask);
+            room.engine.state().threads[0].status = ThreadStatus::WaitingApproval;
+            let conn = room.come_in(&Phone::new(kind)).await;
+            room.wait(SECOND).await;
+            room.lines(conn);
+            let shown = room.ask(conn, &watch()).await;
+            let ask = shown.iter().find_map(|event| match event {
+                Event::Chat { chat } => chat.state.ask.clone(),
+                _ => None,
+            });
+            let ask = ask.expect("a question");
+            // What runs, not what the agent calls it, and nothing in it is hidden.
+            assert_eq!(ask.tool.title, "git push \u{23ce} rm x\u{fffd}y");
+            let why = ask.tool.detail.as_deref();
+            assert_eq!(why, Some("It leaves\u{fffd} the folder"));
+            let offered: Vec<_> = ask.options.iter().map(|one| one.id.as_str()).collect();
+            assert_eq!(offered, options.map(|(id, _)| id));
+
+            room.engine.told();
+            let press = asked(json!({ "answer":
+                { "id": "a", "chat": CHAT, "request": "r1", "option": option } }));
+            let problem = room.press(conn, &press).await;
+            let told = room.engine.told();
+            if kind == DeviceKind::Phone && matches!(means, AllowSession) {
+                assert_eq!(problem.as_deref(), Some(aere_wire::ONLY_ON_THE_HOST));
+                assert_eq!(told, []);
+                continue;
+            }
+            assert_eq!(problem, None);
+            let [Request::RespondRequest { decision, .. }] = &told[..] else {
+                panic!("{told:?}");
+            };
+            assert_eq!(*decision, means);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_phone_never_picks_a_mode_that_doesnt_ask() {
+    let pick = |id: &str, value: &str| {
+        asked(json!({ "option": { "id": id, "chat": CHAT, "option": "mode", "value": value } }))
+    };
+    for (kind, usual) in [
+        (DeviceKind::Phone, PermissionMode::AskAll),
+        (DeviceKind::Phone, PermissionMode::FullAccess),
+        (DeviceKind::Mac, PermissionMode::FullAccess),
+    ] {
+        let mut room = Room::new();
+        room.engine.state().usual_mode = Some(usual);
         let conn = room.come_in(&Phone::new(kind)).await;
         room.wait(SECOND).await;
         room.lines(conn);
         room.engine.told();
-        let answer = |id: &str, option: &str| {
-            asked(
-                json!({ "answer": { "id": id, "chat": CHAT, "request": "r1", "option": option } }),
-            )
-        };
-        let always = room.press(conn, &answer("a", "allowSession")).await;
-        assert_eq!(always.is_none(), may, "{kind:?}: {always:?}");
-        assert_eq!(room.engine.told().len(), usize::from(may));
-        if !may {
-            assert_eq!(room.press(conn, &answer("b", "allow")).await, None);
-            assert_eq!(room.engine.told().len(), 1);
-        }
+        let is_phone = kind == DeviceKind::Phone;
+        let never = is_phone.then_some(aere_wire::ONLY_ON_THE_HOST);
+        let full = room.press(conn, &pick("a", "full-access")).await;
+        assert_eq!(full.as_deref(), never);
+        // The usual one, whatever that is.
+        let default = room.press(conn, &pick("b", "default")).await;
+        let is_full = usual == PermissionMode::FullAccess;
+        assert_eq!(default.as_deref(), never.filter(|_| is_full));
+        assert_eq!(room.press(conn, &pick("c", "ask-all")).await, None);
+        let count = [true, !is_phone, !is_phone || !is_full];
+        let count = count.into_iter().filter(|it| *it).count();
+        assert_eq!(room.engine.told().len(), count);
     }
 }
 
@@ -308,6 +595,32 @@ async fn a_new_chat_is_there_once_with_what_was_picked_for_it() {
     assert!(
         matches!(&room.engine.told()[..], [Request::Enqueue { text, .. }] if text == "And this")
     );
+}
+
+/// The person's usual mode here may be one that never asks. A phone's chat starts with one that does.
+#[tokio::test]
+async fn a_new_chat_from_a_phone_asks_first() {
+    use PermissionMode::*;
+    for (kind, usual, asks) in [
+        (DeviceKind::Phone, FullAccess, true),
+        (DeviceKind::Phone, Auto, false),
+        (DeviceKind::Mac, FullAccess, false),
+    ] {
+        let mut room = Room::new();
+        room.engine.state().usual_mode = Some(usual);
+        let conn = room.come_in(&Phone::new(kind)).await;
+        room.wait(SECOND).await;
+        room.lines(conn);
+        room.engine.told();
+        assert_eq!(room.press(conn, &new_chat("a", json!({}))).await, None);
+        let told = room.engine.told();
+        let mode = told.iter().find_map(|one| match one {
+            Request::SetPermissionMode { mode, .. } => Some(*mode),
+            _ => None,
+        });
+        assert_eq!(mode, asks.then_some(Some(AskAll)), "{told:?}");
+        assert!(matches!(told.last(), Some(Request::Enqueue { .. })));
+    }
 }
 
 #[tokio::test]

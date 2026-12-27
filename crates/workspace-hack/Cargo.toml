@@ -35,7 +35,6 @@ euclid = { version = "0.22", features = ["libm"] }
 fallible-iterator = { version = "0.3", features = ["std"] }
 fastrand = { version = "2" }
 flate2 = { version = "1", features = ["zlib-rs"] }
-flume = { version = "0.12", default-features = false, features = ["async"] }
 foldhash = { version = "0.2" }
 form_urlencoded = { version = "1" }
 futures-core = { version = "0.3" }
@@ -56,7 +55,6 @@ litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 memmap2 = { version = "0.9", default-features = false, features = ["stable_deref_trait"] }
-mio = { version = "1", features = ["net", "os-ext"] }
 moxcms = { version = "0.8", features = ["in_place"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }

@@ -18,6 +18,8 @@ pub struct DoorStatus {
     pub devices: Vec<DoorDevice>,
     /// The person has to answer it ([`crate::Request::DoorAnswer`]).
     pub asking: Option<DoorAsking>,
+    /// So many tried to come in, or were sent away, that no new one may ask until then (seconds since 1970). It may be over already.
+    pub full_until: Option<i64>,
     /// Why it doesn't work, for the person.
     pub problem: Option<String>,
 }
@@ -44,4 +46,7 @@ pub struct DoorAsking {
     pub code: String,
     /// The page wasn't open, so they may not expect it: what Tailscale calls the machine.
     pub unasked_from: Option<String>,
+    /// It has the person's own login on this computer already. That may be a program that got hold of it.
+    #[serde(default)]
+    pub is_over_ssh: bool,
 }

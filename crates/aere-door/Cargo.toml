@@ -11,12 +11,12 @@ publish.workspace = true
 aere-secure = { workspace = true }
 aere-wire = { workspace = true }
 futures = { workspace = true }
-# mdns-sd uses it too.
 if-addrs = "0.15"
 loft-protocol = { workspace = true }
-mdns-sd = { version = "0.23", default-features = false }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Reads and writes what is said with Bonjour.
+simple-dns = "0.13"
 # For what tokio leaves out: how a line that went dead is noticed. tokio uses it too.
 socket2 = { version = "0.6", features = ["all"] }
 time = { version = "0.3", default-features = false, features = ["parsing"] }

@@ -15,6 +15,7 @@ use futures::{SinkExt as _, StreamExt as _};
 use loft_client::key;
 use loft_config::Paths;
 use loft_protocol::ClientMsg;
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
@@ -134,10 +135,22 @@ pub async fn run(paths: Paths) -> Result<()> {
     std::process::exit(0);
 }
 
-/// Started by an agent of ours, or not over SSH at all.
+/// Started by an agent of ours, or by somebody on this computer.
 fn is_an_agents() -> bool {
     let has = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-    has(loft_config::SESSION_PASS_ENV) || has(loft_config::THREAD_ENV) || !has("SSH_CONNECTION")
+    let connection = std::env::var("SSH_CONNECTION").unwrap_or_default();
+    has(loft_config::SESSION_PASS_ENV)
+        || has(loft_config::THREAD_ENV)
+        || !is_from_elsewhere(&connection, aere_door::is_this_machine)
+}
+
+/// `connection`: the address it comes from, its port, and the same of this
+/// end. Nothing: it didn't come over SSH.
+fn is_from_elsewhere(connection: &str, is_here: impl Fn(IpAddr) -> bool) -> bool {
+    let from = connection.split(' ').next().unwrap_or_default();
+    // "fe80::1%en0": with the network it is on.
+    let from = from.split('%').next().unwrap_or_default();
+    from.parse().is_ok_and(|from| !is_here(from))
 }
 
 /// The next line without its end, or `None` when there are no more. One that
@@ -158,4 +171,49 @@ async fn next_line(
 
 fn refusal(why: Refusal) -> Vec<u8> {
     aere_wire::line(&Greeting::Refused { why })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_another_machine_comes_from_elsewhere() {
+        let is_here = |address: IpAddr| {
+            let own = ["192.0.2.1", "fe80::1"].map(|own| own.parse::<IpAddr>().unwrap());
+            address.is_loopback() || own.contains(&address)
+        };
+        for (connection, expected) in [
+            ("192.0.2.7 50000 192.0.2.1 22", true),
+            ("fe80::7%en0 50000 fe80::1%en0 22", true),
+            ("192.0.2.1 50000 192.0.2.1 22", false),
+            ("fe80::1%en0 50000 fe80::1%en0 22", false),
+            ("::1 50000 ::1 22", false),
+            ("", false),
+            ("UNKNOWN 65535 UNKNOWN 65535", false),
+        ] {
+            assert_eq!(
+                is_from_elsewhere(connection, is_here),
+                expected,
+                "{connection}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lines_have_an_end_and_a_length() {
+        let mut long = vec![b'x'; MAX_LINE_BYTES];
+        long.push(b'\n');
+        let mut longer = vec![b'x'; MAX_LINE_BYTES + 1];
+        longer.extend(b"\nnext\n");
+        let mut from = &b"one\n\ntwo\nnot all of i"[..];
+        let mut lines = Vec::new();
+        while let Some(line) = next_line(&mut from).await.unwrap() {
+            lines.push(line);
+        }
+        assert_eq!(lines, [&b"one"[..], b"", b"two"]);
+        let line = next_line(&mut &long[..]).await.unwrap();
+        assert_eq!(line.map(|line| line.len()), Some(MAX_LINE_BYTES));
+        assert!(next_line(&mut &longer[..]).await.is_err());
+    }
 }

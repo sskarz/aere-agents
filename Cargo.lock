@@ -142,9 +142,9 @@ dependencies = [
  "if-addrs",
  "loft-config",
  "loft-protocol",
- "mdns-sd",
  "serde",
  "serde_json",
+ "simple-dns",
  "socket2",
  "tempfile",
  "time",
@@ -5952,20 +5952,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mdns-sd"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f8b7c8adf0f20ef79dcd97e3d53ef9b733ed47496611a9abbccd2f8fd4eeaef"
-dependencies = [
- "fastrand",
- "flume",
- "if-addrs",
- "mio",
- "socket-pktinfo",
- "socket2",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9038,6 +9024,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "simple-dns"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aea2b78df6bbe38fb98d2c8140ada65fb63a314246a0c38626140dd21c69ff7"
+dependencies = [
+ "bitflags 2.13.2",
+]
+
+[[package]]
 name = "simplecss"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9130,17 +9125,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "socket-pktinfo"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebed71a43801aa9e62b6d9a28c5b22802537920532af04b57138973e82961d26"
-dependencies = [
- "libc",
- "socket2",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -12209,7 +12193,6 @@ dependencies = [
  "fallible-iterator",
  "fastrand",
  "flate2",
- "flume",
  "foldhash",
  "form_urlencoded",
  "futures-core",
@@ -12236,7 +12219,6 @@ dependencies = [
  "log",
  "memchr",
  "memmap2",
- "mio",
  "moxcms",
  "nix 0.31.3",
  "num-traits",

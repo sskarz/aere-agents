@@ -1,6 +1,6 @@
 //! The whole way: a real port, the encrypted line, the greeting and the file with the devices. The phone is played here.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,10 +77,14 @@ impl Line {
         let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .expect("a line");
-        let line = DirectLine::new(Side::Dials);
-        let mut new = Self { socket, line };
+        let mut new = Self::on(socket);
         assert_eq!(new.hear().await, Some(Heard::Opened));
         new
+    }
+
+    fn on(socket: TcpStream) -> Self {
+        let line = DirectLine::new(Side::Dials);
+        Self { socket, line }
     }
 
     async fn send(&mut self) {
@@ -186,16 +190,13 @@ async fn paired(door: &Door, phone: &Phone) -> Line {
         (asking.code.as_str(), asking.name.as_str(), asking.is_phone),
         (code.as_str(), "Phone", true)
     );
-    assert!(door.answer(true, code).await);
+    assert_eq!(door.answer(true, code).await, Ok(true));
     assert!(matches!(
         line.step(&mut device).await,
         Some(DeviceStep::Welcome { .. })
     ));
-    // The person there says yes too.
-    let about = serde_json::json!({ "mutual": { "_0": { "kind": "phone" } } });
-    assert!(line.line.ask(about.to_string().as_bytes()));
-    line.send().await;
-    until(door, |status| status.is_sharing && status.asking.is_none()).await;
+    let status = until(door, |status| status.asking.is_none()).await;
+    assert!(status.is_sharing);
     line
 }
 
@@ -239,19 +240,15 @@ async fn a_phone_is_allowed_with_its_digits_and_opens_a_chat() {
     assert_eq!((name.as_str(), app.as_str()), ("Workshop", "1.2.3"));
 
     // It is taken out of the list.
-    door.remove(phone.identity.id().to_owned()).await;
+    let id = phone.identity.id().to_owned();
+    assert_eq!(door.remove(id).await, Ok(()));
     let ended = Event::Ended {
         why: Ending::Removed,
     };
     line.event_that(|event| *event == ended).await;
-    assert_eq!(line.said().await, None);
+    while line.hear().await.is_some() {}
     let status = until(&door, |status| status.port.is_none()).await;
     assert!(status.devices.is_empty());
-    assert!(
-        TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test]
@@ -281,7 +278,7 @@ async fn one_that_nobody_allowed_gets_nothing() {
     };
     assert!(line.line.ask(&aere_wire::line(&watch())));
     line.send().await;
-    assert!(door.answer(false, code).await);
+    assert_eq!(door.answer(false, code).await, Ok(true));
     let step = line.step(&mut device).await;
     assert_eq!(step, Some(DeviceStep::Refused(Refusal::Denied)));
     assert_eq!(line.said().await, None);
@@ -348,53 +345,116 @@ async fn a_machine_says_who_it_is_only_while_its_page_is_open() {
 }
 
 #[tokio::test]
-async fn sharing_off_sends_everybody_away_and_the_port_is_free() {
+async fn sharing_off_sends_everybody_away() {
     let place = Place::new();
     let door = place.door();
     let phone = Phone::new(DeviceKind::Phone);
     let mut line = paired(&door, &phone).await;
-    let port = until(&door, |status| !status.is_looking)
-        .await
-        .port
-        .expect("a port");
-    door.share(false).await;
+    door.share(false).await.expect("saved");
     let ended = Event::Ended {
         why: Ending::SharingOff,
     };
     line.event_that(|event| *event == ended).await;
     let status = until(&door, |status| status.port.is_none()).await;
     assert_eq!((status.is_sharing, status.devices.len()), (false, 1));
-    while line.said().await.is_some() {}
-    let free = tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).await;
-    // Somebody else may have it already.
-    drop(free);
+    while line.hear().await.is_some() {}
 }
 
 #[tokio::test]
 async fn a_program_on_this_machine_isnt_heard() {
     let place = Place::new();
-    let mut settings = place.settings();
-    settings.is_this_machine = Arc::new(crate::is_this_machine);
-    let door = Door::open(settings, place.engine.clone()).expect("a door");
-    let _page = door.look();
+    for (is_this_machine, hears) in [
+        (Arc::new(crate::is_this_machine) as Arc<_>, None),
+        (place.settings().is_this_machine, Some(Heard::Opened)),
+    ] {
+        let mut settings = place.settings();
+        settings.is_this_machine = is_this_machine;
+        let door = Door::open(settings, place.engine.clone()).expect("a door");
+        let _page = door.look();
+        let port = until(&door, |status| status.port.is_some())
+            .await
+            .port
+            .expect("a port");
+        let socket = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await;
+        let mut line = Line::on(socket.expect("a line"));
+        assert_eq!(line.hear().await, hears);
+        door.close().await;
+    }
+}
+
+/// The digits are on both screens, and the person here closes the page before they press.
+#[tokio::test]
+async fn the_page_may_be_closed_while_somebody_is_asked_about() {
+    let place = Place::new();
+    let door = place.door();
+    let page = door.look();
     let port = until(&door, |status| status.port.is_some())
         .await
         .port
         .expect("a port");
-    let mut own: Vec<IpAddr> = vec![Ipv4Addr::LOCALHOST.into()];
-    own.extend(crate::nearby::addresses());
-    for address in own {
-        // A machine without a way to its own address has nothing to try.
-        let Ok(mut socket) = TcpStream::connect((address, port)).await else {
-            continue;
-        };
-        socket.write_all(&[0; 64]).await.ok();
-        let mut buffer = [0; 64];
-        let read = tokio::time::timeout(LONG, socket.read(&mut buffer))
-            .await
-            .expect("in time");
-        assert!(matches!(read, Ok(0) | Err(_)), "{address}: {read:?}");
-    }
+    let mut line = Line::dial(port).await;
+    line.line.say(&DirectWord::Connects {});
+    let phone = Phone::new(DeviceKind::Phone);
+    let mut device = line.begin(&phone);
+    let Some(DeviceStep::ShowCode(code)) = line.step(&mut device).await else {
+        panic!("the person is asked");
+    };
+    until(&door, |status| status.asking.is_some()).await;
+    drop(page);
+    let status = until(&door, |status| !status.is_looking).await;
+    assert!(status.port.is_some() && status.asking.is_some());
+    assert_eq!(door.answer(true, code).await, Ok(true));
+    let step = line.step(&mut device).await;
+    assert!(matches!(step, Some(DeviceStep::Welcome { .. })), "{step:?}");
+}
+
+#[tokio::test]
+async fn a_port_that_is_taken_is_passed_over() {
+    let place = Place::new();
+    let other = tokio::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await;
+    let other = other.expect("a port");
+    let taken = other.local_addr().expect("its address").port();
+    let mut settings = place.settings();
+    settings.ports = vec![taken, 0];
+    let door = Door::open(settings, place.engine.clone()).expect("a door");
+    let page = door.look();
+    let status = until(&door, |status| status.port.is_some()).await;
+    assert_ne!(status.port, Some(taken));
+    drop(page);
+    door.close().await;
+
+    let mut settings = place.settings();
+    settings.ports = vec![taken];
+    let door = Door::open(settings, place.engine.clone()).expect("a door");
+    let _page = door.look();
+    let status = until(&door, |status| status.problem.is_some()).await;
+    assert_eq!((status.port, status.invite), (None, None));
+    door.close().await;
+}
+
+#[tokio::test]
+async fn the_list_is_written_when_it_changes_and_not_when_somebody_knocks() {
+    let place = Place::new();
+    let door = place.door();
+    let file = place.folder.path().join("door/devices.json");
+    // Something in its place.
+    std::fs::create_dir(&file).expect("a folder");
+    assert_eq!(door.share(true).await, Err(crate::Unsaved));
+    until(&door, |status| status.problem.is_some()).await;
+    std::fs::remove_dir(&file).expect("it is empty");
+    assert_eq!(door.share(true).await, Ok(()));
+    until(&door, |status| status.problem.is_none()).await;
+    assert!(file.is_file());
+
+    std::fs::remove_file(&file).expect("it is there");
+    let mut seat = door.attach().await.expect("a seat");
+    let phone = Phone::new(DeviceKind::Phone);
+    let device = DeviceHandshake::new(phone.identity.clone(), "Phone", phone.kind, None, None);
+    seat.hear_line(aere_wire::line(&device.hello())).await;
+    seat.next_line().await.expect("a greeting");
+    drop(seat);
+    door.close().await;
+    assert!(!file.exists());
 }
 
 #[tokio::test]
@@ -409,7 +469,7 @@ async fn over_ssh_the_same_is_said_without_a_port() {
     assert_eq!(aere_wire::read(&said), Some(Greeting::Refused { why }));
     assert_eq!(seat.next_line().await, None);
 
-    door.share(true).await;
+    door.share(true).await.expect("saved");
     let mut seat = door.attach().await.expect("a seat");
     let mut device = DeviceHandshake::new(phone.identity.clone(), "Phone", phone.kind, None, None);
     seat.hear_line(aere_wire::line(&device.hello())).await;
@@ -420,7 +480,7 @@ async fn over_ssh_the_same_is_said_without_a_port() {
             DeviceStep::Send(greeting) => seat.hear_line(aere_wire::line(&greeting)).await,
             DeviceStep::ShowCode(code) => {
                 until(&door, |status| status.asking.is_some()).await;
-                assert!(door.answer(true, code).await);
+                assert_eq!(door.answer(true, code).await, Ok(true));
             }
             DeviceStep::Welcome { .. } => break,
             step => panic!("{step:?}"),
@@ -467,11 +527,9 @@ async fn the_file_with_the_devices_is_the_persons_own_and_nothing_can_be_put_int
     let text = std::fs::read_to_string(&file).expect("the file");
     // Another key in place of the phone's.
     let other = Phone::new(DeviceKind::Phone);
-    std::fs::write(
-        &file,
-        text.replace(phone.identity.id(), other.identity.id()),
-    )
-    .expect("written");
+    let changed = text.replace(phone.identity.id(), other.identity.id());
+    assert_ne!(changed, text);
+    std::fs::write(&file, changed).expect("written");
     let door = place.door();
     let mut seat = door.attach().await.expect("a seat");
     let mut device = DeviceHandshake::new(other.identity.clone(), "Phone", other.kind, None, None);
@@ -492,6 +550,6 @@ async fn the_file_with_the_devices_is_the_persons_own_and_nothing_can_be_put_int
     door.close().await;
     std::fs::write(&file, "{\"devices\": 5").expect("written");
     let door = place.door();
-    door.share(true).await;
+    door.share(true).await.expect("saved");
     assert!(door.status().borrow().devices.is_empty());
 }

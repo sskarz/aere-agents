@@ -2339,6 +2339,16 @@ mod tests {
         pages.shutdown().await;
     }
 
+    #[test]
+    fn some_ports_are_kept_from_for_good() {
+        let pages = Pages::default();
+        pages.always_keep_from(&[1, 2]);
+        *lock(&pages.kept_from) = vec!["*:3".into()];
+        assert_eq!(pages.kept_from(), ["*:1", "*:2", "*:3"]);
+        pages.keep_from_nothing();
+        assert_eq!(pages.kept_from(), ["*:1", "*:2"]);
+    }
+
     /// The whole path against a real browser: a page opens, is pictured,
     /// and takes input. Needs Chrome (or Chromium, Edge, Brave) installed:
     /// `cargo test -p loft-core pages::tests::live -- --ignored`.

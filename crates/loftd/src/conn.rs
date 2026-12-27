@@ -648,11 +648,12 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             })
         }
         Request::DoorShare { on } => {
-            crate::door::of(hub)?.share(on).await;
-            Ok(Response::Ok)
+            let shared = crate::door::of(hub)?.share(on).await;
+            shared.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
         Request::DoorAnswer { allow, code } => {
-            if crate::door::of(hub)?.answer(allow, code).await {
+            let answered = crate::door::of(hub)?.answer(allow, code).await;
+            if answered.map_err(crate::door::unsaved)? {
                 Ok(Response::Ok)
             } else {
                 Err(ErrorBody::new(
@@ -662,8 +663,8 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
             }
         }
         Request::DoorRemove { id } => {
-            crate::door::of(hub)?.remove(id).await;
-            Ok(Response::Ok)
+            let removed = crate::door::of(hub)?.remove(id).await;
+            removed.map(|()| Response::Ok).map_err(crate::door::unsaved)
         }
         // The listener follows the config; answer once it has caught up, so
         // a status asked right after is true.

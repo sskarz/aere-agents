@@ -1,6 +1,6 @@
 //! What an agent does, step by step, as a device draws it.
 
-use aere_wire::{Activity, Entry, FileChange, Step, Tool};
+use aere_wire::{Activity, Entry, FileChange, MAX_TOOLS, Step, Tool};
 use loft_protocol::{Item, ItemBody, ItemStatus, ToolKind};
 use serde_json::Value;
 
@@ -149,6 +149,10 @@ pub(crate) fn changes(input: &Value) -> Vec<FileChange> {
 pub(crate) fn activity(id: i64, items: &[&Item]) -> Entry {
     let mut all = Activity::default();
     let mut thinking_ms = 0;
+    let is_tool = |item: &&&Item| matches!(item.body, ItemBody::ToolCall { .. });
+    let tools = items.iter().filter(is_tool).count();
+    let mut older = tools.saturating_sub(MAX_TOOLS);
+    all.dropped = older as i64;
     for item in items {
         let is_running = item.status == ItemStatus::InProgress;
         all.is_running |= is_running;
@@ -161,7 +165,11 @@ pub(crate) fn activity(id: i64, items: &[&Item]) -> Entry {
                 thinking_ms += (item.updated_at_ms - started).max(0);
             }
         }
-        all.tools.extend(tool(item));
+        if is_tool(&item) && older > 0 {
+            older -= 1;
+        } else {
+            all.tools.extend(tool(item));
+        }
     }
     let mut words = String::new();
     if !all.is_running {
@@ -169,12 +177,12 @@ pub(crate) fn activity(id: i64, items: &[&Item]) -> Entry {
         let seconds = (thinking_ms + 500) / 1_000;
         all.thought_seconds = (thinking_ms > 0).then_some(seconds);
         let mut said = Vec::new();
-        if !all.tools.is_empty() {
-            said.push(counted(all.tools.len(), "step"));
+        if tools > 0 {
+            said.push(counted(tools, "step"));
         }
         match all.thought_seconds {
             Some(seconds) if seconds > 0 => said.push(format!("thought {seconds} s")),
-            _ if all.tools.is_empty() => said.push("thought".into()),
+            _ if tools == 0 => said.push("thought".into()),
             _ => {}
         }
         words = said.join(" \u{00B7} ");

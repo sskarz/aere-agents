@@ -77,6 +77,12 @@ impl Core {
         if let Some(thread) = self.with_store(|s| s.thread(&id))? {
             return Ok((thread, false));
         }
+        if !crate::harness_config(&self.config(), &harness).enabled {
+            return Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "this agent is turned off",
+            ));
+        }
         let thread = match project {
             None => self.new_chat(id, self.chats_project()?, harness)?,
             Some(project) => {
@@ -315,6 +321,24 @@ mod tests {
         let thread = ThreadId(uuid::Uuid::now_v7().to_string());
         let in_project = f.core.device_thread(thread, Some(&project.id), fake());
         assert_eq!(in_project.unwrap().0.project_id, project.id);
+    }
+
+    /// Its chats go on, and no new one begins.
+    #[tokio::test]
+    async fn an_agent_that_is_turned_off_isnt_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = CoreOptions {
+            chats_dir: dir.path().join("chats"),
+            ..CoreOptions::default()
+        };
+        options.config.harness.claude.enabled = false;
+        let store = Store::open(&dir.path().join("db.sqlite")).unwrap();
+        let core = Core::new(store, vec![Arc::new(FakeHarness)], options);
+        let id = ThreadId(uuid::Uuid::now_v7().to_string());
+        let claude = HarnessId(HarnessId::CLAUDE.into());
+        let off = core.device_thread(id.clone(), None, claude);
+        assert_eq!(off.unwrap_err().message, "this agent is turned off");
+        assert!(core.with_store(|s| s.thread(&id)).unwrap().is_none());
     }
 
     /// Folders are named by ids.

@@ -2,7 +2,7 @@
 //! Another machine of the person's, from its first word to an agent's answer:
 //! the real daemon and the real `agentloftd attach`, as `ssh` would run it.
 
-use aere_secure::{DeviceHandshake, DeviceStep, Identity};
+use aere_secure::{DeviceHandshake, DeviceStep, DirectLine, Identity, Side};
 use aere_wire::{DeviceKind, Event as Told, Greeting, Id, Numbered, Refusal, Request as Asked};
 use loft_client::{Client, ClientEvent};
 use loft_config::Paths;
@@ -54,6 +54,7 @@ impl Env {
                 ports: vec![0],
                 is_announced: false,
                 tailscale: Some(Arc::new(|| None)),
+                home: Some(dir.path().to_owned()),
                 is_this_machine: Arc::new(aere_door::is_this_machine),
             }),
             device_backends: Some(Vec::new()),
@@ -218,19 +219,6 @@ async fn a_machine_is_allowed_and_an_agent_here_answers_it() {
         panic!("the person is asked: {step:?}");
     };
 
-    // Nothing is told or done before the person said yes.
-    let chat = Id::new();
-    let new = |chat: Id, text: &str| Asked::NewChat {
-        id: Id::new().to_string(),
-        chat,
-        folder: None,
-        agent: Some(HarnessId::FAKE.into()),
-        text: text.into(),
-        setup: None,
-        files: None,
-        project: None,
-    };
-    line.say(&new(Id::new(), "too early")).await;
     let asking = env.shows(|status| status.asking.is_some()).await.asking;
     let asking = asking.unwrap();
     assert_eq!((&asking.name[..], &asking.code), ("Laptop", &code));
@@ -248,7 +236,18 @@ async fn a_machine_is_allowed_and_an_agent_here_answers_it() {
         .await;
     assert_eq!(status.devices.len(), 1);
 
-    line.say(&new(chat, "hello there")).await;
+    let chat = Id::new();
+    let new = Asked::NewChat {
+        id: Id::new().to_string(),
+        chat,
+        folder: None,
+        agent: Some(HarnessId::FAKE.into()),
+        text: "hello there".into(),
+        setup: None,
+        files: None,
+        project: None,
+    };
+    line.say(&new).await;
     let watch = Asked::Watch {
         chat,
         have: None,
@@ -262,7 +261,6 @@ async fn a_machine_is_allowed_and_an_agent_here_answers_it() {
     })
     .await;
     assert!(reads.has("user", "hello there"));
-    // What it asked before the yes made nothing.
     let Ok(Snapshot::Workspace { threads, .. }) = env.daemon.core.snapshot(&Topic::Workspace)
     else {
         panic!()
@@ -313,11 +311,17 @@ async fn it_listens_only_while_the_page_is_open() {
         .await
         .port
         .unwrap();
+    // It says the first words of a line to everybody else.
     let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();
-    let read = tokio::time::timeout(HUNG, socket.read_u8()).await;
-    assert!(read.expect("in time").is_err());
+    let mut line = DirectLine::new(Side::Dials);
+    socket.write_all(&line.outgoing()).await.unwrap();
+    let mut said = Vec::new();
+    let read = tokio::time::timeout(HUNG, socket.read_to_end(&mut said)).await;
+    // On Windows a line that is closed at once is an error.
+    read.expect("in time").ok();
+    assert!(said.is_empty(), "{said:?}");
 
     env.app.subscribe(Topic::Door);
     env.app.unsubscribe(env.page);

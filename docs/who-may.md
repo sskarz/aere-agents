@@ -59,7 +59,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | |
 | `set_effort` | |
-| `set_permission_mode` | A phone: not full access |
+| `set_permission_mode` | A phone: not full access, nor the default while that is full access. A new chat of a phone asks first then |
 | `set_thread_workspace` | For a new chat |
 | `rename_thread` | |
 | `archive_thread` | |
@@ -72,10 +72,10 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `list_commands` | |
 | `plan_limits` | |
 
-Besides, it can start a chat, and add a project: a phone only from the folders it is offered. It follows the list of projects and the chats it opens, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting.
+Besides, it can start a chat, and add a project. To pick a folder it sees the names of folders: a phone those in the home folder and the ones used last, without hidden ones, and it adds no other. Another machine sees every folder the person can open here, and may make one. It follows the list of projects and the chats it opens, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting.
 
-- One that nobody allowed gets the greeting and nothing more, and can't tell from it who else was allowed.
-- A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own.
+- One that nobody allowed gets the greeting and nothing more.
+- A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own. That last one needs the port, so a page that is open, or a device that was allowed and comes without SSH.
 - Taken out of the list, its connection ends at once, and what it asked for and isn't begun is dropped.
 - The door hears nobody from this computer itself, and the browser that agents drive doesn't reach its ports. An agent's program that runs `agentloftd attach` is refused. One that hides what it is gets as far as the question, which the person answers.
 - Whoever holds a device that was allowed is the person until it is taken out here.

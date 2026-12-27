@@ -39,8 +39,8 @@ impl Agent {
         self.is_signed_out = status.auth.as_ref().is_some_and(|auth| !auth.signed_in);
     }
 
-    /// `thread`: what stands picked in that chat. `None`: for the next new one.
-    pub fn options(&self, thread: Option<&Thread>) -> Vec<PickOption> {
+    /// `thread`: what stands picked in that chat. `None`: for the next new one. `usual`: the mode of one where nothing was picked.
+    pub fn options(&self, thread: Option<&Thread>, usual: PermissionMode) -> Vec<PickOption> {
         let mut options = Vec::new();
         let picked = thread.and_then(|thread| thread.model.as_deref());
         let model = self.model(picked);
@@ -75,7 +75,7 @@ impl Agent {
             options.push(pick(THINKING, "Thinking", value, choices));
         }
         let modes = MODES.map(|(mode, name)| OptionChoice {
-            only_there: (mode == Some(PermissionMode::FullAccess)).then_some(true),
+            only_there: never_asks(mode.unwrap_or(usual)).then_some(true),
             ..choice(&mode_word(mode), name)
         });
         let mode = mode_word(thread.and_then(|thread| thread.permission_mode));
@@ -93,11 +93,16 @@ impl Agent {
     }
 
     /// Everything that is said about a chat's options, or a new chat's.
-    pub fn wire_options(&self, kind: &HarnessId, thread: Option<(&Thread, Id)>) -> Options {
+    pub fn wire_options(
+        &self,
+        kind: &HarnessId,
+        thread: Option<(&Thread, Id)>,
+        usual: PermissionMode,
+    ) -> Options {
         Options {
             agent: kind.to_string(),
             chat: thread.map(|(_, id)| id),
-            options: self.options(thread.map(|(thread, _)| thread)),
+            options: self.options(thread.map(|(thread, _)| thread), usual),
             is_coming: self.is_coming.then_some(true),
         }
     }
@@ -153,7 +158,12 @@ const MODES: [(Option<PermissionMode>, &str); 6] = [
     (Some(PermissionMode::FullAccess), "Full access"),
 ];
 
-fn mode_word(mode: Option<PermissionMode>) -> String {
+/// A phone doesn't get a chat into it.
+pub(crate) fn never_asks(mode: PermissionMode) -> bool {
+    mode == PermissionMode::FullAccess
+}
+
+pub(crate) fn mode_word(mode: Option<PermissionMode>) -> String {
     let word = mode.and_then(|mode| serde_json::to_value(mode).ok());
     match word {
         Some(Value::String(word)) => word,

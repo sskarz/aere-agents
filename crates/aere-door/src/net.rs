@@ -1,5 +1,6 @@
 //! The lines of machines that come without SSH: the port they come to, and one task for each.
 
+use std::cmp::Reverse;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,11 +23,12 @@ use crate::tailscale::Tailscale;
 const IDLE_TIME: Duration = Duration::from_secs(20);
 /// Somebody who takes nothing of what they are sent for this long is gone.
 const SEND_TIME: Duration = Duration::from_secs(20);
+const SEND_SIZE: usize = 64 * 1024;
 /// For what they are still told, once nobody may be here any more.
 const LEAVE_TIME: Duration = Duration::from_secs(2);
 /// Who came in and hasn't said who they are.
-const MAX_STRANGERS: usize = 32;
-/// From one address.
+const MAX_STRANGERS: usize = 64;
+/// From one machine.
 const MAX_OF_ONE: usize = 8;
 const READ_SIZE: usize = 16 * 1024;
 
@@ -115,7 +117,8 @@ async fn over(is_over: &mut watch::Receiver<bool>) {
     is_over.wait_for(|is| *is).await.ok();
 }
 
-/// Those who haven't said who they are. A silent one makes room for the next, or the oldest.
+/// Those who haven't said who they are. When there are too many, one makes room for the next: of the machine that has the most of them, so
+/// that nobody keeps the others out with many lines.
 #[derive(Default)]
 pub(crate) struct Strangers(Arc<Mutex<Vec<Place>>>);
 
@@ -128,17 +131,30 @@ struct Place {
     leave: Arc<Notify>,
 }
 
+/// One machine may have any address of an IPv6 network.
+fn machine(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(_) => address,
+        IpAddr::V6(it) => Ipv6Addr::from_bits(it.to_bits() >> 64 << 64).into(),
+    }
+}
+
 impl Strangers {
     fn come(&self, from: IpAddr) -> Option<Stranger> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let from = machine(from);
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if all.iter().filter(|one| one.from == from).count() >= MAX_OF_ONE {
+        let of = |from: IpAddr| all.iter().filter(|one| one.from == from).count();
+        if of(from) >= MAX_OF_ONE {
             return None;
         }
         if all.len() >= MAX_STRANGERS {
-            let silent = all.iter().position(|one| !one.has_asked);
-            let at = silent.or_else(|| all.iter().position(|one| !one.is_asked_about))?;
+            // Of those the silent ones first, then the oldest.
+            let may_go = all.iter().enumerate();
+            let may_go = may_go.filter(|(_, one)| !one.is_asked_about);
+            let worth = |(at, one): &(usize, &Place)| (of(one.from), !one.has_asked, Reverse(*at));
+            let (at, _) = may_go.max_by_key(worth)?;
             all.remove(at).leave.notify_one();
         }
         let leave = Arc::new(Notify::new());
@@ -211,11 +227,8 @@ async fn serve(
     loop {
         // While it doesn't take what it is sent, nothing more is read from it either.
         let out = line.outgoing();
-        if !out.is_empty() {
-            let sent = tokio::time::timeout(SEND_TIME, socket.write_all(&out)).await;
-            if !matches!(sent, Ok(Ok(()))) {
-                return;
-            }
+        if send(&mut socket, &out).await.is_err() {
+            return;
         }
         if let Some(seat) = &mut seat {
             seat.sent();
@@ -258,22 +271,12 @@ async fn serve(
                     seat.is_now(is_now).await;
                 }
             }
-            // It ended there, or there was too much to say.
+            // It ended there, or there was too much to say. Whoever it was, a new line shows again who comes.
             Woke::Told(Some(ToLine::End) | None) => {
-                seat = None;
-                idle_since = Instant::now();
+                drop(seat);
                 line.end_answering();
-                // What comes from it now is still somebody else's.
-                if line.peer().is_none() {
-                    line.close();
-                    let out = line.outgoing();
-                    let last = async {
-                        socket.write_all(&out).await?;
-                        socket.shutdown().await
-                    };
-                    tokio::time::timeout(SEND_TIME, last).await.ok();
-                    return;
-                }
+                line.close();
+                return leave(socket, &line.outgoing()).await;
             }
         }
         while let Some(heard) = line.next_heard() {
@@ -335,6 +338,23 @@ async fn serve(
     }
 }
 
+/// A slow network takes a long line all the same, as long as it takes some of it.
+async fn send(socket: &mut TcpStream, out: &[u8]) -> io::Result<()> {
+    for part in out.chunks(SEND_SIZE) {
+        tokio::time::timeout(SEND_TIME, socket.write_all(part)).await??;
+    }
+    Ok(())
+}
+
+/// Closed while something of theirs is unread, it would take back what they were told last.
+async fn leave(mut socket: TcpStream, last: &[u8]) {
+    if send(&mut socket, last).await.is_ok() && socket.shutdown().await.is_ok() {
+        let mut rest = [0; 1024];
+        let read = async { while matches!(socket.read(&mut rest).await, Ok(1..)) {} };
+        tokio::time::timeout(LEAVE_TIME, read).await.ok();
+    }
+}
+
 /// A line that went dead without a word is noticed within half a minute.
 fn prepare(socket: &TcpStream) -> io::Result<()> {
     socket.set_nodelay(true)?;
@@ -344,4 +364,52 @@ fn prepare(socket: &TcpStream) -> io::Result<()> {
     #[cfg(not(windows))]
     let alive = alive.with_retries(3);
     SockRef::from(socket).set_tcp_keepalive(&alive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_gone(one: &Stranger) -> bool {
+        let all = one.all.lock().expect("no test broke while it held this");
+        !all.iter().any(|place| place.number == one.number)
+    }
+
+    #[test]
+    fn one_machine_takes_only_so_many_places() {
+        let strangers = Strangers::default();
+        let from = |text: &str| strangers.come(text.parse().expect("an address"));
+        let lan: Vec<_> = (0..=MAX_OF_ONE).map(|_| from("192.0.2.7")).collect();
+        assert_eq!(lan.iter().flatten().count(), MAX_OF_ONE);
+        // With as many addresses as it likes.
+        let many = (0..=MAX_OF_ONE).map(|n| from(&format!("2001:db8::{n}")));
+        assert_eq!(
+            many.collect::<Vec<_>>().iter().flatten().count(),
+            MAX_OF_ONE
+        );
+        drop(lan);
+        assert!(from("192.0.2.7").is_some());
+    }
+
+    #[test]
+    fn whoever_has_the_most_makes_room() {
+        let strangers = Strangers::default();
+        let from = |text: &str| strangers.come(text.parse().expect("an address"));
+        let phone = from("192.0.2.1").expect("a place");
+        let asked_about = from("192.0.2.2").expect("a place");
+        asked_about.note(|place| place.is_asked_about = true);
+        let mut others = Vec::new();
+        let mut machine = 0;
+        while others.len() < MAX_STRANGERS - 2 {
+            others.push(from(&format!("198.51.100.{}", machine / 4)).expect("a place"));
+            machine += 1;
+        }
+        others[0].note(|place| place.has_asked = true);
+        let new = from("192.0.2.3").expect("room is made");
+        assert!(is_gone(&others[1]), "the oldest that said nothing");
+        assert_eq!(others.iter().filter(|one| is_gone(one)).count(), 1);
+        for one in [&phone, &asked_about, &new] {
+            assert!(!is_gone(one));
+        }
+    }
 }

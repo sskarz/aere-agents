@@ -1,12 +1,11 @@
 //! The folders on this machine, for a device that picks one for a project.
 
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use aere_wire::{Folder, Folders};
 
-const MAX_RECENT: usize = 8;
+pub(crate) const MAX_RECENT: usize = 8;
 /// Programs' and libraries' own folders, which a Mac shows as one thing.
 const PACKAGES: [&str; 8] = [
     "app",
@@ -19,30 +18,24 @@ const PACKAGES: [&str; 8] = [
     "xcworkspace",
 ];
 
-/// Reads the disk, and a network folder may never answer: call it off the async threads.
-pub(crate) fn look(path: Option<&str>, home: &Path, recent: &[PathBuf]) -> Folders {
+pub(crate) const NOT_OFFERED: &str = "Pick that folder on that machine itself.";
+
+/// Reads the disk, and a network folder may never answer: call it off the async threads. A phone sees only what it is offered.
+pub(crate) fn look(path: Option<&str>, home: &Path, recent: &[PathBuf], is_phone: bool) -> Folders {
     let place = path.map_or_else(|| home.to_owned(), |path| whole(path, home));
-    let folder = |path: &Path| Folder {
-        path: shown(path),
-        name: if path == home {
-            "Home".to_owned()
-        } else {
-            shown(path.file_name().map_or(path, Path::new))
-        },
-        is_git: path.join(".git").exists().then_some(true),
+    let may_see = |place: &Path| {
+        let is_one = |path: &str| offered(path, home, recent).is_some();
+        !is_phone || place == home || place.to_str().is_some_and(is_one)
     };
     let mut look = Folders {
         path: Some(shown(&place)),
-        parent: place.parent().map(shown),
         ..Folders::default()
     };
-    if path.is_none() {
-        let mut seen = BTreeSet::new();
-        let recent = recent
-            .iter()
-            .filter(|path| path.is_dir() && seen.insert(path.as_path()));
-        look.recent = Some(recent.take(MAX_RECENT).map(|path| folder(path)).collect());
+    if is_on_the_network(&place) || !may_see(&place) {
+        look.problem = Some(NOT_OFFERED.into());
+        return look;
     }
+    look.parent = place.parent().filter(|it| may_see(it)).map(shown);
     if !place.is_dir() {
         look.problem = Some(no_folder(&place, home));
         return look;
@@ -66,8 +59,34 @@ pub(crate) fn look(path: Option<&str>, home: &Path, recent: &[PathBuf]) -> Folde
     found.sort_by_cached_key(|path| shown(path).to_lowercase());
     look.is_cut = (found.len() > Folders::MAX).then_some(true);
     found.truncate(Folders::MAX);
-    look.folders = found.iter().map(|path| folder(path)).collect();
+    look.folders = found.iter().map(|path| folder(path, home)).collect();
     look
+}
+
+fn folder(path: &Path, home: &Path) -> Folder {
+    Folder {
+        path: shown(path),
+        name: if path == home {
+            "Home".to_owned()
+        } else {
+            shown(path.file_name().map_or(path, Path::new))
+        },
+        is_git: path.join(".git").exists().then_some(true),
+    }
+}
+
+/// One that a project is in, if it is still there. Reads the disk too.
+pub(crate) fn used(path: &Path, home: &Path) -> Option<Folder> {
+    path.is_dir().then(|| folder(path, home))
+}
+
+/// On Windows another computer's (`\\\\computer\share`): to look there tells that computer who asks.
+fn is_on_the_network(path: &Path) -> bool {
+    use std::path::Prefix;
+    let Some(Component::Prefix(first)) = path.components().next() else {
+        return false;
+    };
+    !matches!(first.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
 }
 
 /// The folder where `path` really is, when it is one that a phone is shown: used here before, or in the home folder and nobody's own.
@@ -79,6 +98,9 @@ pub(crate) fn offered(path: &str, home: &Path, recent: &[PathBuf]) -> Option<Pat
     let place = whole(path, home);
     if recent.contains(&place) {
         return Some(place);
+    }
+    if is_on_the_network(&place) {
+        return None;
     }
     let there = std::fs::canonicalize(&place).ok()?;
     let inside = there
@@ -103,6 +125,9 @@ fn plain(path: PathBuf) -> PathBuf {
 /// `None`: done.
 pub(crate) fn make(path: &str, home: &Path) -> Option<String> {
     let place = whole(path, home);
+    if is_on_the_network(&place) {
+        return Some(NOT_OFFERED.into());
+    }
     let name = place.file_name().and_then(OsStr::to_str).unwrap_or("");
     if !place.parent().is_some_and(Path::is_dir) {
         return Some("The folder it goes into isn\u{2019}t there any more.".into());
@@ -116,6 +141,19 @@ pub(crate) fn make(path: &str, home: &Path) -> Option<String> {
     let made = std::fs::create_dir(&place);
     made.err()
         .map(|_| format!("{name} couldn\u{2019}t be made there."))
+}
+
+/// The folder that somebody at another machine typed.
+pub(crate) fn typed(
+    path: &str,
+    home: &Path,
+    recent: &[PathBuf],
+    is_phone: bool,
+) -> Option<PathBuf> {
+    if is_phone {
+        return offered(path, home, recent);
+    }
+    Some(whole(path, home)).filter(|place| recent.contains(place) || !is_on_the_network(place))
 }
 
 /// "~/code" and "code" are in the home folder.
@@ -198,29 +236,59 @@ mod tests {
     #[test]
     fn only_folders_of_the_persons_own_are_shown() {
         let home = home();
-        let used = [
-            home.path().join("code/app"),
-            home.path().join("gone"),
-            home.path().join("code/app"),
-        ];
-        let look_at = look(None, home.path(), &used);
-        assert_eq!(names(&look_at), ["A", "b", "code"]);
-        let recent = look_at.recent.expect("those used last");
-        assert_eq!(recent.len(), 1);
-        assert_eq!(
-            (recent[0].name.as_str(), recent[0].is_git),
-            ("app", Some(true))
-        );
-
-        let inside = look(Some("~/code"), home.path(), &used);
-        assert_eq!(names(&inside), ["app"]);
-        assert_eq!(inside.recent, None);
-        assert_eq!(inside.parent, Some(shown(home.path())));
-        let gone = look(Some("nowhere"), home.path(), &[]);
+        let there = [home.path().join("code/app")];
+        let app = used(&there[0], home.path()).expect("it is there");
+        assert_eq!((app.name.as_str(), app.is_git), ("app", Some(true)));
+        assert_eq!(used(&home.path().join("gone"), home.path()), None);
+        for is_phone in [false, true] {
+            let look = |path| look(path, home.path(), &there, is_phone);
+            assert_eq!(names(&look(None)), ["A", "b", "code"]);
+            let inside = look(Some("~/code"));
+            assert_eq!(names(&inside), ["app"]);
+            assert_eq!(inside.parent, Some(shown(home.path())));
+        }
+        let gone = look(Some("nowhere"), home.path(), &[], false);
         assert_eq!(
             gone.problem,
             Some(no_folder(&home.path().join("nowhere"), home.path()))
         );
+    }
+
+    #[test]
+    fn a_phone_looks_only_where_it_is_offered_something() {
+        let home = home();
+        let elsewhere = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir(elsewhere.path().join("in it")).expect("a folder");
+        let used = [elsewhere.path().to_owned()];
+        let above = shown(home.path().parent().expect("one above"));
+        let inside = shown(&elsewhere.path().join("in it"));
+        for path in ["/", "~/..", "~/.ssh", "~/Library", &above, &inside] {
+            let look = look(Some(path), home.path(), &used, true);
+            assert_eq!(look.problem.as_deref(), Some(NOT_OFFERED), "{path}");
+            assert_eq!((look.folders.len(), look.parent), (0, None), "{path}");
+        }
+        let own = look(None, home.path(), &used, true);
+        assert_eq!((own.parent, own.problem), (None, None));
+        let there = look(Some(&shown(&used[0])), home.path(), &used, true);
+        assert_eq!(names(&there), ["in it"]);
+        assert_eq!(there.parent, None);
+        // Another machine sees all that its person sees here.
+        let there = look(Some(&above), home.path(), &[], false);
+        assert_eq!(there.problem, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn another_computers_folder_isnt_looked_at() {
+        let home = home();
+        for path in [r"\\192.0.2.7\share", r"\\?\UNC\192.0.2.7\share"] {
+            for is_phone in [false, true] {
+                let look = look(Some(path), home.path(), &[], is_phone);
+                assert_eq!(look.problem.as_deref(), Some(NOT_OFFERED), "{path}");
+                assert_eq!(typed(path, home.path(), &[], is_phone), None, "{path}");
+            }
+            assert_eq!(make(path, home.path()).as_deref(), Some(NOT_OFFERED));
+        }
     }
 
     #[test]
@@ -229,7 +297,7 @@ mod tests {
         for number in 0..=Folders::MAX {
             std::fs::create_dir(home.path().join(format!("{number}"))).expect("one more");
         }
-        let look = look(None, home.path(), &[]);
+        let look = look(None, home.path(), &[], false);
         assert_eq!(
             (look.folders.len(), look.is_cut),
             (Folders::MAX, Some(true))

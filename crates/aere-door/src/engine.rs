@@ -3,8 +3,8 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::{
-    Delta, ErrorBody, EventEnvelope, HarnessId, Project, ProjectId, Request, Response, Snapshot,
-    Thread, ThreadId, Topic,
+    Delta, ErrorBody, EventEnvelope, HarnessId, PermissionMode, Project, ProjectId, Request,
+    Response, Snapshot, Thread, ThreadId, Topic,
 };
 
 /// The engine as a device's door sees it. In Aere Agents that is the daemon's core, in the same process.
@@ -32,6 +32,9 @@ pub trait Engine: Send + Sync + 'static {
 
     /// The agents it can start, whether they are installed or not.
     fn agents(&self) -> Vec<HarnessId>;
+
+    /// What an agent may do without asking in a chat where nobody picked it: the person's own setting.
+    fn usual_mode(&self, agent: &HarnessId) -> PermissionMode;
 
     /// The project that holds the chats outside projects. It isn't shown as one.
     fn is_chats(&self, project: &Project) -> bool;

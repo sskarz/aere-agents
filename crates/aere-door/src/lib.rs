@@ -8,7 +8,7 @@
 //! | `jobs` | What takes a moment: a message, a new chat, a folder |
 //! | `work`, `chat`, `steps`, `asks`, `agents` | The engine's projects, chats, steps, questions and agents, as a phone shows them |
 //! | `files`, `folders` | What a phone sends, and where a project may be |
-//! | `nearby`, `tailscale` | How devices find this machine, and which of them are the person's own |
+//! | `nearby`, `notices`, `tailscale` | Where this machine is, how devices find it, and which of them are the person's own |
 //!
 //! # Who gets what
 //!
@@ -21,7 +21,8 @@
 //! # When it does nothing
 //!
 //! It listens only while the page for it is open, or once a device was allowed that comes without SSH. It follows the engine only while a
-//! device is here, and ten minutes longer. Otherwise it waits, with nothing on a timer.
+//! device is here, and ten minutes longer. Otherwise it waits. Only while it listens, it looks once a minute whether this machine is on
+//! another network.
 
 mod agents;
 mod asks;
@@ -34,6 +35,7 @@ mod host;
 mod jobs;
 mod nearby;
 mod net;
+mod notices;
 mod steps;
 mod tailscale;
 mod text;
@@ -42,7 +44,7 @@ mod work;
 #[cfg(test)]
 mod tests;
 
-pub use door::{Door, Looking, PORTS, Seat, Settings};
+pub use door::{Door, Looking, PORTS, Seat, Settings, Unsaved};
 pub use engine::{Change, Engine, Made, NewChat};
 pub use host::Machine;
 pub use nearby::is_this_machine;

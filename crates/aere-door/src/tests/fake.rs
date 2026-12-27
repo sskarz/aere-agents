@@ -30,6 +30,9 @@ pub struct State {
     pub queues: Vec<(ThreadId, Vec<QueuedMessage>)>,
     pub asked: Vec<Request>,
     pub changes: VecDeque<Change>,
+    pub usual_mode: Option<PermissionMode>,
+    /// Messages wait behind others.
+    pub is_queueing: bool,
     /// The next request with this in its `{:?}` is refused.
     pub refuses: Option<(&'static str, ErrorBody)>,
 }
@@ -197,6 +200,7 @@ impl State {
                     { "group": "session", "percent": 40.0, "resets_at": "2026-12-27T12:00:05Z" },
                 ] } }),
             },
+            Request::Enqueue { .. } if self.is_queueing => Response::Ok,
             Request::Enqueue {
                 thread_id, text, ..
             } => {
@@ -301,6 +305,10 @@ impl Engine for Fake {
         ["claude", "codex", "opencode"]
             .map(|kind| HarnessId(kind.into()))
             .into()
+    }
+
+    fn usual_mode(&self, _: &HarnessId) -> PermissionMode {
+        self.state().usual_mode.unwrap_or(PermissionMode::AskAll)
     }
 
     fn is_chats(&self, project: &Project) -> bool {

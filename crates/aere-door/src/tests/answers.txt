@@ -1,72 +1,72 @@
-watch chat, 0 entries
-watch chat, 0 entries
-unwatch 
-seen 
-send p1 done | Enqueue
-send p1: Projects have no coordinator on that machine yet. Start a thread in it instead.
-stop p2 done | Interrupt
-answer p3: That question was already answered, or the agent moved on.
-answer p3 done | RespondRequest
-card p4: That chat isn't there any more.
-card p4: That chat isn't there any more.
-move p5 done
-register p6: A setup link can't be used for that machine yet.
-folders p7 folders code recent Some(1)
-folders p7 folders app,other recent None
-projectSettings p8 settings false
-media p9 media Missing
-media p9 media Missing
-media p9 media Missing
-artifact p10 artifact Missing
-artifact p10 artifact Missing
-file p11 has 9 None
-newChat p12: That machine can't do that.
-newChat p12 done | Enqueue
-newChat p12 done | Enqueue
-option p13 done | SetModel
-alerts p14: That machine can’t send alerts yet.
-alerts p14 done
-tryAlert p15: That machine can’t send alerts yet.
-usage 
-notes notes false
-note p16 note false
-offersBrowser 
-browseWaits 
-browsed 
-browsed 
-mutual 
-mutual 
-forgetMe ended | closed
-askAgain closed
-ping pong
-project p20: That folder is a project already: App.
-project p20: Pick a folder for it.
-project p20 done | RenameProject
-project p20 done | RemoveProject
-project p20: That can only be allowed on the Mac itself. From here you can allow it once.
-project p20: That machine can't do that.
-project p20: That machine can't do that.
-project p20: That machine can't do that.
-project p20: That machine can't do that.
-project p20: That can only be allowed on the Mac itself. From here you can allow it once.
-edit p21 done | RenameThread
-edit p21 done | ArchiveThread
-edit p21 done | UnarchiveThread
-edit p21: A thread is resolved or deleted, not closed.
-edit p21 done | DeleteThread
-edit p21: There’s nothing new on that thread’s branch to bring in.
-queue p22 done | SendQueued
-queue p22 done | Dequeue
-queue p22 done | Dequeue
-port port 3 Shut { problem: Some(Refused) }
-port 
-port 
-port 
-port 
-port 
-port 
-changeNote p23: That machine keeps no notes.
-changeNote p23: That machine keeps no notes.
-changeNote p23: That machine keeps no notes.
-changeNote p23: That machine keeps no notes.
-changeNote p23: That machine keeps no notes.
+watch: chat, 0 entries // Mac: RemoteHostConnection.swift, take .watch
+watch: chat, 0 entries // Mac: RemoteHostConnection.swift, take .watch
+unwatch: // Mac: RemoteHostConnection.swift, take .unwatch
+seen: // Mac: RemoteHostConnection.swift, take .seen
+send: p1 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-000000000001","text":"Hi / \"you\"","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}]} // Mac: RemoteHostActions.swift, send
+send: p1: Projects have no coordinator on that machine yet. Start a thread in it instead. // Ours: no coordinators until piece 12 (the Mac writes to the project's own)
+stop: p2 done | {"op":"interrupt","thread_id":"ab12cd34-0000-4000-8000-000000000001"} // Mac: RemoteHostActions.swift, perform .stop
+answer: p3: That question was already answered, or the agent moved on. // Mac: RemoteHostActions.swift, perform .answer
+answer: p3 done | {"op":"respond_request","thread_id":"ab12cd34-0000-4000-8000-000000000001","request_id":"ask-1","decision":"allow_once","reply":{"answers":[{"id":"q","answers":["a","b"]}]}} // Mac: RemoteHostActions.swift, perform .answer
+card: p4: That chat isn't there any more. // Mac: RemoteHostActions.swift, perform .card, where no chat has this card
+card: p4: That chat isn't there any more. // Mac: RemoteHostActions.swift, perform .card, where no chat has this card
+move: p5 done // Mac: RemoteHostActions.swift, perform .move
+register: p6: A setup link can't be used for that machine yet. // Ours: no setup links yet
+folders: p7 folders code recent Some(1) // Mac: RemoteHostProjects.swift, folders
+folders: p7 folders app,other recent None // Mac: RemoteHostProjects.swift, folders
+projectSettings: p8 settings false // Ours: no settings of a project until piece 12, and the list says so
+media: p9 media Offline // Mac: RemoteHostConnection.swift, take .media, for a chat it doesn't watch
+media: p9 media Offline // Mac: RemoteHostConnection.swift, take .media, for a chat it doesn't watch
+media: p9 media Offline // Mac: RemoteHostConnection.swift, take .media, for a chat it doesn't watch
+artifact: p10 artifact Later // Mac: RemoteHostConnection.swift, take .artifact, for a chat it doesn't watch
+artifact: p10 artifact Later // Mac: RemoteHostConnection.swift, take .artifact, for a chat it doesn't watch
+file: p11 has 9 None // Mac: RemoteHostConnection.swift, take .file
+newChat: p12 done | {"op":"set_thread_workspace","thread_id":"ab12cd34-0000-4000-8000-00000000000c","worktree":true,"base":null} | {"op":"set_model","thread_id":"ab12cd34-0000-4000-8000-00000000000c","model":"opus"} | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi","attachments":[{"name":"a.txt","mime":"text/plain","data":"","path":"../received/.."}]} // Mac: RemoteHostProjects.swift, newChat: a project's thread is never another agent's next message, and no folder counts beside the project
+newChat: p12 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi"} // Mac: RemoteHostProjects.swift, newChat
+newChat: p12 done | {"op":"enqueue","thread_id":"ab12cd34-0000-4000-8000-00000000000c","text":"Hi"} // Mac: RemoteHostProjects.swift, newChat
+option: p13 done | {"op":"set_model","thread_id":"ab12cd34-0000-4000-8000-000000000001","model":"opus"} // Mac: RemoteHostOptions.swift, pick
+alerts: p14: That machine can’t send alerts yet. // Ours: no alerts yet (as on a Mac without iCloud, in other words)
+alerts: p14 done // Mac: RemoteHostAlerts.swift, set
+tryAlert: p15: That machine can’t send alerts yet. // Ours: no alerts yet (as on a Mac without iCloud, in other words)
+usage: // Mac: RemoteHostConnection.swift, take .usage: what is new comes by itself
+notes: notes false // Ours: no notes until piece 12, said as the Mac says that they are off
+note: p16 note false // Mac: RemoteHostConnection.swift, take .note, of a note that isn't there
+offersBrowser: // Mac: RemoteHostConnection.swift, take .offersBrowser, from a phone
+browseWaits: // Mac: RemoteHostConnection.swift, take .browseWaits, from a phone
+browsed: // Mac: RemoteHostConnection.swift, take .browsed, from a phone
+browsed: // Mac: RemoteHostConnection.swift, take .browsed, from a phone
+mutual: // Mac: RemoteHostConnection.swift, take .mutual, over SSH
+mutual: // Mac: RemoteHostConnection.swift, take .mutual, over SSH
+forgetMe: // Mac: RemoteHostConnection.swift, take .forgetMe, over SSH
+askAgain: // Mac: RemoteHostConnection.swift, take .askAgain, over SSH
+ping: pong // Mac: RemoteHostConnection.swift, take .ping
+project: p20: That folder is a project already: App. // Mac: RemoteHostProjects.swift, add
+project: p20: A project needs a name. // Mac: RemoteHostProjects.swift, add
+project: p20 done | {"op":"rename_project","project_id":"ab12cd34-0000-4000-8000-000000000002","name":"B"} // Mac: RemoteHostProjects.swift, change .rename
+project: p20 done | {"op":"remove_project","project_id":"ab12cd34-0000-4000-8000-000000000002"} // Mac: RemoteHostProjects.swift, change .remove
+project: p20: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, changeFromPhone .makeFolder
+project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
+project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
+project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
+project: p20: That machine can't do that. // Ours: no settings of a project until piece 12
+project: p20: That can only be allowed on the Mac itself. From here you can allow it once. // Mac: RemoteHostProjects.swift, changeFromPhone .lookForAgents
+edit: p21 done | {"op":"rename_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001","title":"New"} // Mac: RemoteHostEdits.swift, make .rename
+edit: p21 done | {"op":"archive_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001","force":false} // Mac: RemoteHostEdits.swift, make .resolve
+edit: p21 done | {"op":"unarchive_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001"} // Mac: RemoteHostEdits.swift, make .reopen
+edit: p21: A thread is resolved or deleted, not closed. // Mac: RemoteHostEdits.swift, make .close
+edit: p21 done | {"op":"delete_thread","thread_id":"ab12cd34-0000-4000-8000-000000000001"} // Mac: RemoteHostEdits.swift, make .delete
+edit: p21: There’s nothing new on that thread’s branch to bring in. // Mac: RemoteHostEdits.swift, make .bringIn, with nothing to bring in
+queue: p22 done | {"op":"send_queued","thread_id":"ab12cd34-0000-4000-8000-000000000001","id":7} // Mac: RemoteHostEdits.swift, make .sendNow
+queue: p22 done | {"op":"dequeue","thread_id":"ab12cd34-0000-4000-8000-000000000001","id":7} // Mac: RemoteHostEdits.swift, make .takeBack
+queue: p22 done | {"op":"dequeue","thread_id":"ab12cd34-0000-4000-8000-000000000001","id":7} // Mac: RemoteHostEdits.swift, make .remove
+port: // Mac: RemoteHostConnection.swift, take .port, from a phone
+port: // Mac: RemoteHostConnection.swift, take .port, from a phone
+port: // Mac: RemoteHostConnection.swift, take .port, from a phone
+port: // Mac: RemoteHostConnection.swift, take .port, from a phone
+port: // Mac: RemoteHostConnection.swift, take .port, from a phone
+port: // Mac: RemoteHostConnection.swift, take .port, from a phone
+port: // Mac: RemoteHostConnection.swift, take .port, from a phone
+changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
+changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
+changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
+changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12
+changeNote: p23: That machine keeps no notes. // Ours: no notes until piece 12

@@ -36,6 +36,8 @@ const MAX_WATCHED: usize = 8;
 const MAX_QUEUED: usize = 100;
 /// Folders and files asked for at once on one connection.
 const MAX_LOOKS: usize = 8;
+/// Connections of one device. It has one or two; one more takes the place of the oldest.
+const MAX_OF_DEVICE: usize = 4;
 /// Changes of a chat, and of the list, are sent together.
 const CHAT_PAUSE: Duration = Duration::from_millis(100);
 const LIST_PAUSE: Duration = Duration::from_millis(300);
@@ -150,8 +152,11 @@ struct Conn {
     is_direct: bool,
     /// Its number at the gate.
     guest: u64,
+    /// When it came, or was let in.
     since: Instant,
     who: Who,
+    /// The person is being asked about it.
+    is_asked_about: bool,
     /// The number of the last event.
     n: i64,
     early: usize,
@@ -162,10 +167,15 @@ struct Conn {
     said: HashMap<(Said, String, Option<Id>), Event>,
 }
 
+impl Conn {
+    /// It doesn't wait for a person, but for the other machine.
+    fn may_be_late(&self) -> bool {
+        !matches!(self.who, Who::In(..)) && !self.is_asked_about
+    }
+}
+
 enum Who {
     Greets(Box<Guest>),
-    /// The person is being asked.
-    Waits(Box<Guest>),
     /// The gate let it in, the line is asked whether it still is that one's.
     Enters(String, DeviceKind),
     In(String, DeviceKind),
@@ -193,7 +203,8 @@ struct Device {
     doing: HashSet<String>,
     /// The chats that some of them are to begin.
     begins: HashMap<String, Id>,
-    is_busy: bool,
+    /// The one from the queue that is being done.
+    busy: Option<String>,
 }
 
 struct Press {
@@ -291,6 +302,7 @@ impl Host {
             guest: guest.number(),
             since: now.steady,
             who: Who::Greets(Box::new(guest)),
+            is_asked_about: false,
             n: 0,
             early: 0,
             watches: VecDeque::new(),
@@ -307,7 +319,7 @@ impl Host {
             return;
         };
         match &mut one.who {
-            Who::Greets(guest) | Who::Waits(guest) => {
+            Who::Greets(guest) => {
                 one.early += 1;
                 if one.early > MAX_EARLY_LINES {
                     return self.end(conn, now);
@@ -346,13 +358,8 @@ impl Host {
                     let code = asking.code.clone();
                     self.greet(conn, &Greeting::Waiting { code });
                 }
-                if let Some(one) = self.conns.get_mut(&conn)
-                    && let Who::Greets(guest) = std::mem::replace(
-                        &mut one.who,
-                        Who::Enters(String::new(), DeviceKind::Phone),
-                    )
-                {
-                    one.who = Who::Waits(guest);
+                if let Some(one) = self.conns.get_mut(&conn) {
+                    one.is_asked_about = true;
                 }
                 self.out.push(Out::Asked { conn });
             }
@@ -361,6 +368,9 @@ impl Host {
                     return;
                 };
                 one.who = Who::Enters(device.clone(), kind);
+                // The person may have taken their time with the answer.
+                one.is_asked_about = false;
+                one.since = now.steady;
                 if one.is_direct {
                     self.out.push(Out::Welcome { conn, peer: device });
                 } else {
@@ -384,6 +394,10 @@ impl Host {
         }
         one.who = Who::In(device.clone(), kind);
         self.out.push(Out::Save);
+        let all = self.conns_of(&device);
+        if all.len() > MAX_OF_DEVICE {
+            self.end(all[0], now);
+        }
         self.devices.entry(device).or_default();
         let app = self.machine.app.clone();
         self.greet(conn, &Greeting::Welcome { app });
@@ -436,8 +450,7 @@ impl Host {
     }
 
     fn conns_of(&self, device: &str) -> Vec<u64> {
-        let is =
-            |one: &Conn| matches!(&one.who, Who::In(it, _) | Who::Enters(it, _) if it == device);
+        let is = |one: &Conn| matches!(&one.who, Who::In(it, _) if it == device);
         let conns = self.conns.iter().filter(|(_, one)| is(one));
         conns.map(|(id, _)| *id).collect()
     }
@@ -521,6 +534,11 @@ impl Host {
         for conn in self.conns_of(device) {
             self.put_out(conn, why, now);
         }
+        let enters = |one: &Conn| matches!(&one.who, Who::Enters(it, _) if it == device);
+        let entering = self.conns.iter().filter(|(_, one)| enters(one));
+        for conn in entering.map(|(conn, _)| *conn).collect::<Vec<_>>() {
+            self.end(conn, now);
+        }
         self.devices.remove(device);
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         files.forget(device);
@@ -550,14 +568,14 @@ impl Host {
     // Time
 
     pub fn deadline(&self) -> Option<Instant> {
-        let greets = self.conns.values().filter_map(|one| match one.who {
-            Who::In(..) | Who::Waits(_) => None,
-            _ => Some(one.since + GREETING_TIME),
-        });
+        let greets = self.conns.values().filter(|one| one.may_be_late());
+        let greets = greets.map(|one| one.since + GREETING_TIME);
+        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let streams = self.live.values().filter_map(|live| live.unwatched);
         greets
             .chain(streams.map(|since| since + STREAM_LIFETIME))
             .chain(self.gate.deadline())
+            .chain(files.deadline())
             .chain(self.list_at)
             .chain(self.chats_at)
             .min()
@@ -574,14 +592,15 @@ impl Host {
                 }
             }
         }
-        let is_late = |one: &Conn| {
-            !matches!(one.who, Who::In(..) | Who::Waits(_))
-                && now.steady >= one.since + GREETING_TIME
-        };
+        let is_late = |one: &Conn| one.may_be_late() && now.steady >= one.since + GREETING_TIME;
         let late: Vec<_> = self.conns.iter().filter(|(_, one)| is_late(one)).collect();
         for conn in late.into_iter().map(|(conn, _)| *conn).collect::<Vec<_>>() {
             self.end(conn, now);
         }
+        self.files
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drop_old(now);
         if self.chats_at.is_some_and(|at| now.steady >= at) {
             self.chats_at = None;
             self.say_chats(now);
@@ -599,9 +618,11 @@ impl Host {
         self.rest();
     }
 
-    /// Nobody is here, and nobody who left may still ask for what they missed: nothing is followed.
+    /// Nobody is here, nobody who left may still ask for what they missed, and all they asked for is done: nothing is followed.
     fn rest(&mut self) {
-        if self.state == Follow::Here && self.live.is_empty() && self.all_in().is_empty() {
+        let is_done = self.devices.values().all(|one| one.doing.is_empty());
+        if self.state == Follow::Here && self.live.is_empty() && self.all_in().is_empty() && is_done
+        {
             self.state = Follow::No;
             self.work = Work::default();
             self.list_at = None;
@@ -645,8 +666,7 @@ impl Host {
                 } else if let Some(live) = self.live.get_mut(thread)
                     && live.chat.hear(envelope.seq, &envelope.event)
                 {
-                    live.is_changed = true;
-                    self.chats_soon(now);
+                    self.is_different(thread, now);
                 }
             }
             Change::Delta(delta) => {
@@ -655,8 +675,7 @@ impl Host {
                 } else if let Some(live) = self.live.get_mut(&delta.thread_id)
                     && live.chat.grow(delta)
                 {
-                    live.is_changed = true;
-                    self.chats_soon(now);
+                    self.is_different(&delta.thread_id, now);
                 }
             }
         }
@@ -687,9 +706,8 @@ impl Host {
         }
         self.list_at.get_or_insert(now.steady + LIST_PAUSE);
         // A question, or that somebody looked: it stands in the chat too.
-        if let Some(live) = thread.and_then(|thread| self.live.get_mut(thread)) {
-            live.is_changed = true;
-            self.chats_soon(now);
+        if let Some(thread) = thread {
+            self.is_different(thread, now);
         }
         if let EngineEvent::ThreadDeleted { thread_id } = &envelope.event {
             self.live.remove(thread_id);
@@ -707,8 +725,14 @@ impl Host {
         }
     }
 
-    fn chats_soon(&mut self, now: Now) {
-        self.chats_at.get_or_insert(now.steady + CHAT_PAUSE);
+    /// Those who look at the chat hear it in a moment. Without anybody it is only noted.
+    fn is_different(&mut self, thread: &ThreadId, now: Now) {
+        if let Some(live) = self.live.get_mut(thread) {
+            live.is_changed = true;
+            if live.unwatched.is_none() {
+                self.chats_at.get_or_insert(now.steady + CHAT_PAUSE);
+            }
+        }
     }
 
     /// What it changed in the engine has to be told first ([`Host::changed`]).
@@ -722,10 +746,12 @@ impl Host {
                 problem,
             } => {
                 if let Some(one) = self.devices.get_mut(&device) {
-                    one.is_busy = false;
+                    // Another than that is Stop, which waits for nothing.
+                    one.busy.take_if(|busy| *busy == id);
                 }
-                self.finish(&device, &id, problem);
+                self.finish(&device, &id, problem, now);
                 self.next_press(&device, now);
+                self.rest();
             }
             Done::Look { conn, event } => {
                 if let Some(one) = self.conns.get_mut(&conn) {
@@ -745,8 +771,13 @@ impl Host {
             Done::Offers(kind, models, commands) => {
                 if let Some(agent) = self.agents.get_mut(kind.as_str()) {
                     agent.is_coming = false;
-                    agent.models = models;
-                    agent.commands = commands;
+                    // One that couldn't say it now said it before.
+                    if !models.is_empty() {
+                        agent.models = models;
+                    }
+                    if !commands.is_empty() {
+                        agent.commands = commands;
+                    }
                 }
                 self.say_agents();
             }
@@ -786,7 +817,7 @@ impl Host {
                 .get_mut(&conn)
                 .map(|one| std::mem::take(&mut one.watches));
             for watch in watched.into_iter().flatten() {
-                self.watch(conn, watch);
+                self.watch(conn, watch, now);
             }
         }
         self.next_presses(now);
@@ -845,13 +876,12 @@ impl Host {
         self.list_at.get_or_insert(now.steady + LIST_PAUSE);
         if let Some(live) = self.live.get_mut(&id) {
             live.chat = chat;
-            live.is_changed = true;
-            self.chats_soon(now);
+            self.is_different(&id, now);
         } else if coming.is_for.is_empty() {
             // Only its questions were wanted.
             return;
         } else {
-            let wire = self.wire(&chat, now);
+            let wire = wire(&self.work, &mut chat, now);
             let live = Live {
                 chat,
                 stream: Stream::new(wire),
@@ -865,14 +895,6 @@ impl Host {
         }
     }
 
-    fn wire(&self, chat: &LiveChat, now: Now) -> aere_wire::Chat {
-        let thread = &chat.thread;
-        let project = self.work.project_of(thread);
-        let asks = self.work.asks.of(&thread.id);
-        let now_ms = now.unix.saturating_mul(1_000);
-        chat.wire(project, asks, self.work.is_unseen(&thread.id), now_ms)
-    }
-
     // Chats
 
     fn is_watched(&self, thread: &ThreadId) -> bool {
@@ -880,20 +902,25 @@ impl Host {
         watches.any(|watch| watch.thread == *thread)
     }
 
-    fn watch(&mut self, conn: u64, watch: Watch) {
+    fn watch(&mut self, conn: u64, watch: Watch, now: Now) {
         let (chat, thread) = (watch.chat, watch.thread.clone());
         self.unwatch(conn, chat);
         let is_there = self.work.threads.contains_key(&thread);
         if self.state == Follow::Here && !is_there && !self.is_to_begin(conn, chat) {
             return self.say(conn, Event::Gone { chat });
         }
+        // While nobody looked, and what the others hear in a moment.
+        self.say_chat(&thread, now);
+        let watches = self.conns.get(&conn).map(|one| &one.watches);
+        let oldest = watches.filter(|all| all.len() >= MAX_WATCHED);
+        if let Some(oldest) = oldest.and_then(|all| all.front()).map(|watch| watch.chat) {
+            self.unwatch(conn, oldest);
+            self.mark_unwatched(now);
+        }
         let Some(one) = self.conns.get_mut(&conn) else {
             return;
         };
         one.watches.push_back(watch);
-        if one.watches.len() > MAX_WATCHED {
-            one.watches.pop_front();
-        }
         if self.state != Follow::Here || !is_there {
             return;
         }
@@ -920,7 +947,7 @@ impl Host {
     }
 
     /// It is there now, or it never will be.
-    fn has_begun(&mut self, device: &str, chat: Id) {
+    fn has_begun(&mut self, device: &str, chat: Id, now: Now) {
         for conn in self.conns_of(device) {
             let watches = self.conns.get_mut(&conn).map(|one| &mut one.watches);
             let watch = watches.and_then(|all| {
@@ -928,7 +955,7 @@ impl Host {
                 all.remove(at)
             });
             if let Some(watch) = watch {
-                self.watch(conn, watch);
+                self.watch(conn, watch, now);
             }
         }
     }
@@ -973,7 +1000,11 @@ impl Host {
         let count = one.watches.len();
         one.watches.retain(|watch| watch.chat != chat);
         one.said.retain(|(_, _, of), _| *of != Some(chat));
-        count != one.watches.len()
+        let is_gone = count != one.watches.len();
+        if let Some(coming) = self.coming.get_mut(&ThreadId(engine_id(chat))) {
+            coming.is_for.retain(|it| *it != conn);
+        }
+        is_gone
     }
 
     fn mark_unwatched(&mut self, now: Now) {
@@ -991,34 +1022,34 @@ impl Host {
         self.rest();
     }
 
-    /// Everything that changed in the chats that somebody has, or had a moment ago.
     fn say_chats(&mut self, now: Now) {
-        let changed: Vec<_> = self
-            .live
-            .iter()
-            .filter(|(_, live)| live.is_changed)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in changed {
-            let Some(wire) = self.live.get(&id).map(|live| self.wire(&live.chat, now)) else {
+        let changed = |live: &Live| live.is_changed && live.unwatched.is_none();
+        let chats = self.live.iter().filter(|(_, live)| changed(live));
+        for thread in chats.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            self.say_chat(&thread, now);
+        }
+    }
+
+    /// What changed in it, to all who look at it.
+    fn say_chat(&mut self, thread: &ThreadId, now: Now) {
+        let Some(live) = self.live.get_mut(thread) else {
+            return;
+        };
+        live.is_changed = false;
+        // Also when nothing did: how long the turn runs already is for whoever opens it now.
+        let change = live
+            .stream
+            .update_fitted(wire(&self.work, &mut live.chat, now));
+        for (conn, _) in self.all_in() {
+            let mut watches = self.conns[&conn].watches.iter();
+            if !watches.any(|it| it.thread == *thread) {
                 continue;
-            };
-            let Some(live) = self.live.get_mut(&id) else {
-                continue;
-            };
-            live.is_changed = false;
-            let change = live.stream.update(wire);
-            for (conn, _) in self.all_in() {
-                let is_shown = self.conns[&conn].watches.iter().any(|it| it.thread == id);
-                if !is_shown {
-                    continue;
-                }
-                if let Some(change) = &change {
-                    let change = Box::new(change.clone());
-                    self.say(conn, Event::Changed { change });
-                }
-                self.say_around(conn, &id);
             }
+            if let Some(change) = &change {
+                let change = Box::new(change.clone());
+                self.say(conn, Event::Changed { change });
+            }
+            self.say_around(conn, thread);
         }
     }
 
@@ -1036,7 +1067,8 @@ impl Host {
         let Some(agent) = self.agents.get(kind.as_str()) else {
             return;
         };
-        let options = agent.wire_options(kind, Some((thread, chat)));
+        let usual = self.engine.usual_mode(kind);
+        let options = agent.wire_options(kind, Some((thread, chat)), usual);
         let commands = agent.wire_commands(kind, Some((thread, chat)));
         let usage = live.chat.full().map(|full| Usage {
             agent: kind.to_string(),
@@ -1125,6 +1157,12 @@ impl Host {
             return;
         }
         self.looked_for_agents = Some(now.steady);
+        // The person may have turned one on or off.
+        let mut known = std::mem::take(&mut self.agents);
+        for kind in self.engine.agents() {
+            let agent = known.remove(kind.as_str()).unwrap_or_default();
+            self.agents.insert(kind.to_string(), agent);
+        }
         self.looking_for = self.agents.len();
         for kind in self.agents.keys() {
             let (kind, engine) = (HarnessId(kind.clone()), self.engine.clone());
@@ -1206,7 +1244,7 @@ impl Host {
         for (name, agent) in self.agents.iter().filter(|(_, agent)| agent.is_installed) {
             let kind = HarnessId(name.clone());
             let of = |said| (said, name.clone(), None);
-            let options = agent.wire_options(&kind, None);
+            let options = agent.wire_options(&kind, None, self.engine.usual_mode(&kind));
             all.push((of(Said::Options), Event::Options { options }));
             let commands = agent.wire_commands(&kind, None);
             all.push((of(Said::Commands), Event::Commands { commands }));
@@ -1255,7 +1293,7 @@ impl Host {
                     have,
                     most,
                 };
-                self.watch(conn, watch);
+                self.watch(conn, watch, now);
             }
             Asked::Unwatch { chat } => {
                 self.unwatch(conn, chat);
@@ -1265,10 +1303,7 @@ impl Host {
                 let thread = ThreadId(engine_id(chat));
                 if self.work.saw(&thread) {
                     self.list_at.get_or_insert(now.steady);
-                    if let Some(live) = self.live.get_mut(&thread) {
-                        live.is_changed = true;
-                        self.chats_soon(now);
-                    }
+                    self.is_different(&thread, now);
                 }
             }
             Asked::Folders { id, path } => {
@@ -1280,7 +1315,7 @@ impl Host {
                         ..Default::default()
                     },
                 };
-                let look = jobs::look(path, home, recent);
+                let look = jobs::look(path, home, recent, is_phone);
                 let job = look.map(|folders| Event::Folders { id, folders });
                 self.look(conn, busy, job.boxed());
             }
@@ -1299,6 +1334,14 @@ impl Host {
             Asked::Usage {} => {
                 self.ask_limits(now);
                 self.say_agents();
+            }
+            Asked::Media { id, chat, .. } if !self.watches(conn, chat) => {
+                let media = Media::new(MediaState::Offline);
+                self.say(conn, Event::Media { id, media });
+            }
+            Asked::Artifact { id, chat, .. } if !self.watches(conn, chat) => {
+                let artifact = Artifact::new(ArtifactState::Later);
+                self.say(conn, Event::Artifact { id, artifact });
             }
             // Not here yet, and [`Projects`] says so.
             Asked::ProjectSettings { id, .. } => {
@@ -1324,24 +1367,34 @@ impl Host {
             Asked::Port {
                 stream,
                 message: PortMessage::Open { .. },
-            } => self.shut(conn, stream),
-            Asked::Mutual { .. } => {
+            } if !is_phone => self.shut(conn, stream),
+            Asked::Mutual { .. } if self.conns[&conn].is_direct => {
                 let guest = self.conns[&conn].guest;
                 self.gate.is_mutual(guest, now);
                 self.out.push(Out::Save);
             }
-            Asked::ForgetMe {} => {
+            // One that came directly before may be here over SSH this time.
+            Asked::ForgetMe {} if self.conns[&conn].is_direct || self.came_directly(device) => {
                 let guest = self.conns[&conn].guest;
                 self.gate.forget_me(guest, device);
                 self.out.push(Out::Save);
                 self.forget(device, Ending::Removed, now);
             }
-            Asked::AskAgain {} => {
+            Asked::AskAgain {} if self.conns[&conn].is_direct => {
                 self.gate.ask_again(device);
                 self.end(conn, now);
             }
             _ => {}
         }
+    }
+
+    fn watches(&self, conn: u64, chat: Id) -> bool {
+        self.conns[&conn].watches.iter().any(|it| it.chat == chat)
+    }
+
+    fn came_directly(&self, device: &str) -> bool {
+        let mut devices = self.gate.devices().iter();
+        devices.any(|one| one.id == device && one.is_direct)
     }
 
     fn refuse_size(&mut self, conn: u64, asked: &Asked) {
@@ -1405,13 +1458,15 @@ impl Host {
         if let Asked::NewChat { chat, .. } = press.asked {
             one.begins.insert(press.id.clone(), chat);
         }
-        // Stop waits for nothing.
-        if let Asked::Stop { chat, .. } = press.asked {
+        // Stop waits for nothing, but for a chat that is still being made.
+        if let Asked::Stop { chat, .. } = press.asked
+            && !one.begins.values().any(|begun| *begun == chat)
+        {
             let thread = ThreadId(engine_id(chat));
-            let Some(thread) = self.work.threads.get(&thread) else {
-                return self.finish(device, &press.id, None);
-            };
-            let stop = jobs::stop(self.engine.clone(), thread.id.clone());
+            if self.state == Follow::Here && !self.work.threads.contains_key(&thread) {
+                return self.finish(device, &press.id, None, now);
+            }
+            let stop = jobs::stop(self.engine.clone(), thread);
             tracing::debug!("a device stops a turn");
             return self.start_press(device, press.id, stop.boxed());
         }
@@ -1423,12 +1478,13 @@ impl Host {
         for device in self.devices.keys().cloned().collect::<Vec<_>>() {
             self.next_press(&device, now);
         }
+        self.rest();
     }
 
     fn next_press(&mut self, device: &str, now: Now) {
         while let Some(one) = self.devices.get_mut(device) {
             // Before the chats are known, nothing about them can be answered.
-            if one.is_busy || self.state != Follow::Here {
+            if one.busy.is_some() || self.state != Follow::Here {
                 return;
             }
             // Nor can a chat begin before the agents are.
@@ -1454,10 +1510,10 @@ impl Host {
                 Begun::no(NOT_ALLOWED)
             };
             match begun {
-                Begun::Done(problem) => self.finish(device, &press.id, problem),
+                Begun::Done(problem) => self.finish(device, &press.id, problem, now),
                 Begun::Job(job) => {
                     if let Some(one) = self.devices.get_mut(device) {
-                        one.is_busy = true;
+                        one.busy = Some(press.id.clone());
                     }
                     self.start_press(device, press.id, job);
                 }
@@ -1485,7 +1541,7 @@ impl Host {
         self.out.push(Out::Start(job.boxed()));
     }
 
-    fn finish(&mut self, device: &str, id: &str, problem: Problem) {
+    fn finish(&mut self, device: &str, id: &str, problem: Problem, now: Now) {
         let Some(one) = self.devices.get_mut(device) else {
             return;
         };
@@ -1497,7 +1553,7 @@ impl Host {
             self.say(conn, Event::Done { id, problem });
         }
         if let Some(chat) = begun {
-            self.has_begun(device, chat);
+            self.has_begun(device, chat, now);
         }
     }
 
@@ -1552,11 +1608,11 @@ impl Host {
                 ..
             } => {
                 let setup = setup.unwrap_or_default();
-                // Another agent for a chat that is there: [`Projects::switches_agents`] isn't said.
-                if setup.goes_on_from.is_some() {
+                let project = project.filter(|project| *project != Id::NO_PROJECT);
+                // Another agent for a chat that is there: [`Projects::switches_agents`] isn't said. A project's thread is never that.
+                if setup.goes_on_from.is_some() && project.is_none() {
                     return Begun::no(CANT);
                 }
-                let project = project.filter(|project| *project != Id::NO_PROJECT);
                 let place = match (project, folder.filter(|folder| !folder.trim().is_empty())) {
                     (Some(project), _) => match self.work.project(&engine_id(project)) {
                         Some(project) => Place::Project(project.id.clone()),
@@ -1581,6 +1637,7 @@ impl Host {
                 };
                 Begun::job(jobs::start(engine, start))
             }
+            Asked::Stop { chat, .. } => Begun::job(jobs::stop(engine, ThreadId(engine_id(chat)))),
             Asked::Answer {
                 chat,
                 request,
@@ -1628,7 +1685,7 @@ impl Host {
                     return Begun::no(GONE);
                 };
                 let offered = match self.agents.get(thread.harness.as_str()) {
-                    Some(agent) => agent.options(Some(thread)),
+                    Some(agent) => agent.options(Some(thread), engine.usual_mode(&thread.harness)),
                     None => Vec::new(),
                 };
                 let offers = |one: &&aere_wire::PickOption| one.id == option;
@@ -1652,7 +1709,8 @@ impl Host {
             }
             Asked::Edit { chat, edit, .. } => {
                 let Some(thread) = thread(chat) else {
-                    return Begun::no(GONE);
+                    let is_done = matches!(edit, ChatEdit::Close {} | ChatEdit::Delete {});
+                    return Begun::Done((!is_done).then(|| GONE.into()));
                 };
                 let is_plain = self.work.is_plain(thread);
                 let thread_id = thread.id.clone();
@@ -1741,10 +1799,7 @@ impl Host {
             }
             // Another question is shown now.
             Ok(None) => {
-                if let Some(live) = self.live.get_mut(thread) {
-                    live.is_changed = true;
-                    self.chats_soon(now);
-                }
+                self.is_different(thread, now);
                 self.list_at.get_or_insert(now.steady + LIST_PAUSE);
                 Begun::Done(None)
             }
@@ -1835,4 +1890,11 @@ impl Host {
             | ProjectChange::Model { .. } => Begun::no(CANT),
         }
     }
+}
+
+fn wire(work: &Work, chat: &mut LiveChat, now: Now) -> aere_wire::Chat {
+    let project = work.project_of(&chat.thread);
+    let asks = work.asks.of(&chat.thread.id);
+    let is_unseen = work.is_unseen(&chat.thread.id);
+    chat.wire(project, asks, is_unseen, now.unix.saturating_mul(1_000))
 }

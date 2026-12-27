@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use aere_secure::Now;
 use aere_wire::{FilePart, FileState, Id, MAX_SENT_FILE_BYTES};
@@ -30,7 +31,28 @@ struct Kept {
     total: i64,
     have: i64,
     path: PathBuf,
+    /// A part is on its way to the disk.
+    is_busy: bool,
     since: Now,
+}
+
+/// Where a part goes.
+struct Place {
+    key: (String, Id),
+    path: PathBuf,
+}
+
+/// Puts a part where it belongs, and says how much of the file is here. Writes to the disk. The part was looked at
+/// ([`aere_wire::Request::is_within_limits`]).
+pub(crate) fn take(files: &Mutex<Files>, device: &str, part: &FilePart, now: Now) -> FileState {
+    let files = || files.lock().unwrap_or_else(PoisonError::into_inner);
+    let place = match files().place(device, part, now) {
+        Ok(place) => place,
+        Err(state) => return state,
+    };
+    // Nobody waits for a slow disk meanwhile.
+    let wrote = write(&place.path, part);
+    files().wrote(&place, part, wrote.is_ok())
 }
 
 impl Files {
@@ -44,45 +66,53 @@ impl Files {
         }
     }
 
-    /// The part was looked at ([`aere_wire::Request::is_within_limits`]).
-    pub fn take(&mut self, device: &str, part: &FilePart, now: Now) -> FileState {
-        self.drop_old(now);
-        let state = |have: i64, problem: Option<&str>| FileState {
-            have,
-            problem: problem.map(str::to_owned),
-        };
+    /// `Err`: what the device hears at once.
+    fn place(&mut self, device: &str, part: &FilePart, now: Now) -> Result<Place, FileState> {
         if part.total > MAX_SENT_FILE_BYTES as i64 {
-            return state(0, Some("It\u{2019}s too big to send."));
+            return Err(state(0, Some("It\u{2019}s too big to send.")));
         }
         let key = (device.to_owned(), part.file);
-        if part.from == 0 && self.kept.get(&key).is_none_or(|kept| kept.have == 0) {
+        if part.from == 0 && !self.kept.contains_key(&key) {
             let of_device = || self.kept.iter().filter(|((of, _), _)| of == device);
             let bytes: i64 = of_device().map(|(_, kept)| kept.total).sum();
             if of_device().count() >= MAX_FILES || bytes + part.total > MAX_BYTES {
-                return state(0, Some(CANT_KEEP));
+                return Err(state(0, Some(CANT_KEEP)));
             }
             let kept = Kept {
                 name: name(&part.name),
                 total: part.total,
                 have: 0,
                 path: self.folder.join(Id::new().to_string()),
+                is_busy: false,
                 since: now,
             };
-            self.remove(&key);
             self.kept.insert(key.clone(), kept);
         }
         let Some(kept) = self.kept.get_mut(&key) else {
             // It starts again from the beginning.
-            return state(0, None);
+            return Err(state(0, None));
         };
         // Sent twice, or after a part that got lost: it hears how far this machine is.
-        if part.from != kept.have || part.total != kept.total {
-            return state(kept.have, None);
+        if kept.is_busy || part.from != kept.have || part.total != kept.total {
+            return Err(state(kept.have, None));
         }
-        if write(&kept.path, part).is_err() {
-            self.remove(&key);
+        kept.is_busy = true;
+        let path = kept.path.clone();
+        Ok(Place { key, path })
+    }
+
+    fn wrote(&mut self, place: &Place, part: &FilePart, is_there: bool) -> FileState {
+        let kept = self.kept.get_mut(&place.key);
+        let Some(kept) = kept.filter(|kept| kept.path == place.path) else {
+            // Its device was removed meanwhile.
+            std::fs::remove_file(&place.path).ok();
+            return state(0, None);
+        };
+        if !is_there {
+            self.remove(&place.key);
             return state(0, Some(CANT_KEEP));
         }
+        kept.is_busy = false;
         kept.have += part.data.0.len() as i64;
         state(kept.have, None)
     }
@@ -112,8 +142,15 @@ impl Files {
         self.retain(|of, _| of != device);
     }
 
-    fn drop_old(&mut self, now: Now) {
-        self.retain(|_, kept| now.steady.saturating_duration_since(kept.since.steady) < LIFETIME);
+    /// When the oldest has been here long enough.
+    pub fn deadline(&self) -> Option<Instant> {
+        let ends = self.kept.values().map(|kept| kept.since.steady + LIFETIME);
+        ends.min()
+    }
+
+    /// Those that no message came for.
+    pub fn drop_old(&mut self, now: Now) {
+        self.retain(|_, kept| now.steady < kept.since.steady + LIFETIME);
     }
 
     fn retain(&mut self, keeps: impl Fn(&str, &Kept) -> bool) {
@@ -134,6 +171,11 @@ impl Files {
             std::fs::remove_file(kept.path).ok();
         }
     }
+}
+
+fn state(have: i64, problem: Option<&str>) -> FileState {
+    let problem = problem.map(str::to_owned);
+    FileState { have, problem }
 }
 
 fn write(path: &Path, part: &FilePart) -> std::io::Result<()> {
@@ -179,8 +221,6 @@ fn mime(name: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     fn now() -> Now {
@@ -203,23 +243,38 @@ mod tests {
     #[test]
     fn a_file_comes_in_parts_and_goes_with_a_message() {
         let folder = tempfile::tempdir().expect("a folder");
-        let mut files = Files::new(folder.path().join("received"));
+        let files = Mutex::new(Files::new(folder.path().join("received")));
+        let files = &files;
         let (id, now) = (Id::new(), now());
-        assert_eq!(files.take("me", &part(id, 0, 5, b"abc"), now).have, 3);
-        assert_eq!(files.attachments("me", &[id]), None, "not all of it");
+        assert_eq!(take(files, "me", &part(id, 0, 5, b"abc"), now).have, 3);
         assert_eq!(
-            files.take("me", &part(id, 0, 5, b"abc"), now).have,
+            files.lock().expect("the files").attachments("me", &[id]),
+            None,
+            "not all of it"
+        );
+        assert_eq!(
+            take(files, "me", &part(id, 0, 5, b"abc"), now).have,
             3,
             "sent twice"
         );
         assert_eq!(
-            files.take("me", &part(id, 4, 5, b"e"), now).have,
+            take(files, "me", &part(id, 4, 5, b"e"), now).have,
             3,
             "a gap"
         );
-        assert_eq!(files.take("me", &part(id, 3, 5, b"de"), now).have, 5);
-        assert_eq!(files.attachments("somebody else", &[id]), None);
-        let there = files.attachments("me", &[id]).expect("all of it");
+        assert_eq!(take(files, "me", &part(id, 3, 5, b"de"), now).have, 5);
+        assert_eq!(
+            files
+                .lock()
+                .expect("the files")
+                .attachments("somebody else", &[id]),
+            None
+        );
+        let there = files
+            .lock()
+            .expect("the files")
+            .attachments("me", &[id])
+            .expect("all of it");
         assert_eq!(
             (there[0].name.as_str(), there[0].mime.as_str()),
             ("-..-.a-b.PNG", "image/png")
@@ -227,9 +282,12 @@ mod tests {
         let path = PathBuf::from(there[0].path.clone().expect("where it lies"));
         assert!(path.starts_with(folder.path().join("received")));
         assert_eq!(std::fs::read(&path).expect("its bytes"), b"abcde");
-        files.are_done("me", &[id]);
+        files.lock().expect("the files").are_done("me", &[id]);
         assert_eq!(
-            (files.attachments("me", &[id]), path.exists()),
+            (
+                files.lock().expect("the files").attachments("me", &[id]),
+                path.exists()
+            ),
             (None, false)
         );
     }
@@ -237,24 +295,26 @@ mod tests {
     #[test]
     fn a_device_keeps_only_so_much_here_and_only_for_a_day() {
         let folder = tempfile::tempdir().expect("a folder");
-        let mut files = Files::new(folder.path().join("received"));
+        let files = Mutex::new(Files::new(folder.path().join("received")));
+        let files = &files;
         let start = now();
         for _ in 0..MAX_FILES {
             assert_eq!(
-                files
-                    .take("me", &part(Id::new(), 0, 2, b"a"), start)
-                    .problem,
+                take(files, "me", &part(Id::new(), 0, 2, b"a"), start).problem,
                 None
             );
         }
         let one_more = part(Id::new(), 0, 2, b"a");
-        assert!(files.take("me", &one_more, start).problem.is_some());
-        assert_eq!(files.take("another", &one_more, start).problem, None);
+        assert!(take(files, "me", &one_more, start).problem.is_some());
+        assert_eq!(take(files, "another", &one_more, start).problem, None);
         let later = Now {
             steady: start.steady + LIFETIME,
             unix: 1,
         };
-        assert_eq!(files.take("me", &one_more, later).problem, None);
+        let start_of = |files: &Mutex<Files>| files.lock().expect("the files").deadline();
+        assert_eq!(start_of(files), Some(later.steady));
+        files.lock().expect("the files").drop_old(later);
+        assert_eq!(take(files, "me", &one_more, later).problem, None);
         let on_disk = std::fs::read_dir(folder.path().join("received")).expect("the folder");
         assert_eq!(on_disk.count(), 1);
 
@@ -264,13 +324,13 @@ mod tests {
                 file: Id::new(),
                 ..big.clone()
             };
-            assert_eq!(files.take("me", &one, later).problem, None);
+            assert_eq!(take(files, "me", &one, later).problem, None);
         }
         assert!(
-            files.take("me", &big, later).problem.is_some(),
+            take(files, "me", &big, later).problem.is_some(),
             "too much together"
         );
-        files.forget("me");
-        assert_eq!(files.take("me", &big, later).problem, None);
+        files.lock().expect("the files").forget("me");
+        assert_eq!(take(files, "me", &big, later).problem, None);
     }
 }

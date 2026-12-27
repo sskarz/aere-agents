@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use aere_wire::{Chat, ChatState, Entry, Held, Id, MAX_ENTRIES};
+use aere_wire::{Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES};
 use loft_protocol::{
     Delta, Event, Item, ItemBody, ItemStatus, NoticeLevel, QueuedMessage, RuntimeRequest, Snapshot,
     Thread, ThreadStatus, Turn, TurnStatus,
@@ -13,8 +13,9 @@ use crate::asks::Waiting;
 use crate::steps;
 use crate::text::{agent_name, one_line};
 
-/// More than a device is ever sent.
+/// More than a device is ever sent. Then the oldest go, many at once: each time that is work.
 const MAX_ITEMS: usize = 1_000;
+const KEPT_ITEMS: usize = 800;
 /// 2001-01-01 in milliseconds since 1970: what a turn's number counts from.
 const REFERENCE_MS: i64 = 978_307_200_000;
 
@@ -27,6 +28,18 @@ pub(crate) struct LiveChat {
     items: BTreeMap<u64, Item>,
     queue: Vec<QueuedMessage>,
     is_cut: bool,
+    /// The newest entries as they were sent last.
+    lines: Vec<Line>,
+    /// The first item that changed since then.
+    changed_from: Option<u64>,
+}
+
+/// One entry, made of the items from `first` to `last`.
+struct Line {
+    first: u64,
+    last: u64,
+    entry: Entry,
+    bytes: usize,
 }
 
 impl LiveChat {
@@ -52,6 +65,8 @@ impl LiveChat {
             items: items.into_iter().map(|item| (item.ordinal, item)).collect(),
             queue,
             is_cut: older,
+            lines: Vec::new(),
+            changed_from: Some(0),
         };
         chat.trim();
         Some((chat, requests))
@@ -77,6 +92,7 @@ impl LiveChat {
             }
             Event::ItemUpserted { item } => {
                 self.items.insert(item.ordinal, item.clone());
+                self.has_changed(item.ordinal);
                 self.trim();
             }
             Event::QueueUpdated { queue, .. } => self.queue.clone_from(queue),
@@ -103,14 +119,32 @@ impl LiveChat {
         let Some(new) = known.and_then(|known| delta.text.get(known..)) else {
             return false;
         };
+        if new.is_empty() {
+            return false;
+        }
         text.push_str(new);
-        !new.is_empty()
+        let ordinal = item.ordinal;
+        self.has_changed(ordinal);
+        true
+    }
+
+    fn has_changed(&mut self, ordinal: u64) {
+        let from = self.changed_from.get_or_insert(ordinal);
+        *from = ordinal.min(*from);
     }
 
     fn trim(&mut self) {
-        while self.items.len() > MAX_ITEMS {
+        if self.items.len() <= MAX_ITEMS {
+            return;
+        }
+        while self.items.len() > KEPT_ITEMS {
             self.items.pop_first();
-            self.is_cut = true;
+        }
+        self.is_cut = true;
+        let first = self.items.first_key_value().map(|(ordinal, _)| *ordinal);
+        if self.lines.first().map(|line| line.first) < first {
+            self.lines.clear();
+            self.changed_from = Some(0);
         }
     }
 
@@ -127,16 +161,24 @@ impl LiveChat {
         Some((context.tokens as f64 / window as f64).clamp(0.0, 1.0))
     }
 
-    pub fn wire(&self, project: Id, asks: &[Waiting], is_unseen: bool, now_ms: i64) -> Chat {
-        let (entries, is_cut) = self.entries();
+    pub fn wire(&mut self, project: Id, asks: &[Waiting], is_unseen: bool, now_ms: i64) -> Chat {
+        self.refresh();
+        let mut bytes = 0;
+        let fit = self.lines.iter().rev().take_while(|line| {
+            let is_first = bytes == 0;
+            bytes += line.bytes;
+            is_first || bytes <= MAX_CHAT_BYTES
+        });
+        let older = self.lines.len() - fit.count();
+        let entries = self.lines[older..].iter().map(|line| line.entry.clone());
         Chat {
             id: wire_id(self.thread.id.as_str()),
             project,
             stream: String::new(),
             revision: 0,
             state: self.state(asks, is_unseen, now_ms),
-            is_cut: self.is_cut || is_cut,
-            entries,
+            is_cut: self.is_cut || older > 0,
+            entries: entries.collect(),
             hidden: None,
             sizes: None,
         }
@@ -218,31 +260,55 @@ impl LiveChat {
             .find_map(steps::to_do)
     }
 
-    /// The newest ones, and whether there are more.
-    fn entries(&self) -> (Vec<Entry>, bool) {
-        // Each is one item, or steps one after the other. What an agent's own helpers do isn't shown.
+    /// Only what changed is made again: this happens for every few words of an answer.
+    fn refresh(&mut self) {
+        let Some(from) = self.changed_from.take() else {
+            return;
+        };
+        let same = self.lines.partition_point(|line| line.last < from);
+        // A row of steps before it may go on with this one.
+        let mut next = self.items.range(from..).map(|(_, item)| item);
+        let is_step = next.find(|item| is_seen(item)).is_some_and(steps::is_step);
+        self.lines
+            .truncate(same.saturating_sub(usize::from(is_step)));
+        let from = self.lines.last().map_or(0, |line| line.last + 1);
+        // Each is one item, or steps one after the other.
         let mut lines: Vec<Vec<&Item>> = Vec::new();
-        for item in self.items.values().filter(|item| item.parent_id.is_none()) {
-            let is_step = steps::is_step(item);
-            if !is_step && !is_shown(item) {
+        for (_, item) in self.items.range(from..) {
+            if !is_seen(item) {
                 continue;
             }
+            let is_step = steps::is_step(item);
             match lines.last_mut() {
                 Some(line) if is_step && steps::is_step(line[0]) => line.push(item),
                 _ => lines.push(vec![item]),
             }
         }
-        let older = lines.len().saturating_sub(MAX_ENTRIES);
-        let entry = |line: &Vec<&Item>| match steps::is_step(line[0]) {
-            true => steps::activity(place(line[0]), line),
-            false => entry(line[0]),
-        };
-        (lines[older..].iter().map(entry).collect(), older > 0)
+        let new = lines.len().saturating_sub(MAX_ENTRIES);
+        self.lines.extend(lines[new..].iter().map(|line| {
+            let entry = match steps::is_step(line[0]) {
+                true => steps::activity(place(line[0]), line),
+                false => entry(line[0]),
+            }
+            .fitted();
+            Line {
+                first: line[0].ordinal,
+                last: line[line.len() - 1].ordinal,
+                bytes: entry.rough_bytes(),
+                entry,
+            }
+        }));
+        let older = self.lines.len().saturating_sub(MAX_ENTRIES);
+        self.lines.drain(..older);
+        self.is_cut |= new + older > 0;
     }
 }
 
-/// An answer that ended with nothing in it isn't.
-fn is_shown(item: &Item) -> bool {
+/// Not what an agent's own helpers do, nor an answer that ended with nothing in it.
+fn is_seen(item: &Item) -> bool {
+    if item.parent_id.is_some() {
+        return false;
+    }
     match &item.body {
         ItemBody::AssistantMessage { text } => {
             !text.is_empty() || item.status == ItemStatus::InProgress
@@ -307,4 +373,106 @@ pub(crate) fn wire_id(id: &str) -> Id {
 /// As the engine writes them, with small letters.
 pub(crate) fn engine_id(id: Id) -> String {
     Uuid::from(id).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use loft_protocol::{ThreadId, ToolKind, Topic};
+    use serde_json::json;
+
+    use super::*;
+    use crate::Engine as _;
+    use crate::tests::fake::{CHAT, Fake, item};
+
+    fn step(ordinal: u64, status: ItemStatus) -> Item {
+        let body = ItemBody::ToolCall {
+            tool: "Bash".into(),
+            tool_kind: ToolKind::Command,
+            title: format!("Step {ordinal}"),
+            input: json!({ "command": "ls" }),
+            output: None,
+            is_error: false,
+            images: Vec::new(),
+        };
+        item(&format!("i{ordinal}"), ordinal, status, body)
+    }
+
+    fn said(ordinal: u64, status: ItemStatus, text: &str) -> Item {
+        let text = text.into();
+        let body = ItemBody::AssistantMessage { text };
+        item(&format!("i{ordinal}"), ordinal, status, body)
+    }
+
+    async fn from_the_start(engine: &Fake) -> LiveChat {
+        let topic = Topic::Thread(ThreadId(CHAT.into()));
+        let snapshot = engine.look(topic).await.expect("the chat");
+        LiveChat::new(snapshot).expect("a chat").0
+    }
+
+    /// What is made again after each change is as if all of it had been.
+    #[tokio::test]
+    async fn a_chat_that_changed_is_as_one_from_the_start() {
+        use ItemStatus::{Completed, InProgress};
+        let folder = tempfile::tempdir().expect("a folder");
+        let engine = Fake::new(folder.path());
+        let mut live = from_the_start(&engine).await;
+        let helper = |ordinal| Item {
+            parent_id: Some(loft_protocol::ItemId("i3".into())),
+            ..step(ordinal, Completed)
+        };
+        let changes = [
+            said(1, InProgress, ""),
+            said(1, InProgress, "One"),
+            said(1, Completed, "One and"),
+            step(2, InProgress),
+            step(3, InProgress),
+            step(2, Completed),
+            helper(4),
+            step(5, InProgress),
+            helper(6),
+            // It ended the row of steps, then there was nothing in it.
+            said(7, InProgress, ""),
+            step(8, InProgress),
+            said(7, Completed, ""),
+            step(3, Completed),
+            said(9, Completed, "Two"),
+            said(1, Completed, "Another one"),
+            step(8, Completed),
+            step(10, Completed),
+        ];
+        let mut seq = 0;
+        for (n, item) in changes.into_iter().enumerate() {
+            let event = Event::ItemUpserted { item };
+            engine.happen(event.clone());
+            seq += 1;
+            live.hear(seq, &event);
+            // Some changes come together.
+            if n % 3 == 1 {
+                continue;
+            }
+            let project = Id::NO_PROJECT;
+            let mut whole = from_the_start(&engine).await;
+            let (live, whole) = (
+                live.wire(project, &[], false, 1),
+                whole.wire(project, &[], false, 1),
+            );
+            assert_eq!(live, whole, "after change {n}");
+        }
+    }
+
+    #[tokio::test]
+    async fn of_a_long_chat_the_newest_is_kept() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let engine = Fake::new(folder.path());
+        let mut live = from_the_start(&engine).await;
+        for ordinal in 1..=2 * MAX_ITEMS as u64 {
+            let item = said(ordinal, ItemStatus::Completed, "Words");
+            assert!(live.hear(ordinal, &Event::ItemUpserted { item }));
+            assert!(live.items.len() <= MAX_ITEMS);
+        }
+        let chat = live.wire(Id::NO_PROJECT, &[], false, 1);
+        assert!(chat.is_cut && chat.entries.len() <= MAX_ENTRIES);
+        let last = chat.entries.last().map(|one| one.id);
+        assert_eq!(last, Some(2 * MAX_ITEMS as i64));
+    }
 }

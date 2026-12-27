@@ -1,6 +1,6 @@
 mod chats;
 mod devices;
-mod fake;
+pub mod fake;
 mod over_tcp;
 mod recorded;
 mod room;

@@ -10,8 +10,8 @@ use futures::{FutureExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_core::{BusMsg, Core};
 use loft_protocol::{
-    DoorStatus, ErrorBody, ErrorCode, HarnessId, Project, ProjectId, Request, Response, ServerMsg,
-    Snapshot, Topic,
+    DoorStatus, ErrorBody, ErrorCode, HarnessId, PermissionMode, Project, ProjectId, Request,
+    Response, ServerMsg, Snapshot, Topic,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -28,6 +28,8 @@ pub struct DoorOptions {
     pub is_announced: bool,
     /// Where Tailscale's program is. `None`: where it usually is.
     pub tailscale: Option<FindProgram>,
+    /// Whose folders are offered. `None`: those of whoever runs this.
+    pub home: Option<PathBuf>,
     /// Whether an address is one of this machine's, which it lets nobody in
     /// from.
     pub is_this_machine: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
@@ -39,6 +41,7 @@ impl DoorOptions {
             ports: aere_door::PORTS.to_vec(),
             is_announced: true,
             tailscale: None,
+            home: None,
             is_this_machine: Arc::new(aere_door::is_this_machine),
         }
     }
@@ -61,7 +64,10 @@ pub(crate) async fn open(options: Option<DoorOptions>, paths: &Paths, core: &Arc
                 other => other,
             }
             .to_owned(),
-            home: std::env::home_dir().unwrap_or_else(|| paths.home.clone()),
+            home: options
+                .home
+                .or_else(std::env::home_dir)
+                .unwrap_or_else(|| paths.home.clone()),
             received: received.clone(),
         },
         name: tokio::task::spawn_blocking(machine_name)
@@ -90,6 +96,10 @@ pub(crate) fn of(hub: &Hub) -> Result<&Door, ErrorBody> {
         Ok(door) => Ok(door),
         Err(why) => Err(ErrorBody::new(ErrorCode::Unsupported, &**why)),
     }
+}
+
+pub(crate) fn unsaved(why: aere_door::Unsaved) -> ErrorBody {
+    ErrorBody::new(ErrorCode::Internal, why.to_string())
 }
 
 /// A subscriber of it: how it is now, and again whenever that changes.
@@ -177,6 +187,10 @@ impl Engine for OnCore {
 
     fn agents(&self) -> Vec<HarnessId> {
         self.core.harness_ids()
+    }
+
+    fn usual_mode(&self, agent: &HarnessId) -> PermissionMode {
+        self.core.mode_or_default(agent, None)
     }
 
     fn is_chats(&self, project: &Project) -> bool {

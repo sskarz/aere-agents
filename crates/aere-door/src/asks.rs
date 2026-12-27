@@ -2,14 +2,16 @@
 
 use std::collections::HashMap;
 
-use aere_wire::{Ask, AskOption, Choice, ONLY_ON_THE_HOST, Question, SKIP, Tool, phone_may_answer};
+use aere_wire::{
+    Ask, AskOption, Choice, FileChange, ONLY_ON_THE_HOST, Question, SKIP, Tool, phone_may_answer,
+};
 use loft_protocol::{
     DecisionKind, ItemId, QuestionAnswer, Request, RequestKind, RequestReply, RequestStatus,
     RuntimeRequest, SecretString, ThreadId,
 };
 use serde_json::Value;
 
-use crate::text::one_line;
+use crate::text::{one_line, visible};
 
 pub(crate) const NOT_WAITING: &str = "That question was already answered, or the agent moved on.";
 const TOO_LONG: &str = "That answer is too long.";
@@ -173,7 +175,7 @@ impl Waiting {
             let choices = question.options.iter().take(aere_wire::MAX_CHOICES);
             return choices
                 .enumerate()
-                .map(|(n, one)| option(&format!("choice.{n}"), &one.label, "answer"))
+                .map(|(n, one)| option(&format!("choice.{n}"), &visible(&one.label), "answer"))
                 .chain([option(SKIP, "Skip", "reject_once")])
                 .collect();
         }
@@ -227,10 +229,10 @@ impl Waiting {
             return;
         };
         let choices = one.options.iter().map(|option| Choice {
-            label: option.label.clone(),
+            label: visible(&option.label),
             detail: said(&option.description),
         });
-        let mut question = Question::new(one.question.clone(), choices.collect());
+        let mut question = Question::new(visible(&one.question), choices.collect());
         question.header = said(&one.header);
         question.multi_select = one.multi_select;
         question.allows_other |= one.allow_other;
@@ -243,7 +245,7 @@ impl Waiting {
                 question.earlier_answer = Some(answer.clone());
             }
         }
-        ask.tool.title.clone_from(&one.question);
+        ask.tool.title.clone_from(&question.text);
         ask.tool.detail.clone_from(&question.header);
         ask.question = Some(question);
         if self.questions.len() > 1 {
@@ -280,8 +282,10 @@ impl Waiting {
         let tool = &mut ask.tool;
         if let Some(item) = item {
             tool.kind = item.kind;
-            tool.changes = item.changes;
-            tool.paths = item.paths;
+            tool.changes = item.changes.map(seen);
+            let paths = item.paths.into_iter().flatten();
+            tool.paths = Some(paths.map(|path| visible(&path)).collect())
+                .filter(|all: &Vec<_>| !all.is_empty());
         }
         if self.request.kind == RequestKind::FileChangeApproval {
             tool.kind = "edit".into();
@@ -289,12 +293,14 @@ impl Waiting {
             tool.kind = "execute".into();
             // The command as it is, not a name somebody gave it.
             if let Some(command) = command.as_str() {
-                tool.title = one_line(command, 1_000);
+                let lines = visible(command.trim_end());
+                tool.title = one_line(&lines.replace('\n', " \u{23CE} "), 1_000);
             }
         }
         if let Some(plan) = self.request.plan() {
             tool.kind = "switch_mode".into();
-            tool.plan = Some(plan.to_owned());
+            let plan = visible(plan);
+            tool.plan = Some(plan.clone());
             tool.detail = Some(serde_json::json!({ "plan": plan }).to_string());
             return;
         }
@@ -302,11 +308,11 @@ impl Waiting {
             .map(crate::steps::changes)
             .filter(|all| !all.is_empty())
         {
-            tool.changes = Some(changes);
+            tool.changes = Some(seen(changes));
         } else if let Some(diff) = detail.get("diff").and_then(Value::as_str) {
-            tool.changes = Some(vec![crate::steps::patch(input, diff)]);
+            tool.changes = Some(seen(vec![crate::steps::patch(input, diff)]));
         }
-        tool.input = input.map(Value::to_string);
+        tool.input = input.map(|input| visible(&input.to_string()));
         let mut why = Vec::new();
         if let Some(path) = detail.get("blocked_path").and_then(Value::as_str) {
             why.push(format!(
@@ -315,7 +321,7 @@ impl Waiting {
             ));
         }
         if let Some(reason) = detail.get("decision_reason").and_then(Value::as_str) {
-            why.push(reason.to_owned());
+            why.push(visible(reason));
         }
         tool.detail = (!why.is_empty()).then(|| why.join("\n"));
     }
@@ -326,7 +332,7 @@ impl Waiting {
             RequestKind::Secret => true,
             _ => false,
         };
-        let words = match answer {
+        let words: Vec<String> = match answer {
             Answer::Option(id) => {
                 let options = self.options();
                 let Some(at) = options.iter().position(|option| option.id == id) else {
@@ -338,13 +344,14 @@ impl Waiting {
                     }
                     return Ok(Some(self.respond(self.request.options[at], None)));
                 }
-                if id == SKIP {
-                    Vec::new()
-                } else {
-                    vec![options[at].name.clone()]
-                }
+                // Without one it is Skip.
+                let picked = self.questions.get(self.at);
+                let picked = picked.and_then(|question| question.options.get(at));
+                picked.map(|one| one.label.clone()).into_iter().collect()
             }
-            Answer::Words(words) if is_question && !words.is_empty() => words.to_vec(),
+            Answer::Words(words) if is_question && !words.is_empty() => {
+                words.iter().map(|word| self.as_offered(word)).collect()
+            }
             Answer::Words(_) => return Err(NOT_WAITING.into()),
         };
         if self.request.kind == RequestKind::Secret {
@@ -359,6 +366,14 @@ impl Waiting {
         }
         self.answers[self.at] = Some(words);
         Ok(self.next())
+    }
+
+    /// Several choices come back as the words that were shown. The agent hears its own.
+    fn as_offered(&self, word: &str) -> String {
+        let question = self.questions.get(self.at);
+        let mut options = question.into_iter().flat_map(|one| &one.options);
+        let offered = options.find(|one| visible(&one.label) == word);
+        offered.map_or_else(|| word.to_owned(), |one| one.label.clone())
     }
 
     fn next(&mut self) -> Option<Request> {
@@ -409,7 +424,17 @@ fn described(decision: DecisionKind) -> (&'static str, &'static str) {
 }
 
 fn said(text: &str) -> Option<String> {
-    (!text.trim().is_empty()).then(|| text.to_owned())
+    (!text.trim().is_empty()).then(|| visible(text))
+}
+
+fn seen(changes: Vec<FileChange>) -> Vec<FileChange> {
+    let seen = |change: FileChange| FileChange {
+        path: visible(&change.path),
+        old: change.old.as_deref().map(visible),
+        new: visible(&change.new),
+        ..change
+    };
+    changes.into_iter().map(seen).collect()
 }
 
 fn is_empty(value: &Value) -> bool {

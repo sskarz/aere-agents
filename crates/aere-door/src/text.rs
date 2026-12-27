@@ -2,9 +2,27 @@
 
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
+/// It draws nothing, or turns around what stands beside it.
+fn is_hidden(character: char) -> bool {
+    use GeneralCategory as Is;
+    matches!(
+        character.general_category(),
+        Is::Control | Is::Format | Is::PrivateUse | Is::Unassigned
+    ) && character != '\u{200D}'
+}
+
+/// All of it, with a mark wherever something hidden stands: for what a person says yes to.
+pub(crate) fn visible(text: &str) -> String {
+    let seen = |character: char| match character {
+        '\n' | '\t' => character,
+        hidden if is_hidden(hidden) => '\u{FFFD}',
+        other => other,
+    };
+    text.replace("\r\n", "\n").chars().map(seen).collect()
+}
+
 /// One line of at most `limit` characters, with nothing in it that hides or turns text around.
 pub(crate) fn one_line(text: &str, limit: usize) -> String {
-    use GeneralCategory as Is;
     let mut line = String::new();
     let mut count = 0;
     let mut gap = false;
@@ -13,11 +31,7 @@ pub(crate) fn one_line(text: &str, limit: usize) -> String {
             gap = count > 0;
             continue;
         }
-        if matches!(
-            character.general_category(),
-            Is::Control | Is::Format | Is::PrivateUse | Is::Unassigned
-        ) && character != '\u{200D}'
-        {
+        if is_hidden(character) {
             continue;
         }
         if count + usize::from(gap) >= limit {
@@ -66,5 +80,16 @@ mod tests {
         assert_eq!(one_line("one two", 7), "one two");
         assert_eq!(one_line("one two  \n", 7), "one two");
         assert_eq!(one_line("", 7), "");
+    }
+
+    #[test]
+    fn what_hides_is_seen_where_it_matters() {
+        assert_eq!(visible("rm a\r\n\tb"), "rm a\n\tb");
+        assert_eq!(
+            visible("a\rb\u{202E}c\u{200B}\u{1b}[8m"),
+            "a\u{FFFD}b\u{FFFD}c\u{FFFD}\u{FFFD}[8m"
+        );
+        let family = "\u{1F468}\u{200D}\u{1F469} \u{2764}\u{FE0F} \u{e9}";
+        assert_eq!(visible(family), family);
     }
 }

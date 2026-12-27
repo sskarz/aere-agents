@@ -9,13 +9,13 @@ use std::time::Duration;
 use aere_secure::Now;
 use aere_wire::{FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST};
 use loft_protocol::{
-    ErrorBody, ErrorCode, HarnessId, ItemBody, ModelInfo, ProjectId, Request, Response, Snapshot,
-    Thread, ThreadId, ThreadStatus, Topic, TurnStatus,
+    ErrorBody, ErrorCode, HarnessId, ItemBody, ModelInfo, PermissionMode, ProjectId, Request,
+    Response, Snapshot, Thread, ThreadId, ThreadStatus, Topic, TurnStatus,
 };
 
 use crate::agents::{self, Agent, MODE};
 use crate::engine::{Engine, Made, NewChat};
-use crate::files::{Files, NOT_THERE};
+use crate::files::{self, Files, NOT_THERE};
 use crate::folders;
 use crate::text::one_line;
 
@@ -27,6 +27,9 @@ const CANT_TAKE: &str = "This chat can't take a message right now.";
 pub(crate) const CANT_DO: &str = "That couldn\u{2019}t be done on that machine.";
 pub(crate) const NO_AGENT: &str = "No agent is ready on that machine. Set one up there first.";
 const LOOK_TIME: Duration = Duration::from_secs(6);
+const USED_TIME: Duration = Duration::from_secs(1);
+/// Of the folders used last, those that are looked at. Some may be gone.
+const MAX_USED: usize = 2 * folders::MAX_RECENT;
 
 /// Its words may be the engine's own, for a person who sits there: only those about the agent help one who doesn't.
 fn why(error: &ErrorBody, otherwise: &str) -> String {
@@ -146,12 +149,8 @@ impl Typed {
     /// The folder, and the project that is there already.
     async fn find(self) -> Result<(String, Option<(ProjectId, String)>), String> {
         off_thread(move || {
-            let place = if self.is_phone {
-                folders::offered(&self.path, &self.home, &self.recent)
-                    .ok_or("Pick that folder on that machine itself.")?
-            } else {
-                folders::whole(&self.path, &self.home)
-            };
+            let place = folders::typed(&self.path, &self.home, &self.recent, self.is_phone);
+            let place = place.ok_or(folders::NOT_OFFERED)?;
             if place.parent().is_none() {
                 return Err("A whole disk can\u{2019}t be a project.".into());
             }
@@ -184,7 +183,8 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
     if agent.models.is_empty() && start.picks.keys().any(|pick| pick != MODE) {
         agent.models = models(&*engine, start.agent.clone()).await;
     }
-    let offered = agent.options(None);
+    let usual = engine.usual_mode(&start.agent);
+    let offered = agent.options(None, usual);
     if let Some(problem) = agents::problem(&start.picks, &offered, &start.agent, start.is_phone) {
         return Some(problem);
     }
@@ -229,6 +229,9 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
         });
         requests.extend(picked.and_then(|value| agents::set(&thread.id, &option.id, value)));
     }
+    if start.is_phone && agents::never_asks(usual) && !start.picks.contains_key(MODE) {
+        requests.extend(agents::set(&thread.id, MODE, &ask_first()));
+    }
     let mut problem = None;
     for request in requests {
         if let Err(error) = engine.ask(request).await {
@@ -248,6 +251,10 @@ pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
             .ok();
     }
     problem
+}
+
+fn ask_first() -> String {
+    agents::mode_word(Some(PermissionMode::AskAll))
 }
 
 /// The device asks for a chat that is there: it didn't hear the answer, or the person wrote more meanwhile.
@@ -274,8 +281,15 @@ pub(crate) async fn add_project(
     typed: Typed,
     name: Option<String>,
 ) -> Problem {
+    let name = name
+        .map(|name| one_line(&name, 80))
+        .filter(|name| !name.is_empty());
     if typed.path.trim().is_empty() {
-        return Some("Pick a folder for it.".into());
+        return Some(match name {
+            None => "A project needs a name.".into(),
+            // The engine's projects are folders.
+            Some(_) => "Pick a folder for it.".into(),
+        });
     }
     let path = match typed.find().await {
         // Asked for twice.
@@ -286,9 +300,6 @@ pub(crate) async fn add_project(
         Ok((path, None)) => path,
         Err(problem) => return Some(problem),
     };
-    let name = name
-        .map(|name| one_line(&name, 80))
-        .filter(|name| !name.is_empty());
     let made = engine.new_project(id, path, name).await;
     made.err().map(|error| why(&error, CANT_DO))
 }
@@ -303,21 +314,42 @@ pub(crate) async fn make_folder(path: String, home: PathBuf, is_phone: bool) -> 
 }
 
 /// A folder on a disk that isn't there any more may never answer.
-pub(crate) async fn look(path: Option<String>, home: PathBuf, recent: Vec<PathBuf>) -> Folders {
+pub(crate) async fn look(
+    path: Option<String>,
+    home: PathBuf,
+    recent: Vec<PathBuf>,
+    is_phone: bool,
+) -> Folders {
     let place = path
         .as_deref()
         .map_or_else(|| home.clone(), |path| folders::whole(path, &home));
+    // Each by itself: one that doesn't answer keeps nobody from the others.
+    let used = recent.iter().take(MAX_USED).cloned().map(|path| {
+        let home = home.clone();
+        let one = off_thread(move || folders::used(&path, &home));
+        async { tokio::time::timeout(USED_TIME, one).await.ok()?? }
+    });
+    let used = path.is_none().then(|| futures::future::join_all(used));
+    let used = futures::future::OptionFuture::from(used);
     let name = folders::short(&place, &home);
-    let look = off_thread(move || folders::look(path.as_deref(), &home, &recent));
-    match tokio::time::timeout(LOOK_TIME, look).await {
+    let look = {
+        let (path, home) = (path.clone(), home.clone());
+        off_thread(move || folders::look(path.as_deref(), &home, &recent, is_phone))
+    };
+    let (look, used) = futures::join!(tokio::time::timeout(LOOK_TIME, look), used);
+    let mut look = match look {
         Ok(Some(folders)) => folders,
         _ => Folders {
             path: Some(place.to_string_lossy().into_owned()),
-            parent: place.parent().map(|it| it.to_string_lossy().into_owned()),
             problem: Some(format!("{name} doesn\u{2019}t answer.")),
             ..Folders::default()
         },
-    }
+    };
+    look.recent = used.map(|used| {
+        let there = used.into_iter().flatten();
+        there.take(folders::MAX_RECENT).collect()
+    });
+    look
 }
 
 pub(crate) async fn take_part(
@@ -326,10 +358,7 @@ pub(crate) async fn take_part(
     part: FilePart,
     now: Now,
 ) -> FileState {
-    let took = off_thread(move || {
-        let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
-        files.take(&device, &part, now)
-    });
+    let took = off_thread(move || files::take(&files, &device, &part, now));
     took.await.unwrap_or(FileState {
         have: 0,
         problem: None,
