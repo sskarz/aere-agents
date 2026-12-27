@@ -1270,6 +1270,35 @@ impl RuntimeRequest {
             .unwrap_or_default()
     }
 
+    /// What the person wrote in the message box is the answer to this, as
+    /// typed under "something else", when it takes such an answer and they
+    /// could have read it by then. (A form gets it for each question.)
+    pub fn answered_by(&self, message: &str, now_ms: i64) -> Option<RequestReply> {
+        /// One sent sooner was about something else.
+        const READ_MS: i64 = 2_000;
+        let message = message.trim();
+        let questions = self.questions();
+        let takes_words = |q: &Question| (q.allow_other || q.options.is_empty()) && !q.secret;
+        let is_answer = self.kind == RequestKind::Question
+            && self.status == RequestStatus::Open
+            && now_ms - self.opened_at_ms >= READ_MS
+            && !questions.is_empty()
+            && questions.iter().all(takes_words)
+            && !message.is_empty()
+            // A command of the agent's own.
+            && !message.starts_with('/');
+        is_answer.then(|| RequestReply {
+            answers: questions
+                .into_iter()
+                .map(|q| QuestionAnswer {
+                    id: q.id,
+                    answers: vec![message.to_owned()],
+                })
+                .collect(),
+            message: None,
+        })
+    }
+
     /// A plan request's plan, as Markdown (`detail.plan`).
     pub fn plan(&self) -> Option<&str> {
         self.detail.get("plan").and_then(|p| p.as_str())

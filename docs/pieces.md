@@ -139,6 +139,8 @@ The Context tab shows tools and skills as pictures (picked 2026-12-26): the inst
 
 A project's settings hold who coordinates and who works in its threads, each as an agent and its model *together*: one pick, and every new thread starts with exactly that, whoever starts it. The coordinator names another agent only when the person asks for it, and a picked one that is gone is never replaced unasked. (The Mac app kept a model for each agent, so a pick under another agent changed nothing; [its pull request 446](https://github.com/sskarz/aere-browser/pull/446).)
 
+While an agent asks something, a message written in the message box *is* the answer, as if typed under "something else": the question closes and no second message goes out. The box says so ("Answer Claude Code"). It goes for questions that take an answer of one's own; approvals, secrets and commands (`/compact`) stay what they are, and so does "into the running turn now". From a phone it goes for a question that has been open for two seconds, as here. If the question was over by then, it is a message like any other. (`RuntimeRequest::answered_by`.)
+
 ### 17. First start and settings: `crates/loft-ui`
 
 On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).

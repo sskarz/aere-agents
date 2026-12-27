@@ -2564,11 +2564,7 @@ impl WorkspaceView {
             });
             self.observed.insert(id.clone(), sub);
         }
-        let placeholder_now = thread
-            .read(cx)
-            .model
-            .as_ref()
-            .map(|m| composer_placeholder(&m.thread));
+        let placeholder_now = thread.read(cx).model.as_ref().map(composer_placeholder);
         if let Some(c) = self.composers.get(&id).cloned() {
             // Keep the placeholder in sync: a suggestion came or went, or
             // the agent changed.
@@ -2866,7 +2862,8 @@ impl WorkspaceView {
         let images = self.attachments.remove(thread_id).unwrap_or_default();
         // Pasted blocks follow what was typed.
         let mut parts = Vec::new();
-        if !typed.is_empty() {
+        let is_typed = !typed.is_empty();
+        if is_typed {
             parts.push(typed);
         }
         parts.extend(pasted.into_iter().map(|p| p.trim_end().to_owned()));
@@ -2885,7 +2882,15 @@ impl WorkspaceView {
         let message = crate::store::Outgoing::new(text, images);
         self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
-        if self.is_running(thread_id, cx) {
+        // Into the running turn is still that, with a question open too.
+        let answers = (is_typed && !steer)
+            .then(|| self.question_answered_by(thread_id, &message, cx))
+            .flatten();
+        if let Some((request, reply)) = answers {
+            self.store.update(cx, |store, cx| {
+                store.answer_in_words(&request, reply, message, cx);
+            });
+        } else if self.is_running(thread_id, cx) {
             self.store.update(cx, |store, cx| {
                 if steer {
                     store.steer(id, message, cx);
@@ -2899,6 +2904,23 @@ impl WorkspaceView {
                 store.send_outgoing(id, message, cx);
             });
         }
+    }
+
+    /// The question that is open in the thread, when `message` is the answer
+    /// to it: the newest, as it is the one on the screen.
+    fn question_answered_by(
+        &self,
+        thread_id: &ThreadId,
+        message: &crate::store::Outgoing,
+        cx: &gpui_kit::App,
+    ) -> Option<(loft_protocol::RuntimeRequest, loft_protocol::RequestReply)> {
+        let thread = self.store.read(cx).threads.get(thread_id)?.read(cx);
+        let now = crate::automations::now_ms();
+        let open: Vec<_> = thread.model.as_ref()?.open_requests().collect();
+        open.into_iter().rev().find_map(|request| {
+            let reply = request.answered_by(&message.text, now)?;
+            Some((request.clone(), reply))
+        })
     }
 
     /// The thread at a glance: a tick per message you sent, down the left
@@ -7550,8 +7572,12 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
 
 /// The agent's suggested next message while the thread is idle (Tab takes
 /// it), else the invitation to ask the agent something.
-fn composer_placeholder(thread: &loft_protocol::Thread) -> String {
+/// While it asks something, a message is the answer.
+fn composer_placeholder(model: &loft_client::model::ThreadModel) -> String {
+    let thread = &model.thread;
+    let asks = |r: &loft_protocol::RuntimeRequest| r.answered_by("so", i64::MAX).is_some();
     match suggestion(thread) {
+        _ if model.open_requests().any(asks) => format!("Answer {}", harness_name(&thread.harness)),
         Some(text) => text.to_owned(),
         None if thread.is_coordinator() => "Message the coordinator".into(),
         None if !thread.is_started() && thread.parent.is_none() => {

@@ -24,7 +24,7 @@ pub fn watch() -> Asked {
     asked(json!({ "watch": { "chat": CHAT } }))
 }
 
-fn send(id: &str, text: &str) -> Asked {
+pub fn send(id: &str, text: &str) -> Asked {
     asked(json!({ "send": { "id": id, "project": PROJECT, "chat": CHAT, "text": text } }))
 }
 

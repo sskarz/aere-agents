@@ -723,3 +723,37 @@ fn what_a_thread_tells_its_coordinator_is_a_line_that_leads_to_it(cx: &mut TestA
 
 #[path = "setting_up_tests.rs"]
 mod setting_up;
+
+#[gpui::test]
+fn a_message_answers_the_question_that_is_open(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("a", 30);
+    app.opens("a");
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_input("Nei");
+    let asks = json!({"questions": [
+        {"id": "q", "question": "Which?", "options": [{"label": "One"}], "allow_other": true},
+    ]});
+    app.asks_for("a", "r", "question", asks);
+    app.waits(5_000);
+    app.cx.simulate_input("ther");
+    assert_eq!(app.message("a"), "Neither");
+    built::sent();
+    app.cx.simulate_keystrokes("enter");
+    let answers = |sent: &[Request]| {
+        sent.iter().any(|request| {
+            matches!(request, Request::RespondRequest { request_id, reply: Some(reply), .. }
+                if request_id.0 == "r" && reply.answers[0].answers == ["Neither"])
+        })
+    };
+    let sent = built::sent();
+    assert!(answers(&sent), "{sent:?}");
+    // No engine took it: it isn't lost.
+    assert_eq!(app.message("a"), "Neither");
+
+    // Into the running turn is still that.
+    app.cx.simulate_keystrokes("secondary-enter");
+    let sent = built::sent();
+    assert!(!sent.is_empty() && !answers(&sent), "{sent:?}");
+}

@@ -2000,6 +2000,47 @@ mod tests {
     }
 
     #[test]
+    fn a_message_answers_a_question_that_takes_words() {
+        let request = |kind: &str, status: &str, questions: serde_json::Value| -> RuntimeRequest {
+            let request = serde_json::json!({
+                "id": "r", "thread_id": "t", "turn_id": null, "item_id": null, "kind": kind, "title": "Asks",
+                "detail": { "questions": questions }, "options": ["allow_once", "deny"], "status": status,
+                "decision": null, "opened_at_ms": 1_000,
+            });
+            serde_json::from_value(request).unwrap()
+        };
+        let options = serde_json::json!([{ "label": "One" }]);
+        let two = serde_json::json!([
+            { "id": "a", "question": "Which?", "options": options, "allow_other": true },
+            { "id": "b", "question": "And why?" },
+        ]);
+        let asks = request("question", "open", two.clone());
+        let reply = asks.answered_by(" Neither ", 3_000).expect("an answer");
+        let answers = reply.answers.iter();
+        let answers: Vec<_> = answers.map(|a| (a.id.as_str(), &a.answers[..])).collect();
+        let words = ["Neither".to_owned()];
+        assert_eq!(answers, [("a", &words[..]), ("b", &words[..])]);
+
+        // Too soon to be about it, nothing said, or a command.
+        assert_eq!(asks.answered_by("Neither", 2_999), None);
+        assert_eq!(asks.answered_by("  ", 3_000), None);
+        assert_eq!(asks.answered_by("/compact", 3_000), None);
+        let only_these =
+            serde_json::json!([{ "id": "a", "question": "Which?", "options": options }]);
+        let secret = serde_json::json!([{ "id": "a", "question": "Key?", "secret": true }]);
+        let nothing = serde_json::json!([]);
+        for not in [
+            request("question", "resolved", two.clone()),
+            request("tool_approval", "open", two),
+            request("question", "open", only_these),
+            request("question", "open", secret),
+            request("question", "open", nothing),
+        ] {
+            assert_eq!(not.answered_by("Neither", 9_000), None, "{not:?}");
+        }
+    }
+
+    #[test]
     fn a_thread_without_commands_is_the_thread_but_for_them() {
         // Every field set to something that isn't its default, from JSON so
         // that a field added later can be added here without a constructor.
