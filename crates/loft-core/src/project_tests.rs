@@ -627,8 +627,7 @@ const WISH: &str = "Build me a house.";
 
 /// Everything three threads were started for is done, and nothing is going on.
 fn is_over(core: &Core, log: &Mutex<Log>, project: &ProjectId, lead: &ThreadId) -> bool {
-    let threads = threads_of(core, project);
-    let done = |thread: &Thread| {
+    let is_done = |thread: &Thread| {
         let session = thread.native_session_id.as_ref();
         let log = crate::lock(log);
         let is_done = session
@@ -636,26 +635,35 @@ fn is_over(core: &Core, log: &Mutex<Log>, project: &ProjectId, lead: &ThreadId) 
             .is_some_and(|m| m.is_done);
         is_done && thread.status == ThreadStatus::Idle
     };
-    let told = updates(core, lead);
+    let is_quiet = || {
+        let threads = threads_of(core, project);
+        threads.len() == PARTS.len()
+            && threads.iter().all(is_done)
+            && core.load_thread(lead).unwrap().status == ThreadStatus::Idle
+            && core.with_store(|s| s.queue(lead)).unwrap().is_empty()
+    };
+    // First: what is said while this looks would be missing below.
+    if !is_quiet() {
+        return false;
+    }
     let (reported, sent) = {
         let log = crate::lock(log);
         (log.reported.clone(), log.sent.clone())
     };
+    let told = updates(core, lead);
     // One of the last may still be on its way to its thread.
+    let threads = threads_of(core, project);
     let chats = threads.iter().map(|t| &t.id).chain([lead]);
     let there: HashSet<_> = chats
         .flat_map(|id| delivered(core, id))
         .map(|(text, _)| text)
         .collect();
     let has_come = |(text, sure): (&String, &bool)| !sure || there.contains(text);
-    threads.len() == PARTS.len()
-        && sent.iter().all(has_come)
-        && threads.iter().all(done)
+    sent.iter().all(has_come)
         && reported
             .iter()
             .all(|(text, sure)| !sure || told.contains(text.as_str()))
-        && core.load_thread(lead).unwrap().status == ThreadStatus::Idle
-        && core.with_store(|s| s.queue(lead)).unwrap().is_empty()
+        && is_quiet()
 }
 
 /// The messages of a chat, each with who wrote it. One that its agent had done
