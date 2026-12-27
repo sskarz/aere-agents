@@ -3132,12 +3132,15 @@ impl WorkspaceView {
     /// Where files picked in the chat `id` belong once they are read: it may
     /// have moved meanwhile.
     fn place_of(&self, mut id: ThreadId, cx: &App) -> ThreadId {
-        // Somebody came back to it.
-        if self.store.read(cx).selected.as_ref() != Some(&id) {
-            // It never moves into one that was there before: no circles.
-            while let Some(to) = self.went.get(&id) {
-                id = to.clone();
-            }
+        let store = self.store.read(cx);
+        // Somebody came back to it, or it has begun after all.
+        let in_use = |id: &ThreadId| {
+            store.pane_at(id).is_some()
+                || store.workspace.thread(id).is_some_and(|t| t.is_started())
+        };
+        // It never moves into one that was there before: no circles.
+        while let Some(to) = self.went.get(&id).filter(|_| !in_use(&id)) {
+            id = to.clone();
         }
         id
     }

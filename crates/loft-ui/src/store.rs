@@ -398,6 +398,17 @@ mod steer_tests {
     }
 
     #[test]
+    fn threads_set_aside_by_another_window_stay_so() {
+        let ids: Vec<ThreadId> = (0..300).map(|n| ThreadId(format!("{n:03}"))).collect();
+        let there = vec![ids[2].clone(), ids[0].clone()];
+        let here = HashSet::from([ids[1].clone(), ids[2].clone()]);
+        // Not known in this window is no reason to drop one.
+        assert_eq!(still_aside(there.clone(), &here, |_| false), ids[..3]);
+        assert_eq!(still_aside(there, &here, |id| *id == ids[2]), ids[..2]);
+        assert_eq!(still_aside(ids.clone(), &here, |_| false), ids[100..]);
+    }
+
+    #[test]
     fn a_folder_gives_an_agent_no_more_than_the_chat_showed() {
         let with = |mode| blank(HarnessId::claude(), mode);
         let none = Picked::default();
@@ -782,6 +793,22 @@ fn is_blank(t: &Thread, set_aside: &HashSet<ThreadId>) -> bool {
         && !t.is_started()
         && t.draft_text().is_none()
         && !set_aside.contains(&t.id)
+}
+
+/// The threads set aside that are written down: those there and those of this
+/// window, the newest ones, without what is known to have begun since.
+fn still_aside(
+    mut all: Vec<ThreadId>,
+    here: &HashSet<ThreadId>,
+    begun: impl Fn(&ThreadId) -> bool,
+) -> Vec<ThreadId> {
+    const KEPT: usize = 200;
+    all.extend(here.iter().cloned());
+    all.retain(|id| !begun(id));
+    // Their ids are in the order they were made.
+    all.sort();
+    all.dedup();
+    all.split_off(all.len().saturating_sub(KEPT))
 }
 
 /// How much a mode lets an agent do without asking, in order. Unset is
@@ -2132,6 +2159,7 @@ impl AppStore {
         // Somewhere else than where it was going: it stays where it is.
         if let Some((_, to)) = self.moved.take_if(|(_, to)| *to != id) {
             self.set_aside.insert(to);
+            self.save_sidebar();
         }
         self.automations_open = false;
         self.inbox_open = false;
@@ -2276,10 +2304,11 @@ impl AppStore {
         let threads: Vec<&str> = self.folded_threads.iter().map(|t| t.as_str()).collect();
         let pinned: Vec<&str> = self.pinned_projects.iter().map(|p| p.as_str()).collect();
         let pinned_threads: Vec<&str> = self.pinned_threads.iter().map(|t| t.as_str()).collect();
-        let set_aside: Vec<&str> = (self.set_aside.iter())
-            .filter(|id| self.is_unstarted(id))
-            .map(|id| id.as_str())
-            .collect();
+        // Other windows, this computer's and others', write the same file.
+        let there = load_list::<ThreadId>(&self.paths, "set_aside");
+        let set_aside = still_aside(there, &self.set_aside, |id| {
+            self.workspace.thread(id).is_some_and(|t| t.is_started())
+        });
         let inbox_read: HashMap<&str, i64> = self
             .inbox_read
             .iter()
@@ -2815,6 +2844,7 @@ impl AppStore {
         };
         let revision = self.selection_revision;
         self.set_aside.insert(to.id.clone());
+        self.save_sidebar();
         self.one_by_one(steps.into_iter(), cx, move |store, cx| {
             if store.selection_revision != revision || !store.is_unstarted(&from) {
                 return;
