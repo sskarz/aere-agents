@@ -45,6 +45,8 @@ struct Disk {
     untold: Vec<(Id, String)>,
     /// Every report on a card.
     reports: BTreeSet<String>,
+    /// And everything else that is on one.
+    ends: BTreeSet<String>,
     /// Those the coordinator read by itself.
     read: BTreeSet<String>,
     answered: BTreeSet<Id>,
@@ -61,6 +63,11 @@ struct World {
     running: BTreeSet<Id>,
     /// Reports that were taken.
     reports: Vec<(Id, String)>,
+    /// Those that reported in this turn, and those with commands in the background.
+    reported: BTreeSet<Id>,
+    in_background: BTreeSet<Id>,
+    /// Ends of a turn that nobody knows of: each has to get a card.
+    ends: Vec<(Id, String)>,
     /// What the person answered.
     answers: Vec<(Chat, Id)>,
     cut_off: usize,
@@ -129,6 +136,7 @@ impl Run {
         self.restarts += 1;
         self.world = self.written.clone();
         self.world.cut_off += std::mem::take(&mut self.world.running).len();
+        self.world.in_background.clear();
         self.disk.is_busy = false;
         self.now = Duration::from_secs(u64::from(self.random.below(100)));
         self.inbox = Inbox::open(
@@ -194,6 +202,7 @@ impl Run {
                 }
                 CardKind::Ended { thread, text, .. } => {
                     self.disk.cut_off += usize::from(text.starts_with("Aere restarted"));
+                    self.disk.ends.insert(text.clone());
                     self.disk.untold.push((thread.expect("a thread's"), text));
                 }
                 _ => {}
@@ -286,19 +295,36 @@ impl Run {
         let reported = self.inbox.report(self.now, thread, &text, is_done, 0);
         if reported == Reported::Taken {
             self.world.reports.push((thread, text));
+            self.world.reported.insert(thread);
         }
         self.work();
     }
 
     fn end(&mut self, thread: Id) {
-        let how = match self.random.below(8) {
-            0 => TurnEnd::Stopped,
-            1 => TurnEnd::Failed(self.word("failure")),
-            2 => TurnEnd::PlanDeclined,
-            _ => TurnEnd::Finished,
+        let words = self.word("last");
+        let said = Event::Said {
+            thread,
+            words: words.clone(),
+        };
+        self.hear(said);
+        let (how, text) = match self.random.below(8) {
+            0 => (TurnEnd::Stopped, None),
+            1 => (TurnEnd::Failed(self.word("failure")), None),
+            2 => (TurnEnd::PlanDeclined, Some(words)),
+            _ => (TurnEnd::Finished, Some(words)),
+        };
+        let text = match &how {
+            TurnEnd::Failed(why) => Some(why.clone()),
+            _ => text,
         };
         let is_quiet = self.random.one_in(10);
-        self.world.running.remove(&thread);
+        let was_running = self.world.running.remove(&thread);
+        let has_failed = matches!(how, TurnEnd::Failed(_));
+        let is_known = self.world.reported.contains(&thread) || is_quiet;
+        let is_later = how == TurnEnd::Finished && self.world.in_background.contains(&thread);
+        if was_running && (has_failed || !is_known && !is_later) {
+            self.world.ends.extend(text.map(|text| (thread, text)));
+        }
         self.hear(Event::TurnEnded {
             thread,
             how,
@@ -336,7 +362,9 @@ impl Run {
         let at = self.asked.len().saturating_sub(1 + back);
         let (chat, request) = self.asked[at];
         let press = [Press::Skip, Press::Deny, Press::Choices(&[1])][self.random.below(3) as usize];
-        let is_sent = self.inbox.pressed(self.now, chat, request, press);
+        let is_sent = self
+            .inbox
+            .pressed(self.now, Chat::Coordinator, (chat, request), press);
         if is_sent {
             let is_new = !self.world.answers.contains(&(chat, request));
             assert!(is_new, "answered before");
@@ -359,6 +387,7 @@ impl Run {
             1..=3 => {
                 if self.world.threads.contains(&thread) {
                     self.world.running.insert(thread);
+                    self.world.reported.remove(&thread);
                 }
                 let for_person = number == 1;
                 self.hear(Event::TurnStarted { thread, for_person });
@@ -371,6 +400,11 @@ impl Run {
             9..=11 => self.end(thread),
             12 => {
                 let (tasks, in_turn) = (self.random.below(2), self.random.one_in(3));
+                if tasks == 0 {
+                    self.world.in_background.remove(&thread);
+                } else if self.world.threads.contains(&thread) {
+                    self.world.in_background.insert(thread);
+                }
                 self.hear(Event::Background {
                     thread,
                     tasks,
@@ -379,7 +413,11 @@ impl Run {
             }
             13 => {
                 let failed = self.random.one_in(2).then(|| self.word("crash"));
-                self.world.running.remove(&thread);
+                if self.world.running.remove(&thread) {
+                    let end = failed.clone().map(|why| (thread, why));
+                    self.world.ends.extend(end);
+                }
+                self.world.in_background.remove(&thread);
                 self.hear(Event::ProgramEnded { thread, failed });
             }
             14 => self.ask(Chat::Thread(thread)),
@@ -457,6 +495,8 @@ impl Run {
         if is_deleted {
             self.world.threads.remove(&thread);
             self.world.running.remove(&thread);
+            self.world.in_background.remove(&thread);
+            self.world.ends.retain(|(of, _)| *of != thread);
             self.world.reports.retain(|(of, _)| *of != thread);
             self.world
                 .answers
@@ -485,6 +525,8 @@ impl Run {
         }
         for number in 1..=THREADS {
             let thread = id(number);
+            // A message that is on its way was written before.
+            self.finish();
             if self.hidden.remove(&thread) {
                 self.hear(Event::Hidden { thread, is: false });
             }
@@ -503,6 +545,9 @@ impl Run {
         assert!(disk.untold.is_empty(), "never told: {:?}", disk.untold);
         for (_, report) in &world.reports {
             assert!(disk.reports.contains(report), "no card for {report}");
+        }
+        for (_, end) in &world.ends {
+            assert!(disk.ends.contains(end), "no card for the end {end}");
         }
         for (_, request) in &world.answers {
             assert!(disk.answered.contains(request), "no answer to {request}");
@@ -531,6 +576,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     BTreeMap::from([
         ("messages", run.told),
         ("reports", run.world.reports.len()),
+        ("ends", run.world.ends.len()),
         ("answers", run.disk.answered.len()),
         ("restarts", usize::try_from(run.restarts).expect("few")),
     ])

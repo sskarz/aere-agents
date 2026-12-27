@@ -35,6 +35,10 @@ pub fn single_line(text: &str, limit: usize) -> String {
     let mut blank = false;
     for c in text.chars() {
         let is_style = !blank && is_emoji_style(c, line.chars().next_back());
+        if is_unseen(c) && !is_style && c.general_category() == GeneralCategory::NonspacingMark {
+            // It belonged to the character before.
+            continue;
+        }
         if c.is_whitespace() || is_unseen(c) && !is_style {
             blank = true;
             continue;
@@ -69,9 +73,9 @@ pub(crate) fn readable(text: &str, limit: usize) -> String {
     cut(kept, limit)
 }
 
-/// One character can go on for megabytes (a letter with a million accents). No real text comes near this.
-pub(crate) fn most_bytes(limit: usize) -> usize {
-    limit.saturating_mul(12).saturating_add(256)
+/// One character can go on for megabytes (a letter with a million accents). A line of real text stays well below this.
+fn most_bytes(limit: usize) -> usize {
+    limit.saturating_mul(6).saturating_add(256)
 }
 
 fn cut(mut text: String, limit: usize) -> String {

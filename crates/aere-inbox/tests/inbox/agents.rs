@@ -342,3 +342,18 @@ fn an_answer_makes_no_old_message_new() {
         Err(NotForwarded::NothingToForward)
     );
 }
+
+#[test]
+fn a_new_project_has_a_chat_once_the_person_answered_in_it() {
+    let mut desk = Desk::empty();
+    desk.hear(Event::OtherProjectWrote);
+    desk.ask_person(Chat::Coordinator, "q");
+    desk.start(1);
+    assert!(desk.shown.is_empty());
+    assert_eq!(desk.typed(Chat::Coordinator, None, "Sunday"), Typed::Answer);
+    assert_eq!(desk.shown.len(), 1);
+    assert_eq!(
+        desk.inbox.may_forward(None),
+        Err(NotForwarded::NothingToForward)
+    );
+}

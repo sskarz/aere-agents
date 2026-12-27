@@ -393,13 +393,73 @@ fn an_agent_can_not_fill_the_chat_with_questions() {
     desk.ask(thread(5), "a", which_day());
     desk.ask(thread(5), "b", which_day());
     assert_eq!(desk.shown.len(), cards + 30 + 102);
-    // One that has no card counts all the same: there isn't only one.
-    desk.ask(thread(5), "c", which_day());
-    desk.press(thread(5), "a", Press::Skip);
-    assert_eq!(desk.typed(thread(5), None, "Friday"), Typed::Message);
-    desk.end(5, TurnEnd::Finished);
-    desk.ask(thread(5), "d", which_day());
-    assert_eq!(desk.typed(thread(5), None, "Friday"), Typed::Answer);
+}
+
+#[test]
+fn a_question_without_a_card_counts_all_the_same() {
+    let mut desk = Desk::with_threads(1);
+    let ask = |desk: &mut Desk, name: &str| {
+        desk.ask_person(thread(1), name);
+        desk.hear(Event::TurnStarted {
+            thread: id(1),
+            for_person: false,
+        });
+    };
+    for number in 0..40 {
+        ask(&mut desk, &format!("q{number}"));
+    }
+    // 30 in a minute have one. One of them is left, and one without.
+    for number in (1..30).chain(31..40) {
+        desk.settled(thread(1), &format!("q{number}"), Settled::Skipped);
+    }
+    desk.end(1, TurnEnd::Finished);
+    desk.restart();
+    assert_eq!(
+        desk.typed(thread(1), None, "Friday"),
+        Typed::Message,
+        "nobody waits for a turn"
+    );
+    desk.settled(thread(1), "q30", Settled::Skipped);
+    assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Answer);
+
+    // Those that go with their turn go with it, and permissions are no questions.
+    let mut desk = Desk::with_threads(1);
+    for number in 0..40 {
+        desk.ask(thread(1), &format!("q{number}"), which_day());
+    }
+    desk.ask_leave(1, "p", "execute");
+    desk.end(1, TurnEnd::Finished);
+    desk.after(60);
+    desk.ask(thread(1), "r", which_day());
+    assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Answer);
+}
+
+#[test]
+fn a_question_that_comes_twice_is_one() {
+    let mut desk = Desk::with_threads(1);
+    for _ in 0..2 {
+        desk.ask(thread(1), "q", which_day());
+    }
+    assert_eq!(desk.shown.len(), 2);
+    assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Answer);
+    assert!(!desk.press(thread(1), "q", Press::Skip));
+}
+
+#[test]
+fn the_asking_chat_shows_all_of_it() {
+    let long = format!("echo {}; rm x", "a".repeat(220));
+    for (press, reply) in [
+        (Press::AllowOnce, Reply::AllowOnce),
+        (Press::AllowHere, Reply::AllowHere),
+    ] {
+        for chat in [thread(1), HERE] {
+            let mut desk = Desk::with_threads(1);
+            desk.hear(leave(chat, &long));
+            assert!(!desk.press_in(thread(2), chat, "p", press), "not there");
+            assert!(desk.press_in(chat, chat, "p", press));
+            assert_eq!(desk.answers[0].2, reply);
+        }
+    }
 }
 
 #[test]
@@ -430,11 +490,13 @@ fn nothing_is_allowed_that_the_card_does_not_show() {
         "ls # list the files\nrm -rf ~",
         "ls\u{202E}~ fr- mr",
         "ls\u{3164}; rm",
+        "",
+        " \n ",
         &long,
     ];
     for tool in tools {
         let mut desk = Desk::with_threads(1);
-        desk.hear(leave(tool));
+        desk.hear(leave(thread(1), tool));
         assert!(
             !desk.press(thread(1), "p", Press::AllowOnce),
             "{}",
@@ -453,16 +515,16 @@ fn nothing_is_allowed_that_the_card_does_not_show() {
         assert!(desk.press(thread(1), "p", Press::Deny));
     }
     let mut desk = Desk::with_threads(1);
-    desk.hear(leave(" ls -l \n"));
+    desk.hear(leave(thread(1), " ls -l \n"));
     assert!(
         desk.press(thread(1), "p", Press::AllowOnce),
         "nothing is missing"
     );
 }
 
-fn leave(tool: &str) -> Event {
+fn leave(chat: Chat, tool: &str) -> Event {
     Event::Asked {
-        chat: thread(1),
+        chat,
         request: named("p"),
         wants: Wants::Permission {
             tool: tool.into(),

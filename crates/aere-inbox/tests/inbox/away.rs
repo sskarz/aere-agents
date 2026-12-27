@@ -450,3 +450,22 @@ fn how_a_thread_stands_goes_by_the_last_that_happened() {
         "a thread at rest without news isn't in it"
     );
 }
+
+#[test]
+fn news_of_a_deleted_thread_does_not_count() {
+    let mut desk = Desk::with_threads(3);
+    desk.hear(Event::Left);
+    desk.report(1, "one");
+    desk.report(2, "two");
+    desk.hear(Event::Deleted { thread: id(1) });
+    desk.end(2, TurnEnd::Finished);
+    desk.end(3, TurnEnd::Finished);
+    let expected = "2 updates from its threads while you were away.";
+    assert_eq!(desk.notices["digest"].1, expected);
+    desk.hear(Event::Deleted { thread: id(3) });
+    desk.start(4);
+    desk.turn(4);
+    desk.end(4, TurnEnd::Failed("No network".into()));
+    let expected = "3 updates from its threads while you were away.";
+    assert_eq!(desk.notices["digest"].1, expected);
+}

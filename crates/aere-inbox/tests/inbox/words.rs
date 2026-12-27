@@ -14,8 +14,9 @@ fn one_line_has_no_ends_and_nothing_unseen() {
         ("a\u{1B}[31mred\u{0}", "a [31mred"),
         ("\u{FEFF}\u{200B}", ""),
         ("\u{3164}\u{2003}\u{A0}\u{2800}", ""),
-        ("Done\u{E0101}\u{E0102}\u{FE01}.", "Done ."),
+        ("Done\u{E0101}\u{E0102}\u{FE01}.", "Done."),
         ("a\u{3000}b", "a b"),
+        ("1\u{FE0F}\u{20E3} Fix", "1\u{20E3} Fix"),
         ("\u{2764}\u{FE0F}\u{FE0F} ok\u{FE0F}", "\u{2764}\u{FE0F} ok"),
         (
             "Gr\u{FC}\u{DF}e \u{4F60}\u{597D}",
@@ -64,4 +65,47 @@ fn a_title_is_one_short_line() {
         desk.last_told()
             .contains("- t1 \u{B7} \u{201C}A thread\u{201D} (Codex) reported.")
     );
+}
+
+#[test]
+fn whatever_can_not_be_seen_is_out() {
+    let unseen = [
+        '\u{34F}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{17B4}',
+        '\u{17B5}',
+        '\u{180B}',
+        '\u{180E}',
+        '\u{180F}',
+        '\u{200B}',
+        '\u{200F}',
+        '\u{202E}',
+        '\u{2064}',
+        '\u{2065}',
+        '\u{2069}',
+        '\u{2800}',
+        '\u{3164}',
+        '\u{FE00}',
+        '\u{FE0F}',
+        '\u{FEFF}',
+        '\u{FFA0}',
+        '\u{FFF0}',
+        '\u{FFF8}',
+        '\u{E0000}',
+        '\u{E0041}',
+        '\u{E0100}',
+        '\u{E01EF}',
+        '\u{E0FFF}',
+    ];
+    for c in unseen {
+        let line = single_line(&format!("a{c}{c}b"), 100);
+        assert!(line == "ab" || line == "a b", "{}", c.escape_unicode());
+        assert_eq!(
+            single_line(&c.to_string(), 100),
+            "",
+            "{}",
+            c.escape_unicode()
+        );
+    }
 }

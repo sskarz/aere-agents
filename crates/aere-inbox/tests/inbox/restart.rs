@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use aere_inbox::{Chat, Event, Inbox, Press, Reply, TurnEnd, Typed, Unreadable, Wants};
+use aere_inbox::{Chat, Event, Inbox, Press, Reply, Reported, TurnEnd, Typed, Unreadable, Wants};
 use aere_wire::Question;
 
 use crate::desk::{Desk, chance, id, lines, named};
@@ -191,7 +191,7 @@ fn something_else_than_an_inbox_is_refused() {
         assert_eq!(open(bytes).err(), Some(Unreadable));
     }
     let mut large = desk.saved.clone();
-    large.resize(33 * 1024 * 1024, b' ');
+    large.resize(65 * 1024 * 1024, b' ');
     assert_eq!(open(&large).err(), Some(Unreadable));
 }
 
@@ -232,7 +232,7 @@ fn an_answer_survives() {
     desk.ask_person(thread, "q");
     assert!(
         desk.inbox
-            .pressed(desk.now, thread, named("q"), Press::Skip)
+            .pressed(desk.now, thread, (thread, named("q")), Press::Skip)
     );
     desk.saved = desk.inbox.to_save().expect("it changed");
     desk.restart();
@@ -307,11 +307,17 @@ fn an_older_file_never_repeats_a_number() {
 fn the_fullest_inbox_can_be_read_back() {
     let long = "e\u{301}\u{302}\u{303}\u{304}".repeat(3_000);
     let mut desk = Desk::empty();
-    for number in 1..=20 {
+    for number in 1..=60 {
         desk.start(number);
         for ask in 0..6 {
             let question = Question {
-                options: crate::desk::choices(&[long.as_str(); 8]),
+                options: vec![
+                    aere_wire::Choice {
+                        label: long.clone(),
+                        detail: Some(long.clone()),
+                    };
+                    8
+                ],
                 ..Question::new(long.clone(), vec![])
             };
             desk.ask(
@@ -342,4 +348,47 @@ fn signs_of_life_are_not_written_down() {
     desk.inbox.hear(desk.now, again(id(1)));
     desk.inbox.hear(desk.now, again(id(9)));
     assert!(desk.inbox.to_save().is_none());
+}
+
+#[test]
+fn a_command_that_began_or_ended_is_written_down() {
+    let mut desk = Desk::with_threads(1);
+    desk.inbox.hear(
+        desk.now,
+        Event::Background {
+            thread: id(1),
+            tasks: 1,
+            in_turn: true,
+        },
+    );
+    assert!(desk.inbox.to_save().is_some());
+    desk.report(1, "Done");
+    assert_eq!(
+        desk.inbox.report(desk.now, id(1), "Done", true, 0),
+        Reported::Repeat
+    );
+    assert!(desk.inbox.to_save().is_some(), "that it is done now");
+    desk.inbox.hear(desk.now, Event::ThreadWrote);
+    assert!(desk.inbox.to_save().is_none());
+}
+
+#[test]
+fn steps_out_of_order_are_refused() {
+    let mut desk = Desk::new();
+    let about = |number| crate::desk::about(number, "Task");
+    for number in [1, 2] {
+        let event = Event::ThreadStarted {
+            thread: id(number),
+            about: about(number),
+        };
+        desk.inbox.hear(desk.now, event);
+    }
+    let saved = String::from_utf8(desk.inbox.to_save().expect("it changed")).expect("text");
+    let first = desk.done + 1;
+    let step = |number: u64| format!("{{\"number\":{number},\"what\"");
+    assert!(saved.contains(&step(first)) && saved.contains(&step(first + 1)));
+    for number in [first, first - 1, first + 2] {
+        let bad = saved.replace(&step(first + 1), &step(number));
+        assert_eq!(open(bad.as_bytes()).err(), Some(Unreadable), "{number}");
+    }
 }

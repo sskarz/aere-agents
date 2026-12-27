@@ -42,7 +42,7 @@ impl Wants {
             } => {
                 let line = single_line(&tool, TOOL_CHARACTERS);
                 let kind = single_line(&kind, 40);
-                let is_whole = line == tool.trim() && kind != PLAN_KIND;
+                let is_whole = !line.is_empty() && line == tool.trim() && kind != PLAN_KIND;
                 let tool = if is_whole || kind == PLAN_KIND {
                     line
                 } else {
@@ -76,6 +76,11 @@ impl Wants {
                 (Self::Question(question), true)
             }
         }
+    }
+
+    /// "Always" would hold for it. Never for a plan.
+    pub(crate) fn can_be_allowed_for_good(&self) -> bool {
+        matches!(self, Self::Permission { kind, offers_always: true, .. } if single_line(kind, 40) != PLAN_KIND)
     }
 
     pub(crate) fn in_a_line(&self) -> String {
@@ -158,6 +163,8 @@ pub(crate) struct Ask {
     pub holds_turn: bool,
     /// The card says all there is to allow.
     pub is_whole: bool,
+    /// The agent asked for something that can be allowed for good.
+    pub offers_always: bool,
     /// Its card in the coordinator's chat.
     pub card: Option<Id>,
     pub is_notified: bool,
@@ -185,13 +192,17 @@ impl Ask {
         })
     }
 
-    /// `None`: what was pressed isn't on the card.
-    pub fn reply(&self, press: Press<'_>) -> Option<Reply> {
+    /// `None`: what was pressed isn't on the card in `place`.
+    pub fn reply(&self, place: Chat, press: Press<'_>) -> Option<Reply> {
+        if place != self.chat && place != Chat::Coordinator {
+            return None;
+        }
+        // Nothing is allowed that the card doesn't show: a plan it only names, or a command it cuts. Its own chat shows all of it.
+        let shows_all = place == self.chat || self.is_whole;
         match (&self.wants, press) {
             (Wants::Permission { .. }, Press::Deny) => Some(Reply::Deny),
-            // Nothing is allowed that the card doesn't show: a plan it only names, or a command it cuts.
-            (Wants::Permission { .. }, Press::AllowOnce) if self.is_whole => Some(Reply::AllowOnce),
-            (Wants::Permission { offers_always, .. }, Press::AllowHere) if *offers_always => {
+            (Wants::Permission { .. }, Press::AllowOnce) if shows_all => Some(Reply::AllowOnce),
+            (Wants::Permission { .. }, Press::AllowHere) if shows_all && self.offers_always => {
                 Some(Reply::AllowHere)
             }
             (Wants::Question(_), Press::Skip) => Some(Reply::Skip),

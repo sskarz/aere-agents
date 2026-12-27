@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::ask::Ask;
 use crate::forward::Forwards;
 use crate::note::{self, MAX_NOTES, Made, Note};
-use crate::text::{most_bytes, quoted, single_line};
+use crate::text::{quoted, single_line};
 use crate::thread::{self, Left, News, Thread, Turn, WORDS};
 use crate::{
     About, AwayLine, AwayPart, Chat, NotForwarded, Phrase, Press, Reply, Settled, Wants, time_away,
@@ -36,9 +36,10 @@ const MAX_ASKS: usize = 32;
 const MAX_ASKS_IN_ALL: usize = 100;
 /// Of a chat that has no more than this waiting, an ask gets its card however many there are.
 const ALWAYS_ASKS: usize = 2;
+const MAX_ASKS_AT_ALL: usize = 2 * MAX_ASKS_IN_ALL;
 const ASKS_PER_MINUTE: usize = 30;
 const MAX_NEWS: usize = 200;
-const MAX_SAVED_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 
 const DIGEST: &str = "digest";
 
@@ -118,7 +119,7 @@ pub enum Event {
         /// It ran only a command that looks after the chat itself ("/compact"), or one that showed nothing.
         is_quiet: bool,
     },
-    /// Its program ended. `failed`: why, when that wasn't meant to happen.
+    /// Its program ended. `failed`: why, when that wasn't meant to happen. If a turn ran, say how that ended before this.
     ProgramEnded {
         thread: Id,
         failed: Option<String>,
@@ -309,6 +310,13 @@ impl fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
+#[derive(Serialize, Deserialize)]
+struct Unshown {
+    chat: Chat,
+    request: Id,
+    holds_turn: bool,
+}
+
 /// Everything that outlives a restart.
 #[derive(Default, Serialize, Deserialize)]
 struct Kept {
@@ -323,15 +331,15 @@ struct Kept {
     #[serde(serialize_with = "without_secrets")]
     steps: VecDeque<Step>,
     notes: VecDeque<Note>,
-    /// Some were left out, there were too many.
-    older_left_out: bool,
-    /// The notes of a message that is among the steps, and whether some were left out before them.
-    telling: Option<(Vec<Note>, bool)>,
+    /// Some about these threads were left out, there were too many.
+    left_out: BTreeSet<Id>,
+    /// The notes of a message that is among the steps, and what it says was left out.
+    telling: Option<(Vec<Note>, BTreeSet<Id>)>,
     /// For when there is a chat.
     cards: VecDeque<Shown>,
     asks: Vec<Ask>,
-    /// More waits in these chats than there are asks.
-    crowded: BTreeSet<Chat>,
+    /// Questions that got no card, there were too many: with them there isn't only one.
+    unshown: Vec<Unshown>,
     threads: BTreeMap<Id, Thread>,
     reports: VecDeque<Report>,
     /// Of the newest report.
@@ -443,10 +451,9 @@ impl Inbox {
         }
         let mut inbox = Self::with(kept, chance);
         inbox.drop_asks(
-            |ask| ask.chat == Chat::Coordinator && ask.holds_turn,
+            |chat, _, holds_turn| chat == Chat::Coordinator && holds_turn,
             &Settled::TurnEnded,
         );
-        inbox.kept.crowded.clear();
         let threads: Vec<Id> = inbox.kept.threads.keys().copied().collect();
         for thread in threads {
             let is_cut_off = inbox.kept.threads[&thread].turn == Turn::Running;
@@ -486,14 +493,16 @@ impl Inbox {
         if let Some(step) = self.take_step(number) {
             self.is_unsaved = true;
             if matches!(step.what, Do::Tell(_))
-                && let Some((notes, older_left_out)) = self.kept.telling.take()
+                && let Some((notes, left_out)) = self.kept.telling.take()
             {
                 for note in notes.into_iter().rev() {
                     if self.kept.threads.contains_key(&note.thread) {
                         self.kept.notes.push_front(note);
                     }
                 }
-                self.kept.older_left_out |= older_left_out;
+                let threads = &self.kept.threads;
+                let left_out = left_out.into_iter().filter(|id| threads.contains_key(id));
+                self.kept.left_out.extend(left_out);
                 self.kept.told = self.kept.told.saturating_sub(1);
                 self.is_free = false;
                 self.fit_notes();
@@ -570,9 +579,8 @@ impl Inbox {
             }
             Event::CoordinatorFree => {
                 self.is_free = true;
-                self.kept.crowded.remove(&Chat::Coordinator);
                 self.drop_asks(
-                    |ask| ask.chat == Chat::Coordinator && ask.holds_turn,
+                    |chat, _, holds_turn| chat == Chat::Coordinator && holds_turn,
                     &Settled::TurnEnded,
                 );
             }
@@ -584,7 +592,7 @@ impl Inbox {
                 holds_turn,
             } => self.asked(now, chat, request, wants, holds_turn),
             Event::Settled { chat, request, how } => {
-                self.drop_asks(|ask| ask.chat == chat && ask.request == request, &how);
+                self.drop_asks(|of, one, _| of == chat && one == request, &how);
             }
             Event::TurnEnded {
                 thread,
@@ -607,6 +615,8 @@ impl Inbox {
                 if let Some(thread) = self.kept.threads.get_mut(&thread) {
                     self.is_unsaved |= Self::take_in_thread(now, thread, event);
                 }
+                // A thread that is shown again may bring the line that something was left out.
+                self.fit_notes();
             }
         }
     }
@@ -691,9 +701,7 @@ impl Inbox {
                 // What the person wrote goes first.
                 self.is_free = false;
                 self.last_artifact = None;
-                if !std::mem::replace(&mut self.kept.has_chat, true) {
-                    self.chat_began();
-                }
+                self.chat_began();
             }
         }
     }
@@ -704,8 +712,11 @@ impl Inbox {
         self.last_artifact = None;
     }
 
-    /// The person's first message to the coordinator: the cards that waited stand above it, then one for each open question.
+    /// The person's first words to the coordinator: the cards that waited stand above it, then one for each open question.
     fn chat_began(&mut self) {
+        if std::mem::replace(&mut self.kept.has_chat, true) {
+            return;
+        }
         for card in std::mem::take(&mut self.kept.cards) {
             self.step(Do::Show(card));
         }
@@ -740,7 +751,7 @@ impl Inbox {
                     .iter()
                     .enumerate()
                     .filter(|(_, ask)| ask.question().is_some() && is_here(&ask.chat));
-                let is_only = !self.kept.crowded.iter().any(is_here);
+                let is_only = !self.kept.unshown.iter().any(|one| is_here(&one.chat));
                 match (waiting.next(), waiting.next()) {
                     (Some((index, ask)), None)
                         if is_only
@@ -767,6 +778,8 @@ impl Inbox {
         // An answer is no new message: it can't be passed on, and doesn't make an older one new.
         if under.is_none() && answered.is_none() {
             self.person_wrote(at);
+        } else if answered.is_some() && at == Chat::Coordinator {
+            self.chat_began();
         }
         self.pass(now);
         match (answered, under) {
@@ -776,15 +789,26 @@ impl Inbox {
         }
     }
 
-    /// The person pressed something on a card. `false`: it is answered already, or that isn't on the card. Nothing is sent then.
-    pub fn pressed(&mut self, now: Duration, chat: Chat, request: Id, press: Press<'_>) -> bool {
-        let index = self.find_ask(chat, request);
-        let reply = index.and_then(|index| Some((index, self.kept.asks[index].reply(press)?)));
-        if let Some((index, reply)) = reply.clone() {
-            self.answer(index, reply);
-            self.pass(now);
-        }
-        reply.is_some()
+    /// The person pressed something in the chat `at`, on the card of a question (the chat that asked, and its id). `false`: it is
+    /// answered already, or that can't be pressed there. Nothing is sent then.
+    ///
+    /// In the coordinator's chat only what the card shows can be allowed. The asking chat has to show all of it.
+    pub fn pressed(
+        &mut self,
+        now: Duration,
+        at: Chat,
+        (chat, request): (Chat, Id),
+        press: Press<'_>,
+    ) -> bool {
+        let Some(index) = self.find_ask(chat, request) else {
+            return false;
+        };
+        let Some(reply) = self.kept.asks[index].reply(at, press) else {
+            return false;
+        };
+        self.answer(index, reply);
+        self.pass(now);
+        true
     }
 
     fn came_back(&mut self, now: Duration) {
@@ -873,16 +897,29 @@ impl Inbox {
                 None => return,
             },
         };
+        if self.find_ask(chat, request).is_some() {
+            return;
+        }
         let waiting = self.kept.asks.iter().filter(|ask| ask.chat == chat).count();
+        let all = self.kept.asks.len();
         let is_full = waiting >= MAX_ASKS
-            || waiting >= ALWAYS_ASKS && self.kept.asks.len() >= MAX_ASKS_IN_ALL;
+            || waiting >= ALWAYS_ASKS && all >= MAX_ASKS_IN_ALL
+            || all >= MAX_ASKS_AT_ALL;
         let times = self.asked_at.entry(chat).or_default();
         times.retain(|then| now.saturating_sub(*then) < MINUTE);
         if is_full || times.len() >= ASKS_PER_MINUTE {
-            self.kept.crowded.insert(chat);
+            let of_chat = self.kept.unshown.iter().filter(|one| one.chat == chat);
+            if matches!(wants, Wants::Question(_)) && of_chat.count() < MAX_ASKS {
+                self.kept.unshown.push(Unshown {
+                    chat,
+                    request,
+                    holds_turn,
+                });
+            }
             return;
         }
         times.push(now);
+        let offers_always = wants.can_be_allowed_for_good();
         let (wants, is_whole) = wants.fitted();
         let mut ask = Ask {
             chat,
@@ -891,6 +928,7 @@ impl Inbox {
             wants,
             holds_turn,
             is_whole,
+            offers_always,
             card: None,
             is_notified: false,
         };
@@ -933,8 +971,13 @@ impl Inbox {
         self.close(&ask, said);
     }
 
-    fn drop_asks(&mut self, which: impl Fn(&Ask) -> bool, how: &Settled) {
-        let dropped: Vec<Ask> = self.kept.asks.extract_if(.., |ask| which(ask)).collect();
+    /// `which`: by chat, request and whether it goes with the turn.
+    fn drop_asks(&mut self, which: impl Fn(Chat, Id, bool) -> bool, how: &Settled) {
+        self.kept
+            .unshown
+            .retain(|one| !which(one.chat, one.request, one.holds_turn));
+        let which = |ask: &mut Ask| which(ask.chat, ask.request, ask.holds_turn);
+        let dropped: Vec<Ask> = self.kept.asks.extract_if(.., which).collect();
         for ask in dropped {
             self.close(&ask, ask.ended(how));
         }
@@ -1001,8 +1044,7 @@ impl Inbox {
         }
         times.push_back(now);
         thread.last_report = Some((now, text.clone()));
-        thread.has_reported = true;
-        thread.is_done = is_done;
+        thread.reported(is_done);
         let about = thread.about.clone();
         self.is_unsaved = true;
         self.kept.report += 1;
@@ -1037,7 +1079,7 @@ impl Inbox {
         let Some(thread) = self.kept.threads.get_mut(&id) else {
             return;
         };
-        // Its program ended already, or this was said twice.
+        // Its program ended before, and that was told.
         if thread.turn != Turn::Running {
             return;
         }
@@ -1048,9 +1090,8 @@ impl Inbox {
             thread.hold(now);
         }
         let chat = Chat::Thread(id);
-        self.kept.crowded.remove(&chat);
         self.drop_asks(
-            |ask| ask.chat == chat && ask.holds_turn,
+            |of, _, holds_turn| of == chat && holds_turn,
             &Settled::TurnEnded,
         );
         if !goes_on {
@@ -1063,19 +1104,18 @@ impl Inbox {
             return;
         };
         let chat = Chat::Thread(id);
-        self.kept.crowded.remove(&chat);
         let (how, left) = match failed {
             Some(why) => {
                 let had_work = thread.turn != Turn::None || thread.hold.is_some();
                 thread.program_ended();
                 thread.has_failed = true;
-                self.drop_asks(|ask| ask.chat == chat, &Settled::ThreadEnded);
+                self.drop_asks(|of, _, _| of == chat, &Settled::ThreadEnded);
                 (TurnEnd::Failed(why), had_work.then_some(Left::Nothing))
             }
             None => {
                 let left = thread.rested();
                 self.drop_asks(
-                    |ask| ask.chat == chat && ask.holds_turn,
+                    |of, _, holds_turn| of == chat && holds_turn,
                     &Settled::ThreadEnded,
                 );
                 (TurnEnd::Finished, left)
@@ -1096,9 +1136,10 @@ impl Inbox {
         };
         let ended_well = how == TurnEnd::Finished;
         thread.has_failed = matches!(how, TurnEnd::Failed(_));
-        let resolves = std::mem::take(&mut thread.is_done)
+        // What still runs may bring something up: it is resolved after that.
+        let resolves = left != Left::Running
+            && std::mem::take(&mut thread.is_done)
             && ended_well
-            && left != Left::Running
             && !is_asking;
         // The person's own housekeeping, or their Stop: they know. A report said it already. Or they sit in front of it.
         let is_known = is_quiet && ended_well
@@ -1168,8 +1209,9 @@ impl Inbox {
     fn deleted(&mut self, id: Id) {
         let chat = Chat::Thread(id);
         self.kept.threads.remove(&id);
-        self.kept.crowded.remove(&chat);
         self.asked_at.remove(&chat);
+        self.kept.unshown.retain(|one| one.chat != chat);
+        self.kept.left_out.remove(&id);
         self.forwards.forget(id);
         let asks: Vec<Ask> = self
             .kept
@@ -1318,23 +1360,43 @@ impl Inbox {
         self.fit_notes();
     }
 
-    /// Lines about artifacts go first: their cards are there, and nothing waits for them. Then what isn't urgent, the oldest first.
+    /// What goes first when there are too many: lines about artifacts (their cards are there, and nothing waits for them), then what is
+    /// older than another note about the same thread, so that no thread takes the others' places. The oldest of those.
     fn fit_notes(&mut self) {
-        let kept = &mut self.kept;
-        while kept.notes.len() + usize::from(kept.older_left_out) > MAX_NOTES {
+        while self.kept.notes.len() + usize::from(self.leaves_out()) > MAX_NOTES {
+            let notes = &self.kept.notes;
+            let place = |(at, note): &(usize, &Note)| {
+                let mut later = notes.iter().skip(at + 1);
+                let is_newest =
+                    !later.any(|one| one.thread == note.thread && one.artifact.is_none());
+                (note.artifact.is_none(), is_newest, note.is_urgent)
+            };
             // The first of those that are alike.
-            let place = |(_, note): &(usize, &Note)| (note.artifact.is_none(), note.is_urgent);
-            let least = kept.notes.iter().enumerate().min_by_key(place);
+            let least = notes.iter().enumerate().min_by_key(place);
             let least = least.map_or(0, |(at, _)| at);
-            let gone = kept.notes.remove(least);
-            kept.older_left_out |= gone.is_some_and(|note| note.artifact.is_none());
+            if let Some(gone) = self
+                .kept
+                .notes
+                .remove(least)
+                .filter(|gone| gone.artifact.is_none())
+            {
+                self.kept.left_out.insert(gone.thread);
+            }
         }
     }
 
-    fn is_held(&self, note: &Note) -> bool {
+    /// Whether the next message has to say that something was left out.
+    fn leaves_out(&self) -> bool {
+        self.kept
+            .left_out
+            .iter()
+            .any(|thread| !self.is_hidden(*thread))
+    }
+
+    fn is_hidden(&self, thread: Id) -> bool {
         self.kept
             .threads
-            .get(&note.thread)
+            .get(&thread)
             .is_some_and(|thread| thread.is_hidden)
     }
 
@@ -1352,10 +1414,10 @@ impl Inbox {
         // Artifacts alone are no reason for a turn.
         let notes = || {
             let notes = self.kept.notes.iter();
-            notes.filter(|note| note.artifact.is_none() && !self.is_held(note))
+            notes.filter(|note| note.artifact.is_none() && !self.is_hidden(note.thread))
         };
         // Something was left out: that is said even when nothing else is left to say.
-        let left_out = self.kept.older_left_out.then_some(None);
+        let left_out = self.leaves_out().then_some(None);
         let first = notes().map(|note| note.at).min().or(left_out)?;
         // From before a restart: it waited long enough.
         let Some(first) = first else {
@@ -1381,13 +1443,18 @@ impl Inbox {
 
     fn tell(&mut self) {
         let notes = std::mem::take(&mut self.kept.notes);
-        let (held, going): (Vec<_>, Vec<_>) =
-            notes.into_iter().partition(|note| self.is_held(note));
+        let (held, going): (Vec<_>, Vec<_>) = notes
+            .into_iter()
+            .partition(|note| self.is_hidden(note.thread));
         self.kept.notes = held.into();
-        let older_left_out = std::mem::take(&mut self.kept.older_left_out);
+        let left_out = std::mem::take(&mut self.kept.left_out);
+        let (held, left_out): (BTreeSet<_>, BTreeSet<_>) = left_out
+            .into_iter()
+            .partition(|thread| self.is_hidden(*thread));
+        self.kept.left_out = held;
         let lines: Vec<&str> = going.iter().map(|note| note.line.as_str()).collect();
-        let text = note::message(&lines, older_left_out, (self.chance)());
-        self.kept.telling = Some((going, older_left_out));
+        let text = note::message(&lines, !left_out.is_empty(), (self.chance)());
+        self.kept.telling = Some((going, left_out));
         self.kept.told += 1;
         self.is_free = false;
         self.something_came();
@@ -1485,5 +1552,6 @@ fn keep_newest<T>(list: &mut VecDeque<T>, most: usize) {
 
 fn is_within(text: &str, characters: usize) -> bool {
     text.len() <= characters
-        || text.len() <= most_bytes(characters) && text.graphemes(true).nth(characters).is_none()
+        || text.len() <= characters.saturating_mul(12)
+            && text.graphemes(true).nth(characters).is_none()
 }

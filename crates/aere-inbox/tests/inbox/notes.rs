@@ -515,37 +515,91 @@ fn artifacts_take_no_place_from_what_happened() {
 }
 
 #[test]
-fn what_is_urgent_stays_and_what_was_left_out_is_said() {
-    let mut desk = Desk::with_threads(6);
+fn no_thread_takes_the_others_places() {
+    let mut desk = Desk::with_threads(3);
     desk.hear(Event::CoordinatorBusy);
-    desk.end(1, TurnEnd::Failed("No network".into()));
-    for number in 0..15_u32 {
-        desk.report(number % 5 + 2, &format!("update {number}"));
+    desk.end(3, TurnEnd::Failed("No network".into()));
+    desk.ask_person(Chat::Thread(id(1)), "q");
+    desk.report(2, "important");
+    for number in 0..15 {
+        desk.report(1, &format!("update {number}"));
         desk.after(20);
     }
-    // The coordinator reads all the others by itself.
-    let read = desk.inbox.reports().map(|report| report.number).collect();
-    desk.hear(Event::CoordinatorRead(read));
+    desk.report(2, "also important");
     desk.hear(Event::CoordinatorFree);
     let told = lines(desk.last_told());
-    assert!(told.len() == 2 && told[0].contains("left out") && told[1].ends_with("No network"));
+    assert_eq!(told.len(), MAX_NOTES);
+    assert!(
+        told[0].contains("left out") && told[1].ends_with("No network"),
+        "{told:?}"
+    );
+    assert!(told[10].ends_with("update 14") && told[11].ends_with("also important"));
+}
 
-    // Also when nothing else is left.
+#[test]
+fn of_as_many_threads_the_urgent_ones_stay() {
+    let mut desk = Desk::with_threads(20);
+    desk.hear(Event::CoordinatorBusy);
+    desk.end(1, TurnEnd::Failed("No network".into()));
+    for number in 2..=20 {
+        desk.report(number, "routine");
+    }
+    desk.hear(Event::CoordinatorFree);
+    desk.after(20);
+    let told = lines(desk.last_told());
+    assert!(
+        told[1].ends_with("No network") && told[2].contains("t11"),
+        "{told:?}"
+    );
+}
+
+/// t1 and t2 report more than there is room for, and the coordinator reads what is left of it by itself.
+fn left_out() -> Desk {
+    let mut desk = Desk::with_threads(3);
+    desk.hear(Event::CoordinatorBusy);
     for number in 0..15_u32 {
-        desk.report(number % 5 + 2, &format!("more {number}"));
+        desk.report(number % 2 + 1, &format!("update {number}"));
         desk.after(20);
     }
     let read = desk.inbox.reports().map(|report| report.number).collect();
     desk.hear(Event::CoordinatorRead(read));
+    desk
+}
+
+#[test]
+fn what_was_left_out_is_said_also_when_nothing_else_is_left() {
+    let mut desk = left_out();
     desk.hear(Event::CoordinatorFree);
     assert!(
         desk.last_told().starts_with("Thread updates."),
         "{}",
         desk.last_told()
     );
+    assert_eq!(lines(desk.last_told()).len(), 1);
     desk.hear(Event::CoordinatorFree);
     desk.after(600);
-    assert_eq!(desk.told.len(), 2, "once");
+    assert_eq!(desk.told.len(), 1, "once");
+}
+
+#[test]
+fn nothing_is_said_about_a_thread_that_is_hidden_or_gone() {
+    let hidden = |thread, is| Event::Hidden { thread, is };
+    let mut desk = left_out();
+    desk.hear(hidden(id(1), true));
+    desk.hear(hidden(id(2), true));
+    for number in 0..30 {
+        desk.report(1, &format!("more {number}"));
+        desk.after(20);
+    }
+    desk.hear(Event::CoordinatorFree);
+    desk.after(600);
+    assert!(desk.told.is_empty());
+    desk.hear(Event::Deleted { thread: id(1) });
+    desk.after(600);
+    assert!(desk.told.is_empty());
+    desk.hear(hidden(id(2), false));
+    assert_eq!(desk.told.len(), 1, "it came back");
+    assert_eq!(lines(desk.last_told()).len(), 1);
 }
 
 #[test]
@@ -719,4 +773,28 @@ fn nothing_rings_while_nothing_waits() {
     assert!(desk.inbox.wakes_at() > Some(desk.now + Duration::from_secs(60)));
     desk.after(120);
     assert_eq!(desk.inbox.wakes_at(), None);
+}
+
+#[test]
+fn a_thread_that_comes_back_makes_no_message_too_long() {
+    let mut desk = Desk::with_threads(13);
+    desk.hear(Event::CoordinatorBusy);
+    desk.hear(Event::Hidden {
+        thread: id(1),
+        is: true,
+    });
+    for number in 0..2 {
+        desk.report(1, &format!("update {number}"));
+        desk.after(20);
+    }
+    for number in 2..=13 {
+        desk.report(number, "routine");
+    }
+    desk.hear(Event::Hidden {
+        thread: id(1),
+        is: false,
+    });
+    desk.hear(Event::CoordinatorFree);
+    desk.after(120);
+    assert_eq!(lines(desk.last_told()).len(), MAX_NOTES);
 }

@@ -439,6 +439,9 @@ fn a_thread_that_is_done_is_not_resolved_while_its_command_runs() {
     desk.end(1, TurnEnd::Finished);
     desk.after(3_600);
     assert!(desk.resolved.is_empty());
+    desk.background(1, 0, false);
+    desk.after(8);
+    assert_eq!(desk.resolved, [id(1)]);
 }
 
 #[test]
@@ -508,11 +511,8 @@ fn a_deleted_thread_takes_its_steps_along() {
     let (cards, now) = (desk.shown.len(), desk.now);
     for number in [1, 2] {
         let thread = id(number);
-        let press = aere_inbox::Press::Skip;
-        assert!(
-            desk.inbox
-                .pressed(now, Chat::Thread(thread), named("q"), press)
-        );
+        let (at, press) = (Chat::Thread(thread), aere_inbox::Press::Skip);
+        assert!(desk.inbox.pressed(now, at, (at, named("q")), press));
         desk.inbox.report(now, thread, "one", true, 0);
         let (how, is_quiet) = (TurnEnd::Finished, false);
         desk.inbox.hear(
@@ -528,4 +528,45 @@ fn a_deleted_thread_takes_its_steps_along() {
     assert_eq!(desk.shown.len(), cards + 1, "only the other one's report");
     assert!(desk.answers.len() == 1 && desk.answers[0].0 == Chat::Thread(id(2)));
     assert_eq!(desk.resolved, [id(2)]);
+}
+
+#[test]
+fn a_report_has_what_was_said_before_it() {
+    let mut desk = in_background(false);
+    desk.background(1, 1, true);
+    desk.say(1, "The server is up.");
+    desk.report(1, "The server is up");
+    desk.background(1, 1, false);
+    desk.after(3_600);
+    desk.background(1, 0, false);
+    desk.after(600);
+    assert!(desk.ends().is_empty(), "{:?}", desk.ends());
+}
+
+#[test]
+fn a_turn_that_ends_with_its_program_is_told_once() {
+    for how in [TurnEnd::Finished, TurnEnd::Failed("It was closed".into())] {
+        let mut desk = Desk::with_threads(1);
+        desk.say(1, "All done.");
+        desk.hear(Event::ProgramEnded {
+            thread: id(1),
+            failed: None,
+        });
+        desk.end(1, how);
+        assert_eq!(desk.ends(), ["Finished: All done."]);
+    }
+}
+
+#[test]
+fn last_words_are_said_once() {
+    let mut desk = Desk::with_threads(1);
+    desk.say(1, "All done.");
+    desk.end(1, TurnEnd::Finished);
+    desk.background(1, 1, false);
+    desk.hear(Event::TurnQueued { thread: id(1) });
+    desk.hear(Event::ProgramEnded {
+        thread: id(1),
+        failed: Some("It crashed".into()),
+    });
+    assert_eq!(desk.ends(), ["Finished: All done.", "Failed: It crashed"]);
 }

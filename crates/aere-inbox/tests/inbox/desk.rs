@@ -287,8 +287,14 @@ impl Desk {
         typed
     }
 
+    /// On the card in the coordinator's chat.
     pub fn press(&mut self, chat: Chat, request: &str, press: Press<'_>) -> bool {
-        let is_sent = self.inbox.pressed(self.now, chat, named(request), press);
+        self.press_in(Chat::Coordinator, chat, request, press)
+    }
+
+    pub fn press_in(&mut self, at: Chat, chat: Chat, request: &str, press: Press<'_>) -> bool {
+        let of = (chat, named(request));
+        let is_sent = self.inbox.pressed(self.now, at, of, press);
         self.work();
         is_sent
     }

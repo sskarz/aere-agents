@@ -177,6 +177,15 @@ impl Thread {
         self.phrase = None;
     }
 
+    pub fn reported(&mut self, is_done: bool) {
+        self.has_reported = true;
+        self.is_done = is_done;
+        if let Some(hold) = &mut self.hold {
+            // The report has what was said before it.
+            hold.said_more = false;
+        }
+    }
+
     /// Whether this has to outlive a restart: a turn that is cut off is told as that, whatever it said.
     pub fn said(&mut self, now: Duration, words: &str) -> bool {
         self.last_sign = now;
@@ -275,6 +284,8 @@ impl Thread {
 
     /// The agent's program ended without anything going wrong. `Some`: with it ended what it ran.
     pub fn rested(&mut self) -> Option<Left> {
+        // Nobody said how its turn ended. That is told too.
+        let was_running = self.turn == Turn::Running;
         let left = if self.tasks > 0 {
             Left::Stopped
         } else {
@@ -282,7 +293,7 @@ impl Thread {
         };
         let left = self.end_hold(left);
         self.program_ended();
-        left
+        left.or(was_running.then_some(Left::Nothing))
     }
 
     pub fn program_ended(&mut self) {
@@ -301,6 +312,7 @@ impl Thread {
 
     /// As the list of threads shows it.
     pub fn standing(&self, is_asking: bool, last: Option<News>) -> Standing {
+        let had_reported = self.hold.as_ref().is_some_and(|hold| hold.had_reported);
         if is_asking {
             Standing::Waiting
         } else if self.is_at_work() {
@@ -313,7 +325,9 @@ impl Thread {
             match last {
                 Some(News::Failed) => Standing::Failed,
                 Some(News::Reported) => Standing::Reported,
-                None | Some(News::Artifact) if self.has_reported => Standing::Reported,
+                None | Some(News::Artifact) if self.has_reported || had_reported => {
+                    Standing::Reported
+                }
                 _ => Standing::Paused,
             }
         }
