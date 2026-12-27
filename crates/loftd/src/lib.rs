@@ -6,6 +6,7 @@ pub mod bridge;
 mod conn;
 pub mod device_cli;
 mod http;
+mod inbox;
 pub mod mcp;
 mod mcp_automations;
 mod mcp_devices;

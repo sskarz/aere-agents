@@ -173,7 +173,7 @@ fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'
 
 /// How a request proved its session.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Proof {
+enum Proof {
     /// A browser's cookie: sent automatically, so the request's origin
     /// matters.
     Cookie,
@@ -214,28 +214,40 @@ fn session(ctx: &Ctx, headers: &HeaderMap, key: Option<&str>) -> Option<(Authed,
         .map(|a| (a, Proof::Cookie))
 }
 
+/// Whether a request comes from somebody signed in, by a cookie without its
+/// page key too.
+fn has_session(ctx: &Ctx, headers: &HeaderMap) -> bool {
+    session_cookies(headers).any(|secret| ctx.web.auth.has_cookie(secret))
+        || session(ctx, headers, None).is_some()
+}
+
 /// Who is asking to open the WebSocket.
-pub(crate) struct WsCaller {
-    /// It comes from our own page (or from a non-browser client, which
-    /// proves itself with a bearer session rather than a cookie).
-    pub origin_ok: bool,
-    /// For a cookie, the page key comes as the first message: a browser
-    /// can't put it anywhere else.
-    pub proof: Proof,
+pub(crate) enum WsCaller {
+    Known(Authed),
+    /// Whoever has the page key to one of these cookies' secrets. It comes
+    /// as the first message: a browser can't put it anywhere else.
+    Cookies(Vec<String>),
 }
 
-/// The session of a request, a cookie's without its page key too.
-fn has_session(ctx: &Ctx, headers: &HeaderMap) -> Option<(Authed, Proof)> {
-    session(ctx, headers, None).or_else(|| {
-        let authed = session_cookies(headers).find_map(|s| ctx.web.auth.has_cookie(s))?;
-        Some((authed, Proof::Cookie))
-    })
-}
-
-pub(crate) fn ws_session(ctx: &Ctx, headers: &HeaderMap, host: &str) -> Option<(Authed, WsCaller)> {
-    let (authed, proof) = has_session(ctx, headers)?;
-    let origin_ok = from_our_origin(headers, host, proof == Proof::Cookie);
-    Some((authed, WsCaller { origin_ok, proof }))
+/// Who asks for the WebSocket, and whether from our own page (or a program
+/// that isn't a browser, which has a bearer session and no cookie). `None`:
+/// nobody who is signed in.
+pub(crate) fn ws_caller(ctx: &Ctx, headers: &HeaderMap, host: &str) -> Option<(WsCaller, bool)> {
+    let caller = match session(ctx, headers, None) {
+        Some((authed, _)) => WsCaller::Known(authed),
+        None => {
+            let cookies: Vec<_> = session_cookies(headers)
+                .filter(|secret| ctx.web.auth.has_cookie(secret))
+                .map(str::to_owned)
+                .collect();
+            if cookies.is_empty() {
+                return None;
+            }
+            WsCaller::Cookies(cookies)
+        }
+    };
+    let cookie = matches!(caller, WsCaller::Cookies(_));
+    Some((caller, from_our_origin(headers, host, cookie)))
 }
 
 /// A request that changes something (or opens the WebSocket) must come from
@@ -655,7 +667,7 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Bo
     let headers = request.headers();
     // A script can't be loaded with a header, and the app's own files are no
     // secret: the cookie will do.
-    if !asset.public && has_session(ctx, headers).is_none() {
+    if !asset.public && !has_session(ctx, headers) {
         return text(StatusCode::UNAUTHORIZED, "Sign in first.\n");
     }
 

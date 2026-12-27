@@ -98,7 +98,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 - **Session:** the reply sets a cookie holding another 256-bit secret: `HttpOnly`, `SameSite=Strict`, `Path=/`, and over HTTPS `Secure` with the `__Host-` prefix. Page scripts never see it. Only its SHA-256 is kept, in memory and in `<home>/web/sessions.json` (0600), so that file signs nobody in.
 - **Page key** (changed for Aere Agents): a cookie goes to every port of its host, so to any other server there. The reply to pairing therefore also holds a third 256-bit secret, which the page keeps in its `localStorage` (one port's own). The cookie opens nothing but the app's files without it: `/api/session` and `/api/logout` want it in `X-Agentloft-Key`, `/api/file` as `key` in the address (a `<video>` sends no headers), and on the WebSocket it is the first message, before the hello. Kept as a SHA-256 beside the cookie's. Sessions from before it pair again.
 - Sessions expire (`session_days`, default 30), can be revoked one at a time or all at once, and a revoked session's WebSockets are closed at once (close code 4401, which sends the page back to pairing).
-- **Rate limiting:** five wrong tokens from one address (one IPv6 /64) in a minute lock it out for a minute, right token included; fifty from everywhere trip a global brake.
+- **Rate limiting:** five wrong tokens from one address (one IPv6 /64) in a minute lock it out for a minute; fifty from everywhere trip a global brake. The right token always works: behind a proxy everybody has the same address.
 - Everything but the page shell needs a session: the app's files, `/api/session`, and the WebSocket upgrade.
 
 **Browser attacks**
@@ -140,7 +140,7 @@ allow_browser = true        # the same rule, for the daemon's browser (ADR-0017)
 - **A browser session is as powerful as a shell.** It can ask an agent to run commands and approve them, and on a local-only listener it gets a terminal outright. `RemotePolicy` is hygiene: it stops a stolen session from making itself permanent (new binary paths, web settings) or wider (arbitrary files; a terminal, once the listener is reachable from elsewhere). It is not a sandbox.
 - A process already running as the user. It can read the app's key to the Unix socket (`docs/who-may.md`).
 - A pairing link the user gives away. Treat it like a password; "New link" replaces it.
-- Cookies are not port-scoped: another server on `localhost` receives ours. It opens nothing without the page key. A remote attacker cannot reach a loopback listener at all. Over HTTPS the `__Host-` cookie is tied to the host.
+- Cookies are not port-scoped: another server on `localhost` receives ours. It opens nothing without the page key. Another program that listens on our own address and port while we don't (web access off, the daemon stopped) is the same origin to a browser: a page opened from it gets both. A remote attacker cannot reach a loopback listener at all. Over HTTPS the `__Host-` cookie is tied to the host.
 
 ### 5. Designed for remote use later
 

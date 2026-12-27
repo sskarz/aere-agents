@@ -1509,7 +1509,7 @@ pub struct EventEnvelope {
     pub event: Event,
 }
 
-/// Domain events. Persisted in the daemon's event log and fanned out to
+/// Domain events. Applied to what the daemon keeps and fanned out to
 /// subscribers. Each variant carries the full new state of the entity it
 /// touches, so clients can apply them without extra queries.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

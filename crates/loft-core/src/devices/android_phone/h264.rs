@@ -85,7 +85,7 @@ impl Splitter {
             if self.buf[i] == 0 && self.buf[i + 1] == 0 && self.buf[i + 2] == 1 {
                 if let Some(s) = self.start {
                     let nal = trim_zeros(&self.buf[s..i]).to_vec();
-                    self.nal(nal, &mut out);
+                    self.nal(nal, &mut out)?;
                 }
                 self.start = Some(i + 3);
                 i += 3;
@@ -103,16 +103,8 @@ impl Splitter {
             self.scanned -= cut;
         }
         let picture: usize = self.au.iter().map(Vec::len).sum();
-        let too_large = self.buf.len() + picture > MAX_PICTURE
-            || self.au.len() > MAX_SLICES
-            || [&self.sps, &self.pps]
-                .into_iter()
-                .flatten()
-                .any(|set| set.len() > MAX_PARAMS);
-        anyhow::ensure!(
-            !too_large,
-            "the phone's video has a picture that is too large"
-        );
+        let too_large = self.buf.len() + picture > MAX_PICTURE || self.au.len() > MAX_SLICES;
+        anyhow::ensure!(!too_large, TOO_LARGE);
         Ok(out)
     }
 
@@ -132,17 +124,17 @@ impl Splitter {
     }
 
     /// The stream paused: what was read last is complete.
-    pub fn flush(&mut self) -> Vec<Unit> {
+    pub fn flush(&mut self) -> anyhow::Result<Vec<Unit>> {
         let mut out = Vec::new();
         if let Some(s) = self.start.take() {
             let nal = trim_zeros(&self.buf[s..]).to_vec();
             self.flushed_tail = !nal.is_empty();
-            self.nal(nal, &mut out);
+            self.nal(nal, &mut out)?;
         }
         self.buf.clear();
         self.scanned = 0;
         self.end_picture(&mut out);
-        out
+        Ok(out)
     }
 
     fn end_picture(&mut self, out: &mut Vec<Unit>) {
@@ -154,8 +146,18 @@ impl Splitter {
         }
     }
 
-    fn nal(&mut self, nal: Vec<u8>, out: &mut Vec<Unit>) {
-        let Some(&header) = nal.first() else { return };
+    fn nal(&mut self, nal: Vec<u8>, out: &mut Vec<Unit>) -> anyhow::Result<()> {
+        let Some(&header) = nal.first() else {
+            return Ok(());
+        };
+        if matches!(header & 0x1f, 7 | 8) {
+            // Each change of a set is given on with both.
+            let changes = out.iter().filter(|u| matches!(u, Unit::Params { .. }));
+            anyhow::ensure!(
+                nal.len() <= MAX_PARAMS && changes.count() < MAX_CHANGES,
+                TOO_LARGE
+            );
+        }
         match header & 0x1f {
             // A slice: the first of a picture (first_mb_in_slice = 0, a
             // single 1 bit) ends the picture before it.
@@ -188,5 +190,6 @@ impl Splitter {
             6 | 9 => self.end_picture(out),
             _ => {}
         }
+        Ok(())
     }
 }

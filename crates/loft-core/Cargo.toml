@@ -24,8 +24,6 @@ ignore.workspace = true
 portable-pty.workspace = true
 serde.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
-futures.workspace = true
 # Captured JSON keeps its keys in order (bodies, and the exchanges agents read).
 serde_json = { workspace = true, features = ["preserve_order"] }
 toml.workspace = true

@@ -9,10 +9,10 @@
 //! session is revoked or expires, the listener stops, or the browser stops
 //! answering pings.
 
-use super::auth::{Authed, Revoked};
-use super::http::{Body, Ctx, Proof};
+use super::auth::{Authed, Revoked, Shown};
+use super::http::{Body, Ctx, WsCaller};
 use crate::conn::{self, Peer};
-use crate::outbox::Outbox;
+use crate::outbox::{Outbox, Stalled, WRITE_TIMEOUT};
 use bytes::Bytes;
 use futures::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Empty};
@@ -33,8 +33,6 @@ use tokio_tungstenite::tungstenite::{Message, handshake::derive_accept_key};
 const PING_EVERY: Duration = Duration::from_secs(25);
 /// No message or pong for this long: the browser is gone.
 const DEAD_AFTER: Duration = Duration::from_secs(75);
-/// One write stuck for this long: the browser isn't reading.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Close code telling the page its session is over (pair again), as
 /// opposed to a dropped connection (reconnect).
@@ -84,10 +82,10 @@ fn header_has(request: &Request<Incoming>, name: header::HeaderName, token: &str
 
 /// `GET /ws`: check the caller, then switch protocols.
 pub(crate) fn upgrade(mut request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
-    let Some((authed, caller)) = super::http::ws_session(ctx, request.headers(), host) else {
+    let Some((caller, origin_ok)) = super::http::ws_caller(ctx, request.headers(), host) else {
         return refuse(StatusCode::UNAUTHORIZED, "Sign in first.\n");
     };
-    if !caller.origin_ok {
+    if !origin_ok {
         tracing::warn!(peer = %ctx.peer, "web access: refused a cross-site WebSocket");
         return refuse(StatusCode::FORBIDDEN, "Cross-site request refused.\n");
     }
@@ -113,12 +111,12 @@ pub(crate) fn upgrade(mut request: Request<Incoming>, ctx: &Ctx, host: &str) -> 
                 config.max_message_size = Some(MAX_REMOTE_FRAME_LEN);
                 config.max_frame_size = Some(MAX_REMOTE_FRAME_LEN);
                 let socket = WebSocketStream::from_raw_socket(
-                    TokioIo::new(upgraded),
+                    Stalled::new(TokioIo::new(upgraded), WRITE_TIMEOUT),
                     Role::Server,
                     Some(config),
                 )
                 .await;
-                session(socket, ctx, authed, caller.proof).await;
+                session(socket, ctx, caller).await;
             }
             Err(err) => tracing::debug!(%err, "web access: upgrade failed"),
         }
@@ -142,22 +140,30 @@ fn close(code: u16, reason: &'static str) -> Message {
     }))
 }
 
-/// Whether the first message, soon, is the page key of `authed`'s session.
-async fn shows_key<S>(socket: &mut WebSocketStream<S>, ctx: &Ctx, authed: &Authed) -> bool
+/// Whose session it is by the first message, soon: the page key to one of
+/// `cookies`.
+async fn by_page_key<S>(
+    socket: &mut WebSocketStream<S>,
+    ctx: &Ctx,
+    cookies: &[String],
+) -> Option<Authed>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let first = tokio::time::timeout(conn::KEY_TIME, socket.next()).await;
     let Ok(Some(Ok(Message::Text(first)))) = first else {
-        return false;
+        return None;
     };
-    match serde_json::from_str(&first) {
-        Ok(ClientMsg::Key { key }) => ctx.web.auth.is_page_key(&authed.id, key.expose()),
-        _ => false,
-    }
+    let Ok(ClientMsg::Key { key }) = serde_json::from_str(&first) else {
+        return None;
+    };
+    let key = Some(key.expose());
+    cookies
+        .iter()
+        .find_map(|secret| ctx.web.auth.authenticate(Shown::Cookie { secret, key }))
 }
 
-async fn session<S>(mut socket: WebSocketStream<S>, ctx: Ctx, authed: Authed, proof: Proof)
+async fn session<S>(mut socket: WebSocketStream<S>, ctx: Ctx, caller: WsCaller)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -168,16 +174,16 @@ where
     }
     let mut revocations = ctx.web.auth.revocations();
     // The cookie alone may come from another server on this host.
-    if proof == Proof::Cookie && !shows_key(&mut socket, &ctx, &authed).await {
-        tracing::warn!(peer = %ctx.peer, "web access: a WebSocket without its page's key");
+    let authed = match caller {
+        WsCaller::Known(authed) => Some(authed),
+        WsCaller::Cookies(cookies) => by_page_key(&mut socket, &ctx, &cookies).await,
+    };
+    // Or signed out since it asked.
+    let Some(authed) = authed.filter(|authed| ctx.web.auth.is_live(&authed.id)) else {
+        tracing::warn!(peer = %ctx.peer, "web access: a WebSocket without a session's page key");
         let _ = socket.send(close(CLOSE_SIGNED_OUT, "signed out")).await;
         return;
-    }
-    // Signed out since it asked.
-    if !ctx.web.auth.is_live(&authed.id) {
-        let _ = socket.send(close(CLOSE_SIGNED_OUT, "signed out")).await;
-        return;
-    }
+    };
     let _connected = ctx.web.auth.connected(&authed.id);
     let (mut sink, mut source) = socket.split();
     tracing::info!(peer = %ctx.peer, session = %authed.id, "web access: connected");
@@ -211,97 +217,108 @@ where
     // Settled by the browser's first message, its hello.
     let mut greeted = false;
     let mut deflate = false;
-    let mut place = None;
 
-    let farewell = loop {
-        tokio::select! {
-            // A message is read once there is a place for it: waiting for
-            // one below would keep what the browser is sent from going out,
-            // which is what makes places.
-            free = frames_tx.reserve(), if place.is_none() => match free {
-                Ok(free) => {
-                    place = Some(free);
-                    heard = Instant::now();
-                }
-                Err(_) => break Some(close(1011, "closed")),
-            },
-            incoming = source.next(), if place.is_some() => match incoming {
-                Some(Ok(message)) => {
-                    heard = Instant::now();
-                    let frame = match message {
-                        Message::Text(text) => Bytes::from(text),
-                        Message::Binary(bytes) => bytes,
-                        Message::Close(_) => break None,
-                        // Pings are answered by the library; pongs only
-                        // prove the browser is there.
-                        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
-                    };
-                    if !greeted {
-                        greeted = true;
-                        deflate = offers_deflate(&frame);
+    let talk = async {
+        let mut place = None;
+        loop {
+            tokio::select! {
+                // A message is read once there is a place for it: waiting for
+                // one below would keep what the browser is sent from going out,
+                // which is what makes places.
+                free = frames_tx.reserve(), if place.is_none() => match free {
+                    Ok(free) => {
+                        place = Some(free);
+                        heard = Instant::now();
                     }
-                    if let Some(place) = place.take() {
-                        place.send(frame);
+                    Err(_) => break Some(close(1011, "closed")),
+                },
+                incoming = source.next(), if place.is_some() => match incoming {
+                    Some(Ok(message)) => {
+                        heard = Instant::now();
+                        let frame = match message {
+                            Message::Text(text) => Bytes::from(text),
+                            Message::Binary(bytes) => bytes,
+                            Message::Close(_) => break None,
+                            // Pings are answered by the library; pongs only
+                            // prove the browser is there.
+                            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
+                        };
+                        if !greeted {
+                            greeted = true;
+                            deflate = offers_deflate(&frame);
+                        }
+                        if let Some(place) = place.take() {
+                            place.send(frame);
+                        }
                     }
-                }
-                // An oversized or malformed frame, or the socket dropped.
-                Some(Err(err)) => {
-                    tracing::debug!(%err, session = %authed.id, "web access: socket error");
-                    break Some(close(1009, "message too big or malformed"));
-                }
-                None => break None,
-            },
-            outgoing = waiting.next() => match outgoing {
-                Some(mut waiting) => {
-                    let json = std::mem::take(&mut waiting.bytes);
-                    let Some(message) = to_message(json, deflate) else { continue };
-                    match tokio::time::timeout(WRITE_TIMEOUT, sink.send(message)).await {
-                        Ok(Ok(())) => {}
-                        _ => break None,
+                    // An oversized or malformed frame, or the socket dropped.
+                    Some(Err(err)) => {
+                        tracing::debug!(%err, session = %authed.id, "web access: socket error");
+                        break Some(close(1009, "message too big or malformed"));
                     }
-                }
-                // The connection handler finished (a fatal handshake error
-                // was already sent as a message), or a message was too large
-                // to send: the browser would miss it without knowing, so it
-                // starts over (it reconnects and takes fresh snapshots).
-                None => break Some(close(1000, "bye")),
-            },
-            _ = ping.tick() => {
-                // While nothing is read, nothing is heard.
-                if place.is_some() && heard.elapsed() > DEAD_AFTER {
-                    break None;
-                }
-                if tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Ping(Bytes::new())))
-                    .await
-                    .is_err()
-                {
-                    break None;
+                    None => break None,
+                },
+                outgoing = waiting.next() => match outgoing {
+                    Some(mut waiting) => {
+                        let json = std::mem::take(&mut waiting.bytes);
+                        let Some(message) = to_message(json, deflate) else { continue };
+                        let writing = Instant::now();
+                        if sink.send(message).await.is_err() {
+                            break None;
+                        }
+                        // Nothing was read meanwhile.
+                        heard += writing.elapsed();
+                    }
+                    // The connection handler finished (a fatal handshake error
+                    // was already sent as a message), or a message was too large
+                    // to send: the browser would miss it without knowing, so it
+                    // starts over (it reconnects and takes fresh snapshots).
+                    None => break Some(close(1000, "bye")),
+                },
+                _ = ping.tick() => {
+                    // While nothing is read, nothing is heard.
+                    if place.is_some() && heard.elapsed() > DEAD_AFTER {
+                        break None;
+                    }
+                    if sink.send(Message::Ping(Bytes::new())).await.is_err() {
+                        break None;
+                    }
                 }
             }
-            revoked = revocations.recv() => {
-                let ended = match revoked {
-                    Ok(Revoked::All) => true,
-                    Ok(Revoked::One(id)) => id == authed.id,
-                    // Missed some: ask directly.
-                    Err(broadcast::error::RecvError::Lagged(_)) => !ctx.web.auth.is_live(&authed.id),
-                    Err(broadcast::error::RecvError::Closed) => true,
-                };
-                if ended {
-                    break Some(close(CLOSE_SIGNED_OUT, "signed out"));
-                }
-            }
-            _ = tokio::time::sleep_until(expires) => {
-                break Some(close(CLOSE_SIGNED_OUT, "session expired"));
-            }
-            _ = super::raised(&mut stop) => break Some(close(1001, "web access turned off")),
-            _ = super::raised(&mut shutdown) => break Some(close(1001, "restarting")),
         }
+    };
+    // Heard of while a large message is on its way, too.
+    let over = async {
+        loop {
+            tokio::select! {
+                revoked = revocations.recv() => {
+                    let ended = match revoked {
+                        Ok(Revoked::All) => true,
+                        Ok(Revoked::One(id)) => id == authed.id,
+                        // Missed some: ask directly.
+                        Err(broadcast::error::RecvError::Lagged(_)) => !ctx.web.auth.is_live(&authed.id),
+                        Err(broadcast::error::RecvError::Closed) => true,
+                    };
+                    if ended {
+                        break close(CLOSE_SIGNED_OUT, "signed out");
+                    }
+                }
+                _ = tokio::time::sleep_until(expires) => {
+                    break close(CLOSE_SIGNED_OUT, "session expired");
+                }
+                _ = super::raised(&mut stop) => break close(1001, "web access turned off"),
+                _ = super::raised(&mut shutdown) => break close(1001, "restarting"),
+            }
+        }
+    };
+    let farewell = tokio::select! {
+        farewell = talk => farewell,
+        farewell = over => Some(farewell),
     };
     if let Some(farewell) = farewell {
         let _ = tokio::time::timeout(Duration::from_secs(2), sink.send(farewell)).await;
     }
     // The handler ends once its input does (cleaning up after itself).
-    drop(place);
     drop(frames_tx);
     drop(waiting);
     let abort = serving.abort_handle();

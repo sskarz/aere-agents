@@ -1,7 +1,8 @@
+// Changed for Aere Agents.
 //! What waits to be written to a client, held to so many bytes: a client
-//! that reads slowly makes those who write to it wait, and one that doesn't
-//! read at all is hung up on ([`Stalled`]). So nobody fills the daemon's
-//! memory by not reading.
+//! that reads slowly makes those who write to it wait, each with the one
+//! message it has, and one that doesn't read at all is hung up on
+//! ([`Stalled`]).
 
 use loft_protocol::{ErrorBody, ErrorCode, Response, ServerMsg};
 use std::io;
@@ -398,8 +399,8 @@ mod tests {
     /// An answer too large to send fails that request, and the connection
     /// carries on; anything else too large ends the connection, so the
     /// client reconnects instead of silently missing it.
-    #[test]
-    fn a_message_too_large_fails_its_request_or_ends_the_connection() {
+    #[tokio::test]
+    async fn a_message_too_large_fails_its_request_or_ends_the_connection() {
         let big = "x".repeat(4096);
         let answer = ServerMsg::Response {
             id: 7,
@@ -434,5 +435,8 @@ mod tests {
             },
         };
         assert!(matches!(encode_within(&delta, 1024), Encoded::TooBig));
+        let (outbox, mut queue) = Outbox::new(1024);
+        assert!(outbox.send(delta).await.is_err());
+        assert!(queue.next().await.is_none());
     }
 }

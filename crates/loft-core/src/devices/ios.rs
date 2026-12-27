@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! iOS and iPadOS simulators, through Xcode (ADR-0020).
 //!
 //! Listing, booting, apps and settings go through `xcrun simctl`. A running
@@ -1460,7 +1461,7 @@ impl IosScreen {
         let orientation = Arc::new(Mutex::new(None));
         let screen_id = Arc::new(Mutex::new(None));
         let waiting: Waiting = Arc::default();
-        let (requests, mut requests_rx) = mpsc::unbounded_channel::<String>();
+        let (requests, mut requests_rx) = mpsc::channel::<String>(MAX_REQUESTS);
         let (stop, mut stopped) = oneshot::channel::<()>();
         let (ready_tx, ready_rx) = oneshot::channel::<std::result::Result<(), String>>();
 
@@ -1620,9 +1621,12 @@ impl IosScreen {
             self.waiting.lock().unwrap().insert(id, tx);
             rx
         });
-        if self.requests.send(line).is_err() {
+        if let Err(err) = self.requests.try_send(line) {
             self.waiting.lock().unwrap().remove(&id);
-            bail!("The simulator's screen was closed.");
+            match err {
+                TrySendError::Closed(_) => bail!("The simulator's screen was closed."),
+                TrySendError::Full(_) => bail!("The simulator doesn't answer."),
+            }
         }
         let (Some(rx), Some(wait)) = (rx, answer) else {
             return Ok(Reply::Done(None));
@@ -1716,7 +1720,7 @@ impl Screen for IosScreen {
             command: Command::Watch { on },
         }) {
             line.push('\n');
-            let _ = self.requests.send(line);
+            let _ = self.requests.try_send(line);
         }
     }
 

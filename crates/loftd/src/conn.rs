@@ -8,10 +8,11 @@
 //! person's own program, which may do everything, or a thread's agent, held
 //! to `Core::handle_agent`. Without a good one nothing else is read.
 
-use crate::outbox::{Outbox, Stalled, WRITE_TIMEOUT};
+use crate::inbox::{self, Inbox};
+use crate::outbox::{Outbox, Queue, Stalled, WRITE_TIMEOUT};
 use bytes::Bytes;
-use futures::stream::SplitSink;
 use futures::{SinkExt as _, Stream, StreamExt as _};
+use loft_client::key::MAX_KEY_FRAME_LEN;
 use loft_client::local::ServerStream;
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
 use loft_protocol::{
@@ -19,11 +20,14 @@ use loft_protocol::{
     PageButton, PageInput, PageMouse, RemoteAccess, Request, Response, SecretString, ServerMsg,
     Snapshot, Topic, Welcome,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::{Semaphore, broadcast, watch};
-use tokio_util::codec::{Framed, LengthDelimitedCodec};
+use tokio_util::codec::{FramedWrite, LengthDelimitedCodec};
 
 /// What every connection needs from the daemon.
 #[derive(Clone)]
@@ -56,24 +60,18 @@ const MAX_REMOTE_IN_FLIGHT: usize = 64;
 /// Subscriptions one remote session may hold.
 const MAX_REMOTE_SUBSCRIPTIONS: usize = 256;
 
-pub(crate) fn codec() -> LengthDelimitedCodec {
-    LengthDelimitedCodec::builder()
-        .max_frame_length(MAX_FRAME_LEN)
-        .new_codec()
-}
-
 /// Serve a local client on the daemon's socket (`loft_client::local`).
 /// `app_key` is what the person's own programs show.
 pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<SecretString>) {
-    let mut codec = codec();
-    codec.set_max_frame_length(loft_client::key::MAX_KEY_FRAME_LEN);
-    let mut framed = Framed::new(Stalled::new(stream, WRITE_TIMEOUT), codec);
-    let peer = first_message(&mut framed, KEY_TIME)
-        .await
-        .and_then(|frame| who(&frame, &app_key, &hub.core));
+    let mut stream = Stalled::new(stream, WRITE_TIMEOUT);
+    let first = inbox::message(&mut stream, MAX_KEY_FRAME_LEN);
+    let peer = match tokio::time::timeout(KEY_TIME, first).await {
+        Ok(Ok(first)) => who(&first, &app_key, &hub.core),
+        _ => None,
+    };
     let Some(peer) = peer else {
         tracing::warn!("refused a program that didn't say who it is, or not truly");
-        refuse(framed, "this program didn't show a key that is good now").await;
+        refuse(stream, "this program didn't show a key that is good now").await;
         return;
     };
     let agent = match &peer {
@@ -83,66 +81,69 @@ pub(crate) async fn serve_local(stream: ServerStream, hub: Hub, app_key: Arc<Sec
     let _connection = match agent.as_ref().map(AgentPass::connection) {
         Some(None) => {
             tracing::warn!("refused an agent's connection: it has too many");
-            refuse(framed, "too many connections with this key").await;
+            refuse(stream, "too many connections with this key").await;
             return;
         }
         connection => connection,
     };
-    let longest = match agent {
-        Some(_) => MAX_AGENT_FRAME_LEN,
-        None => MAX_FRAME_LEN,
+    let (hears, says) = tokio::io::split(stream);
+    let (out_tx, waiting) = outbox_of(agent.as_ref());
+    let inbox = match &agent {
+        Some(agent) => Inbox::of_an_agent(hears, agent.unheard()),
+        None => Inbox::of_the_app(hears),
     };
-    framed.codec_mut().set_max_frame_length(longest);
-    let (mut sink, source): (SplitSink<_, Bytes>, _) = framed.split();
-    let (out_tx, mut waiting) = match &agent {
-        Some(agent) => Outbox::sharing(agent.room().clone(), longest),
-        None => Outbox::new(longest),
-    };
-
-    let mut writer = tokio::spawn(async move {
-        while let Some(mut msg) = waiting.next().await {
-            let bytes = Bytes::from(std::mem::take(&mut msg.bytes));
-            // `msg` keeps its place in the queue until this is written.
-            if let Err(err) = sink.send(bytes).await {
-                tracing::warn!(%err, "couldn't write to a client; closing its connection");
-                return;
-            }
-        }
+    // A read error (a message too long, a reset) ends the connection.
+    let frames = futures::stream::unfold(inbox, |mut inbox| async {
+        let frame = inbox.next().await.ok()?;
+        Some((frame, inbox))
     });
-    // A read error (oversized frame, reset) ends the connection.
-    let frames = source
-        .take_while(|frame| futures::future::ready(frame.is_ok()))
-        .filter_map(|frame| futures::future::ready(frame.ok().map(|f| f.freeze())));
-    tokio::select! {
-        () = run(frames, out_tx, hub, peer) => {
-            let _ = (&mut writer).await;
+    let serve = async {
+        let frames = pin!(frames);
+        let mut write = pin!(write_all(waiting, says));
+        tokio::select! {
+            () = run(frames, out_tx, hub, peer) => write.await,
+            // Nothing more reaches the client: end the connection rather
+            // than keep it half alive (requests heard, never answered).
+            // Dropping the handler drops its subscriptions and the socket,
+            // and the client reconnects and catches up from fresh snapshots.
+            () = &mut write => {}
         }
-        // Its session is over, so nothing that is left of it is heard.
+    };
+    tokio::select! {
+        () = serve => {}
+        // Its session is over: nothing that is left of it is heard or told.
         () = async {
             match &agent {
                 Some(agent) => agent.over().await,
                 None => std::future::pending().await,
             }
-        } => writer.abort(),
-        // Nothing more reaches the client: end the connection rather than
-        // keep it half alive (requests heard, never answered). Dropping the
-        // handler drops its subscriptions and the socket, and the client
-        // reconnects and catches up from fresh snapshots.
-        _ = &mut writer => {}
+        } => {}
     }
     tracing::debug!("client disconnected");
 }
 
-/// What somebody says first, if they do `within` this long.
-async fn first_message<S>(
-    framed: &mut Framed<S, LengthDelimitedCodec>,
-    within: Duration,
-) -> Option<bytes::BytesMut>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let first = tokio::time::timeout(within, framed.next()).await;
-    first.ok()??.ok()
+/// Where a program's messages wait. An agent's connections share their room.
+fn outbox_of(agent: Option<&AgentPass>) -> (Outbox, Queue) {
+    match agent {
+        Some(agent) => Outbox::sharing(agent.unread(), MAX_AGENT_FRAME_LEN),
+        None => Outbox::new(MAX_FRAME_LEN),
+    }
+}
+
+/// Write what waits until there is no more, or it can't be written.
+async fn write_all(mut waiting: Queue, to: impl AsyncWrite + Unpin) {
+    let codec = LengthDelimitedCodec::builder()
+        .max_frame_length(MAX_FRAME_LEN)
+        .new_codec();
+    let mut to = FramedWrite::new(to, codec);
+    while let Some(mut msg) = waiting.next().await {
+        let bytes = Bytes::from(std::mem::take(&mut msg.bytes));
+        // `msg` keeps its place in the queue until this is written.
+        if let Err(err) = to.send(bytes).await {
+            tracing::warn!(%err, "couldn't write to a client; closing its connection");
+            return;
+        }
+    }
 }
 
 /// Whose key this first message shows. Nothing of it is logged.
@@ -157,37 +158,45 @@ fn who(frame: &[u8], app_key: &SecretString, core: &Core) -> Option<Peer> {
 }
 
 /// Say `why` not and hang up.
-async fn refuse(mut framed: Framed<Stalled<ServerStream>, LengthDelimitedCodec>, why: &str) {
+async fn refuse(mut stream: Stalled<ServerStream>, why: &str) {
     let no = ServerMsg::Fatal(ErrorBody::new(ErrorCode::Forbidden, why));
     let Ok(no) = serde_json::to_vec(&no) else {
         return;
     };
+    let message = [&(no.len() as u32).to_be_bytes()[..], &no].concat();
     let _ = tokio::time::timeout(KEY_TIME, async {
-        if framed.send(Bytes::from(no)).await.is_ok() {
-            // Until it hangs up: on Windows what it hasn't read yet goes
-            // with our end of the pipe.
-            while let Some(Ok(_)) = framed.next().await {}
-        }
+        stream.write_all(&message).await?;
+        stream.flush().await?;
+        // Until it hangs up: on Windows what it hasn't read yet goes with
+        // our end of the pipe.
+        tokio::io::copy(&mut stream, &mut tokio::io::sink()).await
     })
     .await;
 }
 
-/// The `op` of a request frame, without decoding the rest (audit log).
+/// What a request frame asks for, without decoding the rest: for the audit
+/// log, and to answer one that can't be decoded.
+#[derive(serde::Deserialize)]
+struct Asked<'a> {
+    id: Option<u64>,
+    #[serde(borrow)]
+    body: Option<AskedBody<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct AskedBody<'a> {
+    #[serde(borrow)]
+    op: Option<Cow<'a, str>>,
+}
+
+impl Asked<'_> {
+    fn op(self) -> Option<String> {
+        Some(self.body?.op?.chars().take(100).collect())
+    }
+}
+
 fn peek_op(frame: &[u8]) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Frame<'a> {
-        #[serde(borrow)]
-        body: Option<Body<'a>>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Body<'a> {
-        op: Option<&'a str>,
-    }
-    serde_json::from_slice::<Frame<'_>>(frame)
-        .ok()?
-        .body?
-        .op
-        .map(str::to_owned)
+    serde_json::from_slice::<Asked<'_>>(frame).ok()?.op()
 }
 
 /// Requests too frequent or too plain to be worth a log line each.
@@ -318,12 +327,10 @@ where
                 tracing::warn!(?what, column, "bad client frame");
                 // A newer app asking for something this daemon predates:
                 // answer instead of leaving the request hanging.
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&frame)
-                    && v["type"] == "request"
-                    && let Some(id) = v["id"].as_u64()
+                if let Ok(asked) = serde_json::from_slice::<Asked<'_>>(&frame)
+                    && let Some(id) = asked.id
                 {
-                    let op = v["body"]["op"].as_str().unwrap_or("?");
-                    let op: String = op.chars().take(100).collect();
+                    let op = asked.op().unwrap_or_else(|| "?".into());
                     let _ = out_tx.send(ServerMsg::Response {
                         id,
                         result: Err(ErrorBody::new(
@@ -1165,16 +1172,52 @@ mod tests {
         assert!(window.ready());
     }
 
-    /// Whoever says nothing is not waited for.
+    fn pong(id: u64) -> ServerMsg {
+        let result = Ok(Response::Pong);
+        ServerMsg::Response { id, result }
+    }
+
+    /// What waits for one program of an agent's counts for all of them, and
+    /// for no other agent and not for the app.
     #[tokio::test]
-    async fn a_first_message_comes_soon_or_not_at_all() {
-        let (mut says, hears) = tokio::io::duplex(64);
-        let mut framed = Framed::new(hears, codec());
-        let short = Duration::from_millis(1);
-        assert_eq!(first_message(&mut framed, short).await, None);
-        use tokio::io::AsyncWriteExt as _;
-        says.write_all(&[0, 0, 0, 2, b'h', b'i']).await.unwrap();
-        let first = first_message(&mut framed, KEY_TIME).await;
-        assert_eq!(first.as_deref(), Some(&b"hi"[..]));
+    async fn an_agents_programs_share_what_waits_for_them() {
+        let (_session, over) = watch::channel(());
+        let pass = || AgentPass::new(loft_protocol::ThreadId::new(), over.clone());
+        let (one, other) = (pass(), pass());
+        let (first, mut read) = outbox_of(Some(&one));
+        let (second, _unread) = outbox_of(Some(&one.clone()));
+        first.send(pong(1)).await.unwrap();
+        let left = one.unread().available_permits();
+        assert!(left < loft_core::MAX_UNREAD);
+        second.send(pong(2)).await.unwrap();
+        assert!(one.unread().available_permits() < left);
+        assert_eq!(other.unread().available_permits(), loft_core::MAX_UNREAD);
+        drop(read.next().await);
+        assert_eq!(one.unread().available_permits(), left);
+    }
+
+    #[test]
+    fn what_was_asked_is_told_from_a_frame_that_cant_be_read() {
+        let asked = |json: &str| {
+            let asked = serde_json::from_slice::<Asked<'_>>(json.as_bytes()).unwrap();
+            (asked.id, asked.op())
+        };
+        let long = "x".repeat(500);
+        for (frame, id, op) in [
+            (
+                r#"{"type":"request","id":7,"body":{"op":"new","a":[1]}}"#,
+                Some(7),
+                Some("new"),
+            ),
+            (r#"{"id":7,"body":{"op":"a\nb"}}"#, Some(7), Some("a\nb")),
+            (r#"{"type":"page_frame_ack"}"#, None, None),
+            (
+                &format!(r#"{{"body":{{"op":"{long}"}}}}"#),
+                None,
+                Some(&long[..100]),
+            ),
+        ] {
+            assert_eq!(asked(frame), (id, op.map(str::to_owned)));
+        }
     }
 }

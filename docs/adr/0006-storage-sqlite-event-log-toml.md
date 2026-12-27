@@ -10,7 +10,7 @@ Events are numbered and applied, but **not kept**: the log is gone, and the proj
 
 What else is different from the text below:
 - A deleted thread is gone from the disk: SQLite overwrites it, and the write-ahead log is emptied after a deletion.
-- One copy is made before an upgrade, `agentloft.db.before-upgrade`. The next start that needs no upgrade removes it, and so does a deletion.
+- One copy is made before an upgrade, `agentloft.db.before-upgrade`. It goes after a week, or when something is deleted. The database is then written anew, so that nothing deleted earlier stays in its unused parts.
 - A database that a newer version has written isn't opened.
 - An event about a thread that isn't there (what an agent still said when its thread was deleted) is left out.
 

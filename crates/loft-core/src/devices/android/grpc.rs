@@ -150,7 +150,19 @@ pub struct Sender {
 }
 
 impl Sender {
-    pub fn send<Q: Message>(&mut self, message: &Q) -> anyhow::Result<()> {
+    /// Once the emulator has taken what was sent before, or most of it.
+    pub async fn send<Q: Message>(&mut self, message: &Q) -> anyhow::Result<()> {
+        self.body.reserve_capacity(1);
+        let taken = async {
+            while self.body.capacity() == 0 {
+                let more = std::future::poll_fn(|cx| self.body.poll_capacity(cx)).await;
+                more.ok_or_else(|| anyhow!("the emulator closed its input"))??;
+            }
+            anyhow::Ok(())
+        };
+        tokio::time::timeout(ANSWER_TIME, taken)
+            .await
+            .context("the emulator takes no input")??;
         self.body.send_data(frame(message), false)?;
         Ok(())
     }

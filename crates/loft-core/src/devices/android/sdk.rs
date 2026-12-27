@@ -122,6 +122,11 @@ impl Sdk {
     pub fn running(&self) -> Vec<Running> {
         let mut found = Vec::new();
         for dir in &self.running_dirs {
+            // The folder `avd/running` is in, which in `/tmp` anyone could
+            // have made: only our own counts.
+            if !dir.ancestors().nth(2).is_some_and(loft_config::is_own_dir) {
+                continue;
+            }
             let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
@@ -179,11 +184,9 @@ fn running_dirs(env: &HashMap<String, String>, home: &Path) -> Vec<PathBuf> {
         if let Some(xdg) = var(env, "XDG_RUNTIME_DIR") {
             dirs.push(Path::new(xdg).join("avd/running"));
         }
-        // Anyone can make this one: it counts only if it is ours.
         let user = var(env, "USER").unwrap_or_default();
-        let shared = PathBuf::from(format!("/tmp/android-{user}"));
-        if !user.contains('/') && loft_config::is_own_dir(&shared) {
-            dirs.push(shared.join("avd/running"));
+        if !user.contains('/') {
+            dirs.push(PathBuf::from(format!("/tmp/android-{user}/avd/running")));
         }
     }
     dirs.dedup();

@@ -283,6 +283,7 @@ pub(crate) enum Revoked {
 pub(crate) struct Auth {
     dir: PathBuf,
     state: Mutex<State>,
+    saving: Mutex<()>,
     revoked: broadcast::Sender<Revoked>,
 }
 
@@ -349,6 +350,7 @@ impl Auth {
         Arc::new(Self {
             dir,
             state: Mutex::new(state),
+            saving: Mutex::default(),
             revoked: broadcast::channel(16).0,
         })
     }
@@ -371,7 +373,11 @@ impl Auth {
     /// Replace the pairing token and sign every browser out.
     pub(crate) fn rotate_token(&self) -> std::io::Result<()> {
         let token = new_secret()?;
-        self.lock().token = Some(token);
+        // At once: no session may be opened with the old one in between.
+        let mut state = self.lock();
+        state.token = Some(token);
+        state.sessions.clear();
+        drop(state);
         self.revoke_all();
         Ok(())
     }
@@ -412,12 +418,13 @@ impl Auth {
             tracing::warn!(%addr, "web access: wrong pairing token");
             return Err(PairError::Invalid);
         }
-        self.open_session(addr, device_label(user_agent), ttl, bearer)
+        self.open_session(&token, addr, device_label(user_agent), ttl, bearer)
     }
 
-    /// Sign a browser in, its right to proven by the pairing token.
+    /// Sign a browser in that showed `token`, unless that was replaced.
     fn open_session(
         &self,
+        token: &str,
         addr: IpAddr,
         label: String,
         ttl: Duration,
@@ -445,9 +452,12 @@ impl Auth {
                 .saturating_add(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX)),
         };
         let authed = session.authed();
-        tracing::info!(%addr, session = %session.id, label = %session.label, "web access: browser paired");
         {
             let mut state = self.lock();
+            if state.token.as_deref() != Some(token) {
+                return Err(PairError::Invalid);
+            }
+            tracing::info!(%addr, session = %session.id, label = %session.label, "web access: browser paired");
             state.sessions.retain(|_, s| s.expires_ms > created_ms);
             while state.sessions.len() >= MAX_SESSIONS {
                 let Some(oldest) = state
@@ -479,14 +489,13 @@ impl Auth {
         self.authenticate_at(shown, now_ms())
     }
 
-    /// The session of a cookie that came without its page key. Good for the
+    /// Whether there is a session for a cookie that came without its page key. Good for the
     /// app's own files, which are no secret, and for being asked for the key.
-    pub(crate) fn has_cookie(&self, secret: &str) -> Option<Authed> {
+    pub(crate) fn has_cookie(&self, secret: &str) -> bool {
         let hash = sha256(secret.as_bytes());
-        let state = self.lock();
-        let session = state.sessions.get(&hash)?;
-        let good = session.expires_ms > now_ms() && matches!(session.shown_as, ShownAs::Cookie(_));
-        good.then(|| session.authed())
+        self.lock().sessions.get(&hash).is_some_and(|session| {
+            session.expires_ms > now_ms() && matches!(session.shown_as, ShownAs::Cookie(_))
+        })
     }
 
     /// [`Auth::authenticate`] as of `now` (ms since the epoch).
@@ -518,17 +527,6 @@ impl Auth {
         }
         session.last_seen_ms = now;
         Some(session.authed())
-    }
-
-    /// Whether `key` is the page key of session `id`.
-    pub(crate) fn is_page_key(&self, id: &str, key: &str) -> bool {
-        let key = sha256(key.as_bytes());
-        let now = now_ms();
-        self.lock()
-            .sessions
-            .values()
-            .find(|s| s.id == id && s.expires_ms > now)
-            .is_some_and(|s| matches!(s.shown_as, ShownAs::Cookie(hash) if key.ct_eq(&hash).into()))
     }
 
     /// Whether session `id` is still signed in.
@@ -601,6 +599,8 @@ impl Auth {
 
     /// Write the sessions (hashes only) to disk.
     pub(crate) fn save(&self) {
+        // One at a time, or an older list may be written over a newer one.
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let stored: Vec<StoredSession> = self
             .lock()
             .sessions
@@ -895,7 +895,7 @@ mod tests {
         std::fs::write(&file, old).unwrap();
         let again = Auth::new(dir.path().join("web"));
         assert!(again.sessions().is_empty());
-        assert!(again.has_cookie(&browser.secret).is_none());
+        assert!(!again.has_cookie(&browser.secret));
     }
 
     #[test]
@@ -944,6 +944,36 @@ mod tests {
         assert_eq!(revoked.try_recv().unwrap(), Revoked::All);
         // The pairing link still works.
         assert!(auth.pair(&token, addr(1), "", TTL, true).is_ok());
+    }
+
+    /// The link was replaced while somebody was being signed in with it.
+    #[test]
+    fn a_replaced_token_opens_no_session() {
+        let (_dir, auth) = auth();
+        let old = auth.token().unwrap();
+        auth.rotate_token().unwrap();
+        let late = auth.open_session(&old, addr(1), "late".into(), TTL, false);
+        assert_eq!(late.unwrap_err(), PairError::Invalid);
+        assert!(auth.sessions().is_empty());
+    }
+
+    #[test]
+    fn what_is_saved_is_what_there_is() {
+        let (dir, auth) = auth();
+        let token = auth.token().unwrap();
+        std::thread::scope(|scope| {
+            for from in 0..4 {
+                let (auth, token) = (&auth, &token);
+                scope.spawn(move || {
+                    for _ in 0..5 {
+                        let (_, authed) = opened(auth.pair(token, addr(from), "", TTL, true));
+                        auth.revoke(&authed.id);
+                    }
+                });
+            }
+        });
+        let stored = std::fs::read_to_string(dir.path().join("web/sessions.json")).unwrap();
+        assert_eq!(stored, "[]");
     }
 
     #[test]

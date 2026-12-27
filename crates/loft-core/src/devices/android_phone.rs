@@ -25,7 +25,6 @@ mod videotoolbox;
 use super::{Backend, BoxFut, Picture, Screen, limits};
 use adb::{About, Adb, Listed};
 use anyhow::{Context as _, anyhow, bail};
-use futures::StreamExt as _;
 use loft_protocol::{
     DeviceApp, DeviceButton, DeviceId, DeviceInfo, DeviceInput, DeviceOrientation, DevicePlatform,
     DeviceSetting, DeviceSettings, DeviceState, DeviceTextSize, TouchPhase, page_modifiers,
@@ -1193,8 +1192,7 @@ async fn follow_rotation(adb: Adb, serial: String, rotation: watch::Sender<Rotat
             let mut child = cmd.spawn()?;
             let out = child.stdout.take().ok_or_else(|| anyhow!("no output"))?;
             let mut lines = limits::lines(out);
-            while let Some(line) = lines.next().await {
-                let line = line?;
+            while let Some(line) = lines.next_line().await? {
                 if let Some(r) = line
                     .trim()
                     .chars()

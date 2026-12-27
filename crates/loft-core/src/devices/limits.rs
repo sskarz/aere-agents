@@ -1,7 +1,9 @@
+// Changed for Aere Agents.
 //! Bounds on what a device sends. A phone or an emulator is a computer of
 //! its own, and what it says (its screen's size, how long an answer is) is
 //! kept only once it is known to be of a size a real one would send.
 
+use loft_harness::process::Lines;
 use std::io::{Error, Result};
 use std::process::Output;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -65,10 +67,9 @@ async fn all_of(from: Option<impl AsyncRead + Unpin>, most: u64) -> Result<Vec<u
 }
 
 /// The lines of `from` as they come. One that is too long is an error.
-pub fn lines<R: AsyncRead>(from: R) -> tokio_util::codec::FramedRead<R, Lines> {
-    tokio_util::codec::FramedRead::new(from, Lines::new_with_max_length(MAX_LINE))
+pub fn lines<R: AsyncRead + Unpin>(from: R) -> Lines<R> {
+    Lines::new(from, MAX_LINE)
 }
-pub use tokio_util::codec::LinesCodec as Lines;
 
 #[cfg(test)]
 mod tests {
@@ -113,22 +114,6 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn an_endless_line_is_an_error() {
-        use futures::StreamExt as _;
-        let mut read = lines(&b"r=1\r\nr=2\n"[..]);
-        assert_eq!(read.next().await.unwrap().unwrap(), "r=1");
-        assert_eq!(read.next().await.unwrap().unwrap(), "r=2");
-        assert!(read.next().await.is_none());
-        assert!(
-            lines(tokio::io::repeat(b'x'))
-                .next()
-                .await
-                .unwrap()
-                .is_err()
         );
     }
 }

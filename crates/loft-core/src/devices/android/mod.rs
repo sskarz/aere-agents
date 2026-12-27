@@ -907,12 +907,12 @@ async fn send_events(
     for event in events {
         let message = grpc::InputEvent { input: Some(event) };
         let sent = match state.sender.as_mut() {
-            Some(sender) => sender.send(&message).is_ok(),
+            Some(sender) => sender.send(&message).await.is_ok(),
             None => false,
         };
         if !sent {
             let mut sender = conn.client_stream("streamInputEvent").await?;
-            sender.send(&message)?;
+            sender.send(&message).await?;
             state.sender = Some(sender);
         }
     }

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Added for Aere Agents.
 //! What an agent may ask the daemon for (`docs/who-may.md`).
 //!
@@ -16,7 +17,8 @@ use crate::agent_limits::{label as mode_label, one_line, shorten};
 use crate::{Core, CoreResult};
 use loft_protocol::{
     Automation, AutomationId, AutomationSpec, DeviceId, ErrorBody, ErrorCode, ForkKind,
-    PermissionMode, Request, Response, Schedule, SecretString, Thread, ThreadId, thread_ref,
+    MAX_AGENT_FRAME_LEN, PermissionMode, Request, Response, Schedule, SecretString, Thread,
+    ThreadId, thread_ref,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -47,6 +49,7 @@ pub struct AgentPass {
     in_flight: Arc<Semaphore>,
     connections: Arc<Semaphore>,
     unread: Arc<Semaphore>,
+    unheard: Arc<Semaphore>,
     /// Held while a thread is started, so that how many run is counted
     /// before the next one.
     starting: Arc<tokio::sync::Mutex<()>>,
@@ -63,6 +66,20 @@ struct Phones {
 }
 
 impl AgentPass {
+    /// For an agent of `thread`, until the sender of `session` is gone.
+    pub fn new(thread: ThreadId, session: watch::Receiver<()>) -> Self {
+        Self {
+            thread,
+            session,
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
+            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            unread: Arc::new(Semaphore::new(MAX_UNREAD)),
+            unheard: Arc::new(Semaphore::new(MAX_AGENT_FRAME_LEN)),
+            starting: Arc::default(),
+            phones: Arc::default(),
+        }
+    }
+
     /// The thread this agent works for.
     pub fn thread(&self) -> &ThreadId {
         &self.thread
@@ -90,8 +107,13 @@ impl AgentPass {
     }
 
     /// Room for the answers it hasn't read yet: [`MAX_UNREAD`] bytes.
-    pub fn room(&self) -> &Arc<Semaphore> {
-        &self.unread
+    pub fn unread(&self) -> Arc<Semaphore> {
+        self.unread.clone()
+    }
+
+    /// Room for what it is sending: [`MAX_AGENT_FRAME_LEN`] bytes.
+    pub fn unheard(&self) -> Arc<Semaphore> {
+        self.unheard.clone()
     }
 }
 
@@ -110,15 +132,7 @@ impl AgentKeys {
         let id = || uuid::Uuid::new_v4().simple().to_string();
         let key = SecretString::new(id() + &id());
         let (held, session) = watch::channel(());
-        let pass = AgentPass {
-            thread: thread.clone(),
-            session,
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
-            connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-            unread: Arc::new(Semaphore::new(MAX_UNREAD)),
-            starting: Arc::default(),
-            phones: Arc::default(),
-        };
+        let pass = AgentPass::new(thread.clone(), session);
         self.lock().push((key.clone(), pass));
         SessionKey {
             key,
