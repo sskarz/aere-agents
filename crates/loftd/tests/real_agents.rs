@@ -673,6 +673,35 @@ async fn an_agent_keeps_to_the_mode_of_its_own_that_was_picked() {
     }
 }
 
+/// Open chats move only to a version that starts: one nobody is signed in to
+/// does as well, and one that is a stranger's doesn't.
+#[tokio::test]
+#[ignore = "needs the real agents (AERE_REAL_AGENTS)"]
+async fn each_starts_with_nobody_signed_in() {
+    let (computer, _) = Computer::new().await;
+    let path = &computer.env["PATH"];
+    let agents: [(&str, Box<dyn Harness>); 3] = [
+        ("claude", Box::new(loft_harness_claude::ClaudeHarness)),
+        ("codex", Box::new(loft_harness_codex::CodexHarness)),
+        (
+            "opencode",
+            Box::new(loft_harness_acp::AcpHarness::opencode()),
+        ),
+    ];
+    for (name, agent) in agents {
+        let program = loft_config::which(name, path).unwrap();
+        let env = computer.env.clone();
+        let stranger = loft_config::which("git", path).unwrap();
+        let (starts, no) = tokio::task::spawn_blocking(move || {
+            (agent.starts(&env, &program), agent.starts(&env, &stranger))
+        })
+        .await
+        .unwrap();
+        starts.unwrap_or_else(|err| panic!("{name}: {err:#}"));
+        assert!(no.is_err(), "{name}");
+    }
+}
+
 fn codex_settings(computer: &mut Computer, model: &str) {
     // Said outright: on Windows Codex asks the system where home is.
     let codex_home = computer.path("person").join(".codex");

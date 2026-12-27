@@ -830,3 +830,20 @@ fn one_that_asks_is_announced_once_and_not_on_its_page(cx: &mut TestAppContext) 
         app.hears_of_machines(ASKS, DoorStatus::default());
     }
 }
+
+#[test]
+fn an_update_says_what_becomes_of_open_chats() {
+    let said = |status: &HarnessStatus, is_at_work| {
+        crate::settings::agents::said_after_update("Codex", status, is_at_work)
+    };
+    let mut status = status(true, true);
+    status.version = Some("codex-cli 0.180.0".into());
+    assert_eq!(said(&status, false).0, "Codex updated to v0.180.0");
+    assert_eq!(
+        said(&status, true).0,
+        "Codex updated to v0.180.0. Chats at work move to it when they're done."
+    );
+    status.error = Some("no such library".into());
+    let broken = "The new version of Codex doesn't start: no such library. Open chats stay on the one before.";
+    assert_eq!(said(&status, true), (broken.to_owned(), true));
+}

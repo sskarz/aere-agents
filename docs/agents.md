@@ -59,6 +59,10 @@ Changing the agent, or a setting it takes only from its start, ends it at once a
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
 
+## When an agent has a new version
+
+A chat whose agent has had nothing to do (the list above) for 8 seconds moves to the version that is installed, if that is another one and was seen to start (`Harness::starts`): its agent is ended, and the next message starts the new one. How a new one is noticed is in `loft-core/src/agent_versions.rs`. While the new one doesn't start, or nobody knows yet, an agent with nothing to do isn't ended after `idle_timeout_minutes` either: the chat would come back on one that is broken. `starts` must also say yes when nobody is signed in; `each_starts_with_nobody_signed_in` in `crates/loftd/tests/real_agents.rs` asks the real programs.
+
 ## Codex's commands
 
 Codex can say late, or never, that a command has ended ([openai/codex#64531](https://github.com/openai/codex/issues/64531); seen on a Mac when the command leaves something running that holds its output). So an end counts also after its turn, and in a later one. While a command stands open that Codex has gone on from, Codex is asked what still runs (`thread/backgroundTerminals/list`, after 5 seconds, then less and less often), and a command that is missing twice in a row has ended. While the person is asked about one, it isn't looked for: it hasn't run (its `processId` is null). What still runs after the turn is asked for once in 10 minutes, or an agent whose command ended unsaid would never rest.

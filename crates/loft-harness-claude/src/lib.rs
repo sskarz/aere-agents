@@ -89,6 +89,14 @@ impl Harness for ClaudeHarness {
         })
     }
 
+    fn starts(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: &std::path::Path,
+    ) -> Result<()> {
+        probe_initialize(binary, env, &loft_config::ask_dir()?, &[]).map(|_| ())
+    }
+
     fn list_commands(
         &self,
         env: &std::collections::HashMap<String, String>,

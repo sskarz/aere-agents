@@ -57,6 +57,14 @@ impl Harness for CodexHarness {
         probe_models(&binary, env)
     }
 
+    fn starts(
+        &self,
+        env: &std::collections::HashMap<String, String>,
+        binary: &std::path::Path,
+    ) -> Result<()> {
+        app_server_calls(binary, env, &[]).map(|_| ())
+    }
+
     fn list_commands(
         &self,
         env: &std::collections::HashMap<String, String>,

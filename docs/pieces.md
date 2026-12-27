@@ -137,6 +137,8 @@ After 12, on 15. The project's page with its coordinator and threads, the questi
 
 The Context tab shows tools and skills as pictures (picked 2026-12-26): the instructions on top, then a grid of icons with the marketplace as the last tile, then folders and notes in one list by name and last change. Pressing the instructions opens the project's settings. An icon gets a white tile, because many are black and vanish on a dark one; an entry without one shows its first letter. **Spec:** the Context tab and `ProjectPluginCatalog` in aere-browser, once they have it. The project's page keeps to piece 15's rules for long chats.
 
+A project's settings hold who coordinates and who works in its threads, each as an agent and its model *together*: one pick, and every new thread starts with exactly that, whoever starts it. The coordinator names another agent only when the person asks for it, and a picked one that is gone is never replaced unasked. (The Mac app kept a model for each agent, so a pick under another agent changed nothing; [its pull request 446](https://github.com/sskarz/aere-browser/pull/446).)
+
 ### 17. First start and settings: `crates/loft-ui`
 
 On 15. Setting up agents, signing in, connecting a phone or another machine. Few choices, few words. A yes to a new machine turns sharing on again, so the page names those that come in with it before Connect and Allow are pressed (`DoorStatus::let_in_by_a_yes`).
@@ -154,6 +156,12 @@ The usage card then says what the Mac app's and the iPhone app's say (**Spec:** 
 - OpenCode and Antigravity: the usage in the prompt's answer.
 
 **Done when** each agent's recorded lines give these numbers, one that reports nothing shows nothing, and the engine asks nobody for prices.
+
+### 20. Open chats take an agent's new version: `loft-core/src/agent_versions.rs`, `thread/new_version.rs`
+
+Asked for on 2026-12-27, for every agent: nobody should have to restart one after an update. As aere-browser does it since [its pull request 444](https://github.com/sskarz/aere-browser/pull/444).
+
+**In:** a chat keeps which program its agent was started from. After an update here, 8 seconds after each time a chat's agent has nothing left to do, and with a message that comes later than that, it is looked at again; so an agent that updated itself, or was updated in a terminal, is seen too. The new version is first started by itself, without a conversation and with nobody signed in. Then each chat ends its agent as one that has had nothing to do for long, and the next message starts the new version, in the same conversation, with the model, mode and effort the chat has ([agents.md](agents.md) says what counts as something to do). One that doesn't start takes no chat along, is tried again after 10 minutes, and Settings ▸ Agents says why. Nothing moves while an update runs. **Not seen:** launchers that stay the same (Volta, asdf).
 
 ### 18. Installers and updates: `packaging/`, `xtask`
 

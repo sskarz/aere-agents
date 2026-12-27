@@ -6732,6 +6732,16 @@ impl Harness for PlayedHarness {
         finder.found()
     }
 
+    /// Its program is a text, which says whether it does.
+    fn starts(
+        &self,
+        _env: &std::collections::HashMap<String, String>,
+        binary: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let text = std::fs::read_to_string(binary)?;
+        anyhow::ensure!(!text.contains("broken"), "It says: {text}");
+        Ok(())
+    }
     fn open_session(
         &self,
         cfg: loft_harness::SessionConfig,
@@ -6810,6 +6820,12 @@ impl PlayedSession {
         for event in events {
             self.ends.emit(event);
         }
+    }
+
+    /// The thread leaves the agent alone: `why`.
+    async fn stays(&mut self, why: &str) {
+        let told = tokio::time::timeout(3 * NOTHING_HAPPENS, self.command()).await;
+        assert!(told.is_err(), "it was told something, but {why}");
     }
 
     /// The thread ends the agent, having nothing for it to do.
@@ -7019,6 +7035,135 @@ async fn an_agent_with_nothing_to_do_is_ended_and_comes_back_with_the_next_messa
     assert_eq!(second.cfg.resume.as_deref(), Some("S"));
     assert_eq!(second.turn(vec![]).await.text, "second");
     second.is_ended().await;
+}
+
+/// A chat whose agent is a file that can be replaced.
+struct Versioned {
+    p: Played,
+    program: std::path::PathBuf,
+    _bin: tempfile::TempDir,
+}
+
+impl Versioned {
+    /// Its agent has said something, and has nothing to do since.
+    async fn new(rest: Duration) -> (Self, PlayedSession) {
+        let bin = tempfile::tempdir().unwrap();
+        let program = bin.path().join("codex");
+        std::fs::write(&program, "one").unwrap();
+        let mut p = Played::new(rest, |o| {
+            o.version_wait = SOON;
+            o.config.harness.codex.path = program.to_string_lossy().into_owned();
+        })
+        .await;
+        p.send("first").await;
+        let mut first = p.session().await;
+        first.ready("S");
+        first.turn(vec![]).await;
+        p.until(turn_done).await;
+        let _bin = bin;
+        (Self { p, program, _bin }, first)
+    }
+
+    /// Another one is put in its place, as an installer does.
+    fn replace(&self, text: &str) {
+        let next = self.program.with_extension("next");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(&next, &self.program).unwrap();
+    }
+
+    /// Aere was asked to update it, and has.
+    async fn updated(&self) {
+        let codex = HarnessId(HarnessId::CODEX.into());
+        self.p.core.take_new_version(&codex).await;
+    }
+
+    /// The next message starts the new one, in the same conversation.
+    async fn comes_back(&mut self) {
+        self.p.send("next").await;
+        let mut next = self.p.session().await;
+        assert_eq!(next.cfg.resume.as_deref(), Some("S"));
+        assert_eq!(next.turn(vec![]).await.text, "next");
+    }
+}
+
+#[tokio::test]
+async fn a_chat_with_nothing_to_do_takes_its_agents_new_version() {
+    let (mut v, mut first) = Versioned::new(NEVER).await;
+    v.updated().await;
+    first.stays("it is the same one").await;
+    v.replace("another");
+    v.updated().await;
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
+}
+
+#[tokio::test]
+async fn one_at_work_takes_the_new_version_once_it_is_done() {
+    use loft_harness::HarnessEvent;
+    let (mut v, mut first) = Versioned::new(NEVER).await;
+    first.says(vec![HarnessEvent::BackgroundTasks(vec![
+        "npm start".into(),
+    ])]);
+    v.p.until(|t, _| !t.waiting_on.is_empty()).await;
+    v.replace("another");
+    v.updated().await;
+    first.stays("a command runs").await;
+    first.says(vec![HarnessEvent::BackgroundTasks(vec![])]);
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
+}
+
+/// The agent updated itself, or somebody did in a terminal: nobody says so.
+#[tokio::test]
+async fn a_new_version_nobody_told_of_is_seen_with_the_next_message() {
+    let (mut v, mut first) = Versioned::new(NEVER).await;
+    v.replace("another");
+    first.stays("nothing has happened in the chat").await;
+    // Nobody knows yet whether the new one starts.
+    v.p.send("second").await;
+    assert_eq!(first.turn(vec![]).await.text, "second");
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
+}
+
+/// Also when the agent would have been ended for having had nothing to do:
+/// the chat would come back as one that doesn't start.
+#[tokio::test]
+async fn a_version_that_does_not_start_takes_no_chat_along() {
+    let (mut v, mut first) = Versioned::new(NOTHING_HAPPENS).await;
+    v.replace("broken");
+    v.updated().await;
+    first.stays("the new one is broken").await;
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let why = v.p.core.why_it_fails(&codex).unwrap();
+    assert!(why.contains("broken"), "{why}");
+    v.p.send("second").await;
+    assert_eq!(first.turn(vec![]).await.text, "second");
+    first.stays("it still is").await;
+    v.replace("another");
+    v.updated().await;
+    assert_eq!(v.p.core.why_it_fails(&codex), None);
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
+}
+
+/// Half of the new one may be there.
+#[tokio::test]
+async fn nothing_moves_while_an_agent_is_being_updated() {
+    let (mut v, mut first) = Versioned::new(NOTHING_HAPPENS).await;
+    let codex = || HarnessId::CODEX.to_owned();
+    crate::lock(&v.p.core.updating).insert(codex());
+    v.replace("another");
+    first.stays("it is being updated").await;
+    crate::lock(&v.p.core.updating).remove(&codex());
+    v.updated().await;
+    first.is_ended().await;
+    drop(first);
+    v.comes_back().await;
 }
 
 /// What it still has to do keeps it: each time the end comes only once that

@@ -678,6 +678,14 @@ impl Harness for AcpHarness {
         )
     }
 
+    fn starts(&self, env: &HashMap<String, String>, binary: &Path) -> Result<()> {
+        let args = self.agent_args(binary, env);
+        let cwd = loft_config::ask_dir()?;
+        let mut probe = AcpProbe::spawn(binary, &args, env, &cwd, None)?;
+        let hello = translate::initialize_params();
+        probe.call(0, "initialize", hello, |_| {}).map(|_| ())
+    }
+
     fn list_commands(
         &self,
         env: &HashMap<String, String>,

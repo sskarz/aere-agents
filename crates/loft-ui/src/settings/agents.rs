@@ -60,6 +60,39 @@ pub(crate) fn short_version(v: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a program said of itself, to go on after.
+pub(crate) fn sentence(said: &str) -> String {
+    let said = said.trim();
+    match said.ends_with(['.', '!', '?']) {
+        true => said.to_owned(),
+        false => format!("{said}."),
+    }
+}
+
+/// What the person is told once `name` was updated, and whether that is an
+/// error. Open chats move to the new version by themselves.
+pub(crate) fn said_after_update(
+    name: &str,
+    status: &loft_protocol::HarnessStatus,
+    is_at_work: bool,
+) -> (String, bool) {
+    if let Some(why) = status.error.as_deref() {
+        let why = sentence(why);
+        let said = format!(
+            "The new version of {name} doesn't start: {why} Open chats stay on the one before."
+        );
+        return (said, true);
+    }
+    let version = status.version.as_deref();
+    let version = version.map(|v| short_version(v).unwrap_or(v.to_owned()));
+    let version = version.map_or(String::new(), |v| format!(" to v{v}"));
+    let rest = match is_at_work {
+        true => ". Chats at work move to it when they're done.",
+        false => "",
+    };
+    (format!("{name} updated{version}{rest}"), false)
+}
+
 /// Label and hint, with the control underneath (the pane is narrow).
 fn stacked(label: &str, hint: &str, control: AnyElement, p: &Palette) -> AnyElement {
     v_flex()
@@ -489,6 +522,9 @@ impl SettingsView {
         let name = AGENTS.iter().find(|(a, _)| *a == id).map_or("", |(_, n)| n);
         let h = agent_config(&self.config, id);
         let status = statuses.get(&HarnessId(id.into())).cloned();
+        let broken = (status.as_ref().filter(|s| s.installed))
+            .and_then(|s| s.error.as_deref())
+            .map(|why| format!("It doesn't start: {}", sentence(why)));
         let enabled = h.enabled;
         let update = updates.get(id).cloned();
         let is_updating = updating.contains(&HarnessId(id.into()));
@@ -554,7 +590,10 @@ impl SettingsView {
                                 }
                                 None => "Checking…".into(),
                             }),
-                    ),
+                    )
+                    .when_some(broken, |d, why| {
+                        d.child(div().text_xs().text_color(p.danger).child(why))
+                    }),
             )
             .when_some(update, |d, update| {
                 let runs = update.command.map(|command| format!("Runs `{command}`"));

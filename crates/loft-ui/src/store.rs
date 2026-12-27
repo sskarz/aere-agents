@@ -1866,6 +1866,15 @@ impl AppStore {
         });
     }
 
+    /// Whether a chat with `harness` has something under way.
+    fn is_at_work(&self, harness: &HarnessId) -> bool {
+        use loft_protocol::ThreadStatus::{Running, WaitingApproval};
+        self.workspace.threads.iter().any(|t| {
+            t.harness == *harness
+                && (matches!(t.status, Running | WaitingApproval) || t.is_waiting())
+        })
+    }
+
     /// Install the newer release of `harness`'s CLI (the daemon runs its
     /// package manager), with a progress toast until it's done.
     pub fn update_harness(&mut self, harness: HarnessId, cx: &mut Context<Self>) {
@@ -1886,19 +1895,14 @@ impl AppStore {
             cx.emit(StoreEvent::Progress { message: None });
             match result {
                 Ok(Response::HarnessStatus { status }) => {
-                    let message = match status.version.as_deref() {
-                        Some(v) => format!(
-                            "{name} updated to v{}",
-                            crate::settings::agents::short_version(v).unwrap_or(v.to_owned())
-                        ),
-                        None => format!("{name} updated"),
-                    };
+                    let (message, error) = crate::settings::agents::said_after_update(
+                        name,
+                        &status,
+                        store.is_at_work(&harness),
+                    );
                     store.harness_status.insert(harness.clone(), status);
                     store.refresh_models(harness, cx);
-                    cx.emit(StoreEvent::Notify {
-                        message,
-                        error: false,
-                    });
+                    cx.emit(StoreEvent::Notify { message, error });
                 }
                 Ok(_) => {}
                 Err(err) => store.fail(format!("Couldn't update {name}. {}", err.message), cx),

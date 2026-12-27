@@ -7,6 +7,7 @@ mod agent_limits;
 mod agent_role;
 mod agent_setup;
 mod agent_updates;
+mod agent_versions;
 mod allowed_commands;
 mod automations;
 mod browser;
@@ -229,6 +230,9 @@ pub struct CoreOptions {
     /// How long an agent that has to be started again gets to say what came of
     /// its background work, before it does so in a turn of its own.
     pub word_wait: Duration,
+    /// How long an agent has had nothing to do before its chat moves to a new
+    /// version of it: it may still have something to say.
+    pub version_wait: Duration,
     /// Attach the Agentloft MCP server to agent sessions.
     pub mcp_bridge: Option<McpBridge>,
     /// Where per-thread worktrees go (`~/.agentloft/worktrees`).
@@ -294,6 +298,7 @@ impl Default for CoreOptions {
             stop_wait: Duration::from_secs(8),
             // Its model has to answer first.
             word_wait: Duration::from_secs(30),
+            version_wait: Duration::from_secs(8),
             mcp_bridge: None,
             worktrees_dir: std::env::temp_dir().join("agentloft-worktrees"),
             chats_dir: std::env::temp_dir().join("agentloft-chats"),
@@ -407,6 +412,9 @@ pub struct Core {
     latest_releases: agent_updates::Latest,
     /// Harnesses whose CLI is being updated now.
     updating: Mutex<std::collections::HashSet<String>>,
+    /// How the agents' new versions did when they were tried
+    /// (`agent_versions.rs`).
+    tried_versions: agent_versions::TriedVersions,
     /// Voice input's models and the processes that run them.
     voice: loft_voice::Voice,
     /// The keys of the agents' sessions that run now (`agent_role.rs`).
@@ -632,6 +640,7 @@ impl Core {
             queued_ids: std::sync::atomic::AtomicU64::new(now_ms().max(0) as u64),
             latest_releases: Default::default(),
             updating: Mutex::new(Default::default()),
+            tried_versions: Default::default(),
             opts,
             // Scripts (D)
             scripts: scripts::Scripts::default(),
@@ -1049,7 +1058,7 @@ impl Core {
         let id = harness.as_str().to_owned();
         let can_be_set_up = hcfg.path == "auto" && self.setups.can_set_up(harness);
         let is_ours = path.as_ref().is_ok_and(|path| self.setups.holds(path));
-        let status = tokio::task::spawn_blocking(move || {
+        let mut status = tokio::task::spawn_blocking(move || {
             let path = match path {
                 Ok(path) => path,
                 Err(bin) => {
@@ -1119,6 +1128,9 @@ impl Core {
         })
         .await
         .map_err(internal)?;
+        if status.error.is_none() {
+            status.error = self.why_it_fails(harness);
+        }
         // What was found before the agent changed is no longer true.
         let mut known = lock(&self.harness_status_cache);
         if self.forgotten.load(Ordering::Relaxed) == forgotten {
@@ -1140,7 +1152,10 @@ impl Core {
         if self.setups.holds(&path) {
             let stop = self.download_agent(harness)?;
             return match self.agent_stood(harness, &stop).await? {
-                true => self.probe_harness(harness).await,
+                true => {
+                    self.take_new_version(harness).await;
+                    self.probe_harness(harness).await
+                }
                 // The person took it back.
                 false => Ok(Response::Ok),
             };
@@ -1163,7 +1178,7 @@ impl Core {
                 lock(&self.0.updating).remove(&self.1);
             }
         }
-        let _done = Done(self, harness.as_str().to_owned());
+        let done = Done(self, harness.as_str().to_owned());
 
         // The package manager's own folder first, so npm finds the Node
         // that owns the package.
@@ -1204,7 +1219,9 @@ impl Core {
                 install.command_line().unwrap_or_default()
             )));
         }
+        drop(done);
         self.forget_agent(harness);
+        self.take_new_version(harness).await;
         self.probe_harness(harness).await
     }
 

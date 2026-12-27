@@ -4,12 +4,14 @@
 //! streaming deltas into periodic item snapshots.
 
 mod low_usage;
+mod new_version;
 mod starts_again;
 pub(crate) use low_usage::{starts, took_over};
 #[cfg(test)]
 mod low_usage_tests;
 
 use crate::agent_limits::{has_more, writer};
+use crate::agent_versions::Installed;
 use crate::forks::harness_display;
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
@@ -111,6 +113,10 @@ pub(crate) enum ThreadCmd {
     Rest {
         agent: HarnessId,
         done: oneshot::Sender<()>,
+    },
+    /// A new version of `agent` was tried.
+    NewVersion {
+        agent: HarnessId,
     },
     /// Try again to write down that a turn ended.
     WriteEnd,
@@ -491,6 +497,9 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         holds: false,
         cannot_resume: false,
         rest_at: None,
+        program: None,
+        free_since: None,
+        looked: false,
     };
     tokio::spawn(actor.run(rx));
     tx
@@ -641,6 +650,12 @@ struct ThreadActor {
     /// When the agent's process is ended for having had nothing to do;
     /// `None` while it has, or is never to be.
     rest_at: Option<tokio::time::Instant>,
+    /// The program that runs, as it was before it started.
+    program: Option<crate::agent_versions::Program>,
+    /// Since when the agent has had nothing to do.
+    free_since: Option<tokio::time::Instant>,
+    /// Whether it was looked since then if there is a new version of it.
+    looked: bool,
 }
 
 /// "use this" as a question of its own: "Use this?".
@@ -658,7 +673,7 @@ impl ThreadActor {
         // The first command may be what ends the wait.
         self.free_the_line();
         loop {
-            let word_by = self.word_by();
+            let (word_by, look_at) = (self.word_by(), self.look_for_version_at());
             tokio::select! {
                 cmd = rx.recv() => match cmd {
                     Some(ThreadCmd::Shutdown { done }) => {
@@ -692,6 +707,7 @@ impl ThreadActor {
                         if matches!(cmd, ThreadCmd::AgentInfo { .. }) {
                             // It has been of use: count from now.
                             self.rest_at = None;
+                            self.free_since = None;
                         }
                         // How the last turn ended says who has the chat, and
                         // whether its agent starts again.
@@ -719,6 +735,13 @@ impl ThreadActor {
                                 continue;
                             }
                             self.stop_session().await;
+                        }
+                        if cmd.begins_a_turn()
+                            && self.is_free_for_version()
+                            && self.is_silent()
+                            && self.installed() == Installed::New
+                        {
+                            self.move_to_new_version().await;
                         }
                         // The agent has left full access while the prompt was
                         // on its way: another one gets it.
@@ -760,11 +783,18 @@ impl ThreadActor {
                 // waking four times a second for as long as the daemon runs.
                 _ = flush.tick(), if !self.dirty.is_empty() => self.flush_dirty(),
                 () = reached(word_by) => {}
-                () = reached(self.rest_at) => {
+                () = reached(look_at) => {
                     // What came at the same moment goes first.
-                    let busy = !rx.is_empty()
-                        || self.session.as_ref().is_some_and(|s| !s.events.is_empty());
-                    if !busy {
+                    if rx.is_empty() && self.is_silent() && self.installed() == Installed::New {
+                        self.move_to_new_version().await;
+                    }
+                }
+                () = reached(self.rest_at) => {
+                    let busy = !rx.is_empty() || !self.is_silent();
+                    if !busy && self.installed() == Installed::Unsure {
+                        // It would come back as one that may not start.
+                        self.rest_at = None;
+                    } else if !busy {
                         tracing::info!(thread = %self.thread.id, "nothing to do: ending the agent until the next message");
                         self.stop_session().await;
                     }
@@ -802,6 +832,7 @@ impl ThreadActor {
             self.say_if_changing();
             self.say_if_starts_again();
             self.say_if_failed();
+            self.count_free_time();
             if !self.can_rest() {
                 self.rest_at = None;
             } else if self.rest_at.is_none() {
@@ -836,6 +867,11 @@ impl ThreadActor {
             })
     }
 
+    /// Whether the agent has said nothing that wasn't read yet.
+    fn is_silent(&self) -> bool {
+        self.session.as_ref().is_none_or(|s| s.events.is_empty())
+    }
+
     /// How long the agent may have nothing to do
     /// (`[harness.*] idle_timeout_minutes`); `None`: for as long as it likes.
     fn rest_after(&self) -> Option<std::time::Duration> {
@@ -849,6 +885,7 @@ impl ThreadActor {
 
     fn on_command(&mut self, cmd: ThreadCmd) {
         match cmd {
+            ThreadCmd::NewVersion { agent } => self.look_again_for_version(&agent),
             ThreadCmd::AskAgent {
                 title,
                 detail,
@@ -3882,6 +3919,8 @@ impl ThreadActor {
                 loft_config::canonicalize(&dir).unwrap_or(dir)
             }),
         };
+        // Before the start: one that is replaced meanwhile is another one.
+        let program = self.core.program_of(&self.thread.harness);
         let session = harness
             .open_session(cfg)
             .map_err(|e| ErrorBody::new(ErrorCode::Harness, format!("{e:#}")))?;
@@ -3891,6 +3930,7 @@ impl ThreadActor {
             self.session_pid = Some(pid);
         }
         self.session = Some(session);
+        self.program = program;
         self.session_key = key;
         self.agent_there = Some(self.core.agent_came(&self.thread.id));
         self.session_harness = Some(self.thread.harness.clone());
