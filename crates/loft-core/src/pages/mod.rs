@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The daemon's own browser (ADR-0017): pages it loads in a headless Chrome
 //! on this machine and streams to whoever is looking.
 //!
@@ -143,10 +144,15 @@ pub struct Pages {
     /// twice at once.
     opening: tokio::sync::Mutex<()>,
     browser: Mutex<Option<Arc<Browser>>>,
+    /// Addresses no page reaches ([`Pages::keep_from`]), from the next
+    /// start of the browser on.
+    kept_from: Mutex<Vec<String>>,
 }
 
 struct Browser {
     cdp: Arc<Cdp>,
+    /// What it was started with ([`Pages::keep_from`]).
+    kept_from: Vec<String>,
     bus: broadcast::Sender<BusMsg>,
     pages: Mutex<HashMap<PageId, Arc<Page>>>,
     /// DevTools session → page.
@@ -420,6 +426,40 @@ impl Pages {
         Ok((browser, page))
     }
 
+    /// No page reaches this port, on any address, nor these names: the
+    /// daemon's own web listener, which is for the person's browsers, not
+    /// for pages agents drive (`docs/who-may.md`).
+    ///
+    /// A browser takes this only when it starts, so one that runs without it
+    /// is stopped, with its tabs. Returns once it holds.
+    pub async fn keep_from(&self, port: u16, names: &[String]) {
+        let mut wanted = vec![format!("*:{port}")];
+        // A dot at the end says the same name in another way.
+        wanted.extend(names.iter().flat_map(|n| [n.clone(), format!("{n}.")]));
+        let _nobody_opens = self.opening.lock().await;
+        *lock(&self.kept_from) = wanted.clone();
+        if self.current().is_some_and(|b| b.kept_from != wanted) {
+            self.close_browser("The browser starts again, as web access changed.")
+                .await;
+        }
+    }
+
+    /// The listener is gone: the next browser may go anywhere.
+    pub fn keep_from_nothing(&self) {
+        lock(&self.kept_from).clear();
+    }
+
+    /// With `opening` held.
+    async fn start(
+        &self,
+        executable: Option<&str>,
+        profile: &Path,
+        bus: broadcast::Sender<BusMsg>,
+    ) -> Result<Arc<Browser>, ErrorBody> {
+        let kept_from = lock(&self.kept_from).clone();
+        Browser::start(executable, profile, &kept_from, bus).await
+    }
+
     /// One of the thread's tabs (see [`Which`]), opening it (and the
     /// browser) if need be.
     #[allow(clippy::too_many_arguments)]
@@ -448,7 +488,7 @@ impl Pages {
         let browser = match self.current() {
             Some(browser) => browser,
             None => {
-                let browser = Browser::start(executable, profile, bus).await?;
+                let browser = self.start(executable, profile, bus).await?;
                 *lock(&self.browser) = Some(browser.clone());
                 browser
             }
@@ -502,7 +542,7 @@ impl Pages {
         let browser = match self.current() {
             Some(browser) => browser,
             None => {
-                let browser = Browser::start(executable, profile, bus).await?;
+                let browser = self.start(executable, profile, bus).await?;
                 *lock(&self.browser) = Some(browser.clone());
                 browser
             }
@@ -676,17 +716,23 @@ impl Pages {
     /// Stop the browser (the daemon is going down). It is asked to close
     /// first, so its profile is left tidy, and killed if it doesn't.
     pub async fn shutdown(&self) {
+        self.close_browser("Agentloft stopped.").await;
+    }
+
+    async fn close_browser(&self, reason: &str) {
         let Some(browser) = lock(&self.browser).take() else {
             return;
         };
-        if !browser.dead.load(Ordering::Relaxed) {
+        // Said before it goes, or its going is taken for the reason.
+        if browser.end(reason) {
             let _ = tokio::time::timeout(
                 Duration::from_millis(1500),
                 browser.cdp.send("Browser.close", json!({}), None),
             )
             .await;
         }
-        browser.stop("Agentloft stopped.");
+        // Gone before the next one starts on its profile.
+        browser.cdp.kill_and_wait().await;
     }
 }
 
@@ -758,6 +804,7 @@ impl Browser {
     async fn start(
         executable: Option<&str>,
         profile: &Path,
+        kept_from: &[String],
         bus: broadcast::Sender<BusMsg>,
     ) -> Result<Arc<Self>, ErrorBody> {
         let exe = chrome::find(executable)
@@ -769,9 +816,10 @@ impl Browser {
             use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700));
         }
-        let (cdp, events, sound) = Self::launch(&exe, profile).await?;
+        let (cdp, events, sound) = Self::launch(&exe, profile, kept_from).await?;
         let browser = Arc::new(Self {
             cdp,
+            kept_from: kept_from.to_vec(),
             bus,
             pages: Mutex::default(),
             sessions: Mutex::default(),
@@ -834,6 +882,7 @@ impl Browser {
     async fn launch(
         exe: &Path,
         profile: &Path,
+        kept_from: &[String],
     ) -> Result<
         (
             Arc<Cdp>,
@@ -842,15 +891,15 @@ impl Browser {
         ),
         ErrorBody,
     > {
-        let (cdp, events) = Cdp::launch(exe, &chrome::args(profile, true)).map_err(internal)?;
+        let args = |sound| chrome::args(profile, sound, kept_from);
+        let (cdp, events) = Cdp::launch(exe, &args(true)).map_err(internal)?;
         match sound::Sound::load(&cdp, profile).await {
             Ok(sound) => Ok((cdp, events, Some(sound))),
             Err(err) => {
                 tracing::warn!(%err, "the browser won't load its sound extension; it runs muted");
                 drop(events);
                 cdp.kill_and_wait().await;
-                let (cdp, events) =
-                    Cdp::launch(exe, &chrome::args(profile, false)).map_err(internal)?;
+                let (cdp, events) = Cdp::launch(exe, &args(false)).map_err(internal)?;
                 Ok((cdp, events, None))
             }
         }
@@ -858,10 +907,16 @@ impl Browser {
 
     /// Kill the process and tell every viewer.
     fn stop(&self, reason: &str) {
-        if self.dead.swap(true, Ordering::Relaxed) {
-            return;
+        if self.end(reason) {
+            self.cdp.kill();
         }
-        self.cdp.kill();
+    }
+
+    /// Tell every viewer that it is over, once. The process is the caller's.
+    fn end(&self, reason: &str) -> bool {
+        if self.dead.swap(true, Ordering::Relaxed) {
+            return false;
+        }
         lock(&self.sessions).clear();
         lock(&self.popups).clear();
         lock(&self.current).clear();
@@ -883,6 +938,7 @@ impl Browser {
                 pages: Vec::new(),
             });
         }
+        true
     }
 
     fn forget(self: &Arc<Self>, id: &PageId, reason: &str) {
@@ -2132,6 +2188,141 @@ fn input_command(input: PageInput) -> (&'static str, Value) {
 mod tests {
     use super::*;
     use loft_protocol::page_modifiers::{META, SHIFT};
+
+    /// What a page is kept from it reaches by no name and no way, and a
+    /// browser that runs already is started again for it.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_a_page_reaches_nothing_it_is_kept_from() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        /// Serves `page`, or a way on to `to` for `/on`. Counts who came.
+        async fn serve(page: String, to: String) -> (u16, Arc<AtomicUsize>) {
+            let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let came = Arc::new(AtomicUsize::new(0));
+            let count = came.clone();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (page, to, count) = (page.clone(), to.clone(), count.clone());
+                    // Chrome opens spare connections it says nothing on.
+                    tokio::spawn(async move {
+                        let mut request = [0u8; 4096];
+                        let n = socket.read(&mut request).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let head = if request.starts_with(b"GET /on ") {
+                            format!("302 Found\r\nLocation: {to}")
+                        } else {
+                            "200 OK\r\nContent-Type: text/html".to_owned()
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                            page.len()
+                        );
+                        let _ = socket.write_all(reply.as_bytes()).await;
+                    });
+                }
+            });
+            (port, came)
+        }
+        let (kept, came) = serve("<title>kept</title>".into(), String::new()).await;
+        let tries = format!(
+            "<!doctype html><title>trying</title><script>(async () => {{
+               const at = '127.0.0.1:{kept}';
+               await fetch('http://' + at + '/fetch', {{ mode: 'no-cors' }}).catch(() => 0);
+               await new Promise((done) => {{
+                 const socket = new WebSocket('ws://' + at + '/socket');
+                 socket.onclose = socket.onopen = done;
+               }});
+               await new Promise((done) => {{
+                 const image = new Image();
+                 image.onload = image.onerror = done;
+                 image.src = 'http://' + at + '/image';
+               }});
+               document.title = 'tried';
+             }})()</script>"
+        );
+        let (open, _) = serve(tries, format!("http://127.0.0.1:{kept}/redirected")).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (bus, mut heard) = broadcast::channel(4096);
+        let pages = Pages::default();
+        let thread = ThreadId::new();
+        let visit = async |url: String| {
+            let page = pages
+                .open(
+                    thread.clone(),
+                    Which::New,
+                    Some(url),
+                    400,
+                    300,
+                    1.0,
+                    None,
+                    &dir.path().join("profile"),
+                    bus.clone(),
+                )
+                .await
+                .unwrap();
+            pages.watching(&page.id, true).await;
+            page.id
+        };
+        let titled = async |id: &PageId, title: &str| {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while pages.info(id).unwrap().title != title {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{:?}", pages.info(id)));
+        };
+        let everywhere = [
+            format!("http://127.0.0.1:{open}/"),
+            format!("http://127.0.0.1:{open}/on"),
+            format!("http://127.0.0.1:{kept}/"),
+            format!("http://localhost:{kept}/"),
+            format!("http://0.0.0.0:{kept}/"),
+            format!("http://2130706433:{kept}/"),
+        ];
+        // Before: it is reached.
+        let page = visit(everywhere[0].clone()).await;
+        titled(&page, "tried").await;
+        assert_eq!(came.swap(0, Ordering::SeqCst), 3);
+
+        pages.keep_from(kept, &["desk.example".into()]).await;
+        assert!(pages.info(&page).is_none(), "the old browser is gone");
+        let mut why = Vec::new();
+        while let Ok(msg) = heard.try_recv() {
+            if let BusMsg::PageClosed { reason, .. } = msg {
+                why.push(reason);
+            }
+        }
+        assert_eq!(
+            why,
+            ["The browser starts again, as web access changed."],
+            "its tab was told by the time it holds"
+        );
+        let mut last = None;
+        for url in everywhere {
+            last = Some(visit(url).await);
+        }
+        let page = visit(format!("http://127.0.0.1:{open}/again")).await;
+        titled(&page, "tried").await;
+        // Those before it are long done failing, too.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            came.load(Ordering::SeqCst),
+            0,
+            "{:?}",
+            last.map(|l| pages.info(&l))
+        );
+        // The same again changes nothing.
+        pages.keep_from(kept, &["desk.example".into()]).await;
+        assert!(pages.info(&page).is_some());
+        pages.shutdown().await;
+    }
 
     /// The whole path against a real browser: a page opens, is pictured,
     /// and takes input. Needs Chrome (or Chromium, Edge, Brave) installed:

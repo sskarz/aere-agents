@@ -5,7 +5,7 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{StderrTail, configure_group, stop_child};
+use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
@@ -345,6 +345,8 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     if let Some(mode) = cfg.permission_mode {
         args.extend(["--permission-mode".into(), permission_mode_arg(mode).into()]);
     }
+    // Claude Code hands its own environment on to the servers it starts, so
+    // what they need of it (`McpServer::env`) isn't named here.
     if !cfg.mcp_servers.is_empty() {
         let servers: serde_json::Map<String, serde_json::Value> = cfg
             .mcp_servers
@@ -432,7 +434,7 @@ fn spawn_probe(
     env: &std::collections::HashMap<String, String>,
     cwd: &std::path::Path,
     extra_args: &[&str],
-) -> Result<std::process::Child> {
+) -> Result<Asked> {
     let mut cmd = std::process::Command::new(binary);
     cmd.args([
         "-p",
@@ -465,17 +467,7 @@ fn spawn_probe(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    cmd.spawn()
-        .with_context(|| format!("spawn {}", binary.display()))
-}
-
-fn kill_probe(mut child: std::process::Child) {
-    let pid = child.id();
-    loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+    Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))
 }
 
 /// Ask a short-lived `claude` for its account plan limits (`get_usage` with
@@ -542,7 +534,7 @@ fn probe_plan_limits(
         }
     })();
     drop(stdin);
-    kill_probe(child);
+    drop(child);
     result
 }
 
@@ -584,7 +576,7 @@ fn probe_initialize(
         }
     })();
     drop(stdin);
-    kill_probe(child);
+    drop(child);
     result
 }
 
@@ -679,6 +671,7 @@ mod tests {
             name: "agentloft".into(),
             command: "/bin/agentloftd".into(),
             args: vec!["mcp".into()],
+            env: vec!["OUR_PASS".into()],
         });
         c.allowed_tools.push("mcp__agentloft".into());
         let args = build_args(&c);

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! GPUI-free client for `agentloftd` (ADR-0010): issues requests, manages
 //! subscriptions, and — on native targets — connects over the local socket
 //! and can start the daemon. [`model`] holds mirrored projections that apply
@@ -10,6 +11,8 @@
 
 pub mod model;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod key;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local;
 #[cfg(not(target_arch = "wasm32"))]
@@ -228,11 +231,16 @@ pub(crate) fn fail(pending: &Pending, id: u64, err: ErrorBody) {
     }
 }
 
-/// The connection is gone: fail what was waiting and say so.
-pub(crate) fn disconnect(pending: &Pending, events: &mpsc::UnboundedSender<ClientEvent>) {
+/// Whoever waits for an answer gets none.
+pub(crate) fn fail_all(pending: &Pending) {
     for (_, waiter) in pending.lock().unwrap_or_else(|e| e.into_inner()).drain() {
         let _ = waiter.send(Err(disconnected()));
     }
+}
+
+/// The connection is gone: fail what was waiting and say so.
+pub(crate) fn disconnect(pending: &Pending, events: &mpsc::UnboundedSender<ClientEvent>) {
+    fail_all(pending);
     let _ = events.send(ClientEvent::Disconnected);
 }
 

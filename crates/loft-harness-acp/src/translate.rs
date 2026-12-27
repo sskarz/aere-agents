@@ -248,6 +248,8 @@ pub struct Translator {
     pub effort: Option<String>,
     resume: Option<String>,
     mcp_servers: Vec<McpServer>,
+    /// The session's environment, for what `mcp_servers` need of it.
+    pub env: std::sync::Arc<HashMap<String, String>>,
 
     // -- agent capabilities (from `initialize`) --
     load_session: bool,
@@ -387,9 +389,39 @@ impl Translator {
         Value::Array(
             self.mcp_servers
                 .iter()
-                .map(|s| json!({ "name": s.name, "command": s.command, "args": s.args, "env": [] }))
+                .map(|s| {
+                    let env: Vec<Value> = self
+                        .server_env(s)
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect();
+                    json!({ "name": s.name, "command": s.command, "args": s.args, "env": env })
+                })
                 .collect(),
         )
+    }
+
+    fn server_env<'a>(
+        &'a self,
+        server: &'a McpServer,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + 'a {
+        server
+            .env
+            .iter()
+            .filter_map(|name| Some((name.as_str(), self.env.get(name)?.as_str())))
+    }
+
+    /// `line` for a log: without what our servers are handed to prove
+    /// themselves.
+    pub fn for_log<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
+        let mut line = std::borrow::Cow::Borrowed(line);
+        for server in &self.mcp_servers {
+            for (name, value) in self.server_env(server) {
+                if !value.is_empty() && line.contains(value) {
+                    line = line.replace(value, &format!("[{name}]")).into();
+                }
+            }
+        }
+        line
     }
 
     fn open_session(&mut self) -> Vec<Out> {
@@ -3721,6 +3753,7 @@ mod tests {
             name: "agentloft".into(),
             command: "/Apps/Agentloft/agentloftd".into(),
             args: vec!["mcp".into(), "--thread".into(), "T".into()],
+            env: vec!["OUR_PASS".into(), "NOT_SET".into()],
         }
     }
 
@@ -4130,6 +4163,33 @@ mod tests {
         assert_eq!(sends(&out)[0]["params"]["value"], "claude-haiku-4.5");
         let out = t.on_line(r#"{"jsonrpc":"2.0","id":3,"result":{}}"#);
         assert_eq!(sends(&out)[0]["method"], "session/prompt");
+    }
+
+    #[test]
+    fn a_servers_variables_go_to_the_agent_and_not_to_the_log() {
+        for resume in [None, Some("before")] {
+            let mut t = translator(resume);
+            t.mcp_servers = vec![agentloft_mcp()];
+            t.env = std::sync::Arc::new(HashMap::from([
+                ("OUR_PASS".to_owned(), "worth-hiding".to_owned()),
+                ("ANOTHER".to_owned(), "not-its-business".to_owned()),
+            ]));
+            t.initialize();
+            let out = t.on_line(
+                r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#,
+            );
+            let opened = sends(&out)[0].clone();
+            assert_eq!(
+                opened["params"]["mcpServers"][0]["env"],
+                json!([{ "name": "OUR_PASS", "value": "worth-hiding" }]),
+                "{opened}"
+            );
+            let sent = opened.to_string();
+            assert!(!sent.contains("not-its-business"));
+            let logged = t.for_log(&sent).into_owned();
+            assert!(!logged.contains("worth-hiding"), "{logged}");
+            assert!(logged.contains("[OUR_PASS]"), "{logged}");
+        }
     }
 
     #[test]

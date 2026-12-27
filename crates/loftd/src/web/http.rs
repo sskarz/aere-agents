@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! One HTTP request to the web listener (ADR-0016): which names it may be
 //! addressed to, where it may come from, who it is, and what it gets.
 //!
@@ -9,14 +10,10 @@
 //!    very origin. Another site, or another port on this machine, can make a
 //!    browser send our cookie, but not forge where the request came from.
 //! 3. **Session**: everything except the page shell and pairing needs one.
-//!    On the public address (Cloudflare Tunnel, ADR-0019) there is no
-//!    pairing, and only sessions made from a ticket from the website count:
-//!    signing in with Google there is the only way in.
 //!
 //! Responses never carry CORS headers, so no other origin can read them,
 //! and always carry a strict Content-Security-Policy. No page may frame
-//! them, except that the linked website may frame the public address: it
-//! shows a computer in place, so the browser's address stays the website's.
+//! them.
 
 use super::auth::{Authed, PairError};
 use super::{Inner, MAX_PAIR_BODY, bundle};
@@ -125,20 +122,6 @@ pub(crate) fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
     })
 }
 
-/// Whether `host` (the `Host` header) is one of the names in `list`, and
-/// only those: unlike [`host_allowed`], IP literals and `localhost` don't
-/// match by themselves. No port means 443 on both sides.
-pub(crate) fn host_listed(host: &str, list: &[String]) -> bool {
-    let Some((name, port)) = split_authority(host) else {
-        return false;
-    };
-    list.iter().any(|entry| {
-        split_authority(entry).is_some_and(|(listed, listed_port)| {
-            listed == name && listed_port.unwrap_or(443) == port.unwrap_or(443)
-        })
-    })
-}
-
 /// Whether `origin` (the `Origin` header) is the origin the request was
 /// addressed to (`host`). The scheme is not compared: a reverse proxy may
 /// terminate TLS in front of us.
@@ -171,8 +154,8 @@ fn single(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
     values.next().is_none().then_some(value)
 }
 
-/// Every value of the cookie `name`: a browser can hold two of the same
-/// name (one partitioned, for a frame, and one not).
+/// The values of the cookies called `name`: another server on this computer
+/// can add one with a longer path, and browsers send that one first.
 fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
     headers
         .get_all(header::COOKIE)
@@ -193,30 +176,22 @@ enum Proof {
     Bearer,
 }
 
-/// Whether the request is addressed to the public name (Cloudflare
-/// Tunnel's). What decides is the address, not who is asking.
-pub(crate) fn is_public(ctx: &Ctx, host: &str) -> bool {
-    host_listed(host, &ctx.web.tunnel.public_hosts())
-}
-
-fn session(ctx: &Ctx, headers: &HeaderMap, host: &str) -> Option<(Authed, Proof)> {
-    let found = if let Some(bearer) = single(headers, header::AUTHORIZATION)
+fn session(ctx: &Ctx, headers: &HeaderMap) -> Option<(Authed, Proof)> {
+    if let Some(bearer) = single(headers, header::AUTHORIZATION)
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
     {
-        ctx.web
+        return ctx
+            .web
             .auth
             .authenticate(bearer)
-            .map(|a| (a, Proof::Bearer))
-    } else {
-        [SECURE_COOKIE, COOKIE]
-            .iter()
-            .flat_map(|name| cookies(headers, name))
-            .find_map(|secret| ctx.web.auth.authenticate(secret))
-            .map(|a| (a, Proof::Cookie))
-    };
-    // A session from pairing doesn't count on the public address.
-    found.filter(|(authed, _)| authed.ticket || !is_public(ctx, host))
+            .map(|a| (a, Proof::Bearer));
+    }
+    [SECURE_COOKIE, COOKIE]
+        .iter()
+        .flat_map(|name| cookies(headers, name))
+        .find_map(|secret| ctx.web.auth.authenticate(secret))
+        .map(|a| (a, Proof::Cookie))
 }
 
 /// Who is asking to open the WebSocket.
@@ -227,7 +202,7 @@ pub(crate) struct WsCaller {
 }
 
 pub(crate) fn ws_session(ctx: &Ctx, headers: &HeaderMap, host: &str) -> Option<(Authed, WsCaller)> {
-    let (authed, proof) = session(ctx, headers, host)?;
+    let (authed, proof) = session(ctx, headers)?;
     let origin_ok = from_our_origin(headers, host, matches!(proof, Proof::Cookie));
     Some((authed, WsCaller { origin_ok }))
 }
@@ -247,39 +222,19 @@ fn from_our_origin(headers: &HeaderMap, host: &str, require: bool) -> bool {
     }
 }
 
-/// How the session cookie is set.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CookieKind {
-    /// Plain HTTP (a local network address).
-    Plain,
-    /// HTTPS: `__Host-`, `Secure`.
-    Secure,
-    /// HTTPS, for the page inside the website's frame. A frame is another
-    /// site's, so a `SameSite=Strict` cookie is never sent there; this one
-    /// is `SameSite=None` but `Partitioned` (CHIPS): the browser keeps it
-    /// for frames under the website alone, and sends it nowhere else.
-    Framed,
-}
-
-fn set_cookie(secret: &str, max_age_secs: u64, kind: CookieKind) -> Option<HeaderValue> {
-    let value = match kind {
-        CookieKind::Secure => format!(
+fn set_cookie(secret: &str, max_age_secs: u64, secure: bool) -> Option<HeaderValue> {
+    let value = if secure {
+        format!(
             "{SECURE_COOKIE}={secret}; Path=/; Max-Age={max_age_secs}; HttpOnly; Secure; SameSite=Strict"
-        ),
-        CookieKind::Framed => format!(
-            "{SECURE_COOKIE}={secret}; Path=/; Max-Age={max_age_secs}; HttpOnly; Secure; SameSite=None; Partitioned"
-        ),
-        CookieKind::Plain => {
-            format!("{COOKIE}={secret}; Path=/; Max-Age={max_age_secs}; HttpOnly; SameSite=Strict")
-        }
+        )
+    } else {
+        format!("{COOKIE}={secret}; Path=/; Max-Age={max_age_secs}; HttpOnly; SameSite=Strict")
     };
     HeaderValue::from_str(&value).ok()
 }
 
-/// Headers every response carries. `framer` is the one origin allowed to
-/// show the response in a frame (the linked website, on the public
-/// address); no other page may.
-fn harden(response: &mut Response<Body>, host: Option<&str>, tls: bool, framer: Option<&str>) {
+/// Headers every response carries.
+fn harden(response: &mut Response<Body>, host: Option<&str>, tls: bool) {
     let headers = response.headers_mut();
     // `connect-src 'self'` covers the WebSocket in current browsers; older
     // Safari wants the ws: origin spelled out. `host` was validated above:
@@ -287,7 +242,6 @@ fn harden(response: &mut Response<Body>, host: Option<&str>, tls: bool, framer: 
     let ws = host
         .map(|h| format!(" ws://{h} wss://{h}"))
         .unwrap_or_default();
-    let ancestors = framer.unwrap_or("'none'");
     // Style *attributes* are allowed because GPUI sizes its canvas and its
     // hidden text input with them; scripts and stylesheets are ours only.
     let csp = format!(
@@ -295,16 +249,14 @@ fn harden(response: &mut Response<Body>, host: Option<&str>, tls: bool, framer: 
          style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self'; \
          font-src 'self'; \
          connect-src 'self'{ws}; worker-src 'self' blob:; manifest-src 'self'; \
-         base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}"
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     );
     if let Ok(csp) = HeaderValue::from_str(&csp) {
         headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     }
-    if framer.is_none() {
-        // For browsers that predate `frame-ancestors`.
-        headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    }
     for (name, value) in [
+        // For browsers that predate `frame-ancestors`.
+        (header::X_FRAME_OPTIONS, "DENY"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
         (
@@ -318,7 +270,7 @@ fn harden(response: &mut Response<Body>, host: Option<&str>, tls: bool, framer: 
         (
             header::HeaderName::from_static("permissions-policy"),
             // The microphone is for dictation into the composer, by this
-            // page itself (and by it framed on the linked website).
+            // page itself.
             "camera=(), microphone=(self), geolocation=(), payment=(), usb=()",
         ),
     ] {
@@ -336,13 +288,9 @@ fn harden(response: &mut Response<Body>, host: Option<&str>, tls: bool, framer: 
 }
 
 pub(crate) async fn handle(request: Request<Incoming>, ctx: Ctx) -> Response<Body> {
-    // 1. Host: an IP, localhost, a configured name, or the public name
-    // while Cloudflare Tunnel fronts us.
+    // 1. Host: an IP, localhost or a configured name.
     let host = single(request.headers(), header::HOST)
-        .filter(|h| {
-            host_allowed(h, &ctx.plan.allowed_hosts)
-                || host_listed(h, &ctx.web.tunnel.public_hosts())
-        })
+        .filter(|h| host_allowed(h, &ctx.plan.allowed_hosts))
         .map(str::to_owned);
     let mut response = match &host {
         Some(host) => route(request, &ctx, host).await,
@@ -351,34 +299,19 @@ pub(crate) async fn handle(request: Request<Incoming>, ctx: Ctx) -> Response<Bod
             text(StatusCode::FORBIDDEN, "This host name isn't allowed.\n")
         }
     };
-    // The website shows the public address in a frame; nothing else may.
-    let framer = host
-        .as_deref()
-        .filter(|h| is_public(&ctx, h))
-        .and_then(|_| ctx.web.website.frame_ancestor());
-    harden(&mut response, host.as_deref(), ctx.tls, framer.as_deref());
+    harden(&mut response, host.as_deref(), ctx.tls);
     response
 }
 
 async fn route(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let path = request.uri().path().to_owned();
     match (request.method().clone(), path.as_str()) {
-        (Method::GET, "/api/session") => match session(ctx, request.headers(), host) {
+        (Method::GET, "/api/session") => match session(ctx, request.headers()) {
             Some((authed, _)) => json(
                 StatusCode::OK,
                 serde_json::json!({
                     "authenticated": true,
                     "expires_ms": authed.expires_ms,
-                }),
-            ),
-            // On the public address the page offers the website, not a
-            // pairing box.
-            None if is_public(ctx, host) => json(
-                StatusCode::UNAUTHORIZED,
-                serde_json::json!({
-                    "authenticated": false,
-                    "pairing": false,
-                    "website": ctx.web.core.config().web.website().ok(),
                 }),
             ),
             None => json(
@@ -387,11 +320,10 @@ async fn route(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bo
             ),
         },
         (Method::POST, "/api/pair") => pair(request, ctx, host).await,
-        (Method::POST, "/api/ticket") => ticket(request, ctx, host).await,
         (Method::POST, "/api/logout") => logout(request, ctx, host),
         (Method::GET, "/ws") => super::ws::upgrade(request, ctx, host),
         (Method::GET | Method::HEAD, "/api/file") => file(request, ctx, host).await,
-        (Method::GET | Method::HEAD, _) => asset(request, ctx, host, &path).await,
+        (Method::GET | Method::HEAD, _) => asset(request, ctx, &path).await,
         // No CORS preflight is ever answered, and nothing else is offered.
         _ => text(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.\n"),
     }
@@ -401,14 +333,6 @@ async fn route(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bo
 /// cookie.
 async fn pair(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let headers = request.headers();
-    // Not on the public address: Google sign-in through the website is the
-    // only way in there.
-    if is_public(ctx, host) {
-        return json(
-            StatusCode::FORBIDDEN,
-            serde_json::json!({ "ok": false, "error": "pairing_off_here" }),
-        );
-    }
     if !from_our_origin(headers, host, false) {
         return text(StatusCode::FORBIDDEN, "Cross-site request refused.\n");
     }
@@ -426,7 +350,7 @@ async fn pair(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bod
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let addr = client_ip(ctx, headers, host);
+    let addr = ctx.peer.ip();
     let wants_bearer;
     let token = {
         let body = match Limited::new(request.into_body(), MAX_PAIR_BODY)
@@ -463,15 +387,7 @@ async fn pair(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bod
             if wants_bearer {
                 body["session"] = serde_json::Value::String(secret);
             } else {
-                cookie = set_cookie(
-                    &secret,
-                    ctx.plan.session_ttl.as_secs(),
-                    if secure {
-                        CookieKind::Secure
-                    } else {
-                        CookieKind::Plain
-                    },
-                );
+                cookie = set_cookie(&secret, ctx.plan.session_ttl.as_secs(), secure);
             }
             let mut response = json(StatusCode::OK, body);
             if let Some(cookie) = cookie {
@@ -491,24 +407,6 @@ async fn pair(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Bod
     }
 }
 
-/// The address a request comes from: the peer's, or, through Cloudflare
-/// Tunnel (a loopback peer asking for the public name), the browser's as
-/// Cloudflare's edge saw it. Used for rate limits and the sessions list,
-/// never to grant anything.
-fn client_ip(ctx: &Ctx, headers: &HeaderMap, host: &str) -> std::net::IpAddr {
-    let peer = ctx.peer.ip();
-    // Through Cloudflare Tunnel: Cloudflare's edge says who connected to it
-    // (`cloudflared` passes the header on and the client can't set it).
-    if peer.is_loopback()
-        && is_public(ctx, host)
-        && let Some(client) = single(headers, header::HeaderName::from_static("cf-connecting-ip"))
-            .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
-    {
-        return client;
-    }
-    peer
-}
-
 fn too_many(wait: std::time::Duration) -> Response<Body> {
     let secs = wait.as_secs().max(1);
     let mut response = json(
@@ -521,103 +419,10 @@ fn too_many(wait: std::time::Duration) -> Response<Body> {
     response
 }
 
-/// `POST /api/ticket` `{"ticket": "…"}`: a browser the website sent here
-/// (ADR-0019) trades its ticket for a session cookie, as a pairing link
-/// would. The ticket must be signed with this computer's key, for the
-/// account it is linked to and for this very origin, current, and unused.
-async fn ticket(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
-    let headers = request.headers();
-    // A browser always says where it is; the ticket is for that origin.
-    let Some(origin) = single(headers, header::ORIGIN).map(str::to_owned) else {
-        return text(StatusCode::FORBIDDEN, "Cross-site request refused.\n");
-    };
-    if !from_our_origin(headers, host, true) {
-        return text(StatusCode::FORBIDDEN, "Cross-site request refused.\n");
-    }
-    let is_json = single(headers, header::CONTENT_TYPE)
-        .is_some_and(|t| t.split(';').next().unwrap_or("").trim() == "application/json");
-    if !is_json {
-        return text(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Send JSON.\n");
-    }
-    let addr = client_ip(ctx, headers, host);
-    if let Some(wait) = ctx.web.auth.locked_out(addr) {
-        return too_many(wait);
-    }
-    let secure = ctx.tls || origin.starts_with("https://");
-    let user_agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let body = match Limited::new(request.into_body(), MAX_PAIR_BODY)
-        .collect()
-        .await
-    {
-        Ok(body) => body.to_bytes(),
-        Err(_) => return text(StatusCode::PAYLOAD_TOO_LARGE, "Request too large.\n"),
-    };
-    #[derive(serde::Deserialize)]
-    struct Body {
-        ticket: String,
-        /// The page is inside the website's frame (only the public address
-        /// may be framed, and only over HTTPS).
-        #[serde(default)]
-        framed: bool,
-    }
-    let Ok(Body { ticket, framed }) = serde_json::from_slice::<Body>(&body) else {
-        return text(StatusCode::BAD_REQUEST, "Bad request.\n");
-    };
-    let kind = match (secure, framed && is_public(ctx, host)) {
-        (true, true) => CookieKind::Framed,
-        (true, false) => CookieKind::Secure,
-        (false, _) => CookieKind::Plain,
-    };
-    let checked = match ctx.web.website.check_ticket(&ticket, &origin) {
-        Ok(checked) => checked,
-        Err(why) => {
-            ctx.web.auth.failed(addr);
-            tracing::warn!(%addr, ?why, "web access: refused a ticket");
-            let error = match why {
-                super::website::TicketError::NotLinked => "not_linked",
-                super::website::TicketError::Invalid => "invalid",
-            };
-            return json(
-                StatusCode::UNAUTHORIZED,
-                serde_json::json!({ "ok": false, "error": error }),
-            );
-        }
-    };
-    let mut label = super::auth::device_label(&user_agent);
-    if !checked.email.is_empty() {
-        label = format!("{label} · {}", checked.email);
-    }
-    match ctx
-        .web
-        .auth
-        .open_session(addr, label, ctx.plan.session_ttl, true)
-    {
-        Ok((secret, authed)) => {
-            tracing::info!(%addr, session = %authed.id, "web access: signed in from the website");
-            let mut response = json(
-                StatusCode::OK,
-                serde_json::json!({ "ok": true, "expires_ms": authed.expires_ms }),
-            );
-            if let Some(cookie) = set_cookie(&secret, ctx.plan.session_ttl.as_secs(), kind) {
-                response.headers_mut().insert(header::SET_COOKIE, cookie);
-            }
-            response
-        }
-        Err(err) => {
-            tracing::error!(?err, "web access: couldn't sign in from the website");
-            text(StatusCode::INTERNAL_SERVER_ERROR, "Something went wrong.\n")
-        }
-    }
-}
-
 /// `POST /api/logout`: end this browser's session.
 fn logout(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let headers = request.headers();
-    let Some((authed, proof)) = session(ctx, headers, host) else {
+    let Some((authed, proof)) = session(ctx, headers) else {
         return json(
             StatusCode::UNAUTHORIZED,
             serde_json::json!({ "authenticated": false }),
@@ -628,10 +433,9 @@ fn logout(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     }
     ctx.web.auth.revoke(&authed.id);
     let mut response = json(StatusCode::OK, serde_json::json!({ "ok": true }));
-    // Clear every kind: a partitioned cookie is only cleared by a
-    // partitioned `Set-Cookie`.
-    for kind in [CookieKind::Secure, CookieKind::Framed, CookieKind::Plain] {
-        if let Some(value) = set_cookie("", 0, kind) {
+    // Clear both names.
+    for secure in [true, false] {
+        if let Some(value) = set_cookie("", 0, secure) {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
     }
@@ -698,7 +502,7 @@ fn byte_range(header: Option<&str>, len: u64) -> Result<Option<(u64, u64)>, ()> 
 /// own page.
 async fn file(request: Request<Incoming>, ctx: &Ctx, host: &str) -> Response<Body> {
     let headers = request.headers();
-    if session(ctx, headers, host).is_none() {
+    if session(ctx, headers).is_none() {
         return text(StatusCode::UNAUTHORIZED, "Sign in first.\n");
     }
     // Another site can't make a browser fetch it with our cookie (it is
@@ -798,7 +602,7 @@ fn percent_decode(value: &str) -> Option<String> {
 }
 
 /// A file of the web client.
-async fn asset(request: Request<Incoming>, ctx: &Ctx, host: &str, path: &str) -> Response<Body> {
+async fn asset(request: Request<Incoming>, ctx: &Ctx, path: &str) -> Response<Body> {
     let Some(asset) = ctx.web.bundle.get(path) else {
         if path == "/" {
             let mut response = Response::new(full(bundle::MISSING_PAGE));
@@ -811,7 +615,7 @@ async fn asset(request: Request<Incoming>, ctx: &Ctx, host: &str, path: &str) ->
         return text(StatusCode::NOT_FOUND, "Not found.\n");
     };
     let headers = request.headers();
-    if !asset.public && session(ctx, headers, host).is_none() {
+    if !asset.public && session(ctx, headers).is_none() {
         return text(StatusCode::UNAUTHORIZED, "Sign in first.\n");
     }
 
@@ -931,24 +735,6 @@ mod tests {
     }
 
     #[test]
-    fn listed_names_match_only_themselves() {
-        let list = ["agentloft-desk.example.com".to_owned()];
-        assert!(host_listed("agentloft-desk.example.com", &list));
-        assert!(host_listed("AGENTLOFT-desk.example.com:443", &list));
-        assert!(!host_listed("agentloft-desk.example.com:8443", &list));
-        // IPs and localhost are allowed hosts, but never "the public
-        // name": that would trust CF-Connecting-IP, or refuse pairing, on
-        // this computer's own address.
-        for host in ["127.0.0.1:4780", "localhost", "[::1]:4780", "10.0.0.1"] {
-            assert!(!host_listed(host, &list), "{host}");
-            assert!(!host_listed(host, &[]), "{host}");
-        }
-        let on_8443 = ["agentloft-desk.example.com:8443".to_owned()];
-        assert!(host_listed("agentloft-desk.example.com:8443", &on_8443));
-        assert!(!host_listed("agentloft-desk.example.com", &on_8443));
-    }
-
-    #[test]
     fn listed_names_are_allowed_with_or_without_a_port() {
         let any_port = allowed(&["desk.vpn.example"]);
         assert!(host_allowed("desk.vpn.example", &any_port));
@@ -1029,20 +815,20 @@ mod tests {
         assert_eq!(first(SECURE_COOKIE), None);
         assert_eq!(first("session"), None);
 
-        // A partitioned and an ordinary cookie of the same name: both read.
+        // One planted by somebody else doesn't hide ours.
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_static("__Host-agentloft_session=old; __Host-agentloft_session=new"),
+            HeaderValue::from_static("agentloft_session=planted; agentloft_session=ours"),
         );
         assert_eq!(
-            cookies(&headers, SECURE_COOKIE).collect::<Vec<_>>(),
-            ["old", "new"]
+            cookies(&headers, COOKIE).collect::<Vec<_>>(),
+            ["planted", "ours"]
         );
     }
 
     #[test]
     fn session_cookies_are_httponly_and_strict() {
-        let plain = set_cookie("s3cret", 60, CookieKind::Plain).unwrap();
+        let plain = set_cookie("s3cret", 60, false).unwrap();
         let plain = plain.to_str().unwrap();
         assert!(plain.starts_with("agentloft_session=s3cret;"));
         for attr in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=60"] {
@@ -1051,26 +837,10 @@ mod tests {
         assert!(!plain.contains("Secure"));
         assert!(!plain.contains("Domain"));
 
-        let secure = set_cookie("s3cret", 60, CookieKind::Secure).unwrap();
+        let secure = set_cookie("s3cret", 60, true).unwrap();
         let secure = secure.to_str().unwrap();
         assert!(secure.starts_with("__Host-agentloft_session=s3cret;"));
         assert!(secure.contains("; Secure"));
         assert!(secure.contains("HttpOnly") && secure.contains("SameSite=Strict"));
-        assert!(!secure.contains("Partitioned"));
-
-        // In the website's frame: sent there only, never cross-site
-        // elsewhere (CHIPS keys it to the top-level site).
-        let framed = set_cookie("s3cret", 60, CookieKind::Framed).unwrap();
-        let framed = framed.to_str().unwrap();
-        assert!(framed.starts_with("__Host-agentloft_session=s3cret;"));
-        for attr in [
-            "HttpOnly",
-            "; Secure",
-            "SameSite=None",
-            "Partitioned",
-            "Path=/",
-        ] {
-            assert!(framed.contains(attr), "{attr}");
-        }
     }
 }

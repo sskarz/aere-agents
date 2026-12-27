@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Finding a Chromium-family browser on this machine. Agentloft doesn't
 //! ship one: it runs the one that is installed, headless, with a profile of
 //! its own.
@@ -79,7 +80,10 @@ fn candidates() -> Vec<PathBuf> {
 /// extension (`sound.rs`), which the pipe may then load. Without it the
 /// whole browser is muted: sound would come out of a computer nobody may
 /// be sitting at.
-pub fn args(profile: &Path, sound: bool) -> Vec<String> {
+///
+/// `kept_from`: hosts (`*:4780`, `desk.example`) nothing in it reaches, by
+/// whatever name or number, redirects and web sockets included.
+pub fn args(profile: &Path, sound: bool, kept_from: &[String]) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--headless=new".into(),
         "--remote-debugging-pipe".into(),
@@ -122,6 +126,13 @@ pub fn args(profile: &Path, sound: bool) -> Vec<String> {
     } else {
         "--mute-audio".into()
     });
+    if !kept_from.is_empty() {
+        let rules: Vec<String> = kept_from
+            .iter()
+            .map(|host| format!("MAP {host} ~NOTFOUND"))
+            .collect();
+        args.push(format!("--host-resolver-rules={}", rules.join(",")));
+    }
     args.push("about:blank".into());
     args
 }
@@ -144,7 +155,7 @@ mod tests {
     #[test]
     fn the_browser_listens_on_a_pipe_only() {
         for sound in [true, false] {
-            let args = args(Path::new("/tmp/profile"), sound);
+            let args = args(Path::new("/tmp/profile"), sound, &[]);
             assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
             assert!(!args.iter().any(|a| a.contains("remote-debugging-port")));
             assert!(args.iter().any(|a| a == "--user-data-dir=/tmp/profile"));

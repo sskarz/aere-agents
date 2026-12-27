@@ -1,3 +1,4 @@
+/* Changed for Aere Agents. */
 /* The page around the app: loading note and pairing screen. The app itself
    draws on a canvas. No inline styles anywhere (strict CSP). */
 :root {
@@ -86,16 +87,4 @@ html, body {
   cursor: pointer;
 }
 #pair button:disabled { opacity: 0.5; cursor: default; }
-#pair a.button {
-  display: inline-flex;
-  align-items: center;
-  height: 38px;
-  padding: 0 16px;
-  margin-top: 10px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: var(--on-accent);
-  font-weight: 600;
-  text-decoration: none;
-}
 #pair-error { min-height: 1.5em; color: var(--danger) !important; }

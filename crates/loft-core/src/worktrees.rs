@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Per-thread worktrees (ADR-0008, PLAN §5.2): chosen before the first
 //! message, created when it is sent (branch named after it), squash-merged
 //! back into the base branch, removed on archive or once its work is in the
@@ -37,10 +38,10 @@ fn worktree_start(
     env: &std::collections::HashMap<String, String>,
 ) -> anyhow::Result<(String, String)> {
     let from_remote = |remote: &str, branch: &str| -> anyhow::Result<String> {
-        let rev = format!("{remote}/{branch}");
+        let rev = wt::remote_ref(remote, branch);
         if let Err(err) = wt::fetch(repo, remote, branch, env) {
             if !wt::rev_exists(repo, &rev) {
-                return Err(err.context(format!("couldn't fetch {rev}")));
+                return Err(err.context(format!("couldn't fetch {remote}/{branch}")));
             }
             tracing::warn!("fetch {rev} failed, using the last fetched copy: {err:#}");
         }
@@ -59,7 +60,7 @@ fn worktree_start(
             Ok((branch.clone(), branch))
         }
         None => match wt::default_branch(repo) {
-            Some(branch) if wt::rev_exists(repo, &format!("origin/{branch}")) => {
+            Some(branch) if wt::rev_exists(repo, &wt::remote_ref("origin", &branch)) => {
                 Ok((from_remote("origin", &branch)?, branch))
             }
             Some(branch) => Ok((branch.clone(), branch)),
@@ -158,6 +159,8 @@ impl Core {
         if !needs_workspace(&self.load_thread(id)?.workspace) {
             return Ok(());
         }
+        // Before the lock: right after a start the login shell is still busy.
+        let env = self.env_async().await;
         let _guard = self.worktree_lock.lock().await;
         let mut thread = self.load_thread(id)?;
         let (requested, again) = match thread.workspace.clone() {
@@ -167,7 +170,6 @@ impl Core {
             } => (None, Some((path, branch, base))),
             _ => return Ok(()),
         };
-        let env = self.env();
         let project = self
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
@@ -197,7 +199,7 @@ impl Core {
                 Some((_, base)) if base != "HEAD" => Some(WorktreeBase {
                     branch: base.clone(),
                     remote: wt::base_remote(&repo, base)
-                        .filter(|r| wt::rev_exists(&repo, &format!("{r}/{base}"))),
+                        .filter(|r| wt::rev_exists(&repo, &wt::remote_ref(r, base))),
                 }),
                 Some(_) => None,
                 None => requested,
@@ -371,7 +373,7 @@ impl Core {
                 "wait for the turn to finish before opening a pull request",
             ));
         }
-        let env = self.env();
+        let env = self.env_async().await;
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""))
             .ok_or_else(|| {
                 ErrorBody::new(
@@ -804,7 +806,7 @@ mod tests {
         // With origin: fetched, from origin/main; merges back into main.
         assert_eq!(
             worktree_start(r, None, &env).unwrap(),
-            ("origin/main".into(), "main".into())
+            ("refs/remotes/origin/main".into(), "main".into())
         );
         let local = WorktreeBase {
             branch: "main".into(),

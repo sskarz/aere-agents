@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The machine the daemon runs on, as the UI reaches it.
 //!
 //! The desktop app runs on that machine: it reads `config.toml`, themes and
@@ -798,7 +799,6 @@ mod imp {
         send(Request::ChangeSetting {
             key: key.join("."),
             value: json,
-            from: None,
         });
         Ok(())
     }

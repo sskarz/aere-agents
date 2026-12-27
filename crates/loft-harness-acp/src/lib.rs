@@ -13,7 +13,7 @@ mod subagents;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{StderrTail, configure_group, stop_child};
+use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
@@ -178,7 +178,7 @@ fn help_text(binary: &Path, env: &HashMap<String, String>) -> Option<String> {
 // Runs a CLI: never in a browser, so std's clock is fine here.
 #[allow(clippy::disallowed_methods)]
 struct AcpProbe<'a> {
-    child: std::process::Child,
+    child: Asked,
     stdin: Option<std::process::ChildStdin>,
     rx: std::sync::mpsc::Receiver<serde_json::Value>,
     auth_hint: Option<&'a str>,
@@ -202,11 +202,8 @@ impl<'a> AcpProbe<'a> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("spawn {}", binary.display()))?;
+        let mut child =
+            Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
         let stdin = child.stdin.take().context("ACP agent stdin")?;
         let stdout = child.stdout.take().context("ACP agent stdout")?;
         // Read on a thread so a stuck agent can't hang us past the deadline.
@@ -297,18 +294,16 @@ impl<'a> AcpProbe<'a> {
 
 impl Drop for AcpProbe<'_> {
     fn drop(&mut self) {
-        // The agent exits when its input ends; its helpers go with the group.
+        // The agent exits when its input ends, and may leave a service of its
+        // own running (OpenCode does). If it doesn't, all of it is ended.
         self.stdin.take();
-        let pid = self.child.id();
         for _ in 0..20 {
             if self.child.try_wait().ok().flatten().is_some() {
+                self.child.leave();
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -648,6 +643,7 @@ impl Harness for AcpHarness {
         translator.is_kiro = self.id == HarnessId::KIRO;
         translator.auth_hint = self.auth_hint.map(str::to_owned);
         translator.effort = cfg.effort.clone();
+        translator.env = cfg.env.clone();
         // `cfg.allowed_tools` has no counterpart in ACP: these agents ask about
         // our own tools as about any other, and remember an "always" themselves.
         let (mut handle, ends) = SessionHandle::pair();
@@ -713,11 +709,8 @@ fn probe_antigravity_usage(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
+    let mut child =
+        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
     let stdout = child.stdout.take().context("agy stdout")?;
     let stderr = child.stderr.take().context("agy stderr")?;
 
@@ -749,13 +742,6 @@ fn probe_antigravity_usage(
     spawn_reader(Box::new(stdout), false, tx.clone());
     spawn_reader(Box::new(stderr), true, tx);
 
-    let kill = |child: &mut std::process::Child| {
-        let pid = child.id();
-        loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
-        let _ = child.kill();
-        let _ = child.wait();
-    };
-
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut out_lines = Vec::new();
     let mut err_lines = Vec::new();
@@ -766,20 +752,17 @@ fn probe_antigravity_usage(
             Ok(Line::Done) => closed += 1,
             Ok(Line::Out(line)) => {
                 if looks_like_auth_prompt(&line) {
-                    kill(&mut child);
                     anyhow::bail!("{}", auth_error(auth_hint));
                 }
                 out_lines.push(line);
             }
             Ok(Line::Err(line)) => {
                 if looks_like_auth_prompt(&line) {
-                    kill(&mut child);
                     anyhow::bail!("{}", auth_error(auth_hint));
                 }
                 err_lines.push(line);
             }
             Err(_) => {
-                kill(&mut child);
                 anyhow::bail!("Antigravity didn't answer `/usage`");
             }
         }
@@ -877,7 +860,7 @@ async fn run(
     let events = ends.events.clone();
     let mut lines = BufReader::new(stdout).lines();
     let init = t.initialize();
-    if write_json(&mut stdin, &init).await.is_err() {
+    if write_json(&mut stdin, &init, &t).await.is_err() {
         return RunEnd::Eof;
     }
     let mut settle_deadline: Option<tokio::time::Instant> = None;
@@ -895,7 +878,7 @@ async fn run(
                 if line.trim().is_empty() {
                     continue;
                 }
-                tracing::trace!(target: "harness.acp", "<< {line}");
+                tracing::trace!(target: "harness.acp", "<< {}", t.for_log(&line));
                 t.on_line(&line)
             }
             cmd = ends.commands.recv() => {
@@ -969,7 +952,7 @@ async fn run(
             && outs
                 .iter()
                 .any(|out| matches!(out, Out::Event(HarnessEvent::TurnCompleted { .. })));
-        if dispatch(&events, &mut stdin, &mut context_waiters, outs)
+        if dispatch(&events, &mut stdin, &mut context_waiters, outs, &t)
             .await
             .is_err()
         {
@@ -997,13 +980,14 @@ async fn dispatch(
     stdin: &mut ChildStdin,
     context_waiters: &mut Vec<tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>>,
     outs: Vec<Out>,
+    t: &Translator,
 ) -> std::io::Result<()> {
     for out in outs {
         match out {
             Out::Event(e) => {
                 let _ = events.send(e);
             }
-            Out::Send(v) => write_json(stdin, &v).await?,
+            Out::Send(v) => write_json(stdin, &v, t).await?,
             Out::QueryReply(res) => {
                 for tx in context_waiters.drain(..) {
                     let _ = tx.send(res.clone());
@@ -1014,9 +998,13 @@ async fn dispatch(
     Ok(())
 }
 
-async fn write_json(stdin: &mut ChildStdin, v: &serde_json::Value) -> std::io::Result<()> {
+async fn write_json(
+    stdin: &mut ChildStdin,
+    v: &serde_json::Value,
+    t: &Translator,
+) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(v).map_err(std::io::Error::other)?;
-    tracing::trace!(target: "harness.acp", ">> {}", String::from_utf8_lossy(&line));
+    tracing::trace!(target: "harness.acp", ">> {}", t.for_log(&String::from_utf8_lossy(&line)));
     line.push(b'\n');
     stdin.write_all(&line).await?;
     stdin.flush().await
@@ -1573,6 +1561,7 @@ read l
                 name: "agentloft".into(),
                 command: "/bin/agentloftd".into(),
                 args: vec!["mcp".into()],
+                env: vec![],
             }];
             let mut session = harness.open_session(config).unwrap();
             let asked = loft_harness::fake::deny_all(&mut session).await;
