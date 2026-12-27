@@ -409,6 +409,38 @@ mod steer_tests {
     }
 
     #[test]
+    fn a_browser_tab_goes_along_unless_it_is_empty() {
+        let page = |url: &str| -> loft_protocol::PageInfo {
+            serde_json::from_value(serde_json::json!({
+                "id": "p1", "thread_id": "old", "url": url, "title": "", "loading": false,
+                "can_go_back": false, "can_go_forward": false,
+                "width": 800, "height": 600, "scale": 2.0,
+            }))
+            .expect("a page")
+        };
+        let to = ThreadId("new".into());
+        for empty in ["", "about:blank"] {
+            assert!(same_page(&page(empty), &to).is_none());
+        }
+        let Some(Request::PageOpen {
+            thread_id,
+            url,
+            width: 800,
+            height: 600,
+            tab: None,
+            new_tab: true,
+            ..
+        }) = same_page(&page("http://shop.example/a"), &to)
+        else {
+            panic!("opens as a tab of its own");
+        };
+        assert_eq!(
+            (thread_id, url.as_deref()),
+            (to, Some("http://shop.example/a"))
+        );
+    }
+
+    #[test]
     fn a_folder_gives_an_agent_no_more_than_the_chat_showed() {
         let with = |mode| blank(HarnessId::claude(), mode);
         let none = Picked::default();
@@ -809,6 +841,21 @@ fn still_aside(
     all.sort();
     all.dedup();
     all.split_off(all.len().saturating_sub(KEPT))
+}
+
+/// What opens a browser tab of another thread in `to`; nothing for an empty
+/// one.
+fn same_page(page: &loft_protocol::PageInfo, to: &ThreadId) -> Option<Request> {
+    let empty = page.url.is_empty() || page.url == "about:blank";
+    (!empty).then(|| Request::PageOpen {
+        thread_id: to.clone(),
+        url: Some(page.url.clone()),
+        width: page.width,
+        height: page.height,
+        scale: page.scale,
+        tab: None,
+        new_tab: true,
+    })
 }
 
 /// How much a mode lets an agent do without asking, in order. Unset is
@@ -2865,8 +2912,54 @@ impl AppStore {
         if thread.is_some_and(|t| t.draft_text().is_some()) {
             self.set_draft(from.clone(), String::new(), cx);
         }
-        self.set_aside.insert(from);
+        self.set_aside.insert(from.clone());
         self.save_sidebar();
+        self.move_pages(from, to.clone(), cx);
+    }
+
+    /// The browser tabs of `from` open in `to` and close where they were:
+    /// each project has a browser of its own, which runs while it has a tab.
+    fn move_pages(&mut self, from: ThreadId, to: ThreadId, cx: &mut Context<Self>) {
+        if !self.pages_allowed() {
+            return;
+        }
+        let list = Request::PageList {
+            thread_id: from.clone(),
+        };
+        self.request_result(list, cx, move |store, answer, cx| {
+            let Ok(Response::Pages { pages }) = answer else {
+                return;
+            };
+            // A message was on its way there: its agent may be using them.
+            if store.is_unstarted(&from) {
+                store.next_page(pages.into_iter(), to, cx);
+            }
+        });
+    }
+
+    fn next_page(
+        &mut self,
+        mut pages: std::vec::IntoIter<loft_protocol::PageInfo>,
+        to: ThreadId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(page) = pages.next() else {
+            return;
+        };
+        let close = Request::PageClose {
+            id: page.id.clone(),
+        };
+        let Some(open) = same_page(&page, &to) else {
+            self.request_result(close, cx, |_, _, _| {});
+            return self.next_page(pages, to, cx);
+        };
+        self.request_result(open, cx, move |store, opened, cx| {
+            // One that can't open there stays: nothing is lost.
+            if opened.is_ok() {
+                store.request_result(close, cx, |_, _, _| {});
+            }
+            store.next_page(pages, to, cx);
+        });
     }
 
     /// Each once the one before is done; `then`, if none failed.
