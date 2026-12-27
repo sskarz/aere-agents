@@ -8,7 +8,6 @@ use loft_config::Paths;
 use loft_harness::Harness;
 use loft_protocol::*;
 use loftd::{Daemon, DaemonOptions};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,7 +15,7 @@ use std::sync::Arc;
 /// in a "remote" home `home` (and Agentloft's data in `agentloft_home`).
 fn fake_ssh(dir: &Path, home: &Path, agentloft_home: &Path) -> std::path::PathBuf {
     let script = dir.join("ssh");
-    std::fs::write(
+    loft_config::write_program(
         &script,
         format!(
             // The command also looks in fixed places (/Applications, …):
@@ -31,7 +30,6 @@ fn fake_ssh(dir: &Path, home: &Path, agentloft_home: &Path) -> std::path::PathBu
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
 }
 
@@ -98,14 +96,13 @@ async fn a_windows_computer_is_asked_again_in_its_own_words() {
     let dir = tempfile::tempdir().unwrap();
     // `cmd` there has no `sh`; then Agentloft isn't where Windows has it.
     let ssh = dir.path().join("ssh");
-    std::fs::write(
+    loft_config::write_program(
         &ssh,
         "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in\n\
          cmd*) echo agentloft-on-windows >&2; echo agentloft-not-installed >&2; exit 127;;\n\
          *) echo \"'sh' is not recognized\" >&2; exit 1;;\nesac\n",
     )
     .unwrap();
-    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let err = connect_ssh_with(ssh.as_os_str(), "pc", ClientKind::RemoteUi, "test", &[])
         .await
         .err()

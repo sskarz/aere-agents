@@ -143,7 +143,10 @@ fn main() -> Result<()> {
         .enable_all()
         .thread_name("agentloftd")
         .build()?;
-    runtime.block_on(run(paths))
+    let ended = runtime.block_on(run(paths));
+    // Not `drop`: it waits for a download that may never answer.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    ended
 }
 
 #[cfg(target_os = "macos")]

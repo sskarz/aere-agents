@@ -17,7 +17,7 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: Agentloft build, macOS version, harness CLI versions (`claude --version`, `codex --version`)
+      description: Aere Agents build or commit, your system and its version, harness CLI versions (`claude --version`, `codex --version`)
   - type: textarea
     id: logs
     attributes:

@@ -560,14 +560,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn plan_limits_reads_account_and_rate_limits() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = loft_config::private_temp_dir(&format!(
             "agentloft-codex-limits-{}",
             std::process::id()
         ))
         .unwrap();
         let fake = dir.join("codex");
-        std::fs::write(
+        loft_config::write_program(
             &fake,
             r#"#!/bin/sh
 [ "$1" = app-server ] || exit 1
@@ -581,7 +580,6 @@ echo '{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":35,"windowDuratio
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
         let info = CodexHarness
             .plan_limits(&env, Some(fake))

@@ -4,8 +4,9 @@
 
 - Project: agentloft, https://github.com/agentloft/agentloft, version 0.0.13, commit `7302fe50cb7ddba9805ea8cc62e5074413b37eb9`
 - License: Apache-2.0 (`LICENSE-APACHE`)
-- Used in: this repository is built on it and holds its whole history. Everything named `loft-*`, `vendor/`, `xtask/`, `packaging/`,
-  `assets/`, `cloud/` and `docs/` but for `docs/rules.md` and `docs/pieces.md`. We changed these files; `git log` says which and how.
+- Used in: this repository is built on it and holds its whole history. Everything here is agentloft's, changed by us where `git log`
+  says so, except what is ours: `crates/aere-*`, `recorded/`, `tools/`, `README.md`, `docs/rules.md`, `docs/pieces.md` and
+  the workflows `check.yml` and `light.yml`. `vendor/` came to agentloft from others and has licences of its own.
 
 What follows is agentloft's own list, which holds here too.
 
