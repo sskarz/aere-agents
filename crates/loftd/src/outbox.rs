@@ -18,6 +18,11 @@ use tokio::time::Sleep;
 const ROOM: usize = loft_core::MAX_UNREAD;
 /// What a message counts besides its own bytes.
 const OVERHEAD: usize = 256;
+/// What a connection that shares its room has for itself, for short messages:
+/// one that doesn't read leaves the others able to say that there is no room.
+const OWN_ROOM: usize = 16 * 1024;
+/// The most a message may count to be a short one.
+const SHORT: usize = 1024;
 /// A write that gets no byte further for this long: the client isn't
 /// reading.
 pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,6 +43,8 @@ pub(crate) struct Waiting {
 pub(crate) struct Outbox {
     queue: mpsc::UnboundedSender<Option<Waiting>>,
     room: Arc<Semaphore>,
+    /// [`OWN_ROOM`], if `room` is shared.
+    own_room: Option<Arc<Semaphore>>,
     /// The longest message this client takes.
     longest: usize,
 }
@@ -54,15 +61,24 @@ impl Queue {
 
 impl Outbox {
     pub(crate) fn new(longest: usize) -> (Self, Queue) {
-        Self::sharing(Arc::new(Semaphore::new(ROOM)), longest)
+        Self::with(Arc::new(Semaphore::new(ROOM)), None, longest)
     }
 
     /// One of several that share `room` ([`ROOM`] bytes).
     pub(crate) fn sharing(room: Arc<Semaphore>, longest: usize) -> (Self, Queue) {
+        Self::with(room, Some(Arc::new(Semaphore::new(OWN_ROOM))), longest)
+    }
+
+    fn with(
+        room: Arc<Semaphore>,
+        own_room: Option<Arc<Semaphore>>,
+        longest: usize,
+    ) -> (Self, Queue) {
         let (queue, waiting) = mpsc::unbounded_channel();
         let outbox = Self {
             queue,
             room,
+            own_room,
             longest,
         };
         (outbox, Queue(waiting))
@@ -74,9 +90,19 @@ impl Outbox {
             return Ok(());
         };
         drop(msg);
-        let room = self.room.clone().acquire_many_owned(places(&bytes));
+        let places = places(&bytes);
+        let own_room = async {
+            match &self.own_room {
+                Some(own) if places as usize <= SHORT => {
+                    own.clone().acquire_many_owned(places).await
+                }
+                _ => std::future::pending().await,
+            }
+        };
         let room = tokio::select! {
-            room = room => room.map_err(|_| Gone)?,
+            biased;
+            room = self.room.clone().acquire_many_owned(places) => room.map_err(|_| Gone)?,
+            room = own_room => room.map_err(|_| Gone)?,
             () = self.queue.closed() => return Err(Gone),
         };
         self.put(bytes, room)
@@ -326,9 +352,20 @@ mod tests {
         };
         outbox.answer(1, answer(1500)).await.unwrap();
         other.answer(2, answer(1500)).await.unwrap();
-        // Even that waits when there is no room for it.
-        let mut third = Box::pin(other.answer(3, answer(1500)));
-        assert!(futures::poll!(&mut third).is_pending());
+        // Also when the first left no room even for that, but not without
+        // end: then it waits.
+        let mut told = 3;
+        let mut last = loop {
+            let mut next = Box::pin(other.answer(told, answer(1500)));
+            match futures::poll!(&mut next) {
+                std::task::Poll::Ready(said) => said.unwrap(),
+                std::task::Poll::Pending => break next,
+            }
+            told += 1;
+            assert!((told as usize) < OWN_ROOM / OVERHEAD, "no end to it");
+        };
+        assert!(told > 10, "{told}");
+        assert!(futures::poll!(&mut last).is_pending());
         assert!(matches!(
             read(&mut queue).await,
             ServerMsg::Response {
@@ -336,8 +373,8 @@ mod tests {
                 result: Ok(_)
             }
         ));
-        third.await.unwrap();
-        for id in [2, 3] {
+        last.await.unwrap();
+        for id in 2..=told {
             match read(&mut others).await {
                 ServerMsg::Response { id: got, result } if got == id => {
                     assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);

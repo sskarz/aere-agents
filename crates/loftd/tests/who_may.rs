@@ -477,6 +477,55 @@ async fn an_agent_asks_for_so_much_at_once() {
     env.daemon.shutdown().await;
 }
 
+/// A program of an agent's that asks and never reads is soon not heard any
+/// more, and holds up nobody else.
+#[tokio::test]
+async fn an_agent_that_reads_nothing_holds_up_nobody() {
+    let env = Env::start().await;
+    let (app, _rx) = env.app().await;
+    let thread = env.thread(&app, "here").await;
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    let (sibling, _rx) = env.agent(&key).await;
+    let other = env.thread(&app, "there").await;
+    let others = env.agents.key(&env.paths, &other.id).await;
+    let (other, _rx) = env.agent(&others).await;
+
+    let stream = loft_client::local::connect(&env.paths.socket_file())
+        .await
+        .unwrap();
+    let mut deaf = Framed::new(stream, LengthDelimitedCodec::new());
+    let say = |message: Value| Bytes::from(message.to_string());
+    let hello = json!({
+        "type": "hello", "protocol_version": PROTOCOL_VERSION,
+        "client_kind": "test", "client_build": "deaf"
+    });
+    let key = json!({ "type": "key", "key": key.expose() });
+    deaf.send(say(key)).await.unwrap();
+    deaf.send(say(hello)).await.unwrap();
+    let mut asked = 0;
+    loop {
+        let ping = say(json!({ "type": "request", "id": asked, "body": { "op": "ping" } }));
+        // Only one that isn't heard any more takes this long.
+        match tokio::time::timeout(Duration::from_secs(2), deaf.send(ping)).await {
+            Ok(sent) => sent.unwrap(),
+            Err(_) => break,
+        }
+        asked += 1;
+        assert!(asked < 1_000_000, "it is still heard");
+    }
+    for client in [&app, &other] {
+        assert_eq!(ask(client, Request::Ping).await.unwrap(), Response::Pong);
+    }
+    // Its agent's other programs are told, and not only once it is cut off.
+    let told = tokio::time::timeout(Duration::from_secs(20), sibling.request(Request::Ping));
+    match told.await.expect("not told") {
+        Ok(answer) => assert_eq!(answer, Response::Pong),
+        Err(full) => assert_eq!(full.code, ErrorCode::Conflict),
+    }
+    drop(deaf);
+    env.daemon.shutdown().await;
+}
+
 /// All of an agent's programs together hold so many connections open.
 #[tokio::test]
 async fn an_agent_holds_so_many_connections() {
