@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Wire types shared by `agentloftd` and its clients (PLAN §1.6).
 //!
 //! Everything here is plain serde data: no I/O, no async, no GPUI. Frames are
@@ -849,16 +850,6 @@ pub enum Request {
     },
     /// Sign every browser out (the pairing link keeps working).
     WebRevokeAllSessions,
-    /// Start linking this computer to the website (ADR-0019): the answer's
-    /// `website.pending` holds the page to open and the code it shows.
-    WebLinkStart,
-    /// Stop waiting for a link started with `WebLinkStart`.
-    WebLinkCancel,
-    /// Unlink this computer from the website.
-    WebUnlink,
-    /// Check the tunnel and the website again now, rather than within the
-    /// minute (after fixing what the status said was wrong).
-    WebSync,
     /// Agent-facing thread queries (Agentloft MCP server, ADR-0013).
     ListThreads {
         #[serde(default)]
@@ -1087,8 +1078,6 @@ pub enum Request {
         #[serde(default)]
         check: Option<String>,
     },
-    /// Check GitHub Releases for a newer Agentloft build (`Response::AppUpdate`).
-    CheckAppUpdate,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1414,9 +1403,6 @@ pub enum Response {
     },
     VerifyResults {
         results: Vec<VerifyCheckResult>,
-    },
-    AppUpdate {
-        update: AppUpdateInfo,
     },
 }
 
@@ -1864,65 +1850,13 @@ pub struct WebStatus {
     /// pairing link uses marked `default`.
     #[serde(default)]
     pub addresses: Vec<WebAddress>,
-    /// Public with Cloudflare Tunnel (`[web] tunnel`), when asked for.
-    #[serde(default)]
-    pub tunnel: Option<TunnelStatus>,
-    /// The website this computer is linked to, or being linked to.
-    #[serde(default)]
-    pub website: WebsiteStatus,
-}
-
-/// Public with Cloudflare Tunnel: `cloudflared` carries this computer's own
-/// address on the internet to the listener (ADR-0019).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct TunnelStatus {
-    /// `starting` (setting up, or connecting), `on`, `missing` (no
-    /// cloudflared here), `error`, `waiting` (asked for, but held until
-    /// something else is done: a quick tunnel until the computer is linked).
-    pub state: String,
-    /// `https://agentloft-desk.example.com`.
-    #[serde(default)]
-    pub url: Option<String>,
-    /// What's wrong, in words.
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// This computer and the website it can be opened from (ADR-0019).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct WebsiteStatus {
-    /// `https://agentloft.promptanddone.com`.
-    #[serde(default)]
-    pub url: String,
-    /// Linked to this account (an email address).
-    #[serde(default)]
-    pub account: Option<String>,
-    /// The address it last told the website; `None`: none to give.
-    #[serde(default)]
-    pub reported_url: Option<String>,
-    /// Waiting for someone to approve the link in a browser.
-    #[serde(default)]
-    pub pending: Option<WebsiteLinkPending>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
-/// A link waiting to be approved on the website.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-pub struct WebsiteLinkPending {
-    /// The page to open; it asks to sign in, then to approve.
-    pub verify_url: String,
-    /// Shown on both sides, to compare: `BCDF-GH23`.
-    pub user_code: String,
-    pub expires_ms: i64,
 }
 
 /// One address web access can be reached at.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WebAddress {
-    /// `local` (this computer only), `lan` (the local network), `name` (a
-    /// name in `allowed_hosts`) or `cloudflare` (the public name,
-    /// Cloudflare Tunnel).
+    /// `local` (this computer only), `lan` (the local network) or `name` (a
+    /// name in `allowed_hosts`).
     pub kind: String,
     /// The host part (`192.168.1.209`), what `[web] link_host` names.
     pub host: String,

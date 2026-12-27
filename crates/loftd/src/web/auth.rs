@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Who may use web access (ADR-0016): the pairing token, the sessions it
 //! was exchanged for, and a brake on wrong guesses.
 //!
@@ -90,9 +91,6 @@ struct StoredSession {
     created_ms: i64,
     last_seen_ms: i64,
     expires_ms: i64,
-    /// Made from a ticket from the website (Google sign-in), not pairing.
-    #[serde(default)]
-    ticket: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +104,6 @@ struct Session {
     created_ms: i64,
     last_seen_ms: i64,
     expires_ms: i64,
-    ticket: bool,
 }
 
 /// A session a request proved it holds.
@@ -114,9 +111,6 @@ struct Session {
 pub(crate) struct Authed {
     pub id: String,
     pub expires_ms: i64,
-    /// Made from a ticket from the website: the only kind the public
-    /// address takes.
-    pub ticket: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -282,7 +276,6 @@ impl Auth {
                             created_ms: s.created_ms,
                             last_seen_ms: s.last_seen_ms,
                             expires_ms: s.expires_ms,
-                            ticket: s.ticket,
                         },
                     );
                 }
@@ -367,29 +360,16 @@ impl Auth {
             tracing::warn!(%addr, "web access: wrong pairing token");
             return Err(PairError::Invalid);
         }
-        self.open_session(addr, device_label(user_agent), ttl, false)
+        self.open_session(addr, device_label(user_agent), ttl)
     }
 
-    /// How long `addr` must wait before its next try, if it must (too many
-    /// wrong tokens or tickets).
-    pub(crate) fn locked_out(&self, addr: IpAddr) -> Option<Duration> {
-        self.lock().limiter.wait(addr, Instant::now())
-    }
-
-    /// Count a wrong ticket (or token) from `addr` against it.
-    pub(crate) fn failed(&self, addr: IpAddr) {
-        self.lock().limiter.fail(addr, Instant::now());
-    }
-
-    /// Sign a browser in, its right to proven elsewhere (the pairing token,
-    /// or a ticket from the website: `ticket`). Returns the session secret
-    /// (shown to the browser once) and when it expires.
-    pub(crate) fn open_session(
+    /// Sign a browser in, its right to proven by the pairing token. Returns
+    /// the session secret (shown to the browser once) and when it expires.
+    fn open_session(
         &self,
         addr: IpAddr,
         label: String,
         ttl: Duration,
-        ticket: bool,
     ) -> Result<(String, Authed), PairError> {
         let secret = new_secret().map_err(|e| PairError::Internal(e.to_string()))?;
         let hash = sha256(secret.as_bytes());
@@ -405,12 +385,10 @@ impl Auth {
             last_seen_ms: created_ms,
             expires_ms: created_ms
                 .saturating_add(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX)),
-            ticket,
         };
         let authed = Authed {
             id: session.id.clone(),
             expires_ms: session.expires_ms,
-            ticket,
         };
         tracing::info!(%addr, session = %session.id, label = %session.label, "web access: browser paired");
         {
@@ -459,7 +437,6 @@ impl Auth {
         Some(Authed {
             id: session.id.clone(),
             expires_ms: session.expires_ms,
-            ticket: session.ticket,
         })
     }
 
@@ -545,7 +522,6 @@ impl Auth {
                 created_ms: s.created_ms,
                 last_seen_ms: s.last_seen_ms,
                 expires_ms: s.expires_ms,
-                ticket: s.ticket,
             })
             .collect();
         let result = serde_json::to_vec_pretty(&stored)
@@ -570,7 +546,7 @@ fn private_mode(_: &Path, _: u32) -> std::io::Result<()> {
 
 /// Write `bytes` to `file` in the private directory `dir`: created 0600
 /// under a temporary name, then renamed into place.
-pub(crate) fn write_private(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     std::fs::create_dir_all(dir)?;
     private_mode(dir, 0o700)?;

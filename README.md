@@ -17,6 +17,7 @@ It is being written now, in Rust, on top of [agentloft](https://github.com/agent
 | `tools/record-lines` | How those lines were recorded |
 | `docs/rules.md` | How a change gets in |
 | `docs/pieces.md` | What is being built, piece by piece |
+| `docs/network.md` | What leaves the computer, and what makes it do so |
 
 ## Build and test
 

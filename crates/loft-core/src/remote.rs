@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What a remote session (a browser signed in to web access) may ask for
 //! (ADR-0016).
 //!
@@ -624,7 +625,6 @@ impl Core {
             | Request::GitFileAction { .. }
             | Request::GitApplyPatch { .. }
             | Request::ListVerifyChecks { .. }
-            | Request::CheckAppUpdate
             | Request::ListPorts { .. }
             | Request::ListPrompts { .. }
             | Request::SavePrompt { .. }
@@ -810,11 +810,7 @@ impl Core {
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
-            | Request::WebRevokeAllSessions
-            | Request::WebLinkStart
-            | Request::WebLinkCancel
-            | Request::WebUnlink
-            | Request::WebSync => Err(forbidden("Managing web access")),
+            | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
             // Agent-facing requests (the Agentloft MCP server); the UI
             // doesn't use them.
             Request::BrowserCall { .. }
@@ -1582,10 +1578,6 @@ mod tests {
             Request::WebRotateToken,
             Request::WebRevokeAllSessions,
             Request::WebRevokeSession { id: "x".into() },
-            Request::WebLinkStart,
-            Request::WebLinkCancel,
-            Request::WebUnlink,
-            Request::WebSync,
             Request::ListProjects,
             Request::ListThreads {
                 query: None,
