@@ -3141,6 +3141,10 @@ impl AppStore {
     /// Nothing is left for a thread to do, or there is again: one of a project is resolved, a chat is put away.
     pub fn set_done(&mut self, thread_id: ThreadId, resolved: bool, cx: &mut Context<Self>) {
         let thread = self.workspace.thread(&thread_id);
+        // A project keeps its own chat.
+        if thread.is_some_and(Thread::is_coordinator) {
+            return;
+        }
         if !resolved && thread.is_some_and(|t| t.status == ThreadStatus::Archived) {
             // Put away before projects had an end for their threads.
             self.unarchive_thread(thread_id, cx);

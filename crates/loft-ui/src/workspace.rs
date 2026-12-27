@@ -1741,8 +1741,7 @@ impl WorkspaceView {
                 }
                 "archive" => {
                     let t = thread_id.clone();
-                    self.store
-                        .update(cx, |s, cx| s.archive_thread(t, false, cx));
+                    self.store.update(cx, |s, cx| s.set_done(t, true, cx));
                 }
                 "palette" => crate::palette::open(cx.entity(), &self.store, window, cx),
                 "archived" => self.show_archived = true,
@@ -4092,13 +4091,18 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let state = thread.read(cx);
-        let (title, harness, running) = match state.model.as_ref() {
+        let store = self.store.read(cx);
+        let (title, mark, running) = match state.model.as_ref() {
             Some(m) => (
-                self.store.read(cx).title_of(&m.thread),
-                m.thread.harness.as_str().to_owned(),
+                store.title_of(&m.thread),
+                mark_of(&m.thread, store, 13., p),
                 m.running_turn().is_some(),
             ),
-            None => ("Loading…".to_owned(), String::new(), false),
+            None => (
+                "Loading…".to_owned(),
+                crate::brand::agent_logo("", px(13.), p),
+                false,
+            ),
         };
         let id = state.id.clone();
         let drag = DraggedThread {
@@ -4120,7 +4124,7 @@ impl WorkspaceView {
             .cursor_grab()
             .when(focused, |d| d.bg(p.background).text_color(p.foreground))
             .when(!focused, |d| d.bg(p.sidebar).text_color(p.muted_foreground))
-            .child(crate::brand::agent_logo(&harness, px(13.), p))
+            .child(mark)
             .child(
                 div()
                     .flex_1()
@@ -4344,6 +4348,12 @@ impl WorkspaceView {
             (Some(a), Some(b)) => self.visible_rows[a.min(b)..=a.max(b)].to_vec(),
             _ => vec![id.clone()],
         };
+        // A project keeps its own chat: nothing that is done with several goes for it.
+        let store = self.store.read(cx);
+        self.multi.retain(|id| {
+            let thread = store.workspace.thread(id);
+            !thread.is_some_and(|t| t.is_coordinator())
+        });
         if self.anchor.is_none() {
             self.anchor = from;
         }
@@ -6490,6 +6500,20 @@ impl WorkspaceView {
     }
 }
 
+/// A chat goes by its agent; a project's own by the project.
+pub(crate) fn mark_of(
+    thread: &loft_protocol::Thread,
+    store: &AppStore,
+    size: f32,
+    p: &Palette,
+) -> AnyElement {
+    let mut projects = store.workspace.projects.iter();
+    match projects.find(|p| thread.is_coordinator() && p.id == thread.project_id) {
+        Some(project) => crate::project_icon::badge(project, size, p),
+        None => crate::brand::agent_logo(thread.harness.as_str(), px(size), p),
+    }
+}
+
 /// What a project's page is headed by.
 fn project_name(project: &loft_protocol::Project, p: &Palette) -> AnyElement {
     h_flex()
@@ -8143,7 +8167,7 @@ fn bulk_menu_items(
                 .on_click(move |_, _, cx| {
                     for id in &i2 {
                         let id = id.clone();
-                        s2.update(cx, |s, cx| s.archive_thread(id, false, cx));
+                        s2.update(cx, |s, cx| s.set_done(id, true, cx));
                     }
                     c2(cx);
                 }),

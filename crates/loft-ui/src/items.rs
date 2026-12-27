@@ -1272,6 +1272,7 @@ pub(crate) fn news_line(
         let start: String = plain(text).chars().take(2 * NEWS_CHARS).collect();
         words
             .line_clamp(NEWS_LINES)
+            .text_ellipsis()
             .cursor_pointer()
             .hover(|d| d.text_color(p.foreground))
             .on_click(toggle)
@@ -3917,7 +3918,9 @@ fn render_turn_footer(
             .map(crate::workspace::pretty_model)
             .unwrap_or_else(|| crate::workspace::harness_name(&turn_harness).to_owned())
     });
-    let fork = idle.then(|| {
+    // (A project has one coordinator.)
+    let may_fork = idle && !model.thread.is_coordinator();
+    let fork = may_fork.then(|| {
         let (store, thread_id, turn_id) = (store.clone(), model.thread.id.clone(), turn.id.clone());
         let current = turn_harness.clone();
         Button::new(SharedString::from(format!("fork-turn-{}", turn.id)))

@@ -484,7 +484,9 @@ fn build(
                 .keywords(["action".to_owned(), action.command.clone()]);
             items.push(e);
         }
-        for (h, name) in store.available_harnesses_all() {
+        // (Not of a project's own chat, of which there is one.)
+        let agents = (!t.is_coordinator()).then(|| store.available_harnesses_all());
+        for (h, name) in agents.into_iter().flatten() {
             let id = t.id.clone();
             items.push(entry(
                 format!("Fork with {name}"),
@@ -564,16 +566,18 @@ fn build(
                 },
             ));
         }
-        let id = t.id.clone();
-        items.push(entry(
-            "Archive thread",
-            IconName::Archive,
-            None,
-            move |v, _, cx| {
+        // (A project keeps its own chat.)
+        if !t.is_coordinator() {
+            let id = t.id.clone();
+            let (words, icon) = match t.number() {
+                Some(_) => ("Resolve thread", IconName::Check),
+                None => ("Archive thread", IconName::Archive),
+            };
+            items.push(entry(words, icon, None, move |v, _, cx| {
                 let id = id.clone();
-                v.store.update(cx, |s, cx| s.archive_thread(id, false, cx));
-            },
-        ));
+                v.store.update(cx, |s, cx| s.set_done(id, true, cx));
+            }));
+        }
         groups.push(("This thread".to_owned(), Rc::new(items)));
     }
 

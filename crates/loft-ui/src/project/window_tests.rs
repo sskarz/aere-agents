@@ -381,6 +381,25 @@ fn a_thread_is_resolved_from_its_line_and_waits_behind_done(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn a_projects_own_chat_is_never_put_away(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![]);
+    app.opens(COORDINATOR);
+    built::sent();
+    app.store.update(app.cx, |store, cx| {
+        store.set_done(id(COORDINATOR), true, cx);
+    });
+    let sent = built::sent();
+    let away = |r: &Request| {
+        matches!(
+            r,
+            Request::SetThreadResolved { .. } | Request::ArchiveThread { .. }
+        )
+    };
+    assert!(!sent.iter().any(away), "{sent:?}");
+}
+
+#[gpui::test]
 fn what_the_engine_told_the_coordinator_is_one_line(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.has_project(3, vec![]);

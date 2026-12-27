@@ -767,12 +767,14 @@ impl AskForm {
                                 })),
                         )
                     })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.faint_foreground)
-                            .child("1–9 to pick · ↩ to continue"),
-                    ),
+                    .when(self.on_card_of.is_none(), |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.faint_foreground)
+                                .child("1–9 to pick · ↩ to continue"),
+                        )
+                    }),
             )
             .child(right);
 

@@ -870,12 +870,11 @@ fn thread_row(
         })
         .when(picked, |d| d.bg(p.selected))
         .when(!open && !picked, |d| d.hover(|d| d.bg(p.hover)))
-        // Which agent runs it.
-        .child(div().flex_none().child(crate::brand::agent_logo(
-            thread.harness.as_str(),
-            px(17.),
-            p,
-        )))
+        .child(
+            div()
+                .flex_none()
+                .child(mark_of(thread, store.read(cx), 17., p)),
+        )
         .child(match (renaming, hit) {
             // Renaming: the title is a field; Esc puts it back.
             (Some(input), _) => div()
