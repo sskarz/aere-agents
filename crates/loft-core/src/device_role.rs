@@ -69,6 +69,16 @@ impl Core {
                     .respond(&thread_id, request_id, decision, answer, None, true)
                     .await;
             }
+            Request::PressCard {
+                project_id,
+                thread_id,
+                request_id,
+                press,
+            } => {
+                return self
+                    .press_card(&project_id, &thread_id, &request_id, &press, true)
+                    .await;
+            }
             other => other,
         };
         self.handle(request).await

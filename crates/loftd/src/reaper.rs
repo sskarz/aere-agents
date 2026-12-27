@@ -99,6 +99,11 @@ fn process_matches(pid: u32, kind: &str) -> bool {
 fn matches_command(cmd: &str, kind: &str) -> bool {
     use loft_protocol::HarnessId;
 
+    if kind == loft_core::SETUP {
+        // Any shell with any command.
+        return !cmd.is_empty();
+    }
+
     let acp_binaries: &[&str] = match kind {
         HarnessId::ANTIGRAVITY => &["agy", "antigravity"],
         HarnessId::KIRO => &["kiro-cli"],
@@ -127,6 +132,8 @@ mod tests {
         assert!(matches_command("/path with spaces/agy acp --sandbox", kind));
         assert!(!matches_command("/bin/agy --version", kind));
         assert!(!matches_command("/bin/sleep agy acp", kind));
+        assert!(matches_command("/bin/bash -lc npm ci", loft_core::SETUP));
+        assert!(!matches_command("", loft_core::SETUP));
     }
 
     #[test]

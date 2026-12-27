@@ -306,6 +306,18 @@ async fn desk_waiting(
     agents: &[(&'static str, Option<f64>)],
     change: impl FnOnce(&mut loft_config::Config),
 ) -> Desk {
+    desk_at(1, rest, word_wait, when_low, agents, change).await
+}
+
+/// What is tried again is so `speed` times as soon.
+async fn desk_at(
+    speed: u32,
+    rest: Option<Duration>,
+    word_wait: Duration,
+    when_low: &str,
+    agents: &[(&'static str, Option<f64>)],
+    change: impl FnOnce(&mut loft_config::Config),
+) -> Desk {
     let dir = tempfile::tempdir().unwrap();
     let program = dir.path().join("program");
     std::fs::write(&program, "").unwrap();
@@ -369,6 +381,7 @@ async fn desk_waiting(
                 stop_wait: Duration::from_millis(20),
                 idle_timeout: rest,
                 word_wait,
+                inbox_speed: speed,
                 config: config.clone(),
                 env: Arc::new(env.clone()),
                 attachments_dir: at.join("attachments"),
@@ -2717,6 +2730,7 @@ async fn nothing_goes_on_in_a_resolved_thread() {
         ErrorCode::Conflict
     );
     d.resolve(true).await.unwrap();
+    assert!(!d.thread().limit.unwrap().resume);
     drop(shut);
     d.looks(1).await;
     d.is_through().await;
@@ -2747,4 +2761,192 @@ async fn nothing_goes_on_in_a_resolved_thread() {
     let now = d.thread();
     assert!(now.is_resolved() && now.waiting_on.is_empty(), "{now:?}");
     d.turns(1).await;
+}
+
+impl Desk {
+    fn life(&self) -> loft_store::Life {
+        self.core.with_store(|s| Ok(s.life.clone())).unwrap()
+    }
+
+    /// Codex was to go on and couldn't, and the disk was full just then: how
+    /// its turn ended isn't written down yet.
+    async fn ends_unwritten(&self) {
+        self.fails(CODEX, Some(Fails::Opening));
+        self.send("limit").await;
+        self.heard(&format!(r#"codex ("ask-all", told): {GOES_ON}"#))
+            .await;
+        self.life().ends_after(0);
+        let ended = HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            usage: None,
+            error: Some("nobody is signed in".into()),
+        };
+        self.emit(CODEX, ended);
+        self.until(|_, _| self.life().refused() > 0).await;
+        self.fails(CODEX, None);
+        self.sent();
+        self.life().ends_after(usize::MAX);
+    }
+}
+
+/// With the end that wasn't written down the chat goes back to its agent, and
+/// nothing goes to the other one, or comes from it, after that.
+#[tokio::test]
+async fn what_comes_before_an_end_is_written_goes_to_the_right_agent() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    for what in ["a message", "one in line", "a turn of its own"] {
+        let d = desk("most_left", &agents, |_| {}).await;
+        d.ends_unwritten().await;
+        match what {
+            "a message" => d.send("two").await,
+            "one in line" => d.enqueue("two").await,
+            _ => {
+                d.emit(CODEX, HarnessEvent::TurnStarted);
+                d.is_through().await;
+                d.turns(2).await;
+                d.send("two").await;
+            }
+        }
+        d.turns(3).await;
+        let now = d.thread();
+        assert_eq!(now.harness.as_str(), CLAUDE, "{what}");
+        let sent = d.sent();
+        assert!(
+            !sent.is_empty() && sent.iter().all(|s| s.starts_with("claude (")),
+            "{what}: {sent:?}"
+        );
+    }
+}
+
+/// Whatever it had done, it has begun, for the thread and for its project.
+#[tokio::test]
+async fn an_agent_that_only_thought_has_begun() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let mut d = desk("most_left", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.fails(CODEX, Some(Fails::Thinking));
+    d.send("limit").await;
+    d.until(|t, _| {
+        let stage = t.left.as_ref().map(|left| left.stage);
+        stage == Some(LeftStage::Began)
+    })
+    .await;
+    d.emit(
+        CODEX,
+        HarnessEvent::ItemStarted {
+            native_id: "a thought".into(),
+            body: ItemBody::Reasoning { text: "Hm.".into() },
+            parent: None,
+        },
+    );
+    d.until(|_, _| {
+        let (_, _, items, _) = thread_snapshot(&d.core, &d.thread);
+        let is_it = |i: &Item| matches!(i.body, ItemBody::Reasoning { .. });
+        items.iter().any(is_it)
+    })
+    .await;
+    let turns = d.core.with_store(|s| s.turns(&d.thread)).unwrap();
+    let items = d.core.with_store(|s| s.items(&d.thread)).unwrap();
+    assert_eq!(took_over(&turns[1], &items), Some(true));
+    assert_eq!(took_over(&turns[0], &items), None);
+    d.sent();
+    d.restart();
+    d.until(|_, turns| turns.iter().all(|t| t.status.is_terminal()))
+        .await;
+    d.until(|_, _| !d.core.is_busy()).await;
+    d.is_through().await;
+    let now = d.thread();
+    assert_eq!((now.harness.as_str(), now.limit), (CODEX, None));
+    // Its coordinator decides.
+    d.turns(2).await;
+    assert_eq!(d.sent(), [""; 0]);
+}
+
+/// Going on at the reset can fail as much as anything.
+#[tokio::test]
+async fn a_reset_is_tried_again() {
+    let agents = [(CLAUDE, Some(1.0))];
+    for skip in 0..8 {
+        let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+            c.threads.resume_at_reset = true;
+        })
+        .await;
+        d.starts_again_after("background and a limit").await;
+        assert_eq!(d.core.resume_due(reset() + 60_000), None);
+        d.is_through().await;
+        d.brings_if(CLAUDE, false);
+        d.life().fails_once(skip);
+        d.works_on(&[]);
+        d.turns(2).await;
+        d.until(|t, _| t.limit.is_none() && !t.starts_again).await;
+        let sent = d.sent().pop().unwrap();
+        assert!(sent.ends_with(CARRY_ON), "{skip}: {sent}");
+    }
+
+    // The person can still stop it.
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.starts_again_after("background and a limit").await;
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.is_through().await;
+    d.brings_if(CLAUDE, false);
+    d.life().ends_after(0);
+    d.works_on(&[]);
+    d.until(|_, _| d.life().refused() > 5).await;
+    d.life().ends_after(usize::MAX);
+    d.stop().await;
+    d.until(|t, _| t.limit.is_none() && !t.starts_again).await;
+    d.is_through().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    d.turns(1).await;
+}
+
+/// A coordinator that is stopped while it is looked up who goes on for it
+/// rests like one that is stopped at work.
+#[tokio::test]
+async fn a_coordinator_that_was_to_change_rests_when_it_is_stopped() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let mut d = desk("most_left", &agents, |_| {}).await;
+    let project = d.thread().project_id;
+    d.thread = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE)
+        .await
+        .id;
+    let shut = d.door.clone().acquire_owned().await.unwrap();
+    d.send("limit").await;
+    d.heard("codex: asked from outside").await;
+    d.turns(1).await;
+    assert!(!d.core.is_stopped_coordinator(&d.thread));
+    d.stop().await;
+    assert!(d.core.is_stopped_coordinator(&d.thread));
+    drop(shut);
+    d.looks(1).await;
+    d.is_through().await;
+    d.turns(1).await;
+}
+
+/// Outside projects nobody else writes to a chat, and it goes on as if the
+/// person had said so.
+#[tokio::test]
+async fn a_plain_chat_goes_on_in_plain_words() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    for when_low in ["ask", "most_left"] {
+        let mut d = desk(when_low, &agents, |c| c.threads.resume_at_reset = true).await;
+        let harness = HarnessId(CLAUDE.into());
+        let made = d.ask(Request::CreateChat { harness }).await.unwrap();
+        let Response::Thread { thread } = made else {
+            panic!("{made:?}")
+        };
+        assert!(thread.role.is_none());
+        d.thread = thread.id;
+        d.send("limit").await;
+        if when_low == "ask" {
+            d.until(|t, _| t.limit.is_some()).await;
+            d.turns(1).await;
+            assert_eq!(d.core.resume_due(reset() + 60_000), None);
+        }
+        d.turns(2).await;
+        let last = d.sent().pop().unwrap();
+        assert!(last.ends_with(&format!("): {CARRY_ON}")), "{last}");
+    }
 }

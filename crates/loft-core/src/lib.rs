@@ -2096,7 +2096,7 @@ impl Core {
                 request_id,
                 press,
             } => {
-                self.press_card(&project_id, &thread_id, &request_id, &press)
+                self.press_card(&project_id, &thread_id, &request_id, &press, false)
                     .await
             }
             Request::AgentTools | Request::AgentToolCall { .. } => Err(ErrorBody::new(
@@ -3373,7 +3373,27 @@ impl Core {
     pub(crate) fn forget_process(&self, pid: u32) {
         let _ = self.with_store(|s| s.forget_process(pid));
     }
+
+    /// The same, until what this gives back is dropped.
+    pub(crate) fn recorded(
+        self: &Arc<Self>,
+        pid: u32,
+        kind: &str,
+        thread: &ThreadId,
+    ) -> impl Drop + Send + use<> {
+        struct Recorded(Arc<Core>, u32);
+        impl Drop for Recorded {
+            fn drop(&mut self) {
+                self.0.forget_process(self.1);
+            }
+        }
+        self.record_process(pid, kind, thread);
+        Recorded(self.clone(), pid)
+    }
 }
+
+/// How a project's setup command is recorded: it can be any program.
+pub const SETUP: &str = "setup";
 
 /// `[harness.<id>]` settings for a harness (defaults when unknown).
 impl Core {

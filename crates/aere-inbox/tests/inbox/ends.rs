@@ -635,3 +635,47 @@ fn what_took_long_says_its_last_words_again_when_it_ends() {
     desk.after(8);
     assert_eq!(desk.ends(), ["Finished: The server is up."; 2]);
 }
+
+/// Another agent took over: nobody has to do anything about it, and what it says next is its own.
+#[test]
+fn a_failure_that_another_agent_goes_on_after_is_no_news() {
+    let mut desk = Desk::with_threads(2);
+    desk.hear(Event::Left);
+    desk.hear(Event::CoordinatorBusy);
+    desk.report(1, "Half of it");
+    desk.end(1, TurnEnd::Failed("At its limit".into()));
+    desk.hear(Event::OtherAgent {
+        thread: id(1),
+        agent: "claude".into(),
+        agent_name: "Claude Code".into(),
+    });
+    desk.hear(Event::GoesOn { thread: id(1) });
+    desk.turn(1);
+    desk.after(600);
+    desk.hear(Event::CoordinatorFree);
+    let told = desk.last_told().to_owned();
+    assert!(
+        told.contains("Half of it") && !told.contains("At its limit"),
+        "{told}"
+    );
+    desk.say(1, "All of it");
+    desk.end(1, TurnEnd::Finished);
+    desk.hear(Event::CoordinatorFree);
+    desk.after(200);
+    let told = desk.last_told();
+    assert!(
+        told.contains("Claude Code") && told.contains("All of it") && !told.contains("limit"),
+        "{told}"
+    );
+    // One that it was told of already stays told.
+    desk.end(2, TurnEnd::Failed("No network".into()));
+    desk.hear(Event::CoordinatorFree);
+    desk.after(200);
+    assert!(desk.last_told().contains("No network"));
+    let count = desk.told.len();
+    desk.hear(Event::GoesOn { thread: id(2) });
+    desk.turn(2);
+    desk.hear(Event::CoordinatorFree);
+    desk.after(200);
+    assert_eq!(desk.told.len(), count);
+}

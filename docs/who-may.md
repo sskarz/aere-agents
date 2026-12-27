@@ -42,7 +42,7 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 
 **A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has none. With them an agent
 
-- lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart. A name that no project has is answered with the names there are, 40 at most.
+- lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart, when a card or the project's setup held it up, and when it would go on by itself after a limit. A name that no project has is answered with the names there are, 40 at most.
 - asks its coordinator something, if it is a thread, whatever the coordinator's mode is. The question says that an agent wrote it.
 - starts threads and puts them away, if it is the coordinator. Six that it started are open at once at most, those it opens again among them; the person's own don't count. After 24 without a word from the person it starts no more. It stops one at work only in a turn that the person's own message began.
 - has a thread work in the folder its coordinator works in, or in a copy of it. What two threads write in the same folder, each can read.
@@ -54,7 +54,7 @@ A coordinator can ask another project's something, and that one answers from wha
 
 The person's Stop on a coordinator holds: nothing but their own message has it go on. It doesn't stop the coordinator's threads, which each have a Stop of their own.
 
-A card in the coordinator's chat is allowed only if it shows all that is asked for: a shell command, or a tool with nothing to it. Any other says that there is more, and can be denied there or answered in the thread.
+A card in the coordinator's chat is allowed only if it shows all that is asked for: a shell command, or a tool with nothing to it. Any other says that there is more, and can be denied there or answered in the thread. So does one that offers a yes for good and none for once. An answer from another device counts there as one given in the thread from it.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 

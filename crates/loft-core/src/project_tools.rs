@@ -427,6 +427,7 @@ impl Core {
                 from: Some(MessageFrom::Forwarded {
                     note: has_task.then_some(task),
                 }),
+                most: Some(writer(&caller.me)),
                 ..persons
             },
         };

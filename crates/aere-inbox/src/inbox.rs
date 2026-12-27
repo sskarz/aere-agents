@@ -86,6 +86,16 @@ pub enum Event {
         thread: Id,
         title: String,
     },
+    /// Another agent works in it from now on.
+    OtherAgent {
+        thread: Id,
+        agent: String,
+        agent_name: String,
+    },
+    /// What failed last isn't over: another agent goes on with it. Said before [`Event::TurnStarted`].
+    GoesOn {
+        thread: Id,
+    },
     /// It has a message, and waits until its turn may run.
     TurnQueued {
         thread: Id,
@@ -673,7 +683,9 @@ impl Inbox {
             Event::ProgramEnded { thread, failed } => self.program_ended(now, thread, failed),
             Event::Deleted { thread } => self.deleted(thread),
             Event::Artifact { thread, card } => self.artifact(now, thread, card),
+            Event::GoesOn { thread } => self.goes_on(thread),
             Event::ThreadNamed { thread, .. }
+            | Event::OtherAgent { thread, .. }
             | Event::TurnQueued { thread }
             | Event::TurnUnqueued { thread }
             | Event::TurnStarted { thread, .. }
@@ -696,6 +708,16 @@ impl Inbox {
     fn take_in_thread(now: Duration, thread: &mut Thread, event: Event) -> bool {
         match event {
             Event::ThreadNamed { title, .. } => thread.about.title = thread::title(&title),
+            Event::OtherAgent {
+                agent, agent_name, ..
+            } => {
+                thread.about = About {
+                    agent,
+                    agent_name,
+                    ..thread.about.clone()
+                }
+                .fitted();
+            }
             Event::TurnQueued { .. } if thread.turn == Turn::None => thread.turn = Turn::Queued,
             Event::TurnUnqueued { .. } if thread.turn == Turn::Queued => {
                 thread.turn = Turn::None;
@@ -1320,6 +1342,29 @@ impl Inbox {
         self.note(now, id, &what, &text, news == Some(News::Failed), None);
         if let Some(news) = news {
             self.news(id, news);
+        }
+    }
+
+    /// The coordinator needn't do anything about a failure it hasn't heard of yet.
+    fn goes_on(&mut self, id: Id) {
+        let Some(thread) = self.kept.threads.get_mut(&id) else {
+            return;
+        };
+        if !std::mem::take(&mut thread.has_failed) {
+            return;
+        }
+        self.is_unsaved = true;
+        let is_it = |note: &Note| {
+            note.thread == id && note.is_urgent && note.report.is_none() && note.artifact.is_none()
+        };
+        if let Some(at) = self.kept.notes.iter().rposition(is_it) {
+            self.kept.notes.remove(at);
+        }
+        if let Some(away) = &mut self.away
+            && let Some(at) = (away.news.iter()).rposition(|one| *one == (id, News::Failed))
+        {
+            away.news.remove(at);
+            away.count = away.count.saturating_sub(1);
         }
     }
 

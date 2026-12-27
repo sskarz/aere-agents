@@ -7938,6 +7938,17 @@ async fn a_mode_of_unknown_reach_counts_as_the_most() {
         let refused = matches!(&answer, Err(e) if e.code == ErrorCode::Forbidden);
         assert_eq!(refused, !may, "{own} to {others}: {answer:?}");
     }
+    // Left to the agent, which hasn't said it yet.
+    let mut fresh = thread_snapshot(&p.core, &other.id).0;
+    fresh.permission_mode = Some(PermissionMode::AskAll);
+    (fresh.mode_open, fresh.mode_unsure) = (true, false);
+    for (session, reach) in [
+        (None, PermissionMode::FullAccess),
+        (Some("one"), PermissionMode::AskAll),
+    ] {
+        fresh.native_session_id = session.map(Into::into);
+        assert_eq!(crate::agent_limits::thread_reach(&fresh), reach);
+    }
 }
 
 /// An agent that may do more than its mode says is taken to, also after the

@@ -139,12 +139,23 @@ pub async fn output_within(
     cmd: &mut Command,
     limit: Duration,
 ) -> std::io::Result<Option<std::process::Output>> {
+    output_of(cmd, limit, |_| ()).await
+}
+
+/// The same. `started` is told its number, and what it gives back is dropped
+/// once the command is over, however that came.
+pub async fn output_of<T>(
+    cmd: &mut Command,
+    limit: Duration,
+    started: impl FnOnce(u32) -> T,
+) -> std::io::Result<Option<std::process::Output>> {
     configure_group(cmd);
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
     let pid = child.id();
+    let _started = pid.map(started);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let mut output = std::pin::pin!(async move {
         let (stdout, stderr, status) =

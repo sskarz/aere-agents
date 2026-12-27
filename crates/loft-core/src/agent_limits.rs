@@ -45,11 +45,13 @@ pub(crate) fn thread_level(mode: Option<PermissionMode>) -> PermissionMode {
 }
 
 /// How much a thread's agent may do at most: everything, in a mode of its own
-/// nobody knows, or as it works by itself.
+/// nobody knows, or as it works by itself. Also where it is left to the agent
+/// which one that is, and it hasn't said yet.
 pub(crate) fn thread_reach(thread: &Thread) -> PermissionMode {
+    let is_unsaid = thread.mode_open && thread.native_session_id.is_none();
     thread
         .permission_mode
-        .filter(|_| !thread.mode_unsure)
+        .filter(|_| !thread.mode_unsure && !is_unsaid)
         .unwrap_or(PermissionMode::FullAccess)
 }
 

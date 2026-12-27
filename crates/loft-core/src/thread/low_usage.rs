@@ -24,7 +24,7 @@
 //! - It ends: only an agent that isn't nearly out itself is picked, and only so
 //!   many times without a word from the person.
 
-use super::{ThreadActor, ThreadCmd, With};
+use super::{ThreadActor, ThreadCmd};
 use crate::agent_limits::{label, rank, thread_level};
 use crate::forks::harness_display;
 use crate::plan_use::Other;
@@ -141,26 +141,33 @@ impl Core {
             TurnStatus::Interrupted if at_limit => {}
             _ => return Ok(false),
         }
-        let mut was_to_go_on = false;
-        for item in self.with_store(|s| s.items(&turn.thread_id))? {
-            if item.turn_id.as_ref() != Some(&turn.id) {
-                continue;
-            }
-            match item.body {
-                ItemBody::Handoff {
-                    carries_on: true,
-                    after_limit: true,
-                    ..
-                } => was_to_go_on = true,
-                ItemBody::Handoff { .. }
-                | ItemBody::UserMessage { .. }
-                | ItemBody::Notice { .. }
-                | ItemBody::Error { .. } => {}
-                _ => return Ok(false),
-            }
-        }
-        Ok(was_to_go_on)
+        let items = self.with_store(|s| s.items(&turn.thread_id))?;
+        Ok(took_over(turn, &items) == Some(false))
     }
+}
+
+/// If in `turn` an agent was to go on for one that a limit had stopped:
+/// whether it did anything.
+pub(crate) fn took_over(turn: &Turn, items: &[Item]) -> Option<bool> {
+    let (mut was_to_go_on, mut has_begun) = (false, turn.acted);
+    let of_turn = items
+        .iter()
+        .filter(|i| i.turn_id.as_ref() == Some(&turn.id));
+    for item in of_turn {
+        match item.body {
+            ItemBody::Handoff {
+                carries_on: true,
+                after_limit: true,
+                ..
+            } => was_to_go_on = true,
+            ItemBody::Handoff { .. }
+            | ItemBody::UserMessage { .. }
+            | ItemBody::Notice { .. }
+            | ItemBody::Error { .. } => {}
+            _ => has_begun = true,
+        }
+    }
+    was_to_go_on.then_some(has_begun)
 }
 
 impl ThreadActor {
@@ -692,8 +699,7 @@ impl ThreadActor {
         if !self.carries_on || self.turn.is_some() {
             return;
         }
-        let on = self.go_on(self.pictures_before());
-        if let Err(err) = self.send(on, With::default()) {
+        if let Err(err) = self.send_go_on(self.pictures_before()) {
             self.carries_on = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "go on with another agent");
             let text = format!(

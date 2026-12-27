@@ -70,12 +70,21 @@ impl Core {
             return Ok(None);
         };
         Ok(self.with_store(|s| s.thread(last))?.filter(|t| {
-            let has = agent_limits::thread_reach(t);
             t.status != ThreadStatus::Archived
                 && t.project_id == a.spec.project_id
-                && (a.spec.permission_mode.filter(|_| a.saved_by_agent))
-                    .is_none_or(|mode| agent_limits::rank(has) <= agent_limits::rank(mode))
+                && !(self.writer_of(a, &t.harness)).is_some_and(|by| agent_limits::has_more(t, &by))
         }))
+    }
+
+    /// Who wrote the prompt of `a`, if an agent did: it counts as one with
+    /// what the automation names, or with what new threads of `agent` start
+    /// with.
+    fn writer_of(&self, a: &Automation, agent: &HarnessId) -> Option<Writer> {
+        a.saved_by_agent.then(|| Writer {
+            agent: agent.clone(),
+            mode: Some(self.mode_or_default(agent, a.spec.permission_mode)),
+            mode_id: None,
+        })
     }
 
     /// Create (`id: None`) or change an automation.
@@ -288,7 +297,7 @@ impl Core {
     /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
         if let Some(prev) = self.goes_on_in(a)? {
-            let message = prompt_of(a, &prev.harness);
+            let message = prompt_of(a, self.writer_of(a, &prev.harness));
             self.send_in(&prev.id, message, Way::Scheduled).await?;
             return Ok(self.with_store(|s| s.thread(&prev.id))?.unwrap_or(prev));
         }
@@ -373,7 +382,8 @@ impl Core {
         // prompt; then the message starts the turn.
         let sent = async {
             self.ensure_workspace(&id, &a.spec.name).await?;
-            let message = prompt_of(a, &thread.harness);
+            let by = a.saved_by_agent.then(|| agent_limits::writer(&thread));
+            let message = prompt_of(a, by);
             self.send_in(&id, message, Way::Scheduled).await
         }
         .await;
@@ -469,14 +479,10 @@ impl Core {
 
 /// The message of a run. What an agent wrote isn't the person's word, also
 /// when they allowed the automation.
-fn prompt_of(a: &Automation, agent: &HarnessId) -> Outgoing {
+fn prompt_of(a: &Automation, by: Option<Writer>) -> Outgoing {
     Outgoing {
         from: a.saved_by_agent.then_some(MessageFrom::Automation),
-        most: (a.spec.permission_mode.filter(|_| a.saved_by_agent)).map(|mode| Writer {
-            agent: agent.clone(),
-            mode: Some(mode),
-            mode_id: None,
-        }),
+        most: by,
         ..Outgoing::typed(a.spec.prompt.clone(), Vec::new())
     }
 }
