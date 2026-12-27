@@ -19,7 +19,7 @@ mod vsock;
 use async_io::Async;
 #[cfg(feature = "async-io")]
 use std::sync::Arc;
-use std::{io, mem};
+use std::{future::poll_fn, io, mem, task::Poll};
 use tracing::{debug, trace};
 
 use crate::{
@@ -173,13 +173,9 @@ async fn receive_next<S: ReadHalf + ?Sized>(
 
         let ctxt = Context::new_dbus(endian, PRIMARY_HEADER_SIZE);
         let encoded_fields = serialized::Data::new(&bytes[PRIMARY_HEADER_SIZE..header_len], ctxt);
-        let fields: crate::message::Fields<'_> = match encoded_fields.deserialize() {
-            Ok((fields, _)) => fields,
-            Err(e) => {
-                debug!("Passed over a message with a header that can't be read: {e}");
-                return Ok(None);
-            }
-        };
+        // Not passed over if they can't be read: how many of the file descriptors are this
+        // message's would not be known, and the next message would get them.
+        let fields: crate::message::Fields<'_> = encoded_fields.deserialize()?.0;
         let num_required_fds = match fields.unix_fds {
             Some(num_fds) => num_fds as usize,
             _ => 0,
@@ -256,6 +252,16 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
             if let Some(message) = message {
                 return Ok(message);
             }
+            // While messages keep coming nothing here has to wait, so that others get their turn.
+            let mut has_waited = false;
+            poll_fn(|cx| {
+                if mem::replace(&mut has_waited, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
         }
     }
 
