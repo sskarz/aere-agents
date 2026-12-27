@@ -471,6 +471,25 @@ fn a_form_leaves_the_keys_to_a_message_being_written(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_form_that_left_the_keys_alone_is_reached_with_tab(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.gets("chat", 30);
+    app.opens("chat");
+    let within = app.cue().0 + gpui::point(px(-200.), px(40.));
+    app.cx.simulate_click(within, gpui::Modifiers::default());
+    app.cx.simulate_input("Take ");
+    app.asks_for("chat", "first", "question", which());
+    app.waits(5_000);
+    // Past the button that sends the answer.
+    app.cx.simulate_keystrokes("shift-tab shift-tab");
+    app.waits(5_000);
+    app.cx.simulate_keystrokes("1 enter");
+    app.waits(300);
+    assert_eq!(app.message("chat"), "Take ");
+    assert_eq!(app.answered("chat"), 1);
+}
+
+#[gpui::test]
 fn a_form_takes_no_keys_from_somebody_who_types_elsewhere(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
     app.gets("chat", 30);

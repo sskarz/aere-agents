@@ -46,6 +46,7 @@ fn zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// The library writes no setuid, so it is put into the finished file: every
 /// program of it is to run as its owner.
+#[cfg(unix)]
 fn setuid(mut zip: Vec<u8>) -> Vec<u8> {
     let plain = (0o100_777_u32 << 16).to_le_bytes();
     let as_owner = (0o104_777_u32 << 16).to_le_bytes();

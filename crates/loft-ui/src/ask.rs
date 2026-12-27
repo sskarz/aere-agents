@@ -178,8 +178,9 @@ impl AskForm {
         );
         // A question takes the keys (1–9, ↩) as it opens; a secret form
         // focuses the masked password field directly (on desktop). Not from
-        // under somebody's hands: the rest of a sentence would answer it.
-        let focus = cx.focus_handle();
+        // under somebody's hands: the rest of a sentence would answer it. Then
+        // Tab brings them there.
+        let focus = cx.focus_handle().tab_stop(true);
         if !takes_keys {
         } else if request.kind == RequestKind::Question {
             window.focus(&focus, cx);
