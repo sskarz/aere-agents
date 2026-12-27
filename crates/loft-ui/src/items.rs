@@ -3440,6 +3440,8 @@ fn decision_words(req: &RuntimeRequest, decision: DecisionKind) -> &'static str 
     // Some agents keep a yes for longer than the session.
     if decision == DecisionKind::AllowSession && req.detail.get("always").is_some() {
         "Always allow"
+    } else if decision == DecisionKind::AllowOnce && req.is_held() {
+        "Allow once"
     } else {
         decision.label()
     }
@@ -4501,6 +4503,10 @@ mod tests {
         req.detail["held"] = json!({});
         let lines = asked_lines(&req, "/w", "Codex");
         assert_eq!(lines.headline, "Codex held this back");
+        assert!(lines.notes.is_empty());
+        req.detail["covers"] = json!("any change to these files");
+        let notes = asked_lines(&req, "/w", "Codex").notes;
+        assert_eq!(notes, ["“Allow once” covers any change to these files"]);
         assert_eq!(
             decision_words(&req, DecisionKind::AllowSession),
             DecisionKind::AllowSession.label()
