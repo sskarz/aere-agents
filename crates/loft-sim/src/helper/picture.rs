@@ -1,9 +1,10 @@
+// Changed for Aere Agents.
 //! Pictures of the framebuffer: read from its IOSurface, scaled and turned
 //! upright with vImage, encoded with ImageIO (JPEG for the stream, PNG for
 //! captures).
 
 use super::ax::Frame;
-use crate::geometry::Turn;
+use crate::geometry::{Turn, lies_within};
 use anyhow::{Result, bail};
 use std::ffi::c_void;
 
@@ -25,6 +26,7 @@ unsafe extern "C" {
     fn IOSurfaceGetWidth(surface: *const c_void) -> usize;
     fn IOSurfaceGetHeight(surface: *const c_void) -> usize;
     fn IOSurfaceGetBytesPerRow(surface: *const c_void) -> usize;
+    fn IOSurfaceGetAllocSize(surface: *const c_void) -> usize;
     fn IOSurfaceGetPixelFormat(surface: *const c_void) -> u32;
 }
 
@@ -130,7 +132,7 @@ pub fn surface_size(surface: *const c_void) -> (usize, usize) {
 pub fn is_black(surface: *const c_void) -> Option<bool> {
     const GRID: usize = 24;
     // SAFETY: an IOSurface the caller holds; it is locked while read, and
-    // read only within its rows.
+    // read only within its rows, which lie within its memory.
     unsafe {
         if IOSurfaceGetPixelFormat(surface) != BGRA {
             return None;
@@ -141,7 +143,9 @@ pub fn is_black(surface: *const c_void) -> Option<bool> {
         let base = IOSurfaceGetBaseAddress(surface) as *const u8;
         let (width, height) = (IOSurfaceGetWidth(surface), IOSurfaceGetHeight(surface));
         let row_bytes = IOSurfaceGetBytesPerRow(surface);
-        let mut black = !base.is_null() && width > 0 && height > 0;
+        let readable = !base.is_null()
+            && lies_within(width, height, row_bytes, IOSurfaceGetAllocSize(surface));
+        let mut black = readable;
         'grid: for gy in 0..GRID {
             let y = (2 * gy + 1) * height / (2 * GRID);
             for gx in 0..GRID {
@@ -154,14 +158,15 @@ pub fn is_black(surface: *const c_void) -> Option<bool> {
             }
         }
         IOSurfaceUnlock(surface, READ_ONLY, std::ptr::null_mut());
-        Some(black)
+        readable.then_some(black)
     }
 }
 
 /// Read `surface` at `width` × `height` (its own size or smaller, as built)
 /// and turn it upright for `turn`.
 pub fn read(surface: *const c_void, width: usize, height: usize, turn: Turn) -> Result<Pixels> {
-    // SAFETY: an IOSurface the caller holds; it is locked while read.
+    // SAFETY: an IOSurface the caller holds; it is locked while read, and
+    // read only when its rows lie within its memory.
     let scaled = unsafe {
         if IOSurfaceGetPixelFormat(surface) != BGRA {
             bail!("the simulator's screen isn't BGRA");
@@ -175,6 +180,11 @@ pub fn read(surface: *const c_void, width: usize, height: usize, turn: Turn) -> 
             width: IOSurfaceGetWidth(surface),
             row_bytes: IOSurfaceGetBytesPerRow(surface),
         };
+        let size = IOSurfaceGetAllocSize(surface);
+        if src.data.is_null() || !lies_within(src.width, src.height, src.row_bytes, size) {
+            IOSurfaceUnlock(surface, READ_ONLY, std::ptr::null_mut());
+            bail!("the simulator's screen has no picture");
+        }
         let mut data = vec![0u8; width * height * 4];
         let result = if (src.width, src.height) == (width, height) {
             for row in 0..height {

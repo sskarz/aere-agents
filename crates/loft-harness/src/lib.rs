@@ -6,17 +6,20 @@
 //! (Claude, Codex, ACP, fake) translate their native protocol into these.
 
 mod asked;
+pub mod brought;
+pub mod events;
 pub mod fake;
 pub mod process;
 
 pub use asked::{Asked, Refused, says_nothing};
+pub use brought::{Brought, ProjectFiles};
 
 use loft_protocol::{
     DecisionKind, DeltaChannel, HarnessId, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
     RequestKind, TurnStatus, Usage,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -31,6 +34,9 @@ pub struct SessionConfig {
     pub effort: Option<String>,
     /// `None` = don't pass any mode; the harness's own default applies.
     pub permission_mode: Option<PermissionMode>,
+    /// No mode is picked, but the conversation to resume or fork ran in one:
+    /// an agent that keeps the last mode is to go back to its own.
+    pub left_mode: bool,
     /// Resume this native session.
     pub resume: Option<String>,
     /// Pre-assigned native session id for a brand-new session (Claude).
@@ -49,6 +55,13 @@ pub struct SessionConfig {
     pub mcp_servers: Vec<McpServer>,
     /// Tools the harness may use without asking (e.g. `mcp__agentloft`).
     pub allowed_tools: Vec<String>,
+    /// What to do with what the project's own files bring
+    /// ([`Harness::project_files`]).
+    pub project_files: ProjectFiles,
+    /// Said to the agent next to its own instructions for the whole
+    /// session. `None` unless the user asked for it: an agent works as it
+    /// does on its own.
+    pub standing_note: Option<String>,
     /// Aere's own private folder (`loft_config::Paths::private_dir`), which
     /// the agent has to keep out of: the one thing it is told that the person
     /// didn't pick, in the agent's own way (`docs/who-may.md`). Nothing else
@@ -102,6 +115,10 @@ pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageInput>,
     pub handoff: Option<HandoffContext>,
+    /// The conversation has no name yet, and this is what the person wrote:
+    /// an agent that names one only when its app asks (Claude Code) is
+    /// asked to.
+    pub name_for: Option<String>,
 }
 
 impl TurnInput {
@@ -212,6 +229,16 @@ pub enum HarnessEvent {
     /// Work the agent started that is still going (background shells,
     /// subagents): what each is. Empty once all have finished.
     BackgroundTasks(Vec<String>),
+    /// Whether the agent's process holds something, though no turn runs,
+    /// that ending it would lose (a job it scheduled, a goal it works
+    /// toward, a command it left running): it isn't ended for having
+    /// nothing to do.
+    Holds(bool),
+    /// The agent can't pick a conversation up again in a new process: this
+    /// one isn't ended for having nothing to do.
+    CannotResume,
+    /// The agent's own name for the conversation.
+    Title(String),
     TurnStarted,
     ItemStarted {
         native_id: String,
@@ -302,7 +329,7 @@ pub enum HarnessEvent {
 
 pub struct SessionHandle {
     pub commands: mpsc::UnboundedSender<SessionCommand>,
-    pub events: mpsc::UnboundedReceiver<HarnessEvent>,
+    pub events: events::Events,
     /// OS pid of the agent process (process-group leader), if any.
     pub pid: Option<u32>,
 }
@@ -312,7 +339,7 @@ impl SessionHandle {
     /// the handle.
     pub fn pair() -> (SessionHandle, SessionEnds) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (evt_tx, evt_rx) = mpsc::unbounded_channel();
+        let (evt_tx, evt_rx) = events::pair();
         (
             SessionHandle {
                 commands: cmd_tx,
@@ -330,12 +357,12 @@ impl SessionHandle {
 /// The adapter side of a session.
 pub struct SessionEnds {
     pub commands: mpsc::UnboundedReceiver<SessionCommand>,
-    pub events: mpsc::UnboundedSender<HarnessEvent>,
+    pub events: events::EventSender,
 }
 
 impl SessionEnds {
     pub fn emit(&self, event: HarnessEvent) {
-        let _ = self.events.send(event);
+        self.events.send(event);
     }
 }
 
@@ -369,6 +396,17 @@ pub trait Harness: Send + Sync + 'static {
     }
     /// Spawn the session. Must be called within a tokio runtime.
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle>;
+    /// What the project's own files would have this agent start, or take as
+    /// allowed, by itself when it works in `cwd`: the person is asked first.
+    /// Only the project's files, not the person's own.
+    fn project_files(&self, _cwd: &Path, _env: &HashMap<String, String>) -> Vec<Brought> {
+        Vec::new()
+    }
+    /// Whether the agent can be started without what they bring
+    /// ([`ProjectFiles::LeftOut`]).
+    fn leaves_out(&self, _brought: &[Brought]) -> bool {
+        true
+    }
     /// Models to offer in the picker. Blocking (may start the CLI briefly);
     /// call off the async runtime. `env` is the login environment.
     fn list_models(
@@ -385,6 +423,7 @@ pub trait Harness: Send + Sync + 'static {
         _env: &HashMap<String, String>,
         _binary: Option<PathBuf>,
         _cwd: &str,
+        _files: ProjectFiles,
     ) -> anyhow::Result<Vec<loft_protocol::SlashCommandInfo>> {
         Ok(Vec::new())
     }

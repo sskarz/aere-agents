@@ -244,7 +244,7 @@ pub const FINDABLE: &[Findable] = &[
     },
     Findable {
         label: "Transcript cleanup",
-        keywords: "voice dictation cleanup tidy punctuation local model haiku",
+        keywords: "voice dictation cleanup tidy punctuation local model",
         section: Section::Voice,
     },
     Findable {
@@ -299,7 +299,7 @@ pub const FINDABLE: &[Findable] = &[
     },
     Findable {
         label: "Agents",
-        keywords: "claude codex opencode antigravity agy kiro kiro-cli installed binary model effort permissions environment",
+        keywords: "claude codex opencode antigravity agy kiro kiro-cli github copilot installed binary model effort permissions environment",
         section: Section::Agents,
     },
     Findable {
@@ -319,7 +319,7 @@ pub const FINDABLE: &[Findable] = &[
     },
     Findable {
         label: "Title agent and model",
-        keywords: "threads titles agent model haiku claude codex",
+        keywords: "threads titles agent model claude codex",
         section: Section::Threads,
     },
     Findable {

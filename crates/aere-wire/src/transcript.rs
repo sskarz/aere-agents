@@ -279,7 +279,8 @@ impl Entry {
         same.then_some(more)
     }
 
-    pub(crate) fn fitted(&self) -> Entry {
+    /// With its long texts cut, as it travels.
+    pub fn fitted(&self) -> Entry {
         let mut entry = self.clone();
         cut(&mut entry.text, MAX_TEXT_CHARACTERS);
         cut_some(&mut entry.from, MAX_NAME_CHARACTERS);
@@ -320,7 +321,7 @@ impl Entry {
     }
 
     /// About how much of a line it takes.
-    pub(crate) fn rough_bytes(&self) -> usize {
+    pub fn rough_bytes(&self) -> usize {
         let mut bytes = 80
             + written(&self.text)
             + length(&self.card)
@@ -444,28 +445,33 @@ impl ChatState {
             self.waiting.iter().zip(held).take(20).map(one).collect()
         });
         if let Some(ask) = &mut state.ask {
-            // What is asked is never cut: a permission is answered on what it shows. Its long output isn't part of the question.
-            cut_some(&mut ask.tool.output, MAX_TOOL_CHARACTERS);
-            // Too long to send whole: then it can only be answered where all of it can be read.
-            if ask.rough_bytes() > MAX_ASK_BYTES {
-                ask.tool.fit();
-                ask.tool.paths = None;
-                ask.tool.changes = None;
-                ask.tool.input = None;
-                ask.tool.plan = None;
-                ask.tool.media = None;
-                ask.question = None;
-                ask.tool.is_cut = Some(true);
-                ask.tool.detail =
-                    Some("This is too long to show here. Read and answer it on that Mac.".into());
-                ask.options.clear();
-            }
+            ask.fit();
         }
         state
     }
 }
 
 impl Ask {
+    /// As it travels. A host goes by what is left of it: nobody says yes to what they weren't shown.
+    pub fn fit(&mut self) {
+        // What is asked is never cut: a permission is answered on what it shows. Its long output isn't part of the question.
+        cut_some(&mut self.tool.output, MAX_TOOL_CHARACTERS);
+        // Too long to send whole: then it can only be answered where all of it can be read.
+        if self.rough_bytes() > MAX_ASK_BYTES {
+            self.tool.fit();
+            self.tool.paths = None;
+            self.tool.changes = None;
+            self.tool.input = None;
+            self.tool.plan = None;
+            self.tool.media = None;
+            self.question = None;
+            self.tool.is_cut = Some(true);
+            self.tool.detail =
+                Some("This is too long to show here. Read and answer it on that Mac.".into());
+            self.options.clear();
+        }
+    }
+
     fn rough_bytes(&self) -> usize {
         // `id` and `form` are the host's own, but a host may pass an agent's on.
         let names = written(&self.id) + length(&self.form);

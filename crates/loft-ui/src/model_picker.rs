@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The model picker: one popover for the agent, its model and how hard it
 //! thinks. Search on top with the agents as tabs, the models on the left,
 //! a reasoning-effort ladder for the highlighted model on the right.
@@ -823,6 +824,8 @@ pub fn can_steer(harness: &HarnessId) -> bool {
             | HarnessId::CODEX
             | HarnessId::ANTIGRAVITY
             | HarnessId::KIRO
+            | HarnessId::OPENCODE
+            | HarnessId::COPILOT
             | HarnessId::FAKE
     )
 }

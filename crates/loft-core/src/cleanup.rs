@@ -61,6 +61,8 @@ impl Core {
 
     /// Stop the thread's agent session (its actor) and its terminals.
     pub(crate) async fn stop_thread_actor(&self, id: &ThreadId) {
+        // Before the next actor can be asked for something.
+        self.sites.stopping(id);
         let handle = lock(&self.threads).remove(id);
         if let Some(handle) = handle {
             let (tx, rx) = oneshot::channel();

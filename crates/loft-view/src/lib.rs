@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Views an agent draws in the chat (ADR-0018).
 //!
 //! An agent calls `show_ui` with HTML of its own, and the thread shows it as
@@ -450,6 +451,22 @@ pub fn allowed_url(url: &str) -> bool {
     ALLOWED_HOSTS.contains(&host.as_str())
 }
 
+/// The proxy of the browser context views live in: one that isn't there.
+/// Whatever the browser sends by itself for a page, past its policy and past
+/// the stopping of its requests, is sent here and goes nowhere. Port 0 can't
+/// be listened on, so no other program can take its place.
+pub const NO_PROXY: &str = "http://127.0.0.1:0";
+
+/// What goes past [`NO_PROXY`]: the hosts a view may load from, and not, as
+/// a browser would have it by itself, this computer.
+pub fn proxy_bypass() -> String {
+    let hosts = ALLOWED_HOSTS.iter().map(|h| format!("https://{h}:443"));
+    std::iter::once("<-loopback>".to_owned())
+        .chain(hosts)
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 /// The address a view's page lives at. It is never fetched: the daemon
 /// answers for it. A real, per-view origin gives the page storage of its
 /// own and a secure context. Each view is a site of its own too (`invalid`
@@ -590,6 +607,16 @@ mod tests {
         for kept_out in ["popups", "top-navigation", "downloads"] {
             assert!(!sandbox.contains(kept_out), "{sandbox}");
         }
+    }
+
+    #[test]
+    fn only_listed_hosts_go_past_the_proxy_that_is_not_there() {
+        let bypass = proxy_bypass();
+        let mut rules = bypass.split(';');
+        // Without it a browser reaches this computer past any proxy.
+        assert_eq!(rules.next(), Some("<-loopback>"));
+        assert_eq!(rules.clone().count(), ALLOWED_HOSTS.len());
+        assert!(rules.all(|rule| allowed_url(&rule.replace(":443", "/"))));
     }
 
     #[test]

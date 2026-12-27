@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Subagent view: one Task/Agent tool call's own activity — its prompt, the
 //! tools it ran, its messages, and the report it returned.
 
@@ -7,7 +8,7 @@ use crate::store::AppStore;
 use crate::store::Row;
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -271,7 +272,7 @@ impl Render for AgentView {
                         .child("REPORT"),
                 )
                 .child(crate::items::reply_text_view(
-                    TextView::new(md),
+                    crate::text::view(md),
                     cwd.clone(),
                     Some(model.thread.id.clone()),
                 ))

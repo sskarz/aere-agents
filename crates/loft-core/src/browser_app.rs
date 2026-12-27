@@ -532,7 +532,10 @@ impl Core {
             });
             let options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
             let title = "set up a browser".to_owned();
-            match self.ask_agent_with(thread, title, detail, options).await {
+            match self
+                .ask_agent_with(thread, title, detail, options, |_| ())
+                .await
+            {
                 Ok(Some(DecisionKind::AllowOnce)) => {}
                 Ok(Some(_)) => return None,
                 Ok(None) => return Some(Err(crate::internal("the turn ended"))),

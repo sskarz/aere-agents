@@ -37,6 +37,8 @@ uuid.workspace = true
 tempfile.workspace = true
 # Agents' keys are compared in constant time (agent_role.rs).
 subtle = "2"
+# What the person allowed of a project's files (project_files.rs).
+sha2 = "0.10"
 base64.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Agents' capture tools (pages/capture): screenshots with labels and diffs,

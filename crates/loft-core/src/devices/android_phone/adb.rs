@@ -1,6 +1,8 @@
+// Changed for Aere Agents.
 //! adb on this computer: finding it, running it, and reading what it says
 //! about the phones plugged in.
 
+use crate::devices::limits;
 use anyhow::{Context as _, anyhow, bail};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -96,7 +98,8 @@ impl Adb {
     ) -> anyhow::Result<Vec<u8>> {
         let mut cmd = self.command(serial)?;
         cmd.args(args);
-        let out = tokio::time::timeout(timeout, cmd.output())
+        let run = async { limits::output(cmd.spawn()?).await };
+        let out = tokio::time::timeout(timeout, run)
             .await
             .map_err(|_| {
                 anyhow!(
@@ -235,7 +238,7 @@ pub fn parse_devices(output: &str) -> Vec<Listed> {
             let model = props
                 .split_whitespace()
                 .find_map(|p| p.strip_prefix("model:"))
-                .map(str::to_owned);
+                .map(limits::name);
             Some(Listed {
                 serial: serial.to_owned(),
                 state,
@@ -289,10 +292,10 @@ pub fn parse_about(text: &str) -> About {
         };
         let value = value.trim();
         match key.trim() {
-            "market" | "vmarket" if market.is_empty() => market = value.to_owned(),
-            "model" => model = value.to_owned(),
-            "release" => about.release = value.to_owned(),
-            "abi" => about.abi = value.to_owned(),
+            "market" | "vmarket" if market.is_empty() => market = limits::name(value),
+            "model" => model = limits::name(value),
+            "release" => about.release = limits::name(value),
+            "abi" => about.abi = limits::name(value),
             // An override (`wm size 720x1600`) is what the screen shows.
             "Physical size" if size.is_none() => size = parse_size(value),
             "Override size" => size = parse_size(value).or(size),
@@ -309,10 +312,10 @@ pub fn parse_about(text: &str) -> About {
     about
 }
 
-/// `1080x2400`.
+/// `1080x2400`, if a screen can have that size.
 pub fn parse_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.trim().split_once('x')?;
-    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    limits::size(w.trim().parse().ok()?, h.trim().parse().ok()?)
 }
 
 /// ffmpeg on this computer, if there is one.

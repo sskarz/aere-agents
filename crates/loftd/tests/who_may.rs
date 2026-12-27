@@ -96,6 +96,7 @@ async fn daemon(paths: &Paths, agents: &Agents) -> Daemon {
         check_agent_updates: false,
         mcp_bridge: Agents::bridge(paths),
         web_bundle: None,
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await
@@ -204,6 +205,8 @@ async fn an_agent_is_held_to_the_page() {
         Topic::Workspace,
         Topic::Thread(thread.id.clone()),
         Topic::Devices,
+        Topic::Door,
+        Topic::DoorPage,
     ] {
         let (agent, mut rx) = env.agent(&key).await;
         agent.subscribe(topic.clone());
@@ -474,6 +477,88 @@ async fn an_agent_asks_for_so_much_at_once() {
     // The person isn't held up by it.
     assert_eq!(ask(&app, Request::Ping).await.unwrap(), Response::Pong);
     drop(waiting);
+    env.daemon.shutdown().await;
+}
+
+/// A program of an agent's that asks and never reads is soon not heard any
+/// more, and holds up nobody else.
+#[tokio::test]
+async fn an_agent_that_reads_nothing_holds_up_nobody() {
+    let env = Env::start().await;
+    let (app, _rx) = env.app().await;
+    let thread = env.thread(&app, "here").await;
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    let (sibling, _rx) = env.agent(&key).await;
+    let other = env.thread(&app, "there").await;
+    let others = env.agents.key(&env.paths, &other.id).await;
+    let (other, _rx) = env.agent(&others).await;
+
+    let stream = loft_client::local::connect(&env.paths.socket_file())
+        .await
+        .unwrap();
+    let mut deaf = Framed::new(stream, LengthDelimitedCodec::new());
+    let say = |message: Value| Bytes::from(message.to_string());
+    let hello = json!({
+        "type": "hello", "protocol_version": PROTOCOL_VERSION,
+        "client_kind": "test", "client_build": "deaf"
+    });
+    let key = json!({ "type": "key", "key": key.expose() });
+    deaf.send(say(key)).await.unwrap();
+    deaf.send(say(hello)).await.unwrap();
+    let mut asked = 0;
+    loop {
+        let ping = say(json!({ "type": "request", "id": asked, "body": { "op": "ping" } }));
+        // Only one that isn't heard any more takes this long.
+        match tokio::time::timeout(Duration::from_secs(2), deaf.send(ping)).await {
+            Ok(Ok(())) => {}
+            // On a busy computer it may be hung up on before that.
+            Ok(Err(_)) | Err(_) => break,
+        }
+        asked += 1;
+        assert!(asked < 1_000_000, "it is still heard");
+    }
+    for client in [&app, &other] {
+        assert_eq!(ask(client, Request::Ping).await.unwrap(), Response::Pong);
+    }
+    // Its agent's other programs are told, and not only once it is cut off.
+    let told = tokio::time::timeout(Duration::from_secs(20), sibling.request(Request::Ping));
+    match told.await.expect("not told") {
+        Ok(answer) => assert_eq!(answer, Response::Pong),
+        Err(full) => assert_eq!(full.code, ErrorCode::Conflict),
+    }
+    drop(deaf);
+    env.daemon.shutdown().await;
+}
+
+/// All of an agent's programs together hold so many connections open.
+#[tokio::test]
+async fn an_agent_holds_so_many_connections() {
+    let env = Env::start().await;
+    let (app, _rx) = env.app().await;
+    let thread = env.thread(&app, "here").await;
+    let key = env.agents.key(&env.paths, &thread.id).await;
+    let connect = || Client::connect_as_agent(&env.paths, &key, ClientKind::Test, "agent");
+    // The session's own tools may hold some already.
+    let mut held = Vec::new();
+    let refused = loop {
+        match connect().await {
+            Ok(one) => held.push(one),
+            Err(refused) => break refused,
+        }
+        assert!(held.len() <= 64, "no end to it");
+    };
+    assert!(held.len() > 32, "{}", held.len());
+    assert!(refused.to_string().contains("too many"), "{refused:#}");
+    // The person's own aren't counted with them.
+    let (_second, _rx) = env.app().await;
+    // One that ends makes a place.
+    held.pop();
+    let again = async {
+        while connect().await.is_err() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(HUNG, again).await.expect("a place");
     env.daemon.shutdown().await;
 }
 

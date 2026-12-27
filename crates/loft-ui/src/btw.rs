@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Ephemeral `/btw` side-chat panel tab: styled to match the main conversation
 //! (right-aligned user bubbles, clean unboxed assistant prose, and a floating
 //! rounded composer card) while running one-off `Request::AskOnce` questions
@@ -9,7 +10,7 @@ use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, FontWeight,
@@ -339,12 +340,7 @@ impl Render for BtwView {
                             .gap_2()
                             .child(
                                 div().text_sm().text_color(p.foreground).child(
-                                    TextView::new(view)
-                                        .selectable(true)
-                                        .scrollable(false)
-                                        .on_link_click(|url, _, _, cx| {
-                                            crate::file_links::open_outside(url, cx)
-                                        }),
+                                    crate::text::view(view).selectable(true).scrollable(false),
                                 ),
                             )
                             .child(

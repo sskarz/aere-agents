@@ -78,6 +78,9 @@ mod unix {
         };
         cred.uid() == meta.uid()
     }
+
+    /// Let go of a client that takes nothing. Dropping `stream` does it.
+    pub fn hang_up(_stream: &ServerStream) {}
 }
 
 #[cfg(windows)]
@@ -163,6 +166,14 @@ mod windows {
     /// only them, administrators and the system write to it).
     pub fn peer_allowed(stream: &ServerStream, _home_dir: &Path) -> bool {
         same_user(pipe_process(stream, true))
+    }
+
+    /// Let go of a client that takes nothing. A pipe that is only dropped
+    /// stays open until the client took what was being written to it.
+    pub fn hang_up(stream: &ServerStream) {
+        if let Err(err) = stream.disconnect() {
+            tracing::debug!(%err, "couldn't disconnect a client");
+        }
     }
 
     /// The process at the other end of a pipe: its client (`client`) or

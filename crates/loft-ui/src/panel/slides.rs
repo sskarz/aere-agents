@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A slide drawn as it is laid out: every shape of its [`Scene`] at its place,
 //! scaled to the width there is.
 //!
@@ -25,7 +26,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub type Images = Arc<HashMap<String, Arc<Image>>>;
+pub type Images = Arc<HashMap<String, crate::pictures::SafeImage>>;
 
 /// A font's own line height as a multiple of its size, near enough for the
 /// faces slides use.
@@ -390,7 +391,7 @@ fn draw(scene: &Scene, (sw, sh): (f32, f32), scale: f32, images: &Images, fonts:
         },
         Fill::Image(name) => match images.get(name) {
             Some(image) => root.child(
-                img(ImageSource::Image(image.clone()))
+                img(ImageSource::from(image.clone()))
                     .absolute()
                     .top_0()
                     .left_0()
@@ -888,7 +889,7 @@ fn shape_el(shape: &Shape, scale: f32, images: &Images, fonts: &Fonts) -> AnyEle
                     }
                     Fill::Image(name) => match images.get(name) {
                         Some(image) => el.child(
-                            img(ImageSource::Image(image.clone()))
+                            img(ImageSource::from(image.clone()))
                                 .absolute()
                                 .top_0()
                                 .left_0()
@@ -942,12 +943,17 @@ fn shape_el(shape: &Shape, scale: f32, images: &Images, fonts: &Fonts) -> AnyEle
     el.into_any_element()
 }
 
-fn picture_el(picture: &Picture, image: Arc<Image>, (w, h): (f32, f32), radius: f32) -> Div {
+fn picture_el(
+    picture: &Picture,
+    image: crate::pictures::SafeImage,
+    (w, h): (f32, f32),
+    radius: f32,
+) -> Div {
     let [l, t, r, b] = picture.crop;
     let cropped = l > 0. || t > 0. || r > 0. || b > 0.;
     if !cropped {
         return div().size_full().child(
-            img(ImageSource::Image(image))
+            img(ImageSource::from(image))
                 .size_full()
                 .rounded(px(radius))
                 .object_fit(ObjectFit::Fill),
@@ -956,7 +962,7 @@ fn picture_el(picture: &Picture, image: Arc<Image>, (w, h): (f32, f32), radius: 
     // Show the kept part: the whole image is that much larger than the frame.
     let (iw, ih) = (w / (1. - l - r).max(0.05), h / (1. - t - b).max(0.05));
     div().size_full().overflow_hidden().child(
-        img(ImageSource::Image(image))
+        img(ImageSource::from(image))
             .absolute()
             .left(px(-l * iw))
             .top(px(-t * ih))

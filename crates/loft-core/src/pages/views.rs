@@ -294,7 +294,16 @@ impl Browser {
         }
         let context = self
             .cdp
-            .send("Target.createBrowserContext", json!({}), None)
+            .send(
+                "Target.createBrowserContext",
+                // What the browser sends by itself has no way out either
+                // (`loft_view::NO_PROXY`).
+                json!({
+                    "proxyServer": loft_view::NO_PROXY,
+                    "proxyBypassList": loft_view::proxy_bypass(),
+                }),
+                None,
+            )
             .await?["browserContextId"]
             .as_str()
             .ok_or("the browser made no context for views")?
@@ -1766,6 +1775,165 @@ pub(super) mod tests {
                 .all(|line| line.starts_with("GET / ") || line.starts_with("GET /favicon.ico ")),
             "only the tab's page was asked for: {asked:?}"
         );
+        pages.shutdown().await;
+    }
+
+    /// What a browser fetches ahead of time for a page, or connects to for
+    /// it, goes out by itself: none of a view's reaches the network, this
+    /// computer included. Each way has a port of its own here, so one that
+    /// got out is a connection that came in. The same page in a tab, where
+    /// a site may do this, shows that the ways are real, but for those the
+    /// whole browser is told to leave out (`network_prediction_options`).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "starts a real browser"]
+    async fn live_a_view_reaches_nothing_ahead_of_time() {
+        const WAYS: [&str; 9] = [
+            "prefetch_rule",
+            "prerender_rule",
+            "prefetch_link",
+            "preload_link",
+            "preconnect_link",
+            "framed_preconnect_link",
+            "framed_preload_link",
+            "websocket",
+            "framed_websocket",
+        ];
+        const LEFT_OUT: [&str; 4] = [
+            "prefetch_rule",
+            "prerender_rule",
+            "preconnect_link",
+            "framed_preconnect_link",
+        ];
+        type Reached = Arc<Mutex<std::collections::BTreeSet<&'static str>>>;
+        /// A port per way, and the ways whose port was connected to.
+        async fn ports() -> (std::collections::HashMap<&'static str, String>, Reached) {
+            let reached = Reached::default();
+            let mut at = std::collections::HashMap::new();
+            for way in WAYS {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                at.insert(way, listener.local_addr().unwrap().to_string());
+                let reached = reached.clone();
+                tokio::spawn(async move {
+                    while listener.accept().await.is_ok() {
+                        lock(&reached).insert(way);
+                    }
+                });
+            }
+            (at, reached)
+        }
+        let page = |at: &std::collections::HashMap<&'static str, String>| {
+            let rule = |kind: &str, way: &str| {
+                format!(
+                    "<script type=\"speculationrules\">{{\"{kind}\":[{{\"source\":\"list\",\
+                     \"urls\":[\"http://{}/\"],\"eagerness\":\"immediate\"}}]}}</script>",
+                    at[way]
+                )
+            };
+            let link = |rel: &str, way: &str| {
+                format!(
+                    "<link rel=\"{rel}\" as=\"image\" href=\"http://{}/\">",
+                    at[way]
+                )
+            };
+            let socket = |way: &str| {
+                format!(
+                    "<script>try {{ new WebSocket('ws://{}/') }} catch (_) {{}}</script>",
+                    at[way]
+                )
+            };
+            let framed = [
+                link("preconnect", "framed_preconnect_link"),
+                link("preload", "framed_preload_link"),
+                socket("framed_websocket"),
+            ]
+            .concat();
+            [
+                rule("prefetch", "prefetch_rule"),
+                rule("prerender", "prerender_rule"),
+                link("prefetch", "prefetch_link"),
+                link("preload", "preload_link"),
+                link("preconnect", "preconnect_link"),
+                socket("websocket"),
+                format!(
+                    "<iframe sandbox=\"allow-scripts\" srcdoc=\"{}\"></iframe>",
+                    framed.replace('&', "&amp;").replace('"', "&quot;")
+                ),
+            ]
+            .concat()
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let (bus, _heard) = tokio::sync::broadcast::channel(4096);
+        let pages = Pages::default();
+        let thread = ThreadId::new();
+        let (at, from_view) = ports().await;
+        let request = ViewRequest {
+            thread: thread.clone(),
+            item: ItemId::new(),
+            html: page(&at),
+            done: true,
+            width: 600,
+            scale: 1.0,
+            theme: Some(Theme::default()),
+            state: Value::Null,
+            keep: Arc::new(|_, _, _| {}),
+        };
+        let view = pages
+            .open_view(request, None, &profile, bus.clone())
+            .await
+            .unwrap();
+        pages.watching(&view.id, true).await;
+
+        // The same page as a site's, in a tab of the same browser.
+        let (at, from_tab) = ports().await;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/", site.local_addr().unwrap());
+        let html = page(&at);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            while let Ok((mut socket, _)) = site.accept().await {
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{html}",
+                    html.len()
+                );
+                tokio::spawn(async move {
+                    let _ = socket.read(&mut [0u8; 2048]).await;
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let tab = pages
+            .open(
+                thread,
+                super::super::Which::Current,
+                Some(address),
+                600,
+                400,
+                1.0,
+                None,
+                &profile,
+                bus.clone(),
+            )
+            .await
+            .unwrap();
+        pages.watching(&tab.id, true).await;
+        // Opened after the view: once its own have all come, the view's
+        // have had longer.
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while lock(&from_tab).len() < WAYS.len() - LEFT_OUT.len() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (view, tab) = (lock(&from_view).clone(), lock(&from_tab).clone());
+        eprintln!("view: {view:?}\ntab: {tab:?}");
+        assert!(view.is_empty(), "{view:?}");
+        for way in WAYS {
+            assert_eq!(tab.contains(way), !LEFT_OUT.contains(&way), "{way}");
+        }
         pages.shutdown().await;
     }
 }

@@ -1,8 +1,8 @@
+// Changed for Aere Agents.
 //! The next message, guessed: after each completed turn the empty composer
 //! offers what the user will likely send next (`threads.suggest_next`).
 //! The thread's agent is asked once with the last exchange, the way thread
-//! titles are written: Claude on Haiku, others on the thread's model at low
-//! effort.
+//! titles are written, on the thread's model.
 //!
 //! Claude Code's own `--prompt-suggestions` isn't used: it backs off
 //! account-wide while its guesses go unused (`promptSuggestionUnusedStreak`
@@ -18,7 +18,7 @@ const MAX_REPLY_CHARS: usize = 4_000;
 /// A longer answer is not a message someone would type next.
 const MAX_CHARS: usize = 300;
 
-/// The model's role (Claude's system prompt). Without it Haiku answered as
+/// The model's role (Claude's system prompt). Without it a model answered as
 /// the agent it is: "Did it open okay? Can you play the full 60 seconds?"
 /// offered as the user's next message.
 pub(crate) const SYSTEM: &str = "You predict the next message a person will send to their coding agent, for the autocomplete of a chat app. You never talk to the person and never write as the agent.";
@@ -36,15 +36,6 @@ pub(crate) fn can_ask(harness: &HarnessId) -> bool {
         harness.as_str(),
         HarnessId::CLAUDE | HarnessId::CODEX | HarnessId::OPENCODE
     )
-}
-
-/// The model to ask with: a small one for Claude, the thread's own for
-/// the others (Codex's catalog changes too often to name a small one).
-pub(crate) fn model(harness: &HarnessId, thread_model: Option<&str>) -> Option<String> {
-    match harness.as_str() {
-        HarnessId::CLAUDE => Some("haiku".to_owned()),
-        _ => thread_model.map(str::to_owned),
-    }
 }
 
 /// The question for a turn that began with `prompt` and ended with `reply`.
@@ -140,11 +131,5 @@ mod tests {
         let codex = HarnessId(HarnessId::CODEX.into());
         assert!(can_ask(&codex));
         assert!(!can_ask(&HarnessId(HarnessId::FAKE.into())));
-        assert_eq!(
-            model(&HarnessId::claude(), Some("opus")).as_deref(),
-            Some("haiku")
-        );
-        assert_eq!(model(&codex, Some("gpt-x")).as_deref(), Some("gpt-x"));
-        assert_eq!(model(&codex, None), None);
     }
 }

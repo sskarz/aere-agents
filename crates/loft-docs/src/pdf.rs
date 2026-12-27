@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! PDF: the size of every page, any page as a picture, and what a page
 //! says and links to.
 //!
@@ -14,6 +15,7 @@ use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
+use serde::{Deserialize, Serialize};
 
 /// Files with more pages than this are cut off.
 const MAX_PAGES: usize = 20_000;
@@ -41,10 +43,11 @@ impl fmt::Debug for PdfDoc {
 
 /// A drawn page: `width` × `height` pixels, four bytes each (red, green, blue,
 /// alpha), on white, so every pixel is opaque.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageImage {
     pub width: u32,
     pub height: u32,
+    #[serde(with = "serde_bytes")]
     pub rgba: Vec<u8>,
 }
 
@@ -126,6 +129,16 @@ fn images_fit(resources: &hayro::hayro_syntax::page::Resources<'_>) -> anyhow::R
     walk(&resources.x_objects, 0, &mut 0)
 }
 
+/// A page's width or height in points: a number, and not past the largest page
+/// there can be (200 inches, or as many as the file says one point is).
+fn page_side(points: f32) -> f32 {
+    if points.is_finite() {
+        points.clamp(1., 100_000.)
+    } else {
+        1.
+    }
+}
+
 pub fn parse(bytes: Vec<u8>) -> anyhow::Result<PdfDoc> {
     let data = Arc::new(bytes);
     let pdf = open(&data)?;
@@ -135,7 +148,7 @@ pub fn parse(bytes: Vec<u8>) -> anyhow::Result<PdfDoc> {
         .take(MAX_PAGES)
         .map(|p| {
             let (w, h) = p.render_dimensions();
-            (w.max(1.), h.max(1.))
+            (page_side(w), page_side(h))
         })
         .collect();
     if pages.is_empty() {
@@ -150,7 +163,7 @@ pub fn parse(bytes: Vec<u8>) -> anyhow::Result<PdfDoc> {
 
 /// A piece of a page's text that reads in one go: a line, or the part of one
 /// between wide gaps. Where it is, in points from the page's top left.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextSpan {
     pub text: String,
     pub x: f32,
@@ -163,7 +176,7 @@ pub struct TextSpan {
 }
 
 /// A place on a page that goes somewhere when clicked.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Link {
     pub x: f32,
     pub y: f32,
@@ -173,7 +186,7 @@ pub struct Link {
 }
 
 /// Where a link goes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum LinkTo {
     /// A web address.
     Url(String),
@@ -182,7 +195,7 @@ pub enum LinkTo {
 }
 
 /// What a page says and links to, apart from how it looks.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PageText {
     /// In the order the page draws them, which is usually reading order.
     pub spans: Vec<TextSpan>,
@@ -364,7 +377,7 @@ fn spans(glyphs: Vec<Placed>) -> Vec<TextSpan> {
 
 /// A numbered mark on a page: where (fractions of the page's width and
 /// height, from its top left) and the number shown in it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pin {
     pub x: f32,
     pub y: f32,
@@ -628,6 +641,25 @@ fn draw_pin(buf: &mut [u8], (w, h): (usize, usize), (cx, cy): (f32, f32), r: f32
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_has_a_size_that_can_be_drawn() {
+        for (says, side) in [
+            (595., 595.),
+            (0., 1.),
+            (-5., 1.),
+            (1e30, 100_000.),
+            (f32::NAN, 1.),
+            (f32::INFINITY, 1.),
+        ] {
+            assert_eq!(page_side(says), side, "{says}");
         }
     }
 }

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Added for Aere Agents.
 //! What the real agents do with what Aere tells them, against a stand-in for
 //! the model: no account, no sign-in, nothing leaves the computer. Not a part
@@ -324,7 +325,10 @@ impl Computer {
             extra_args: vec![],
             mcp_servers: vec![],
             allowed_tools: vec![],
+            standing_note: None,
+            left_mode: false,
             private_dir: Some(self.path("aere/private")),
+            project_files: loft_harness::ProjectFiles::BringNothing,
         }
     }
 
@@ -364,6 +368,7 @@ impl Session {
             text: "go".into(),
             images: vec![],
             handoff: None,
+            name_for: None,
         };
         self.handle
             .commands

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Document previews (loft-docs): Word as rendered Markdown with its images,
 //! spreadsheets as a virtualized grid with sheet tabs, slide decks as the
 //! slides themselves (drawn by [`super::slides`]) with speaker notes, PDFs as
@@ -11,23 +12,25 @@
 //! next message.
 
 use crate::panel::slides::{self, Marks, PIN, Pointer, Spot};
+use crate::pictures::SafeImage;
 use crate::spinner::Spinner;
 use crate::theme::Palette;
+use aere_reader::{Opened, Pdf};
+use anyhow::Context as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::text::{TextView, TextViewState};
+use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, CursorStyle, DispatchPhase, ElementId, Entity,
-    EventEmitter, FontWeight, Image, ImageFormat, ImageSource, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, RenderImage, ScrollHandle,
-    SharedString, SharedUri, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    UniformListScrollHandle, WeakEntity, Window, canvas, div, img, point,
-    prelude::FluentBuilder as _, px, relative, size, uniform_list,
+    EventEmitter, FontWeight, ImageFormat, ImageSource, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ListHorizontalSizingBehavior, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, SharedUri,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
+    WeakEntity, Window, canvas, div, img, point, prelude::FluentBuilder as _, px, relative, size,
+    uniform_list,
 };
-use loft_docs::pdf::PdfDoc;
-use loft_docs::{Cell, Document, EmbeddedImage, Sheet};
+use loft_docs::{Cell, EmbeddedImage, Sheet};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -121,7 +124,7 @@ enum State {
     Loading,
     Word {
         md: Entity<TextViewState>,
-        images: Arc<HashMap<String, Arc<Image>>>,
+        images: Arc<HashMap<String, SafeImage>>,
     },
     Sheets {
         sheets: Vec<Sheet>,
@@ -131,10 +134,10 @@ enum State {
         slides: Vec<SlideView>,
         /// Slide width and height in points.
         size: (f32, f32),
-        images: Arc<HashMap<String, Arc<Image>>>,
+        images: Arc<HashMap<String, SafeImage>>,
     },
     Pdf {
-        doc: Arc<PdfDoc>,
+        doc: Arc<Pdf>,
         pages: Vec<PageSlot>,
     },
     Error(String),
@@ -158,6 +161,8 @@ struct PageSlot {
     image: Option<(Arc<RenderImage>, u32)>,
     /// The width a picture is being drawn for right now.
     drawing: Option<u32>,
+    /// Why it can't be drawn.
+    failed: Option<SharedString>,
     /// When the page was last on screen, counted in looks.
     seen: u64,
     bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
@@ -218,6 +223,16 @@ fn find_on_page(spans: &[loft_docs::pdf::TextSpan], query: &str, page: usize) ->
         })
         .filter(|f| !f.parts.is_empty())
         .collect()
+}
+
+/// Puts what was `found` on a page to the other matches, in the pages' order.
+/// The match in turn stays the same one.
+fn add_matches(matches: &mut Vec<Found>, current: &mut usize, found: Vec<Found>, page: usize) {
+    let at = matches.partition_point(|m| m.page < page);
+    if at < matches.len() && at <= *current {
+        *current += found.len();
+    }
+    matches.splice(at..at, found);
 }
 
 /// Where `query` occurs in `text`, whatever the case of either.
@@ -330,7 +345,7 @@ impl DocPreview {
         // Parse off the main thread; big workbooks take a moment.
         let task = cx
             .background_executor()
-            .spawn(async move { loft_docs::load_bytes(kind, &ext, &bytes) });
+            .spawn(async move { aere_reader::open(kind, &ext, bytes).await });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -450,15 +465,14 @@ impl DocPreview {
         by_page.sort_by_key(|(page, _)| *page);
         let doc = doc.clone();
         Some(cx.background_executor().spawn(async move {
-            by_page
-                .into_iter()
-                .filter_map(|(page, pins)| {
-                    let png = doc
-                        .render_marked_png(page, NOTE_PICTURE_WIDTH, &pins)
-                        .ok()?;
-                    Some((page + 1, png))
-                })
-                .collect()
+            let mut pictures = Vec::new();
+            for (page, pins) in by_page {
+                let png = doc.render_marked_png(page, NOTE_PICTURE_WIDTH, &pins);
+                if let Ok(png) = png.await {
+                    pictures.push((page + 1, png));
+                }
+            }
+            pictures
         }))
     }
 
@@ -1070,19 +1084,30 @@ impl DocPreview {
             find.reading = true;
         }
         let doc = doc.clone();
-        let read = cx.background_executor().spawn(async move {
-            missing
-                .into_iter()
-                .map(|i| (i, doc.page_text(i).unwrap_or_default()))
-                .collect::<Vec<_>>()
-        });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
-            let texts = read.await;
+            // Some at a time: a view that is closed needs no more of them.
+            for some in missing.chunks(8) {
+                let (doc, some) = (doc.clone(), some.to_vec());
+                let read = cx.background_executor().spawn(async move {
+                    let mut texts = Vec::new();
+                    for page in some {
+                        texts.push((page, doc.page_text(page).await.unwrap_or_default()));
+                    }
+                    texts
+                });
+                let texts = read.await;
+                if this
+                    .update(cx, |this, cx| this.take_text(texts, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 if let Some(find) = &mut this.find {
                     find.reading = false;
                 }
-                this.take_text(texts, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -1095,13 +1120,19 @@ impl DocPreview {
             return;
         };
         for (ix, text) in texts {
-            if let Some(slot) = pages.get_mut(ix) {
-                slot.reading = false;
-                slot.text = Some(Arc::new(text));
+            let Some(slot) = pages.get_mut(ix) else {
+                continue;
+            };
+            slot.reading = false;
+            // Only this page: a long document's come a few at a time.
+            if let Some(find) = &mut self.find
+                && !find.query.trim().is_empty()
+                && slot.text.is_none()
+            {
+                let found = find_on_page(&text.spans, &find.query, ix);
+                add_matches(&mut find.matches, &mut find.current, found, ix);
             }
-        }
-        if let Some(query) = self.find.as_ref().map(|f| f.query.clone()) {
-            self.look_for(query, cx);
+            slot.text = Some(Arc::new(text));
         }
         cx.notify();
     }
@@ -1283,7 +1314,7 @@ impl DocPreview {
             let doc = doc.clone();
             let read = cx
                 .background_executor()
-                .spawn(async move { doc.page_text(ix).unwrap_or_default() });
+                .spawn(async move { doc.page_text(ix).await.unwrap_or_default() });
             cx.spawn(async move |this: WeakEntity<Self>, cx| {
                 let text = read.await;
                 let _ = this.update(cx, |this, cx| {
@@ -1292,7 +1323,8 @@ impl DocPreview {
             })
             .detach();
         }
-        if slot.drawing.is_some() || width == 0 {
+        // A page that couldn't be drawn isn't tried again.
+        if slot.drawing.is_some() || slot.failed.is_some() || width == 0 {
             return;
         }
         // A picture drawn for nearly this width is stretched the little that
@@ -1306,13 +1338,10 @@ impl DocPreview {
         slot.drawing = Some(width);
         let doc = doc.clone();
         let drawn = cx.background_executor().spawn(async move {
-            let page = doc.render(ix, width as f32 / page_w).ok()?;
-            let mut pixels = image::RgbaImage::from_raw(page.width, page.height, page.rgba)?;
-            // GPUI paints BGRA.
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
-            Some(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+            let page = doc.render(ix, width as f32 / page_w).await?;
+            let pixels = image::RgbaImage::from_raw(page.width, page.height, page.rgba)
+                .context("this page can't be shown")?;
+            anyhow::Ok(crate::pictures::rendered(vec![image::Frame::new(pixels)]))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let image = drawn.await;
@@ -1322,10 +1351,13 @@ impl DocPreview {
                 };
                 if let Some(slot) = pages.get_mut(ix) {
                     slot.drawing = None;
-                    if let Some(image) = image
-                        && let Some((old, _)) = slot.image.replace((image, width))
-                    {
-                        cx.drop_image(old, None);
+                    match image {
+                        Ok(image) => {
+                            if let Some((old, _)) = slot.image.replace((image, width)) {
+                                cx.drop_image(old, None);
+                            }
+                        }
+                        Err(err) => slot.failed = Some(format!("{err:#}").into()),
                     }
                 }
                 // Keep the pages looked at most recently; let the rest go.
@@ -1349,17 +1381,17 @@ impl DocPreview {
         .detach();
     }
 
-    fn build(&mut self, doc: Document, cx: &mut Context<Self>) -> State {
+    fn build(&mut self, doc: Opened, cx: &mut Context<Self>) -> State {
         match doc {
-            Document::Word(w) => State::Word {
+            Opened::Word(w) => State::Word {
                 md: cx.new(|cx| TextViewState::markdown(&w.markdown, cx).selectable(true)),
                 images: Arc::new(image_map(&w.images)),
             },
-            Document::Spreadsheet(book) => State::Sheets {
+            Opened::Spreadsheet(book) => State::Sheets {
                 sheets: book.sheets.into_iter().filter(|s| !s.hidden).collect(),
                 active: 0,
             },
-            Document::Slides(deck) => {
+            Opened::Slides(deck) => {
                 let images = Arc::new(image_map(&deck.images));
                 let slides = deck
                     .slides
@@ -1384,7 +1416,7 @@ impl DocPreview {
                     images,
                 }
             }
-            Document::Pdf(doc) => State::Pdf {
+            Opened::Pdf(doc) => State::Pdf {
                 pages: doc.pages.iter().map(|_| PageSlot::default()).collect(),
                 doc: Arc::new(doc),
             },
@@ -1663,9 +1695,9 @@ impl DocPreview {
         let info = format!(
             "{total_rows} rows × {total_cols} columns{}",
             if truncated {
-                " (showing the first 10,000 × 200)"
+                format!(" (showing the first {rows} × {cols})")
             } else {
-                ""
+                String::new()
             }
         );
         let header = grid_row(None, (0..cols).map(column_name).collect(), p, true, None);
@@ -1728,37 +1760,32 @@ impl DocPreview {
     }
 }
 
-fn image_map(images: &[EmbeddedImage]) -> HashMap<String, Arc<Image>> {
-    images
-        .iter()
-        .filter_map(|img| {
-            let format = match img.mime.as_str() {
-                "image/png" => ImageFormat::Png,
-                "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
-                "image/gif" => ImageFormat::Gif,
-                "image/webp" => ImageFormat::Webp,
-                "image/svg+xml" => ImageFormat::Svg,
-                "image/bmp" => ImageFormat::Bmp,
-                "image/tiff" => ImageFormat::Tiff,
-                _ => return None,
-            };
-            Some((
-                img.name.clone(),
-                Arc::new(Image::from_bytes(format, img.bytes.clone())),
-            ))
-        })
-        .collect()
+fn image_map(images: &[EmbeddedImage]) -> HashMap<String, SafeImage> {
+    crate::pictures::of_document(images.iter().filter_map(|img| {
+        let format = match img.mime.as_str() {
+            "image/png" => ImageFormat::Png,
+            "image/jpeg" | "image/jpg" => ImageFormat::Jpeg,
+            "image/gif" => ImageFormat::Gif,
+            "image/webp" => ImageFormat::Webp,
+            "image/svg+xml" => ImageFormat::Svg,
+            "image/bmp" => ImageFormat::Bmp,
+            "image/tiff" => ImageFormat::Tiff,
+            _ => return None,
+        };
+        Some((img.name.as_str(), format, img.bytes.as_slice()))
+    }))
 }
 
 /// Resolve `![x](name)` references to the document's embedded images.
 fn resolver(
-    images: Arc<HashMap<String, Arc<Image>>>,
+    images: Arc<HashMap<String, SafeImage>>,
 ) -> impl Fn(&SharedUri) -> ImageSource + Send + Sync + 'static {
     move |uri: &SharedUri| {
         let key = uri.as_ref().trim_start_matches("./");
         match images.get(key) {
-            Some(img) => ImageSource::Image(img.clone()),
-            None => ImageSource::from(uri.clone()),
+            Some(img) => img.clone().into(),
+            // Nothing a document only names is fetched.
+            None => crate::host::blank_image(),
         }
     }
 }
@@ -1778,6 +1805,8 @@ fn column_name(mut ix: usize) -> String {
 fn cell_text(c: &Cell) -> String {
     match c {
         Cell::Empty => String::new(),
+        // More than a cell shows.
+        Cell::Text(text) => text.chars().take(500).collect(),
         other => other.to_string(),
     }
 }
@@ -2062,7 +2091,7 @@ impl Render for DocPreview {
                             .border_color(p.border)
                             .bg(p.elevated)
                             .shadow_sm()
-                            .child(TextView::new(md).image_source(resolver(images.clone()))),
+                            .child(crate::text::view(md).image_source(resolver(images.clone()))),
                     ),
                 )
                 .into_any_element(),
@@ -2153,7 +2182,9 @@ impl Render for DocPreview {
                                 d.child(div().text_xl().font_weight(FontWeight::BOLD).child(t))
                             })
                             .when_some(md.as_ref(), |d, md| {
-                                d.child(TextView::new(md).image_source(resolver(images.clone())))
+                                d.child(
+                                    crate::text::view(md).image_source(resolver(images.clone())),
+                                )
                             }),
                     };
                     list = list.child(
@@ -2250,6 +2281,22 @@ impl Render for DocPreview {
                         .when_some(slot.image.as_ref(), |d, (image, _)| {
                             d.child(img(image.clone()).absolute().top_0().left_0().size_full())
                         })
+                        .when_some(
+                            slot.failed.clone().filter(|_| slot.image.is_none()),
+                            |d, why| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .size_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .text_color(gpui_kit::black().opacity(0.5))
+                                        .child(why),
+                                )
+                            },
+                        )
                         .child(sensor);
                     // What a note is about, outlined, with its pin on the top
                     // right corner; a point has only the pin, its tip on it.
@@ -2406,7 +2453,9 @@ impl Render for DocPreview {
                                             .build(window, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| match &to {
-                                        LinkTo::Url(url) => cx.open_url(url),
+                                        LinkTo::Url(url) => {
+                                            crate::file_links::open_outside(url, cx)
+                                        }
                                         LinkTo::Page(n) => {
                                             this.show_page(*n);
                                             cx.notify();
@@ -2520,7 +2569,25 @@ impl Render for DocPreview {
 
 #[cfg(test)]
 mod tests {
-    use super::column_name;
+    use super::{Found, add_matches, column_name};
+
+    #[test]
+    fn a_page_read_late_keeps_the_match_in_turn() {
+        let found = |page, span| Found {
+            page,
+            parts: vec![(span, 0..1)],
+        };
+        let (mut matches, mut current) = (Vec::new(), 0);
+        for (page, spans) in [(3, 2), (5, 1), (4, 0), (1, 2), (7, 1)] {
+            let new = (0..spans).map(|span| found(page, span)).collect();
+            add_matches(&mut matches, &mut current, new, page);
+            if !matches.is_empty() {
+                assert_eq!(matches[current], found(3, 0));
+            }
+        }
+        let pages: Vec<usize> = matches.iter().map(|m| m.page).collect();
+        assert_eq!(pages, [1, 1, 3, 3, 5, 7]);
+    }
 
     #[test]
     fn text_is_found_whatever_its_case() {

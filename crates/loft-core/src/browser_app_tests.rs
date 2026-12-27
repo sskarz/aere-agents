@@ -14,6 +14,7 @@ use loft_protocol::{
     RuntimeRequest,
 };
 use std::io::{Cursor, Read, Write as _};
+use std::path::Path;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -411,6 +412,7 @@ async fn an_agents_first_page_asks_once_and_a_yes_sets_it_up() {
     let person = async {
         let card = lab.card().await;
         assert_eq!(card.title, "Agentloft: set up a browser");
+        assert_eq!(card.detail["ask"], "Set up a browser?");
         assert_eq!(card.options, [DecisionKind::AllowOnce, DecisionKind::Deny]);
         assert!(lab.is_quiet(), "before the yes");
         assert_eq!(lab.google.asked(), 0);
@@ -596,6 +598,7 @@ async fn nobody_elsewhere_sets_one_up() {
         allow_terminal: true,
         allow_browser: true,
     };
+    let received = Path::new("");
     for action in [
         BrowserAppAction::Status,
         BrowserAppAction::SetUp,
@@ -603,25 +606,28 @@ async fn nobody_elsewhere_sets_one_up() {
         BrowserAppAction::Remove,
     ] {
         let asked = Request::BrowserApp { action };
-        let err = lab.core.handle_remote(asked, &everything).await;
+        let err = lab.core.handle_remote(asked.clone(), &everything).await;
+        assert_eq!(err.unwrap_err().code, ErrorCode::Forbidden);
+        let err = lab.core.handle_device(asked, received).await;
         assert_eq!(err.unwrap_err().code, ErrorCode::Forbidden);
     }
     let person = async {
         let card = lab.card().await;
-        let answer = |decision| {
-            let answer = Request::RespondRequest {
-                thread_id: lab.thread.clone(),
-                request_id: card.id.clone(),
-                decision,
-                reply: None,
-            };
-            lab.core.handle_remote(answer, &everything)
+        let answer = |decision| Request::RespondRequest {
+            thread_id: lab.thread.clone(),
+            request_id: card.id.clone(),
+            decision,
+            reply: None,
         };
         for yes in [DecisionKind::AllowOnce, DecisionKind::AllowSession] {
-            assert_eq!(answer(yes).await.unwrap_err().code, ErrorCode::Forbidden);
+            let err = lab.core.handle_remote(answer(yes), &everything).await;
+            assert_eq!(err.unwrap_err().code, ErrorCode::Forbidden);
+            let err = lab.core.handle_device(answer(yes), received).await;
+            assert_eq!(err.unwrap_err().code, ErrorCode::Forbidden);
         }
         assert_eq!(lab.cards().len(), 1);
-        answer(DecisionKind::Deny).await.unwrap();
+        let no = answer(DecisionKind::Deny);
+        lab.core.handle_device(no, received).await.unwrap();
     };
     let (declined, ()) = tokio::join!(lab.agent_opens_a_page(), person);
     assert_eq!(declined.code, ErrorCode::Forbidden);
