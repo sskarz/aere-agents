@@ -3,6 +3,7 @@
 //! Two machines are always connected both ways: those here are the gate's devices that say where they are.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,6 +19,9 @@ use crate::tailscale::is_tailscale_text;
 
 /// Once nobody looks at the machines any more, the lines to them stay this long.
 const IDLE_TIME: Duration = Duration::from_secs(60);
+
+/// So many addresses are tried where another one answers.
+const MAX_PASSED_OVER: usize = 8;
 
 /// Where a machine was the last time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +95,12 @@ struct New {
     /// `None`: it is over, and `problem` says why.
     one: Option<One>,
     problem: Option<Trouble>,
+    /// Where the line goes that is there now.
+    at: Option<SocketAddr>,
+    /// Where it was tried already, and something else answered or nobody said who it is.
+    passed_over: Vec<SocketAddr>,
+    /// What was wrong there.
+    missed: Option<Trouble>,
 }
 
 enum Which {
@@ -190,9 +200,19 @@ impl Others {
 
     // Lines
 
-    /// `binding`: `None` over SSH.
-    pub fn opened(&mut self, conn: u64, binding: Option<String>, gate: &mut Gate, now: Now) {
-        self.with(conn, gate, now, |link| link.opened(binding));
+    /// `binding` and `at`: `None` over SSH.
+    pub fn opened(
+        &mut self,
+        conn: u64,
+        binding: Option<String>,
+        at: Option<SocketAddr>,
+        gate: &mut Gate,
+        now: Now,
+    ) {
+        if let (Some(Which::New), Some(new)) = (self.which(conn), &mut self.new) {
+            new.at = at;
+        }
+        self.with(conn, gate, now, |link| link.opened(binding, now.steady));
     }
 
     pub fn heard(&mut self, conn: u64, line: &[u8], gate: &mut Gate, now: Now) {
@@ -373,6 +393,8 @@ impl Others {
                         sign: sign_of(id),
                         host: Some(id.to_owned()),
                         is_to_connect: false,
+                        // Whoever answers there proves at once that it is this one.
+                        passed_over: Vec::new(),
                     };
                     self.dial(&mut one, there);
                 }
@@ -428,6 +450,9 @@ impl Others {
             has_said_yes: false,
             one: None,
             problem: None,
+            at: None,
+            passed_over: Vec::new(),
+            missed: None,
         });
         self.begin(gate, now);
     }
@@ -486,11 +511,31 @@ impl Others {
                 sign: new.found.sign.clone(),
                 host: None,
                 is_to_connect: true,
+                passed_over: new.passed_over.clone(),
             };
             let acts = one.link.take_out();
             if acts.is_empty() {
                 new.one = Some(one);
                 return;
+            }
+            if let State::Trouble(
+                why @ (Trouble::OtherMachine
+                | Trouble::Unreachable
+                | Trouble::Refused(Refusal::WrongProof)),
+            ) = one.link.state()
+                && !one.link.is_it()
+                && gate.pairing() == &Pairing::Reaching
+                && new.passed_over.len() < MAX_PASSED_OVER
+                && let Some(at) = new.at.take()
+            {
+                // Anybody on the network can say that it is that machine. The right one may be at another address. A refusal counts, whoever it
+                // is from: asked at each of its addresses, the right one would soon have been asked too often.
+                new.passed_over.push(at);
+                new.missed = Some(why.clone());
+                for act in acts {
+                    self.pass_on(&mut one, act);
+                }
+                return self.begin(gate, now);
             }
             let mut nexts = Vec::new();
             for act in acts {
@@ -527,6 +572,8 @@ impl Others {
                 && self.new.as_ref().is_some_and(|new| new.line == line)
             {
                 gate.lost(line);
+                // Where there was nobody left to try, it is what was wrong before.
+                let why = self.missed().unwrap_or(why);
                 self.end_new(Some(why));
             }
         }
@@ -541,6 +588,9 @@ impl Others {
                 self.end_new(None);
                 if let Some(new) = &mut self.new {
                     new.line = line;
+                    // It is there after all.
+                    (new.at, new.missed) = (None, None);
+                    new.passed_over.clear();
                 }
                 self.begin(gate, now);
             }
@@ -560,13 +610,25 @@ impl Others {
         }
     }
 
+    /// What was wrong where the machine was looked for. `None`: it was found.
+    fn missed(&self) -> Option<Trouble> {
+        let new = self.new.as_ref()?;
+        let is_it = new.one.as_ref().is_some_and(|one| one.link.is_it());
+        new.missed.clone().filter(|_| !is_it)
+    }
+
     /// Without a reason there is nothing to tell: the person did it, or the other machine's question goes on.
     fn leave_new(&mut self, why: Option<Refusal>) {
         let is_told = why.is_some();
         let has_said_yes = self.new.as_ref().is_some_and(|new| new.has_said_yes);
         let one = self.new.as_ref().and_then(|new| new.one.as_ref());
         let is_in = one.is_some_and(|one| one.link.is_on());
+        let is_it = one.is_some_and(|one| one.link.is_it());
+        let missed = self.missed();
         self.end_new(why.map(|why| match why {
+            // Nobody was asked.
+            Refusal::Unanswered if !is_it => missed.unwrap_or(Trouble::Unreachable),
+            Refusal::WrongProof if !is_it => missed.unwrap_or(Trouble::Refused(why)),
             Refusal::Unanswered if is_in && has_said_yes => Trouble::Lost,
             Refusal::Unanswered if is_in => Trouble::NobodyHere,
             why => Trouble::Refused(why),

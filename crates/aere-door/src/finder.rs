@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aere_secure::{clean_kind, clean_name, is_sign};
+use aere_secure::{clean_kind, clean_name, clean_sign};
 use aere_wire::{Nearby, PORTS, Route};
 use loft_protocol::DoorFound;
 use tokio::sync::watch;
@@ -69,10 +69,10 @@ async fn ask(addresses: &[IpAddr]) -> Option<Found> {
 }
 
 fn found(nearby: Nearby, addresses: &[IpAddr], port: u16) -> Option<Found> {
-    is_sign(&nearby.sign).then(|| Found {
+    Some(Found {
+        sign: clean_sign(&nearby.sign)?,
         name: clean_name(&nearby.name),
         kind: clean_kind(nearby.kind),
-        sign: nearby.sign,
         route: Route {
             addresses: addresses.iter().map(IpAddr::to_string).collect(),
             port,
@@ -200,7 +200,8 @@ mod tests {
         };
         let address = "100.64.0.1".parse().expect("an address");
         assert_eq!(found(nearby("no sign"), &[address], 47_370), None);
-        let found = found(nearby("0123456789abcdef"), &[address], 47_371).expect("a machine");
+        let found = found(nearby("0123456789ABCDEF"), &[address], 47_371).expect("a machine");
+        assert_eq!(found.sign, "0123456789abcdef");
         assert_eq!((&*found.name, &*found.kind), ("Mac mini", "macbMini"));
         assert_eq!((found.route.port, found.route.addresses.len()), (47_371, 1));
     }
