@@ -3,7 +3,10 @@
 //! environment used to spawn agent CLIs (PLAN §1.7, §4.1, §4.5).
 
 pub mod icons;
+mod logs;
 pub mod pricing;
+
+pub use logs::LogFile;
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
@@ -1230,6 +1233,18 @@ pub enum SettingValue {
     Unset,
 }
 
+/// A new file that only this user can read, from its first moment.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // Left by a process of the same number that was killed.
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
+}
+
 /// Set one key in `config.toml` (e.g. `["ui", "theme"]`), keeping the rest
 /// of the file — comments and formatting included — as the user wrote it.
 pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result<()> {
@@ -1251,7 +1266,7 @@ pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = file.with_extension(format!("toml.{}-{n}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, edited)
+    let written = write_private(&tmp, edited.as_bytes())
         .and_then(|()| match std::fs::metadata(&file) {
             Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
             Err(_) => Ok(()),
@@ -1593,7 +1608,8 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&home), 0o700);
-        std::fs::write(paths.config_file(), "").unwrap();
+        write_setting(&paths, &["ui", "theme"], SettingValue::Str("dark".into())).unwrap();
+        assert_eq!(mode(&paths.config_file()), 0o600, "a new one");
         std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o600))
             .unwrap();
         write_setting(&paths, &["ui", "theme"], SettingValue::Str("dark".into())).unwrap();

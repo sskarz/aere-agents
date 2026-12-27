@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Pure translation of Claude Code stream-json into canonical harness events.
 //!
 //! No I/O lives here, so recorded CLI transcripts (`fixtures/`) can be replayed
@@ -420,7 +421,8 @@ impl Translator {
         match serde_json::from_str::<Value>(line) {
             Ok(v) => self.on_value(&v),
             Err(err) => {
-                tracing::warn!(%err, line = %truncate(line, 200), "unparseable claude stdout line");
+                // Not the line itself: it can hold anything the agent read.
+                tracing::warn!(%err, len = line.len(), "unparseable claude stdout line");
                 vec![]
             }
         }

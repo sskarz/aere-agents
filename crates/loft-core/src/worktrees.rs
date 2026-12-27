@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Per-thread worktrees (ADR-0008, PLAN §5.2): chosen before the first
 //! message, created when it is sent (branch named after it), squash-merged
 //! back into the base branch, removed on archive or once its work is in the
@@ -167,7 +168,7 @@ impl Core {
             } => (None, Some((path, branch, base))),
             _ => return Ok(()),
         };
-        let env = self.env();
+        let env = self.env_async().await;
         let project = self
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
@@ -371,7 +372,7 @@ impl Core {
                 "wait for the turn to finish before opening a pull request",
             ));
         }
-        let env = self.env();
+        let env = self.env_async().await;
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""))
             .ok_or_else(|| {
                 ErrorBody::new(

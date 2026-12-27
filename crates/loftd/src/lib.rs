@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
@@ -78,16 +79,15 @@ impl Daemon {
         reaper::reap_orphans(&store);
 
         let env_cache = paths.run_dir().join("login-env.json");
-        let (initial_env, env_ready_tx, env_ready_rx) = if opts.capture_login_env {
-            if let Some(cached) = load_env_cache(&env_cache) {
-                (Arc::new(cached), None, None)
-            } else {
-                let (tx, rx) = watch::channel(false);
-                (Arc::new(loft_config::process_env()), Some(tx), Some(rx))
-            }
+        let mut initial_env = loft_config::process_env();
+        let (env_ready_tx, env_ready_rx) = if opts.capture_login_env {
+            initial_env.extend(load_env_cache(&env_cache));
+            let (tx, rx) = watch::channel(false);
+            (Some(tx), Some(rx))
         } else {
-            (Arc::new(loft_config::process_env()), None, None)
+            (None, None)
         };
+        let initial_env = Arc::new(initial_env);
         let config = loft_config::Config::load(&paths).unwrap_or_else(|err| {
             tracing::warn!(%err, "invalid config.toml; using defaults");
             loft_config::Config::default()
@@ -300,14 +300,30 @@ fn device_backends(
     loft_core::devices::system_backends(env)
 }
 
-fn load_env_cache(path: &std::path::Path) -> Option<std::collections::HashMap<String, String>> {
-    let bytes = std::fs::read(path).ok()?;
-    let map: std::collections::HashMap<String, String> = serde_json::from_slice(&bytes).ok()?;
-    (!map.is_empty()).then_some(map)
+/// What is kept of the login environment between runs: where programs are,
+/// so that agents and devices are found before the login shell has answered.
+/// Nothing else: people keep keys in it. An agent starts once it is all here.
+const KEPT_ENV: [&str; 4] = ["PATH", "ANDROID_HOME", "ANDROID_SDK_ROOT", "DEVELOPER_DIR"];
+
+fn load_env_cache(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let kept: std::collections::HashMap<String, String> = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    only_kept(&kept)
+}
+
+fn only_kept(
+    env: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    KEPT_ENV
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), env.get(*key)?.clone())))
+        .collect()
 }
 
 fn save_env_cache(path: &std::path::Path, env: &std::collections::HashMap<String, String>) {
-    let Ok(bytes) = serde_json::to_vec(env) else {
+    let Ok(bytes) = serde_json::to_vec(&only_kept(env)) else {
         return;
     };
     let tmp = path.with_extension("json.tmp");
@@ -325,5 +341,27 @@ fn save_env_cache(path: &std::path::Path, env: &std::collections::HashMap<String
         } else {
             let _ = std::fs::remove_file(&tmp);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_where_programs_are_is_kept_of_the_login_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("login-env.json");
+        let env = [("PATH", "/login/bin"), ("SERVICE_TOKEN", "hunter2")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into();
+        save_env_cache(&file, &env);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("hunter2"));
+        let kept = [("PATH".to_owned(), "/login/bin".to_owned())].into();
+        assert_eq!(load_env_cache(&file), kept);
+
+        // A file from before, with everything in it.
+        std::fs::write(&file, serde_json::to_vec(&env).unwrap()).unwrap();
+        assert_eq!(load_env_cache(&file), kept);
     }
 }
