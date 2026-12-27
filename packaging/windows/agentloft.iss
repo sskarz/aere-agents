@@ -1,5 +1,6 @@
+; Changed for Aere Agents.
 ; Agentloft's Windows installer (Inno Setup 6), built by
-; .github/workflows/release.yml:
+; a release workflow (piece 18 in docs/pieces.md):
 ;   iscc /DAppVersion=<version> /DSourceDir=<staged files> /DOutputDir=<dir> agentloft.iss
 ; A per-user install: no administrator rights, nothing outside the user's
 ; profile. The data home (%USERPROFILE%\.agentloft) is left alone on

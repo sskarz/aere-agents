@@ -59,6 +59,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --features loft-terminal/test-support -- -D warnings
       - name: Test
         run: cargo test --workspace --features loft-terminal/test-support
+      # A test that fails once in 25 runs is broken (docs/rules.md).
+      - name: The same tests in a release build, on one thread, and 25 times over
+        run: |
+          cargo test -p 'aere-*' --locked --quiet --release
+          cargo test -p 'aere-*' --locked --quiet -- --test-threads=1
+          for run in $(seq 25); do
+            cargo test -p 'aere-*' --locked --quiet > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
+          done
 
   linux-headless:
     name: Linux (headless crates)

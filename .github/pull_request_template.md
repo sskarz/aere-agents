@@ -1,3 +1,4 @@
+<!-- Changed for Aere Agents. -->
 ## What
 
 <!-- What does this change and why? Name the piece from docs/pieces.md. -->

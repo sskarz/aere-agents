@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! ACP harnesses (PLAN §2.6, M6): agents that speak the Agent Client Protocol
 //! (JSON-RPC 2.0 over newline-delimited stdio) — OpenCode (`opencode acp`),
 //! Antigravity (`agy acp`) and Kiro (`kiro-cli acp`).

@@ -1,4 +1,4 @@
-# Aere's own crates (aere-*), on the three systems. agentloft's are in ci.yml.
+# Aere's own crates (aere-*) on Linux and Windows. On a Mac they are tested with agentloft's in ci.yml: GitHub has few free Macs.
 name: Aere
 
 on:
@@ -32,7 +32,6 @@ jobs:
       matrix:
         include:
           - { system: Linux, machine: ubuntu-24.04 }
-          - { system: Mac, machine: macos-15 }
           - { system: Windows, machine: windows-2022 }
     runs-on: ${{ matrix.machine }}
     timeout-minutes: 60

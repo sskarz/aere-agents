@@ -158,13 +158,15 @@ def own(one):
 
         usage = (ctypes.c_uint64 * 20)()  # struct rusage_info_v2
         if ctypes.CDLL(None).proc_pid_rusage(one.pid, 2, usage):
-            raise psutil.AccessDenied(one.pid)
+            raise psutil.NoSuchProcess(one.pid)
         return usage[9]  # ri_phys_footprint, as Activity Monitor shows it
     return one.memory_info().private
 
 
 def woken(one):
-    """How often each of its threads (elsewhere: all of them together) went to sleep."""
+    """How often each of its threads (on a Mac: all of them together) went to sleep. Windows forgets the threads that ended."""
+    if sys.platform == "win32":
+        return {}
     if sys.platform != "linux":
         return {(one, 0): one.num_ctx_switches().voluntary}
     count = {}
@@ -197,7 +199,8 @@ def cost(engine, seconds):
             family.append(size)
         return family
 
-    look(start=True)
+    if not look(start=True):
+        raise RuntimeError("the engine can't be measured")
     began = time.monotonic()
     # Every second: a program that comes and goes counts too.
     while (left := began + seconds - time.monotonic()) > 0:
@@ -209,7 +212,7 @@ def cost(engine, seconds):
     return {
         "seconds": seconds,
         "cpu_percent": round(100 * used / took, 3),
-        "waits_per_second": round(waits / took, 1),
+        "waits_per_second": None if sys.platform == "win32" else round(waits / took, 1),
         "own_memory_mb": round(sum(size[0] for size in family) / 2**20, 1),
         "resident_mb": round(sum(size[1] for size in family) / 2**20, 1),
         "programs": len(family),
@@ -266,6 +269,7 @@ def main():
     line.close()
     time.sleep(3)
     line = Line()
+    until(10, lambda: line.thread(chats[0])["thread"]["status"] == "waiting_approval")
     snapshot = line.thread(chats[0])
     waiting = [one for one in snapshot.get("requests", []) if one["status"] == "open"]
     RESULT["permission_waits"] = f"{len(waiting)}, chat is {snapshot['thread']['status']}"
@@ -281,13 +285,15 @@ def main():
     before = [bodies(line.thread(chat)) for chat in chats]
     line.ask("send_message", thread_id=chats[1], text=long)
     line.ask("enqueue", thread_id=chats[1], text="after the crash")
+    # It says a word every 0.4 s; what it said is on the disk 0.25 s later.
+    until(10, lambda: answers(line.thread(chats[1]))[-1].startswith("echo: slow"))
     time.sleep(1)
     engine.kill()
     engine.wait()
     line.close()
     engine = start()
     line = Line()
-    time.sleep(3)
+    until(10, lambda: line.thread(chats[1])["thread"]["status"] == "idle")
     snapshot = line.thread(chats[1])
     RESULT["after_a_kill"] = {
         "earlier_answers_kept": answers(snapshot)[:4] == want,
