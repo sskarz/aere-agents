@@ -345,9 +345,11 @@ impl ThreadActor {
                 mode_is_old: false,
                 limit: before.limit,
                 stage: LeftStage::Picked,
+                picked_at_ms: 0,
             })
         });
         left.stage = LeftStage::Picked;
+        left.picked_at_ms = now_ms();
     }
 
     /// The new agent goes on without a word from the person.
@@ -436,17 +438,19 @@ impl ThreadActor {
         Ok(())
     }
 
-    /// The engine was ended while they chose.
+    /// The engine was ended while they chose, or only what runs for the thread.
     pub(super) fn begin_choosing_again(&mut self) {
-        let was_picked = |left: &LeftAgent| left.stage == LeftStage::Picked;
-        // Nothing but what they pick with it has changed the thread since.
-        let ago = now_ms().saturating_sub(self.thread.updated_at_ms);
-        let ago = std::time::Duration::from_millis(ago.try_into().unwrap_or_default());
-        if self.thread.left.as_deref().is_some_and(was_picked)
-            && let Err(err) = self.begin_choosing(ago)
-        {
+        let was_picked = |left: &&LeftAgent| left.stage == LeftStage::Picked;
+        let picked = (self.thread.left.as_deref().filter(was_picked)).map(|left| left.picked_at_ms);
+        let Some(at) = picked.filter(|at| *at != 0) else {
+            return;
+        };
+        let ago = now_ms().saturating_sub(at).try_into().unwrap_or_default();
+        if let Err(err) = self.begin_choosing(std::time::Duration::from_millis(ago)) {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "look what was cut off");
         }
+        // What came meanwhile waits no longer than they had.
+        self.line_waits = self.queue.iter().any(|m| !m.is_persons());
     }
 
     /// A turn ended as `status`: see whether the agent is nearly out.

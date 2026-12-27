@@ -590,6 +590,10 @@ pub struct LeftAgent {
     pub limit: Option<LimitStop>,
     #[serde(default)]
     pub stage: LeftStage,
+    /// When the agent after it was picked last. 0: nobody waits for the
+    /// person to be done choosing, they have stopped it.
+    #[serde(default)]
+    pub picked_at_ms: i64,
 }
 
 /// How far the agent after it has come.

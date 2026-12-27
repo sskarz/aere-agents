@@ -1596,6 +1596,7 @@ impl ThreadActor {
                 if let Err(err) = self.nothing_goes_on() {
                     // It doesn't in a thread that is put away, whatever is written.
                     (self.reset_waits, self.reset_again) = (false, None);
+                    (self.look.choosing, self.line_waits) = (None, false);
                     tracing::warn!(thread = %self.thread.id, err = %err.message, "forget a limit");
                 }
             }
@@ -1644,6 +1645,16 @@ impl ThreadActor {
     fn nothing_goes_on(&mut self) -> CoreResult<bool> {
         let was_changing = self.stop_changing();
         let was_choosing = self.is_choosing();
+        if was_choosing && let Some(left) = &mut self.thread.left {
+            let at = std::mem::take(&mut left.picked_at_ms);
+            if let Err(err) = self.save_quietly() {
+                // As below.
+                if let Some(left) = &mut self.thread.left {
+                    left.picked_at_ms = at;
+                }
+                return Err(err);
+            }
+        }
         self.look.choosing = None;
         // What agents wrote waits for the person now, or for the next that
         // comes, also in a thread that is put away and opened again.

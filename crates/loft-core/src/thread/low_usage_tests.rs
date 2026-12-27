@@ -2898,7 +2898,7 @@ async fn nobody_is_waited_for_for_ever_to_choose_an_agent() {
         if is_resolved {
             d.resolve(false).await.unwrap();
         } else {
-            let picked = d.thread().updated_at_ms;
+            let picked = d.thread().left.unwrap().picked_at_ms;
             while now_ms() < picked + 400 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -2909,6 +2909,19 @@ async fn nobody_is_waited_for_for_ever_to_choose_an_agent() {
         assert!(!d.told("two", &by).await.unwrap());
         d.turns(2).await;
     }
+
+    // What runs for the chat is ended while they choose, and what came is in
+    // line.
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    let by = d.thread();
+    d.told("two", &by).await.unwrap();
+    d.core.stop_thread_actor(&d.thread).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    d.is_through().await;
+    d.turns(2).await;
 }
 
 /// Who stops a chat while they choose an agent for it has stopped it.
@@ -2932,6 +2945,11 @@ async fn a_stop_ends_the_choosing_too() {
     let thread_id = d.thread.clone();
     let again = d.ask(Request::Interrupt { thread_id }).await;
     assert_eq!(again.unwrap_err().code, ErrorCode::Conflict);
+    // It stays so when what runs for the chat is started anew.
+    d.core.stop_thread_actor(&d.thread).await.unwrap();
+    d.is_through().await;
+    d.is_through().await;
+    d.turns(1).await;
 }
 
 /// A picked agent that can't start leaves nothing waiting for it to go on.
