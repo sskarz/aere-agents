@@ -26,6 +26,7 @@ unicode-properties = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+aere-inbox = { workspace = true }
 loft-config = { workspace = true }
 tempfile = { workspace = true }
 

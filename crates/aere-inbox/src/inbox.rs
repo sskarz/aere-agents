@@ -226,7 +226,7 @@ impl fmt::Debug for Do {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub enum Shown {
     Card(Card),
-    /// "While you were away". `aere-wire` has no such card: an app on another machine gets its words.
+    /// "While you were away". `aere-wire` has no such card: the door writes it as the iPhone app reads it.
     Away {
         id: Id,
         line: AwayLine,

@@ -14,6 +14,7 @@ use crate::engine::{Change, Engine, Made, NewChat};
 pub const CHAT: &str = "ab12cd34-0000-4000-8000-000000000001";
 pub const PROJECT: &str = "ab12cd34-0000-4000-8000-000000000002";
 pub const PLAIN: &str = "ab12cd34-0000-4000-8000-000000000008";
+pub const COORDINATOR: &str = "ab12cd34-0000-4000-8000-000000000003";
 pub const CHATS: &str = "ab12cd34-0000-4000-8000-0000000000cc";
 
 #[derive(Default)]
@@ -44,6 +45,26 @@ pub fn thread(id: &str, project: &str) -> Thread {
         "created_at_ms": 1_000, "updated_at_ms": 1_000, "started_at_ms": 1_000,
     });
     serde_json::from_value(thread).expect("a thread")
+}
+
+pub fn coordinator(project: &str) -> Thread {
+    let role = Some(ThreadRole::Coordinator);
+    let title = "Coordinator".into();
+    Thread {
+        role,
+        title,
+        ..thread(COORDINATOR, project)
+    }
+}
+
+/// "t3", as the project's agents call it.
+pub fn numbered(mut thread: Thread, resolved: bool) -> Thread {
+    thread.role = Some(ThreadRole::Thread {
+        number: 3,
+        started_by: StartedBy::Person,
+        resolved,
+    });
+    thread
 }
 
 pub fn project(id: &str, name: &str, path: &str) -> Project {
@@ -222,6 +243,21 @@ impl State {
                 // A turn that began.
                 Response::Pong
             }
+            Request::OpenCoordinator {
+                project_id,
+                harness,
+            } => {
+                let is_it = |it: &&Thread| it.is_coordinator() && it.project_id == project_id;
+                if let Some(thread) = self.threads.iter().find(is_it).cloned() {
+                    return Ok(Response::Thread { thread });
+                }
+                let mut made = coordinator(project_id.as_str());
+                (made.started_at_ms, made.permission_mode) = (None, None);
+                made.harness = harness;
+                let thread = made.clone();
+                self.happen(Event::ThreadCreated { thread });
+                Response::Thread { thread: made }
+            }
             Request::DeleteThread { thread_id } => {
                 self.happen(Event::ThreadDeleted { thread_id });
                 Response::Ok
@@ -299,6 +335,10 @@ impl Engine for Fake {
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>> {
         async { self.state().look(topic) }.boxed()
+    }
+
+    fn open_requests(&self) -> BoxFuture<'_, Result<Vec<RuntimeRequest>, ErrorBody>> {
+        async { Ok(self.state().requests.clone()) }.boxed()
     }
 
     fn follow(&self) -> BoxStream<'static, Change> {

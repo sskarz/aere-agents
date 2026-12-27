@@ -4,7 +4,7 @@ use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use loft_protocol::{
     Delta, ErrorBody, EventEnvelope, HarnessId, PermissionMode, Project, ProjectId, Request,
-    Response, Snapshot, Thread, ThreadId, Topic,
+    Response, RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
 };
 
 /// The engine as a device's door sees it. In Aere Agents that is the daemon's core, in the same process.
@@ -26,6 +26,9 @@ pub trait Engine: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Made<Project>, ErrorBody>>;
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>>;
+
+    /// What agents wait for the person with, in all chats.
+    fn open_requests(&self) -> BoxFuture<'_, Result<Vec<RuntimeRequest>, ErrorBody>>;
 
     /// All that changes from this call on, also before the stream is read for the first time.
     fn follow(&self) -> BoxStream<'static, Change>;

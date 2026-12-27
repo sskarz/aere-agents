@@ -8,7 +8,7 @@ use loft_protocol::{
 };
 use serde_json::json;
 
-use super::fake::{CHAT, PLAIN, request, thread};
+use super::fake::{CHAT, PLAIN, numbered, request, thread};
 use super::room::Room;
 
 const EARLIER: &str = "ab12cd34-0000-4000-8000-000000000008";
@@ -31,10 +31,10 @@ async fn prepared(lines: &[String], line: &str) -> (Room, u64) {
         let asks = request("ask-1", RequestKind::Question, detail);
         state.requests.push(asks);
         let mut chat: Thread = thread(CHAT, super::fake::PROJECT);
-        chat.status = match line {
-            line if line.contains("reopen") => ThreadStatus::Archived,
-            _ => ThreadStatus::WaitingApproval,
-        };
+        chat = numbered(chat, line.contains("reopen"));
+        if !chat.is_resolved() {
+            chat.status = ThreadStatus::WaitingApproval;
+        }
         state.threads[0] = chat;
         let waits = QueuedMessage {
             id: 7,

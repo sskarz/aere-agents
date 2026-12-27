@@ -81,6 +81,9 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `archive_thread` | |
 | `unarchive_thread` | |
 | `delete_thread` | |
+| `open_coordinator` | For the first message to a project's own chat. From a phone it asks first there, as in every chat a phone begins |
+| `press_card` | On a card in that chat. Only what the card shows all of can be allowed, once, and never setting up a browser |
+| `set_thread_resolved` | |
 | `rename_project` | |
 | `remove_project` | Its files stay |
 | `probe_harness` | |

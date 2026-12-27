@@ -11,16 +11,18 @@
 
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
-    Attachment,
+    Attachment, CardPress,
     DecisionKind::{AllowOnce, AllowSession},
-    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request, Response, Snapshot,
-    Thread, ThreadId, Topic,
+    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request, Response,
+    RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Pictures larger than this go to the agent as files.
 const MAX_PICTURE: u64 = 20 * 1024 * 1024;
+
+const NOT_A_BROWSER: &str = "A browser can only be set up on the computer itself";
 
 impl Core {
     /// `received`: the folder the door keeps a device's files in until they
@@ -63,12 +65,19 @@ impl Core {
                 if matches!(decision, AllowOnce | AllowSession)
                     && self.asks_for_a_browser(&thread_id, &request_id)?
                 {
-                    return Err(no("A browser can only be set up on the computer itself"));
+                    return Err(no(NOT_A_BROWSER));
                 }
                 return self
                     .respond(&thread_id, request_id, decision, answer, None, true)
                     .await;
             }
+            // The same on a card.
+            Request::PressCard {
+                ref thread_id,
+                ref request_id,
+                press: CardPress::AllowOnce,
+                ..
+            } if self.asks_for_a_browser(thread_id, request_id)? => return Err(no(NOT_A_BROWSER)),
             other => other,
         };
         self.handle(request).await
@@ -80,6 +89,11 @@ impl Core {
             Topic::Workspace | Topic::Thread(_) => self.snapshot(topic),
             _ => Err(no("That can't be looked at from another machine")),
         }
+    }
+
+    /// What agents wait for the person with, in all chats.
+    pub fn open_requests(&self) -> CoreResult<Vec<RuntimeRequest>> {
+        self.with_store(|s| s.open_requests())
     }
 
     /// A thread with the id that the device made for it, so that one asked
@@ -160,6 +174,9 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::ArchiveThread { .. }
         | Request::UnarchiveThread { .. }
         | Request::DeleteThread { .. }
+        | Request::OpenCoordinator { .. }
+        | Request::PressCard { .. }
+        | Request::SetThreadResolved { .. }
         | Request::RenameProject { .. }
         | Request::RemoveProject { .. }
         | Request::ProbeHarness { .. }
@@ -289,7 +306,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 20, "{named:?}");
+        assert_eq!(named.len(), 23, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {

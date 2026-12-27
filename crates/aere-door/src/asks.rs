@@ -85,8 +85,16 @@ impl Asks {
         self.0.remove(thread);
     }
 
-    pub fn keep(&mut self, is_open: impl Fn(&ThreadId) -> bool) {
-        self.0.retain(|thread, _| is_open(thread));
+    /// The same for all chats at once.
+    pub fn load(&mut self, mut open: Vec<RuntimeRequest>) {
+        open.sort_by_key(|request| request.opened_at_ms);
+        for waiting in self.0.values_mut() {
+            waiting.retain(|one| open.iter().any(|new| new.id == one.request.id));
+        }
+        for request in &open {
+            self.put(request);
+        }
+        self.0.retain(|_, waiting| !waiting.is_empty());
     }
 
     /// What the engine has to be told. `Ok(None)`: the next question is shown first. `item`: as for [`Waiting::ask`].
@@ -226,7 +234,7 @@ impl Waiting {
             options: self.options(),
             question: None,
             form: None,
-            holds_turn: None,
+            holds_turn: self.request.is_ask_person().then_some(false),
         };
         match self.request.kind {
             RequestKind::Question => self.put_question(&mut ask),
@@ -814,7 +822,7 @@ mod tests {
         assert_eq!(answer(&mut asks, "r.0", &["hunter2".into()]), Ok(None));
         assert_eq!(answer(&mut asks, "r.1", &["blue".into()]), Ok(None));
 
-        asks.keep(|_| true);
+        asks.load(vec![request.clone()]);
         asks.set(&thread, std::slice::from_ref(&request));
         let earlier = |asks: &Asks| {
             let question = asks.of(&thread)[0].ask(None).question.expect("a question");
@@ -825,7 +833,7 @@ mod tests {
             assert_eq!(asks.go(&thread, ask, true), Ok(None));
             assert_eq!(earlier(&asks), (Some(true), shown));
         }
-        asks.keep(|_| false);
+        asks.load(Vec::new());
         assert!(asks.of(&thread).is_empty());
     }
 

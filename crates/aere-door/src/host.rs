@@ -17,7 +17,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use loft_protocol::{
     ErrorBody, Event as EngineEvent, HarnessId, HarnessStatus, ModelInfo, ProjectId, Request,
-    Response, SlashCommandInfo, Snapshot, ThreadId, ThreadStatus, Topic,
+    Response, RuntimeRequest, SlashCommandInfo, Snapshot, ThreadId, ThreadStatus, Topic,
 };
 
 use crate::agents::{self, Agent};
@@ -53,8 +53,7 @@ const LIMITS_PAUSE: Duration = Duration::from_secs(240);
 const NOT_ALLOWED: &str = "That machine doesn't let this one in any more.";
 const CANT: &str = "That machine can't do that.";
 const TOO_LONG: &str = "That message is too long.";
-const NO_COORDINATOR: &str =
-    "Projects have no coordinator on that machine yet. Start a thread in it instead.";
+const COORDINATOR_STAYS: &str = "A project's own chat goes with its project.";
 
 /// About this machine.
 #[derive(Clone, Debug)]
@@ -104,7 +103,7 @@ pub(crate) enum Out {
 /// What came of an [`Out::Start`].
 pub(crate) enum Done {
     /// The number says which look it was: one from before some changes were lost is too old.
-    Work(u64, Result<Snapshot, ErrorBody>),
+    Work(u64, Result<(Snapshot, Vec<RuntimeRequest>), ErrorBody>),
     Chat(u64, ThreadId, Result<Snapshot, ErrorBody>),
     Press {
         device: String,
@@ -665,7 +664,14 @@ impl Host {
         let look = self.look;
         self.state = Follow::Coming(look, Vec::new());
         let engine = self.engine.clone();
-        let job = async move { Done::Work(look, engine.look(Topic::Workspace).await) };
+        let job = async move {
+            let work = async {
+                let work = engine.look(Topic::Workspace).await?;
+                // After it: a question that came or went in between is among the changes.
+                Ok((work, engine.open_requests().await?))
+            };
+            Done::Work(look, work.await)
+        };
         self.out.push(Out::Start(job.boxed()));
     }
 
@@ -812,18 +818,20 @@ impl Host {
         }
     }
 
-    fn take_work(&mut self, look: u64, result: Result<Snapshot, ErrorBody>, now: Now) {
+    fn take_work(
+        &mut self,
+        look: u64,
+        result: Result<(Snapshot, Vec<RuntimeRequest>), ErrorBody>,
+        now: Now,
+    ) {
         let waiting = match &mut self.state {
             Follow::Coming(last, waiting) if *last == look => std::mem::take(waiting),
             _ => return,
         };
         self.state = Follow::Here;
         match result {
-            Ok(snapshot) => self.work.load(snapshot, &*self.engine),
+            Ok((snapshot, open)) => self.work.load(snapshot, open, &*self.engine),
             Err(error) => tracing::warn!(code = ?error.code, "the engine didn't say its chats"),
-        }
-        for id in self.work.waiting() {
-            self.look_at_chat(id);
         }
         for envelope in waiting {
             self.hear(&envelope, now);
@@ -896,7 +904,7 @@ impl Host {
             live.chat = chat;
             self.is_different(&id, now);
         } else if coming.is_for.is_empty() {
-            // Only its questions were wanted.
+            // Whoever wanted it left.
             return;
         } else {
             let wire = wire(&self.work, &mut chat, now);
@@ -1505,20 +1513,25 @@ impl Host {
     }
 
     fn next_press(&mut self, device: &str, now: Now) {
-        while let Some(one) = self.devices.get_mut(device) {
+        while let Some(one) = self.devices.get(device) {
             // Before the chats are known, nothing about them can be answered.
             if one.busy.is_some() || self.state != Follow::Here {
                 return;
             }
             // Nor can a chat begin before the agents are.
-            if self.looking_for > 0
-                && let Some(Press {
-                    asked: Asked::NewChat { agent, project, .. },
+            let next = one.queue.front().map(|press| &press.asked);
+            let begins = match next.filter(|_| self.looking_for > 0) {
+                Some(Asked::NewChat { agent, project, .. }) => Some((agent.clone(), *project)),
+                Some(Asked::Send {
+                    project,
+                    chat: None,
                     ..
-                }) = one.queue.front()
-            {
+                }) if self.coordinator(*project).is_none() => Some((None, Some(*project))),
+                _ => None,
+            };
+            if let Some((wish, project)) = begins {
                 // Another one is only taken when the first is known not to be there.
-                let (wish, project) = (agent.clone().map(HarnessId), *project);
+                let wish = wish.map(HarnessId);
                 let first = wish.or_else(|| self.usual_agents(project).next());
                 if !first.is_some_and(|kind| self.is_ready(kind.as_str())) {
                     return;
@@ -1597,11 +1610,25 @@ impl Host {
             Asked::Send {
                 project,
                 chat: None,
+                text,
+                files,
                 ..
-            } => match self.work.project(&engine_id(project)) {
-                Some(_) => Begun::no(NO_COORDINATOR),
-                None => Begun::no(NO_PROJECT),
-            },
+            } => {
+                let Some(known) = self.work.project(&engine_id(project)) else {
+                    return Begun::no(NO_PROJECT);
+                };
+                let agent = match self.coordinator(project) {
+                    Some(thread) => Some(thread.harness.clone()),
+                    None => self.agent_for(None, Some(project)),
+                };
+                let Some(agent) = agent else {
+                    return Begun::no(NO_AGENT);
+                };
+                let (id, message) = (known.id.clone(), message(text, files));
+                Begun::job(jobs::send_to_coordinator(
+                    engine, id, agent, is_phone, message,
+                ))
+            }
             Asked::Send {
                 project,
                 chat: Some(chat),
@@ -1701,8 +1728,19 @@ impl Host {
             Asked::Card { action, .. } if is_phone && !phone_may_press(action.as_deref()) => {
                 Begun::no(ONLY_ON_THE_HOST)
             }
-            // No chat here has any yet.
-            Asked::Card { .. } => Begun::no(GONE),
+            Asked::Card {
+                chat,
+                card,
+                action,
+                words,
+                ..
+            } => match thread(chat) {
+                Some(thread) => {
+                    let (chat, words) = (thread.clone(), words.unwrap_or_default());
+                    Begun::job(jobs::press_card(engine, chat, card, action, words))
+                }
+                None => Begun::no(GONE),
+            },
             Asked::Option {
                 chat,
                 option,
@@ -1740,7 +1778,11 @@ impl Host {
                     let is_done = matches!(edit, ChatEdit::Close {} | ChatEdit::Delete {});
                     return Begun::Done((!is_done).then(|| GONE.into()));
                 };
+                if thread.is_coordinator() {
+                    return Begun::no(COORDINATOR_STAYS);
+                }
                 let is_plain = self.work.is_plain(thread);
+                let is_resolved = thread.status == ThreadStatus::Archived || thread.is_resolved();
                 let thread_id = thread.id.clone();
                 let request = match edit {
                     ChatEdit::Rename { title } => {
@@ -1756,19 +1798,19 @@ impl Host {
                     ChatEdit::Close {} if !is_plain => {
                         return Begun::no("A thread is resolved or deleted, not closed.");
                     }
-                    ChatEdit::Resolve {} | ChatEdit::Close {}
-                        if thread.status == ThreadStatus::Archived =>
-                    {
+                    ChatEdit::Resolve {} | ChatEdit::Close {} if is_resolved => {
                         return Begun::Done(None);
                     }
-                    ChatEdit::Resolve {} | ChatEdit::Close {} => Request::ArchiveThread {
+                    ChatEdit::Close {} => Request::ArchiveThread {
                         thread_id,
                         force: false,
                     },
-                    ChatEdit::Reopen {} if thread.status != ThreadStatus::Archived => {
-                        return Begun::Done(None);
+                    ChatEdit::Resolve {} => {
+                        return Begun::job(jobs::resolve(engine, thread.clone(), true));
                     }
-                    ChatEdit::Reopen {} => Request::UnarchiveThread { thread_id },
+                    ChatEdit::Reopen {} => {
+                        return Begun::job(jobs::resolve(engine, thread.clone(), false));
+                    }
                     ChatEdit::Delete {} => Request::DeleteThread { thread_id },
                     // No row says that there is something ([`Row::merge`]).
                     ChatEdit::BringIn { .. } => {
@@ -1847,6 +1889,11 @@ impl Host {
             projects: projects.map(one).collect(),
             is_phone,
         }
+    }
+
+    fn coordinator(&self, project: Id) -> Option<&loft_protocol::Thread> {
+        self.work
+            .coordinator(&self.work.project(&engine_id(project))?.id)
     }
 
     /// The one that was asked for, if it is there; without a wish the project's own, then the one used last.

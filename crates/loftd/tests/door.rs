@@ -6,13 +6,15 @@ use aere_secure::{
     DeviceHandshake, DeviceStep, DirectLine, Identity, Invite, KeyStore, Side, sign_of,
 };
 use aere_wire::{
-    DeviceKind, Event as Told, Greeting, Id, Numbered, Refusal, Request as Asked, Route,
+    Card, CardKind, DeviceKind, Event as Told, Greeting, Id, Numbered, Refusal, Request as Asked,
+    Route,
 };
 use loft_client::{Client, ClientEvent};
 use loft_config::Paths;
 use loft_protocol::*;
 use loftd::door::DoorOptions;
 use loftd::{Daemon, DaemonOptions};
+use serde_json::json;
 use std::net::IpAddr;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -291,6 +293,130 @@ async fn a_machine_is_allowed_and_an_agent_here_answers_it() {
     let ended = tokio::time::timeout(HUNG, line.child.wait()).await;
     assert!(ended.expect("in time").unwrap().success());
     env.shows(|status| status.devices.is_empty()).await;
+    env.daemon.shutdown().await;
+}
+
+/// Another machine that was allowed.
+async fn let_in(env: &mut Env) -> Line {
+    let share = Request::DoorShare { on: true };
+    env.app.request(share).await.unwrap();
+    let mut laptop = device();
+    let mut line = Line::over_ssh(&env.paths);
+    line.say(&laptop.hello()).await;
+    let step = line.step(&mut laptop).await;
+    let DeviceStep::ShowCode(code) = step else {
+        panic!("the person is asked: {step:?}");
+    };
+    env.shows(|status| status.asking.is_some()).await;
+    let yes = Request::DoorAnswer { allow: true, code };
+    env.app.request(yes).await.unwrap();
+    let step = line.step(&mut laptop).await;
+    assert!(matches!(step, DeviceStep::Welcome { .. }), "{step:?}");
+    line
+}
+
+/// All that the other machine heard of one project and its own chat.
+#[derive(Default)]
+struct Heard {
+    project: Option<aere_wire::Project>,
+    chat: Reads,
+    done: Vec<(String, Option<String>)>,
+}
+
+impl Heard {
+    async fn until<T>(&mut self, line: &mut Line, is_it: impl Fn(&Self) -> Option<T>) -> T {
+        loop {
+            // It may have come before it was waited for.
+            if let Some(found) = is_it(self) {
+                return found;
+            }
+            match line.told(Some).await {
+                Told::Projects { projects } => self.project = projects.projects.into_iter().next(),
+                Told::Done { id, problem } => self.done.push((id, problem)),
+                other => self.chat.take(other),
+            }
+        }
+    }
+
+    fn thread(&self) -> Option<&aere_wire::Thread> {
+        self.project.as_ref()?.threads.first()
+    }
+
+    /// The card of what `asks` wants, and what was answered.
+    fn card(&self, asks: Id) -> Option<(Id, Option<String>)> {
+        let chat = self.chat.0.as_ref()?;
+        let mut cards = chat.entries.iter().filter_map(Card::read);
+        cards.find_map(|card| match card.kind {
+            CardKind::Permission { thread, answer, .. } if thread == asks => {
+                Some((card.id, answer))
+            }
+            _ => None,
+        })
+    }
+}
+
+/// The project's own chat, written to from another machine, and a card in it
+/// that is pressed there.
+#[tokio::test]
+async fn a_project_goes_on_from_another_machine() {
+    let mut env = Env::start().await;
+    let folder = env._dir.path().join("app");
+    std::fs::create_dir(&folder).unwrap();
+    let add = Request::AddProject {
+        path: folder.to_string_lossy().into_owned(),
+        name: None,
+    };
+    let Response::Project { project } = env.app.request(add).await.unwrap() else {
+        panic!()
+    };
+    let project: Id = project.id.as_str().parse().unwrap();
+    let mut line = let_in(&mut env).await;
+    let mut heard = Heard::default();
+
+    let hello = json!({ "id": "a", "project": project, "text": "hello there" });
+    line.say(&json!({ "send": hello })).await;
+    let own = |heard: &Heard| Some(heard.project.as_ref()?.coordinator.as_ref()?.id);
+    let own = heard.until(&mut line, own).await;
+    line.say(&json!({ "watch": { "chat": own } })).await;
+    let answered = |heard: &Heard| {
+        let is = heard.chat.has("agent", "echo: hello there");
+        is.then_some(())
+    };
+    heard.until(&mut line, answered).await;
+    assert!(heard.chat.0.as_ref().unwrap().state.is_coordinator);
+
+    // One of its threads asks. The card stands in the coordinator's chat.
+    let chat = Id::new();
+    let new =
+        json!({ "id": "b", "chat": chat, "agent": "fake", "project": project, "text": "approve" });
+    line.say(&json!({ "newChat": new })).await;
+    let (id, answer) = heard.until(&mut line, |heard| heard.card(chat)).await;
+    assert_eq!(answer, None);
+    // Else what is told below may be from before it asked.
+    let waits = |heard: &Heard| (heard.thread()?.group == "needsYou").then_some(());
+    heard.until(&mut line, waits).await;
+    let press = json!({ "id": "c", "chat": own, "card": id, "action": "allowOnce" });
+    line.say(&json!({ "card": press })).await;
+    let answer = heard.until(&mut line, |heard| heard.card(chat)?.1).await;
+    assert_eq!(answer, "Allowed once");
+
+    // It is done, and says so.
+    let ended = |heard: &Heard| {
+        let row = heard.thread()?;
+        matches!(&row.group[..], "review" | "idle").then(|| (row.id, row.label.clone()))
+    };
+    let ended = heard.until(&mut line, ended).await;
+    assert_eq!(ended, (chat, Some("t1".into())));
+    let resolve = json!({ "id": "d", "chat": chat, "_2": { "resolve": {} } });
+    line.say(&json!({ "edit": resolve })).await;
+    let is_resolved = |heard: &Heard| (heard.thread()?.group == "resolved").then_some(());
+    heard.until(&mut line, is_resolved).await;
+    let all_done = |heard: &Heard| (heard.done.len() == 4).then(|| heard.done.clone());
+    let done = heard.until(&mut line, all_done).await;
+    assert!(
+        done.iter().all(|(_, problem)| problem.is_none()),
+        "{done:?}"
+    );
     env.daemon.shutdown().await;
 }
 
