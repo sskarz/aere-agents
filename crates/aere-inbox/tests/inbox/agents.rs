@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use aere_inbox::{
-    ANSWER_SOURCE, Chat, Event, NotForwarded, Sender, Separation, Source, StartedBy, Talk, Typed,
-    Unsent, separation,
+    ANSWER_SOURCE, Chat, Event, NotForwarded, Press, Sender, Separation, Source, StartedBy, Talk,
+    Typed, Unsent, separation,
 };
 use aere_wire::Id;
 
@@ -356,4 +356,15 @@ fn a_new_project_has_a_chat_once_the_person_answered_in_it() {
         desk.inbox.may_forward(None),
         Err(NotForwarded::NothingToForward)
     );
+}
+
+#[test]
+fn a_press_in_a_new_project_begins_its_chat_too() {
+    let mut desk = Desk::empty();
+    desk.hear(Event::OtherProjectWrote);
+    desk.ask_person(Chat::Coordinator, "q");
+    desk.start(1);
+    assert!(desk.shown.is_empty());
+    assert!(desk.press(Chat::Coordinator, "q", Press::Skip));
+    assert_eq!(desk.shown.len(), 1);
 }

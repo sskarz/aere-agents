@@ -178,11 +178,13 @@ impl Thread {
     }
 
     pub fn reported(&mut self, is_done: bool) {
-        self.has_reported = true;
         self.is_done = is_done;
         if let Some(hold) = &mut self.hold {
-            // The report has what was said before it.
+            // It has what was said before it, and not what is said after it.
+            hold.had_reported = true;
             hold.said_more = false;
+        } else {
+            self.has_reported = true;
         }
     }
 
@@ -287,6 +289,9 @@ impl Thread {
         // Nobody said how its turn ended. That is told too.
         let was_running = self.turn == Turn::Running;
         let left = if self.tasks > 0 {
+            if was_running {
+                self.hold(self.last_sign);
+            }
             Left::Stopped
         } else {
             Left::Nothing

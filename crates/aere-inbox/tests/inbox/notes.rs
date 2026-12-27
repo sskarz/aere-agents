@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use aere_inbox::{
-    About, BATCH, Chat, Event, MAX_NOTES, MAX_REPORTS, MAX_WITHOUT_PERSON, NOTE_CHARACTERS, Origin,
-    REPORT_CHARACTERS, Reported, TurnEnd,
+    About, BATCH, Chat, Do, Event, MAX_NOTES, MAX_REPORTS, MAX_WITHOUT_PERSON, NOTE_CHARACTERS,
+    Origin, REPORT_CHARACTERS, Reported, TurnEnd,
 };
 use aere_wire::{CardKind, Question};
 
@@ -797,4 +797,39 @@ fn a_thread_that_comes_back_makes_no_message_too_long() {
     desk.hear(Event::CoordinatorFree);
     desk.after(120);
     assert_eq!(lines(desk.last_told()).len(), MAX_NOTES);
+}
+
+#[test]
+fn hidden_threads_take_no_place_of_the_others() {
+    let mut desk = Desk::with_threads(13);
+    desk.hear(Event::CoordinatorBusy);
+    for number in 1..=12 {
+        desk.end(number, TurnEnd::Failed("No network".into()));
+        desk.hear(Event::Hidden {
+            thread: id(number),
+            is: true,
+        });
+    }
+    desk.report(13, "important");
+    desk.hear(Event::CoordinatorFree);
+    desk.after(20);
+    let told = lines(desk.last_told());
+    assert_eq!(told.len(), 1);
+    assert!(told[0].ends_with("important"));
+}
+
+#[test]
+fn a_refused_message_says_nothing_about_what_is_gone() {
+    let mut desk = left_out();
+    desk.inbox.hear(desk.now, Event::CoordinatorFree);
+    for thread in [id(1), id(2)] {
+        desk.inbox.hear(desk.now, Event::Deleted { thread });
+    }
+    desk.inbox.to_save();
+    let step = desk.inbox.next().cloned().expect("the message");
+    assert!(matches!(step.what, Do::Tell(_)));
+    desk.inbox.refused(desk.now, step.number);
+    desk.hear(Event::CoordinatorFree);
+    desk.after(600);
+    assert!(desk.told.is_empty(), "{:?}", desk.told);
 }

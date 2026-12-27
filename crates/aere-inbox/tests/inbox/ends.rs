@@ -143,7 +143,8 @@ fn cards_wait_for_the_persons_first_message() {
     desk.turn(1);
     desk.ask_leave(1, "old", "execute");
     desk.ask_leave(1, "open", "execute");
-    desk.press(Chat::Thread(id(1)), "old", aere_inbox::Press::Deny);
+    let thread = Chat::Thread(id(1));
+    desk.press_in(thread, thread, "old", aere_inbox::Press::Deny);
     desk.report(1, "one");
     assert!(desk.shown.is_empty());
     desk.typed(Chat::Coordinator, None, "Hello");
@@ -569,4 +570,48 @@ fn last_words_are_said_once() {
         failed: Some("It crashed".into()),
     });
     assert_eq!(desk.ends(), ["Finished: All done.", "Failed: It crashed"]);
+}
+
+#[test]
+fn what_comes_after_a_report_about_the_background_is_told() {
+    let reported = || {
+        let mut desk = in_background(false);
+        desk.background(1, 1, true);
+        desk.report(1, "Half way");
+        desk
+    };
+    let mut desk = reported();
+    desk.say(1, "Three tests failed.");
+    desk.background(1, 0, false);
+    desk.after(8);
+    assert_eq!(desk.ends(), ["Finished: Three tests failed."]);
+
+    let mut desk = reported();
+    desk.hear(Event::ProgramEnded {
+        thread: id(1),
+        failed: None,
+    });
+    assert_eq!(desk.ends().len(), 1, "it was cut off");
+}
+
+#[test]
+fn a_program_that_ends_in_a_turn_cuts_its_commands_off() {
+    for has_reported in [false, true] {
+        let mut desk = Desk::with_threads(1);
+        desk.background(1, 1, false);
+        if has_reported {
+            desk.report(1, "The build started");
+        }
+        desk.hear(Event::ProgramEnded {
+            thread: id(1),
+            failed: None,
+        });
+        assert_eq!(desk.ends().len(), 1);
+        desk.after(20);
+        assert!(
+            desk.last_told().contains("was stopped before it ended"),
+            "{}",
+            desk.last_told()
+        );
+    }
 }

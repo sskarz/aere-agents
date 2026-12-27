@@ -313,7 +313,8 @@ impl std::error::Error for Unreadable {}
 #[derive(Serialize, Deserialize)]
 struct Unshown {
     chat: Chat,
-    request: Id,
+    /// `None`: this and any number of others. There were too many to know each.
+    request: Option<Id>,
     holds_turn: bool,
 }
 
@@ -592,7 +593,7 @@ impl Inbox {
                 holds_turn,
             } => self.asked(now, chat, request, wants, holds_turn),
             Event::Settled { chat, request, how } => {
-                self.drop_asks(|of, one, _| of == chat && one == request, &how);
+                self.drop_asks(|of, one, _| of == chat && one == Some(request), &how);
             }
             Event::TurnEnded {
                 thread,
@@ -807,6 +808,9 @@ impl Inbox {
             return false;
         };
         self.answer(index, reply);
+        if at == Chat::Coordinator {
+            self.chat_began();
+        }
         self.pass(now);
         true
     }
@@ -908,13 +912,8 @@ impl Inbox {
         let times = self.asked_at.entry(chat).or_default();
         times.retain(|then| now.saturating_sub(*then) < MINUTE);
         if is_full || times.len() >= ASKS_PER_MINUTE {
-            let of_chat = self.kept.unshown.iter().filter(|one| one.chat == chat);
-            if matches!(wants, Wants::Question(_)) && of_chat.count() < MAX_ASKS {
-                self.kept.unshown.push(Unshown {
-                    chat,
-                    request,
-                    holds_turn,
-                });
+            if matches!(wants, Wants::Question(_)) {
+                self.went_unshown(chat, request, holds_turn);
             }
             return;
         }
@@ -971,12 +970,26 @@ impl Inbox {
         self.close(&ask, said);
     }
 
+    fn went_unshown(&mut self, chat: Chat, request: Id, holds_turn: bool) {
+        let unshown = &mut self.kept.unshown;
+        let of_chat = || unshown.iter().filter(|one| one.chat == chat);
+        let request = (of_chat().count() < MAX_ASKS).then_some(request);
+        let is_there = |one: &Unshown| one.request == request && one.holds_turn == holds_turn;
+        if !of_chat().any(is_there) {
+            unshown.push(Unshown {
+                chat,
+                request,
+                holds_turn,
+            });
+        }
+    }
+
     /// `which`: by chat, request and whether it goes with the turn.
-    fn drop_asks(&mut self, which: impl Fn(Chat, Id, bool) -> bool, how: &Settled) {
+    fn drop_asks(&mut self, which: impl Fn(Chat, Option<Id>, bool) -> bool, how: &Settled) {
         self.kept
             .unshown
             .retain(|one| !which(one.chat, one.request, one.holds_turn));
-        let which = |ask: &mut Ask| which(ask.chat, ask.request, ask.holds_turn);
+        let which = |ask: &mut Ask| which(ask.chat, Some(ask.request), ask.holds_turn);
         let dropped: Vec<Ask> = self.kept.asks.extract_if(.., which).collect();
         for ask in dropped {
             self.close(&ask, ask.ended(how));
@@ -1360,7 +1373,8 @@ impl Inbox {
         self.fit_notes();
     }
 
-    /// What goes first when there are too many: lines about artifacts (their cards are there, and nothing waits for them), then what is
+    /// What goes first when there are too many: lines about artifacts (their cards are there, and nothing waits for them), then those of
+    /// hidden threads, then what is
     /// older than another note about the same thread, so that no thread takes the others' places. The oldest of those.
     fn fit_notes(&mut self) {
         while self.kept.notes.len() + usize::from(self.leaves_out()) > MAX_NOTES {
@@ -1369,7 +1383,12 @@ impl Inbox {
                 let mut later = notes.iter().skip(at + 1);
                 let is_newest =
                     !later.any(|one| one.thread == note.thread && one.artifact.is_none());
-                (note.artifact.is_none(), is_newest, note.is_urgent)
+                (
+                    note.artifact.is_none(),
+                    !self.is_hidden(note.thread),
+                    is_newest,
+                    note.is_urgent,
+                )
             };
             // The first of those that are alike.
             let least = notes.iter().enumerate().min_by_key(place);
