@@ -196,16 +196,7 @@ let hostCards: [RemoteHostCard] = [
 struct Card: Encodable { var card: String; var words: String }
 try write("cards.jsonl", hostCards.map { text(Card(card: $0.json, words: $0.words)) })
 try write("alerts.jsonl", [text(RemoteAlert(title: "t3, New grid", line: "Wants to run: git push", project: id(2), chat: id(1), ask: "ask-1", deny: "no", at: day)), text(RemoteAlert(title: "Try", line: "It works", at: day))])
-let invite = RemoteDirectInvite(name: "Box", kind: .linux, sign: "ab12", route: RemoteDirectRoute(addresses: ["192.168.1.20"], port: 47_800))
-let link = RemoteSetupLink(name: "Box", host: "aG9zdA==", user: "sam", addresses: ["box.local"], hostKey: "ssh-ed25519 AAAA", secret: bytes, expires: day)
-struct Link: Encodable { var text: String; var json: String }
-func sorted(_ value: some Encodable) -> String {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-    encoder.dateEncodingStrategy = .secondsSince1970
-    return String(decoding: try! encoder.encode(value), as: UTF8.self)
-}
-try write("links.jsonl", [text(Link(text: invite.text, json: sorted(invite))), text(Link(text: link.text, json: sorted(link)))])
+try recordSecure(write)
 
 // MARK: Changes: a chat before and after, what is said about it, and what comes of it for a device that has only its end
 
