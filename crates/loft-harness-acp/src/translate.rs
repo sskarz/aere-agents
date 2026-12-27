@@ -3941,12 +3941,18 @@ fn list_of<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
 /// least of it. OpenCode's and Kiro's are agents, the person's own among them
 /// and in place of the ones they come with, so a name says nothing. OpenCode
 /// runs commands without asking in all of them, its plan too, unless its
-/// settings say otherwise (`opencode debug agent build`, 1.19.6).
+/// settings say otherwise (`opencode debug agent build`, 1.19.6). An agent the
+/// person added may call any mode "default" or "plan": it may do more in it.
 fn mode_level(id: &str, agent: &str) -> (Option<PermissionMode>, bool) {
     match agent {
         HarnessId::OPENCODE if id == "build" => (Some(PermissionMode::AskAll), true),
         HarnessId::OPENCODE | HarnessId::KIRO => (None, false),
-        _ => (loft_harness::modes::level(id), false),
+        HarnessId::ANTIGRAVITY | HarnessId::COPILOT => (loft_harness::modes::level(id), false),
+        _ => {
+            let level = loft_harness::modes::level(id);
+            let more = level.is_some_and(|level| level < PermissionMode::FullAccess);
+            (level, more)
+        }
     }
 }
 
@@ -4286,14 +4292,17 @@ mod tests {
     }
 
     fn translator(resume: Option<&str>) -> Translator {
-        Translator::new(
+        let mut t = Translator::new(
             "OpenCode",
             "/tmp/probe".into(),
             None,
             None,
             resume.map(str::to_owned),
             vec![],
-        )
+        );
+        // Whose modes are known by their names.
+        t.id = HarnessId::COPILOT.into();
+        t
     }
 
     /// A translator with an open session `S` (no model/mode selectors).
@@ -6005,6 +6014,7 @@ mod tests {
             None,
             vec![],
         );
+        t.id = HarnessId::COPILOT.into();
         t.initialize();
         t.start_turn("go");
         let mut lines = FIXTURE.lines();
@@ -6259,11 +6269,19 @@ mod tests {
         use PermissionMode::*;
         for (agent, current, modes, goes_to, said) in [
             (
-                "a",
+                HarnessId::COPILOT,
                 "default",
                 &["default", "auto", "yolo"][..],
                 Some("auto"),
                 None,
+            ),
+            // Said by its id where nobody knows all that it allows.
+            (
+                "a",
+                "default",
+                &["default", "auto", "yolo"],
+                Some("auto"),
+                Some((Auto, "auto")),
             ),
             (
                 "a",
@@ -6562,7 +6580,7 @@ mod tests {
     fn a_list_the_agent_leaves_out_is_the_one_known() {
         let known = offered_modes(
             &json!({"modes": {"availableModes": [{"id": "default"}, {"id": "plan"}]}}),
-            "a",
+            HarnessId::COPILOT,
         );
         for (level, open, goes_to) in [
             (Some(PermissionMode::ReadOnly), false, Some("plan")),
@@ -6703,9 +6721,16 @@ mod tests {
             ]
         );
         assert!(list(HarnessId::ANTIGRAVITY, &[]).is_empty());
+        // Nobody knows what one that the person added does in them.
+        let ids = ["plan", "default", "agent", "auto", "yolo"].map(|id| json!({"id": id}));
+        let own = offered_modes(&json!({"modes": {"availableModes": ids}}), "my-agent");
+        for level in [ReadOnly, AskAll, AcceptEdits, Auto] {
+            assert_eq!(fitting(&own, level), None);
+        }
+        assert_eq!(unpicked(&own), Some(&own[3]), "nobody picked anything");
+        assert_eq!(fitting(&own, FullAccess), own.last());
         // From a session, too, for the picker.
         let mut t = translator(None);
-        t.id = HarnessId::COPILOT.into();
         let out = with_modes(&mut t, "agent", &["agent", "plan"]);
         let listed = events(&out).into_iter().find_map(|e| match e {
             HarnessEvent::ModesAvailable(modes) => Some(modes.len()),

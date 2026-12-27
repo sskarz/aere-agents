@@ -10,7 +10,7 @@
 //!   its own default; or it asks about everything, where that mode is each
 //!   agent's own idea ([`mode_there`]). It is one of those the new agent offers,
 //!   or it gets no message until the person has picked. By itself the engine
-//!   only picks an agent that offers one.
+//!   only picks an agent that is known to keep to it.
 //! - What was allowed the old one for the session or a site is over.
 //! - No turn is sent a second time: one that was cut off goes on with a short
 //!   message, as at the reset.
@@ -106,9 +106,12 @@ fn percent(p: f64) -> u8 {
 }
 
 impl Core {
-    /// Whether `harness` offers a mode that surely allows no more than `mode`.
+    /// Whether `harness` surely keeps to `mode`: it offers one that allows no
+    /// more, and is one of the two that were seen to ask then. Of the others'
+    /// modes only the names are known.
     fn keeps_to(&self, harness: &HarnessId, mode: PermissionMode) -> bool {
-        mode == PermissionMode::FullAccess || fitting(&self.modes(harness), mode).is_some()
+        let seen = matches!(harness.as_str(), HarnessId::CLAUDE | HarnessId::CODEX);
+        mode == PermissionMode::FullAccess || seen && fitting(&self.modes(harness), mode).is_some()
     }
 
     /// Whether another agent than `thread`'s was cut off in its last turn. A

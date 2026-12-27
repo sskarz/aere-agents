@@ -218,6 +218,11 @@ async fn desk_resting(
         agent.path.clone_from(&path);
         agent.default_permission_mode = "harness-default".into();
     }
+    config.harness.acp = vec![loft_config::CustomAcpConfig {
+        id: OWN.into(),
+        command: path,
+        ..Default::default()
+    }];
     config.threads.when_low = when_low.into();
     change(&mut config);
     let (log, go) = (Log::default(), Arc::new(Notify::new()));
@@ -417,6 +422,8 @@ fn other(harness: &str, left: Option<u8>) -> OtherAgent {
 const CLAUDE: &str = HarnessId::CLAUDE;
 const CODEX: &str = HarnessId::CODEX;
 const OPENCODE: &str = HarnessId::OPENCODE;
+/// One the person added.
+const OWN: &str = "my-agent";
 
 #[tokio::test]
 async fn an_agent_that_runs_low_is_said_and_the_person_picks_who_goes_on() {
@@ -694,16 +701,23 @@ async fn the_name_of_a_mode_is_only_for_the_agent_that_has_it() {
 }
 
 #[tokio::test]
-async fn an_agent_that_would_not_keep_to_the_mode_is_not_taken_without_a_question() {
-    let agents = [(CLAUDE, Some(96.0)), (OPENCODE, Some(1.0))];
-    for when_low in ["most_left", OPENCODE] {
+async fn an_agent_that_may_not_keep_to_the_mode_is_not_taken_without_a_question() {
+    // The second one's list has a mode that sounds right, and no more is known.
+    for (agent, when_low) in [
+        (OPENCODE, "most_left"),
+        (OPENCODE, OPENCODE),
+        (OWN, "most_left"),
+        (OWN, OWN),
+    ] {
+        let agents = [(CLAUDE, Some(96.0)), (agent, Some(1.0))];
         let d = desk(when_low, &agents, |_| {}).await;
         d.send("one").await;
         d.until(|t, _| t.low.is_some()).await;
         let now = d.thread();
         assert_eq!(now.harness.as_str(), CLAUDE);
-        assert_eq!(now.low.unwrap().others, [other(OPENCODE, Some(99))]);
+        assert_eq!(now.low.unwrap().others, [other(agent, Some(99))]);
     }
+    let agents = [(CLAUDE, Some(96.0)), (OPENCODE, Some(1.0))];
     // Where nothing is asked about, there is nothing to keep to.
     let d = desk("most_left", &agents, |_| {}).await;
     d.mode(PermissionMode::FullAccess).await;

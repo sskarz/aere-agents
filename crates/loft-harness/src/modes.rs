@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn with_none_picked_only_a_known_automatic_mode_is_used() {
+    fn with_none_picked_the_automatic_mode_is_used() {
         let at_least = |id: &str| ModeInfo {
             at_least: true,
             ..mode(id)
@@ -383,11 +383,13 @@ mod tests {
             ),
             (vec![mode("acceptEdits"), mode("auto")], Some("auto")),
             (vec![mode("default"), mode("yolo"), mode("mine")], None),
-            (vec![at_least("auto")], None),
+            // Nobody was promised how much it allows.
+            (vec![at_least("auto")], Some("auto")),
             (vec![], None),
         ] {
             assert_eq!(unpicked(&modes).and_then(|m| m.id.as_deref()), id);
         }
+        assert!(fitting(&[at_least("auto")], FullAccess).is_none());
         let only = [at_least("default")];
         assert!(fitting(&only, AskAll).is_none());
         assert!(fitting(&only, FullAccess).is_none());

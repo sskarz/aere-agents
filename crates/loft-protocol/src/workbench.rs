@@ -319,13 +319,11 @@ pub fn picked_mode<'a>(
 }
 
 /// The one of the agent's `modes` that works by itself. A thread whose mode
-/// nobody picked is in it, if there is one.
+/// nobody picked is in it, if there is one, also where nobody knows all that it
+/// allows: it stands for no level that was picked.
 pub fn automatic_mode(modes: &[ModeInfo]) -> Option<&ModeInfo> {
     use crate::PermissionMode::{AcceptEdits, Auto};
-    let of = |level| {
-        let mut modes = modes.iter();
-        modes.find(|m| m.level == Some(level) && !m.at_least)
-    };
+    let of = |level| modes.iter().find(|m| m.level == Some(level));
     of(Auto).or_else(|| of(AcceptEdits))
 }
 
