@@ -615,3 +615,14 @@ fn a_program_that_ends_in_a_turn_cuts_its_commands_off() {
         );
     }
 }
+
+#[test]
+fn what_took_long_says_its_last_words_again_when_it_ends() {
+    let mut desk = in_background(false);
+    desk.say(1, "The server is up.");
+    desk.after(15 * 60);
+    assert_eq!(desk.ends().len(), 1);
+    desk.background(1, 0, false);
+    desk.after(8);
+    assert_eq!(desk.ends(), ["Finished: The server is up."; 2]);
+}

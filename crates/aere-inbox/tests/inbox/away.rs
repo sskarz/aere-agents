@@ -469,3 +469,21 @@ fn news_of_a_deleted_thread_does_not_count() {
     let expected = "3 updates from its threads while you were away.";
     assert_eq!(desk.notices["digest"].1, expected);
 }
+
+#[test]
+fn an_artifact_after_a_report_does_not_hide_it() {
+    let mut desk = Desk::with_threads(1);
+    desk.hear(Event::Left);
+    desk.report(1, "one");
+    desk.hear(Event::Artifact {
+        thread: id(1),
+        card: crate::desk::artifact(1, "new", 1),
+    });
+    desk.end(1, TurnEnd::Finished);
+    desk.turn(1);
+    desk.end(1, TurnEnd::Stopped);
+    desk.after(120);
+    desk.hear(Event::CameBack);
+    let part = &lines(&desk)[0].parts()[0];
+    assert_eq!((part.thread, part.standing), (id(1), Standing::Reported));
+}

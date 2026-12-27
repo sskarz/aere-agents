@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use aere_inbox::{
-    ANSWER_SOURCE, Chat, Event, NotForwarded, Press, Sender, Separation, Source, StartedBy, Talk,
-    Typed, Unsent, separation,
+    ANSWER_SOURCE, Chat, Event, NotForwarded, Press, Sender, Separation, Shown, Source, StartedBy,
+    Talk, Typed, Unsent, separation,
 };
 use aere_wire::Id;
 
@@ -367,4 +367,30 @@ fn a_press_in_a_new_project_begins_its_chat_too() {
     assert!(desk.shown.is_empty());
     assert!(desk.press(Chat::Coordinator, "q", Press::Skip));
     assert_eq!(desk.shown.len(), 1);
+}
+
+#[test]
+fn an_answer_in_a_thread_does_not_begin_the_coordinators_chat() {
+    let mut desk = Desk::empty();
+    desk.start(1);
+    desk.ask_person(Chat::Thread(id(1)), "q");
+    assert_eq!(
+        desk.typed(Chat::Thread(id(1)), None, "Sunday"),
+        Typed::Answer
+    );
+    assert!(desk.shown.is_empty());
+}
+
+#[test]
+fn no_two_cards_have_the_same_name() {
+    let desk = Desk::with_threads(3);
+    let names: std::collections::BTreeSet<_> = desk
+        .shown
+        .iter()
+        .map(|shown| match shown {
+            Shown::Card(card) => card.id,
+            Shown::Away { id, .. } => *id,
+        })
+        .collect();
+    assert_eq!(names.len(), 3);
 }

@@ -624,3 +624,72 @@ fn no_more_than_200_questions_have_a_card_however_many_threads_ask() {
     }
     assert_eq!(desk.shown.len(), 120 + 200);
 }
+
+#[test]
+fn only_what_goes_with_a_turn_goes_with_it() {
+    let both = || {
+        let mut desk = Desk::with_threads(2);
+        desk.ask_person(HERE, "stays");
+        desk.ask(HERE, "goes", which_day());
+        desk.ask(thread(1), "t1", which_day());
+        desk.ask(thread(2), "t2", which_day());
+        desk
+    };
+    let mut desk = both();
+    desk.hear(Event::CoordinatorFree);
+    assert!(!desk.press(HERE, "goes", Press::Skip));
+    for (chat, name) in [(HERE, "stays"), (thread(1), "t1"), (thread(2), "t2")] {
+        assert!(desk.press(chat, name, Press::Skip), "{name}");
+    }
+
+    let mut desk = both();
+    desk.hear(Event::ProgramEnded {
+        thread: id(1),
+        failed: None,
+    });
+    assert!(!desk.press(thread(1), "t1", Press::Skip));
+    assert!(desk.press(thread(2), "t2", Press::Skip));
+
+    let mut desk = both();
+    desk.restart();
+    assert!(!desk.press(HERE, "goes", Press::Skip));
+    assert!(desk.press(HERE, "stays", Press::Skip));
+}
+
+/// Thread 1 asked more in a minute than have a card.
+fn flooded(count: u32) -> Desk {
+    let mut desk = Desk::with_threads(2);
+    for number in 0..count {
+        desk.ask(thread(1), &format!("q{number}"), which_day());
+    }
+    desk
+}
+
+#[test]
+fn a_flood_is_no_other_threads_matter() {
+    let mut desk = flooded(80);
+    for number in 0..31 {
+        desk.ask(thread(2), &format!("r{number}"), which_day());
+    }
+    for number in 1..31 {
+        desk.settled(thread(2), &format!("r{number}"), Settled::Skipped);
+    }
+    assert_eq!(desk.typed(thread(2), None, "Friday"), Typed::Answer);
+
+    let mut desk = flooded(31);
+    for number in 1..30 {
+        desk.settled(thread(1), &format!("q{number}"), Settled::Skipped);
+    }
+    desk.hear(Event::Deleted { thread: id(2) });
+    assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Message);
+}
+
+#[test]
+fn a_question_nobody_counted_outlives_the_turn_when_it_may() {
+    let mut desk = flooded(80);
+    desk.ask_person(thread(1), "one more");
+    desk.end(1, TurnEnd::Finished);
+    desk.after(60);
+    desk.ask(thread(1), "r", which_day());
+    assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Message);
+}
