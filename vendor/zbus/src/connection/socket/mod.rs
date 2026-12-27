@@ -1,3 +1,4 @@
+// Changed for Aere Agents: see AERE.md.
 #[cfg(feature = "p2p")]
 pub mod channel;
 #[cfg(feature = "p2p")]
@@ -19,7 +20,7 @@ use async_io::Async;
 #[cfg(feature = "async-io")]
 use std::sync::Arc;
 use std::{io, mem};
-use tracing::trace;
+use tracing::{debug, trace};
 
 use crate::{
     Message,
@@ -67,6 +68,150 @@ pub trait Socket {
         Self: Sized;
 }
 
+/// The next message on the socket, or nothing if its header fields can't be read.
+async fn receive_next<S: ReadHalf + ?Sized>(
+    socket: &mut S,
+    seq: u64,
+    already_received_bytes: &mut Vec<u8>,
+    #[cfg(unix)] already_received_fds: &mut Vec<OwnedFd>,
+) -> crate::Result<Option<Message>> {
+    #[cfg(unix)]
+    let mut fds = vec![];
+    let mut bytes = if already_received_bytes.len() < MIN_MESSAGE_SIZE {
+        let mut bytes = vec![];
+        if !already_received_bytes.is_empty() {
+            mem::swap(already_received_bytes, &mut bytes);
+        }
+        let mut pos = bytes.len();
+        bytes.resize(MIN_MESSAGE_SIZE, 0);
+        // We don't have enough data to make a proper message header yet.
+        // Some partial read may be in raw_in_buffer, so we try to complete it
+        // until we have MIN_MESSAGE_SIZE bytes
+        //
+        // Given that MIN_MESSAGE_SIZE is 16, this codepath is actually extremely unlikely
+        // to be taken more than once
+        while pos < MIN_MESSAGE_SIZE {
+            let res = socket.recvmsg(&mut bytes[pos..]).await?;
+            let len = {
+                #[cfg(unix)]
+                {
+                    fds.extend(res.1);
+                    res.0
+                }
+                #[cfg(not(unix))]
+                {
+                    res
+                }
+            };
+            pos += len;
+            if len == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to receive message",
+                )
+                .into());
+            }
+        }
+
+        bytes
+    } else {
+        already_received_bytes.drain(..MIN_MESSAGE_SIZE).collect()
+    };
+
+    let (primary_header, fields_len) = PrimaryHeader::read(&bytes)?;
+    let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
+    let body_padding = padding_for_8_bytes(header_len);
+    let body_len = primary_header.body_len() as usize;
+    let total_len = header_len + body_padding + body_len;
+    if total_len > MAX_MESSAGE_SIZE {
+        return Err(crate::Error::ExcessData);
+    }
+
+    // By this point we have a full primary header, so we know the exact length of the complete
+    // message.
+    if !already_received_bytes.is_empty() {
+        // still have some bytes buffered.
+        let pending = total_len - bytes.len();
+        let to_take = std::cmp::min(pending, already_received_bytes.len());
+        bytes.extend(already_received_bytes.drain(..to_take));
+    }
+    let mut pos = bytes.len();
+    bytes.resize(total_len, 0);
+
+    // Read the rest, if any
+    while pos < total_len {
+        let res = socket.recvmsg(&mut bytes[pos..]).await?;
+        let read = {
+            #[cfg(unix)]
+            {
+                fds.extend(res.1);
+                res.0
+            }
+            #[cfg(not(unix))]
+            {
+                res
+            }
+        };
+        pos += read;
+        if read == 0 {
+            return Err(crate::Error::InputOutput(
+                std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to receive message",
+                )
+                .into(),
+            ));
+        }
+    }
+
+    // If we reach here, the message is complete; return it
+    let endian = Endian::from(primary_header.endian_sig());
+
+    #[cfg(unix)]
+    if !already_received_fds.is_empty() {
+        use crate::message::header::PRIMARY_HEADER_SIZE;
+
+        let ctxt = Context::new_dbus(endian, PRIMARY_HEADER_SIZE);
+        let encoded_fields = serialized::Data::new(&bytes[PRIMARY_HEADER_SIZE..header_len], ctxt);
+        let fields: crate::message::Fields<'_> = match encoded_fields.deserialize() {
+            Ok((fields, _)) => fields,
+            Err(e) => {
+                debug!("Passed over a message with a header that can't be read: {e}");
+                return Ok(None);
+            }
+        };
+        let num_required_fds = match fields.unix_fds {
+            Some(num_fds) => num_fds as usize,
+            _ => 0,
+        };
+        let num_pending = num_required_fds
+            .checked_sub(fds.len())
+            .ok_or_else(|| crate::Error::ExcessData)?;
+        // If we had previously received FDs, `num_pending` has to be > 0
+        if num_pending == 0 {
+            return Err(crate::Error::MissingParameter("Missing file descriptors"));
+        }
+        // All previously received FDs must go first in the list.
+        let mut already_received: Vec<_> = already_received_fds.drain(..num_pending).collect();
+        mem::swap(&mut already_received, &mut fds);
+        fds.extend(already_received);
+    }
+
+    let ctxt = Context::new_dbus(endian, 0);
+    #[cfg(unix)]
+    let bytes = serialized::Data::new_fds(bytes, ctxt, fds);
+    #[cfg(not(unix))]
+    let bytes = serialized::Data::new(bytes, ctxt);
+    match Message::from_raw_parts(bytes, seq) {
+        Ok(message) => Ok(Some(message)),
+        Err(crate::Error::Variant(e)) => {
+            debug!("Passed over a message with a header that can't be read: {e}");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The read half of a socket.
 ///
 /// See [`Socket`] for more details.
@@ -96,129 +241,22 @@ pub trait ReadHalf: std::fmt::Debug + Send + Sync + 'static {
         already_received_bytes: &mut Vec<u8>,
         #[cfg(unix)] already_received_fds: &mut Vec<OwnedFd>,
     ) -> crate::Result<Message> {
-        #[cfg(unix)]
-        let mut fds = vec![];
-        let mut bytes = if already_received_bytes.len() < MIN_MESSAGE_SIZE {
-            let mut bytes = vec![];
-            if !already_received_bytes.is_empty() {
-                mem::swap(already_received_bytes, &mut bytes);
-            }
-            let mut pos = bytes.len();
-            bytes.resize(MIN_MESSAGE_SIZE, 0);
-            // We don't have enough data to make a proper message header yet.
-            // Some partial read may be in raw_in_buffer, so we try to complete it
-            // until we have MIN_MESSAGE_SIZE bytes
-            //
-            // Given that MIN_MESSAGE_SIZE is 16, this codepath is actually extremely unlikely
-            // to be taken more than once
-            while pos < MIN_MESSAGE_SIZE {
-                let res = self.recvmsg(&mut bytes[pos..]).await?;
-                let len = {
-                    #[cfg(unix)]
-                    {
-                        fds.extend(res.1);
-                        res.0
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        res
-                    }
-                };
-                pos += len;
-                if len == 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "failed to receive message",
-                    )
-                    .into());
-                }
-            }
-
-            bytes
-        } else {
-            already_received_bytes.drain(..MIN_MESSAGE_SIZE).collect()
-        };
-
-        let (primary_header, fields_len) = PrimaryHeader::read(&bytes)?;
-        let header_len = MIN_MESSAGE_SIZE + fields_len as usize;
-        let body_padding = padding_for_8_bytes(header_len);
-        let body_len = primary_header.body_len() as usize;
-        let total_len = header_len + body_padding + body_len;
-        if total_len > MAX_MESSAGE_SIZE {
-            return Err(crate::Error::ExcessData);
-        }
-
-        // By this point we have a full primary header, so we know the exact length of the complete
-        // message.
-        if !already_received_bytes.is_empty() {
-            // still have some bytes buffered.
-            let pending = total_len - bytes.len();
-            let to_take = std::cmp::min(pending, already_received_bytes.len());
-            bytes.extend(already_received_bytes.drain(..to_take));
-        }
-        let mut pos = bytes.len();
-        bytes.resize(total_len, 0);
-
-        // Read the rest, if any
-        while pos < total_len {
-            let res = self.recvmsg(&mut bytes[pos..]).await?;
-            let read = {
+        // A message whose header fields can't be read is passed over. It was taken off the socket
+        // whole, so the next one is where it is looked for, and whoever sent it doesn't end the
+        // connection for everybody else.
+        loop {
+            let message = receive_next(
+                self,
+                seq,
+                already_received_bytes,
                 #[cfg(unix)]
-                {
-                    fds.extend(res.1);
-                    res.0
-                }
-                #[cfg(not(unix))]
-                {
-                    res
-                }
-            };
-            pos += read;
-            if read == 0 {
-                return Err(crate::Error::InputOutput(
-                    std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "failed to receive message",
-                    )
-                    .into(),
-                ));
+                already_received_fds,
+            )
+            .await?;
+            if let Some(message) = message {
+                return Ok(message);
             }
         }
-
-        // If we reach here, the message is complete; return it
-        let endian = Endian::from(primary_header.endian_sig());
-
-        #[cfg(unix)]
-        if !already_received_fds.is_empty() {
-            use crate::message::header::PRIMARY_HEADER_SIZE;
-
-            let ctxt = Context::new_dbus(endian, PRIMARY_HEADER_SIZE);
-            let encoded_fields =
-                serialized::Data::new(&bytes[PRIMARY_HEADER_SIZE..header_len], ctxt);
-            let fields: crate::message::Fields<'_> = encoded_fields.deserialize()?.0;
-            let num_required_fds = match fields.unix_fds {
-                Some(num_fds) => num_fds as usize,
-                _ => 0,
-            };
-            let num_pending = num_required_fds
-                .checked_sub(fds.len())
-                .ok_or_else(|| crate::Error::ExcessData)?;
-            // If we had previously received FDs, `num_pending` has to be > 0
-            if num_pending == 0 {
-                return Err(crate::Error::MissingParameter("Missing file descriptors"));
-            }
-            // All previously received FDs must go first in the list.
-            let mut already_received: Vec<_> = already_received_fds.drain(..num_pending).collect();
-            mem::swap(&mut already_received, &mut fds);
-            fds.extend(already_received);
-        }
-
-        let ctxt = Context::new_dbus(endian, 0);
-        #[cfg(unix)]
-        let bytes = serialized::Data::new_fds(bytes, ctxt, fds);
-        #[cfg(not(unix))]
-        let bytes = serialized::Data::new(bytes, ctxt);
-        Message::from_raw_parts(bytes, seq)
     }
 
     /// Attempt to receive bytes from the socket.

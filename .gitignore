@@ -1,5 +1,6 @@
 # Changed for Aere Agents.
 /target
+/vendor/*/target
 /.dev-home
 *.swp
 .DS_Store

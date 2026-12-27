@@ -1,7 +1,7 @@
 // Changed for Aere Agents: see AERE.md.
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
-    de::{Error, SeqAccess, Visitor},
+    de::{Error, IgnoredAny, SeqAccess, Visitor},
     ser::{SerializeSeq, SerializeStruct},
 };
 use std::{borrow::Cow, num::NonZeroU32};
@@ -105,6 +105,45 @@ impl<'de: 'f, 'f> Deserialize<'de> for Fields<'f> {
     }
 }
 
+/// The code and the value of a header field, or nothing for one that zbus doesn't know: its value
+/// is only passed over, since as a [`Value`] it could take many times the memory of its bytes.
+struct Field<'f>(Option<(FieldCode, Value<'f>)>);
+
+impl<'de: 'f, 'f> Deserialize<'de> for Field<'f> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_tuple(2, FieldVisitor)
+    }
+}
+
+struct FieldVisitor;
+
+impl<'de> Visitor<'de> for FieldVisitor {
+    type Value = Field<'de>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the code and the value of a D-Bus message header field")
+    }
+
+    fn visit_seq<V>(self, mut visitor: V) -> Result<Field<'de>, V::Error>
+    where
+        V: SeqAccess<'de>,
+    {
+        let code = visitor
+            .next_element::<FieldCode>()?
+            .ok_or_else(|| V::Error::invalid_length(0, &self))?;
+        let field = match code {
+            FieldCode::Unknown => visitor.next_element::<IgnoredAny>()?.map(|_| Field(None)),
+            _ => visitor
+                .next_element::<Value<'de>>()?
+                .map(|value| Field(Some((code, value)))),
+        };
+        field.ok_or_else(|| V::Error::invalid_length(1, &self))
+    }
+}
+
 struct FieldsVisitor;
 
 impl<'de> Visitor<'de> for FieldsVisitor {
@@ -119,13 +158,15 @@ impl<'de> Visitor<'de> for FieldsVisitor {
         V: SeqAccess<'de>,
     {
         let mut fields = Fields::new();
-        while let Some((code, value)) = visitor.next_element::<(FieldCode, Value<'de>)>()? {
+        while let Some(field) = visitor.next_element::<Field<'de>>()? {
+            // The D-Bus specification asks for a field that isn't known to be ignored.
+            let Some((code, value)) = field.0 else {
+                continue;
+            };
             match code {
-                FieldCode::Invalid => {
-                    return Err(V::Error::custom("0 is not the code of a header field"));
+                FieldCode::Invalid | FieldCode::Unknown => {
+                    return Err(V::Error::custom("not the code of a header field"));
                 }
-                // The D-Bus specification asks for these to be ignored.
-                FieldCode::Unknown => (),
                 FieldCode::Path => {
                     fields.path = Some(ObjectPath::try_from(value).map_err(V::Error::custom)?)
                 }
