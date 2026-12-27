@@ -833,3 +833,26 @@ fn a_refused_message_says_nothing_about_what_is_gone() {
     desk.after(600);
     assert!(desk.told.is_empty(), "{:?}", desk.told);
 }
+
+#[test]
+fn a_hidden_threads_newest_goes_before_anothers_older_one() {
+    let mut desk = Desk::with_threads(12);
+    desk.hear(Event::CoordinatorBusy);
+    desk.report(12, "one");
+    for number in 1..=11 {
+        desk.end(number, TurnEnd::Failed("No network".into()));
+        desk.hear(Event::Hidden {
+            thread: id(number),
+            is: true,
+        });
+    }
+    desk.after(20);
+    desk.report(12, "two");
+    desk.hear(Event::CoordinatorFree);
+    desk.after(130);
+    assert!(
+        desk.last_told().contains("Outcome: one"),
+        "{}",
+        desk.last_told()
+    );
+}

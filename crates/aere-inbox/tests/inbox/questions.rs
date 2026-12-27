@@ -575,20 +575,32 @@ fn a_crash_closes_every_question() {
 }
 
 #[test]
-fn questions_nobody_counted_are_no_answer_either() {
-    let mut desk = Desk::with_threads(1);
-    for number in 0..80 {
-        desk.ask(thread(1), &format!("q{number}"), which_day());
+fn a_question_too_many_is_skipped_at_once() {
+    for chat in [HERE, thread(1)] {
+        let mut desk = Desk::with_threads(1);
+        for number in 0..80 {
+            desk.ask_person(chat, &format!("q{number}"));
+        }
+        // 30 in a minute have a card, and 32 more are known.
+        let skipped: Vec<_> = (62..80)
+            .map(|number| (chat, format!("q{number}"), Reply::Skip))
+            .collect();
+        assert_eq!(desk.answers, skipped);
+        for number in 1..61 {
+            desk.settled(chat, &format!("q{number}"), Settled::Skipped);
+        }
+        assert_eq!(
+            desk.typed(chat, None, "Friday"),
+            Typed::Message,
+            "q61 waits too"
+        );
+        desk.settled(chat, "q61", Settled::Skipped);
+        assert_eq!(desk.typed(chat, None, "Friday"), Typed::Answer);
+        desk.restart();
+        desk.after(60);
+        desk.ask_person(chat, "r");
+        assert_eq!(desk.typed(chat, None, "Friday"), Typed::Answer);
     }
-    for number in 1..79 {
-        desk.settled(thread(1), &format!("q{number}"), Settled::Skipped);
-    }
-    assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Message);
-    assert!(desk.answers.is_empty());
-    desk.end(1, TurnEnd::Finished);
-    desk.after(60);
-    desk.ask(thread(1), "r", which_day());
-    assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Answer);
 }
 
 #[test]
@@ -685,11 +697,28 @@ fn a_flood_is_no_other_threads_matter() {
 }
 
 #[test]
-fn a_question_nobody_counted_outlives_the_turn_when_it_may() {
-    let mut desk = flooded(80);
+fn a_question_without_a_card_outlives_the_turn_when_it_may() {
+    let mut desk = flooded(31);
     desk.ask_person(thread(1), "one more");
     desk.end(1, TurnEnd::Finished);
     desk.after(60);
     desk.ask(thread(1), "r", which_day());
     assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Message);
+    desk.settled(thread(1), "one more", Settled::Skipped);
+    assert_eq!(desk.typed(thread(1), None, "Friday"), Typed::Answer);
+}
+
+#[test]
+fn a_skipped_question_keeps_only_its_own_chat_busy() {
+    for (chat, is_told) in [(thread(1), true), (HERE, false)] {
+        let mut desk = Desk::with_threads(1);
+        for number in 0..63 {
+            desk.ask_person(chat, &format!("q{number}"));
+        }
+        desk.report(1, "one");
+        desk.after(20);
+        assert_eq!(!desk.told.is_empty(), is_told);
+        desk.hear(Event::CoordinatorFree);
+        assert_eq!(desk.told.len(), 1);
+    }
 }

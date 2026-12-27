@@ -39,6 +39,7 @@
 //!   show no Allow on it and point to the thread, where all of it is shown and Allow works.
 //! - A request's id is one the engine makes new for each request, never the agent's own number: agents count from 1 again. The engine
 //!   keeps the way back to that number (piece 12).
+//! - A question that comes while 32 of the same chat already wait without a card is skipped at once ([`Reply::Skip`]).
 //! - An answer goes only to the request with that id. After a restart most of them are gone: such an answer is dropped.
 //! - An answer to a question that hides it is in memory only. When the engine is killed before it went out, it is lost.
 //! - What [`Inbox::may_forward`] allows is the person's newest message to the coordinator, the one that was [`Typed::Message`]. An

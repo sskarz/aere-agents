@@ -313,8 +313,7 @@ impl std::error::Error for Unreadable {}
 #[derive(Serialize, Deserialize)]
 struct Unshown {
     chat: Chat,
-    /// `None`: this and any number of others. There were too many to know each.
-    request: Option<Id>,
+    request: Id,
     holds_turn: bool,
 }
 
@@ -593,7 +592,7 @@ impl Inbox {
                 holds_turn,
             } => self.asked(now, chat, request, wants, holds_turn),
             Event::Settled { chat, request, how } => {
-                self.drop_asks(|of, one, _| of == chat && one == Some(request), &how);
+                self.drop_asks(|of, one, _| of == chat && one == request, &how);
             }
             Event::TurnEnded {
                 thread,
@@ -970,26 +969,35 @@ impl Inbox {
         self.close(&ask, said);
     }
 
+    /// Too many wait for this one to get a card.
     fn went_unshown(&mut self, chat: Chat, request: Id, holds_turn: bool) {
-        let unshown = &mut self.kept.unshown;
-        let of_chat = || unshown.iter().filter(|one| one.chat == chat);
-        let request = (of_chat().count() < MAX_ASKS).then_some(request);
-        let is_there = |one: &Unshown| one.request == request && one.holds_turn == holds_turn;
-        if !of_chat().any(is_there) {
-            unshown.push(Unshown {
+        let of_chat = || self.kept.unshown.iter().filter(|one| one.chat == chat);
+        if of_chat().any(|one| one.request == request) {
+            return;
+        }
+        if of_chat().count() < MAX_ASKS {
+            self.kept.unshown.push(Unshown {
                 chat,
                 request,
                 holds_turn,
+            });
+        } else {
+            // One that nobody remembers would make a typed answer go to another question.
+            self.is_free &= chat != Chat::Coordinator;
+            self.step(Do::Answer {
+                chat,
+                request,
+                reply: Reply::Skip,
             });
         }
     }
 
     /// `which`: by chat, request and whether it goes with the turn.
-    fn drop_asks(&mut self, which: impl Fn(Chat, Option<Id>, bool) -> bool, how: &Settled) {
+    fn drop_asks(&mut self, which: impl Fn(Chat, Id, bool) -> bool, how: &Settled) {
         self.kept
             .unshown
             .retain(|one| !which(one.chat, one.request, one.holds_turn));
-        let which = |ask: &mut Ask| which(ask.chat, Some(ask.request), ask.holds_turn);
+        let which = |ask: &mut Ask| which(ask.chat, ask.request, ask.holds_turn);
         let dropped: Vec<Ask> = self.kept.asks.extract_if(.., which).collect();
         for ask in dropped {
             self.close(&ask, ask.ended(how));
@@ -1181,12 +1189,22 @@ impl Inbox {
         left: Left,
         words: Option<String>,
     ) {
+        let thread = &self.kept.threads[&id];
+        let from = thread.about.label();
+        let (report, silence) = if thread.is_after_report {
+            ("after its report", "(It said nothing after its report.)")
+        } else {
+            (
+                "without a report",
+                "(It said nothing at the end of its turn.)",
+            )
+        };
         let nothing = |text: &str| words.clone().unwrap_or_else(|| text.to_owned());
         let (how, what, text, news) = match how {
-            TurnEnd::Failed(why) => ("Failed", "failed", why, Some(News::Failed)),
+            TurnEnd::Failed(why) => ("Failed", "failed".into(), why, Some(News::Failed)),
             TurnEnd::PlanDeclined => (
                 "Plan declined",
-                "showed its plan and the person declined it; it waits for the person",
+                "showed its plan and the person declined it; it waits for the person".to_owned(),
                 nothing("(It waits for the person to say what to change.)"),
                 // It was the person who said no.
                 None,
@@ -1194,26 +1212,28 @@ impl Inbox {
             TurnEnd::Finished | TurnEnd::Stopped => (
                 "Finished",
                 match left {
-                    Left::Nothing => "finished its turn without a report",
+                    Left::Nothing => format!("finished its turn {report}"),
                     Left::Running => {
-                        "ended its turn without a report; a command it started still runs in the background"
+                        format!(
+                            "ended its turn {report}; a command it started still runs in the background"
+                        )
                     }
-                    Left::Stopped => {
-                        "ended its turn without a report; a command it started in the background was stopped before it ended"
-                    }
+                    Left::Stopped => format!(
+                        "ended its turn {report}; a command it started in the background was stopped before it ended"
+                    ),
                 },
-                nothing("(It said nothing at the end of its turn.)"),
+                nothing(silence),
                 Some(News::Ended),
             ),
         };
         let text = single_line(&text, WORDS);
         self.show_kind(CardKind::Ended {
             thread: Some(id),
-            from: self.kept.threads[&id].about.label(),
+            from,
             text: text.clone(),
             how: how.into(),
         });
-        self.note(now, id, what, &text, news == Some(News::Failed), None);
+        self.note(now, id, &what, &text, news == Some(News::Failed), None);
         if let Some(news) = news {
             self.news(id, news);
         }

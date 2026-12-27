@@ -585,6 +585,9 @@ fn what_comes_after_a_report_about_the_background_is_told() {
     desk.background(1, 0, false);
     desk.after(8);
     assert_eq!(desk.ends(), ["Finished: Three tests failed."]);
+    desk.after(120);
+    let told = "finished its turn after its report. Outcome: Three tests failed.";
+    assert!(desk.last_told().contains(told), "{}", desk.last_told());
 
     let mut desk = reported();
     desk.hear(Event::ProgramEnded {
@@ -596,9 +599,19 @@ fn what_comes_after_a_report_about_the_background_is_told() {
 
 #[test]
 fn a_program_that_ends_in_a_turn_cuts_its_commands_off() {
-    for has_reported in [false, true] {
+    for (has_reported, expected) in [
+        (
+            false,
+            "ended its turn without a report; a command it started in the background was stopped before it ended. Outcome: It builds.",
+        ),
+        (
+            true,
+            "ended its turn after its report; a command it started in the background was stopped before it ended. Outcome: (It said nothing after its report.)",
+        ),
+    ] {
         let mut desk = Desk::with_threads(1);
         desk.background(1, 1, false);
+        desk.say(1, "It builds.");
         if has_reported {
             desk.report(1, "The build started");
         }
@@ -608,11 +621,7 @@ fn a_program_that_ends_in_a_turn_cuts_its_commands_off() {
         });
         assert_eq!(desk.ends().len(), 1);
         desk.after(20);
-        assert!(
-            desk.last_told().contains("was stopped before it ended"),
-            "{}",
-            desk.last_told()
-        );
+        assert!(desk.last_told().contains(expected), "{}", desk.last_told());
     }
 }
 

@@ -105,6 +105,8 @@ pub(crate) struct Thread {
     pub turn: Turn,
     /// It reported in this turn: the end of it needs no card.
     pub has_reported: bool,
+    /// The same, also when it went on after the report.
+    pub is_after_report: bool,
     /// It said with its report that it is done.
     pub is_done: bool,
     pub has_failed: bool,
@@ -141,6 +143,7 @@ impl Thread {
             about,
             turn: Turn::None,
             has_reported: false,
+            is_after_report: false,
             is_done: false,
             has_failed: false,
             is_resolved: false,
@@ -170,6 +173,7 @@ impl Thread {
         self.took_over = self.hold.take().is_some();
         self.is_for_person = for_person;
         self.has_reported = false;
+        self.is_after_report = false;
         self.is_done = false;
         self.has_failed = false;
         self.is_resolved = false;
@@ -179,8 +183,10 @@ impl Thread {
 
     pub fn reported(&mut self, is_done: bool) {
         self.is_done = is_done;
+        self.is_after_report = true;
+        // The report has what was said before it, and not what is said after it.
+        self.words = None;
         if let Some(hold) = &mut self.hold {
-            // It has what was said before it, and not what is said after it.
             hold.had_reported = true;
             hold.said_more = false;
         } else {
