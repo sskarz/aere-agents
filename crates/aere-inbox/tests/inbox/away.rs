@@ -350,10 +350,12 @@ fn only_a_plain_phrase_about_the_work_is_used() {
             "looking through 3 repos and the website",
             "looking through 3 repos and the website",
         ),
+        ("Using the GitHub repos", "using the GitHub repos"),
     ];
     for (answer, used) in good {
         assert_eq!(accept(answer).as_deref(), Some(used));
     }
+    let long = format!("Inspecting the repos {}", "a".repeat(80));
     let refused = [
         ("", "nothing"),
         ("Inspecting", "one word"),
@@ -372,6 +374,10 @@ fn only_a_plain_phrase_about_the_work_is_used() {
             "how it stands, as if it were the work",
         ),
         ("Bring the repos together", "not an -ing form"),
+        ("Inspected the repos", "not an -ing form either"),
+        ("Insp\u{E9}cting the repos", "a word that isn't plain"),
+        ("Baking the big cake", "it shares only a small word"),
+        (long.as_str(), "twelve words or less, but long ones"),
         (
             "Inspecting the repos and the website and then all of the other things that were there",
             "too long",
@@ -477,7 +483,7 @@ fn an_artifact_after_a_report_does_not_hide_it() {
     desk.report(1, "one");
     desk.hear(Event::Artifact {
         thread: id(1),
-        card: crate::desk::artifact(1, "new", 1),
+        card: crate::desk::artifact(1, "saved", 1),
     });
     desk.end(1, TurnEnd::Finished);
     desk.turn(1);
@@ -486,4 +492,46 @@ fn an_artifact_after_a_report_does_not_hide_it() {
     desk.hear(Event::CameBack);
     let part = &lines(&desk)[0].parts()[0];
     assert_eq!((part.thread, part.standing), (id(1), Standing::Reported));
+}
+
+#[test]
+fn a_phrase_shares_a_word_that_means_something() {
+    let ask = "Look at this code with care";
+    let input = PhraseInput::new(ask, &[ask], None).expect("it was asked something");
+    assert!(Phrase::accept("Baking cakes with love", &input).is_none());
+    assert!(Phrase::accept("Reading this again", &input).is_none());
+    assert!(Phrase::accept("Reading old code", &input).is_some());
+}
+
+#[test]
+fn how_a_thread_stands_goes_by_its_last_news() {
+    let stands = |before: fn(&mut Desk), while_away: fn(&mut Desk)| {
+        let mut desk = Desk::with_threads(1);
+        before(&mut desk);
+        desk.hear(Event::Left);
+        while_away(&mut desk);
+        desk.after(120);
+        desk.hear(Event::CameBack);
+        lines(&desk)[0].parts()[0].standing
+    };
+    let makes: fn(&mut Desk) = |desk| {
+        let card = crate::desk::artifact(1, "saved", 1);
+        desk.hear(Event::Artifact {
+            thread: id(1),
+            card,
+        });
+    };
+    let ends: fn(&mut Desk) = |desk| desk.end(1, TurnEnd::Finished);
+    let reports: fn(&mut Desk) = |desk| {
+        desk.report(1, "one");
+        desk.end(1, TurnEnd::Finished);
+    };
+    let fails_and_is_stopped: fn(&mut Desk) = |desk| {
+        desk.end(1, TurnEnd::Failed("No network".into()));
+        desk.turn(1);
+        desk.end(1, TurnEnd::Stopped);
+    };
+    assert_eq!(stands(reports, makes), Standing::Reported);
+    assert_eq!(stands(ends, makes), Standing::Paused);
+    assert_eq!(stands(|_| (), fails_and_is_stopped), Standing::Failed);
 }
