@@ -28,7 +28,10 @@ The lists, roles and skills are the same. Reading a call is stricter, and answer
 - A note named `con.md` or the like is refused: Windows takes it for a device.
 - A long answer is also held to a number of bytes: one character can go on for megabytes.
 
-Left as they are, because the bytes are to be the same as the Mac app's: no tool or skill says what the `<untrusted …>` fence means. Worth a sentence in the skill, in both apps at once.
+Left as they are, because the bytes are to be the same as the Mac app's. Each is worth changing in the skills, in both apps at once:
+
+- No tool or skill says what the `<untrusted …>` fence means.
+- `aere-projects` and `aere-memory` ask for a rule's `source:` in the person's exact words. `aere-notes` takes only whole sentences of theirs, and says so when it refuses one.
 
 ## Ours or agentloft's
 
@@ -57,4 +60,5 @@ These have nothing of ours beside them:
 - `Seat::instructions` takes the browser part's words from outside: they are the browser piece's.
 - A new agent in `Agent::ALL` changes the lists, so record them again, or say in the test why they differ.
 - On a Mac, install the skills' `text(true)`. The browser app writes the same files, and each would undo the other's.
+- Why a note is refused is in `aere-notes`' words: pass them on as a `Refusal`. A save needs what the person typed in the project's chats only when `aere_notes::claims_rule` says so of its text.
 - `aere-projects` names `~/.aere/copies` as the place of threads' copies. Keep the folder there or change the skill in both apps.
