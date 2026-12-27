@@ -23,6 +23,19 @@ pub fn id(number: u32) -> Id {
     Uuid::from_u128(0xAE0E_0000 + u128::from(number)).into()
 }
 
+/// The id of the request that a test calls `name`.
+pub fn named(name: &str) -> Id {
+    let mut bytes = [0; 16];
+    bytes[..name.len()].copy_from_slice(name.as_bytes());
+    Uuid::from_bytes(bytes).into()
+}
+
+fn name_of(request: Id) -> String {
+    let bytes = Uuid::from(request).into_bytes();
+    let name = String::from_utf8(bytes.to_vec()).expect("a test's own name");
+    name.trim_end_matches('\0').to_owned()
+}
+
 pub fn about(number: u32, title: &str) -> About {
     About {
         number,
@@ -133,7 +146,7 @@ impl Desk {
                     chat,
                     request,
                     reply,
-                } => self.answers.push((chat, request, reply)),
+                } => self.answers.push((chat, name_of(request), reply)),
                 Do::Resolve(thread) => self.resolved.push(thread),
                 Do::Notify { key, title, body } => {
                     self.notices.insert(key, (title, body));
@@ -190,6 +203,16 @@ impl Desk {
         });
     }
 
+    /// A question that the agent asked with `ask_person`: it doesn't wait for the answer.
+    pub fn ask_person(&mut self, chat: Chat, request: &str) {
+        self.hear(Event::Asked {
+            chat,
+            request: named(request),
+            wants: Wants::Question(Question::new("Which?", vec![])),
+            holds_turn: false,
+        });
+    }
+
     pub fn say(&mut self, number: u32, words: &str) {
         self.hear(Event::Said {
             thread: id(number),
@@ -226,7 +249,7 @@ impl Desk {
     pub fn ask(&mut self, chat: Chat, request: &str, question: Question) {
         self.hear(Event::Asked {
             chat,
-            request: request.into(),
+            request: named(request),
             wants: Wants::Question(question),
             holds_turn: true,
         });
@@ -235,7 +258,7 @@ impl Desk {
     pub fn ask_leave(&mut self, number: u32, request: &str, kind: &str) {
         self.hear(Event::Asked {
             chat: Chat::Thread(id(number)),
-            request: request.into(),
+            request: named(request),
             wants: Wants::Permission {
                 tool: "Run rm -r build".into(),
                 kind: kind.into(),
@@ -248,19 +271,24 @@ impl Desk {
     pub fn settled(&mut self, chat: Chat, request: &str, how: Settled) {
         self.hear(Event::Settled {
             chat,
-            request: request.into(),
+            request: named(request),
             how,
         });
     }
 
     pub fn typed(&mut self, at: Chat, under: Option<(Chat, &str)>, words: &str) -> Typed {
-        let typed = self.inbox.typed(self.now, at, under, words);
+        let typed = self.inbox.typed(
+            self.now,
+            at,
+            under.map(|(chat, name)| (chat, named(name))),
+            words,
+        );
         self.work();
         typed
     }
 
     pub fn press(&mut self, chat: Chat, request: &str, press: Press<'_>) -> bool {
-        let is_sent = self.inbox.pressed(self.now, chat, request, press);
+        let is_sent = self.inbox.pressed(self.now, chat, named(request), press);
         self.work();
         is_sent
     }
@@ -290,13 +318,14 @@ impl Desk {
 
     /// What the card of a thread's question says about its answer.
     pub fn answer_on_card(&self, of: &str) -> Option<String> {
+        let of = named(of).to_string();
         self.cards().into_iter().find_map(|card| match card {
             CardKind::Question {
                 request, answer, ..
             }
             | CardKind::Permission {
                 request, answer, ..
-            } if request == of => answer.clone(),
+            } if *request == of => answer.clone(),
             _ => None,
         })
     }

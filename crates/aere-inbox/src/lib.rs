@@ -28,7 +28,18 @@
 //! - Notifications and answers to a running program are in no transaction: the one step that was going on when the engine was killed may
 //!   be done again. A notification replaces itself, and the program that waited for the answer is gone.
 //!
-//! The bytes hold what agents and people said: they belong where only the person can read them, and in no log.
+//! The bytes hold what agents and people said, answers too: they belong where only the person can read them, and in no log.
+//!
+//! # What the engine has to see to
+//!
+//! - A press and typed words come from an app of the person's, never from an agent. A permission is allowed for what the agent really
+//!   asked, not for the words on the card.
+//! - An answer goes only to the request with that id. After a restart most of them are gone: such an answer is dropped.
+//! - An answer to a question that hides it is in memory only. When the engine is killed before it went out, it is lost.
+//! - What [`Inbox::may_forward`] allows is the person's newest message to the coordinator, the one that was [`Typed::Message`]. An
+//!   answer is none.
+//! - How many threads, artifacts and signs of life an agent may bring about is limited where they are made.
+//! - Bytes that are [`Unreadable`] are put aside, not written over, and [`Inbox::new`] goes on after the last step that was done.
 //!
 //! Beside the inbox: limits on agents writing to each other ([`Talk`]), who a message comes from ([`Source`]) and where a new thread
 //! works ([`separation`]).

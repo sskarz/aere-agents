@@ -166,17 +166,17 @@ fn no_line_after_a_moment_or_without_news() {
 #[test]
 fn a_box_nobody_wrote_in_shows_the_newest_line() {
     let mut desk = Desk::empty();
-    desk.start(1);
-    for _ in 0..2 {
+    for number in [1, 2] {
+        desk.start(number);
         desk.hear(Event::Left);
-        desk.turn(1);
-        desk.end(1, TurnEnd::Finished);
+        desk.turn(number);
+        desk.end(number, TurnEnd::Finished);
         desk.after(120);
         desk.hear(Event::CameBack);
     }
     assert!(desk.shown.is_empty());
     let words = desk.inbox.away_line().map(AwayLine::words);
-    assert_eq!(words.as_deref(), Some("Paused: Task 1."));
+    assert_eq!(words.as_deref(), Some("Paused: Task 2."));
     desk.restart();
     assert!(desk.inbox.away_line().is_none(), "old news by then");
     desk.hear(Event::PersonWrote(Chat::Coordinator));
@@ -200,13 +200,18 @@ fn a_deleted_or_hidden_thread_is_not_in_the_line() {
     assert_eq!(lines(&desk)[0].words(), "Paused: Task 3.");
 
     let mut desk = Desk::empty();
-    desk.start(1);
     desk.hear(Event::Left);
-    desk.turn(1);
-    desk.end(1, TurnEnd::Finished);
+    for number in [1, 2] {
+        desk.start(number);
+        desk.turn(number);
+        desk.end(number, TurnEnd::Finished);
+    }
     desk.after(600);
     desk.hear(Event::CameBack);
     desk.hear(Event::Deleted { thread: id(1) });
+    let words = desk.inbox.away_line().map(AwayLine::words);
+    assert_eq!(words.as_deref(), Some("Paused: Task 2."));
+    desk.hear(Event::Deleted { thread: id(2) });
     assert!(desk.inbox.away_line().is_none(), "nobody is left in it");
 }
 
@@ -375,4 +380,73 @@ fn only_a_plain_phrase_about_the_work_is_used() {
     for (answer, why) in refused {
         assert_eq!(accept(answer), None, "{why}");
     }
+}
+
+#[test]
+fn each_question_has_its_own_notification() {
+    let mut desk = Desk::with_threads(2);
+    desk.hear(Event::Left);
+    desk.ask_leave(1, "p", "execute");
+    desk.ask_leave(2, "p", "execute");
+    desk.ask_person(Chat::Coordinator, "p");
+    assert_eq!(
+        desk.notices.len(),
+        2,
+        "the coordinator's own stands in its chat"
+    );
+    desk.press(Chat::Thread(id(1)), "p", Press::Deny);
+    let titles: Vec<_> = desk
+        .notices
+        .values()
+        .map(|(title, _)| title.as_str())
+        .collect();
+    assert_eq!(titles, ["t2 \u{B7} Task 2 needs you"]);
+}
+
+#[test]
+fn news_counts_on_after_the_list_is_full() {
+    let mut desk = Desk::with_threads(1);
+    desk.hear(Event::Left);
+    for number in 0..250 {
+        let card = crate::desk::artifact(number, "saved", 1);
+        desk.hear(Event::Artifact {
+            thread: id(1),
+            card,
+        });
+    }
+    let body = |desk: &Desk| desk.notices.values().next().map(|(_, body)| body.clone());
+    desk.end(1, TurnEnd::Finished);
+    let expected = "251 updates from its threads while you were away.";
+    assert_eq!(body(&desk).as_deref(), Some(expected));
+    desk.turn(1);
+    desk.end(1, TurnEnd::Failed("No network".into()));
+    let expected = "252 updates from its threads while you were away.";
+    assert_eq!(body(&desk).as_deref(), Some(expected));
+}
+
+#[test]
+fn how_a_thread_stands_goes_by_the_last_that_happened() {
+    let mut desk = Desk::with_threads(3);
+    desk.hear(Event::Left);
+    desk.report(1, "Done");
+    let card = crate::desk::artifact(1, "saved", 1);
+    desk.hear(Event::Artifact {
+        thread: id(1),
+        card,
+    });
+    desk.end(1, TurnEnd::Finished);
+    desk.end(2, TurnEnd::Failed("No network".into()));
+    desk.hear(Event::Resolved {
+        thread: id(2),
+        is: true,
+    });
+    desk.end(3, TurnEnd::Stopped);
+    desk.after(120);
+    desk.hear(Event::CameBack);
+    let words = "Finished: Task 2. Reported back: Task 1.";
+    assert_eq!(
+        lines(&desk)[0].words(),
+        words,
+        "a thread at rest without news isn't in it"
+    );
 }

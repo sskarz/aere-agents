@@ -11,7 +11,7 @@ use aere_inbox::{
 };
 use aere_wire::{CardKind, Id, Question};
 
-use crate::desk::{about, artifact, chance, choices, id, lines};
+use crate::desk::{about, artifact, chance, choices, id, lines, named};
 
 const THREADS: u32 = 5;
 
@@ -47,9 +47,23 @@ struct Disk {
     reports: BTreeSet<String>,
     /// Those the coordinator read by itself.
     read: BTreeSet<String>,
-    answered: BTreeSet<String>,
+    answered: BTreeSet<Id>,
+    /// How many threads were told as cut off by a restart.
+    cut_off: usize,
     since_person: u32,
     is_busy: bool,
+}
+
+/// What happened, for the checks at the end.
+#[derive(Clone, Default)]
+struct World {
+    threads: BTreeSet<Id>,
+    running: BTreeSet<Id>,
+    /// Reports that were taken.
+    reports: Vec<(Id, String)>,
+    /// What the person answered.
+    answers: Vec<(Chat, Id)>,
+    cut_off: usize,
 }
 
 struct Run {
@@ -60,13 +74,12 @@ struct Run {
     /// Counts what is said, so that every word of a thread is its own.
     count: u32,
     restarts: u64,
-    /// Reports that were taken and written down.
-    taken: Vec<(Id, String)>,
-    /// The same, not written down yet.
-    fresh: Option<(Id, String)>,
-    asked: Vec<(Chat, String)>,
-    /// Since the last message something about a hidden thread may have been left out.
-    may_miss_hidden: bool,
+    world: World,
+    /// The same, as far as it is on the disk.
+    written: World,
+    asked: Vec<(Chat, Id)>,
+    /// About hidden threads: a message said that something was left out, and it may have been these.
+    excused: Vec<(Id, String)>,
     hidden: BTreeSet<Id>,
     /// This run deletes and hides threads.
     is_rough: bool,
@@ -86,10 +99,10 @@ impl Run {
             disk: Disk::default(),
             count: 0,
             restarts: 0,
-            taken: Vec::new(),
-            fresh: None,
+            world: World::default(),
+            written: World::default(),
             asked: Vec::new(),
-            may_miss_hidden: false,
+            excused: Vec::new(),
             hidden: BTreeSet::new(),
             is_rough: seed % 2 == 1,
             is_simple: seed.is_multiple_of(4),
@@ -114,7 +127,8 @@ impl Run {
     /// Whatever isn't on the disk is gone.
     fn restart(&mut self) {
         self.restarts += 1;
-        self.fresh = None;
+        self.world = self.written.clone();
+        self.world.cut_off += std::mem::take(&mut self.world.running).len();
         self.disk.is_busy = false;
         self.now = Duration::from_secs(u64::from(self.random.below(100)));
         self.inbox = Inbox::open(
@@ -126,22 +140,27 @@ impl Run {
         .expect("the engine wrote it itself");
     }
 
-    /// Writes down and does, or is killed on the way.
-    fn work(&mut self) {
+    /// Does all there is to do.
+    fn finish(&mut self) {
+        while self.work() {}
+    }
+
+    /// Writes down and does, or is killed on the way. Whether there is more to do: other things happen meanwhile.
+    fn work(&mut self) -> bool {
         loop {
             if self.is_killed() {
                 self.restart();
             }
             if let Some(bytes) = self.inbox.to_save() {
                 self.disk.inbox = bytes;
-                self.taken.extend(self.fresh.take());
+                self.written = self.world.clone();
             }
             if self.is_killed() {
                 self.restart();
                 continue;
             }
             let Some(step) = self.inbox.next().cloned() else {
-                return;
+                return false;
             };
             assert!(step.number > self.disk.done, "{step:?} was done already");
             if matches!(step.what, Do::Tell(_)) && self.random.one_in(5) {
@@ -156,6 +175,9 @@ impl Run {
                 continue;
             }
             self.inbox.done(self.now, number);
+            if self.random.one_in(3) {
+                return true;
+            }
         }
     }
 
@@ -171,13 +193,14 @@ impl Run {
                     }
                 }
                 CardKind::Ended { thread, text, .. } => {
+                    self.disk.cut_off += usize::from(text.starts_with("Aere restarted"));
                     self.disk.untold.push((thread.expect("a thread's"), text));
                 }
                 _ => {}
             },
             Do::Tell(text) => self.hear_as_coordinator(&text),
             Do::Answer { request, .. } => {
-                let is_new = self.disk.answered.insert(request.clone());
+                let is_new = self.disk.answered.insert(request);
                 assert!(is_new, "a second answer to {request}");
             }
             _ => {}
@@ -202,28 +225,32 @@ impl Run {
                 outcomes.push((id(number.expect("a thread's number")), outcome.to_owned()));
             }
         }
-        assert!(!outcomes.is_empty(), "a message about nothing: {text}");
+        let is_about_something = some_left_out || !outcomes.is_empty();
+        assert!(is_about_something, "a message about nothing: {text}");
         // Each line is about something that happened and wasn't told yet, in the order it happened in. (Notes about a thread that
         // comes back may be late.)
         let mut missing = std::mem::take(&mut self.disk.untold);
         let mut from = 0;
         for outcome in &outcomes {
-            let at = missing[from..].iter().position(|one| one == outcome);
+            if let Some(at) = missing[from..].iter().position(|one| one == outcome) {
+                missing.remove(from + at);
+                from = if self.is_rough { 0 } else { from + at };
+                continue;
+            }
+            let at = self.excused.iter().position(|one| one == outcome);
             let at = at.unwrap_or_else(|| panic!("told twice, or never happened: {outcome:?}"));
-            missing.remove(from + at);
-            from = if self.is_rough { 0 } else { from + at };
+            self.excused.remove(at);
         }
         // Whatever isn't in the message still waits, or the message says that it was left out.
-        self.may_miss_hidden |= some_left_out;
         if some_left_out && self.is_simple {
             assert_eq!(lines.len(), MAX_NOTES, "there was room: {text}");
         }
-        for (thread, outcome) in missing {
-            if self.hidden.contains(&thread) {
-                self.disk.untold.push((thread, outcome));
-            } else {
-                let is_said = some_left_out || self.is_rough && self.may_miss_hidden;
-                assert!(is_said, "lost: {outcome}");
+        for one in missing {
+            match (self.hidden.contains(&one.0), some_left_out) {
+                (true, true) => self.excused.push(one),
+                (true, false) => self.disk.untold.push(one),
+                (false, true) => {}
+                (false, false) => panic!("lost: {one:?}"),
             }
         }
     }
@@ -238,11 +265,12 @@ impl Run {
     }
 
     fn person_writes(&mut self) {
+        self.finish();
         self.disk.since_person = 0;
         let word = self.word("hello");
         let typed = self.inbox.typed(self.now, Chat::Coordinator, None, &word);
         let restarts = self.restarts;
-        self.work();
+        self.finish();
         // It goes to the chat after the cards that waited for it, if the engine still runs.
         self.disk.is_busy = typed == Typed::Message && self.restarts == restarts;
     }
@@ -257,7 +285,7 @@ impl Run {
         let is_done = self.random.one_in(4);
         let reported = self.inbox.report(self.now, thread, &text, is_done, 0);
         if reported == Reported::Taken {
-            self.fresh = Some((thread, text));
+            self.world.reports.push((thread, text));
         }
         self.work();
     }
@@ -270,6 +298,7 @@ impl Run {
             _ => TurnEnd::Finished,
         };
         let is_quiet = self.random.one_in(10);
+        self.world.running.remove(&thread);
         self.hear(Event::TurnEnded {
             thread,
             how,
@@ -278,8 +307,8 @@ impl Run {
     }
 
     fn ask(&mut self, chat: Chat) {
-        let request = self.word("ask");
-        self.asked.push((chat, request.clone()));
+        let request = named(&self.word("ask"));
+        self.asked.push((chat, request));
         let wants = if self.random.one_in(2) {
             Wants::Question(Question::new("Which?", choices(&["This", "That"])))
         } else {
@@ -305,13 +334,14 @@ impl Run {
         }
         let back = self.random.below(4) as usize;
         let at = self.asked.len().saturating_sub(1 + back);
-        let (chat, request) = self.asked[at].clone();
+        let (chat, request) = self.asked[at];
         let press = [Press::Skip, Press::Deny, Press::Choices(&[1])][self.random.below(3) as usize];
-        let is_sent = self.inbox.pressed(self.now, chat, &request, press);
-        assert!(
-            !(is_sent && self.disk.answered.contains(&request)),
-            "answered before"
-        );
+        let is_sent = self.inbox.pressed(self.now, chat, request, press);
+        if is_sent {
+            let is_new = !self.world.answers.contains(&(chat, request));
+            assert!(is_new, "answered before");
+            self.world.answers.push((chat, request));
+        }
         self.work();
     }
 
@@ -321,14 +351,18 @@ impl Run {
         self.now += Duration::from_millis(u64::from(self.random.below(15_000)));
         self.hear(Event::Time);
         match self.random.below(26) {
-            0 => self.hear(Event::ThreadStarted {
-                thread,
-                about: about(number, "Task"),
-            }),
-            1..=3 => self.hear(Event::TurnStarted {
-                thread,
-                for_person: number == 1,
-            }),
+            0 => {
+                self.world.threads.insert(thread);
+                let about = about(number, "Task");
+                self.hear(Event::ThreadStarted { thread, about });
+            }
+            1..=3 => {
+                if self.world.threads.contains(&thread) {
+                    self.world.running.insert(thread);
+                }
+                let for_person = number == 1;
+                self.hear(Event::TurnStarted { thread, for_person });
+            }
             4..=6 => self.report(thread),
             7 | 8 => {
                 let words = self.word("answer");
@@ -345,6 +379,7 @@ impl Run {
             }
             13 => {
                 let failed = self.random.one_in(2).then(|| self.word("crash"));
+                self.world.running.remove(&thread);
                 self.hear(Event::ProgramEnded { thread, failed });
             }
             14 => self.ask(Chat::Thread(thread)),
@@ -360,7 +395,7 @@ impl Run {
                 } else {
                     "updated"
                 };
-                let card = artifact(self.random.below(3), state, version);
+                let card = artifact(self.random.below(16), state, version);
                 self.hear(Event::Artifact { thread, card });
             }
             21 => {
@@ -387,6 +422,7 @@ impl Run {
 
     /// Some of the reports, with a tool.
     fn coordinator_reads(&mut self) {
+        self.finish();
         let from = self.random.below(20) as usize;
         let read: Vec<_> = self.inbox.reports().skip(from).cloned().collect();
         let numbers = read.iter().map(|report| report.number).collect();
@@ -403,9 +439,11 @@ impl Run {
     /// Right away: the engine isn't killed before.
     fn write_down(&mut self) {
         self.disk.inbox = self.inbox.to_save().expect("it changed");
+        self.written = self.world.clone();
     }
 
     fn hide_or_delete(&mut self, thread: Id) {
+        self.finish();
         let is_deleted = self.random.one_in(3);
         let is = !self.hidden.contains(&thread);
         self.inbox.hear(
@@ -416,11 +454,19 @@ impl Run {
                 Event::Hidden { thread, is }
             },
         );
+        if is_deleted {
+            self.world.threads.remove(&thread);
+            self.world.running.remove(&thread);
+            self.world.reports.retain(|(of, _)| *of != thread);
+            self.world
+                .answers
+                .retain(|(of, _)| *of != Chat::Thread(thread));
+        }
         self.write_down();
         if is_deleted {
             self.hidden.remove(&thread);
             self.disk.untold.retain(|(of, _)| *of != thread);
-            self.taken.retain(|(of, _)| *of != thread);
+            self.excused.retain(|(of, _)| *of != thread);
         } else if is {
             self.hidden.insert(thread);
         } else {
@@ -432,6 +478,7 @@ impl Run {
     /// Everybody is done, and the person writes until there is nothing left to tell.
     fn wind_up(&mut self) {
         self.is_winding_up = true;
+        self.finish();
         for (chat, request) in std::mem::take(&mut self.asked) {
             let how = Settled::Skipped;
             self.hear(Event::Settled { chat, request, how });
@@ -442,6 +489,7 @@ impl Run {
                 self.hear(Event::Hidden { thread, is: false });
             }
             let failed = None;
+            self.world.running.remove(&thread);
             self.hear(Event::ProgramEnded { thread, failed });
         }
         for _ in 0..10 {
@@ -450,14 +498,17 @@ impl Run {
             self.now += Duration::from_secs(200);
             self.hear(Event::Time);
         }
-        let untold = &self.disk.untold;
-        assert!(
-            untold.is_empty() || self.may_miss_hidden,
-            "never told: {untold:?}"
-        );
-        let cards = &self.disk.reports;
-        for (_, report) in &self.taken {
-            assert!(cards.contains(report), "no card for {report}");
+        self.finish();
+        let Self { disk, world, .. } = self;
+        assert!(disk.untold.is_empty(), "never told: {:?}", disk.untold);
+        for (_, report) in &world.reports {
+            assert!(disk.reports.contains(report), "no card for {report}");
+        }
+        for (_, request) in &world.answers {
+            assert!(disk.answered.contains(request), "no answer to {request}");
+        }
+        if !self.is_rough {
+            assert_eq!(disk.cut_off, world.cut_off, "threads that were cut off");
         }
         assert!(
             self.inbox.wakes_at().is_none(),
@@ -479,7 +530,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, usize> {
     run.wind_up();
     BTreeMap::from([
         ("messages", run.told),
-        ("reports", run.taken.len()),
+        ("reports", run.world.reports.len()),
         ("answers", run.disk.answered.len()),
         ("restarts", usize::try_from(run.restarts).expect("few")),
     ])
@@ -504,7 +555,7 @@ fn random_events_lose_nothing_and_repeat_nothing() {
     println!("{all:?}");
     if one.is_none() {
         assert!(
-            all.values().all(|count| *count > 500),
+            all.values().all(|count| *count > 150),
             "too little happened: {all:?}"
         );
     }

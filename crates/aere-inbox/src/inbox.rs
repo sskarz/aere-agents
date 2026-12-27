@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::ask::Ask;
 use crate::forward::Forwards;
 use crate::note::{self, MAX_NOTES, Made, Note};
-use crate::text::single_line;
+use crate::text::{most_bytes, quoted, single_line};
 use crate::thread::{self, Left, News, Thread, Turn, WORDS};
 use crate::{
     About, AwayLine, AwayPart, Chat, NotForwarded, Phrase, Press, Reply, Settled, Wants, time_away,
@@ -28,12 +28,15 @@ pub const MIN_AWAY: Duration = Duration::from_secs(60);
 pub const MAX_REPORTS: usize = 20;
 pub const REPORT_CHARACTERS: usize = 2_000;
 pub const REPORTS_PER_MINUTE: usize = 3;
+const MINUTE: Duration = Duration::from_secs(60);
 /// The same report later than this is news again.
 const REPEAT: Duration = Duration::from_secs(10 * 60);
 /// Waiting for the person in one chat. An agent that asks for more gets no card for them.
 const MAX_ASKS: usize = 32;
 const MAX_ASKS_IN_ALL: usize = 100;
-const MAX_REQUEST_BYTES: usize = 200;
+/// Of a chat that has no more than this waiting, an ask gets its card however many there are.
+const ALWAYS_ASKS: usize = 2;
+const ASKS_PER_MINUTE: usize = 30;
 const MAX_NEWS: usize = 200;
 const MAX_SAVED_BYTES: usize = 32 * 1024 * 1024;
 
@@ -49,7 +52,7 @@ pub enum Event {
         is_muted: bool,
     },
 
-    /// Somebody looks at the chat, in an app that is in front.
+    /// Somebody looks at the chat, in an app that is in front. For a thread: also right after [`Event::ThreadStarted`].
     OnScreen {
         chat: Chat,
         is: bool,
@@ -59,6 +62,8 @@ pub enum Event {
     CameBack,
     /// The person wrote a command, or a message with files. What else they write goes through [`Inbox::typed`].
     PersonWrote(Chat),
+    /// An agent of this project did, to the coordinator.
+    ThreadWrote,
     /// The coordinator of another project did, to this one's.
     OtherProjectWrote,
 
@@ -142,11 +147,11 @@ pub enum Event {
         phrase: Phrase,
     },
 
-    /// An agent waits for the person. `request`: the engine's name for it in that chat, in at most 200 bytes. More than 32 in one
-    /// chat, or 100 in all, are left to their chats.
+    /// An agent waits for the person. `request`: a new id from the engine for each, never the agent's own number, which comes again:
+    /// an old press would answer the new request. An agent that asks too much gets no card for all of it: its own chat has the rest.
     Asked {
         chat: Chat,
-        request: String,
+        request: Id,
         wants: Wants,
         /// It goes with the turn. Not so what was asked with `ask_person`, or what the agent doesn't wait for.
         holds_turn: bool,
@@ -154,7 +159,7 @@ pub enum Event {
     /// It was answered elsewhere, or taken back.
     Settled {
         chat: Chat,
-        request: String,
+        request: Id,
         how: Settled,
     },
 }
@@ -185,7 +190,7 @@ pub enum Do {
     /// Give an agent the person's answer.
     Answer {
         chat: Chat,
-        request: String,
+        request: Id,
         reply: Reply,
     },
     /// The thread said it is done: resolve it, unless a message waits for it.
@@ -325,6 +330,8 @@ struct Kept {
     /// For when there is a chat.
     cards: VecDeque<Shown>,
     asks: Vec<Ask>,
+    /// More waits in these chats than there are asks.
+    crowded: BTreeSet<Chat>,
     threads: BTreeMap<Id, Thread>,
     reports: VecDeque<Report>,
     /// Of the newest report.
@@ -352,6 +359,8 @@ impl Do {
 struct Away {
     since: Duration,
     news: VecDeque<(Id, News)>,
+    /// How many there were, also those that are gone from the list.
+    count: usize,
     /// How many of them the notification counts.
     said: usize,
 }
@@ -368,6 +377,8 @@ pub struct Inbox {
     is_chat_on_screen: bool,
     away: Option<Away>,
     forwards: Forwards,
+    /// When each chat asked, in the last minute.
+    asked_at: BTreeMap<Chat, Vec<Duration>>,
     /// The card that stands last in the chat, when it is about a changed artifact.
     last_artifact: Option<(Id, ArtifactCard)>,
     /// The newest line about an absence, since the engine started: after a restart it is old news.
@@ -396,13 +407,14 @@ impl Inbox {
             is_chat_on_screen: false,
             away: None,
             forwards: Forwards::default(),
+            asked_at: BTreeMap::new(),
             last_artifact: None,
             away_line: None,
         }
     }
 
     /// Reads back what [`Inbox::to_save`] gave. `done`: the number of the last step that was done. The programs of all agents ended
-    /// meanwhile, so what they were doing is over.
+    /// meanwhile, so what they were doing is over. A message that waited for its turn is the engine's to send again.
     pub fn open(
         now: Duration,
         saved: &[u8],
@@ -413,6 +425,13 @@ impl Inbox {
             return Err(Unreadable);
         }
         let mut kept: Kept = serde_json::from_slice(saved).map_err(|_| Unreadable)?;
+        let numbers = || kept.steps.iter().map(|step| step.number);
+        let is_in_order =
+            numbers().is_sorted_by(|a, b| a < b) && numbers().all(|one| one <= kept.number);
+        // No engine counts that far, and there has to be room to go on.
+        if !is_in_order || kept.number.max(kept.report).max(done) > u64::MAX / 2 {
+            return Err(Unreadable);
+        }
         kept.steps.retain(|step| step.number > done);
         kept.number = kept.number.max(done);
         if !kept
@@ -427,6 +446,7 @@ impl Inbox {
             |ask| ask.chat == Chat::Coordinator && ask.holds_turn,
             &Settled::TurnEnded,
         );
+        inbox.kept.crowded.clear();
         let threads: Vec<Id> = inbox.kept.threads.keys().copied().collect();
         for thread in threads {
             let is_cut_off = inbox.kept.threads[&thread].turn == Turn::Running;
@@ -508,9 +528,11 @@ impl Inbox {
             Event::Time
                 | Event::OnScreen { .. }
                 | Event::Left
+                | Event::ThreadWrote
                 | Event::CoordinatorBusy
                 | Event::Said { .. }
                 | Event::Alive { .. }
+                | Event::Background { .. }
                 | Event::Phrase { .. }
         );
         match event {
@@ -524,11 +546,13 @@ impl Inbox {
                 self.away.get_or_insert_with(|| Away {
                     since: now,
                     news: VecDeque::new(),
+                    count: 0,
                     said: 0,
                 });
             }
             Event::CameBack => self.came_back(now),
             Event::PersonWrote(chat) => self.person_wrote(chat),
+            Event::ThreadWrote => self.something_came(),
             Event::OtherProjectWrote => {
                 self.kept.told = 0;
                 self.something_came();
@@ -546,6 +570,7 @@ impl Inbox {
             }
             Event::CoordinatorFree => {
                 self.is_free = true;
+                self.kept.crowded.remove(&Chat::Coordinator);
                 self.drop_asks(
                     |ask| ask.chat == Chat::Coordinator && ask.holds_turn,
                     &Settled::TurnEnded,
@@ -557,7 +582,7 @@ impl Inbox {
                 request,
                 wants,
                 holds_turn,
-            } => self.asked(chat, request, wants.fitted(), holds_turn),
+            } => self.asked(now, chat, request, wants, holds_turn),
             Event::Settled { chat, request, how } => {
                 self.drop_asks(|ask| ask.chat == chat && ask.request == request, &how);
             }
@@ -580,13 +605,14 @@ impl Inbox {
             | Event::Hidden { thread, .. }
             | Event::Phrase { thread, .. } => {
                 if let Some(thread) = self.kept.threads.get_mut(&thread) {
-                    Self::take_in_thread(now, thread, event);
+                    self.is_unsaved |= Self::take_in_thread(now, thread, event);
                 }
             }
         }
     }
 
-    fn take_in_thread(now: Duration, thread: &mut Thread, event: Event) {
+    /// Whether one of those that seldom change what is saved did.
+    fn take_in_thread(now: Duration, thread: &mut Thread, event: Event) -> bool {
         match event {
             Event::ThreadNamed { title, .. } => thread.about.title = thread::title(&title),
             Event::TurnQueued { .. } if thread.turn == Turn::None => thread.turn = Turn::Queued,
@@ -596,9 +622,11 @@ impl Inbox {
                 thread.background(now, thread.tasks, thread.is_in_own_turn);
             }
             Event::TurnStarted { for_person, .. } => thread.turn_started(for_person),
-            Event::Said { words, .. } => thread.said(&words),
+            Event::Said { words, .. } => return thread.said(now, &words),
             Event::Alive { in_step, .. } => thread.sign(now, in_step),
-            Event::Background { tasks, in_turn, .. } => thread.background(now, tasks, in_turn),
+            Event::Background { tasks, in_turn, .. } => {
+                return thread.background(now, tasks, in_turn);
+            }
             Event::Resolved { is, .. } => {
                 thread.is_resolved = is;
                 thread.has_failed &= !is;
@@ -607,6 +635,7 @@ impl Inbox {
             Event::Phrase { phrase, .. } => thread.phrase = Some(phrase),
             _ => {}
         }
+        false
     }
 
     /// Whatever is due by `now`.
@@ -620,6 +649,9 @@ impl Inbox {
         for (thread, left) in due {
             self.is_unsaved = true;
             self.thread_is_done(now, thread, TurnEnd::Finished, left, false);
+            if let Some(thread) = self.kept.threads.get_mut(&thread) {
+                thread.goes_on();
+            }
         }
         if self.tells_at().is_some_and(|at| at <= now) {
             self.tell();
@@ -692,23 +724,29 @@ impl Inbox {
         &mut self,
         now: Duration,
         at: Chat,
-        under: Option<(Chat, &str)>,
+        under: Option<(Chat, Id)>,
         words: &str,
     ) -> Typed {
         let is_an_answer = !words.trim().is_empty() && is_within(words, MAX_MESSAGE_CHARACTERS);
         let asks = &self.kept.asks;
+        let is_here = |chat: &Chat| *chat == at || at == Chat::Coordinator;
         let answered = match under {
             Some((chat, request)) => asks
                 .iter()
                 .position(|ask| ask.chat == chat && ask.request == request)
                 .filter(|index| asks[*index].takes_words(at)),
             None => {
-                let mut waiting = asks.iter().enumerate().filter(|(_, ask)| {
-                    ask.question().is_some() && (ask.chat == at || at == Chat::Coordinator)
-                });
+                let mut waiting = asks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ask)| ask.question().is_some() && is_here(&ask.chat));
+                let is_only = !self.kept.crowded.iter().any(is_here);
                 match (waiting.next(), waiting.next()) {
                     (Some((index, ask)), None)
-                        if ask.chat == at && ask.takes_words(at) && !ask.hides_answer() =>
+                        if is_only
+                            && ask.chat == at
+                            && ask.takes_words(at)
+                            && !ask.hides_answer() =>
                     {
                         Some(index)
                     }
@@ -726,7 +764,8 @@ impl Inbox {
             };
             self.answer(index, reply(words.to_owned()));
         }
-        if under.is_none() {
+        // An answer is no new message: it can't be passed on, and doesn't make an older one new.
+        if under.is_none() && answered.is_none() {
             self.person_wrote(at);
         }
         self.pass(now);
@@ -738,7 +777,7 @@ impl Inbox {
     }
 
     /// The person pressed something on a card. `false`: it is answered already, or that isn't on the card. Nothing is sent then.
-    pub fn pressed(&mut self, now: Duration, chat: Chat, request: &str, press: Press<'_>) -> bool {
+    pub fn pressed(&mut self, now: Duration, chat: Chat, request: Id, press: Press<'_>) -> bool {
         let index = self.find_ask(chat, request);
         let reply = index.and_then(|index| Some((index, self.kept.asks[index].reply(press)?)));
         if let Some((index, reply)) = reply.clone() {
@@ -816,7 +855,7 @@ impl Inbox {
 
     // MARK: Questions and permissions
 
-    fn find_ask(&self, chat: Chat, request: &str) -> Option<usize> {
+    fn find_ask(&self, chat: Chat, request: Id) -> Option<usize> {
         let mut asks = self.kept.asks.iter();
         asks.position(|ask| ask.chat == chat && ask.request == request)
     }
@@ -826,7 +865,7 @@ impl Inbox {
         self.kept.asks.iter().any(|ask| ask.chat == chat)
     }
 
-    fn asked(&mut self, chat: Chat, request: String, wants: Wants, holds_turn: bool) {
+    fn asked(&mut self, now: Duration, chat: Chat, request: Id, wants: Wants, holds_turn: bool) {
         let title = match chat {
             Chat::Coordinator => String::new(),
             Chat::Thread(id) => match self.kept.threads.get(&id) {
@@ -835,19 +874,23 @@ impl Inbox {
             },
         };
         let waiting = self.kept.asks.iter().filter(|ask| ask.chat == chat).count();
-        if waiting >= MAX_ASKS
-            || self.kept.asks.len() >= MAX_ASKS_IN_ALL
-            || request.len() > MAX_REQUEST_BYTES
-            || self.find_ask(chat, &request).is_some()
-        {
+        let is_full = waiting >= MAX_ASKS
+            || waiting >= ALWAYS_ASKS && self.kept.asks.len() >= MAX_ASKS_IN_ALL;
+        let times = self.asked_at.entry(chat).or_default();
+        times.retain(|then| now.saturating_sub(*then) < MINUTE);
+        if is_full || times.len() >= ASKS_PER_MINUTE {
+            self.kept.crowded.insert(chat);
             return;
         }
+        times.push(now);
+        let (wants, is_whole) = wants.fitted();
         let mut ask = Ask {
             chat,
             request,
             title,
             wants,
             holds_turn,
+            is_whole,
             card: None,
             is_notified: false,
         };
@@ -884,7 +927,7 @@ impl Inbox {
         let said = ask.said(&reply);
         self.step(Do::Answer {
             chat: ask.chat,
-            request: ask.request.clone(),
+            request: ask.request,
             reply,
         });
         self.close(&ask, said);
@@ -946,10 +989,13 @@ impl Inbox {
             && *last == text
             && ago(*then) < REPEAT
         {
+            // The same words, and now it is done with it.
+            self.is_unsaved |= is_done;
+            thread.is_done |= is_done;
             return Reported::Repeat;
         }
         let times = &mut thread.reported_at;
-        times.retain(|then| ago(*then) < Duration::from_secs(60));
+        times.retain(|then| ago(*then) < MINUTE);
         if times.len() >= REPORTS_PER_MINUTE {
             return Reported::TooMany;
         }
@@ -967,7 +1013,8 @@ impl Inbox {
             from: format!("{} \u{B7} {}", about.title, about.agent_name),
             text: text.clone(),
             at,
-            is_read: self.is_chat_on_screen || self.kept.threads[&id].is_on_screen,
+            is_read: self.away.is_none()
+                && (self.is_chat_on_screen || self.kept.threads[&id].is_on_screen),
         });
         keep_newest(&mut self.kept.reports, MAX_REPORTS);
         self.show_kind(CardKind::Report {
@@ -990,6 +1037,10 @@ impl Inbox {
         let Some(thread) = self.kept.threads.get_mut(&id) else {
             return;
         };
+        // Its program ended already, or this was said twice.
+        if thread.turn != Turn::Running {
+            return;
+        }
         thread.turn = Turn::None;
         let is_quiet = is_quiet && !std::mem::take(&mut thread.took_over);
         let goes_on = how == TurnEnd::Finished && thread.tasks > 0;
@@ -997,6 +1048,7 @@ impl Inbox {
             thread.hold(now);
         }
         let chat = Chat::Thread(id);
+        self.kept.crowded.remove(&chat);
         self.drop_asks(
             |ask| ask.chat == chat && ask.holds_turn,
             &Settled::TurnEnded,
@@ -1011,6 +1063,7 @@ impl Inbox {
             return;
         };
         let chat = Chat::Thread(id);
+        self.kept.crowded.remove(&chat);
         let (how, left) = match failed {
             Some(why) => {
                 let had_work = thread.turn != Turn::None || thread.hold.is_some();
@@ -1052,7 +1105,11 @@ impl Inbox {
             || how == TurnEnd::Stopped
             || thread.has_reported && !thread.has_failed
             || thread.is_on_screen && thread.is_for_person && !is_away;
-        let words = thread.words.clone();
+        let words = if left == Left::Running {
+            thread.words.clone()
+        } else {
+            thread.words.take()
+        };
         if resolves {
             self.step(Do::Resolve(id));
         }
@@ -1111,6 +1168,8 @@ impl Inbox {
     fn deleted(&mut self, id: Id) {
         let chat = Chat::Thread(id);
         self.kept.threads.remove(&id);
+        self.kept.crowded.remove(&chat);
+        self.asked_at.remove(&chat);
         self.forwards.forget(id);
         let asks: Vec<Ask> = self
             .kept
@@ -1127,7 +1186,7 @@ impl Inbox {
             .into_iter()
             .filter_map(|card| card.without(id))
             .collect();
-        // Nor does anything about it come into the chat from now on.
+        // Nor does a card about it come into the chat from now on. (A message that is about to go may still name it.)
         self.kept.steps.retain_mut(|step| match &mut step.what {
             Do::Show(card) => match card.clone().without(id) {
                 Some(left) => {
@@ -1142,6 +1201,8 @@ impl Inbox {
         });
         if let Some(away) = &mut self.away {
             away.news.retain(|(thread, _)| *thread != id);
+            away.count = away.news.len();
+            away.said = away.said.min(away.count);
         }
     }
 
@@ -1239,7 +1300,7 @@ impl Inbox {
         let waits = self.is_asking(id);
         let about = &self.kept.threads[&id].about;
         let line = note::line(
-            &about.label(),
+            &format!("t{} \u{B7} {}", about.number, quoted(&about.title)),
             &about.agent_name,
             what,
             waits,
@@ -1257,15 +1318,16 @@ impl Inbox {
         self.fit_notes();
     }
 
+    /// Lines about artifacts go first: their cards are there, and nothing waits for them. Then what isn't urgent, the oldest first.
     fn fit_notes(&mut self) {
-        let Kept {
-            notes,
-            older_left_out,
-            ..
-        } = &mut self.kept;
-        while notes.len() + usize::from(*older_left_out) > MAX_NOTES {
-            notes.pop_front();
-            *older_left_out = true;
+        let kept = &mut self.kept;
+        while kept.notes.len() + usize::from(kept.older_left_out) > MAX_NOTES {
+            // The first of those that are alike.
+            let place = |(_, note): &(usize, &Note)| (note.artifact.is_none(), note.is_urgent);
+            let least = kept.notes.iter().enumerate().min_by_key(place);
+            let least = least.map_or(0, |(at, _)| at);
+            let gone = kept.notes.remove(least);
+            kept.older_left_out |= gone.is_some_and(|note| note.artifact.is_none());
         }
     }
 
@@ -1287,11 +1349,14 @@ impl Inbox {
         {
             return None;
         }
-        let notes = || self.kept.notes.iter().filter(|note| !self.is_held(note));
-        let first = notes()
-            .filter(|note| note.artifact.is_none())
-            .map(|note| note.at)
-            .min()?;
+        // Artifacts alone are no reason for a turn.
+        let notes = || {
+            let notes = self.kept.notes.iter();
+            notes.filter(|note| note.artifact.is_none() && !self.is_held(note))
+        };
+        // Something was left out: that is said even when nothing else is left to say.
+        let left_out = self.kept.older_left_out.then_some(None);
+        let first = notes().map(|note| note.at).min().or(left_out)?;
         // From before a restart: it waited long enough.
         let Some(first) = first else {
             return Some(Duration::ZERO);
@@ -1333,6 +1398,7 @@ impl Inbox {
 
     fn news(&mut self, thread: Id, what: News) {
         if let Some(away) = &mut self.away {
+            away.count += 1;
             away.news.push_back((thread, what));
             keep_newest(&mut away.news, MAX_NEWS);
         }
@@ -1343,7 +1409,7 @@ impl Inbox {
         let Some(away) = &mut self.away else {
             return;
         };
-        let count = away.news.len();
+        let count = away.count;
         if self.kept.is_muted
             || count == away.said
             || self.kept.threads.values().any(Thread::is_at_work)
@@ -1418,5 +1484,6 @@ fn keep_newest<T>(list: &mut VecDeque<T>, most: usize) {
 }
 
 fn is_within(text: &str, characters: usize) -> bool {
-    text.len() <= characters || text.graphemes(true).nth(characters).is_none()
+    text.len() <= characters
+        || text.len() <= most_bytes(characters) && text.graphemes(true).nth(characters).is_none()
 }

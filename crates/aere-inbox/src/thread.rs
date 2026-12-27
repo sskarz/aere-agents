@@ -117,8 +117,7 @@ pub(crate) struct Thread {
     pub took_over: bool,
     /// The person wrote the message it works on.
     pub is_for_person: bool,
-    /// Its latest answer in this turn.
-    #[serde(skip)]
+    /// Its latest answer in this turn, until it was told.
     pub words: Option<String>,
     #[serde(skip)]
     pub is_in_own_turn: bool,
@@ -178,14 +177,20 @@ impl Thread {
         self.phrase = None;
     }
 
-    pub fn said(&mut self, words: &str) {
+    /// Whether this has to outlive a restart: a turn that is cut off is told as that, whatever it said.
+    pub fn said(&mut self, now: Duration, words: &str) -> bool {
+        self.last_sign = now;
         let words = single_line(words, WORDS);
         if words.is_empty() {
-            return;
+            return false;
         }
         self.words = Some(words);
-        if let Some(hold) = &mut self.hold {
-            hold.said_more = true;
+        match &mut self.hold {
+            Some(hold) => {
+                hold.said_more = true;
+                true
+            }
+            None => false,
         }
     }
 
@@ -204,7 +209,9 @@ impl Thread {
     }
 
     /// The agent said what it still does outside a turn that was asked for.
-    pub fn background(&mut self, now: Duration, tasks: u32, in_own_turn: bool) {
+    /// Whether this has to outlive a restart.
+    pub fn background(&mut self, now: Duration, tasks: u32, in_own_turn: bool) -> bool {
+        let is_new = self.tasks != tasks;
         self.tasks = tasks;
         self.is_in_own_turn = in_own_turn;
         self.last_sign = now;
@@ -213,6 +220,7 @@ impl Thread {
         {
             hold.settles_at = (tasks == 0 && !in_own_turn).then(|| now + SETTLE);
         }
+        is_new
     }
 
     fn goes_stale_at(&self) -> Duration {
@@ -256,6 +264,13 @@ impl Thread {
             return Some(Left::Running);
         }
         None
+    }
+
+    /// It was told that something still runs, or a report said so. The end of that is news of its own.
+    pub fn goes_on(&mut self) {
+        if let Some(hold) = &mut self.hold {
+            hold.had_reported |= std::mem::take(&mut self.has_reported);
+        }
     }
 
     /// The agent's program ended without anything going wrong. `Some`: with it ended what it ran.

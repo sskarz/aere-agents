@@ -1,6 +1,7 @@
 //! Limits on agents writing to each other, so that no two of them go on for ever.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use aere_wire::Id;
@@ -33,7 +34,8 @@ pub enum Unsent {
 pub struct Talk {
     sent: BTreeMap<Id, Vec<Duration>>,
     received: BTreeMap<Id, Vec<Duration>>,
-    last: BTreeMap<(Id, Id), String>,
+    /// The last message from one chat to another, as a hash: they can be long.
+    last: BTreeMap<(Id, Id), u64>,
     /// From the threads of a project, since the person wrote in it.
     exchanges: BTreeMap<Id, usize>,
     /// Between the coordinators of two projects, both ways, since the person wrote in either.
@@ -54,6 +56,9 @@ impl Talk {
         other_project: Option<Id>,
         text: &str,
     ) -> Result<(), Unsent> {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let hash = hasher.finish();
         for times in [&mut self.sent, &mut self.received] {
             times.retain(|_, times| {
                 times.retain(|time| now.saturating_sub(*time) < MINUTE);
@@ -69,7 +74,7 @@ impl Talk {
         if self
             .last
             .get(&(sender.chat, to))
-            .is_some_and(|last| last == text)
+            .is_some_and(|last| *last == hash)
         {
             return Err(Unsent::Repeat);
         }
@@ -92,7 +97,7 @@ impl Talk {
         }
         self.sent.entry(sender.chat).or_default().push(now);
         self.received.entry(to).or_default().push(now);
-        self.last.insert((sender.chat, to), text.to_owned());
+        self.last.insert((sender.chat, to), hash);
         Ok(())
     }
 

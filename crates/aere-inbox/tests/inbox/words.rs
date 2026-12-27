@@ -13,6 +13,10 @@ fn one_line_has_no_ends_and_nothing_unseen() {
         ("safe\u{202E}gnp.exe\u{2066}", "safe gnp.exe"),
         ("a\u{1B}[31mred\u{0}", "a [31mred"),
         ("\u{FEFF}\u{200B}", ""),
+        ("\u{3164}\u{2003}\u{A0}\u{2800}", ""),
+        ("Done\u{E0101}\u{E0102}\u{FE01}.", "Done ."),
+        ("a\u{3000}b", "a b"),
+        ("\u{2764}\u{FE0F}\u{FE0F} ok\u{FE0F}", "\u{2764}\u{FE0F} ok"),
         (
             "Gr\u{FC}\u{DF}e \u{4F60}\u{597D}",
             "Gr\u{FC}\u{DF}e \u{4F60}\u{597D}",
@@ -58,6 +62,6 @@ fn a_title_is_one_short_line() {
     desk.after(20);
     assert!(
         desk.last_told()
-            .contains("- t1 \u{B7} A thread (Codex) reported.")
+            .contains("- t1 \u{B7} \u{201C}A thread\u{201D} (Codex) reported.")
     );
 }

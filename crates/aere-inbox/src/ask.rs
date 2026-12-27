@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::text::{readable, single_line};
 
+const TOOL_CHARACTERS: usize = 200;
+const LABEL_CHARACTERS: usize = 300;
+
 /// A chat of the project.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Chat {
@@ -18,9 +21,9 @@ pub enum Chat {
 pub enum Wants {
     /// To do something it may not do by itself.
     Permission {
-        /// What, in one line.
+        /// What exactly, all of it. What doesn't fit on a card as it is can only be allowed in the thread's own chat.
         tool: String,
-        /// The kind of tool, or [`PLAN_KIND`].
+        /// The kind of tool, or [`PLAN_KIND`]: from the protocol, not from the agent's words.
         kind: String,
         /// "Always allow in this project" would hold for it.
         offers_always: bool,
@@ -29,32 +32,48 @@ pub enum Wants {
 }
 
 impl Wants {
-    /// The agent's words, as short as a card takes them.
-    pub(crate) fn fitted(self) -> Self {
+    /// The agent's words, as short as a card takes them, and whether that is all of what a permission is about.
+    pub(crate) fn fitted(self) -> (Self, bool) {
         match self {
             Self::Permission {
                 tool,
                 kind,
                 offers_always,
-            } => Self::Permission {
-                tool: single_line(&tool, 200),
-                offers_always: offers_always && kind != PLAN_KIND,
-                kind: single_line(&kind, 40),
-            },
+            } => {
+                let line = single_line(&tool, TOOL_CHARACTERS);
+                let kind = single_line(&kind, 40);
+                let is_whole = line == tool.trim() && kind != PLAN_KIND;
+                let tool = if is_whole || kind == PLAN_KIND {
+                    line
+                } else {
+                    // Its end, or a second line, could be the part that matters.
+                    format!("{line} (not all of it: read it in the thread)")
+                };
+                let offers_always = offers_always && is_whole;
+                (
+                    Self::Permission {
+                        tool,
+                        kind,
+                        offers_always,
+                    },
+                    is_whole,
+                )
+            }
             Self::Question(question) => {
                 let options = question.options.into_iter().take(MAX_CHOICES);
                 let options = options.map(|option| Choice {
-                    label: single_line(&option.label, 300),
-                    detail: option.detail.map(|detail| readable(&detail, 1_000)),
+                    label: single_line(&option.label, LABEL_CHARACTERS),
+                    detail: option.detail.map(|detail| readable(&detail, 500)),
                 });
-                Self::Question(Question {
+                let question = Question {
                     header: question.header.map(|header| single_line(&header, 80)),
-                    text: readable(&question.text, 4_000),
+                    text: readable(&question.text, 2_000),
                     options: options.collect(),
                     source: question.source.map(|source| single_line(&source, 80)),
                     earlier_answer: None,
                     ..question
-                })
+                };
+                (Self::Question(question), true)
             }
         }
     }
@@ -131,12 +150,14 @@ pub enum Settled {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Ask {
     pub chat: Chat,
-    pub request: String,
+    pub request: Id,
     /// The thread's, as it was when it asked.
     pub title: String,
     pub wants: Wants,
     /// It goes when the turn ends. Not so what an agent asked with Aere's `ask_person`, or doesn't wait for.
     pub holds_turn: bool,
+    /// The card says all there is to allow.
+    pub is_whole: bool,
     /// Its card in the coordinator's chat.
     pub card: Option<Id>,
     pub is_notified: bool,
@@ -159,7 +180,8 @@ impl Ask {
     /// hides it.
     pub fn takes_words(&self, place: Chat) -> bool {
         self.question().is_some_and(|question| {
-            question.allows_other && (place == self.chat || !question.is_secret)
+            question.allows_other
+                && (place == self.chat || place == Chat::Coordinator && !question.is_secret)
         })
     }
 
@@ -167,10 +189,8 @@ impl Ask {
     pub fn reply(&self, press: Press<'_>) -> Option<Reply> {
         match (&self.wants, press) {
             (Wants::Permission { .. }, Press::Deny) => Some(Reply::Deny),
-            // The card only names a plan: it is approved where the whole of it can be read.
-            (Wants::Permission { kind, .. }, Press::AllowOnce) if kind != PLAN_KIND => {
-                Some(Reply::AllowOnce)
-            }
+            // Nothing is allowed that the card doesn't show: a plan it only names, or a command it cuts.
+            (Wants::Permission { .. }, Press::AllowOnce) if self.is_whole => Some(Reply::AllowOnce),
             (Wants::Permission { offers_always, .. }, Press::AllowHere) if *offers_always => {
                 Some(Reply::AllowHere)
             }
@@ -192,7 +212,7 @@ impl Ask {
         let Chat::Thread(thread) = self.chat else {
             return None;
         };
-        let (thread_title, request) = (self.title.clone(), self.request.clone());
+        let (thread_title, request) = (self.title.clone(), self.request.to_string());
         let kind = match &self.wants {
             Wants::Permission {
                 tool,
@@ -254,19 +274,21 @@ impl Ask {
     }
 }
 
+/// As the card showed them.
 fn labels(question: Option<&Question>, picked: &[usize]) -> String {
     let options = question.map_or(&[][..], |question| &question.options);
-    let labels: Vec<&str> = picked
+    let labels: Vec<String> = picked
         .iter()
         .filter_map(|at| options.get(*at))
-        .map(|option| option.label.as_str())
+        .map(|option| single_line(&option.label, LABEL_CHARACTERS))
         .collect();
     labels.join(", ")
 }
 
 /// The person's answer to a question asked with `ask_person`, as the message its agent gets next. It comes from
 /// [`crate::ANSWER_SOURCE`]: the labels are the agent's own words, so it is neither written as the person's message nor counted as
-/// one, and it doesn't repeat the question. `None`: not an answer to a question.
+/// one, and it doesn't repeat the question. It may hold a secret, when the question hides its answer: then it belongs in no chat, log or
+/// file. `None`: not an answer to a question.
 pub fn ask_person_answer(question: &Question, reply: &Reply) -> Option<String> {
     match reply {
         Reply::Choices(picked) => Some(format!("They picked: {}", labels(Some(question), picked))),

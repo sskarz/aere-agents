@@ -1,9 +1,9 @@
 //! Threads that start, end and leave work in the background.
 
-use aere_inbox::{Chat, Event, MAX_CARDS, TurnEnd};
+use aere_inbox::{Chat, Event, MAX_CARDS, Shown, TurnEnd};
 use aere_wire::CardKind;
 
-use crate::desk::{Desk, id, lines};
+use crate::desk::{Desk, id, lines, named};
 
 /// t1's turn ended with a command still running.
 fn in_background(reports: bool) -> Desk {
@@ -132,6 +132,8 @@ fn a_failure_after_a_report_is_told_too() {
         failed: Some("It crashed".into()),
     });
     assert_eq!(desk.ends().len(), 1, "it had nothing to do any more");
+    desk.end(1, TurnEnd::Failed("It crashed".into()));
+    assert_eq!(desk.ends().len(), 1, "nor does its turn end a second time");
 }
 
 #[test]
@@ -148,12 +150,16 @@ fn cards_wait_for_the_persons_first_message() {
     let kinds = desk.cards();
     assert!(matches!(kinds[0], CardKind::ThreadStarted { .. }));
     assert!(matches!(kinds[1], CardKind::Report { .. }));
-    assert!(matches!(kinds[2], CardKind::Permission { request, .. } if request == "open"));
+    assert!(
+        matches!(kinds[2], CardKind::Permission { request, .. } if *request == named("open").to_string())
+    );
     assert_eq!(
         kinds.len(),
         3,
         "one that was answered meanwhile needs no card"
     );
+    desk.typed(Chat::Coordinator, None, "Hello again");
+    assert_eq!(desk.shown.len(), 3, "each once");
 }
 
 #[test]
@@ -176,14 +182,23 @@ fn a_thread_that_says_it_is_done_is_resolved_at_the_end_of_its_turn() {
     desk.end(1, TurnEnd::Finished);
     assert_eq!(desk.resolved, [id(1)]);
 
+    desk.report(2, "Done");
     desk.report_done(2, "Done", true);
+    desk.end(2, TurnEnd::Finished);
+    assert_eq!(
+        desk.resolved,
+        [id(1), id(2)],
+        "the same words, but now it is done"
+    );
+    desk.turn(2);
+    desk.report_done(2, "Really done", true);
     desk.end(2, TurnEnd::Stopped);
     desk.report_done(3, "Done", true);
     desk.end(3, TurnEnd::Failed("No network".into()));
     desk.report_done(4, "Done", true);
     desk.report(4, "Not quite");
     desk.end(4, TurnEnd::Finished);
-    assert_eq!(desk.resolved, [id(1)]);
+    assert_eq!(desk.resolved, [id(1), id(2)]);
 }
 
 #[test]
@@ -192,7 +207,7 @@ fn a_thread_that_still_asks_is_not_resolved() {
     desk.report_done(1, "Done", true);
     desk.hear(Event::Asked {
         chat: Chat::Thread(id(1)),
-        request: "q".into(),
+        request: named("q"),
         wants: aere_inbox::Wants::Question(aere_wire::Question::new("Ship it?", vec![])),
         holds_turn: false,
     });
@@ -283,6 +298,10 @@ fn after_a_report_only_something_new_is_told() {
 fn an_agent_that_never_ends_its_own_turn_counts_as_done() {
     let mut desk = in_background(false);
     desk.background(1, 0, true);
+    for _ in 0..5 {
+        desk.say(1, "Another link works.");
+        desk.after(59);
+    }
     desk.say(1, "All links work.");
     desk.after(59);
     desk.hear(Event::Alive {
@@ -389,4 +408,124 @@ fn what_is_said_about_an_unknown_thread_is_skipped() {
     desk.end(7, TurnEnd::Finished);
     desk.after(600);
     assert!(desk.shown.is_empty() && desk.told.is_empty());
+}
+
+#[test]
+fn a_command_that_goes_on_after_a_report_is_told_at_its_end() {
+    let mut desk = in_background(true);
+    desk.after(3_600);
+    assert!(desk.ends().is_empty(), "the report was enough");
+    desk.background(1, 0, true);
+    desk.say(1, "Two tests failed after all.");
+    desk.background(1, 0, false);
+    desk.after(8);
+    assert_eq!(desk.ends(), ["Finished: Two tests failed after all."]);
+
+    let mut desk = in_background(true);
+    desk.after(3_600);
+    desk.hear(Event::ProgramEnded {
+        thread: id(1),
+        failed: None,
+    });
+    desk.after(20);
+    assert!(desk.last_told().contains("was stopped before it ended"));
+}
+
+#[test]
+fn a_thread_that_is_done_is_not_resolved_while_its_command_runs() {
+    let mut desk = Desk::with_threads(1);
+    desk.background(1, 1, true);
+    desk.report_done(1, "Done", true);
+    desk.end(1, TurnEnd::Finished);
+    desk.after(3_600);
+    assert!(desk.resolved.is_empty());
+}
+
+#[test]
+fn a_failure_with_a_command_running_is_told_at_once() {
+    let mut desk = Desk::with_threads(1);
+    desk.background(1, 1, true);
+    desk.end(1, TurnEnd::Failed("No network".into()));
+    assert_eq!(desk.ends(), ["Failed: No network"]);
+}
+
+#[test]
+fn a_new_command_goes_on_from_the_last() {
+    let mut desk = in_background(false);
+    desk.background(1, 0, false);
+    desk.after(5);
+    desk.background(1, 1, false);
+    desk.after(60);
+    assert!(desk.ends().is_empty());
+    desk.background(1, 0, false);
+    desk.hear(Event::ProgramEnded {
+        thread: id(1),
+        failed: None,
+    });
+    desk.after(20);
+    let told = "finished its turn without a report";
+    assert!(
+        desk.last_told().contains(told),
+        "the command had ended by itself"
+    );
+}
+
+#[test]
+fn a_thread_says_nothing_from_the_turn_before() {
+    let mut desk = Desk::with_threads(1);
+    desk.say(1, "Old words");
+    desk.end(1, TurnEnd::Stopped);
+    desk.turn(1);
+    desk.end(1, TurnEnd::Finished);
+    assert_eq!(
+        desk.ends(),
+        ["Finished: (It said nothing at the end of its turn.)"]
+    );
+}
+
+#[test]
+fn a_declined_plan_is_neither_urgent_nor_news() {
+    let mut desk = Desk::with_threads(2);
+    desk.hear(Event::Left);
+    desk.end(1, TurnEnd::PlanDeclined);
+    desk.after(119);
+    assert!(desk.told.is_empty());
+    desk.after(1);
+    let told = "showed its plan and the person declined it; it waits for the person";
+    assert!(desk.last_told().contains(told));
+    desk.end(2, TurnEnd::Stopped);
+    desk.hear(Event::CameBack);
+    let is_line = |shown: &Shown| matches!(shown, Shown::Away { .. });
+    assert!(!desk.shown.iter().any(is_line));
+}
+
+#[test]
+fn a_deleted_thread_takes_its_steps_along() {
+    let mut desk = Desk::with_threads(2);
+    for number in [1, 2] {
+        desk.ask_person(Chat::Thread(id(number)), "q");
+    }
+    let (cards, now) = (desk.shown.len(), desk.now);
+    for number in [1, 2] {
+        let thread = id(number);
+        let press = aere_inbox::Press::Skip;
+        assert!(
+            desk.inbox
+                .pressed(now, Chat::Thread(thread), named("q"), press)
+        );
+        desk.inbox.report(now, thread, "one", true, 0);
+        let (how, is_quiet) = (TurnEnd::Finished, false);
+        desk.inbox.hear(
+            now,
+            Event::TurnEnded {
+                thread,
+                how,
+                is_quiet,
+            },
+        );
+    }
+    desk.hear(Event::Deleted { thread: id(1) });
+    assert_eq!(desk.shown.len(), cards + 1, "only the other one's report");
+    assert!(desk.answers.len() == 1 && desk.answers[0].0 == Chat::Thread(id(2)));
+    assert_eq!(desk.resolved, [id(2)]);
 }

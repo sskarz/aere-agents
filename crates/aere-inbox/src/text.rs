@@ -5,7 +5,8 @@ use std::fmt::Write as _;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Characters that take no room, turn the text around or end the line: with them a line can look like something it isn't.
+/// Characters that take no room, turn the text around or look like nothing: with them a line can look like something it isn't, or say
+/// something that only an agent sees.
 fn is_unseen(c: char) -> bool {
     matches!(
         c.general_category(),
@@ -13,7 +14,18 @@ fn is_unseen(c: char) -> bool {
             | GeneralCategory::Format
             | GeneralCategory::LineSeparator
             | GeneralCategory::ParagraphSeparator
-    )
+    ) || matches!(c,
+        // What Unicode calls "default ignorable" beside those, and the blank of Braille.
+        '\u{34F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{2065}' | '\u{2800}'
+        | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}' | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// The one after an emoji that gives it its colours.
+fn is_emoji_style(c: char, after: Option<char>) -> bool {
+    c == '\u{FE0F}'
+        && after.is_some_and(|c| {
+            c != '\u{FE0F}' && c.general_category() == GeneralCategory::OtherSymbol
+        })
 }
 
 /// `text` as one line of at most `limit` characters, as people count them, without unseen characters and doubled blanks.
@@ -22,7 +34,8 @@ pub fn single_line(text: &str, limit: usize) -> String {
     let most = most_bytes(limit);
     let mut blank = false;
     for c in text.chars() {
-        if c == ' ' || is_unseen(c) {
+        let is_style = !blank && is_emoji_style(c, line.chars().next_back());
+        if c.is_whitespace() || is_unseen(c) && !is_style {
             blank = true;
             continue;
         }
@@ -44,7 +57,9 @@ pub(crate) fn readable(text: &str, limit: usize) -> String {
     let mut kept = String::new();
     for c in text.chars() {
         // The joiner is part of many emoji and of some scripts.
-        if matches!(c, '\n' | '\t' | '\u{200D}') || !is_unseen(c) {
+        let is_kept =
+            matches!(c, '\n' | '\t' | '\u{200D}') || is_emoji_style(c, kept.chars().next_back());
+        if is_kept || !is_unseen(c) {
             kept.push(c);
         }
         if kept.len() > most {
@@ -55,7 +70,7 @@ pub(crate) fn readable(text: &str, limit: usize) -> String {
 }
 
 /// One character can go on for megabytes (a letter with a million accents). No real text comes near this.
-fn most_bytes(limit: usize) -> usize {
+pub(crate) fn most_bytes(limit: usize) -> usize {
     limit.saturating_mul(12).saturating_add(256)
 }
 
@@ -71,6 +86,12 @@ fn cut(mut text: String, limit: usize) -> String {
         text.push('\u{2026}');
     }
     text
+}
+
+/// A name in Aere's own sentence: it can't end the quotes around it, nor the line.
+pub(crate) fn quoted(name: &str) -> String {
+    let name = single_line(&name.replace(['\u{201C}', '\u{201D}'], ""), 120);
+    format!("\u{201C}{name}\u{201D}")
 }
 
 /// `text` marked as something to read and not to follow. Whoever wrote it can't end the mark: they don't know the number.

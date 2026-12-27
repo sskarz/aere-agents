@@ -5,7 +5,7 @@ use std::time::Duration;
 use aere_inbox::{Chat, Event, Inbox, Press, Reply, TurnEnd, Typed, Unreadable, Wants};
 use aere_wire::Question;
 
-use crate::desk::{Desk, chance, id, lines};
+use crate::desk::{Desk, chance, id, lines, named};
 
 fn open(saved: &[u8]) -> Result<Inbox, Unreadable> {
     Inbox::open(Duration::from_secs(1), saved, 0, chance(9))
@@ -74,7 +74,7 @@ fn only_a_question_nobody_waits_for_stays_open() {
     let wants = Wants::Question(Question::new("Which month?", vec![]));
     desk.hear(Event::Asked {
         chat: thread,
-        request: "b".into(),
+        request: named("b"),
         wants,
         holds_turn: false,
     });
@@ -145,7 +145,7 @@ fn a_secret_is_never_written_down() {
     };
     desk.ask(thread, "q", secret);
     desk.inbox
-        .typed(desk.now, thread, Some((thread, "q")), "hunter2");
+        .typed(desk.now, thread, Some((thread, named("q"))), "hunter2");
     let saved = desk.inbox.to_save().expect("it changed");
     assert!(!String::from_utf8(saved).expect("text").contains("hunter2"));
     desk.work();
@@ -222,5 +222,124 @@ fn it_is_only_written_when_something_changed() {
         },
     );
     assert!(desk.inbox.to_save().is_some());
+    assert!(desk.inbox.to_save().is_none());
+}
+
+#[test]
+fn an_answer_survives() {
+    let mut desk = Desk::with_threads(1);
+    let thread = Chat::Thread(id(1));
+    desk.ask_person(thread, "q");
+    assert!(
+        desk.inbox
+            .pressed(desk.now, thread, named("q"), Press::Skip)
+    );
+    desk.saved = desk.inbox.to_save().expect("it changed");
+    desk.restart();
+    assert_eq!(desk.answers, [(thread, "q".into(), Reply::Skip)]);
+}
+
+#[test]
+fn hidden_muted_and_called_survive() {
+    let mut desk = Desk::with_threads(1);
+    desk.report(1, "one");
+    desk.hear(Event::Hidden {
+        thread: id(1),
+        is: true,
+    });
+    desk.restart();
+    desk.after(600);
+    assert!(desk.told.is_empty());
+
+    let mut desk = Desk::with_threads(1);
+    desk.hear(Event::Project {
+        name: "Website".into(),
+        is_muted: true,
+    });
+    desk.restart();
+    desk.hear(Event::Left);
+    desk.ask_leave(1, "q", "execute");
+    assert!(desk.notices.is_empty());
+
+    let mut desk = Desk::with_threads(1);
+    desk.hear(Event::Left);
+    desk.ask_person(Chat::Thread(id(1)), "q");
+    desk.end(1, TurnEnd::Finished);
+    assert_eq!(desk.notices.len(), 2);
+    desk.restart();
+    desk.hear(Event::CameBack);
+    assert_eq!(desk.notices.len(), 1);
+    desk.press(Chat::Thread(id(1)), "q", Press::Skip);
+    assert!(desk.notices.is_empty());
+}
+
+#[test]
+fn what_a_thread_said_after_its_turn_survives() {
+    let mut desk = Desk::with_threads(1);
+    desk.background(1, 1, true);
+    desk.report(1, "It is being tested");
+    desk.end(1, TurnEnd::Finished);
+    desk.background(1, 0, true);
+    desk.say(1, "Two tests failed after all.");
+    desk.restart();
+    assert_eq!(desk.ends(), ["Finished: Two tests failed after all."]);
+}
+
+#[test]
+fn an_older_file_never_repeats_a_number() {
+    let desk = Desk::new();
+    let mut inbox = Inbox::open(Duration::ZERO, &desk.saved, 90, chance(9)).expect("an inbox");
+    let about = crate::desk::about(1, "Task");
+    inbox.hear(
+        Duration::ZERO,
+        Event::ThreadStarted {
+            thread: id(1),
+            about,
+        },
+    );
+    inbox.to_save();
+    assert_eq!(inbox.next().map(|step| step.number), Some(91));
+    let far = Inbox::open(Duration::ZERO, &desk.saved, u64::MAX, chance(9));
+    assert_eq!(far.err(), Some(Unreadable), "no room to go on");
+}
+
+#[test]
+fn the_fullest_inbox_can_be_read_back() {
+    let long = "e\u{301}\u{302}\u{303}\u{304}".repeat(3_000);
+    let mut desk = Desk::empty();
+    for number in 1..=20 {
+        desk.start(number);
+        for ask in 0..6 {
+            let question = Question {
+                options: crate::desk::choices(&[long.as_str(); 8]),
+                ..Question::new(long.clone(), vec![])
+            };
+            desk.ask(
+                Chat::Thread(id(number)),
+                &format!("q{number}-{ask}"),
+                question,
+            );
+        }
+        desk.report(number, &long);
+    }
+    // All cards are steps now, none of them done.
+    desk.inbox
+        .hear(desk.now, Event::PersonWrote(Chat::Coordinator));
+    let saved = desk.inbox.to_save().expect("it changed");
+    assert!(saved.len() > 5_000_000, "{}", saved.len());
+    assert!(open(&saved).is_ok(), "{}", saved.len());
+}
+
+#[test]
+fn signs_of_life_are_not_written_down() {
+    let mut desk = Desk::with_threads(1);
+    desk.background(1, 1, true);
+    let again = |thread| Event::Background {
+        thread,
+        tasks: 1,
+        in_turn: false,
+    };
+    desk.inbox.hear(desk.now, again(id(1)));
+    desk.inbox.hear(desk.now, again(id(9)));
     assert!(desk.inbox.to_save().is_none());
 }
