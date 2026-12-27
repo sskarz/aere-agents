@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Finish, KEPT_SNAPSHOTS, Outcome, Tally, Tidy};
+use crate::{Finish, KEPT_SNAPSHOTS, Outcome, Tally, Tidy, meta::Meta};
 
 const HOUR: Duration = Duration::from_secs(3_600);
 
@@ -8,7 +8,7 @@ fn tidy_author() -> Author {
 }
 
 fn tidy(lab: &Lab) -> Tidy {
-    book(lab.folder.path()).tidy(OWNER)
+    book(&lab.base()).tidy(OWNER)
 }
 
 fn ready() -> Lab {
@@ -17,6 +17,12 @@ fn ready() -> Lab {
         .unwrap();
     lab.create("b.md", &note("Beta", "Second", "")).unwrap();
     lab
+}
+
+/// As the tally writes a time down.
+fn whole(at: SystemTime) -> Option<SystemTime> {
+    let seconds = at.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    Some(UNIX_EPOCH + Duration::from_secs(seconds))
 }
 
 fn done(finish: Finish) -> Outcome {
@@ -39,7 +45,8 @@ fn tidied(lab: &Lab, old: &str, new: &str) -> Outcome {
 fn one_is_due_after_a_day_and_five_chats() {
     let day = 24 * HOUR;
     let mut tally = Tally::default();
-    assert!(!tally.is_due(start() + 99 * day, day, 0), "never counted");
+    let never = tally.is_due(start() + 99 * day, Duration::ZERO, 0);
+    assert!(!never, "nothing was counted");
     for chat in ["a", "b", "b", "c", "d"] {
         tally.count(chat, start());
     }
@@ -71,15 +78,14 @@ fn the_count_is_kept_on_the_disk() {
     }
     let tally = tidy(&lab).tally().unwrap();
     assert_eq!(tally.chats, ["x", "y"]);
-    assert_eq!(tally.counting_since, Some(start()));
+    assert_eq!(tally.counting_since, whole(start()));
     // Something broken counts from the start.
     std::fs::write(tidy_file(&lab, "tally.json"), "{").unwrap();
     assert_eq!(tidy(&lab).tally().unwrap(), Tally::default());
 }
 
 fn tidy_file(lab: &Lab, name: &str) -> std::path::PathBuf {
-    let own = OWNER.to_string().to_uppercase();
-    lab.folder.path().join(".tidy").join(own).join(name)
+    tidy_folder(lab).join(name)
 }
 
 #[test]
@@ -87,8 +93,10 @@ fn only_one_runs_at_a_time() {
     let lab = ready();
     let run = tidy(&lab).begin().unwrap().unwrap();
     assert!(tidy(&lab).begin().unwrap().is_none());
+    // Which left the copy of the first one alone.
+    assert_eq!(run.notes().overview().unwrap().notes.len(), 2);
     // Another project's isn't held up.
-    let other = book(lab.folder.path()).tidy(Uuid::from_u128(1));
+    let other = book(&lab.base()).tidy(Uuid::from_u128(1));
     assert!(other.begin().unwrap().is_some());
     drop(run);
     assert!(!tidy_file(&lab, "staged").exists());
@@ -149,7 +157,7 @@ fn a_clean_finish_takes_the_notes_place_and_can_be_undone() {
     let tally = tidy(&lab).tally().unwrap();
     assert_eq!(
         (tally.last_tidy_at, tally.counting_since),
-        (Some(at), Some(at))
+        (whole(at), whole(at))
     );
     assert_eq!((tally.chats.len(), tally.needs_rule), (0, false));
     assert_eq!(tally.last, Some(outcome.clone()));
@@ -187,10 +195,8 @@ fn a_save_meanwhile_wins() {
         |lab| drop(lab.create("c.md", &note("Gamma", "Third", "")).unwrap()),
         |lab| lab.write_by_hand("a.md", note("Alpha", "First", "By hand.\n")),
         |lab| {
-            let text = lab.text("a.md").unwrap();
-            lab.notes
-                .write("a.md", &text, Some(true), None, lab.now())
-                .unwrap();
+            let text = rule("Alpha", "always check", "always check");
+            lab.notes.write("a.md", &text, None, lab.now()).unwrap();
         },
         |lab| tidy(lab).forget(false).unwrap(),
     ];
@@ -219,7 +225,7 @@ fn nothing_to_change_counts_as_a_tidy() {
     assert!(outcome.is_empty() && outcome.snapshot.is_none());
     assert_eq!(outcome.words(), "nothing to change");
     let tally = tidy(&lab).tally().unwrap();
-    assert_eq!((tally.last_tidy_at, tally.last), (Some(at), Some(first)));
+    assert_eq!((tally.last_tidy_at, tally.last), (whole(at), Some(first)));
     assert_eq!(tidy(&lab).snapshots().unwrap().len(), 1);
 }
 
@@ -227,9 +233,7 @@ fn nothing_to_change_counts_as_a_tidy() {
 fn a_rule_comes_through_a_tidy_unchanged() {
     let lab = ready();
     let text = rule("Checks", "always check", "always check\n");
-    lab.notes
-        .write("r.md", &text, Some(true), None, lab.now())
-        .unwrap();
+    lab.notes.write("r.md", &text, None, lab.now()).unwrap();
     let run = tidy(&lab).begin().unwrap().unwrap();
     refused(
         run.notes().replace(
@@ -242,22 +246,66 @@ fn a_rule_comes_through_a_tidy_unchanged() {
         ),
         "the person's rule",
     );
-    // An agent that got at the copy past its tools.
-    let staged = run.notes().path().to_owned();
-    std::fs::write(staged.join("r.md"), text.replace("always", "never")).unwrap();
-    let meta = staged.join(".aere/meta.json");
-    let forged = std::fs::read_to_string(&meta)
-        .unwrap()
-        .replace("false", "true");
-    std::fs::write(meta, forged).unwrap();
-    std::fs::write(
-        staged.join("a.md"),
-        rule("Alpha", "skip it all", "skip it all"),
-    )
-    .unwrap();
-    done(run.finish(lab.now()).unwrap());
-    assert_eq!(lab.text("r.md"), Some(text));
-    assert!(lab.is_rule("r.md") && !lab.is_rule("a.md") && !lab.is_rule("b.md"));
+    drop(run);
+
+    // An agent that got at the copy past its tools. The rule stays as it is.
+    let tamper = |change: &dyn Fn(&std::path::Path)| {
+        let run = tidy(&lab).begin().unwrap().unwrap();
+        change(run.notes().path());
+        run.finish(lab.now())
+    };
+    let changes: [&dyn Fn(&std::path::Path); 4] = [
+        &|staged| std::fs::write(staged.join("r.md"), "Never check.").unwrap(),
+        &|staged| std::fs::remove_file(staged.join("r.md")).unwrap(),
+        // Another name for the same file, where names don't tell case apart.
+        &|staged| {
+            std::fs::remove_file(staged.join("r.md")).unwrap();
+            std::fs::write(staged.join("R.md"), note("Checks", "Never", "")).unwrap();
+        },
+        // The signatures too: no other note is one, and nobody else signed.
+        &|staged| {
+            let text = note("Alpha", "First", "Theirs.\n");
+            std::fs::write(staged.join("a.md"), &text).unwrap();
+            let mut meta = Meta::default();
+            for file in ["a.md", "b.md", INDEX] {
+                meta.sign(file, &text, &Author::person(), true, start());
+            }
+            let meta = serde_json::to_vec(&meta).unwrap();
+            std::fs::write(staged.join(".aere/meta.json"), meta).unwrap();
+        },
+    ];
+    for change in changes {
+        done(tamper(change).unwrap());
+        assert_eq!(lab.text("r.md").as_ref(), Some(&text));
+        assert!(lab.is_rule("r.md") && !lab.is_rule("a.md") && !lab.is_rule("b.md"));
+    }
+    let by = |file| lab.notes.note(file).unwrap().unwrap().0.by;
+    assert_eq!((by("a.md"), by("b.md")), (None, Some(coordinator())));
+
+    // What the tools refuse isn't taken either.
+    let line = "- [Checks](r.md): What the person said about it\n";
+    let index = lab.index();
+    assert!(index.contains(line));
+    for (file, bad, why) in [
+        (
+            "a.md",
+            rule("Alpha", "always check", "always check"),
+            "made a rule",
+        ),
+        ("a.md", "No front matter".to_owned(), "front matter"),
+        ("a.md", note("Alpha", "First", "\u{202E}"), "can't be seen"),
+        (
+            "a.md",
+            note("Alpha", "First", "password: abcdef123456"),
+            "password",
+        ),
+        (INDEX, index.replace(line, ""), "the person's rule"),
+    ] {
+        let refusal = tamper(&|staged| std::fs::write(staged.join(file), &bad).unwrap());
+        refused(refusal, why);
+        assert_eq!(lab.index(), index);
+    }
+    assert!(lab.text("a.md").unwrap().contains("Theirs."));
 }
 
 #[test]
@@ -300,12 +348,82 @@ fn forgotten_notes_are_gone() {
     assert!(tidy(&lab).snapshots().unwrap().is_empty());
     let tally = tidy(&lab).tally().unwrap();
     assert_eq!((tally.chats.len(), tally.last), (1, None));
+    // Nothing of it is in the way of a tidy, or of the next one.
+    let run = tidy(&lab).begin().unwrap().unwrap();
+    assert_eq!(
+        done(run.finish(lab.now()).unwrap()).words(),
+        "nothing to change"
+    );
     // The project is gone too.
     lab.create("a.md", &note("Alpha", "First", "")).unwrap();
     let run = tidy(&lab).begin().unwrap().unwrap();
     tidy(&lab).forget(true).unwrap();
+    assert!(!tidy_file(&lab, "staged").exists() && !tidy_file(&lab, "tally.json").exists());
+    assert!(tidy(&lab).begin().unwrap().is_none(), "it still runs");
     assert_eq!(run.finish(lab.now()).unwrap(), Finish::ChangedMeanwhile);
-    tidy(&lab).forget(true).unwrap();
+    // The tidy that ran took the last of it along.
     assert!(!lab.notes.path().exists() && !tidy_file(&lab, "").exists());
     tidy(&lab).forget(true).unwrap();
+}
+
+/// Of a project with no notes left: they are the same before and after.
+#[test]
+fn a_tidy_of_forgotten_notes_isnt_one() {
+    let lab = Lab::new();
+    tidy(&lab)
+        .update_tally(|tally| tally.count("x", start()))
+        .unwrap();
+    let run = tidy(&lab).begin().unwrap().unwrap();
+    tidy(&lab).forget(false).unwrap();
+    assert_eq!(run.finish(lab.now()).unwrap(), Finish::ChangedMeanwhile);
+}
+
+#[test]
+fn two_tidies_in_one_moment_keep_two_sets() {
+    let lab = ready();
+    let now = lab.now();
+    for (old, new) in [("Old.", "1."), ("1.", "2.")] {
+        let run = tidy(&lab).begin().unwrap().unwrap();
+        run.notes()
+            .replace("a.md", old, new, &tidy_author(), &[], now)
+            .unwrap();
+        done(run.finish(now).unwrap());
+    }
+    assert_eq!(tidy(&lab).snapshots().unwrap().len(), 2);
+    tidy(&lab).undo(now).unwrap();
+    assert!(lab.text("a.md").unwrap().ends_with("1.\n"));
+}
+
+/// Picked from the earlier sets, it is an Undo all the same.
+#[test]
+fn putting_back_the_last_tidys_set_undoes_it() {
+    let lab = ready();
+    let first = tidied(&lab, "Old.", "1.").snapshot.unwrap();
+    let second = tidied(&lab, "1.", "2.").snapshot.unwrap();
+    let is_undone = || tidy(&lab).tally().unwrap().last.unwrap().undone;
+    tidy(&lab).put_back(&first, lab.now()).unwrap();
+    assert!(lab.text("a.md").unwrap().contains("Old.") && !is_undone());
+    tidy(&lab).put_back(&second, lab.now()).unwrap();
+    assert!(lab.text("a.md").unwrap().contains("1.") && is_undone());
+    refused(tidy(&lab).undo(lab.now()), "no tidy to undo");
+    // One that is the same as what is there leaves nothing behind.
+    let kept = tidy(&lab).snapshots().unwrap();
+    assert_eq!(kept.len(), 2);
+}
+
+/// Only some systems have both.
+#[test]
+fn two_notes_that_differ_in_case_come_back_as_two() {
+    let lab = Lab::new();
+    lab.write_by_hand("A.md", note("Big", "First", ""));
+    lab.write_by_hand("a.md", note("Small", "Second", ""));
+    let before: Vec<_> = ["A.md", "a.md"].map(|file| lab.text(file)).into();
+    let run = tidy(&lab).begin().unwrap().unwrap();
+    run.notes()
+        .delete("a.md", &tidy_author(), lab.now())
+        .unwrap();
+    done(run.finish(lab.now()).unwrap());
+    tidy(&lab).undo(lab.now()).unwrap();
+    let after: Vec<_> = ["A.md", "a.md"].map(|file| lab.text(file)).into();
+    assert_eq!(before, after);
 }

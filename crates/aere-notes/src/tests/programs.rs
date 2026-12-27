@@ -3,7 +3,6 @@
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::file;
 
 const FOLDER: &str = "AERE_NOTES_TEST_FOLDER";
 const WHO: &str = "AERE_NOTES_TEST_WHO";
@@ -47,7 +46,7 @@ fn programs_that_save_at_once_lose_nothing() {
         .map(|who| {
             Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "tests::programs::another_program"])
-                .env(FOLDER, lab.folder.path())
+                .env(FOLDER, lab.base())
                 .env(WHO, who)
                 .stdout(Stdio::null())
                 .spawn()
@@ -73,27 +72,69 @@ fn programs_that_save_at_once_lose_nothing() {
     }
 }
 
+/// Every call takes the lock, and none waits for ever: a program that may only read can hold it.
 #[test]
-fn a_program_that_holds_the_notes_for_ever_is_not_waited_for() {
+fn a_program_that_holds_the_notes_is_not_waited_for_for_ever() {
     let lab = Lab::new();
     lab.create("a.md", &note("Alpha", "First", "Old.\n"))
         .unwrap();
-    // Reading is enough to hold it, so an agent that may only read could.
-    let held = std::fs::File::open(lab.folder.path().join(".lock")).unwrap();
+    let book = Notebook::new(lab.base()).patience(Duration::from_millis(5));
+    let (notes, tidy) = (book.notes(OWNER), book.tidy(OWNER));
+    let run = tidy.begin().unwrap().unwrap();
+    let before = notes.overview().unwrap();
+    let held = std::fs::File::open(lab.base().join(".lock")).unwrap();
     held.lock().unwrap();
-    let notes = Notebook::new(lab.folder.path())
-        .patience(Duration::from_millis(5))
-        .notes(OWNER);
-    refused(
-        notes.replace("a.md", "Old.", "New.", &thread(), &[], start()),
-        "Another program is at the notes",
+    let busy = |what: &str, refusal: Option<Refusal>| {
+        let refusal = refusal.unwrap_or_else(|| panic!("{what} didn't wait"));
+        assert!(
+            refusal.text.contains("Another program is at the notes"),
+            "{what}"
+        );
+    };
+    let (me, now, text) = (thread(), start(), note("Beta", "Second", ""));
+    busy("overview", notes.overview().err());
+    busy("note", notes.note("a.md").err());
+    busy("versions", notes.versions("a.md").err());
+    busy("create", notes.create("b.md", &text, &me, &[], now).err());
+    busy(
+        "replace",
+        notes.replace("a.md", "Old.", "New.", &me, &[], now).err(),
     );
+    busy("delete", notes.delete("a.md", &me, now).err());
+    busy("write", notes.write("b.md", &text, None, now).err());
+    busy("restore", notes.restore("a.md", "x", now).err());
+    busy("free_name", notes.free_name("x").err());
+    busy("tally", tidy.tally().err());
+    busy("update_tally", tidy.update_tally(|_| {}).err());
+    busy("begin", tidy.begin().err());
+    busy("snapshots", tidy.snapshots().err());
+    busy("put_back", tidy.put_back("x", now).err());
+    busy("undo", tidy.undo(now).err());
+    busy("forget", tidy.forget(true).err());
+    busy("the copy", run.notes().overview().err());
+    busy("finish", run.finish(now).err());
     held.unlock().unwrap();
-    assert!(lab.text("a.md").unwrap().contains("Old."));
-    // Whoever let go of it in between was waited for.
-    drop(
-        file::lock(&lab.folder.path().join(".lock"), Duration::ZERO)
-            .unwrap()
-            .unwrap(),
-    );
+    assert_eq!(notes.overview().unwrap(), before);
+}
+
+/// Somebody clears up while a program is at the notes: the next two would each hold a lock of their own.
+#[cfg(unix)]
+#[test]
+fn a_lock_that_was_removed_locks_nothing() {
+    use crate::file;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("lock");
+    let old = std::fs::File::create(&path).unwrap();
+    old.lock().unwrap();
+    std::thread::scope(|scope| {
+        let waits = scope.spawn(|| {
+            file::lock(&path, Duration::from_secs(600))
+                .unwrap()
+                .unwrap()
+        });
+        std::fs::remove_file(&path).unwrap();
+        old.unlock().unwrap();
+        let _held = waits.join().unwrap();
+        assert!(file::lock(&path, Duration::ZERO).unwrap().is_none());
+    });
 }

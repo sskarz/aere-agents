@@ -1,9 +1,9 @@
 //! One folder of notes, for whoever holds the lock: reading it, and changing it as a whole.
 
 use std::{
-    io,
+    fs, io,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
@@ -12,15 +12,14 @@ use crate::{
     INDEX, KEPT_HISTORIES, KEPT_VERSIONS, MAX_FILE_BYTES, MAX_FILES, Version,
     checks::{is_file_name, is_same_subject},
     file,
-    meta::{Author, Meta, VERSION, digest, time_of, written},
+    meta::{Author, Meta, VERSION, after, time_of, written},
     refusal::Refusal,
-    text::Front,
+    text::{Front, says_rule},
 };
 
-/// More than all notes of a folder at their longest.
-const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
+/// Room for all that agents can write, old and new, many times over.
+const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 const MAX_META_BYTES: usize = 4 * 1024 * 1024;
-const MOMENT: Duration = Duration::from_millis(1);
 
 #[derive(Clone)]
 pub(crate) struct Folder(pub PathBuf);
@@ -74,25 +73,21 @@ pub(crate) struct Looked {
     pub modified: Option<SystemTime>,
 }
 
-/// What becomes of one file. `now` is `None` for one that goes.
+/// What becomes of one file. A text is `None` where there is no file.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Change {
     pub file: String,
+    /// What the new text was worked out from. Another one, and the change isn't made.
+    pub was: Option<String>,
     pub now: Option<String>,
 }
 
 impl Change {
-    pub fn write(file: &str, text: &str) -> Self {
+    pub fn new(file: &str, was: Option<&str>, now: Option<&str>) -> Self {
         Self {
             file: file.to_owned(),
-            now: Some(text.to_owned()),
-        }
-    }
-
-    pub fn remove(file: &str) -> Self {
-        Self {
-            file: file.to_owned(),
-            now: None,
+            was: was.map(str::to_owned),
+            now: now.map(str::to_owned),
         }
     }
 }
@@ -100,16 +95,30 @@ impl Change {
 /// A save on its way, written down before its first change.
 #[derive(Serialize, Deserialize)]
 struct Pending {
-    changes: Vec<PendingChange>,
-    meta: serde_json::Value,
+    changes: Vec<Change>,
+    meta: Meta,
 }
 
-#[derive(Serialize, Deserialize)]
-struct PendingChange {
-    #[serde(flatten)]
-    change: Change,
-    /// Of the text the save takes the place of. `None`: there was no file.
-    was: Option<String>,
+impl Pending {
+    fn new(mut changes: Vec<Change>, meta: Meta) -> Self {
+        // What goes first: a name may come back in another spelling.
+        changes.sort_by_key(|change| change.now.is_some());
+        Self { changes, meta }
+    }
+
+    /// `None`: nothing that this crate writes.
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let pending: Self = serde_json::from_slice(bytes).ok()?;
+        let is_ours = pending.changes.len() <= 2 * MAX_FILES
+            && pending.changes.iter().all(|change| {
+                let fits = |text: &Option<String>| {
+                    text.as_ref()
+                        .is_none_or(|text| text.len() <= MAX_FILE_BYTES)
+                };
+                is_file_name(&change.file) && fits(&change.was) && fits(&change.now)
+            });
+        is_ours.then_some(pending)
+    }
 }
 
 impl Folder {
@@ -130,11 +139,11 @@ impl Folder {
             files: Vec::new(),
             others: Vec::new(),
         };
-        for (name, is_file) in file::list(&self.0)? {
+        for (name, kind) in file::list(&self.0)? {
             if !is_file_name(&name) {
                 continue;
             }
-            if is_file {
+            if kind.is_file() {
                 listing.files.push(name);
             } else {
                 listing.others.push(name);
@@ -182,7 +191,7 @@ impl Folder {
         if !file::folder_is_there(&self.0)? || !file::folder_is_there(&own)? {
             return Ok(Meta::default());
         }
-        let found = file::read(&own.join("meta.json"), MAX_META_BYTES)?;
+        let found = file::read_own(&own.join("meta.json"), MAX_META_BYTES)?;
         Ok(found.map_or_else(Meta::default, |found| Meta::read(&found.bytes)))
     }
 
@@ -190,8 +199,7 @@ impl Folder {
     /// into a note, so the person did, or the signatures are lost.
     pub fn is_protected(&self, file: &str, text: &str, meta: &Meta) -> bool {
         meta.files.get(file).is_some_and(|record| record.is_rule)
-            || meta.signed(file, text).is_none()
-                && Front::of(text).is_some_and(|front| front.claims_rule())
+            || meta.signed(file, text).is_none() && says_rule(text)
     }
 
     /// The note, by its file, that is about the same as `file` with `front`.
@@ -217,66 +225,78 @@ impl Folder {
     // Changing
 
     /// Makes all `changes` or none, keeps what they replace as earlier versions, and has `meta` as the signatures.
-    pub fn commit(
-        &self,
-        mut changes: Vec<Change>,
-        meta: &Meta,
-        now: SystemTime,
-    ) -> Result<(), Refusal> {
-        // What goes first: a name may come back in another spelling.
-        changes.sort_by_key(|change| change.now.is_some());
+    pub fn commit(&self, changes: Vec<Change>, meta: Meta, now: SystemTime) -> Result<(), Refusal> {
         let old = self.meta()?;
-        let mut before = Vec::new();
-        for change in &changes {
-            before.push(self.read(&change.file)?);
-        }
         file::make_folder(&self.0)?;
         file::make_folder(&self.own())?;
-        for (change, was) in changes.iter().zip(&before) {
-            if let Some(was) = was {
+        for change in &changes {
+            if let Some(was) = &change.was {
                 let by = old.signed(&change.file, was).map(|record| &record.by);
                 self.keep_version(&change.file, was, by, now)?;
             }
         }
-        let pending = Pending {
-            changes: changes
-                .iter()
-                .zip(&before)
-                .map(|(change, was)| PendingChange {
-                    change: change.clone(),
-                    was: was.as_deref().map(digest),
-                })
-                .collect(),
-            meta: serde_json::to_value(meta).map_err(io::Error::from)?,
-        };
-        let line = serde_json::to_vec(&pending).map_err(io::Error::from)?;
-        file::write(&self.own(), &self.pending(), &line)?;
-        let made = changes
+        let back = changes
             .iter()
-            .try_for_each(|change| self.make(change))
-            .and_then(|()| self.write_meta(meta));
-        if let Err(error) = made {
-            for (change, was) in changes.iter().zip(before).rev() {
-                // What can't be put back either is finished by the next one that looks.
-                self.make(&Change {
-                    file: change.file.clone(),
-                    now: was,
-                })?;
+            .map(|change| Change {
+                file: change.file.clone(),
+                was: change.now.clone(),
+                now: change.was.clone(),
+            })
+            .collect();
+        let (pending, back) = (Pending::new(changes, meta), Pending::new(back, old));
+        self.write_down(&pending)?;
+        let refusal = match self.make(&pending) {
+            Ok(true) => {
+                // Still there, it would only do the same again.
+                let _ = file::remove(&self.pending());
+                return Ok(());
             }
-            file::remove(&self.pending())?;
-            return Err(error.into());
+            Ok(false) => Refusal::new(
+                "The notes were changed meanwhile, outside Aere. Nothing was saved: look again.",
+            ),
+            Err(error) => error.into(),
+        };
+        // From here it is a save of the old texts, and the next one to look finishes that when this one can't.
+        self.write_down(&back)?;
+        self.make(&back)?;
+        file::remove(&self.pending())?;
+        Err(refusal)
+    }
+
+    fn write_down(&self, pending: &Pending) -> Result<(), Refusal> {
+        let line = serde_json::to_vec(pending).map_err(io::Error::from)?;
+        if line.len() > MAX_PENDING_BYTES {
+            return Err(Refusal::new(
+                "That changes more than Aere can save at once.",
+            ));
         }
-        // Still there, it would only do the same again.
-        let _ = file::remove(&self.pending());
+        file::write(&self.own(), &self.pending(), &line)?;
+        file::remember(&self.own());
         Ok(())
     }
 
-    fn make(&self, change: &Change) -> io::Result<()> {
-        let path = self.0.join(&change.file);
-        match &change.now {
-            Some(text) => file::write(&self.own(), &path, text.as_bytes()),
-            None => file::remove(&path),
+    /// Makes what isn't made yet. `false`: a file had neither the old text nor the new one. Whoever wrote it, theirs stays.
+    fn make(&self, pending: &Pending) -> io::Result<bool> {
+        let mut is_whole = true;
+        for Change { file, was, now } in &pending.changes {
+            let is = self.read(file).ok();
+            if is.as_ref() == Some(now) {
+                continue;
+            }
+            if is.as_ref() != Some(was) {
+                is_whole = false;
+                continue;
+            }
+            let path = self.0.join(file);
+            match now {
+                Some(text) => file::write(&self.own(), &path, text.as_bytes())?,
+                None => file::remove(&path)?,
+            }
         }
+        file::remember(&self.0);
+        self.write_meta(&pending.meta)?;
+        file::remember(&self.own());
+        Ok(is_whole)
     }
 
     fn write_meta(&self, meta: &Meta) -> io::Result<()> {
@@ -295,25 +315,13 @@ impl Folder {
         if !file::folder_is_there(&self.0)? || !file::folder_is_there(&self.own())? {
             return Ok(());
         }
-        let Some(found) = file::read(&self.pending(), MAX_PENDING_BYTES)? else {
+        let Some(found) = file::read_own(&self.pending(), MAX_PENDING_BYTES)? else {
             return Ok(());
         };
-        if let Ok(pending) = serde_json::from_slice::<Pending>(&found.bytes) {
-            for PendingChange { change, was } in &pending.changes {
-                // Neither the old text nor the new one: the person changed it since, and theirs stays.
-                let is_as_before = is_file_name(&change.file)
-                    && self
-                        .read(&change.file)
-                        .is_ok_and(|now| now.as_deref().map(digest) == *was);
-                if is_as_before {
-                    self.make(change)?;
-                }
-            }
-            let meta = serde_json::to_vec(&pending.meta).map_err(io::Error::from)?;
-            self.write_meta(&Meta::read(&meta))?;
+        if let Some(pending) = Pending::read(&found.bytes) {
+            self.make(&pending)?;
         }
-        file::remove(&self.pending())?;
-        Ok(())
+        Ok(file::remove(&self.pending())?)
     }
 
     // Earlier versions
@@ -354,10 +362,14 @@ impl Folder {
             file::make_folder(&folder)?;
         }
         let kept = versions_in(&folder)?;
-        // Always after the newest one, so that two saves in one moment come back in order.
-        let at = kept
-            .first()
-            .map_or(now, |newest| now.max(newest.at + MOMENT));
+        // Of a save that failed after this. Again and again, it would push the older ones out.
+        if let Some(newest) = kept.first()
+            && let Some(newest) = file::read(&folder.join(&newest.id), MAX_FILE_BYTES)?
+            && newest.bytes == text.as_bytes()
+        {
+            return Ok(());
+        }
+        let at = after(kept.iter().map(|version| version.at), now);
         let who: String = by
             .map_or("outside Aere", |by| by.label.as_str())
             .chars()
@@ -382,21 +394,17 @@ impl Folder {
         if names.len() < KEPT_HISTORIES {
             return Ok(());
         }
-        let mut oldest: Option<(SystemTime, PathBuf)> = None;
-        for (name, _) in names {
-            let folder = all.join(&name);
-            if self.0.join(&name).exists() || !file::folder_is_there(&folder)? {
-                continue;
-            }
-            let last = versions_in(&folder)?
-                .first()
-                .map_or(SystemTime::UNIX_EPOCH, |version| version.at);
-            if oldest.as_ref().is_none_or(|(at, _)| last < *at) {
-                oldest = Some((last, folder));
+        let mut gone = Vec::new();
+        for (name, kind) in names {
+            if kind.is_dir() && fs::symlink_metadata(self.0.join(&name)).is_err() {
+                let last = versions_in(&all.join(&name))?
+                    .first()
+                    .map_or(SystemTime::UNIX_EPOCH, |version| version.at);
+                gone.push((last, name));
             }
         }
-        match oldest {
-            Some((_, folder)) => file::remove_folder(&folder),
+        match gone.into_iter().min() {
+            Some((_, name)) => file::remove_folder(&all.join(name)),
             None => Ok(()),
         }
     }
@@ -406,7 +414,7 @@ impl Folder {
 fn versions_in(folder: &Path) -> io::Result<Vec<Version>> {
     let mut versions: Vec<Version> = file::list(folder)?
         .into_iter()
-        .filter(|(_, is_file)| *is_file)
+        .filter(|(_, kind)| kind.is_file())
         .filter_map(|(id, _)| {
             let (at, by) = id.strip_suffix(".md")?.split_once('~')?;
             Some(Version {

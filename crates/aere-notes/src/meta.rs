@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use time::{
     OffsetDateTime, PrimitiveDateTime,
@@ -76,7 +77,7 @@ pub(crate) struct Record {
     pub digest: String,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Meta {
     pub files: BTreeMap<String, Record>,
 }
@@ -85,8 +86,9 @@ impl Meta {
     /// What can be read of it: one broken record doesn't take the others along.
     pub fn read(bytes: &[u8]) -> Self {
         #[derive(Deserialize)]
-        struct Loose {
-            files: BTreeMap<String, serde_json::Value>,
+        struct Loose<'a> {
+            #[serde(borrow)]
+            files: BTreeMap<String, &'a RawValue>,
         }
         let Ok(loose) = serde_json::from_slice::<Loose>(bytes) else {
             return Self::default();
@@ -94,7 +96,7 @@ impl Meta {
         let files = loose.files.into_iter();
         Self {
             files: files
-                .filter_map(|(file, record)| Some((file, serde_json::from_value(record).ok()?)))
+                .filter_map(|(file, record)| Some((file, serde_json::from_str(record.get()).ok()?)))
                 .collect(),
         }
     }
@@ -159,6 +161,15 @@ pub(crate) fn written(at: SystemTime, format: &[BorrowedFormatItem<'_>]) -> Stri
 
 pub(crate) fn time_of(text: &str, format: &[BorrowedFormatItem<'_>]) -> Option<SystemTime> {
     system_time(PrimitiveDateTime::parse(text, format).ok()?.assume_utc())
+}
+
+/// `now`, or right after the newest of `kept`, so that two in one moment stay in order. One from days ahead doesn't count: a
+/// clock was wrong, or somebody made it up.
+pub(crate) fn after(kept: impl Iterator<Item = SystemTime>, now: SystemTime) -> SystemTime {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    kept.filter(|at| *at < now + DAY)
+        .map(|at| at + Duration::from_millis(1))
+        .fold(now, SystemTime::max)
 }
 
 fn system_time(at: OffsetDateTime) -> Option<SystemTime> {

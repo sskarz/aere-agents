@@ -2,7 +2,7 @@
 
 use std::{
     ffi::OsStr,
-    fs::{self, DirBuilder, File, OpenOptions, TryLockError},
+    fs::{self, DirBuilder, File, FileType, OpenOptions, TryLockError},
     io::{self, Read, Write},
     path::Path,
     time::{Duration, SystemTime},
@@ -20,13 +20,26 @@ pub(crate) fn folder_is_there(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Makes `path` in a folder that is there, for the person's account only.
+/// Makes `path` in a folder that is there, for the person's account only. Also takes one that others could write to back from them.
 pub(crate) fn make_folder(path: &Path) -> io::Result<()> {
     if folder_is_there(path)? {
-        return Ok(());
+        return keep_private(path);
     }
-    step()?;
+    step("make", path)?;
     private_folder().create(path)
+}
+
+pub(crate) fn keep_private(folder: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::symlink_metadata(folder)?.permissions().mode() & 0o777 != 0o700 {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+    Ok(())
 }
 
 pub(crate) fn private_folder() -> DirBuilder {
@@ -65,7 +78,7 @@ pub(crate) struct Found {
 
 /// `None`: there is no such file. A link or anything else that isn't a plain file is an error.
 pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Option<Found>> {
-    let file = match options().read(true).open(path) {
+    let file = match again(|| options().read(true).open(path)) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
@@ -91,44 +104,55 @@ pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Option<Found>> {
     }))
 }
 
+/// Like [`read`], for a file of Aere's own. A folder or a link in its place is cleared away: it would be in the way for ever.
+pub(crate) fn read_own(path: &Path, limit: usize) -> io::Result<Option<Found>> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if !found.is_file() => {
+            clear(path)?;
+            Ok(None)
+        }
+        _ => read(path, limit),
+    }
+}
+
 /// Writes `path` whole or not at all: first beside it as `new.tmp` in `workshop`, a folder on the same disk where nobody else
-/// writes meanwhile.
+/// writes meanwhile. Its name is safe from a power cut after [`remember`].
 pub(crate) fn write(workshop: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let new = workshop.join("new.tmp");
-    remove(&new)?;
+    clear(&new)?;
     let mut file = options().write(true).create_new(true).open(&new)?;
     let half = bytes.len() / 2;
     file.write_all(&bytes[..half])?;
-    step()?;
+    step("write", path)?;
     file.write_all(&bytes[half..])?;
-    file.sync_all()?;
+    sync(&file)?;
     drop(file);
-    step()?;
-    rename(&new, path)?;
-    remember(path);
-    Ok(())
+    rename(&new, path)
 }
 
 /// Writes a file that isn't there yet, in a folder that nobody uses until it is whole.
 pub(crate) fn write_aside(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    step()?;
-    options()
-        .write(true)
-        .create_new(true)
-        .open(path)?
-        .write_all(bytes)
+    step("write", path)?;
+    let mut file = options().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;
+    sync(&file)
 }
 
 /// Fine when there is nothing.
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
-    step()?;
-    match fs::remove_file(path) {
+    step("remove", path)?;
+    match again(|| fs::remove_file(path)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Removes whatever is there.
+fn clear(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.is_dir() => remove_folder(path),
+        Ok(_) => remove(path),
         Err(_) => Ok(()),
-        Ok(()) => {
-            remember(path);
-            Ok(())
-        }
     }
 }
 
@@ -137,19 +161,55 @@ pub(crate) fn remove_folder(path: &Path) -> io::Result<()> {
     if !folder_is_there(path)? {
         return Ok(());
     }
-    step()?;
+    step("remove", path)?;
+    // The standard library goes into each folder with a file open and some of the stack used. Ours are four deep, and one that
+    // somebody made thousands deep would end the program: what is deeper is brought up first.
+    const DEEP: usize = 8;
+    let mut brought_up = 0..;
+    let mut folders = vec![(path.to_owned(), 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            if depth < DEEP {
+                folders.push((entry.path(), depth + 1));
+                continue;
+            }
+            let free = brought_up
+                .by_ref()
+                .map(|number: u64| path.join(format!("deep-{number}")))
+                .find(|place| fs::symlink_metadata(place).is_err());
+            if let Some(place) = free {
+                fs::rename(entry.path(), &place)?;
+                folders.push((place, 1));
+            }
+        }
+    }
     fs::remove_dir_all(path)
 }
 
 pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    step("rename", to)?;
+    again(|| fs::rename(from, to))
+}
+
+/// On Windows a virus scanner or an indexer may hold a file for a moment.
+fn again<T>(mut work: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
     let mut tries = 0;
     loop {
-        match fs::rename(from, to) {
-            // On Windows a virus scanner or an indexer may hold a new file for a moment.
+        match work() {
             Err(error)
                 if cfg!(windows)
-                    && error.kind() == io::ErrorKind::PermissionDenied
-                    && tries < 50 =>
+                    && tries < 50
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION)
+                    ) =>
             {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(10));
@@ -159,20 +219,19 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// So that a power cut doesn't take the new name back. Not every system can, and the file itself is safe without.
-fn remember(path: &Path) {
+/// So that a power cut doesn't take new names in the folder back. Not every system can, and the files themselves are safe
+/// without.
+pub(crate) fn remember(folder: &Path) {
     #[cfg(unix)]
-    if let Some(folder) = path.parent()
-        && let Ok(folder) = File::open(folder)
-    {
-        let _ = folder.sync_all();
+    if let Ok(folder) = File::open(folder) {
+        let _ = sync(&folder);
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = folder;
 }
 
-/// The names right in a folder that are text, and whether each is a plain file (a link isn't).
-pub(crate) fn list(folder: &Path) -> io::Result<Vec<(String, bool)>> {
+/// The names right in a folder that are text, and what each is. A link is a link, wherever it leads.
+pub(crate) fn list(folder: &Path) -> io::Result<Vec<(String, FileType)>> {
     if !folder_is_there(folder)? {
         return Ok(Vec::new());
     }
@@ -180,7 +239,7 @@ pub(crate) fn list(folder: &Path) -> io::Result<Vec<(String, bool)>> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         if let Some(name) = OsStr::to_str(&entry.file_name()) {
-            names.push((name.to_owned(), entry.file_type()?.is_file()));
+            names.push((name.to_owned(), entry.file_type()?));
         }
     }
     Ok(names)
@@ -198,19 +257,23 @@ impl Drop for Lock {
 
 /// `None`: somebody else still held it after `patience`.
 pub(crate) fn lock(path: &Path, patience: Duration) -> io::Result<Option<Lock>> {
-    let file = options().write(true).create(true).open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("the lock isn't a plain file"));
-    }
     let mut waited = Duration::ZERO;
     let mut pause = Duration::from_millis(1);
     loop {
+        if fs::symlink_metadata(path).is_ok_and(|found| !found.is_file()) {
+            clear(path)?;
+        }
+        let file = options().write(true).create(true).open(path)?;
         match file.try_lock() {
+            // Held, but somebody removed the file: the next one would hold another.
+            Ok(()) if !is_still(path, &file)? => {}
             Ok(()) => return Ok(Some(Lock(file))),
             Err(TryLockError::Error(error)) => return Err(error),
-            Err(TryLockError::WouldBlock) if waited >= patience => return Ok(None),
             // Not `File::lock`, which waits for ever: any program that can read this file can hold its lock.
             Err(TryLockError::WouldBlock) => {
+                if waited >= patience {
+                    return Ok(None);
+                }
                 std::thread::sleep(pause);
                 waited += pause;
                 pause = (pause * 2).min(Duration::from_millis(50));
@@ -219,18 +282,45 @@ pub(crate) fn lock(path: &Path, patience: Duration) -> io::Result<Option<Lock>> 
     }
 }
 
-/// Before each change on the disk. Tests can have it fail there (`failing`).
+/// Whether `file` is what is at `path` now.
+fn is_still(path: &Path, file: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = file.metadata()?;
+        Ok(fs::symlink_metadata(path)
+            .is_ok_and(|now| (now.dev(), now.ino()) == (held.dev(), held.ino())))
+    }
+    // Windows doesn't give the name to another file while this one is open.
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        Ok(true)
+    }
+}
+
+/// Before each change on the disk. Tests can have it fail there, and see what was done (`failing`).
 #[cfg(not(test))]
-fn step() -> io::Result<()> {
+fn step(_: &'static str, _: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(test))]
+fn sync(file: &File) -> io::Result<()> {
+    file.sync_all()
+}
+
 #[cfg(test)]
-use failing::step;
+use failing::{step, sync};
 
 #[cfg(test)]
 pub(crate) mod failing {
-    use std::{cell::Cell, io};
+    use std::{
+        cell::{Cell, RefCell},
+        fs::File,
+        io,
+        path::Path,
+    };
 
     #[derive(Clone, Copy, PartialEq)]
     pub(crate) enum Then {
@@ -242,29 +332,62 @@ pub(crate) mod failing {
 
     thread_local! {
         static FAIL: Cell<Option<(usize, Then)>> = const { Cell::new(None) };
+        static LOCKED: Cell<Option<&'static str>> = const { Cell::new(None) };
+        static DONE: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Runs `work`, which can make `steps` changes on the disk before one fails. Says too whether it came to that.
     pub(crate) fn after<T>(steps: usize, then: Then, work: impl FnOnce() -> T) -> (T, bool) {
+        /// Also when `work` panics: the next test may run on this thread.
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL.set(None);
+            }
+        }
+        let _reset = Reset;
         FAIL.set(Some((steps, then)));
         let done = work();
-        let failed = !matches!(FAIL.take(), Some((left, _)) if left > 0);
+        let failed = !matches!(FAIL.get(), Some((left, _)) if left > 0);
         (done, failed)
     }
 
-    pub(super) fn step() -> io::Result<()> {
+    /// What `work` does on the disk, in order.
+    pub(crate) fn steps_of(work: impl FnOnce()) -> Vec<&'static str> {
+        DONE.take();
+        work();
+        DONE.take()
+    }
+
+    /// While `work` runs, no file by this name can be replaced or removed.
+    pub(crate) fn locked<T>(file: &'static str, work: impl FnOnce() -> T) -> T {
+        LOCKED.set(Some(file));
+        let done = work();
+        LOCKED.set(None);
+        done
+    }
+
+    pub(super) fn step(what: &'static str, path: &Path) -> io::Result<()> {
+        if LOCKED.get().is_some_and(|file| path.ends_with(file)) && what != "write" {
+            return Err(io::Error::other("the file is locked"));
+        }
         match FAIL.get() {
-            None => Ok(()),
+            None => {}
             Some((0, then)) => {
                 if then == Then::Fine {
                     FAIL.set(None);
                 }
-                Err(io::Error::other("the disk is gone"))
+                return Err(io::Error::other("the disk is gone"));
             }
-            Some((left, then)) => {
-                FAIL.set(Some((left - 1, then)));
-                Ok(())
-            }
+            Some((left, then)) => FAIL.set(Some((left - 1, then))),
         }
+        DONE.with_borrow_mut(|done| done.push(what));
+        Ok(())
+    }
+
+    /// Only noted: thousands of them take minutes on a Mac. `tests/for_real.rs` does it for real.
+    pub(super) fn sync(_: &File) -> io::Result<()> {
+        DONE.with_borrow_mut(|done| done.push("sync"));
+        Ok(())
     }
 }

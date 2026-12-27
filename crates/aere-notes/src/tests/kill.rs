@@ -3,7 +3,8 @@
 use super::*;
 use crate::{
     Finish,
-    file::failing::{Then, after},
+    file::failing::{Then, after, locked, steps_of},
+    folder::Change,
 };
 
 type Work = fn(&Lab) -> Result<(), Refusal>;
@@ -16,9 +17,14 @@ struct State {
 }
 
 impl State {
+    fn place(&self, file: &str) -> usize {
+        let mut notes = self.overview.notes.iter();
+        notes.position(|note| note.file == file).unwrap()
+    }
+
     /// As another program finds it.
     fn of(lab: &Lab) -> Self {
-        let notes = book(lab.folder.path()).notes(OWNER);
+        let notes = book(&lab.base()).notes(OWNER);
         let overview = notes.overview().unwrap();
         let texts = overview.notes.iter().map(|note| lab.text(&note.file));
         Self {
@@ -38,7 +44,7 @@ fn ready() -> Lab {
     lab
 }
 
-const SAVES: [(&str, Work); 6] = [
+const SAVES: [(&str, Work); 5] = [
     ("create", |lab| {
         lab.create("c.md", &note("Gamma", "Third", "New.\n"))
             .map(drop)
@@ -56,35 +62,28 @@ const SAVES: [(&str, Work); 6] = [
     }),
     ("write", |lab| {
         let text = note("Omega", "Last", "Theirs.\n");
-        lab.notes
-            .write("a.md", &text, Some(true), None, lab.now())
-            .map(drop)
+        lab.notes.write("a.md", &text, None, lab.now()).map(drop)
     }),
     ("restore", |lab| {
         let id = lab.notes.versions("a.md")?[0].id.clone();
         lab.notes.restore("a.md", &id, lab.now()).map(drop)
     }),
-    ("tidy", |lab| {
-        let run = book(lab.folder.path()).tidy(OWNER).begin()?.unwrap();
-        let tidy = Author::tidy("Claude Code");
-        let notes = run.notes();
-        notes.delete("b.md", &tidy, lab.now())?;
-        notes.create("c.md", &note("Gamma", "Third", ""), &tidy, &[], lab.now())?;
-        notes.replace("a.md", "One.", "1.", &tidy, &[], lab.now())?;
-        assert!(matches!(run.finish(lab.now())?, Finish::Done(_)));
-        Ok(())
-    }),
 ];
+
+/// A save when it wasn't killed, and the notes before and after it.
+fn old_and_new(save: Work) -> (State, State) {
+    let old = State::of(&ready());
+    let lab = ready();
+    save(&lab).unwrap();
+    let new = State::of(&lab);
+    assert_ne!(old, new);
+    (old, new)
+}
 
 #[test]
 fn a_kill_at_any_step_leaves_the_old_notes_or_the_new_ones() {
     for (name, save) in SAVES {
-        let old = State::of(&ready());
-        let lab = ready();
-        save(&lab).unwrap();
-        let new = State::of(&lab);
-        assert_ne!(old, new);
-
+        let (old, new) = old_and_new(save);
         let (mut olds, mut news) = (0, 0);
         for steps in 0.. {
             let lab = ready();
@@ -110,26 +109,223 @@ fn a_kill_at_any_step_leaves_the_old_notes_or_the_new_ones() {
     }
 }
 
+/// The program that finishes it is killed too.
+#[test]
+fn a_kill_while_it_is_finished_is_no_different() {
+    for (name, save) in SAVES {
+        let (old, new) = old_and_new(save);
+        for first in 0.. {
+            let mut was_killed = false;
+            for second in 0.. {
+                let lab = ready();
+                was_killed = after(first, Then::Dead, || save(&lab).is_ok()).1;
+                let look = || lab.notes.overview().is_ok();
+                let (_, was_killed_again) = after(second, Then::Dead, look);
+                let state = State::of(&lab);
+                assert!(state == old || state == new, "{name}: {first}, {second}");
+                if !was_killed_again {
+                    break;
+                }
+            }
+            if !was_killed {
+                break;
+            }
+        }
+    }
+}
+
 #[test]
 fn a_save_that_fails_changed_nothing() {
     for (name, save) in SAVES {
-        let old = State::of(&ready());
+        let (old, new) = old_and_new(save);
         let mut failures = 0;
         for steps in 0.. {
             let lab = ready();
             let (is_saved, has_failed) = after(steps, Then::Fine, || save(&lab).is_ok());
-            // The tidy's own count comes after its save, and an old copy that can't be cleared is no failure.
-            if !is_saved && name != "tidy" {
-                assert_eq!(State::of(&lab), old, "{name}: changed after {steps} steps");
-                failures += 1;
-            }
+            // The very last step only clears up.
+            let expected = if is_saved { &new } else { &old };
+            assert_eq!(&State::of(&lab), expected, "{name}: after {steps} steps");
+            failures += usize::from(!is_saved);
             if !has_failed {
                 assert!(is_saved);
                 break;
             }
         }
-        assert!(failures > 5 || name == "tidy", "{name}: {failures}");
+        assert!(failures > 5, "{name}: {failures}");
     }
+}
+
+/// One file that can't be changed: the person locked it, or a program on Windows has it open.
+#[test]
+fn a_locked_file_stops_only_its_own_save() {
+    for file in ["a.md", INDEX] {
+        let lab = ready();
+        let old = State::of(&lab);
+        let rename = || {
+            let (old, new) = (
+                "name: Alpha\ndescription: First",
+                "name: Omega\ndescription: Last",
+            );
+            lab.replace("a.md", old, new)
+        };
+        locked(file, || {
+            refused(rename(), "the file is locked");
+            // Everything else goes on, and what was refused isn't saved later.
+            lab.notes.overview().unwrap();
+            lab.replace("b.md", "Two.", "2.").unwrap();
+            lab.replace("b.md", "2.", "Two.").unwrap();
+        });
+        assert_eq!(lab.text("a.md"), old.texts[old.place("a.md")]);
+        assert_eq!(Some(lab.index()), old.overview.index);
+        rename().unwrap();
+    }
+}
+
+/// Between the look and the save, the person saved in their editor.
+#[test]
+fn a_file_that_isnt_what_the_save_thought_stays() {
+    let lab = ready();
+    let mut changes = Vec::new();
+    for (file, was) in [
+        ("b.md", lab.text("b.md")),
+        ("a.md", Some("else".to_owned())),
+    ] {
+        changes.push(Change::new(file, was.as_deref(), Some("New.")));
+    }
+    // A file that nobody knew of.
+    lab.write_by_hand("c.md", "Theirs.");
+    let new = Change::new("c.md", None, Some("New."));
+    let old = State::of(&lab);
+    let folder = &lab.notes.folder;
+    for changes in [changes, vec![new]] {
+        let meta = folder.meta().unwrap();
+        refused(folder.commit(changes, meta, lab.now()), "changed meanwhile");
+        assert_eq!(State::of(&lab), old);
+    }
+}
+
+fn tidy(lab: &Lab) -> crate::Tidy {
+    book(&lab.base()).tidy(OWNER)
+}
+
+fn run_tidy(lab: &Lab) -> Result<(), Refusal> {
+    let run = tidy(lab).begin()?.unwrap();
+    let by = Author::tidy("Claude Code");
+    let notes = run.notes();
+    notes.delete("b.md", &by, lab.now())?;
+    notes.create("c.md", &note("Gamma", "Third", ""), &by, &[], lab.now())?;
+    notes.replace("a.md", "One.", "1.", &by, &[], lab.now())?;
+    assert!(matches!(run.finish(lab.now())?, Finish::Done(_)));
+    Ok(())
+}
+
+fn ready_to_tidy() -> Lab {
+    let lab = ready();
+    tidy(&lab)
+        .update_tally(|tally| tally.count("x", start()))
+        .unwrap();
+    lab
+}
+
+#[test]
+fn a_tidy_killed_or_failed_at_any_step_can_be_undone_or_done_again() {
+    let old = State::of(&ready_to_tidy());
+    let lab = ready_to_tidy();
+    run_tidy(&lab).unwrap();
+    let new = State::of(&lab);
+    for then in [Then::Dead, Then::Fine] {
+        let (mut olds, mut news) = (0, 0);
+        for steps in 0.. {
+            let lab = ready_to_tidy();
+            let (is_done, has_failed) = after(steps, then, || run_tidy(&lab).is_ok());
+            let state = State::of(&lab);
+            let kept = tidy(&lab).snapshots().unwrap().len();
+            if state == new {
+                news += 1;
+                assert_eq!(kept, 1, "{steps}");
+                tidy(&lab).undo(lab.now()).unwrap();
+                assert_eq!(State::of(&lab), old, "{steps}");
+            } else {
+                olds += 1;
+                assert_eq!(state, old, "half made after {steps} steps");
+                assert!(!is_done);
+                let tally = tidy(&lab).tally().unwrap();
+                assert_eq!(tally.chats, ["x"], "it is still due");
+                if then == Then::Fine {
+                    assert_eq!((kept, tally.last), (0, None), "{steps}");
+                }
+                run_tidy(&lab).unwrap();
+            }
+            if !has_failed {
+                break;
+            }
+        }
+        assert!(olds > 20 && news > 3, "{olds} old, {news} new");
+    }
+}
+
+#[test]
+fn an_undo_killed_at_any_step_can_be_done_again() {
+    let old = State::of(&ready_to_tidy());
+    let (mut before, mut done) = (0, 0);
+    for steps in 0.. {
+        let lab = ready_to_tidy();
+        run_tidy(&lab).unwrap();
+        let tidied = State::of(&lab);
+        let now = lab.now();
+        let (_, was_killed) = after(steps, Then::Dead, || tidy(&lab).undo(now).is_ok());
+        let state = State::of(&lab);
+        if state == tidied {
+            before += 1;
+        } else {
+            assert_eq!(state, old, "half made after {steps} steps");
+        }
+        if tidy(&lab).tally().unwrap().last.unwrap().undone {
+            done += 1;
+        } else {
+            tidy(&lab).undo(now).unwrap();
+        }
+        assert_eq!(State::of(&lab), old, "{steps}");
+        if !was_killed {
+            break;
+        }
+    }
+    assert!(before > 3 && done > 1, "{before} before, {done} done");
+}
+
+#[test]
+fn forgetting_can_go_on_after_a_kill() {
+    for steps in 0.. {
+        let lab = ready_to_tidy();
+        run_tidy(&lab).unwrap();
+        let forget = || tidy(&lab).forget(true).is_ok();
+        let (_, was_killed) = after(steps, Then::Dead, forget);
+        assert!(forget());
+        assert!(!lab.notes.path().exists() && !tidy_folder(&lab).exists());
+        if !was_killed {
+            break;
+        }
+    }
+}
+
+/// What a power cut leaves depends on the order.
+#[test]
+fn a_save_is_on_the_disk_before_the_next_step_counts_on_it() {
+    let file = ["remove", "write", "sync", "rename"];
+    let lab = ready();
+    let save = || drop(lab.replace("a.md", "One.", "Two.").unwrap());
+    let expected = [
+        // The version, what is about to change, the note, the signatures.
+        &file[1..],
+        &file[1..],
+        &["sync"],
+        &file[1..],
+        &["sync"],
+        &file[1..],
+        &["sync"],
+        &["remove"],
+    ];
+    assert_eq!(steps_of(save), expected.concat());
 }
 
 #[test]
@@ -168,13 +364,26 @@ fn what_the_person_wrote_after_the_kill_stays() {
 fn a_broken_or_forged_note_of_a_save_does_nothing_outside() {
     let lab = ready();
     let old = State::of(&lab);
-    let outside = lab.folder.path().join("outside.md");
+    let outside = lab.base().join("outside.md");
+    let change = |file: &str, now: &str| {
+        serde_json::json!({
+            "changes": [{ "file": file, "was": null, "now": now }],
+            "meta": { "files": {} },
+        })
+    };
+    let many: Vec<_> = (0..=2 * crate::MAX_FILES)
+        .map(|number| serde_json::json!({ "file": format!("n{number}.md"), "now": "x" }))
+        .collect();
+    let long = "x".repeat(crate::MAX_FILE_BYTES + 1);
     for pending in [
-        "",
-        "{",
-        "[]",
-        r#"{"changes":[{"file":"../outside.md","now":"x","was":null}],"meta":{"files":{}}}"#,
-        r#"{"changes":[{"file":"/tmp/x/outside.md","now":"x","was":null}],"meta":{"files":{}}}"#,
+        String::new(),
+        "{".to_owned(),
+        "[]".to_owned(),
+        change("../outside.md", "x").to_string(),
+        change(outside.to_str().unwrap(), "x").to_string(),
+        change("long.md", &long).to_string(),
+        serde_json::json!({ "changes": many, "meta": { "files": {} } }).to_string(),
+        serde_json::json!({ "changes": [], "meta": { "files": { "a.md": 1 } } }).to_string(),
     ] {
         let meta = std::fs::read(lab.notes.path().join(".aere/meta.json")).unwrap();
         lab.write_by_hand(".aere/pending.json", pending);

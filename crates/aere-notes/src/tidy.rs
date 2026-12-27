@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -10,14 +10,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     INDEX, KEPT_SNAPSHOTS, Notes,
-    checks::stem,
+    checks::{check_text, stem},
     file::{self, Lock},
     folder::{Change, Folder, Listing},
     meta::{
-        Meta, Record, SNAPSHOT, digest, maybe_seconds, seconds, time_of, whole_seconds, written,
+        Meta, Record, SNAPSHOT, after, digest, maybe_seconds, seconds, time_of, whole_seconds,
+        written,
     },
     refusal::Refusal,
-    text::Front,
+    text::{Front, says_rule},
 };
 
 const MAX_TALLY_BYTES: usize = 1024 * 1024;
@@ -123,14 +124,26 @@ pub struct Snapshot {
 #[derive(Clone)]
 pub struct Tidy {
     notes: Notes,
-    /// Of all projects.
-    tidies: PathBuf,
+    /// `.tidy/<project>`
     own: PathBuf,
 }
 
 impl Tidy {
-    pub(crate) fn new(notes: Notes, tidies: PathBuf, own: PathBuf) -> Self {
-        Self { notes, tidies, own }
+    pub(crate) fn new(notes: Notes, own: PathBuf) -> Self {
+        Self { notes, own }
+    }
+
+    fn folders(&self) -> impl Iterator<Item = &Path> {
+        self.own.parent().into_iter().chain([self.own.as_path()])
+    }
+
+    fn is_there(&self) -> Result<bool, Refusal> {
+        for folder in self.folders() {
+            if !file::folder_is_there(folder)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn tally(&self) -> Result<Tally, Refusal> {
@@ -145,10 +158,10 @@ impl Tidy {
     }
 
     fn read_tally(&self) -> Result<Tally, Refusal> {
-        if !file::folder_is_there(&self.tidies)? || !file::folder_is_there(&self.own)? {
+        if !self.is_there()? {
             return Ok(Tally::default());
         }
-        let found = file::read(&self.own.join("tally.json"), MAX_TALLY_BYTES)?;
+        let found = file::read_own(&self.own.join("tally.json"), MAX_TALLY_BYTES)?;
         Ok(found
             .and_then(|found| serde_json::from_slice(&found.bytes).ok())
             .unwrap_or_default())
@@ -164,8 +177,9 @@ impl Tidy {
     }
 
     fn make_folders(&self) -> Result<(), Refusal> {
-        file::make_folder(&self.tidies)?;
-        file::make_folder(&self.own)?;
+        for folder in self.folders() {
+            file::make_folder(folder)?;
+        }
         Ok(())
     }
 
@@ -181,11 +195,17 @@ impl Tidy {
         file::remove_folder(&staged.0)?;
         let set = Set::of(&self.notes.folder)?;
         set.write(&staged)?;
+        for file in &set.unread {
+            // So that the tidy can't make another note by that name.
+            file::make_folder(&staged.0.join(file))?;
+        }
+        let mut notes = self.notes.book.notes_in(staged.0);
+        notes.under = self.folders().map(Path::to_owned).collect();
         Ok(Some(Run {
             tidy: self.clone(),
-            staged: self.notes.book.notes_in(staged.0),
+            staged: notes,
             began: set.fingerprint(),
-            _running: running,
+            running: Some(running),
         }))
     }
 
@@ -196,13 +216,12 @@ impl Tidy {
     }
 
     fn list_snapshots(&self) -> Result<Vec<Snapshot>, Refusal> {
-        for folder in [&self.tidies, &self.own] {
-            if !file::folder_is_there(folder)? {
-                return Ok(Vec::new());
-            }
+        if !self.is_there()? {
+            return Ok(Vec::new());
         }
         let mut snapshots: Vec<Snapshot> = file::list(&self.own.join("snapshots"))?
             .into_iter()
+            .filter(|(_, kind)| kind.is_dir())
             .filter_map(|(name, _)| {
                 Some(Snapshot {
                     at: time_of(&name, SNAPSHOT)?,
@@ -214,7 +233,7 @@ impl Tidy {
         Ok(snapshots)
     }
 
-    /// Keeps `set` as a snapshot, and only the newest ones.
+    /// Keeps `set` as a snapshot. `None`: there was nothing to keep.
     fn keep(&self, set: &Set, now: SystemTime) -> Result<Option<String>, Refusal> {
         if set.notes.is_empty() {
             return Ok(None);
@@ -223,19 +242,18 @@ impl Tidy {
         let folder = self.own.join("snapshots");
         file::make_folder(&folder)?;
         let kept = self.list_snapshots()?;
-        let at = kept
-            .first()
-            .map_or(now, |newest| now.max(newest.at + Duration::from_millis(1)));
-        let name = written(at, SNAPSHOT);
+        let name = written(after(kept.iter().map(|kept| kept.at), now), SNAPSHOT);
         // Under another name until it is whole.
         let new = Folder(folder.join("new"));
         file::remove_folder(&new.0)?;
         set.write(&new)?;
         file::rename(&new.0, &folder.join(&name))?;
-        for old in kept.iter().skip(KEPT_SNAPSHOTS - 1) {
-            file::remove_folder(&folder.join(&old.name))?;
-        }
+        file::remember(&folder);
         Ok(Some(name))
+    }
+
+    fn drop_snapshot(&self, name: &str) -> std::io::Result<()> {
+        file::remove_folder(&self.own.join("snapshots").join(name))
     }
 
     /// Makes an earlier set the project's notes again. What is there now is kept as one in turn.
@@ -248,16 +266,29 @@ impl Tidy {
         if !self.list_snapshots()?.iter().any(|kept| kept.name == name) {
             return Err(Refusal::new("That earlier set isn't there any more."));
         }
-        let source = Folder(self.own.join("snapshots").join(name));
-        let earlier = Set::of(&source)?;
+        let earlier = Set::of(&Folder(self.own.join("snapshots").join(name)))?;
         let current = Set::of(&self.notes.folder)?;
-        self.keep(&current, now)?;
         let (changes, meta) = current.to(&earlier, self.notes.folder.meta()?);
         if !changes.is_empty() {
-            self.notes.folder.commit(changes, &meta, now)?;
+            let kept = self.keep(&current, now)?;
+            if let Err(refusal) = self.notes.folder.commit(changes, meta, now) {
+                if let Some(kept) = kept {
+                    let _ = self.drop_snapshot(&kept);
+                }
+                return Err(refusal);
+            }
         }
-        file::remove_folder(&source.0)?;
-        Ok(())
+        // Only then may the set go: until the tally says so, Undo is offered and needs it.
+        let is_last = |last: &Outcome| last.snapshot.as_deref() == Some(name);
+        if self.read_tally()?.last.as_ref().is_some_and(is_last) {
+            self.change_tally(|tally| {
+                tally.chats.clear();
+                if let Some(last) = &mut tally.last {
+                    last.undone = true;
+                }
+            })?;
+        }
+        Ok(self.drop_snapshot(name)?)
     }
 
     /// Takes the last tidy back. The next one waits for new chats, and its agent should be told what was undone.
@@ -268,20 +299,16 @@ impl Tidy {
             return Err(Refusal::new("There's no tidy to undo."));
         };
         self.put_back_locked(&snapshot, now)?;
-        self.change_tally(|tally| {
-            tally.chats.clear();
-            if let Some(last) = &mut tally.last {
-                last.undone = true;
-            }
-        })
+        self.read_tally()
     }
 
     /// Removes all notes with all that is kept of them, for good. `is_owner_gone`: the project was deleted, so the count of its
     /// chats goes too. A tidy that runs finds its copy gone and changes nothing.
     pub fn forget(&self, is_owner_gone: bool) -> Result<(), Refusal> {
-        let _lock = self.notes.lock()?;
+        // Not `Notes::lock`: a save that can't be finished doesn't matter any more.
+        let _lock = self.notes.book.lock()?;
         file::remove_folder(&self.notes.folder.0)?;
-        if !file::folder_is_there(&self.tidies)? || !file::folder_is_there(&self.own)? {
+        if !self.is_there()? {
             return Ok(());
         }
         for folder in ["staged", "snapshots"] {
@@ -294,6 +321,7 @@ impl Tidy {
         }
         file::remove(&self.own.join("tally.json"))?;
         let is_running = file::lock(&self.own.join("running"), Duration::ZERO)?.is_none();
+        // One that runs removes the folder when it ends.
         if !is_running {
             file::remove_folder(&self.own)?;
         }
@@ -306,7 +334,7 @@ pub struct Run {
     tidy: Tidy,
     staged: Notes,
     began: String,
-    _running: Lock,
+    running: Option<Lock>,
 }
 
 /// How a tidy ended.
@@ -327,79 +355,138 @@ impl Run {
     /// The copy takes the place of the project's notes, which are kept as a snapshot. The tally starts again.
     pub fn finish(self, now: SystemTime) -> Result<Finish, Refusal> {
         let tidy = &self.tidy;
-        // The copy's lock is the same one, so this looks after both.
         let _lock = tidy.notes.lock()?;
+        // The copy's lock is the same one.
+        self.staged.check_way()?;
         self.staged.folder.finish_pending()?;
         let before = Set::of(&tidy.notes.folder)?;
         if !file::folder_is_there(&self.staged.folder.0)? || before.fingerprint() != self.began {
             return Ok(Finish::ChangedMeanwhile);
         }
         let mut after = Set::of(&self.staged.folder)?;
-        after.keep_rules_of(&before);
-        let (changes, meta) = before.to(&after, tidy.notes.folder.meta()?);
+        after.keep_theirs_of(&before);
+        let meta = tidy.notes.folder.meta()?;
+        let (changes, new_meta) = before.to(&after, meta.clone());
+        self.check(&changes, &meta)?;
         let mut outcome = before.outcome(&changes, whole_seconds(now));
         if !changes.is_empty() {
             outcome.snapshot = tidy.keep(&before, now)?;
-            tidy.notes.folder.commit(changes, &meta, now)?;
+            // Before the notes change, or a kill right after that would leave no Undo.
+            let last = tidy.read_tally()?.last;
+            let done = tidy
+                .change_tally(|tally| tally.last = Some(outcome.clone()))
+                .and_then(|_| tidy.notes.folder.commit(changes, new_meta, now));
+            if let Err(refusal) = done {
+                let _ = tidy.change_tally(|tally| tally.last = last);
+                if let Some(kept) = &outcome.snapshot {
+                    let _ = tidy.drop_snapshot(kept);
+                }
+                return Err(refusal);
+            }
+            for old in tidy.list_snapshots()?.iter().skip(KEPT_SNAPSHOTS) {
+                // One that can't go now goes after the next tidy.
+                let _ = tidy.drop_snapshot(&old.name);
+            }
         }
-        tidy.change_tally(|tally| {
+        let counted = tidy.change_tally(|tally| {
             tally.last_tidy_at = Some(outcome.at);
             tally.counting_since = Some(outcome.at);
             tally.chats.clear();
             tally.needs_rule = false;
-            if !outcome.is_empty() {
-                tally.last = Some(outcome.clone());
+        });
+        match counted {
+            // The notes are tidied, and that is what counts: the next tidy only comes sooner.
+            Err(refusal) if outcome.is_empty() => Err(refusal),
+            _ => Ok(Finish::Done(outcome)),
+        }
+    }
+
+    /// The tools saw to all of this already. A copy that was changed past them doesn't get further than here.
+    fn check(&self, changes: &[Change], meta: &Meta) -> Result<(), Refusal> {
+        let notes = &self.tidy.notes;
+        for Change { file, was, now } in changes {
+            let Some(now) = now else { continue };
+            let is_index = file.eq_ignore_ascii_case(INDEX);
+            check_text(is_index, was.as_deref(), now, false)?;
+            if is_index {
+                let was = was.as_deref().unwrap_or_default();
+                notes.check_rule_lines(&notes.folder.list()?, meta, was, now)?;
+            } else if says_rule(now) {
+                return Err(Refusal::new(
+                    "The tidy made a rule, which only the person can.",
+                ));
             }
-        })?;
-        Ok(Finish::Done(outcome))
+        }
+        Ok(())
     }
 }
 
 impl Drop for Run {
     fn drop(&mut self) {
-        // The next one throws it away when this one can't.
-        if let Ok(_lock) = self.tidy.notes.book.lock() {
-            let _ = file::remove_folder(&self.staged.folder.0);
+        let tidy = &self.tidy;
+        // The next one throws the copy away when this one can't. Its folder may be a link by now, to somewhere else.
+        let Ok(_lock) = tidy.notes.book.lock() else {
+            return;
+        };
+        if !tidy.is_there().is_ok_and(|is_there| is_there) {
+            return;
+        }
+        let _ = file::remove_folder(&self.staged.folder.0);
+        self.running = None;
+        // The project was removed meanwhile, or nothing was ever counted for it.
+        let has = |name| tidy.own.join(name).exists();
+        if !has("tally.json") && !has("snapshots") {
+            let _ = file::remove_folder(&tidy.own);
         }
     }
 }
 
-/// All notes of a folder that can be read, with the index. What can't be read is the person's own, and no tidy touches it.
+/// All notes of a folder that can be read, with the index.
 struct Set {
     notes: BTreeMap<String, SetNote>,
+    /// Too long or no text: the person's own, and no tidy touches them.
+    unread: Vec<String>,
 }
 
+#[derive(Clone)]
 struct SetNote {
     text: String,
     record: Option<Record>,
+    is_protected: bool,
 }
 
-impl SetNote {
-    fn is_rule(&self) -> bool {
-        self.record.as_ref().is_some_and(|record| record.is_rule)
+/// What the person calls the note.
+fn name(file: &str, text: &str) -> String {
+    if file.eq_ignore_ascii_case(INDEX) {
+        return "Index".to_owned();
     }
-
-    fn name(&self, file: &str) -> String {
-        if file.eq_ignore_ascii_case(INDEX) {
-            return "Index".to_owned();
-        }
-        let stem = || stem(file).unwrap_or(file).to_owned();
-        Front::of(&self.text).map_or_else(stem, |front| front.name)
-    }
+    let stem = || stem(file).unwrap_or(file).to_owned();
+    Front::of(text).map_or_else(stem, |front| front.name)
 }
 
 impl Set {
     fn of(folder: &Folder) -> Result<Self, Refusal> {
         let listing = folder.list()?;
-        let mut records = folder.meta()?.files;
-        let mut notes = BTreeMap::new();
+        let mut meta = folder.meta()?;
+        let mut set = Self {
+            notes: BTreeMap::new(),
+            unread: Vec::new(),
+        };
         for file in listing.files {
-            if let Some(Ok(text)) = folder.look(&file)?.map(|found| found.text) {
-                let record = records.remove(&file);
-                notes.insert(file, SetNote { text, record });
+            match folder.look(&file)?.map(|found| found.text) {
+                Some(Ok(text)) => {
+                    let note = SetNote {
+                        is_protected: folder.is_protected(&file, &text, &meta),
+                        record: meta.files.remove(&file),
+                        text,
+                    };
+                    set.notes.insert(file, note);
+                }
+                Some(Err(_)) => set.unread.push(file),
+                None => {}
             }
         }
-        Ok(Self { notes })
+        Ok(set)
     }
 
     /// Into a folder that isn't there yet.
@@ -414,12 +501,12 @@ impl Set {
         folder.write_first_meta(&meta)
     }
 
-    /// Changes with any note's name, text or being a rule.
+    /// Another one when a note's file, text or being a rule changes.
     fn fingerprint(&self) -> String {
         let lines: Vec<_> = self
             .notes
             .iter()
-            .map(|(file, note)| format!("{file} {} {}\n", digest(&note.text), note.is_rule()))
+            .map(|(file, note)| format!("{file} {} {}\n", digest(&note.text), note.is_protected))
             .collect();
         digest(&lines.concat())
     }
@@ -430,28 +517,26 @@ impl Set {
         let mut changes = Vec::new();
         let mut kept = Vec::new();
         for (file, note) in &other.notes {
-            // In the spelling it has here.
-            let file = mine.find(file).unwrap_or(file);
+            // In the spelling it has here, unless that is another note there too.
+            let file = mine
+                .find(file)
+                .filter(|mine| *mine == file || !other.notes.contains_key(*mine))
+                .unwrap_or(file);
             kept.push(file);
-            if self
-                .notes
-                .get(file)
-                .is_none_or(|mine| mine.text != note.text)
-            {
-                changes.push(Change::write(file, &note.text));
+            let was = self.notes.get(file).map(|note| note.text.as_str());
+            if was != Some(&note.text) {
+                changes.push(Change::new(file, was, Some(&note.text)));
             }
             match &note.record {
                 Some(record) => meta.files.insert(file.to_owned(), record.clone()),
                 None => meta.files.remove(file),
             };
         }
-        for file in self
-            .notes
-            .keys()
-            .filter(|file| !kept.contains(&file.as_str()))
-        {
-            changes.push(Change::remove(file));
-            meta.files.remove(file);
+        for (file, note) in &self.notes {
+            if !kept.contains(&file.as_str()) {
+                changes.push(Change::new(file, Some(&note.text), None));
+                meta.files.remove(file);
+            }
         }
         (changes, meta)
     }
@@ -465,42 +550,35 @@ impl Set {
             snapshot: None,
             undone: false,
         };
-        for Change { file, now } in changes {
-            let was = self.notes.get(file);
-            match (now, was) {
-                (None, Some(was)) => outcome.removed.push(was.name(file)),
+        for Change { file, was, now } in changes {
+            match (was, now) {
+                (None, Some(now)) => outcome.added.push(name(file, now)),
+                (Some(_), Some(now)) => outcome.updated.push(name(file, now)),
+                (Some(was), None) => outcome.removed.push(name(file, was)),
                 (None, None) => {}
-                (Some(text), was) => {
-                    let name = SetNote {
-                        text: text.clone(),
-                        record: None,
-                    }
-                    .name(file);
-                    if was.is_some() {
-                        outcome.updated.push(name);
-                    } else {
-                        outcome.added.push(name);
-                    }
-                }
             }
         }
         outcome
     }
 
-    /// The person's rules stay as they are in `before`, and no other note became one. The tidy's tools see to that already;
-    /// this is for a copy that was changed past them.
-    fn keep_rules_of(&mut self, before: &Self) {
-        for note in self.notes.values_mut() {
-            if let Some(record) = &mut note.record {
-                record.is_rule = false;
-            }
-        }
-        for (file, rule) in before.notes.iter().filter(|(_, note)| note.is_rule()) {
-            let rule = SetNote {
-                text: rule.text.clone(),
-                record: rule.record.clone(),
+    /// For a copy that was changed past the tidy's tools: the person's rules are as they are in `before`, no other note is one,
+    /// and what changed is signed by the tidy or by nobody.
+    fn keep_theirs_of(&mut self, before: &Self) {
+        for (file, note) in &mut self.notes {
+            note.record = match before.notes.get(file) {
+                Some(theirs) if theirs.text == note.text => theirs.record.clone(),
+                _ => note
+                    .record
+                    .take()
+                    .filter(|record| record.by.is_tidy() && !record.is_rule),
             };
-            self.notes.insert(file.clone(), rule);
+        }
+        for (file, rule) in &before.notes {
+            if rule.is_protected {
+                self.notes
+                    .retain(|name, _| name.to_lowercase() != file.to_lowercase());
+                self.notes.insert(file.clone(), rule.clone());
+            }
         }
     }
 }

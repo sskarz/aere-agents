@@ -1,8 +1,8 @@
 //! How a note is read and written.
 
 use crate::{
-    Front, body, compose, start_line,
-    text::{is_line_of, line_count, one_line},
+    Front, body, compose, is_start_line, start_line,
+    text::{is_line_of, kinds, line_count, one_line},
 };
 
 #[test]
@@ -29,6 +29,21 @@ fn front_matter() {
         assert_eq!(Front::of(bad), None, "{bad:?}");
     }
     assert!(Front::of("---\nname: A\ndescription: B\n---").is_some());
+}
+
+/// A person who writes one by hand doesn't get all of it right.
+#[test]
+fn what_a_note_says_it_is() {
+    for text in [
+        "---\ntype: rule\n---\nx",
+        "\u{FEFF}---\r\nType: 'Rule'\r\n---\r\n",
+        "\n\n---\nname: A\ntype : rule\n",
+    ] {
+        assert_eq!(kinds(text), ["rule"], "{text:?}");
+    }
+    assert_eq!(kinds("---\ntype:\ntype: rule\n---\n"), ["", "rule"]);
+    assert!(kinds("---\nname: A\n---\ntype: rule\n").is_empty());
+    assert!(kinds("Text\ntype: rule\n").is_empty());
 }
 
 #[test]
@@ -69,11 +84,16 @@ fn a_notes_first_words_without_marks() {
     ] {
         assert_eq!(start_line(text), line, "{text:?}");
     }
+    // The front matter is read without quotes around a value.
+    assert!(is_start_line("\"Metric\"", "# \"Metric\""));
+    assert!(is_start_line("Metric", "# \"Metric\""));
+    assert!(!is_start_line("Units", "# Metric"));
 }
 
 #[test]
 fn one_line_holds_no_more_than_it_may() {
     assert_eq!(one_line("a\u{202E}\u{2028} b\n\tc", 10), "a b c");
+    assert_eq!(one_line("👩‍💻 می‌خواهم", 60), "👩‍💻 می‌خواهم");
     assert_eq!(one_line("abcdef", 6), "abcdef");
     assert_eq!(one_line("abcdefg", 6), "abcde…");
     // One "character" with a million marks on it.
@@ -93,7 +113,14 @@ fn lines_of_the_index() {
     ] {
         assert_eq!(line_count(text), count, "{text:?}");
     }
-    assert!(is_line_of("- [A](a.md): goes with [b](b.md)", "a.md"));
+    for line in [
+        "- [A](a.md): goes with [b](b.md)",
+        "  *  [A](./A.md)",
+        "+ [A](a.md) x",
+    ] {
+        assert!(is_line_of(line, "a.md"), "{line:?}");
+    }
+    assert!(is_line_of("- [A](a(1).md)", "a(1).md"));
     for other in [
         "- [A](a.md): goes with [b](b.md)",
         "- [B](b.mdx)",
@@ -102,4 +129,13 @@ fn lines_of_the_index() {
     ] {
         assert!(!is_line_of(other, "b.md"), "{other:?}");
     }
+}
+
+#[test]
+fn a_name_or_description_that_is_too_long_is_cut_for_lists() {
+    let lab = super::Lab::new();
+    lab.write_by_hand("a.md", super::note(&"n".repeat(70), &"d".repeat(200), ""));
+    let shown = lab.notes.overview().unwrap().notes.remove(0);
+    assert_eq!(shown.name, "n".repeat(59) + "…");
+    assert_eq!(shown.description, "d".repeat(149) + "…");
 }

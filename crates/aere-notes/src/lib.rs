@@ -18,13 +18,14 @@
 //!
 //! - **A save is whole or absent**, with its line in the index and its signature. Killed at any step, the old notes or the new
 //!   ones are there: what is about to change is written down first (`.aere/pending.json`), and the next one to look finishes it.
-//!   A file the person changed in between is left alone.
+//!   A save that fails is taken back in the same way. A file the person changed in between is left alone.
 //! - **One at a time**, between programs too: everything happens under a lock on `<Project Memory>/.lock`. Only the person's
 //!   own editor doesn't ask for it, so each save starts from the file as it is now. Today's Aere doesn't know this lock: don't let
 //!   both at the same folder.
 //! - **No way out of the folder.** A name is one file right in it. A link, a device or a pipe is never opened, and a folder
 //!   that is a link isn't used.
-//! - **Agents never change a rule** of the person's, and make one only out of the person's own words.
+//! - **Agents never change a rule** of the person's, and make one only out of whole sentences the person wrote. Everything in it
+//!   but the file's name is those words.
 //!
 //! # What the caller has to do
 //!
@@ -32,6 +33,8 @@
 //! - Call from a thread that may wait: a call reads and writes files, and waits for another program for up to
 //!   [`Notebook::patience`].
 //! - Treat every text and name that comes back as an agent's words: fence it before another agent reads it.
+//! - Say which notes are rules from [`Note::is_rule`], beside the index: an agent can still write about a rule there without
+//!   linking to it. And show the person each rule that an agent made: their sentence may have meant less than it says alone.
 
 mod checks;
 mod file;
@@ -49,7 +52,7 @@ pub use checks::{claims_rule, is_note_name};
 pub use meta::Author;
 pub use notes::{Note, Notebook, Notes, Overview, Saved, Version};
 pub use refusal::Refusal;
-pub use text::{Front, body, compose, start_line};
+pub use text::{Front, body, compose, is_start_line, start_line};
 pub use tidy::{Finish, Outcome, Run, Snapshot, Tally, Tidy};
 
 pub const INDEX: &str = "MEMORY.md";
@@ -65,6 +68,8 @@ pub const MAX_DESCRIPTION_CHARACTERS: usize = 150;
 pub const MAX_FILE_NAME_CHARACTERS: usize = 64;
 /// The most notes agents and the person can make here.
 pub const MAX_NOTES: usize = 150;
+/// The most rules agents can make: they can't take any back, and would fill the memory with them.
+pub const MAX_RULES: usize = 50;
 /// The most Markdown files a folder may hold, with those the person put there: above it nothing is read.
 pub const MAX_FILES: usize = 500;
 /// The longest file that is read: the person may have written more than a save allows.

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{Author, INDEX, Notebook, Notes, Refusal, Saved};
 
-/// A folder of one test's own, with a clock that goes on by a minute each time it is asked.
+/// A folder of one test's own, with a clock that goes on by a minute each time it is asked and isn't at a whole second.
 struct Lab {
     folder: TempDir,
     notes: Notes,
@@ -26,12 +26,17 @@ const OWNER: Uuid = Uuid::from_u128(0x0b9f_6d2e_1c54_4a6b_9e0d_3f2a_7c81_5d44);
 impl Lab {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
-        let notes = book(folder.path()).notes(OWNER);
+        let notes = book(&folder.path().join("Project Memory")).notes(OWNER);
         Self {
             folder,
             notes,
             minutes: std::cell::Cell::new(0),
         }
+    }
+
+    /// The outer folder. It isn't there before the first call.
+    fn base(&self) -> std::path::PathBuf {
+        self.folder.path().join("Project Memory")
     }
 
     fn now(&self) -> SystemTime {
@@ -68,13 +73,19 @@ impl Lab {
     }
 }
 
+/// Where the tidy of that project keeps its files.
+fn tidy_folder(lab: &Lab) -> std::path::PathBuf {
+    let owner = OWNER.to_string().to_uppercase();
+    lab.base().join(".tidy").join(owner)
+}
+
 /// Tests share a machine that may be busy: they wait for each other as long as it takes.
 fn book(folder: &std::path::Path) -> Notebook {
     Notebook::new(folder).patience(Duration::from_secs(600))
 }
 
 fn start() -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(1_797_000_000)
+    UNIX_EPOCH + Duration::from_millis(1_797_000_000_250)
 }
 
 fn coordinator() -> Author {

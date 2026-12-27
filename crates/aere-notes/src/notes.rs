@@ -6,18 +6,19 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
-    INDEX, MAX_FILE_NAME_CHARACTERS, MAX_FILES, MAX_NOTES, Tidy,
+    INDEX, MAX_DESCRIPTION_CHARACTERS, MAX_FILE_NAME_CHARACTERS, MAX_FILES, MAX_NAME_CHARACTERS,
+    MAX_NOTES, MAX_RULES, Tidy,
     checks::{
-        check_index, check_note, check_seen, date_nudge, index_nudge, is_file_name, is_note_name,
-        is_only_quote, is_said, rule_refusal, secret_refusal, secrets, stem,
+        check_index, check_text, date_nudge, index_nudge, is_new_file_name, is_note_name,
+        is_only_quote, is_said, rule_refusal, stem,
     },
     file::{self, Lock},
     folder::{Change, Folder, Listing, Looked},
     meta::{Author, Meta, whole_seconds},
     refusal::Refusal,
     text::{
-        Front, INDEX_HEADING, characters, index_line, is_line_of, line_count, lines_of, one_line,
-        with_plain_ends,
+        Front, INDEX_HEADING, body, compose, index_line, is_line_of, line_count, lines_with,
+        one_line, plain, says_rule,
     },
 };
 
@@ -53,19 +54,20 @@ impl Notebook {
         Notes {
             book: self.clone(),
             folder: Folder(root),
+            under: Vec::new(),
         }
     }
 
     pub fn tidy(&self, owner: Uuid) -> Tidy {
-        let tidies = self.folder.join(".tidy");
-        let own = tidies.join(owner.hyphenated().to_string().to_uppercase());
-        Tidy::new(self.notes(owner), tidies, own)
+        let name = owner.hyphenated().to_string().to_uppercase();
+        Tidy::new(self.notes(owner), self.folder.join(".tidy").join(name))
     }
 
     pub(crate) fn lock(&self) -> Result<Lock, Refusal> {
         file::private_folder()
             .recursive(true)
             .create(&self.folder)?;
+        file::keep_private(&self.folder)?;
         file::lock(&self.folder.join(".lock"), self.patience)?.ok_or_else(|| {
             Refusal::new(
                 "Another program is at the notes right now. Nothing changed: try again in a moment.",
@@ -79,6 +81,8 @@ impl Notebook {
 pub struct Notes {
     pub(crate) book: Notebook,
     pub(crate) folder: Folder,
+    /// Folders on the way that have to be folders and not links. None but for a tidy's copy.
+    pub(crate) under: Vec<PathBuf>,
 }
 
 /// A note, as lists show it.
@@ -88,7 +92,8 @@ pub struct Note {
     pub name: String,
     /// Empty when the person wrote a file without one.
     pub description: String,
-    /// The person's rule: theirs, or an agent quoting them.
+    /// The person's rule: theirs, or an agent quoting them. One that the person wrote in an editor isn't shown as one until they
+    /// save it in Aere, though agents can't change it either.
     pub is_rule: bool,
     pub bytes: u64,
     /// `None`: the last change was made outside Aere.
@@ -149,8 +154,16 @@ impl Notes {
     /// Everything below happens while this is held.
     pub(crate) fn lock(&self) -> Result<Lock, Refusal> {
         let lock = self.book.lock()?;
+        self.check_way()?;
         self.folder.finish_pending()?;
         Ok(lock)
+    }
+
+    pub(crate) fn check_way(&self) -> Result<(), Refusal> {
+        for folder in &self.under {
+            file::folder_is_there(folder)?;
+        }
+        Ok(())
     }
 
     // Reading
@@ -219,7 +232,7 @@ impl Notes {
                 "A note's file name is letters, digits, - or _ and ends in .md (at most {MAX_FILE_NAME_CHARACTERS} characters), like /memories/release-flow.md."
             )));
         }
-        let text = with_plain_ends(text);
+        let text = plain(text);
         let _lock = self.lock()?;
         let listing = self.folder.list()?;
         if let Some(found) = listing.find(name) {
@@ -230,66 +243,45 @@ impl Notes {
         if listing.is_taken(name) {
             return Err(taken(name));
         }
-        let front = if is_index {
-            check_index(&text)?;
-            None
-        } else {
-            Some(check_note(&text)?)
-        };
-        if !by.is_person() {
-            check_seen(&text)?;
-        }
-        if secrets(&text) > 0 {
-            return Err(secret_refusal());
-        }
-        let mut meta = self.folder.meta()?;
+        let front = check_text(is_index, None, &text, by.is_person())?;
+        let mut save = Save::new(by, self.folder.meta()?, now);
         // Of a file by this name that the person took out of the folder.
-        meta.files.remove(name);
-        let at = whole_seconds(now);
+        save.meta.files.remove(name);
         let Some(front) = front else {
-            meta.sign(INDEX, &text, by, false, at);
-            self.folder
-                .commit(vec![Change::write(INDEX, &text)], &meta, now)?;
-            return Ok(Saved {
-                file: INDEX.to_owned(),
-                nudges: index_nudge(&text)
-                    .into_iter()
-                    .chain(date_nudge(&text))
-                    .collect(),
-                index_changed: false,
-            });
+            if !by.is_person() {
+                self.check_rule_lines(&listing, &save.meta, "", &text)?;
+            }
+            save.put(INDEX, None, &text, false);
+            save.commit(&self.folder)?;
+            return Ok(saved_index(INDEX, &text, &text));
         };
-        check_rule(&front, &text, false, by, said)?;
+        let (text, front) = self.check_rule(&listing, &save.meta, text, front, by, said)?;
         self.check_subject(&listing, name, &front)?;
         if listing.notes().count() >= MAX_NOTES {
             return Err(Refusal::new(format!(
                 "The memory already holds {MAX_NOTES} notes, the most. Merge related notes or delete stale ones first."
             )));
         }
-        let mut changes = vec![Change::write(name, &text)];
-        meta.sign(name, &text, by, front.claims_rule(), at);
+        let is_rule = says_rule(&text);
+        save.put(name, None, &text, is_rule);
         let mut nudges = Vec::new();
         let (index_file, index) = self.index(&listing)?;
-        let has_line = index
-            .as_deref()
-            .is_some_and(|index| !lines_of(index, name).is_empty());
-        if !has_line {
-            let index = with_line(index.as_deref(), &index_line(name, &front));
-            check_index(&index).map_err(|refusal| {
+        let updated = following(index.as_deref(), name, None, &front, is_rule);
+        if let Some(updated) = &updated {
+            check_index(updated).map_err(|refusal| {
                 Refusal::new(format!(
                     "{INDEX} is full, so the note wasn't saved. {refusal}"
                 ))
             })?;
-            nudges.extend(index_nudge(&index));
-            meta.sign(&index_file, &index, by, false, at);
-            changes.push(Change::write(&index_file, &index));
+            nudges.extend(index_nudge(updated));
+            save.put(index_file, index.as_deref(), updated, false);
         }
         nudges.extend(date_nudge(&text));
-        self.folder.commit(changes, &meta, now)?;
+        save.commit(&self.folder)?;
         Ok(Saved {
             file: name.to_owned(),
             nudges,
-            index_changed: !has_line,
+            index_changed: updated.is_some(),
         })
     }
 
@@ -303,10 +295,11 @@ impl Notes {
         said: &[String],
         now: SystemTime,
     ) -> Result<Saved, Refusal> {
-        let (old, new) = (with_plain_ends(old), with_plain_ends(new));
+        let (old, new) = (plain(old), plain(new));
         let _lock = self.lock()?;
         let listing = self.folder.list()?;
-        let (file, current) = self.existing(&listing, name, "; create makes a new one")?;
+        let (file, was) = self.existing(&listing, name, "; create makes a new one")?;
+        let current = plain(&was);
         if old.is_empty() {
             return Err(Refusal::new(
                 "str_replace needs old_str: the exact text to replace.",
@@ -337,66 +330,43 @@ impl Notes {
             });
         }
         let is_index = file.eq_ignore_ascii_case(INDEX);
-        let front = if is_index {
-            check_index(&text)?;
-            None
-        } else {
-            Some(check_note(&text)?)
-        };
-        if !by.is_person() {
-            check_seen(&new)?;
+        let mut save = Save::new(by, self.folder.meta()?, now);
+        let was_rule = !is_index && self.folder.is_protected(&file, &was, &save.meta);
+        if was_rule && !by.is_person() {
+            return Err(Refusal::new(format!(
+                "/memories/{file} is the person's rule: only the person changes it. Tell them what you think should change."
+            )));
         }
-        // On the whole text too: a key can't be put together over two saves.
-        if secrets(&new) > 0 || secrets(&text) > secrets(&current) {
-            return Err(secret_refusal());
-        }
-        let mut meta = self.folder.meta()?;
-        let at = whole_seconds(now);
+        let front = check_text(is_index, Some(&current), &text, by.is_person())?;
         let Some(front) = front else {
             if !by.is_person() {
-                self.check_rule_lines(&listing, &meta, &current, &text)?;
+                self.check_rule_lines(&listing, &save.meta, &current, &text)?;
             }
-            meta.sign(&file, &text, by, false, at);
-            self.folder
-                .commit(vec![Change::write(&file, &text)], &meta, now)?;
-            return Ok(Saved {
-                file,
-                nudges: index_nudge(&text)
-                    .into_iter()
-                    .chain(date_nudge(&new))
-                    .collect(),
-                index_changed: false,
-            });
+            save.put(&file, Some(&was), &text, false);
+            save.commit(&self.folder)?;
+            return Ok(saved_index(&file, &text, &new));
         };
-        let was_rule = self.folder.is_protected(&file, &current, &meta);
-        check_rule(&front, &text, was_rule, by, said)?;
-        let old_front = Front::of(&current);
-        let is_renamed = old_front
+        let (text, front) = self.check_rule(&listing, &save.meta, text, front, by, said)?;
+        let old = Front::of(&current);
+        let is_renamed = old
             .as_ref()
             .is_none_or(|old| old.name != front.name || old.description != front.description);
         if is_renamed {
             self.check_subject(&listing, &file, &front)?;
         }
-        let mut changes = vec![Change::write(&file, &text)];
-        meta.sign(&file, &text, by, front.claims_rule(), at);
-        // The line Aere wrote for it follows. One that somebody put into other words stays.
-        let mut index_changed = false;
-        if let Some(old_front) = old_front.filter(|_| is_renamed)
-            && let (index_file, Some(index)) = self.index(&listing)?
-        {
-            let (was, will) = (index_line(&file, &old_front), index_line(&file, &front));
-            let lines: Vec<_> = index
-                .split('\n')
-                .map(|line| if line == was { &will } else { line })
-                .collect();
-            let updated = lines.join("\n");
-            if updated != index && check_index(&updated).is_ok() {
-                meta.sign(&index_file, &updated, by, false, at);
-                changes.push(Change::write(&index_file, &updated));
-                index_changed = true;
-            }
-        }
-        self.folder.commit(changes, &meta, now)?;
+        let is_rule = says_rule(&text);
+        save.put(&file, Some(&was), &text, is_rule);
+        let becomes_rule = is_rule && !was_rule;
+        let index_changed = (is_renamed || becomes_rule)
+            && self.follow(
+                &listing,
+                &file,
+                old.as_ref(),
+                &front,
+                becomes_rule,
+                &mut save,
+            );
+        save.commit(&self.folder)?;
         Ok(Saved {
             file,
             nudges: date_nudge(&new).into_iter().collect(),
@@ -408,34 +378,32 @@ impl Notes {
     pub fn delete(&self, name: &str, by: &Author, now: SystemTime) -> Result<Saved, Refusal> {
         let _lock = self.lock()?;
         let listing = self.folder.list()?;
-        let (file, current) = self.existing(&listing, name, "")?;
+        let (file, was) = self.existing(&listing, name, "")?;
         if file.eq_ignore_ascii_case(INDEX) {
             return Err(Refusal::new(format!(
                 "{INDEX} can't be deleted: shorten it with str_replace."
             )));
         }
-        let mut meta = self.folder.meta()?;
-        if !by.is_person() && self.folder.is_protected(&file, &current, &meta) {
+        let mut save = Save::new(by, self.folder.meta()?, now);
+        if !by.is_person() && self.folder.is_protected(&file, &was, &save.meta) {
             return Err(Refusal::new(format!(
                 "/memories/{file} is the person's rule: only the person can remove it."
             )));
         }
-        let mut changes = vec![Change::remove(&file)];
-        meta.files.remove(&file);
+        save.changes.push(Change::new(&file, Some(&was), None));
+        save.meta.files.remove(&file);
         let mut index_changed = false;
-        if let (index_file, Some(index)) = self.index(&listing)? {
-            let lines: Vec<_> = index
-                .split('\n')
-                .filter(|line| !is_line_of(line, &file))
-                .collect();
-            let updated = lines.join("\n");
-            if updated != index {
-                meta.sign(&index_file, &updated, by, false, whole_seconds(now));
-                changes.push(Change::write(&index_file, &updated));
+        // One that can't be read doesn't keep the note here.
+        if let Ok((index_file, Some(index))) = self.index(&listing) {
+            let text = plain(&index);
+            let updated = text.split('\n').filter(|line| !is_line_of(line, &file));
+            let updated = updated.collect::<Vec<_>>().join("\n");
+            if updated != text {
+                save.put(index_file, Some(&index), &updated, false);
                 index_changed = true;
             }
         }
-        self.folder.commit(changes, &meta, now)?;
+        save.commit(&self.folder)?;
         Ok(Saved {
             file,
             nudges: Vec::new(),
@@ -445,86 +413,84 @@ impl Notes {
 
     // Changing, for the person alone
 
-    /// Writes a whole note or the index, signed as the person's. `None` for `as_rule` leaves it what it is. `seen` is the text
-    /// that the person was shown: a newer one isn't written over. Without it, whatever is there goes.
+    /// Writes a whole note or the index, signed as the person's. A note that says `type: rule` is their rule from then on, and one
+    /// that doesn't isn't ([`crate::compose`] writes it). `seen` is the text that the person was shown: a newer one isn't written
+    /// over but comes back in [`Refusal::now`]. Without it, whatever is there goes.
     pub fn write(
         &self,
         name: &str,
         text: &str,
-        as_rule: Option<bool>,
         seen: Option<&str>,
         now: SystemTime,
     ) -> Result<Saved, Refusal> {
         let _lock = self.lock()?;
-        self.write_locked(name, text, as_rule, seen, now)
+        self.write_locked(name, &plain(text), seen, true, now)
     }
 
     fn write_locked(
         &self,
         name: &str,
         text: &str,
-        as_rule: Option<bool>,
         seen: Option<&str>,
+        is_checked: bool,
         now: SystemTime,
     ) -> Result<Saved, Refusal> {
-        let text = with_plain_ends(text);
         let listing = self.folder.list()?;
         let file = match listing.find(name) {
-            Some(file) => file.to_owned(),
-            None if !is_file_name(name) => {
+            Some(file) => file,
+            None if !is_new_file_name(name) => {
                 return Err(Refusal::new(
                     "A note can't have that file name on every system.",
                 ));
             }
-            None if listing.is_taken(name) || listing.files.len() >= MAX_FILES => {
+            // One place is left for the index.
+            None if listing.is_taken(name) || listing.files.len() + 1 >= MAX_FILES => {
                 return Err(taken(name));
             }
-            None => name.to_owned(),
+            None => name,
         };
-        let current = self.folder.read(&file)?;
-        if let (Some(seen), Some(current)) = (seen, &current)
-            && seen != current
+        let was = self.folder.read(file)?;
+        if let (Some(seen), Some(was)) = (seen, &was)
+            && seen != was
         {
-            return Err(Refusal::new(
-                "This note was changed meanwhile. Save again to put yours in its place.",
-            ));
+            return Err(Refusal {
+                now: Some(was.clone()),
+                ..Refusal::new(
+                    "This note was changed meanwhile. Save again to put yours in its place.",
+                )
+            });
         }
         let is_index = file.eq_ignore_ascii_case(INDEX);
-        let front = if is_index {
-            check_index(&text)?;
-            None
+        let front = if is_checked {
+            check_text(is_index, None, text, true)?
         } else {
-            Some(check_note(&text)?)
+            Front::of(text)
         };
-        if secrets(&text) > 0 {
-            return Err(secret_refusal());
-        }
-        let mut meta = self.folder.meta()?;
-        let at = whole_seconds(now);
-        let is_rule = !is_index
-            && as_rule.unwrap_or_else(|| {
-                current
-                    .as_deref()
-                    .is_some_and(|current| self.folder.is_protected(&file, current, &meta))
-            });
         let person = Author::person();
-        let mut changes = vec![Change::write(&file, &text)];
-        meta.sign(&file, &text, &person, is_rule, at);
-        let mut index_changed = false;
-        // An index that can't be read doesn't stop the person from saving a note.
-        if let Some(front) = front
-            && let Ok((index_file, index)) = self.index(&listing)
-        {
-            let old = current.as_deref().and_then(Front::of);
-            if let Some(updated) = following(index.as_deref(), &file, old.as_ref(), &front) {
-                meta.sign(&index_file, &updated, &person, false, at);
-                changes.push(Change::write(&index_file, &updated));
-                index_changed = true;
-            }
-        }
-        self.folder.commit(changes, &meta, now)?;
+        let mut save = Save::new(&person, self.folder.meta()?, now);
+        let is_rule = !is_index && says_rule(text);
+        let becomes_rule = {
+            let was_rule = was
+                .as_deref()
+                .is_some_and(|was| self.folder.is_protected(file, was, &save.meta));
+            is_rule && !was_rule
+        };
+        save.put(file, was.as_deref(), text, is_rule);
+        let old = was.as_deref().and_then(Front::of);
+        let index_changed = !is_index
+            && front.is_some_and(|front| {
+                self.follow(
+                    &listing,
+                    file,
+                    old.as_ref(),
+                    &front,
+                    becomes_rule,
+                    &mut save,
+                )
+            });
+        save.commit(&self.folder)?;
         Ok(Saved {
-            file,
+            file: file.to_owned(),
             nudges: Vec::new(),
             index_changed,
         })
@@ -536,10 +502,9 @@ impl Notes {
         let Some(text) = self.folder.read_version(file, id)? else {
             return Err(Refusal::new("That version isn't there any more."));
         };
-        // A rule that was deleted comes back as one.
-        let is_gone = self.folder.list()?.find(file).is_none();
-        let was_rule = is_gone.then(|| Front::of(&text).is_some_and(|front| front.claims_rule()));
-        self.write_locked(file, &text, was_rule, None, now)
+        // A note that is gone comes back whatever it says: it may be one that the person wrote in an editor.
+        let is_checked = self.folder.list()?.find(file).is_some();
+        self.write_locked(file, &text, None, is_checked, now)
     }
 
     /// A free file name for a note that the person calls `name`: `release-flow.md`, `release-flow-2.md`.
@@ -587,27 +552,85 @@ impl Notes {
     }
 
     /// The index's file, and its text if there is one.
-    fn index(&self, listing: &Listing) -> Result<(String, Option<String>), Refusal> {
+    fn index<'a>(&self, listing: &'a Listing) -> Result<(&'a str, Option<String>), Refusal> {
         let file = listing.find(INDEX).unwrap_or(INDEX);
-        Ok((file.to_owned(), self.folder.read(file)?))
+        Ok((file, self.folder.read(file)?))
+    }
+
+    /// Has the index follow the save of a note. `false`: nothing to change there, no room, or it can't be read. None of that
+    /// stops the save.
+    fn follow(
+        &self,
+        listing: &Listing,
+        file: &str,
+        old: Option<&Front>,
+        new: &Front,
+        becomes_rule: bool,
+        save: &mut Save<'_>,
+    ) -> bool {
+        if let Ok((index_file, index)) = self.index(listing)
+            && let Some(updated) = following(index.as_deref(), file, old, new, becomes_rule)
+            && check_index(&updated).is_ok()
+        {
+            save.put(index_file, index.as_deref(), &updated, false);
+            return true;
+        }
+        false
+    }
+
+    /// The text to save. Agents make a rule only of the person's own words, and Aere writes the rest of the note from them: a name
+    /// or a description of the agent's would be read as the person's too.
+    fn check_rule(
+        &self,
+        listing: &Listing,
+        meta: &Meta,
+        text: String,
+        front: Front,
+        by: &Author,
+        said: &[String],
+    ) -> Result<(String, Front), Refusal> {
+        if by.is_person() || !says_rule(&text) {
+            return Ok((text, front));
+        }
+        if by.is_tidy() {
+            return Err(Refusal::new(
+                "The tidy can't make a rule: leave rules to the person.",
+            ));
+        }
+        let quote = front.source.unwrap_or_default();
+        if !is_said(&quote, said) || !is_only_quote(&body(&text), &quote) {
+            return Err(rule_refusal());
+        }
+        let rules = listing
+            .notes()
+            .filter(|file| meta.files.get(*file).is_some_and(|record| record.is_rule));
+        if rules.count() >= MAX_RULES {
+            return Err(Refusal::new(format!(
+                "The memory already holds {MAX_RULES} rules, the most that agents can make. The person can remove some."
+            )));
+        }
+        let name = one_line(&quote, MAX_NAME_CHARACTERS);
+        let description = one_line(&quote, MAX_DESCRIPTION_CHARACTERS);
+        let source = format!("---\nsource: {quote}\n---\n");
+        let text = compose(&name, &description, true, &quote, Some(&source));
+        let front = check_text(false, None, &text, false)?.ok_or_else(rule_refusal)?;
+        Ok((text, front))
     }
 
     fn check_subject(&self, listing: &Listing, file: &str, front: &Front) -> Result<(), Refusal> {
         let Some((other, theirs)) = self.folder.same_subject(listing, file, front)? else {
             return Ok(());
         };
-        let name = one_line(&theirs.name, crate::MAX_NAME_CHARACTERS);
-        let description = one_line(&theirs.description, crate::MAX_DESCRIPTION_CHARACTERS);
         Err(Refusal {
-            other: Some(name.clone()),
+            other: Some(one_line(&theirs.name, MAX_NAME_CHARACTERS)),
             ..Refusal::new(format!(
-                "A note on this subject already exists: /memories/{other} (\"{name}\": {description}). Update it with str_replace (view it first) instead of adding another note; create a note only for a new subject."
+                "A note on this subject already exists: /memories/{other}. Update it with str_replace (view it first) instead of adding another note; create a note only for a new subject."
             ))
         })
     }
 
-    /// An agent's edit of the index leaves each rule's line as it is.
-    fn check_rule_lines(
+    /// An agent's edit of the index leaves each line with a link to a rule as it is, or is Aere's own line for it.
+    pub(crate) fn check_rule_lines(
         &self,
         listing: &Listing,
         meta: &Meta,
@@ -615,20 +638,65 @@ impl Notes {
         after: &str,
     ) -> Result<(), Refusal> {
         for file in listing.notes() {
-            if lines_of(before, file) == lines_of(after, file) {
+            let lines = lines_with(after, file);
+            if lines == lines_with(before, file) {
                 continue;
             }
             let Some(found) = self.folder.look(file)? else {
                 continue;
             };
             let text = found.text.unwrap_or_default();
-            if self.folder.is_protected(file, &text, meta) {
+            let is_aeres = || {
+                Front::of(&text).is_some_and(|front| lines == [index_line(file, &front).as_str()])
+            };
+            if self.folder.is_protected(file, &text, meta) && !is_aeres() {
                 return Err(Refusal::new(format!(
-                    "That edit changes the index line of /memories/{file}, the person's rule: only the person changes or removes a rule."
+                    "That edit changes a line of the index about /memories/{file}, the person's rule: only the person changes or removes a rule."
                 )));
             }
         }
         Ok(())
+    }
+}
+
+/// What one save changes, and the signatures it leaves.
+struct Save<'a> {
+    by: &'a Author,
+    now: SystemTime,
+    meta: Meta,
+    changes: Vec<Change>,
+}
+
+impl<'a> Save<'a> {
+    fn new(by: &'a Author, meta: Meta, now: SystemTime) -> Self {
+        Self {
+            by,
+            now,
+            meta,
+            changes: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, file: &str, was: Option<&str>, text: &str, is_rule: bool) {
+        self.meta
+            .sign(file, text, self.by, is_rule, whole_seconds(self.now));
+        self.changes.push(Change::new(file, was, Some(text)));
+    }
+
+    fn commit(self, folder: &Folder) -> Result<(), Refusal> {
+        folder.commit(self.changes, self.meta, self.now)
+    }
+}
+
+/// `new` is what the save put in.
+fn saved_index(file: &str, text: &str, new: &str) -> Saved {
+    Saved {
+        file: file.to_owned(),
+        nudges: index_nudge(text)
+            .into_iter()
+            .chain(date_nudge(new))
+            .collect(),
+        index_changed: false,
     }
 }
 
@@ -643,16 +711,8 @@ fn note(file: &str, found: &Looked, meta: &Meta) -> Note {
     Note {
         file: file.to_owned(),
         // The person may have written a whole page there.
-        name: if characters(&name) > crate::MAX_NAME_CHARACTERS {
-            one_line(&name, crate::MAX_NAME_CHARACTERS)
-        } else {
-            name
-        },
-        description: if characters(&description) > crate::MAX_DESCRIPTION_CHARACTERS {
-            one_line(&description, crate::MAX_DESCRIPTION_CHARACTERS)
-        } else {
-            description
-        },
+        name: one_line(&name, MAX_NAME_CHARACTERS),
+        description: one_line(&description, MAX_DESCRIPTION_CHARACTERS),
         is_rule: meta.files.get(file).is_some_and(|record| record.is_rule),
         bytes: found.bytes,
         by: signed.map(|record| record.by.clone()),
@@ -667,62 +727,37 @@ fn taken(name: &str) -> Refusal {
     ))
 }
 
-fn with_line(index: Option<&str>, line: &str) -> String {
-    let mut index = index.unwrap_or(INDEX_HEADING).to_owned();
-    if !index.is_empty() && !index.ends_with('\n') {
-        index.push('\n');
-    }
-    index + line + "\n"
-}
-
-/// The index after the person saved a note: Aere's line for it follows, or it gets one. `None`: nothing to change, or no room.
-fn following(index: Option<&str>, file: &str, old: Option<&Front>, new: &Front) -> Option<String> {
+/// The index after a save of a note: Aere's line for it follows, or it gets one. One in somebody's own words stays, but not when
+/// the note becomes a rule. `None`: nothing to change.
+fn following(
+    index: Option<&str>,
+    file: &str,
+    old: Option<&Front>,
+    new: &Front,
+    becomes_rule: bool,
+) -> Option<String> {
+    let text = plain(index.unwrap_or(INDEX_HEADING));
     let will = index_line(file, new);
-    let text = index.unwrap_or(INDEX_HEADING);
     let was = old.map(|old| index_line(file, old));
-    let updated = if let Some(was) = was
-        && text.split('\n').any(|line| line == was)
-    {
-        let mut lines: Vec<_> = text.split('\n').collect();
-        let at = lines.iter().position(|line| *line == was)?;
-        lines[at] = &will;
-        lines.join("\n")
-    } else if lines_of(text, file).is_empty() {
-        with_line(index, &will)
-    } else {
-        return None;
-    };
-    (updated != text && check_index(&updated).is_ok()).then_some(updated)
-}
-
-/// Agents never change a rule, and make one only of the person's own words.
-fn check_rule(
-    front: &Front,
-    text: &str,
-    was_rule: bool,
-    by: &Author,
-    said: &[String],
-) -> Result<(), Refusal> {
-    if by.is_person() {
-        return Ok(());
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    let first = lines.iter().position(|line| is_line_of(line, file));
+    let ours = lines.iter().position(|line| was.as_deref() == Some(line));
+    match (becomes_rule, first, ours) {
+        (true, Some(first), _) => {
+            lines[first] = &will;
+            let mut at = 0..;
+            lines.retain(|line| at.next() == Some(first) || !is_line_of(line, file));
+        }
+        (false, _, Some(ours)) => lines[ours] = &will,
+        (false, Some(_), None) => {}
+        (_, None, _) => {
+            // After the last line, which may have no end.
+            if lines.last() == Some(&"") {
+                lines.pop();
+            }
+            lines.extend([will.as_str(), ""]);
+        }
     }
-    if was_rule {
-        return Err(Refusal::new(
-            "This note is the person's rule: only the person changes it. Tell them what you think should change.",
-        ));
-    }
-    if !front.claims_rule() {
-        return Ok(());
-    }
-    if by.is_tidy() {
-        return Err(Refusal::new(
-            "The tidy can't make a rule: leave rules to the person.",
-        ));
-    }
-    let quote = front.source.as_deref().unwrap_or_default();
-    if is_said(quote, said) && is_only_quote(&crate::body(text), quote) {
-        Ok(())
-    } else {
-        Err(rule_refusal())
-    }
+    let updated = lines.join("\n");
+    (updated != text).then_some(updated)
 }

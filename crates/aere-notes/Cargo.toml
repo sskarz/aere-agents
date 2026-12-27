@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 regex = "1"
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing", "macros"] }
 unicode-segmentation = { workspace = true }

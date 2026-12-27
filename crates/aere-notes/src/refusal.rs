@@ -4,9 +4,10 @@ use std::{fmt, io};
 #[derive(Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub text: String,
-    /// The name of the note on the same subject that is in the way.
+    /// The name of the note on the same subject that is in the way. Fence it for an agent: another one may have written it.
     pub other: Option<String>,
-    /// The note as it is now, when the text to replace wasn't in it. Fence it: another agent may have written it.
+    /// The note as it is now, when it isn't what the caller thought: the text to replace wasn't in it, or somebody saved it since
+    /// the person looked. Fence it too.
     pub now: Option<String>,
 }
 
@@ -33,7 +34,7 @@ impl Refusal {
 impl From<io::Error> for Refusal {
     fn from(error: io::Error) -> Self {
         Self::new(format!(
-            "Aere couldn't get at the notes ({error}). Nothing changed."
+            "Aere couldn't get at the notes ({error}). Look at them again before the next try."
         ))
     }
 }
@@ -44,7 +45,7 @@ impl fmt::Display for Refusal {
     }
 }
 
-/// Without the note's text: it may be the person's, and this goes into logs.
+/// Without other notes' words: this goes into logs.
 impl fmt::Debug for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Refusal({:?})", self.text)
