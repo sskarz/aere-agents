@@ -35,7 +35,7 @@ impl fmt::Display for NotForwarded {
 }
 
 /// Of one project, since the engine started.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Forwards {
     /// Counts what the person writes, so that "later" needs no clock.
     count: u64,

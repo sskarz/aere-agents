@@ -24,6 +24,7 @@
 //! So that nothing is lost and nothing done twice, also when the engine is killed at any point:
 //!
 //! - An event has happened once the bytes of [`Inbox::to_save`] are written. [`Inbox::next`] gives nothing before that.
+//! - When they can't be written with what happened, it didn't happen: [`Inbox::undo`].
 //! - A step's number is written in the same transaction as what the step does to a chat. [`Inbox::open`] takes the last one.
 //! - Notifications and answers to a running program are in no transaction: the one step that was going on when the engine was killed may
 //!   be done again. A notification replaces itself, and the program that waited for the answer is gone.
@@ -66,9 +67,9 @@ pub use ask::{Chat, Press, Reply, Settled, Wants, ask_person_answer};
 pub use away::{AwayLine, AwayPart, Piece, Standing, time_away};
 pub use forward::NotForwarded;
 pub use inbox::{
-    BATCH, Chance, Do, Event, Inbox, MAX_CARDS, MAX_REPORTS, MAX_WAIT_FOR_OTHERS,
-    MAX_WITHOUT_PERSON, MIN_AWAY, REPORT_CHARACTERS, REPORTS_PER_MINUTE, Report, Reported, Shown,
-    Step, TurnEnd, Typed, Unreadable,
+    BATCH, Before, Chance, Do, Event, Inbox, MAX_CARDS, MAX_REPORTS, MAX_STARTS_WITHOUT_PERSON,
+    MAX_WAIT_FOR_OTHERS, MAX_WITHOUT_PERSON, MIN_AWAY, REPORT_CHARACTERS, REPORTS_PER_MINUTE,
+    Report, Reported, Shown, Step, TurnEnd, Typed, Unreadable,
 };
 pub use note::{MAX_NOTES, NOTE_CHARACTERS, Origin};
 pub use phrase::{Phrase, PhraseInput};

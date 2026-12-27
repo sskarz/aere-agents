@@ -35,28 +35,43 @@ Left as they are, because the bytes are to be the same as the Mac app's. Each is
 
 ## Ours or agentloft's
 
-agentloft has 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat gets all of them: 65,900 characters, about 18,800 tokens in every request, over half of it for the browser. Our longest list, a coordinator's, is about 2,700. Where one does the same as ours, one goes:
+agentloft had 71 tools of its own (`crates/loftd/src/mcp*.rs`), and every chat got all of them: 65,900 characters, about 18,800 tokens in every request, over half of it for the browser. Our longest list, a coordinator's, is about 2,700. Where one did the same as ours, one goes:
 
 | agentloft's | Ours | Stays | Why |
 | --- | --- | --- | --- |
-| `list_threads`, `read_thread` | the same names | ours | Two tools can't share a name. Ours are for one project, name threads `t2`, fence what threads wrote, and say who wrote a message. Theirs also reads threads that the person @-mentioned: worth adding to ours when the engine is there. |
+| `list_threads`, `read_thread` | the same names | ours | Two tools can't share a name. Ours are for one project, name threads `t2`, fence what threads wrote, and say who wrote a message. Reading a chat that the person @-mentioned is `read_chat` now. |
 | `spawn_thread` | `start_thread` | ours | It passes on the person's own words, holds to 6 threads, and leaves model, effort and permissions to the person. Theirs lets the agent choose those. |
 | `send_to_thread` | `message_thread` | ours | It tells the reader that an agent wrote, has limits a minute and on messages to and fro, and reaches other projects' coordinators. |
 | `stop_thread` | `resolve_thread` | ours | It stops a thread at work only after the person said so. |
 | `wait_for_threads`, `thread_status` | the coordinator's inbox, `list_threads` | neither of theirs | Aere wakes the coordinator when a thread is done. Waiting in a turn costs tokens and holds the chat. |
-| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. |
+| `show_ui` | `create_artifact` | ours | Artifacts have versions and a shelf. Theirs is there until the engine has ours. |
 | `list_agents` | the `agent` input | ours | The list is in the tool, and an agent that isn't set up is refused in words. |
 | `get_settings`, `change_setting`, `save_theme`, the project tools | none | neither | Settings and projects are the person's. |
 
 These have nothing of ours beside them:
 
-- **Keep:** `request_secret` and `delete_secret` (a password never enters the chat) and `get_thread_diff` (a coordinator can look at the work, not just read about it). `docs/rules.md` asks for a security review first.
+- **Kept:** `request_secret` and `delete_secret` (a password never enters the chat) and `get_thread_diff` (a coordinator can look at the work, not just read about it), which takes `t2` like ours.
 - **Decide with their pieces:** the automations, and the `browser_*` and `device_*` tools. The browser's alone are about 10,000 tokens. The Mac app has two (`browser_script`, `browser_act`) after a test in which its 21 older ones cost more tokens for the same tasks. An agent should get the device tools only when the person opened a device.
 
-## For whoever joins this to the engine
+## In the engine
 
-- Remove agentloft's tools above in the same change that adds ours, or agents get both. `get_thread_diff` then has to take a thread as ours do (`t2`): nothing gives out agentloft's ids any more.
-- Give each connection the list of the seat it got first (`listChanged: false`). A list that changes makes an agent read its whole conversation again.
+`crates/loft-core/src/projects.rs` keeps each project's `aere-inbox` and does its steps, `project_tools.rs` does what a call asks for, and `crates/loftd/src/mcp.rs` hands the tools to the agent. Every project has them but Chats, where an agent gets `memory` and `read_chat`. `project_notes.rs` does the `memory` calls, and what the person asks of the notes.
+
+- **Not there yet:** the artifacts, `propose_threads`, `update_status`, `earlier_chat` and the skills. They are left out of the list, and the agent is told so.
+- An agent asks for its tools once, when its session starts. The list doesn't change after that (`listChanged: false`): one that changes makes an agent read its whole conversation again.
+- What an agent of a project is told begins with the project's part, because agents show only the start of it.
+- A thread's first message is written down in the same stroke as the thread, a card in the chat in the same stroke as the number of the step that shows it. What is written down is done, and done once.
+- Before a tool does something, the turn is marked (`Turn::acted`). When the daemon ends in a turn in which the agent had done nothing, the same message is given again. Else a coordinator is told to look at what is done and to go on, and a thread's coordinator hears that it was cut off. From the third in a row on that happens later each time (a minute, five, thirty), and after the sixth not any more: the message may be what ends the daemon.
+- A write that fails is as if nothing had been heard: the inbox is put back, and a step that couldn't be done is tried again a little later, as is news for a coordinator whose program didn't start.
+- A coordinator whose turn failed gets its news with the person's next message, or when one of its threads asks it something. One the person stopped hears nothing until they write, also after a restart, and what its agent left running can only look: tools that do something are refused.
+- `crates/loft-core/src/project_tests.rs` ends the daemon after every write of a project with three threads, and looks at what is lost or there twice.
+- The notes are in `<home>/private/notes`, one folder for each project and one for all chats outside projects (`threads.remember_chats`). A project's go with it. The background tidy isn't there yet.
+- A rule waits for the person's yes on a card in the chat of the agent that wants to make it. Its file is named after the person's words when they fit whole, and `note.md` otherwise, never by the agent. What the person pasted, or sent with a button on an agent's page, counts as their message: the card is where they see it.
+- A note can't be deleted for good yet: its earlier versions stay until the project goes.
+- While a window of the app is connected, the person counts as there, and isn't called. Which chat they look at comes with the window (piece 14).
+
+## For whoever adds the rest
+
 - `Seat::instructions` takes the browser part's words from outside: they are the browser piece's.
 - A new agent in `Agent::ALL` changes the lists, so record them again, or say in the test why they differ.
 - On a Mac, install the skills' `text(true)`. The browser app writes the same files, and each would undo the other's.

@@ -849,6 +849,18 @@ async fn one_that_the_network_knows_is_offered_connected_and_found_again() {
     until(&here, |status| status.connecting.is_none()).await;
     until(&there, |status| status.asking.is_none()).await;
 
+    // Others say now that they are it. It proved where it is.
+    let liar = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await;
+    let liar = liar.expect("a port");
+    let port = liar.local_addr().expect("an address").port();
+    let mut lies = other.clone();
+    lies.route.port = port;
+    lies.about = Some(("Elsewhere".into(), "linux".into()));
+    sees.send_replace(vec![lies]);
+    until(&here, |status| {
+        status.found.iter().any(|one| one.name == "Elsewhere")
+    })
+    .await;
     assert!(here.connect(sign).await);
     let shown = until(&here, |status| code(status).is_some()).await;
     let shown = code(&shown).expect("digits");

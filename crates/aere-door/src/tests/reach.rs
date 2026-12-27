@@ -232,7 +232,7 @@ fn a_line_that_stays_silent_is_given_up() {
     let key = Identity::new().id().to_owned();
     let new = Link::connecting(identity.clone(), "Laptop", None);
     let known = Link::new(identity, "Laptop", key);
-    for (mut link, patience) in [(new, 10), (known, 40)] {
+    for (mut link, patience) in [(new, 3), (known, 40)] {
         link.connect(now);
         link.opened(Some("a line".into()), now);
         link.tick(now + Duration::from_secs(patience - 1));
@@ -243,6 +243,29 @@ fn a_line_that_stays_silent_is_given_up() {
         let is_tried_again = link.deadline().is_some();
         assert_eq!(is_tried_again, patience == 40, "else the person does it");
     }
+}
+
+/// It proved that it is the one. Then it may take longer until its person sees the digits.
+#[tokio::test]
+async fn the_right_machine_has_more_time() {
+    let mut pair = Pair::new();
+    let now = pair.room.now.steady;
+    pair.link.connect(now);
+    pair.link.opened(Some("a line".into()), now);
+    let conn = pair.room.open(directly());
+    for act in pair.link.take_out() {
+        if let Act::Send(line) = act {
+            pair.room.line(conn, &line).await;
+        }
+    }
+    for line in pair.room.lines(conn) {
+        pair.link.heard(&line, now);
+    }
+    assert!(pair.link.is_it());
+    pair.link.tick(now + Duration::from_secs(19));
+    assert_eq!(*pair.link.state(), State::Reaching);
+    pair.link.tick(now + Duration::from_secs(20));
+    assert_eq!(*pair.link.state(), State::Trouble(Trouble::Unreachable));
 }
 
 #[tokio::test]

@@ -880,7 +880,8 @@ impl Gate {
         }
     }
 
-    fn is_asked_by_it(&self) -> bool {
+    /// The machine that is being connected asks here at the same time.
+    pub fn is_asked_by_it(&self) -> bool {
         let asking = self.asking.as_ref().map(|asking| &*asking.device);
         // Or it was allowed here a moment ago.
         let device = asking.or(self.unconfirmed());

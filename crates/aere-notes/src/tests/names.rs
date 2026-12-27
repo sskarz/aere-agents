@@ -459,7 +459,7 @@ fn what_is_planted_in_aeres_own_places_is_cleared_away() {
         let old = lab.text("a.md").unwrap();
         let new = note("Alpha", "First", step);
         run.notes()
-            .replace("a.md", &old, &new, &Author::tidy("Codex"), &[], lab.now())
+            .replace("a.md", &old, &new, &Author::tidy("Codex"), lab.now())
             .unwrap();
         run.finish(lab.now()).unwrap();
     }

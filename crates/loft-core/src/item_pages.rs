@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A long thread goes to clients in parts: its last turns first, earlier
 //! ones as they scroll back, and a subagent's whole run when its tab opens.
 //! A thread with subagents at work for hours holds thousands of steps, most
@@ -295,6 +296,7 @@ mod tests {
             let ask = ItemBody::UserMessage {
                 text: format!("ask {n}"),
                 attachments: vec![],
+                from: None,
             };
             items.push(item(ordinal, Some(turn), None, ask));
             for k in 0..150 {

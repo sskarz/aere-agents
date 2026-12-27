@@ -368,6 +368,43 @@ impl Folder {
         Ok(versions_in(&self.history(file))?)
     }
 
+    /// Whether earlier versions are kept of `file`, in whatever spelling.
+    pub(crate) fn was_there(&self, file: &str) -> Result<bool, Refusal> {
+        let all = self.own().join("history");
+        for folder in [&self.0, &self.own(), &all] {
+            if !file::folder_is_there(folder)? {
+                return Ok(false);
+            }
+        }
+        let file = file.to_lowercase();
+        let kept = file::list(&all)?;
+        Ok(kept.iter().any(|(name, _)| name.to_lowercase() == file))
+    }
+
+    /// Of files that aren't there any more, the last version of each. The last to go comes first.
+    pub fn gone(&self, most: usize) -> Result<Vec<(String, Version)>, Refusal> {
+        let all = self.own().join("history");
+        for folder in [&self.0, &self.own(), &all] {
+            if !file::folder_is_there(folder)? {
+                return Ok(Vec::new());
+            }
+        }
+        let listing = self.list()?;
+        let mut gone = Vec::new();
+        for (name, kind) in file::list(&all)? {
+            if kind.is_dir()
+                && is_file_name(&name)
+                && !listing.is_taken(&name)
+                && let Some(last) = versions_in(&all.join(&name))?.into_iter().next()
+            {
+                gone.push((name, last));
+            }
+        }
+        gone.sort_by(|(a, was), (b, is)| is.at.cmp(&was.at).then_with(|| a.cmp(b)));
+        gone.truncate(most);
+        Ok(gone)
+    }
+
     pub fn read_version(&self, file: &str, id: &str) -> Result<Option<String>, Refusal> {
         if !self.versions(file)?.iter().any(|version| version.id == id) {
             return Ok(None);
@@ -392,8 +429,11 @@ impl Folder {
             file::remember(&all);
         }
         let mut kept = versions_in(&folder)?;
-        // Of a save that failed after this. Again and again, it would push the older ones out.
+        let label = by.map_or(OUTSIDE, |by| by.label.as_str());
+        // Of a save that failed after this. Again and again, it would push the older ones out. The person's own is kept as
+        // theirs, though an agent wrote the same before.
         if let Some(newest) = kept.first()
+            && (is_persons(&newest.by) || !is_persons(label))
             && let Some(newest) = file::read(&folder.join(&newest.id), MAX_FILE_BYTES)?
             && newest.bytes == text.as_bytes()
         {
@@ -401,7 +441,6 @@ impl Folder {
         }
         let at = after(kept.iter().map(|version| version.at), now);
         let mut who = String::new();
-        let label = by.map_or("outside Aere", |by| by.label.as_str());
         for c in label.chars().take(60) {
             // A file's name holds 255 bytes on most systems.
             if who.len() + c.len_utf8() > 200 {
@@ -414,13 +453,21 @@ impl Folder {
         file::write(&self.own(), &folder.join(name), text.as_bytes())?;
         file::remember(&folder);
         made_up_last(&mut kept, now, |version| version.at);
-        for old in kept.iter().skip(KEPT_VERSIONS - 1) {
+        // However often agents save after them, the last that the person wrote stays.
+        let (kept, old) = kept.split_at(kept.len().min(KEPT_VERSIONS - 1));
+        let mut has_persons = is_persons(label) || kept.iter().any(|one| is_persons(&one.by));
+        for old in old {
+            if !has_persons && is_persons(&old.by) {
+                has_persons = true;
+                continue;
+            }
             file::remove(&folder.join(&old.id))?;
         }
         Ok(())
     }
 
-    /// Makes room for one more note's versions: those of the note go that was deleted first.
+    /// Makes room for one more note's versions: those of the note go that was deleted first, and of the person's only when there
+    /// are no others.
     fn forget_old_histories(&self, all: &Path) -> io::Result<()> {
         let names = file::list(all)?;
         if names.len() < KEPT_HISTORIES {
@@ -429,17 +476,26 @@ impl Folder {
         let mut gone = Vec::new();
         for (name, kind) in names {
             if kind.is_dir() && fs::symlink_metadata(self.0.join(&name)).is_err() {
-                let last = versions_in(&all.join(&name))?
+                let versions = versions_in(&all.join(&name))?;
+                let has_persons = versions.iter().any(|version| is_persons(&version.by));
+                let last = versions
                     .first()
                     .map_or(SystemTime::UNIX_EPOCH, |version| version.at);
-                gone.push((last, name));
+                gone.push((has_persons, last, name));
             }
         }
         match gone.into_iter().min() {
-            Some((_, name)) => file::remove_folder(&all.join(name)),
+            Some((_, _, name)) => file::remove_folder(&all.join(name)),
             None => Ok(()),
         }
     }
+}
+
+/// Who wrote what an agent didn't.
+const OUTSIDE: &str = "outside Aere";
+
+fn is_persons(label: &str) -> bool {
+    label == OUTSIDE || label == Author::PERSON
 }
 
 /// `<when>~<who>.md`, newest first.

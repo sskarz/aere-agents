@@ -181,6 +181,29 @@ impl SettingsView {
                 p,
             ))
             .child(heading(
+                "Chats outside projects",
+                "What you want remembered is kept on this computer, for every agent you chat with.",
+                p,
+            ))
+            .child(self.toggle_row(
+                "Remember across chats",
+                "Off: a new chat doesn't know what you told an earlier one. What was remembered stays.",
+                Switch::new("threads-remember-chats")
+                    .cursor_pointer()
+                    .checked(self.config.threads.remember_chats)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        // On is the default.
+                        let value = if *on {
+                            SettingValue::Unset
+                        } else {
+                            SettingValue::Bool(false)
+                        };
+                        this.write(&["threads", "remember_chats"], value, true, cx);
+                    }))
+                    .into_any_element(),
+                p,
+            ))
+            .child(heading(
                 "Usage limits",
                 "A thread whose agent runs out of its plan's usage stops and says when the limit resets.",
                 p,

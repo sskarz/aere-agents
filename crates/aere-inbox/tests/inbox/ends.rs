@@ -36,6 +36,10 @@ fn a_turn_that_ends_without_a_report_gets_a_card() {
         (TurnEnd::Finished, "Finished: Last words"),
         (TurnEnd::Failed("No network".into()), "Failed: No network"),
         (TurnEnd::PlanDeclined, "Plan declined: Last words"),
+        (
+            TurnEnd::Held,
+            "Waits for you: (Its message waits in its chat until the person sends it.)",
+        ),
     ];
     for (how, card) in ends {
         let mut desk = Desk::with_threads(1);
@@ -634,4 +638,88 @@ fn what_took_long_says_its_last_words_again_when_it_ends() {
     desk.background(1, 0, false);
     desk.after(8);
     assert_eq!(desk.ends(), ["Finished: The server is up."; 2]);
+}
+
+/// Another agent took over: nobody has to do anything about it, and what it says next is its own.
+#[test]
+fn a_failure_that_another_agent_goes_on_after_is_no_news() {
+    let mut desk = Desk::with_threads(2);
+    desk.hear(Event::Left);
+    desk.hear(Event::CoordinatorBusy);
+    desk.report(1, "Half of it");
+    desk.end(1, TurnEnd::Failed("At its limit".into()));
+    desk.hear(Event::OtherAgent {
+        thread: id(1),
+        agent: "claude".into(),
+        agent_name: "Claude Code".into(),
+    });
+    desk.hear(Event::GoesOn { thread: id(1) });
+    desk.turn(1);
+    desk.after(600);
+    desk.hear(Event::CoordinatorFree);
+    let told = desk.last_told().to_owned();
+    assert!(
+        told.contains("Half of it") && !told.contains("At its limit"),
+        "{told}"
+    );
+    desk.say(1, "All of it");
+    desk.end(1, TurnEnd::Finished);
+    desk.hear(Event::CoordinatorFree);
+    desk.after(200);
+    let told = desk.last_told();
+    assert!(
+        told.contains("Claude Code") && told.contains("All of it") && !told.contains("limit"),
+        "{told}"
+    );
+    // One that it was told of already stays told.
+    desk.end(2, TurnEnd::Failed("No network".into()));
+    desk.hear(Event::CoordinatorFree);
+    desk.after(200);
+    assert!(desk.last_told().contains("No network"));
+    let count = desk.told.len();
+    desk.hear(Event::GoesOn { thread: id(2) });
+    desk.turn(2);
+    desk.hear(Event::CoordinatorFree);
+    desk.after(200);
+    assert_eq!(desk.told.len(), count);
+}
+
+/// Nor does it keep what comes after it from being said.
+#[test]
+fn the_person_hears_of_the_end_after_a_failure_that_was_gone_on_after() {
+    let mut desk = Desk::with_threads(1);
+    desk.hear(Event::Left);
+    desk.end(1, TurnEnd::Failed("At its limit".into()));
+    assert_eq!(desk.notices.len(), 1);
+    desk.notices.clear();
+    desk.hear(Event::GoesOn { thread: id(1) });
+    desk.turn(1);
+    desk.end(1, TurnEnd::Finished);
+    desk.after(600);
+    assert_eq!(desk.notices.len(), 1);
+}
+
+/// Nor what another thread did meanwhile.
+#[test]
+fn the_person_hears_of_the_others_when_a_thread_goes_on() {
+    let thread = id(1);
+    for gone in [Event::GoesOn { thread }, Event::Deleted { thread }] {
+        let mut desk = Desk::with_threads(3);
+        desk.end(2, TurnEnd::Finished);
+        desk.end(3, TurnEnd::Finished);
+        desk.hear(Event::Left);
+        desk.end(1, TurnEnd::Failed("At its limit".into()));
+        assert_eq!(desk.notices.len(), 1);
+        desk.notices.clear();
+        desk.turn(3);
+        desk.turn(2);
+        desk.end(2, TurnEnd::Finished);
+        desk.after(600);
+        assert_eq!(desk.notices.len(), 0);
+        desk.hear(gone);
+        // No news itself.
+        desk.end(3, TurnEnd::PlanDeclined);
+        desk.after(600);
+        assert_eq!(desk.notices.len(), 1);
+    }
 }

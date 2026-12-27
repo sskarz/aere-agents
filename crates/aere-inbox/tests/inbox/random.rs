@@ -86,7 +86,9 @@ struct Run {
     written: World,
     asked: Vec<(Chat, Id)>,
     /// About hidden threads: a message said that something was left out, and it may have been these.
+    /// Or about a failure that another agent went on after.
     excused: Vec<(Id, String)>,
+    gone_on: BTreeSet<String>,
     hidden: BTreeSet<Id>,
     /// This run deletes and hides threads.
     is_rough: bool,
@@ -110,6 +112,7 @@ impl Run {
             written: World::default(),
             asked: Vec::new(),
             excused: Vec::new(),
+            gone_on: BTreeSet::new(),
             hidden: BTreeSet::new(),
             is_rough: seed % 2 == 1,
             is_simple: seed.is_multiple_of(4),
@@ -135,7 +138,11 @@ impl Run {
     fn restart(&mut self) {
         self.restarts += 1;
         self.world = self.written.clone();
-        self.world.cut_off += std::mem::take(&mut self.world.running).len();
+        // Some are given their message again, and nothing is said of them.
+        let running = std::mem::take(&mut self.world.running);
+        let (again, cut_off): (Vec<Id>, Vec<Id>) =
+            running.into_iter().partition(|_| self.random.below(3) == 0);
+        self.world.cut_off += cut_off.len();
         self.world.in_background.clear();
         self.disk.is_busy = false;
         self.now = Duration::from_secs(u64::from(self.random.below(100)));
@@ -143,6 +150,7 @@ impl Run {
             self.now,
             &self.disk.inbox,
             self.disk.done,
+            &again,
             chance(self.restarts),
         )
         .expect("the engine wrote it itself");
@@ -203,7 +211,12 @@ impl Run {
                 CardKind::Ended { thread, text, .. } => {
                     self.disk.cut_off += usize::from(text.starts_with("Aere restarted"));
                     self.disk.ends.insert(text.clone());
-                    self.disk.untold.push((thread.expect("a thread's"), text));
+                    let to = if self.gone_on.contains(&text) {
+                        &mut self.excused
+                    } else {
+                        &mut self.disk.untold
+                    };
+                    to.push((thread.expect("a thread's"), text));
                 }
                 _ => {}
             },
@@ -325,11 +338,38 @@ impl Run {
         if was_running && (has_failed || !is_known && !is_later) {
             self.world.ends.extend(text.map(|text| (thread, text)));
         }
+        let why = match &how {
+            TurnEnd::Failed(why) if was_running => Some(why.clone()),
+            _ => None,
+        };
         self.hear(Event::TurnEnded {
             thread,
             how,
             is_quiet,
         });
+        if let Some(why) = why.filter(|_| self.random.one_in(2)) {
+            self.goes_on(thread, why);
+        }
+    }
+
+    /// Another agent goes on with what failed.
+    fn goes_on(&mut self, thread: Id, why: String) {
+        let untold = &mut self.disk.untold;
+        if let Some(at) = untold.iter().position(|(_, text)| *text == why) {
+            self.excused.push(untold.remove(at));
+        }
+        self.gone_on.insert(why);
+        let agent = self.word("agent");
+        self.hear(Event::OtherAgent {
+            thread,
+            agent: agent.clone(),
+            agent_name: agent,
+        });
+        self.hear(Event::GoesOn { thread });
+        self.world.running.insert(thread);
+        self.world.reported.remove(&thread);
+        let for_person = self.random.one_in(2);
+        self.hear(Event::TurnStarted { thread, for_person });
     }
 
     fn ask(&mut self, chat: Chat) {

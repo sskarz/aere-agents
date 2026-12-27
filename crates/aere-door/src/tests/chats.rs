@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use aere_wire::{Chat, Event, Stream};
 use loft_protocol::{
-    Delta, DeltaChannel, Event as EngineEvent, Item, ItemBody, ItemId, ItemStatus, NoticeLevel,
-    Request, RequestKind, RequestReply, ThreadId, ToolKind, TurnStatus,
+    Delta, DeltaChannel, Event as EngineEvent, Item, ItemBody, ItemId, ItemStatus, MessageFrom,
+    NoticeLevel, QueuedMessage, Request, RequestKind, RequestReply, ThreadId, ToolKind, TurnStatus,
 };
 use serde_json::json;
 
@@ -87,6 +87,36 @@ async fn an_answer_grows_and_each_part_comes_once() {
     let whole = seen(&mut room, conn).await;
     assert_eq!(whole.entries, chat.entries);
     assert_eq!(Stream::new(whole).chat().state.status, "working");
+}
+
+/// The app says that whoever holds the phone wrote what waits.
+#[tokio::test]
+async fn only_what_the_person_wrote_waits() {
+    let waits = |id, from: Option<MessageFrom>| QueuedMessage {
+        id,
+        text: format!("Number {id}"),
+        attachments: Vec::new(),
+        queued_at_ms: 1,
+        most: None,
+        is_held: from.is_some(),
+        from,
+    };
+    let coordinator = Some(MessageFrom::Coordinator);
+    for (queue, shown) in [
+        (vec![waits(1, coordinator.clone())], None),
+        (vec![waits(1, coordinator), waits(2, None)], Some(2)),
+    ] {
+        let mut room = Room::new();
+        room.engine.state().queues = vec![(ThreadId(CHAT.into()), queue)];
+        let conn = room.phone().await;
+        let state = seen(&mut room, conn).await.state;
+        let held = state
+            .held
+            .map(|held| held.iter().flatten().map(|one| one.id).collect());
+        assert_eq!(held, shown.map(|id| vec![id]));
+        let words = shown.map(|id| format!("Number {id}"));
+        assert_eq!(state.waiting, Vec::from_iter(words));
+    }
 }
 
 #[tokio::test]

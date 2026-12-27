@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
-    DecisionKind, Item, ItemBody, ItemStatus, NoticeLevel, RequestKind, RuntimeRequest,
-    ThreadStatus, ToolKind, TurnStatus,
+    DecisionKind, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, RequestKind,
+    RuntimeRequest, ThreadRole, ThreadStatus, ToolKind, TurnStatus,
 };
 
 const OUTPUT_PREVIEW_LINES: usize = 14;
@@ -620,6 +620,9 @@ pub fn render_row(
         && matches!(state.rows.get(ix - 1), Some(Row::Item(j))
             if crate::store::is_steer(&model.items, *j));
     let content = match row {
+        Row::Item(i) if crate::store::is_news(&model.items[*i].body) => {
+            render_news(thread, store, state, model, &model.items[*i], p, cx)
+        }
         // Your messages say where they're drawn (the turn map lights the
         // ticks of those in view).
         Row::Item(i) if matches!(model.items[*i].body, ItemBody::UserMessage { .. }) => {
@@ -812,7 +815,11 @@ fn render_item_spaced(
             let folder = state.model.as_ref().map_or("", |m| &m.thread.cwd);
             crate::picks_up::line(thread, item, open, folder, p)
         }
-        ItemBody::UserMessage { text, attachments } => {
+        ItemBody::UserMessage {
+            text,
+            attachments,
+            from,
+        } => {
             use gpui_kit::StyledImage as _;
             use gpui_kit::component::menu::ContextMenuExt as _;
             // Threads sent along as context: chips again, not the lines
@@ -893,6 +900,13 @@ fn render_item_spaced(
                 .items_end()
                 .gap_1p5()
                 .when(space_above, |d| d.pt_5())
+                .children(from.as_ref().map(|from| {
+                    div()
+                        .max_w(relative(0.82))
+                        .text_xs()
+                        .text_color(p.faint_foreground)
+                        .child(written_by(from))
+                }))
                 .when(!attachments.is_empty(), |d| d.child(images))
                 .when(!threads.is_empty(), |d| {
                     d.child(
@@ -1093,6 +1107,15 @@ fn render_item_spaced(
             render_doing(IconName::FoldVertical, text.clone(), p)
         }
 
+        // What happened in the project. One about a deleted thread is empty.
+        ItemBody::Card { words, .. } if words.is_empty() => div().into_any_element(),
+        ItemBody::Card { words, .. } => h_flex()
+            .justify_center()
+            .text_xs()
+            .text_color(p.muted_foreground)
+            .child(words.clone())
+            .into_any_element(),
+
         ItemBody::Notice { level, text } => h_flex()
             .justify_center()
             .text_xs()
@@ -1127,6 +1150,150 @@ fn render_item_spaced(
 
         // Tool calls are rendered as groups (`Row::ToolGroup`).
         ItemBody::ToolCall { .. } => div().into_any_element(),
+    }
+}
+
+/// What a thread told its coordinator: a quiet line, "Title: its words",
+/// whose title opens the thread. A press unfolds a long one.
+fn render_news(
+    thread: &Entity<ThreadState>,
+    store: &Entity<AppStore>,
+    state: &ThreadState,
+    model: &ThreadModel,
+    item: &Item,
+    p: &Palette,
+    cx: &App,
+) -> AnyElement {
+    let ItemBody::UserMessage {
+        text,
+        from: Some(from),
+        ..
+    } = &item.body
+    else {
+        return div().into_any_element();
+    };
+    let sender = match from {
+        MessageFrom::Thread { number } => {
+            let threads = &store.read(cx).workspace.threads;
+            sender(threads, &model.thread.project_id, *number)
+        }
+        _ => None,
+    };
+    let title = sender.map(|t| plain(&t.title).trim().to_owned());
+    let title = title.filter(|t| !t.is_empty());
+    let title = title.map_or_else(|| written_by(from), SharedString::from);
+    let name = div()
+        .id(SharedString::from(format!("news-from-{}", item.id)))
+        .flex_none()
+        .max_w(relative(0.4))
+        .truncate()
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .child(SharedString::from(format!("{title}:")));
+    #[cfg(all(test, feature = "test-support"))]
+    let name = name.debug_selector(|| "news from".into());
+    let name = match sender.map(|t| t.id.clone()) {
+        Some(id) => {
+            let store = store.clone();
+            name.cursor_pointer()
+                .hover(|d| d.text_color(p.foreground).underline())
+                .on_click(move |_, _, cx| {
+                    let id = id.clone();
+                    store.update(cx, |s, cx| s.select_thread(id, cx));
+                })
+        }
+        None => name,
+    };
+
+    let text = text.trim();
+    let is_long = text.lines().count() > NEWS_LINES || text.chars().count() > NEWS_CHARS;
+    let key = loft_protocol::ItemId(format!("fold:{}", item.id.0));
+    let is_open = state.is_expanded(&key, false);
+    let toggle = {
+        let thread = thread.clone();
+        move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut App| {
+            let key = key.clone();
+            thread.update(cx, |t, cx| t.toggle(key, false, cx));
+        }
+    };
+    let words = v_flex()
+        .id(SharedString::from(format!("news-{}", item.id)))
+        .flex_1()
+        .min_w_0();
+    #[cfg(all(test, feature = "test-support"))]
+    let words = words.debug_selector(|| "news".into());
+    let words = if is_long && !is_open {
+        // Only what can be seen of it is laid out.
+        let start: String = plain(text).chars().take(2 * NEWS_CHARS).collect();
+        words
+            .line_clamp(NEWS_LINES)
+            .cursor_pointer()
+            .hover(|d| d.text_color(p.foreground))
+            .on_click(toggle)
+            .child(start)
+    } else {
+        let view = match state.markdown.get(&item.id) {
+            Some(read) => crate::text::view(read),
+            None => crate::text::markdown(
+                SharedString::from(format!("news-md-{}", item.id)),
+                sized_images(&user_markdown(text)).into_owned(),
+            )
+            .selectable(true),
+        };
+        let (cwd, id) = (model.thread.cwd.clone(), model.thread.id.clone());
+        words
+            .child(reply_text_view(view, cwd, Some(id)))
+            .when(is_long, |d| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("fold-{}", item.id)))
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(p.foreground))
+                        .child("Show less")
+                        .on_click(toggle),
+                )
+            })
+    };
+    h_flex()
+        .items_start()
+        .gap_1p5()
+        .text_sm()
+        .text_color(p.muted_foreground)
+        .child(name)
+        .child(words)
+        .into_any_element()
+}
+
+/// How much of a thread's news shows until it is unfolded.
+const NEWS_LINES: usize = 3;
+const NEWS_CHARS: usize = 280;
+
+/// The project's thread with this number.
+fn sender<'a>(
+    threads: &'a [loft_protocol::Thread],
+    project: &loft_protocol::ProjectId,
+    number: u32,
+) -> Option<&'a loft_protocol::Thread> {
+    threads.iter().find(|t| {
+        t.project_id == *project
+            && matches!(t.role, Some(ThreadRole::Thread { number: n, .. }) if n == number)
+    })
+}
+
+/// Who wrote a message that the person didn't.
+fn written_by(from: &MessageFrom) -> SharedString {
+    match from {
+        // What it said with it, the person never wrote.
+        MessageFrom::Forwarded { note: Some(note) } => {
+            format!("Passed on by the coordinator, which adds: {}", plain(note)).into()
+        }
+        MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
+        MessageFrom::Updates => "News from the threads".into(),
+        MessageFrom::Answer => "Your answer".into(),
+        MessageFrom::Coordinator => "The coordinator".into(),
+        MessageFrom::Thread { number } => format!("Thread t{number}").into(),
+        MessageFrom::OtherProject { name } => format!("The coordinator of {name}").into(),
+        MessageFrom::Automation => "An agent's automation".into(),
     }
 }
 

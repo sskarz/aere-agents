@@ -200,11 +200,14 @@ pub fn done(done: Done, file: &MemoryFile, in_index: bool, warnings: &[String]) 
     Answer::said(all.join(" "))
 }
 
-/// `now`: what the note says at the moment, for an agent that changed a text it had read before.
-pub fn refused(why: Refusal, now: Option<&str>, nonce: Nonce) -> Answer {
-    Refusal(match now {
-        None => why.0,
-        Some(now) => format!("{why}\nIt says now:\n{}", nonce.fence(now)),
-    })
-    .into()
+/// `other`: what the note is called that is in the way. `now`: what the note says at the moment, for an agent that changed a text it
+/// had read before.
+pub fn refused(why: Refusal, other: Option<&str>, now: Option<&str>, nonce: Nonce) -> Answer {
+    let mut said = why.0;
+    for (is, what) in [("It is called", other), ("It says now", now)] {
+        if let Some(what) = what {
+            said = format!("{said}\n{is}:\n{}", nonce.fence(what));
+        }
+    }
+    Refusal(said).into()
 }

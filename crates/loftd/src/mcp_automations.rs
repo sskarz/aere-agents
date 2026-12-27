@@ -10,7 +10,7 @@ use loft_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::mcp::{json_result, outcome, refuse_project, text_result, tool};
+use crate::mcp::{json_result, own_thread, refuse_project, text_result, tool};
 
 /// How a schedule is given to the tools (any one of these).
 fn schedule_properties() -> Value {
@@ -32,7 +32,7 @@ fn spec_properties(create: bool) -> Value {
         "name": { "type": "string", "description": "Short name; it is also each run's thread title" },
         "prompt": { "type": "string", "description": "What the agent is asked on each run. Each run is a fresh thread that sees nothing else, so it must stand alone" },
         "agent": { "type": "string", "description": "claude | codex | opencode | antigravity | kiro | copilot (default: this thread's)" },
-        "model": { "type": "string", "description": "Model id from list_agents (default: this thread's)" },
+        "model": { "type": "string", "description": "Model id (default: this thread's). Only when the user named one" },
         "effort": { "type": "string", "description": "Reasoning effort (default: this thread's)" },
         "permission_mode": {
             "type": "string",
@@ -81,7 +81,7 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "run_automation",
-            "Run an automation now, whatever its schedule (its schedule is unchanged). Returns the run's thread_id; use wait_for_threads for its reply.",
+            "Run an automation now, whatever its schedule (its schedule is unchanged). Returns the run's thread_id; read_chat shows how far it is.",
             json!({ "automation": { "type": "string" } }),
             &["automation"],
         ),
@@ -265,7 +265,7 @@ pub(crate) async fn call(
                     );
                 };
                 // This thread's settings, unless given.
-                let here = match outcome(client, me, me).await {
+                let here = match own_thread(client, me).await {
                     Ok(v) => v,
                     Err(e) => return err(e),
                 };
@@ -388,7 +388,7 @@ pub(crate) async fn call(
                 match client.request(Request::RunAutomation { id }).await {
                     Ok(Response::Thread { thread }) => json_result(&json!({
                         "thread_id": thread.id, "title": thread.title,
-                        "next": "It is running. Call wait_for_threads with this thread_id for its reply.",
+                        "next": "It is running. read_chat with this thread_id shows how far it is.",
                     })),
                     Ok(other) => text_result(format!("unexpected response: {other:?}"), true),
                     Err(e) => text_result(e.message, true),

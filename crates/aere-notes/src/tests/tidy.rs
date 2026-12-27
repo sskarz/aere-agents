@@ -36,7 +36,7 @@ fn done(finish: Finish) -> Outcome {
 fn tidied(lab: &Lab, old: &str, new: &str) -> Outcome {
     let run = tidy(lab).begin().unwrap().unwrap();
     run.notes()
-        .replace("a.md", old, new, &tidy_author(), &[], lab.now())
+        .replace("a.md", old, new, &tidy_author(), lab.now())
         .unwrap();
     done(run.finish(lab.now()).unwrap())
 }
@@ -121,7 +121,7 @@ fn a_clean_finish_takes_the_notes_place_and_can_be_undone() {
     let staged = run.notes();
     let by = tidy_author();
     staged
-        .replace("a.md", "Old.", "Dated.", &by, &[], lab.now())
+        .replace("a.md", "Old.", "Dated.", &by, lab.now())
         .unwrap();
     staged.delete("b.md", &by, lab.now()).unwrap();
     staged
@@ -241,7 +241,6 @@ fn a_rule_comes_through_a_tidy_unchanged() {
             "name: Checks",
             "name: Hints",
             &tidy_author(),
-            &[],
             lab.now(),
         ),
         "the person's rule",
@@ -404,7 +403,7 @@ fn two_tidies_in_one_moment_keep_two_sets() {
     for (old, new) in [("Old.", "1."), ("1.", "2.")] {
         let run = tidy(&lab).begin().unwrap().unwrap();
         run.notes()
-            .replace("a.md", old, new, &tidy_author(), &[], now)
+            .replace("a.md", old, new, &tidy_author(), now)
             .unwrap();
         done(run.finish(now).unwrap());
     }
@@ -469,7 +468,6 @@ fn a_tidy_can_shorten_what_was_too_long() {
             &"- more\n".repeat(crate::MAX_INDEX_LINES),
             "",
             &tidy_author(),
-            &[],
             lab.now(),
         )
         .unwrap();
@@ -525,7 +523,7 @@ fn a_failed_tidy_leaves_the_undo_of_the_one_before() {
     let first = tidied(&lab, "Old.", "New.");
     let run = tidy(&lab).begin().unwrap().unwrap();
     run.notes()
-        .replace("a.md", "New.", "Newer.", &tidy_author(), &[], lab.now())
+        .replace("a.md", "New.", "Newer.", &tidy_author(), lab.now())
         .unwrap();
     let finish = || run.finish(lab.now());
     refused(crate::file::failing::locked("a.md", finish), "locked");

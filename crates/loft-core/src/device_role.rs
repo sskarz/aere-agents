@@ -9,19 +9,20 @@
 //! door gets wrong, a device reaches no file, no terminal, no setting and no
 //! browser. A new request is refused until somebody adds it.
 
-use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
-    Attachment,
+    Attachment, CardPress,
     DecisionKind::{AllowOnce, AllowSession},
-    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request, Response, Snapshot,
-    Thread, ThreadId, Topic,
+    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request, Response,
+    RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Pictures larger than this go to the agent as files.
 const MAX_PICTURE: u64 = 20 * 1024 * 1024;
+
+const NOT_A_BROWSER: &str = "A browser can only be set up on the computer itself";
 
 impl Core {
     /// `received`: the folder the door keeps a device's files in until they
@@ -64,16 +65,37 @@ impl Core {
                 if matches!(decision, AllowOnce | AllowSession)
                     && self.asks_for_a_browser(&thread_id, &request_id)?
                 {
-                    return Err(no("A browser can only be set up on the computer itself"));
+                    return Err(no(NOT_A_BROWSER));
                 }
-                let respond = |reply| ThreadCmd::Respond {
-                    request_id,
-                    decision,
-                    answer,
-                    is_elsewhere: true,
-                    reply,
-                };
-                return self.thread_call(&thread_id, respond).await;
+                return self
+                    .respond(&thread_id, request_id, decision, answer, None, true)
+                    .await;
+            }
+            // The same on a card.
+            Request::PressCard {
+                ref thread_id,
+                ref request_id,
+                press: CardPress::AllowOnce,
+                ..
+            } if self.asks_for_a_browser(thread_id, request_id)? => return Err(no(NOT_A_BROWSER)),
+            Request::PressCard {
+                project_id,
+                thread_id,
+                request_id,
+                press,
+            } => {
+                return self
+                    .press_card(&project_id, &thread_id, &request_id, &press, true)
+                    .await;
+            }
+            // The device doesn't show who wrote it.
+            Request::SendQueued { ref thread_id, id } | Request::Dequeue { ref thread_id, id }
+                if self
+                    .with_store(|s| s.queue(thread_id))?
+                    .iter()
+                    .any(|one| one.id == id && !one.is_persons()) =>
+            {
+                return Err(no("An agent wrote that message"));
             }
             other => other,
         };
@@ -86,6 +108,11 @@ impl Core {
             Topic::Workspace | Topic::Thread(_) => self.snapshot(topic),
             _ => Err(no("That can't be looked at from another machine")),
         }
+    }
+
+    /// What agents wait for the person with, in all chats.
+    pub fn open_requests(&self) -> CoreResult<Vec<RuntimeRequest>> {
+        self.with_store(|s| s.open_requests())
     }
 
     /// A thread with the id that the device made for it, so that one asked
@@ -113,7 +140,7 @@ impl Core {
                 let project = self
                     .with_store(|s| s.project(project))?
                     .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
-                self.new_thread(id, &project, harness, None)?
+                self.create_in(id, &project, harness, None)?
             }
         };
         Ok((thread, true))
@@ -166,6 +193,9 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::ArchiveThread { .. }
         | Request::UnarchiveThread { .. }
         | Request::DeleteThread { .. }
+        | Request::OpenCoordinator { .. }
+        | Request::PressCard { .. }
+        | Request::SetThreadResolved { .. }
         | Request::RenameProject { .. }
         | Request::RemoveProject { .. }
         | Request::ProbeHarness { .. }
@@ -183,7 +213,9 @@ fn no(what: &str) -> ErrorBody {
 /// Folders are named by it, so it is what it says it is: such a number, as
 /// this engine writes them.
 fn check_id(id: &str) -> CoreResult<()> {
-    let is_one = uuid::Uuid::parse_str(id).is_ok_and(|it| !it.is_nil() && it.to_string() == id);
+    // What the chats outside projects remember is kept under that one.
+    let is_free = |it: &uuid::Uuid| !it.is_nil() && *it != crate::project_notes::CHATS;
+    let is_one = uuid::Uuid::parse_str(id).is_ok_and(|it| is_free(&it) && it.to_string() == id);
     if is_one {
         Ok(())
     } else {
@@ -295,7 +327,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 20, "{named:?}");
+        assert_eq!(named.len(), 23, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {

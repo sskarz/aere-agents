@@ -322,6 +322,13 @@ impl Sites {
         threads.entry(thread.clone()).or_default().left = true;
     }
 
+    /// It couldn't be stopped after all.
+    pub(crate) fn stays(&self, thread: &ThreadId) {
+        if let Some(answers) = lock(&self.0).get_mut(thread) {
+            answers.left = answers.sessions == 0;
+        }
+    }
+
     /// Whether a question would be for an agent that is there no more: a
     /// script or a page it left behind may still want something.
     pub(crate) fn agent_left(&self, thread: &ThreadId) -> bool {

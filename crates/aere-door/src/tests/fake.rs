@@ -15,6 +15,7 @@ use crate::engine::{Change, Engine, Made, NewChat};
 pub const CHAT: &str = "ab12cd34-0000-4000-8000-000000000001";
 pub const PROJECT: &str = "ab12cd34-0000-4000-8000-000000000002";
 pub const PLAIN: &str = "ab12cd34-0000-4000-8000-000000000008";
+pub const COORDINATOR: &str = "ab12cd34-0000-4000-8000-000000000003";
 pub const CHATS: &str = "ab12cd34-0000-4000-8000-0000000000cc";
 
 #[derive(Default)]
@@ -33,8 +34,12 @@ pub struct State {
     pub changes: VecDeque<Change>,
     /// `None`: it asks first.
     pub usual_mode: Option<Option<PermissionMode>>,
+    /// None is installed.
+    pub has_no_agents: bool,
     /// Messages wait behind others.
     pub is_queueing: bool,
+    /// Happens between the look at the projects and the one at the open questions.
+    pub meanwhile: Vec<Event>,
     /// The next request with this in its `{:?}` is refused.
     pub refuses: Option<(&'static str, ErrorBody)>,
 }
@@ -46,6 +51,26 @@ pub fn thread(id: &str, project: &str) -> Thread {
         "created_at_ms": 1_000, "updated_at_ms": 1_000, "started_at_ms": 1_000,
     });
     serde_json::from_value(thread).expect("a thread")
+}
+
+pub fn coordinator(project: &str) -> Thread {
+    let role = Some(ThreadRole::Coordinator);
+    let title = "Coordinator".into();
+    Thread {
+        role,
+        title,
+        ..thread(COORDINATOR, project)
+    }
+}
+
+/// "t3", as the project's agents call it.
+pub fn numbered(mut thread: Thread, resolved: bool) -> Thread {
+    thread.role = Some(ThreadRole::Thread {
+        number: 3,
+        started_by: StartedBy::Person,
+        resolved,
+    });
+    thread
 }
 
 pub fn project(id: &str, name: &str, path: &str) -> Project {
@@ -165,6 +190,12 @@ impl State {
         self.changes.push_back(Change::Event(Arc::new(envelope)));
     }
 
+    fn go_on_meanwhile(&mut self) {
+        for event in std::mem::take(&mut self.meanwhile) {
+            self.happen(event);
+        }
+    }
+
     fn answer(&mut self, request: Request) -> Result<Response, ErrorBody> {
         self.asked.push(request.clone());
         let is = |(part, _): &mut (&str, _)| format!("{request:?}").contains(*part);
@@ -174,7 +205,7 @@ impl State {
         Ok(match request {
             Request::ProbeHarness { harness } => Response::HarnessStatus {
                 status: HarnessStatus {
-                    installed: harness.as_str() != "opencode",
+                    installed: harness.as_str() != "opencode" && !self.has_no_agents,
                     path: None,
                     version: None,
                     error: None,
@@ -217,7 +248,11 @@ impl State {
             } => {
                 let ordinal = self.items.len() as u64 + 1;
                 let attachments = Vec::new();
-                let body = ItemBody::UserMessage { text, attachments };
+                let body = ItemBody::UserMessage {
+                    text,
+                    attachments,
+                    from: None,
+                };
                 let mut item = item(
                     &format!("item-{ordinal}"),
                     ordinal,
@@ -228,6 +263,22 @@ impl State {
                 self.happen(Event::ItemUpserted { item });
                 // A turn that began.
                 Response::Pong
+            }
+            Request::OpenCoordinator {
+                project_id,
+                harness,
+            } => {
+                let is_it = |it: &&Thread| it.is_coordinator() && it.project_id == project_id;
+                if let Some(thread) = self.threads.iter().find(is_it).cloned() {
+                    return Ok(Response::Thread { thread });
+                }
+                let mut made = coordinator(project_id.as_str());
+                made.started_at_ms = None;
+                made.permission_mode = self.usual_mode.unwrap_or(Some(PermissionMode::AskAll));
+                made.harness = harness;
+                let thread = made.clone();
+                self.happen(Event::ThreadCreated { thread });
+                Response::Thread { thread: made }
             }
             Request::DeleteThread { thread_id } => {
                 self.happen(Event::ThreadDeleted { thread_id });
@@ -305,7 +356,26 @@ impl Engine for Fake {
     }
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>> {
-        async { self.state().look(topic) }.boxed()
+        async {
+            let mut state = self.state();
+            let is_all = topic == Topic::Workspace;
+            let snapshot = state.look(topic);
+            if is_all {
+                state.go_on_meanwhile();
+            }
+            snapshot
+        }
+        .boxed()
+    }
+
+    fn open_requests(&self) -> BoxFuture<'_, Result<Vec<RuntimeRequest>, ErrorBody>> {
+        async {
+            let mut state = self.state();
+            let open = state.requests.clone();
+            state.go_on_meanwhile();
+            Ok(open)
+        }
+        .boxed()
     }
 
     fn follow(&self) -> BoxStream<'static, Change> {

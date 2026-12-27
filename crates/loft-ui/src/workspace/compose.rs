@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! What the composer takes in besides typing: a sent prompt recalled with
 //! ↑ (`recall`), another thread as context (`thread_ref`: picked after
 //! `@`, or dragged in from the sidebar), a selection quoted from the
@@ -810,9 +811,9 @@ fn said(thread: &ThreadState) -> impl DoubleEndedIterator<Item = &str> {
         .flat_map(|m| m.not_loaded())
         .map(|o| &o.message);
     earlier.chain(items).filter_map(|item| match &item.body {
-        loft_protocol::ItemBody::UserMessage { text, .. } if item.parent_id.is_none() => {
-            Some(text.as_str())
-        }
+        loft_protocol::ItemBody::UserMessage {
+            text, from: None, ..
+        } if item.parent_id.is_none() => Some(text.as_str()),
         _ => None,
     })
 }

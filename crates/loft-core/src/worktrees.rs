@@ -8,8 +8,8 @@ use crate::thread::ThreadCmd;
 use crate::{Core, CoreResult, internal, lock};
 use loft_git::worktree as wt;
 use loft_protocol::{
-    ErrorBody, ErrorCode, Event, ItemBody, ProjectId, Response, Thread, ThreadId, ThreadStatus,
-    ThreadWorkspace, WorktreeBase,
+    ErrorBody, ErrorCode, Event, ItemBody, ItemStatus, ProjectId, RequestStatus, Response, Thread,
+    ThreadId, ThreadStatus, ThreadWorkspace, TurnStatus, WorktreeBase,
 };
 use loft_store::now_ms;
 use std::path::{Path, PathBuf};
@@ -250,9 +250,10 @@ impl Core {
         }
         thread.workspace = workspace;
         thread.updated_at_ms = now_ms();
-        if let Some(cmd) = setup.filter(|c| !c.trim().is_empty()) {
-            lock(&self.pending_setup).insert(id.clone(), cmd);
-        }
+        // Before the worktree is the thread's: stopped in between, it is
+        // made anew, and never used without its setup.
+        let setup = setup.filter(|c| !c.trim().is_empty());
+        self.with_store(|s| s.set_setup(id, setup.as_deref()))?;
         // An actor spawned earlier (e.g. by a model switch) has the old cwd.
         lock(&self.threads).remove(id);
         self.save_thread(&thread)
@@ -381,7 +382,8 @@ impl Core {
                     "GitHub CLI (`gh`) not found — install it and run `gh auth login`",
                 )
             })?;
-        let items = self.with_store(|s| s.items(id))?;
+        let (turns, items) = self.with_store(|s| Ok((s.turns(id)?, s.items(id)?)))?;
+        let items = crate::handoff::without_held(&turns, items);
         let first_prompt = items.iter().find_map(|i| match &i.body {
             ItemBody::UserMessage { text, .. } => Some(text.clone()),
             _ => None,
@@ -449,6 +451,9 @@ impl Core {
         thread.status = ThreadStatus::Idle;
         thread.updated_at_ms = now_ms();
         self.save_thread(&thread)?;
+        // Its limit may have reset meanwhile: nobody waits for that of an
+        // archived one.
+        self.limit_changed(id, thread.limit);
         Ok(Response::Thread { thread })
     }
 
@@ -478,7 +483,7 @@ impl Core {
         let cfg = self.config().worktrees.clone();
         let drop_branch = cfg.cleans_up() && cfg.delete_branch && !shared;
         // Stop the agent session, then the thread's shell.
-        self.stop_thread_actor(id).await;
+        self.stop_thread_actor(id).await?;
         let mut thread = self.load_thread(id)?;
         if let ThreadWorkspace::Worktree { path, branch, base } = thread.workspace.clone()
             && !shared
@@ -526,12 +531,45 @@ impl Core {
         thread.landed = false;
         thread.status = ThreadStatus::Archived;
         thread.updated_at_ms = now_ms();
-        self.save_thread(&thread)?;
+        thread.waiting_on.clear();
+        let mut events = self.end_what_ran(id)?;
+        events.push(Event::ThreadUpdated {
+            thread: thread.clone(),
+        });
+        self.commit(events)?;
         Ok(Response::Thread { thread })
     }
 }
 
 impl Core {
+    /// What thread `id` was doing ended with its actor: neither the next
+    /// start of the daemon nor its coordinator has to take it for cut off.
+    fn end_what_ran(&self, id: &ThreadId) -> CoreResult<Vec<Event>> {
+        let (turns, items, requests) =
+            self.with_store(|s| Ok((s.running_turns()?, s.in_progress_items()?, s.requests(id)?)))?;
+        let items = items.into_iter().filter(|item| item.thread_id == *id);
+        let mut events: Vec<Event> = items
+            .map(|mut item| {
+                item.status = ItemStatus::Completed;
+                item.updated_at_ms = now_ms();
+                Event::ItemUpserted { item }
+            })
+            .collect();
+        let requests = requests.into_iter();
+        let open = requests.filter(|r| r.status == RequestStatus::Open);
+        events.extend(open.map(|mut request| {
+            request.status = RequestStatus::Expired;
+            Event::RequestUpdated { request }
+        }));
+        let turns = turns.into_iter().filter(|turn| turn.thread_id == *id);
+        events.extend(turns.map(|mut turn| {
+            turn.status = TurnStatus::Interrupted;
+            turn.ended_at_ms = Some(now_ms());
+            Event::TurnUpdated { turn }
+        }));
+        Ok(events)
+    }
+
     /// Delete a thread: stop it, remove its worktree (keeping the branch)
     /// and checkpoint refs, then erase it from the store.
     pub(crate) async fn delete_thread(self: &Arc<Self>, id: &ThreadId) -> CoreResult<Response> {
@@ -601,6 +639,7 @@ impl Core {
         self.commit(vec![Event::ThreadDeleted {
             thread_id: id.clone(),
         }])?;
+        self.clear_cards_about(&thread.project_id, id);
         self.sites_thread_deleted(id);
         self.browser_thread_deleted(id);
         Ok(Response::Ok)

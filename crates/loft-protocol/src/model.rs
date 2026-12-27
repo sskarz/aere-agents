@@ -2,6 +2,7 @@
 //! Domain model shared over the wire (PLAN §1.4).
 
 use crate::ids::*;
+use crate::is_false;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -245,6 +246,37 @@ pub struct Thread {
     /// mirrored in `native_session_id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harness_sessions: BTreeMap<String, HarnessSessionState>,
+    /// Its part in its project. `None`: a chat outside projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ThreadRole>,
+}
+
+/// A chat's part in its project.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThreadRole {
+    /// The one chat that plans the project's work with the person, starts
+    /// threads and hears from them.
+    Coordinator,
+    /// A piece of the work.
+    Thread {
+        /// 3 for "t3": what the project's agents call it. Never used again
+        /// in its project.
+        number: u32,
+        started_by: StartedBy,
+        /// Nothing is left for it to do. A message opens it again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resolved: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartedBy {
+    Person,
+    Coordinator,
+    /// An automation that an agent saved. (The person's own start theirs.)
+    Automation,
 }
 
 /// Per-harness session state kept across cross-harness handoffs.
@@ -290,6 +322,22 @@ impl Thread {
     /// `started_at_ms` have a native session by then).
     pub fn is_started(&self) -> bool {
         self.started_at_ms.is_some() || self.native_session_id.is_some()
+    }
+
+    pub fn is_coordinator(&self) -> bool {
+        self.role == Some(ThreadRole::Coordinator)
+    }
+
+    /// 3 for a project's thread "t3".
+    pub fn number(&self) -> Option<u32> {
+        match self.role? {
+            ThreadRole::Thread { number, .. } => Some(number),
+            ThreadRole::Coordinator => None,
+        }
+    }
+
+    pub fn is_resolved(&self) -> bool {
+        matches!(self.role, Some(ThreadRole::Thread { resolved: true, .. }))
     }
 
     /// The draft, if it has anything in it.
@@ -338,6 +386,7 @@ impl Thread {
             suggestion,
             handover,
             harness_sessions,
+            role,
         } = self;
         Thread {
             id: id.clone(),
@@ -373,6 +422,7 @@ impl Thread {
             suggestion: suggestion.clone(),
             handover: handover.clone(),
             harness_sessions: harness_sessions.clone(),
+            role: *role,
         }
     }
 }
@@ -610,6 +660,63 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
     pub queued_at_ms: i64,
+    /// Who wrote it, when that wasn't the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<MessageFrom>,
+    /// The agent that wrote it. While the thread may do more than that one,
+    /// the message waits for the person to send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<Writer>,
+    /// It does so now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_held: bool,
+}
+
+impl QueuedMessage {
+    /// The person wrote it. One without a sender may still go on with an
+    /// agent's work.
+    pub fn is_persons(&self) -> bool {
+        self.from.is_none() && self.most.is_none()
+    }
+}
+
+/// An agent that wrote to another, and the mode it was in then
+/// (`Thread::permission_mode`, `Thread::mode_id`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Writer {
+    pub agent: HarnessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+}
+
+/// Who a message to an agent comes from, when it isn't the person. The
+/// daemon says so to the agent; nothing in the message's text does.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "who", rename_all = "snake_case")]
+pub enum MessageFrom {
+    /// The person's own message to the coordinator, passed on to a thread
+    /// word for word. `note`: what the coordinator said with it.
+    Forwarded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// The app, about the project's threads.
+    Updates,
+    /// The app, with the person's answer to what the agent asked them.
+    Answer,
+    Coordinator,
+    /// The project's thread with this number.
+    Thread {
+        number: u32,
+    },
+    /// The coordinator of another project, by the project's name.
+    OtherProject {
+        name: String,
+    },
+    /// An automation that an agent saved: its prompt.
+    Automation,
 }
 
 /// Where a fork came from (ADR-0011).
@@ -804,6 +911,13 @@ pub struct Turn {
     /// once when it ends; older turns get it the first time it's asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<crate::DiffFileStat>>,
+    /// The agent used a project's tool that does something. Written down
+    /// before the tool is used: after a restart such a turn has begun.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acted: bool,
+    /// Of the message it is about: [`QueuedMessage::most`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<Writer>,
     /// How full the agent's context was at its latest step in this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUse>,
@@ -878,6 +992,77 @@ pub struct Item {
     pub started_at_ms: Option<i64>,
 }
 
+/// What a project's agents and the person wrote down for later ones.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotesOverview {
+    /// `MEMORY.md`, a line for each note. `None`: there is none yet, or it
+    /// can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    /// The last changed first.
+    pub notes: Vec<NoteInfo>,
+    /// Deleted ones that can be put back, the last deleted first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<GoneNote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteInfo {
+    /// Its name among the project's notes: `release-flow.md`.
+    pub file: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The person's rule: written by them, or by an agent in their words.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_rule: bool,
+    pub bytes: u64,
+    /// "the person", "t3 (Claude Code)". `None`: changed outside the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
+}
+
+/// What a note said before.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteVersion {
+    pub id: String,
+    /// When it was replaced or deleted.
+    pub at_ms: i64,
+    /// Who had written it.
+    pub by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoneNote {
+    pub file: String,
+    /// What it said when it was deleted. One that was taken away outside
+    /// the app: what the last save before that replaced.
+    pub version: NoteVersion,
+}
+
+/// A note as the person writes it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteDraft {
+    #[serde(default)]
+    pub name: String,
+    /// What it says, or when to read it: agents see this first.
+    #[serde(default)]
+    pub description: String,
+    /// Agents can't change it then.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_rule: bool,
+    pub body: String,
+}
+
+/// The note that the person had before them (`Response::Note`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteSeen {
+    pub file: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemStatus {
@@ -932,6 +1117,18 @@ pub enum ItemBody {
         /// Images sent with the message.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentRef>,
+        /// Who wrote it, when that wasn't the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<MessageFrom>,
+    },
+    /// What happened in the project, in its coordinator's chat: a thread
+    /// started, reported, ended or asks something. The item's id is the
+    /// card's, and a card that changes is this item again.
+    Card {
+        /// As `aere-wire`'s `Card` is written. An app that can't draw it
+        /// shows `words`.
+        card: serde_json::Value,
+        words: String,
     },
     AssistantMessage {
         text: String,
@@ -1031,10 +1228,20 @@ pub struct RuntimeRequest {
 /// Agents' own requests have nothing of theirs at this level.
 pub const SETS_UP_BROWSER: &str = "sets_up_browser";
 
+/// The same for a question an agent asked with our `ask_person`.
+pub const ASKED_WITH: &str = "asked_with";
+pub const ASK_PERSON: &str = "ask_person";
+
 impl RuntimeRequest {
     /// Whether a yes to it sets up a browser.
     pub fn sets_up_a_browser(&self) -> bool {
         self.detail.get(SETS_UP_BROWSER).is_some()
+    }
+
+    /// Asked with our `ask_person`: it outlives its turn, and restarts.
+    pub fn is_ask_person(&self) -> bool {
+        self.kind == RequestKind::Question
+            && self.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON)
     }
 
     /// A question request's questions (`detail.questions`).

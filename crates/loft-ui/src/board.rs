@@ -496,6 +496,7 @@ pub(crate) mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         }
     }
 

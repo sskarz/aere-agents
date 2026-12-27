@@ -1,0 +1,975 @@
+// Added for Aere Agents.
+//! What the agents of a project ask Aere for: `aere-tools` reads the call
+//! and has the words of the answer, here it is done.
+//!
+//! An agent gets only what belongs to its project, whatever its permission
+//! mode is, and a thread it starts or writes to has no more rights than it
+//! has itself (`agent_limits`). What it writes to others is marked as an
+//! agent's, by the app.
+
+use crate::agent_limits::{one_line, thread_level, writer};
+use crate::projects::{sender, wire};
+use crate::thread::{Outgoing, Room, ThreadCmd};
+use crate::worktrees::blocking;
+use crate::{AgentPass, Core, CoreResult, internal, lock};
+use aere_inbox::{NotForwarded, Reported, Separation, Unsent, separation};
+use aere_tools::answer::Said;
+use aere_tools::answer::threads::{self as words, OtherProject, Problem};
+use aere_tools::{
+    Agent, Answer, Call, Command, Forward, Name, Nonce, PersonQuestion, Place, Refusal, Role, Seat,
+    Sharer, Start, To, Workplace, limits,
+};
+use loft_protocol::{
+    ErrorBody, ErrorCode, Event, HarnessId, ItemBody, MessageFrom, Project, ProjectId, Question,
+    QuestionOption, QueuedMessage, RequestStatus, Response, StartedBy, Thread, ThreadId,
+    ThreadRole, ThreadStatus, ThreadWorkspace, Turn, TurnStatus, thread_ref,
+};
+use loft_store::now_ms;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Those that are done here. The others come with the artifacts and the
+/// plans.
+const READY: [Name; 10] = [
+    Name::ListThreads,
+    Name::ReadThread,
+    Name::StartThread,
+    Name::MessageThread,
+    Name::ReadReports,
+    Name::ResolveThread,
+    Name::AskCoordinator,
+    Name::Report,
+    Name::AskPerson,
+    Name::Memory,
+];
+const NOT_READY: &str =
+    "(No artifacts, propose_threads or aere-projects skill in this version yet.)";
+const NO_CHAT_SKILL: &str = "(No artifacts or aere-memory skill in this version yet.)";
+/// Rows of `list_threads`.
+const LISTED: usize = 40;
+
+/// How [`Core::room_for`] refuses.
+const FULL: ErrorCode = ErrorCode::Unsupported;
+
+/// Resolved threads that are being opened again.
+pub(crate) type Opening = HashSet<ThreadId>;
+
+/// The place of one of them, until it is open or stays as it was.
+pub(crate) struct Reserved {
+    core: Arc<Core>,
+    thread: ThreadId,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        lock(&self.core.starting_threads).remove(&self.thread);
+    }
+}
+
+/// Done, or why not: both are answers for the agent.
+pub(crate) type Done = Result<Answer, Refusal>;
+
+pub(crate) fn nonce() -> Nonce {
+    // A v4 id is random but for six bits, none of them in the last bytes.
+    let (a, b) = (Uuid::new_v4().into_bytes(), Uuid::new_v4().into_bytes());
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&a[12..]);
+    bytes[4..].copy_from_slice(&b[12..]);
+    Nonce(bytes)
+}
+
+pub(crate) fn agent(harness: &HarnessId) -> Agent {
+    let mut all = Agent::ALL.into_iter();
+    all.find(|agent| agent.name() == harness.as_str())
+        .unwrap_or(Agent::Other)
+}
+
+/// It can't mention a thread for the person.
+fn plain(text: &str) -> String {
+    thread_ref::without_ids(text).into_owned()
+}
+
+fn number(thread: &Thread) -> aere_tools::ThreadId {
+    aere_tools::ThreadId(thread.number().unwrap_or_default())
+}
+
+fn is_open(thread: &Thread) -> bool {
+    !thread.is_resolved() && thread.status != ThreadStatus::Archived
+}
+
+fn trouble(err: ErrorBody) -> Refusal {
+    Refusal(err.message)
+}
+
+fn unforwarded(why: NotForwarded, to: Option<&Thread>) -> Refusal {
+    match (why, to) {
+        (NotForwarded::HasIt, Some(to)) => Problem::AlreadyForwarded(number(to)),
+        (NotForwarded::WroteThereLater, Some(to)) => Problem::PersonWroteThere(number(to)),
+        _ => Problem::NothingToForward,
+    }
+    .into()
+}
+
+/// An agent of a project that calls, and the project's threads.
+struct Caller {
+    me: Thread,
+    project: Project,
+    /// All of the project's numbered threads.
+    threads: Vec<Thread>,
+}
+
+impl Caller {
+    fn thread(&self, id: aere_tools::ThreadId) -> Result<&Thread, Problem> {
+        let mut threads = self.threads.iter();
+        threads
+            .find(|t| number(t) == id && t.status != ThreadStatus::Archived)
+            .ok_or(Problem::NoSuchThread)
+    }
+
+    /// Where `of` works.
+    fn place(&self, of: &Thread) -> Place {
+        match &of.workspace {
+            ThreadWorkspace::Worktree { path, branch, .. }
+            | ThreadWorkspace::Released { path, branch, .. } => Place::OwnCopy {
+                of: self.project.root_path.clone(),
+                copy: path.clone(),
+                branch: Some(branch.clone()),
+            },
+            ThreadWorkspace::NewWorktree { .. } => Place::CopyBeingMade,
+            ThreadWorkspace::Local => {
+                let coordinator = if self.me.is_coordinator() {
+                    Sharer::You
+                } else {
+                    Sharer::Coordinator
+                };
+                let others = self.threads.iter().filter(|t| {
+                    t.id != of.id
+                        && is_open(t)
+                        && t.workspace == ThreadWorkspace::Local
+                        && t.cwd == of.cwd
+                });
+                let others = others.map(|t| Sharer::Thread(number(t)));
+                Place::ProjectFolder {
+                    folder: of.cwd.clone(),
+                    shared_with: std::iter::once(coordinator).chain(others).collect(),
+                }
+            }
+        }
+    }
+}
+
+impl Core {
+    pub(crate) fn seat(&self, me: &Thread) -> Seat {
+        let in_chats = || {
+            let project = self.project(&me.project_id);
+            project.is_ok_and(|project| self.is_chats(&project))
+        };
+        Seat {
+            role: match me.role {
+                Some(ThreadRole::Coordinator) => Role::Coordinator,
+                Some(ThreadRole::Thread { .. }) => Role::Thread,
+                None => Role::Chat,
+            },
+            asks_by_itself: me.harness.as_str() == HarnessId::CLAUDE,
+            remembers: self.config().threads.remember_chats && me.role.is_none() && in_chats(),
+            carries_on: false,
+        }
+    }
+
+    fn caller(&self, me: &ThreadId) -> CoreResult<Caller> {
+        let me = self.load_thread(me)?;
+        let project = self.project(&me.project_id)?;
+        let mut threads = self.with_store(|s| s.threads_of(&project.id))?;
+        threads.retain(|t| t.number().is_some());
+        Ok(Caller {
+            me,
+            project,
+            threads,
+        })
+    }
+
+    /// The tools of this agent's chat, and what it is told of its part.
+    pub(crate) async fn agent_tools(&self, me: &ThreadId) -> CoreResult<Response> {
+        let me = self.load_thread(me)?;
+        let seat = self.seat(&me);
+        let mut tools = seat.tools();
+        tools.retain(|tool| READY.iter().any(|one| one.as_str() == tool.name));
+        let instructions = if seat.role == Role::Chat {
+            let has_notes = seat.remembers && self.has_chat_notes().await;
+            let told = seat.instructions("", None, has_notes);
+            if seat.remembers {
+                format!("{told}\n\n{NO_CHAT_SKILL}")
+            } else {
+                told
+            }
+        } else {
+            let place = self.caller(&me.id)?.place(&me);
+            let told = seat.instructions("", Some(&place), false);
+            // First: some agents get only the beginning.
+            format!("{NOT_READY}\n\n{told}")
+        };
+        Ok(Response::Json {
+            value: serde_json::json!({ "tools": tools, "instructions": instructions }),
+        })
+    }
+
+    pub(crate) async fn agent_tool_call(
+        self: &Arc<Self>,
+        agent: &AgentPass,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> CoreResult<Response> {
+        let caller = self.caller(agent.thread())?;
+        let answered = |answer: Answer| {
+            let value = serde_json::to_value(answer).map_err(internal)?;
+            Ok(Response::Json { value })
+        };
+        let answer = match aere_tools::read(self.seat(&caller.me), name, arguments) {
+            Ok(call) => {
+                let only_reads = matches!(
+                    call,
+                    Call::ListThreads
+                        | Call::ReadThread { .. }
+                        | Call::ReadReports { .. }
+                        | Call::Memory(Command::View(_))
+                );
+                if !only_reads {
+                    if self.is_stopped_coordinator(agent.thread()) {
+                        return answered(Problem::PersonStoppedYou.into());
+                    }
+                    self.thread_call(agent.thread(), |reply| ThreadCmd::Acts { reply })
+                        .await?;
+                }
+                self.do_call(caller, call)
+                    .await
+                    .unwrap_or_else(Answer::from)
+            }
+            Err(refusal) => refusal.into(),
+        };
+        answered(answer)
+    }
+
+    async fn do_call(self: &Arc<Self>, caller: Caller, call: Call) -> Done {
+        match call {
+            Call::ListThreads => self.list_for_agent(&caller).await,
+            Call::ReadThread { thread, last } => self.read_for_agent(&caller, thread, last),
+            Call::StartThread(start) => self.start_for_agent(caller, start).await,
+            Call::MessageThread { to, text, forward } => match to {
+                To::Thread(to) => self.write_to_thread(&caller, to, text, forward).await,
+                To::Project(name) => self.write_to_project(&caller, &name, text).await,
+            },
+            Call::ReadReports { last } => Ok(self.reports_for_agent(&caller, last)),
+            Call::ResolveThread { thread, stop } => {
+                self.resolve_for_agent(&caller, thread, stop).await
+            }
+            Call::ReopenThread(thread) => self.reopen_for_agent(&caller, thread).await,
+            Call::AskCoordinator { question } => self.ask_coordinator(&caller, question).await,
+            Call::Report { text, done } => self.report(&caller, &text, done).await,
+            Call::Memory(command) => {
+                self.memory_for_agent(&caller.me, &caller.project, command)
+                    .await
+            }
+            Call::AskPerson(question) => self.ask_the_person(&caller, question).await,
+            other => Err(Refusal(format!(
+                "{} isn't in this version of Aere yet. Go on without it.",
+                other.name().as_str()
+            ))),
+        }
+    }
+
+    // MARK: Looking
+
+    /// "Working", "Needs you · Run npm test?", whether it asks the person,
+    /// and the turns that says it from.
+    fn state_of(&self, thread: &Thread) -> CoreResult<(String, bool, Vec<Turn>)> {
+        let (requests, turns, queue) = self.with_store(|s| {
+            let id = &thread.id;
+            Ok((s.requests(id)?, s.turns(id)?, s.queue(id)?))
+        })?;
+        let open = requests.iter().find(|r| r.status == RequestStatus::Open);
+        if let Some(open) = open {
+            return Ok((format!("Needs you · {}", open.title), true, turns));
+        }
+        let last = turns.last();
+        let state = match thread.status {
+            ThreadStatus::Running | ThreadStatus::WaitingApproval => "Working".to_owned(),
+            _ if !thread.waiting_on.is_empty() => {
+                "Waiting for what it left running in the background".to_owned()
+            }
+            _ => match last.map(|turn| (turn.status, turn.error.as_deref())) {
+                None => "Not started".to_owned(),
+                Some((TurnStatus::Failed, why)) => {
+                    format!("Failed · {}", why.unwrap_or("it didn't say why"))
+                }
+                Some((TurnStatus::Interrupted, Some(crate::projects::RESTARTED))) => {
+                    "Cut off · Aere restarted while it worked".to_owned()
+                }
+                Some((TurnStatus::Interrupted, Some(crate::projects::HELD))) => {
+                    "Not begun · the message waits for the person".to_owned()
+                }
+                Some((TurnStatus::Interrupted, _)) => "Stopped".to_owned(),
+                Some(_) if queue.iter().any(|m| m.is_held) => {
+                    "Resting · a message waits for the person to send it".to_owned()
+                }
+                Some(_) => "Resting".to_owned(),
+            },
+        };
+        Ok((state, false, turns))
+    }
+
+    async fn list_for_agent(&self, caller: &Caller) -> Done {
+        let reports = self.last_reports(&caller.project.id);
+        let mut rows = Vec::new();
+        let mut open: Vec<&Thread> = caller.threads.iter().filter(|t| is_open(t)).collect();
+        open.sort_by_key(|t| t.number());
+        for thread in open.iter().skip(open.len().saturating_sub(LISTED)) {
+            let (state, _, turns) = self.state_of(thread).map_err(trouble)?;
+            let changes = turns.iter().rev().flat_map(|t| t.changes.iter().flatten());
+            let mut changed: Vec<String> = Vec::new();
+            for file in changes {
+                if !changed.contains(&file.path) {
+                    changed.push(file.path.clone());
+                }
+            }
+            let uncommitted = match &thread.workspace {
+                ThreadWorkspace::Worktree { path, .. } if thread.status == ThreadStatus::Idle => {
+                    !uncommitted(path).await.is_empty()
+                }
+                _ => false,
+            };
+            rows.push(words::Row {
+                thread: number(thread),
+                agent: agent(&thread.harness),
+                title: thread.title.clone(),
+                state,
+                place: Some(caller.place(thread)),
+                uncommitted,
+                changed,
+                remarks: Vec::new(),
+                started_by: match thread.role {
+                    Some(ThreadRole::Thread {
+                        started_by: StartedBy::Coordinator,
+                        ..
+                    }) => words::StartedBy::Coordinator,
+                    Some(ThreadRole::Thread {
+                        started_by: StartedBy::Automation,
+                        ..
+                    }) => words::StartedBy::Automation,
+                    _ => words::StartedBy::Person,
+                },
+                report: wire(thread.id.as_str()).and_then(|id| reports.get(&id).cloned()),
+            });
+        }
+        let resolved = caller.threads.iter().filter(|t| t.is_resolved());
+        let mut resolved: Vec<_> = resolved
+            .filter(|t| t.status != ThreadStatus::Archived)
+            .map(|t| words::Resolved {
+                thread: number(t),
+                kept_in: None,
+            })
+            .collect();
+        resolved.sort_by_key(|one| one.thread.0);
+        Ok(words::list(&rows, &[], &resolved, nonce()))
+    }
+
+    fn read_for_agent(&self, caller: &Caller, id: aere_tools::ThreadId, last: usize) -> Done {
+        let thread = caller.thread(id)?;
+        let (state, asks_person, _) = self.state_of(thread).map_err(trouble)?;
+        let (mut items, queue) = self
+            .with_store(|s| Ok((s.items(&thread.id)?, s.queue(&thread.id)?)))
+            .map_err(trouble)?;
+        {
+            let live = self.live();
+            for item in &mut items {
+                if let Some(now) = live.get(&item.id) {
+                    item.clone_from(now);
+                }
+            }
+        }
+        let by = agent(&thread.harness);
+        let said = items.into_iter().filter(|item| item.parent_id.is_none());
+        let said = said.filter_map(|item| match item.body {
+            ItemBody::UserMessage { text, from, .. } => Some(Said::To {
+                from: sender(from.as_ref()),
+                text,
+            }),
+            ItemBody::AssistantMessage { text } if !text.trim().is_empty() => {
+                Some(Said::By { agent: by, text })
+            }
+            ItemBody::ToolCall { title, .. } => Some(Said::Did(title)),
+            ItemBody::Notice { text, .. } | ItemBody::Error { text } => Some(Said::Notice(text)),
+            _ => None,
+        });
+        let said: Vec<Said> = said.collect();
+        let about = words::Thread {
+            thread: id,
+            agent: by,
+            title: thread.title.clone(),
+            state,
+            place: Some(caller.place(thread)),
+            asks_person,
+            waiting: queue.len(),
+        };
+        Ok(words::read(&about, &said, last, nonce()))
+    }
+
+    fn reports_for_agent(&self, caller: &Caller, last: usize) -> Answer {
+        let now = now_ms();
+        let numbers: std::collections::HashMap<_, _> = caller
+            .threads
+            .iter()
+            .filter_map(|t| Some((wire(t.id.as_str())?, number(t))))
+            .collect();
+        let reports = self.read_reports(&caller.project.id, last);
+        let reports: Vec<words::Report> = reports
+            .into_iter()
+            .filter_map(|report| {
+                Some(words::Report {
+                    thread: *numbers.get(&report.thread)?,
+                    text: report.text,
+                    seconds_ago: u64::try_from((now - report.at) / 1000).unwrap_or_default(),
+                    seen: report.is_read,
+                })
+            })
+            .collect();
+        words::reports(&reports, last, nonce())
+    }
+
+    // MARK: Starting
+
+    async fn start_for_agent(self: &Arc<Self>, caller: Caller, start: Start) -> Done {
+        let harness = HarnessId(start.agent.name().to_owned());
+        if self.harness(&harness).is_none() || self.harness_bin(&harness).is_err() {
+            return Err(Problem::AgentNotSetUp(start.agent).into());
+        }
+        let project = &caller.project.id;
+        let persons = match start.forward {
+            Forward::None => None,
+            Forward::Latest => Some(
+                self.to_forward(project, None)
+                    .map_err(|why| unforwarded(why, None))?,
+            ),
+            Forward::IfThereIsOne => self.to_forward(project, None).ok(),
+        };
+        let task = plain(&start.task);
+        let has_task = !task.is_empty();
+        let forwarded = persons.is_some();
+        let message = match persons {
+            None if !has_task => return Err(Problem::NeedsTask.into()),
+            None => Outgoing {
+                text: task,
+                attachments: Vec::new(),
+                from: Some(MessageFrom::Coordinator),
+                most: Some(writer(&caller.me)),
+            },
+            Some(persons) => Outgoing {
+                from: Some(MessageFrom::Forwarded {
+                    note: has_task.then_some(task),
+                }),
+                most: Some(writer(&caller.me)),
+                ..persons
+            },
+        };
+
+        let title = start.title.unwrap_or_else(|| message.text.clone());
+        let title = one_line(&plain(&title), limits::THREAD_TITLE);
+        let mut thread = self
+            .new_thread(ThreadId::new(), &caller.project, harness, Some(title))
+            .map_err(trouble)?;
+        let root = PathBuf::from(&caller.project.root_path);
+        let has_commits = {
+            let root = root.clone();
+            blocking(move || Ok(loft_git::has_commits(&root))).await
+        };
+        let has_commits = has_commits.unwrap_or(false);
+        let set = match thread.workspace {
+            ThreadWorkspace::Local => Separation::Folder,
+            _ => Separation::OwnCopy,
+        };
+        let asked = start.workplace.map(|place| match place {
+            Workplace::OwnCopy => Separation::OwnCopy,
+            Workplace::ProjectFolder => Separation::Folder,
+        });
+        let is_apart = separation(set, asked, aere_inbox::StartedBy::Agent) == Separation::OwnCopy;
+        thread.workspace = if is_apart && has_commits {
+            ThreadWorkspace::NewWorktree { base: None }
+        } else {
+            ThreadWorkspace::Local
+        };
+        self.hold_to(&mut thread, &caller.me);
+
+        self.create_with_message(&mut thread, message)?;
+        if let Some(id) = wire(thread.id.as_str()).filter(|_| forwarded) {
+            self.was_forwarded(project, id);
+        }
+        if let Err(err) = self.begin_waiting(&thread.id).await {
+            tracing::warn!(thread = %thread.id, err = %err.message, "a thread wasn't started");
+            if let Err(err) = self.delete_thread(&thread.id).await {
+                tracing::warn!(thread = %thread.id, err = %err.message, "it wasn't deleted either");
+            }
+            return Err(Problem::NotStarted.into());
+        }
+
+        let caller = self.caller(&caller.me.id).map_err(trouble)?;
+        let thread = self.load_thread(&thread.id).map_err(trouble)?;
+        let place = caller.place(&thread);
+        let left_out = match &place {
+            Place::OwnCopy { .. } | Place::CopyBeingMade => uncommitted(&root).await,
+            _ => Vec::new(),
+        };
+        let started = words::Started {
+            thread: number(&thread),
+            agent: start.agent,
+            nothing_to_copy: is_apart && !has_commits,
+            uncommitted: (!left_out.is_empty()).then(|| words::Uncommitted {
+                folder: caller.project.root_path.clone(),
+                files: left_out,
+                other_folders: 0,
+            }),
+            place,
+            forwarded,
+            has_task,
+        };
+        Ok(words::started(&started, nonce()))
+    }
+
+    /// The new `thread` gets no more rights than `me`, whose agent starts it.
+    fn hold_to(&self, thread: &mut Thread, me: &Thread) {
+        let usual = thread.permission_mode;
+        // What `me` has is the most: not left to the agent, which could find
+        // itself a freer one with another model.
+        thread.mode_open = false;
+        if thread.harness != me.harness {
+            // Left unset, another agent would go by its own habits.
+            let mine = thread_level(me.permission_mode);
+            thread.permission_mode = Some(mine.min(thread_level(usual)));
+            return;
+        }
+        let mine = me.permission_mode.filter(|_| !me.mode_unsure);
+        let is_less = matches!((usual, mine), (Some(usual), Some(mine)) if usual < mine);
+        if !is_less {
+            thread.permission_mode = me.permission_mode;
+            thread.mode_id.clone_from(&me.mode_id);
+            thread.mode_unsure = me.mode_unsure;
+        }
+    }
+
+    /// Whether a project's coordinator has as many threads open as it may,
+    /// with those that are being opened. Those of the person and of
+    /// automations are theirs.
+    fn is_full(&self, project: &ProjectId, opening: &Opening) -> CoreResult<bool> {
+        let threads = self.with_store(|s| s.threads_of(project))?;
+        let of_coordinator = threads.iter().filter(|t| {
+            (is_open(t) || opening.contains(&t.id))
+                && matches!(
+                    t.role,
+                    Some(ThreadRole::Thread {
+                        started_by: StartedBy::Coordinator,
+                        ..
+                    })
+                )
+        });
+        Ok(of_coordinator.count() >= limits::THREADS)
+    }
+
+    /// Before an agent opens `thread` again: its place is kept until that is
+    /// done, or didn't work.
+    pub(crate) fn room_for(self: &Arc<Self>, thread: &Thread) -> CoreResult<Reserved> {
+        let mut opening = lock(&self.starting_threads);
+        let is_counted = matches!(
+            thread.role,
+            Some(ThreadRole::Thread {
+                started_by: StartedBy::Coordinator,
+                resolved: true,
+                ..
+            })
+        );
+        if is_counted && self.is_full(&thread.project_id, &opening)? {
+            return Err(ErrorBody::new(FULL, "enough threads are open"));
+        }
+        opening.insert(thread.id.clone());
+        Ok(Reserved {
+            core: self.clone(),
+            thread: thread.id.clone(),
+        })
+    }
+
+    /// The thread and its first message are written down in one stroke.
+    fn create_with_message(&self, thread: &mut Thread, message: Outgoing) -> Result<(), Refusal> {
+        // How many there are is counted before the next one comes.
+        let starting = lock(&self.starting_threads);
+        let project = self.project(&thread.project_id);
+        let project = project.map_err(|_| Problem::ProjectGone)?;
+        if self.is_full(&project.id, &starting).map_err(trouble)? {
+            return Err(Problem::ThreadsFull.into());
+        }
+        if !self.may_start(&project.id) {
+            return Err(Problem::StartedTooMany.into());
+        }
+        thread.role = self
+            .role_in(&project, StartedBy::Coordinator)
+            .map_err(trouble)?;
+        let created = Event::ThreadCreated {
+            thread: thread.clone(),
+        };
+        let queued = Event::QueueUpdated {
+            thread_id: thread.id.clone(),
+            queue: vec![QueuedMessage {
+                id: self.next_queued_id(),
+                text: message.text,
+                attachments: message.attachments,
+                queued_at_ms: now_ms(),
+                from: message.from,
+                most: message.most,
+                is_held: false,
+            }],
+        };
+        self.commit(vec![created, queued]).map_err(trouble)?;
+        Ok(())
+    }
+
+    // MARK: Writing to each other
+
+    /// Counts a message from `me` to `to`, if it may go.
+    fn may_send(
+        &self,
+        me: &Thread,
+        to: &ThreadId,
+        other: Option<&ProjectId>,
+        text: &str,
+    ) -> Result<(), Unsent> {
+        let id = |id: &str| wire(id).unwrap_or(aere_wire::Id::from(Uuid::nil()));
+        let from = aere_inbox::Sender {
+            chat: id(me.id.as_str()),
+            project: id(me.project_id.as_str()),
+            is_coordinator: me.is_coordinator(),
+        };
+        let other = other.map(|other| id(other.as_str()));
+        self.talk(|talk, now| talk.send(now, from, id(to.as_str()), other, text))
+    }
+
+    fn did_not_arrive(&self, me: &Thread, to: &ThreadId) {
+        if let (Some(me), Some(to)) = (wire(me.id.as_str()), wire(to.as_str())) {
+            self.talk(|talk, _| talk.did_not_arrive(me, to));
+        }
+    }
+
+    /// Whether it waits there for a turn to end.
+    async fn deliver(self: &Arc<Self>, to: &ThreadId, message: Outgoing) -> CoreResult<bool> {
+        // Its own refusals say "conflict" too, and mean something else here.
+        let ready = self.ensure_workspace(to, &message.text).await;
+        ready.map_err(|err| internal(err.message))?;
+        let room = Room::Queue(limits::QUEUED);
+        let sent = self.thread_call(to, |reply| ThreadCmd::Deliver {
+            message,
+            room,
+            step: None,
+            reply,
+        });
+        Ok(matches!(sent.await?, Response::Json { value } if value["waits"] == true))
+    }
+
+    async fn write_to_thread(
+        self: &Arc<Self>,
+        caller: &Caller,
+        id: aere_tools::ThreadId,
+        text: String,
+        forward: bool,
+    ) -> Done {
+        let to = caller.thread(id)?;
+        if to.id == caller.me.id {
+            return Err(Problem::ItsYou.into());
+        }
+        // The person may have given it more since.
+        self.check_agent_reaches(&caller.me.id, to, "the thread it writes to")
+            .map_err(trouble)?;
+        let most = Some(writer(&caller.me));
+        let text = plain(&text);
+        let project = &caller.project.id;
+        let message = if forward {
+            let persons = self.to_forward(project, Some(&to.id));
+            let persons = persons.map_err(|why| unforwarded(why, Some(to)))?;
+            Outgoing {
+                from: Some(MessageFrom::Forwarded {
+                    note: (!text.is_empty()).then(|| text.clone()),
+                }),
+                most,
+                ..persons
+            }
+        } else {
+            Outgoing {
+                text: text.clone(),
+                attachments: Vec::new(),
+                from: Some(if caller.me.is_coordinator() {
+                    MessageFrom::Coordinator
+                } else {
+                    MessageFrom::Thread {
+                        number: caller.me.number().unwrap_or_default(),
+                    }
+                }),
+                most,
+            }
+        };
+        let counted = if forward {
+            format!("{}\n{text}", message.text)
+        } else {
+            text.clone()
+        };
+        match self.may_send(&caller.me, &to.id, None, &counted) {
+            Ok(()) => {}
+            Err(Unsent::Repeat) => return Ok(words::already_sent(id)),
+            Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
+            Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
+            Err(Unsent::WaitsForPerson) => return Err(Problem::TooManyExchanges.into()),
+        }
+        let wire = wire(to.id.as_str()).filter(|_| forward);
+        if let Some(to) = wire {
+            self.was_forwarded(project, to);
+        }
+        match self.deliver(&to.id, message).await {
+            Ok(waits) => Ok(words::sent(id, waits, forward && !text.is_empty())),
+            Err(err) => {
+                self.did_not_arrive(&caller.me, &to.id);
+                if let Some(to) = wire {
+                    self.was_not_forwarded(project, to);
+                }
+                Err(match err.code {
+                    ErrorCode::Conflict => Problem::QueueFull(id),
+                    FULL => Problem::ThreadsFullToWake(id),
+                    _ => Problem::CantWake(id),
+                }
+                .into())
+            }
+        }
+    }
+
+    async fn write_to_project(self: &Arc<Self>, caller: &Caller, name: &str, text: String) -> Done {
+        let refused = |why| -> Refusal { Problem::Other(why).into() };
+        let all = self.with_store(|s| s.projects()).map_err(trouble)?;
+        let others: Vec<&Project> = all
+            .iter()
+            .filter(|p| p.id != caller.project.id && !self.is_chats(p))
+            .collect();
+        let called: Vec<&&Project> = others.iter().filter(|p| is_called(&p.name, name)).collect();
+        let other = match called[..] {
+            [one] => one,
+            [] if is_called(&caller.project.name, name) => return Err(refused(OtherProject::Own)),
+            [] => {
+                return Err(refused(OtherProject::NoneCalled {
+                    name: name.to_owned(),
+                    others: others.iter().map(|p| p.name.clone()).collect(),
+                }));
+            }
+            _ => {
+                return Err(refused(OtherProject::SeveralCalled {
+                    name: name.to_owned(),
+                    count: called.len(),
+                }));
+            }
+        };
+        let to = self
+            .coordinator_of(&other.id)
+            .and_then(|id| self.load_thread(&id).ok())
+            .filter(Thread::is_started)
+            .ok_or_else(|| refused(OtherProject::NoCoordinator(other.name.clone())))?;
+        self.check_agent_reaches(&caller.me.id, &to, "the coordinator it writes to")
+            .map_err(trouble)?;
+        let text = plain(&text);
+        match self.may_send(&caller.me, &to.id, Some(&other.id), &text) {
+            Ok(()) => {}
+            Err(Unsent::Repeat) => return Ok(words::already_sent_to_project(&other.name)),
+            Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
+            Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
+            Err(Unsent::WaitsForPerson) => {
+                return Err(refused(OtherProject::TooManyExchanges {
+                    own: caller.project.name.clone(),
+                    other: other.name.clone(),
+                }));
+            }
+        }
+        let message = Outgoing {
+            text,
+            attachments: Vec::new(),
+            from: Some(MessageFrom::OtherProject {
+                name: caller.project.name.clone(),
+            }),
+            most: Some(writer(&caller.me)),
+        };
+        match self.deliver(&to.id, message).await {
+            Ok(true) => Ok(words::sent_to_project(&other.name, words::Reached::Busy)),
+            Ok(false) => Ok(words::sent_to_project(&other.name, words::Reached::Now)),
+            Err(err) => {
+                self.did_not_arrive(&caller.me, &to.id);
+                Err(refused(if err.code == ErrorCode::Conflict {
+                    OtherProject::QueueFull(other.name.clone())
+                } else {
+                    OtherProject::CantWake(other.name.clone())
+                }))
+            }
+        }
+    }
+
+    async fn ask_coordinator(self: &Arc<Self>, caller: &Caller, question: String) -> Done {
+        let to = self
+            .coordinator_of(&caller.project.id)
+            .and_then(|id| self.load_thread(&id).ok())
+            .filter(Thread::is_started)
+            .ok_or(Problem::NoCoordinator)?;
+        let text = plain(&question);
+        match self.may_send(&caller.me, &to.id, None, &text) {
+            Ok(()) => {}
+            Err(Unsent::Repeat) => return Ok(words::already_asked_coordinator()),
+            Err(Unsent::TooFast) => return Err(Problem::SentTooMany.into()),
+            Err(Unsent::TooFastForIt) => return Err(Problem::GotTooMany.into()),
+            Err(Unsent::WaitsForPerson) => return Err(Problem::TooManyExchanges.into()),
+        }
+        let message = Outgoing {
+            text,
+            attachments: Vec::new(),
+            from: Some(MessageFrom::Thread {
+                number: caller.me.number().unwrap_or_default(),
+            }),
+            // A thread mostly has less than its coordinator, and asks it all
+            // the same: what it writes is marked as an agent's.
+            most: None,
+        };
+        match self.deliver(&to.id, message).await {
+            Ok(_) => Ok(words::asked_coordinator()),
+            Err(err) => {
+                self.did_not_arrive(&caller.me, &to.id);
+                Err(if err.code == ErrorCode::Conflict {
+                    Problem::CoordinatorQueueFull
+                } else {
+                    Problem::CantWakeCoordinator
+                }
+                .into())
+            }
+        }
+    }
+
+    // MARK: Ending
+
+    async fn resolve_for_agent(
+        self: &Arc<Self>,
+        caller: &Caller,
+        id: aere_tools::ThreadId,
+        stop: bool,
+    ) -> Done {
+        let thread = caller.thread(id)?;
+        if thread.is_resolved() {
+            return Ok(words::already_resolved(id));
+        }
+        // Only the person has a thread at work stopped, and only what they
+        // write themselves says so.
+        let stop = stop && self.works_for_person(&caller.me.id);
+        let ran = lock(&self.threads).contains_key(&thread.id);
+        let resolved = self.thread_call(&thread.id, |reply| ThreadCmd::Resolve {
+            resolved: true,
+            stop,
+            by_agent: true,
+            step: None,
+            reply,
+        });
+        match resolved.await {
+            Ok(_) => Ok(words::resolved(id, ran)),
+            Err(err) if err.code == ErrorCode::Conflict => Err(Problem::AtWork {
+                thread: id,
+                waits_for_person: self.state_of(thread).is_ok_and(|(_, asks, _)| asks),
+            }
+            .into()),
+            Err(_) => Err(Problem::CantResolve(id).into()),
+        }
+    }
+
+    async fn reopen_for_agent(self: &Arc<Self>, caller: &Caller, id: aere_tools::ThreadId) -> Done {
+        let thread = caller.thread(id)?;
+        if !thread.is_resolved() {
+            return Ok(words::not_resolved(id));
+        }
+        let reopened = self.thread_call(&thread.id, |reply| ThreadCmd::Resolve {
+            resolved: false,
+            stop: false,
+            by_agent: true,
+            step: None,
+            reply,
+        });
+        reopened.await.map_err(|err| match err.code {
+            FULL => Problem::ThreadsFullToReopen.into(),
+            _ => trouble(err),
+        })?;
+        Ok(words::reopened(id))
+    }
+
+    async fn report(self: &Arc<Self>, caller: &Caller, text: &str, done: bool) -> Done {
+        let left = match &caller.me.workspace {
+            ThreadWorkspace::Worktree { path, .. } if done => uncommitted(path).await,
+            _ => Vec::new(),
+        };
+        // Said once: it may have its reasons.
+        let is_held = !left.is_empty() && self.first_told_uncommitted(&caller.me.id);
+        let is_done = done && !is_held;
+        match self.take_report(&caller.me.id, &plain(text), is_done) {
+            Reported::Taken | Reported::Repeat if is_held => {
+                Ok(words::reported_not_done(&left, nonce()))
+            }
+            Reported::Taken => Ok(words::reported(done)),
+            Reported::Repeat => Ok(words::already_reported(done)),
+            Reported::TooMany => Err(Problem::ReportedTooMany.into()),
+            Reported::Empty | Reported::NoThread => Err(Problem::NoSuchThread.into()),
+        }
+    }
+
+    async fn ask_the_person(self: &Arc<Self>, caller: &Caller, asked: PersonQuestion) -> Done {
+        let option = |label: String| QuestionOption {
+            label,
+            description: String::new(),
+        };
+        let question = Question {
+            id: "answer".to_owned(),
+            header: asked.header.unwrap_or_default(),
+            question: asked.question,
+            options: asked.options.into_iter().map(option).collect(),
+            multi_select: asked.multi_select,
+            allow_other: true,
+            secret: false,
+        };
+        let asked = self.thread_call(&caller.me.id, |reply| ThreadCmd::AskPerson {
+            question,
+            reply,
+        });
+        match asked.await {
+            Ok(_) => Ok(words::asked_person()),
+            Err(err) if err.code == ErrorCode::Conflict => Err(Problem::QuestionsFull.into()),
+            Err(err) => Err(trouble(err)),
+        }
+    }
+}
+
+/// The names of files that nobody committed; none if git can't say.
+async fn uncommitted(folder: impl AsRef<Path>) -> Vec<String> {
+    let folder = folder.as_ref().to_owned();
+    let files = blocking(move || loft_git::worktree::uncommitted(&folder)).await;
+    files.unwrap_or_default()
+}
+
+/// Whether a project with `name` is meant by `said`: a name as an answer gave
+/// it, which has no double quotation marks and may be cut.
+fn is_called(name: &str, said: &str) -> bool {
+    let same = |text: &str| {
+        let is_mark = |c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '«' | '»' | '\u{2018}'..='\u{201f}' | '\u{2033}' | '\u{ff02}'
+            )
+        };
+        let text = one_line(text, usize::MAX).replace(is_mark, "'");
+        text.trim().to_lowercase()
+    };
+    let (name, said) = (same(name), same(said));
+    match said.strip_suffix('…') {
+        Some(start) if start.chars().count() >= 40 => name.starts_with(start.trim_end()),
+        _ => name == said,
+    }
+}

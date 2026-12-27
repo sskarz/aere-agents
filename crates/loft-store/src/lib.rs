@@ -144,7 +144,56 @@ const MIGRATIONS: &[&str] = &[
     -- There until the file has been written anew (`Store::rewrite`).
     CREATE TABLE to_rewrite (only INTEGER);
     "#,
+    // 8: each project's work: how many threads it ever had (their numbers
+    // are not used again), and its coordinator's inbox (`aere-inbox`): its
+    // bytes, and the number of the last step that was done. Not events: the
+    // bytes are private, and only their newest state is of use.
+    r#"
+    CREATE TABLE IF NOT EXISTS project_work (
+        project_id TEXT PRIMARY KEY,
+        threads    INTEGER NOT NULL DEFAULT 0,
+        inbox      BLOB,
+        done       INTEGER NOT NULL DEFAULT 0,
+        -- Bytes that couldn't be read as an inbox, for whoever looks into it.
+        unreadable BLOB
+    );
+    -- The setup that a thread's new worktree still needs.
+    CREATE TABLE IF NOT EXISTS setups (
+        thread_id TEXT PRIMARY KEY,
+        command   TEXT NOT NULL
+    );
+    -- For what the person wrote, which few of the items are.
+    CREATE INDEX IF NOT EXISTS items_user_messages
+        ON items(thread_id) WHERE json_extract(data, '$.body.kind') = 'user_message';
+    -- As in 5, and those whose agent has to start again.
+    DROP INDEX IF EXISTS threads_active_recovery;
+    CREATE INDEX threads_active_recovery
+        ON threads(id) WHERE json_extract(data, '$.status') IN ('running', 'waiting_approval')
+            OR json_array_length(data, '$.waiting_on') > 0
+            OR json_extract(data, '$.starts_again')
+            OR json_extract(data, '$.handover') IS NOT NULL;
+    "#,
 ];
+
+const PERSONS_WORDS: &str = "SELECT json_extract(items.data, '$.body.text')
+     FROM threads JOIN items INDEXED BY items_user_messages ON items.thread_id = threads.id
+     WHERE threads.project_id = ?1
+       AND json_extract(items.data, '$.body.kind') = 'user_message'
+       AND json_extract(items.data, '$.body.from') IS NULL
+       AND json_extract(items.data, '$.parent_id') IS NULL
+       AND coalesce(json_array_length(items.data, '$.body.attachments'), 0) = 0
+       AND length(json_extract(items.data, '$.body.text')) <= ?2";
+
+/// What a commit writes down of a project's inbox, in the same transaction
+/// as the events.
+#[derive(Debug)]
+pub struct InboxWrite {
+    pub project: ProjectId,
+    /// The inbox as it is after these events, if they changed it.
+    pub saved: Option<Vec<u8>>,
+    /// The number of the step these events do.
+    pub done: Option<u64>,
+}
 
 /// How long the copy made before an upgrade is kept.
 const KEEP_COPY: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -157,6 +206,79 @@ pub struct Store {
     conn: Connection,
     /// The copy made before the last upgrade, while there may be one.
     copy: Option<PathBuf>,
+    /// The daemon as a test kills it.
+    #[cfg(feature = "test-support")]
+    pub life: Life,
+}
+
+/// A daemon that a test ends at a chosen point: after so many writes none is
+/// taken any more, as if it had been killed right after the last one.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Default)]
+pub struct Life(std::sync::Arc<std::sync::Mutex<LifeState>>);
+
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+struct LifeState {
+    writes: usize,
+    ends_after: Option<usize>,
+    /// The one write that is refused.
+    fails: Option<usize>,
+    refused: usize,
+}
+
+#[cfg(feature = "test-support")]
+impl Life {
+    pub fn ends_after(&self, writes: usize) {
+        self.lock().ends_after = Some(writes);
+    }
+
+    pub fn is_over(&self) -> bool {
+        let state = self.lock();
+        state.ends_after.is_some_and(|last| state.writes >= last)
+    }
+
+    /// The next write but `skip` is refused, as on a disk that is full just
+    /// then. Those after it are taken.
+    pub fn fails_once(&self, skip: usize) {
+        let mut state = self.lock();
+        state.fails = Some(state.writes + skip);
+    }
+
+    /// Whether that has happened.
+    pub fn has_failed(&self) -> bool {
+        self.lock().fails.is_none()
+    }
+
+    /// How many writes were refused.
+    pub fn refused(&self) -> usize {
+        self.lock().refused
+    }
+
+    pub fn writes(&self) -> usize {
+        self.lock().writes
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LifeState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn check(&self) -> Result<()> {
+        let is_over = self.is_over();
+        let mut state = self.lock();
+        let writes = state.writes;
+        let fails = !is_over && state.fails.take_if(|at| *at == writes).is_some();
+        state.refused += usize::from(is_over || fails);
+        anyhow::ensure!(!is_over, "the daemon was killed");
+        anyhow::ensure!(!fails, "the disk is full");
+        Ok(())
+    }
+
+    fn wrote(&self) {
+        self.lock().writes += 1;
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -190,7 +312,12 @@ impl Store {
              PRAGMA mmap_size=268435456;
              PRAGMA secure_delete=ON;",
         )?;
-        let mut store = Self { conn, copy };
+        let mut store = Self {
+            conn,
+            copy,
+            #[cfg(feature = "test-support")]
+            life: Life::default(),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -289,7 +416,30 @@ impl Store {
     /// Number events and apply them to projections atomically. One about a
     /// thread that is deleted (what its agent still said) is left out.
     pub fn commit(&mut self, events: Vec<Event>) -> Result<Vec<EventEnvelope>> {
+        self.commit_with(events, &[])
+    }
+
+    /// [`Store::commit`], and what it means for projects' inboxes.
+    pub fn commit_with(
+        &mut self,
+        events: Vec<Event>,
+        inboxes: &[InboxWrite],
+    ) -> Result<Vec<EventEnvelope>> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
         let tx = self.conn.transaction()?;
+        for write in inboxes {
+            tx.execute(
+                "INSERT INTO project_work(project_id, inbox, done) VALUES (?1, ?2, COALESCE(?3, 0))
+                 ON CONFLICT(project_id) DO UPDATE SET
+                     inbox = COALESCE(?2, inbox), done = MAX(done, COALESCE(?3, 0))",
+                params![
+                    write.project.as_str(),
+                    write.saved,
+                    write.done.map(|n| n as i64)
+                ],
+            )?;
+        }
         let mut out = Vec::with_capacity(events.len());
         let mut deleted = false;
         for event in events {
@@ -318,6 +468,8 @@ impl Store {
             });
         }
         tx.commit()?;
+        #[cfg(feature = "test-support")]
+        self.life.wrote();
         if deleted {
             self.drop_copy();
             self.empty_log();
@@ -325,11 +477,53 @@ impl Store {
         Ok(out)
     }
 
+    /// A project's inbox as it was last written, and the number of the last
+    /// step that was done.
+    pub fn inbox(&self, project: &ProjectId) -> Result<(Option<Vec<u8>>, u64)> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT inbox, done FROM project_work WHERE project_id = ?1",
+                [project.as_str()],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    /// The bytes can't be read: the project goes on without them, and they
+    /// are kept.
+    pub fn put_inbox_aside(&self, project: &ProjectId) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        self.conn.execute(
+            "UPDATE project_work SET unreadable = inbox, inbox = NULL WHERE project_id = ?1",
+            [project.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// The number of a new thread of `project`: one that no other thread of
+    /// it had, deleted ones included.
+    pub fn new_thread_number(&self, project: &ProjectId) -> Result<u32> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        Ok(self.conn.query_row(
+            "INSERT INTO project_work(project_id, threads) VALUES (?1, 1)
+             ON CONFLICT(project_id) DO UPDATE SET threads = threads + 1
+             RETURNING threads",
+            [project.as_str()],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Projection-only update for a streaming item (it gets no number).
     pub fn snapshot_item(&mut self, item: &Item) -> Result<()> {
         if !thread_exists(&self.conn, &item.thread_id)? {
             return Ok(());
         }
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
         upsert_item(&self.conn, item)
     }
 
@@ -356,6 +550,33 @@ impl Store {
         self.conn
             .execute("DELETE FROM processes WHERE pid = ?1", params![pid])?;
         Ok(())
+    }
+
+    /// What sets up a thread's new worktree, until it ran or the person
+    /// said no.
+    pub fn set_setup(&self, thread: &ThreadId, command: Option<&str>) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        match command {
+            Some(command) => self.conn.execute(
+                "INSERT INTO setups(thread_id, command) VALUES (?1, ?2)
+                 ON CONFLICT(thread_id) DO UPDATE SET command = excluded.command",
+                params![thread.as_str(), command],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM setups WHERE thread_id = ?1",
+                params![thread.as_str()],
+            )?,
+        };
+        Ok(())
+    }
+
+    pub fn setup(&self, thread: &ThreadId) -> Result<Option<String>> {
+        let command = "SELECT command FROM setups WHERE thread_id = ?1";
+        Ok(self
+            .conn
+            .query_row(command, params![thread.as_str()], |r| r.get(0))
+            .optional()?)
     }
 
     /// Keep what a view asked to remember (its latest value only).
@@ -455,6 +676,14 @@ impl Store {
         self.query_data("SELECT data FROM threads ORDER BY updated_at_ms DESC", [])
     }
 
+    /// The threads of one project, as [`Store::threads`] orders them.
+    pub fn threads_of(&self, project: &ProjectId) -> Result<Vec<Thread>> {
+        self.query_data(
+            "SELECT data FROM threads WHERE project_id = ?1 ORDER BY updated_at_ms DESC",
+            [project.as_str()],
+        )
+    }
+
     pub fn thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
         self.query_one("SELECT data FROM threads WHERE id = ?1", [id.as_str()])
     }
@@ -471,6 +700,16 @@ impl Store {
             "SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal",
             [thread.as_str()],
         )
+    }
+
+    /// The person's own messages in all chats of a project that aren't
+    /// longer than `most`, each whole. One that something came with isn't
+    /// among them: its words may mean that.
+    pub fn persons_words(&self, project: &ProjectId, most: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(PERSONS_WORDS)?;
+        let most = i64::try_from(most).unwrap_or(i64::MAX);
+        let rows = stmt.query_map((project.as_str(), most), |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn items_count(&self, thread: &ThreadId) -> Result<usize> {
@@ -765,6 +1004,10 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM projects WHERE id = ?1",
                 params![project_id.as_str()],
             )?;
+            conn.execute(
+                "DELETE FROM project_work WHERE project_id = ?1",
+                params![project_id.as_str()],
+            )?;
         }
         Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
             conn.execute(
@@ -794,6 +1037,7 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM requests WHERE thread_id = ?1",
                 "DELETE FROM view_state WHERE thread_id = ?1",
                 "DELETE FROM queues WHERE thread_id = ?1",
+                "DELETE FROM setups WHERE thread_id = ?1",
                 "DELETE FROM threads WHERE id = ?1",
             ] {
                 conn.execute(sql, params![id])?;
@@ -841,6 +1085,8 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 params![automation_id.as_str()],
             )?;
         }
+        // They are files (`aere-notes`): windows are told, nothing else.
+        Event::NotesChanged { .. } => {}
     }
     Ok(())
 }
@@ -873,6 +1119,74 @@ mod tests {
             defaults: Default::default(),
             icon: None,
         }
+    }
+
+    #[test]
+    fn the_persons_words_are_theirs_alone_and_whole() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (p, mut other) = (project(), project());
+        other.root_path = "/tmp/other".into();
+        let (one, two, elsewhere) = (thread(&p), thread(&p), thread(&other));
+        let mut events: Vec<Event> = [&p, &other]
+            .map(|project| Event::ProjectAdded {
+                project: project.clone(),
+            })
+            .into();
+        for thread in [&one, &two, &elsewhere] {
+            events.push(Event::ThreadCreated {
+                thread: thread.clone(),
+            });
+        }
+        let mut say = |thread: &Thread, text: &str, change: &dyn Fn(&mut serde_json::Value)| {
+            let ordinal = events.len();
+            let mut item = serde_json::json!({
+                "id": ItemId::new(), "thread_id": thread.id, "turn_id": null, "ordinal": ordinal,
+                "status": "completed", "updated_at_ms": 1,
+                "body": { "kind": "user_message", "text": text },
+            });
+            change(&mut item);
+            let item = serde_json::from_value(item).unwrap();
+            events.push(Event::ItemUpserted { item });
+        };
+        say(&one, "one", &|_| {});
+        say(&two, "two", &|_| {});
+        say(&elsewhere, "another project's", &|_| {});
+        say(&one, "a longer one", &|_| {});
+        say(&one, "agent's", &|item| {
+            item["body"]["from"] = serde_json::to_value(MessageFrom::Coordinator).unwrap();
+        });
+        say(&one, "passed on", &|item| {
+            let from = MessageFrom::Forwarded { note: None };
+            item["body"]["from"] = serde_json::to_value(from).unwrap();
+        });
+        say(&one, "inside", &|item| {
+            item["parent_id"] = serde_json::json!(ItemId::new());
+        });
+        say(&one, "a file", &|item| {
+            let file =
+                serde_json::json!({ "id": "x", "name": "x", "mime": "image/png", "path": "/x" });
+            item["body"]["attachments"] = serde_json::json!([file]);
+        });
+        say(&one, "answer", &|item| {
+            item["body"]["kind"] = "assistant_message".into();
+        });
+        store.commit(events).unwrap();
+        assert_eq!(store.persons_words(&p.id, 9).unwrap(), ["one", "two"]);
+        assert_eq!(store.persons_words(&p.id, 12).unwrap().len(), 3);
+        assert_eq!(store.persons_words(&p.id, 11).unwrap().len(), 2);
+        // Without a look at everything else that was ever said there.
+        let plan = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {PERSONS_WORDS}"));
+        let mut plan = plan.unwrap();
+        let steps = plan.query_map((p.id.as_str(), 9), |row| row.get::<_, String>(3));
+        let steps: Vec<_> = steps.unwrap().map(Result::unwrap).collect();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("items_user_messages")),
+            "{steps:?}"
+        );
     }
 
     #[test]
@@ -953,7 +1267,47 @@ mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         }
+    }
+
+    #[test]
+    fn a_projects_inbox_is_written_with_the_events_or_not_at_all() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let write = |saved: Option<&[u8]>, done| InboxWrite {
+            project: p.id.clone(),
+            saved: saved.map(<[u8]>::to_vec),
+            done,
+        };
+        assert_eq!(store.inbox(&p.id).unwrap(), (None, 0));
+        assert_eq!(store.new_thread_number(&p.id).unwrap(), 1);
+        let added = vec![Event::ProjectAdded { project: p.clone() }];
+        store
+            .commit_with(added.clone(), &[write(Some(b"one"), None)])
+            .unwrap();
+        store.commit_with(vec![], &[write(None, Some(4))]).unwrap();
+        assert_eq!(store.inbox(&p.id).unwrap(), (Some(b"one".to_vec()), 4));
+        // What was done stays done.
+        store.commit_with(vec![], &[write(None, Some(3))]).unwrap();
+        assert_eq!(store.inbox(&p.id).unwrap(), (Some(b"one".to_vec()), 4));
+        // The project is there already: nothing of this is written.
+        store
+            .commit_with(added, &[write(Some(b"two"), Some(5))])
+            .unwrap_err();
+        assert_eq!(store.inbox(&p.id).unwrap(), (Some(b"one".to_vec()), 4));
+        assert_eq!(store.new_thread_number(&p.id).unwrap(), 2);
+        // Put aside, it is kept, and so is what was done.
+        store.put_inbox_aside(&p.id).unwrap();
+        assert_eq!(store.inbox(&p.id).unwrap(), (None, 4));
+        let aside = "SELECT unreadable FROM project_work";
+        let aside: Vec<u8> = store.conn.query_row(aside, [], |r| r.get(0)).unwrap();
+        assert_eq!(aside, b"one");
+        let gone = Event::ProjectRemoved {
+            project_id: p.id.clone(),
+        };
+        store.commit(vec![gone]).unwrap();
+        assert_eq!(store.inbox(&p.id).unwrap(), (None, 0));
     }
 
     #[test]
@@ -999,6 +1353,8 @@ mod tests {
             checkpoint_before: None,
             checkpoint_after: None,
             native_turn: None,
+            acted: false,
+            most: None,
             changes: None,
             context: None,
             model: None,
@@ -1128,6 +1484,9 @@ mod tests {
                         text: "late".into(),
                         attachments: vec![],
                         queued_at_ms: 1,
+                        from: None,
+                        most: None,
+                        is_held: false,
                     }],
                 },
             ])
@@ -1389,6 +1748,9 @@ mod tests {
             text: text.into(),
             attachments: vec![],
             queued_at_ms: 1,
+            from: None,
+            most: None,
+            is_held: false,
         };
         let update = |queue: Vec<loft_protocol::QueuedMessage>| Event::QueueUpdated {
             thread_id: t.id.clone(),

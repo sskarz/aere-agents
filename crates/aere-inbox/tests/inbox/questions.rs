@@ -563,18 +563,6 @@ fn two_chats_are_told_apart() {
 }
 
 #[test]
-fn a_crash_closes_every_question() {
-    let mut desk = Desk::with_threads(1);
-    desk.ask_person(thread(1), "q");
-    let failed = Some("It crashed".into());
-    desk.hear(Event::ProgramEnded {
-        thread: id(1),
-        failed,
-    });
-    assert!(!desk.press(thread(1), "q", Press::Skip));
-}
-
-#[test]
 fn a_question_too_many_is_skipped_at_once() {
     for chat in [HERE, thread(1)] {
         let mut desk = Desk::with_threads(1);

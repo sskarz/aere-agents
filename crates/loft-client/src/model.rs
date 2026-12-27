@@ -177,7 +177,8 @@ impl ThreadModel {
             | Event::ProjectRemoved { .. }
             | Event::ThreadDeleted { .. }
             | Event::AutomationUpdated { .. }
-            | Event::AutomationDeleted { .. } => return false,
+            | Event::AutomationDeleted { .. }
+            | Event::NotesChanged { .. } => return false,
         }
         true
     }
@@ -361,6 +362,7 @@ mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         };
         let item = Item {
             id: ItemId::new(),

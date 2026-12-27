@@ -30,6 +30,8 @@ struct Two {
     is_near: bool,
     /// Who else says that it is that machine, and is tried before it.
     liars: Vec<Lie>,
+    /// Where one proved to be that machine.
+    proved: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -44,6 +46,11 @@ fn others(identity: &Arc<Identity>, name: &str) -> Others {
     // Not the numbers of the room.
     let next = Arc::new(AtomicU64::new(1_000));
     Others::new(identity.clone(), name, "linux", next, Vec::new())
+}
+
+/// Where the `n`th is tried.
+fn address(n: usize) -> SocketAddr {
+    SocketAddr::from(([198, 51, 100, n as u8], 47_370))
 }
 
 fn route(address: &str) -> Route {
@@ -73,6 +80,7 @@ impl Two {
             made: 0,
             is_near: true,
             liars: Vec::new(),
+            proved: Vec::new(),
         };
         for at in 0..2 {
             two.move_to(at, &route(&format!("192.0.2.{at}")));
@@ -150,7 +158,6 @@ impl Two {
         match act {
             Do::Dial { conn, there: goal } => {
                 let now = self.all[at].room.now;
-                let address = |n: usize| SocketAddr::from(([198, 51, 100, n as u8], 47_370));
                 let tried = goal.passed_over.len();
                 let before: Vec<_> = (0..tried).map(address).collect();
                 assert_eq!(goal.passed_over, before);
@@ -197,6 +204,10 @@ impl Two {
                 room.host.refuse(guest, why, room.now);
             }
             Do::Welcome { peer, .. } => assert_eq!(peer, self.id(there)),
+            Do::IsAt { sign, there: at } => {
+                assert_eq!(sign, sign_of(&self.id(there)));
+                self.proved.push(at);
+            }
             Do::Save | Do::Changed => {}
         }
     }
@@ -403,6 +414,7 @@ async fn whoever_says_it_is_that_machine_doesnt_keep_it_away() {
         Refuses(Refusal::NotLooking),
         Refuses(Refusal::SharingOff),
         Refuses(Refusal::HostIsOlder),
+        Refuses(Refusal::TryLater),
         SaysNothing,
         HangsUp,
     ] {
@@ -414,6 +426,7 @@ async fn whoever_says_it_is_that_machine_doesnt_keep_it_away() {
         let connecting = two.connecting(0).expect("it goes on");
         assert_eq!(connecting.problem, None, "{lie:?}");
         assert!(connecting.code.is_some() && two.is_asked(1), "{lie:?}");
+        assert_eq!(two.proved, [address(2)], "{lie:?}");
         // From now on each proves which one it is.
         two.liars.clear();
         two.answer_there(1, true).await;
@@ -421,12 +434,17 @@ async fn whoever_says_it_is_that_machine_doesnt_keep_it_away() {
         two.wait(1).await;
         two.are_connected();
     }
+    // Nor do many of them.
+    let mut two = Two::new().await;
+    two.liars = vec![Refuses(Refusal::TryLater); 16];
+    two.press_connect(0);
+    two.settle().await;
+    assert!(two.connecting(0).is_some_and(|one| one.code.is_some()));
     // It isn't there: then the person hears what was wrong.
     let texts = [
         (HasAnotherKey, "Another machine answers"),
         (Refuses(Refusal::WrongProof), "It couldn\u{2019}t prove"),
         (Refuses(Refusal::NotLooking), "It doesn\u{2019}t know"),
-        // Not asked elsewhere: it may be busy with this very question.
         (Refuses(Refusal::TryLater), "It is busy"),
         (SaysNothing, "It isn\u{2019}t reachable."),
         (HangsUp, "It isn\u{2019}t reachable."),
@@ -442,6 +460,21 @@ async fn whoever_says_it_is_that_machine_doesnt_keep_it_away() {
         assert!(problem.starts_with(text), "{lie:?}: {problem}");
         two.is_as_before();
     }
+}
+
+/// The other person's question is up here already: there is nothing more to say than that.
+#[tokio::test]
+async fn one_that_is_busy_with_this_machine_is_no_problem() {
+    let mut two = Two::new().await;
+    two.press_connect(1);
+    two.settle().await;
+    assert!(two.is_asked(0));
+    two.liars = vec![Lie::Refuses(Refusal::TryLater)];
+    two.is_near = false;
+    two.press_connect(0);
+    two.settle().await;
+    assert_eq!(two.connecting(0), None);
+    assert!(two.is_asked(0));
 }
 
 #[tokio::test]
@@ -485,7 +518,7 @@ async fn what_the_person_hears_is_about_the_right_machine() {
 
     // Nor among very many.
     let mut two = Two::new().await;
-    two.liars = vec![Lie::HasAnotherKey; 20];
+    two.liars = vec![Lie::HasAnotherKey; 40];
     two.press_connect(0);
     two.settle().await;
     let problem = two.problem(0).expect("it is over");

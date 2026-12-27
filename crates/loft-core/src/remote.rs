@@ -16,8 +16,8 @@
 
 use crate::{Core, CoreResult, expand_tilde, internal};
 use loft_protocol::{
-    DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus, Request,
-    Response, ThreadId, ToolKind, Topic,
+    CardPress, DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus,
+    Request, Response, ThreadId, ToolKind, Topic,
 };
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -592,6 +592,8 @@ impl Core {
             Request::Ping
             | Request::CreateChat { .. }
             | Request::CreateThread { .. }
+            | Request::OpenCoordinator { .. }
+            | Request::SetThreadResolved { .. }
             | Request::Dequeue { .. }
             | Request::MoveQueued { .. }
             | Request::SendQueued { .. }
@@ -645,6 +647,11 @@ impl Core {
             | Request::RenameProject { .. }
             | Request::SetProjectDefaults { .. }
             | Request::RemoveProject { .. }
+            | Request::ListNotes { .. }
+            | Request::ReadNote { .. }
+            | Request::SaveNote { .. }
+            | Request::DeleteNote { .. }
+            | Request::RestoreNote { .. }
             | Request::GitHubLogin
             // Reads scoped to a project or thread folder by `FsRoot`.
             | Request::ListDir { .. }
@@ -695,7 +702,15 @@ impl Core {
             } if self.asks_for_a_browser(thread_id, request_id)? => {
                 Err(forbidden("Setting up a browser"))
             }
-            Request::RespondRequest { .. } => Ok(()),
+            Request::PressCard {
+                thread_id,
+                request_id,
+                press: CardPress::AllowOnce,
+                ..
+            } if self.asks_for_a_browser(thread_id, request_id)? => {
+                Err(forbidden("Setting up a browser"))
+            }
+            Request::RespondRequest { .. } | Request::PressCard { .. } => Ok(()),
             // Which program runs here, and downloading one.
             Request::BrowserApp { .. } => Err(forbidden("Setting up a browser")),
 
@@ -758,6 +773,11 @@ impl Core {
                 } else {
                     Err(terminals_off())
                 }
+            }
+
+            // An agent's, with its key.
+            Request::AgentTools | Request::AgentToolCall { .. } => {
+                Err(forbidden("An agent's own tools"))
             }
 
             // A view is a page that can reach nothing: it comes with the
@@ -1949,6 +1969,7 @@ mod tests {
                         mime: "video/quicktime".into(),
                         path: attached_clip.to_string_lossy().into_owned(),
                     }],
+                    from: None,
                 },
             ),
             make_item(

@@ -74,6 +74,8 @@ pub enum Agent {
     Antigravity,
     Copilot,
     OpenCode,
+    /// One that the person added themselves. No call names it.
+    Other,
 }
 
 impl Agent {
@@ -93,6 +95,7 @@ impl Agent {
             Self::Antigravity => "antigravity",
             Self::Copilot => "copilot",
             Self::OpenCode => "opencode",
+            Self::Other => "other",
         }
     }
 
@@ -104,6 +107,7 @@ impl Agent {
             Self::Antigravity => "Antigravity",
             Self::Copilot => "GitHub Copilot",
             Self::OpenCode => "OpenCode",
+            Self::Other => "Another agent",
         }
     }
 

@@ -340,6 +340,9 @@ async fn a_new_chat_asked_for_again_finds_its_message_in_line() {
             text: "Hi".into(),
             attachments: Vec::new(),
             queued_at_ms: 1,
+            from: None,
+            most: None,
+            is_held: false,
         };
         state.queues.push((id, vec![waits]));
     }
@@ -587,6 +590,34 @@ async fn only_so_much_waits_for_the_engine() {
     assert_eq!(room.events(conn).len(), 101 + 8);
 }
 
+/// A Stop waits for nothing, and so is counted as well.
+#[tokio::test]
+async fn only_so_many_stops_are_done_at_once() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.engine.told();
+    room.is_slow = true;
+    for n in 0..102 {
+        let stop = asked(json!({ "stop": { "id": format!("s{n}"), "chat": CHAT } }));
+        room.host
+            .heard(conn, &aere_wire::line(&stop), None, room.now);
+    }
+    room.settle().await;
+    let busy = room.events(conn);
+    let [
+        Event::Done {
+            id,
+            problem: Some(_),
+        },
+    ] = &busy[..]
+    else {
+        panic!("{busy:?}");
+    };
+    assert_eq!(id, "s101");
+    room.go_on().await;
+    assert_eq!(room.engine.told().len(), 101);
+}
+
 #[tokio::test]
 async fn what_was_asked_for_is_done_though_the_device_left() {
     let mut room = Room::new();
@@ -631,6 +662,14 @@ async fn a_message_takes_those_along_that_waited_before_it() {
         text: text.into(),
         attachments: Vec::new(),
         queued_at_ms: 1,
+        from: None,
+        most: None,
+        is_held: false,
+    };
+    let agents = |id: u64, text: &str| loft_protocol::QueuedMessage {
+        from: Some(loft_protocol::MessageFrom::Coordinator),
+        is_held: true,
+        ..waits(id, text)
     };
     for (status, goes) in [(TurnStatus::Failed, true), (TurnStatus::Running, false)] {
         let mut room = Room::new();
@@ -638,7 +677,8 @@ async fn a_message_takes_those_along_that_waited_before_it() {
             let mut state = room.engine.state();
             state.is_queueing = true;
             state.turns = vec![super::fake::turn(1, status)];
-            let queue = vec![waits(7, "before"), waits(8, "Go on")];
+            // What an agent wrote stays, or it would have the person's word.
+            let queue = vec![agents(6, "Do it"), waits(7, "before"), waits(8, "Go on")];
             state.queues.push((ThreadId(CHAT.into()), queue));
         }
         let conn = room.phone().await;

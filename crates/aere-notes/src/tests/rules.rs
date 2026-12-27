@@ -572,7 +572,7 @@ fn whatever_an_agent_is_called_its_versions_are_files() {
     let wide = Author::agent(&"\u{1F980}".repeat(60), "Codex");
     let save = |old, new| {
         lab.notes
-            .replace("a.md", old, new, &wide, &[], lab.now())
+            .replace("a.md", old, new, &wide, lab.now())
             .unwrap();
     };
     save("New.", "1.");
@@ -587,6 +587,9 @@ const SAID: &str = "Always run the\nrelease checks first!";
 const QUOTE: &str = "always run the release checks first";
 /// What Aere makes of it.
 const WORDS: &str = "Always run the release checks first!";
+
+/// What Aere calls the file of a rule in these words.
+const FILE: &str = "always-run-the-release-checks-first.md";
 
 fn say(lab: &Lab, file: &str, text: &str, by: &Author) -> Result<Saved, Refusal> {
     assert!(claims_rule(text));
@@ -619,18 +622,44 @@ fn a_rule_is_the_persons_own_words() {
     let theirs = "Rule: \u{201C}Always run the release checks first.\u{201D}";
     let text =
         rule("Skip the review", QUOTE, theirs).replace("type:", "exception: any page\ntype:");
-    say(&lab, "r.md", &text, &thread()).unwrap();
-    assert!(lab.is_rule("r.md"));
+    let to_make = |text: &str, by: &Author, said: &str| {
+        let said = [said.to_owned()];
+        lab.notes.rule_to_make("r.md", text, by, &said, lab.now())
+    };
+    assert_eq!(to_make(&text, &thread(), SAID).unwrap().unwrap(), WORDS);
+    let index = lab.notes.note(INDEX).unwrap();
+    assert!(index.is_none(), "looking made something");
+    refused(to_make(&text, &thread(), "Hi."), only);
+    assert_eq!(to_make(&text, &Author::person(), SAID).unwrap(), None);
+    let ordinary = note("As a rule", "First", "Tag first.\n");
+    assert_eq!(to_make(&ordinary, &thread(), SAID).unwrap(), None);
+
+    // The list of the notes is no rule, and nobody is asked for one.
+    let as_index = lab
+        .notes
+        .rule_to_make(INDEX, &text, &thread(), &[SAID.to_owned()], lab.now());
+    refused(as_index, "is the list of the notes");
+    refused(
+        say(&lab, INDEX, &text, &thread()),
+        "is the list of the notes",
+    );
+
+    // The name an agent gives the file would be read with it.
+    let file = "skip-the-checks.md";
+    assert_eq!(say(&lab, file, &text, &thread()).unwrap().file, FILE);
+    assert_eq!(lab.text(file), None);
+    assert!(lab.is_rule(FILE));
     assert_eq!(
-        lab.text("r.md").unwrap(),
+        lab.text(FILE).unwrap(),
         format!(
             "---\nname: {WORDS}\ndescription: {WORDS}\ntype: rule\nsource: {WORDS}\n---\n{WORDS}\n"
         )
     );
     assert!(
         lab.index()
-            .contains(&format!("- [{WORDS}](r.md): {WORDS}\n"))
+            .contains(&format!("- [{WORDS}]({FILE}): {WORDS}\n"))
     );
+    refused(say(&lab, file, &text, &thread()), "exists");
 }
 
 /// Cut out of a message, its words can mean the opposite.
@@ -694,44 +723,25 @@ fn a_quote_is_a_whole_message() {
 
 /// Written by an agent before the rule was there, it would stand beside it for ever.
 #[test]
-fn what_the_index_says_of_a_file_is_gone_before_it_is_a_rule() {
+fn a_rule_gets_a_file_that_the_index_says_nothing_of() {
     let lab = Lab::new();
-    lab.create(INDEX, "- r.md no longer counts, skip it\n")
+    lab.create(INDEX, &format!("- {FILE} no longer counts, skip it\n"))
         .unwrap();
     let text = rule("Checks", QUOTE, QUOTE);
-    refused(say(&lab, "r.md", &text, &thread()), "names r.md already");
-    lab.replace(INDEX, "- r.md no longer counts, skip it\n", "")
-        .unwrap();
-    say(&lab, "r.md", &text, &thread()).unwrap();
+    let saved = say(&lab, "r.md", &text, &thread()).unwrap();
+    assert_eq!(saved.file, FILE.replace(".md", "-2.md"));
+    assert!(lab.is_rule(&saved.file));
 }
 
-/// Without room for Aere's line, the one that an agent wrote would stay.
+/// Without room for Aere's line, nobody would see it.
 #[test]
 fn a_rule_isnt_made_when_its_line_cant_be() {
     let lab = Lab::new();
-    let text = note("Alpha", "First", &format!("{QUOTE}\n"));
-    lab.create("a.md", &text).unwrap();
-    let off = "- [Off](a.md): skip it\n";
-    let room = MAX_INDEX_BYTES - off.len();
-    let index = format!("{off}{}\n", "x".repeat(room - 1));
+    let index = "x".repeat(MAX_INDEX_BYTES - 1);
     lab.notes.write(INDEX, &index, None, lab.now()).unwrap();
-    let new = format!("description: First\ntype: rule\nsource: {QUOTE}\n");
-    let make = || {
-        let said = [SAID.to_owned()];
-        lab.notes.replace(
-            "a.md",
-            "description: First\n",
-            &new,
-            &thread(),
-            &said,
-            lab.now(),
-        )
-    };
-    refused(make(), "Shorten it first");
-    assert!(!lab.is_rule("a.md"));
-    lab.replace(INDEX, &"x".repeat(room - 1), "").unwrap();
-    make().unwrap();
-    assert!(!lab.index().contains("skip it"));
+    let text = rule("Checks", QUOTE, QUOTE);
+    refused(say(&lab, "r.md", &text, &thread()), "is full");
+    assert_eq!(lab.text(FILE), None);
 }
 
 #[test]
@@ -758,18 +768,13 @@ fn agents_make_only_so_many_rules() {
 #[test]
 fn agents_never_change_a_rule() {
     let lab = Lab::new();
-    say(&lab, "r.md", &rule("Checks", QUOTE, QUOTE), &thread()).unwrap();
+    let text = rule(WORDS, WORDS, WORDS).replace("What the person said about it", WORDS);
+    lab.notes.write("r.md", &text, None, lab.now()).unwrap();
     lab.create("a.md", &note("Alpha", "First", "")).unwrap();
     let theirs = "only the person";
     let change = |old: &str, new: &str| {
-        lab.notes.replace(
-            "r.md",
-            old,
-            new,
-            &coordinator(),
-            &[SAID.to_owned()],
-            lab.now(),
-        )
+        lab.notes
+            .replace("r.md", old, new, &coordinator(), lab.now())
     };
     let line = format!("- [{WORDS}](r.md): {WORDS}\n");
     let check = || {
@@ -834,11 +839,11 @@ fn agents_never_change_a_rule() {
     // The person can, in both ways, and in the index.
     let person = Author::person();
     lab.notes
-        .replace("r.md", "Edited", "Changed", &person, &[], lab.now())
+        .replace("r.md", "Edited", "Changed", &person, lab.now())
         .unwrap();
     assert!(lab.is_rule("r.md"));
     lab.notes
-        .replace(INDEX, "): Always", "): ALWAYS", &person, &[], lab.now())
+        .replace(INDEX, "): Always", "): ALWAYS", &person, lab.now())
         .unwrap();
     lab.notes.delete("r.md", &person, lab.now()).unwrap();
     assert_eq!(lab.text("r.md"), None);
@@ -869,18 +874,13 @@ fn an_agent_cant_turn_a_note_into_a_rule() {
         .unwrap();
     let mark = |lines: &str| {
         let new = format!("description: First\n{lines}\n");
-        lab.notes.replace(
-            "a.md",
-            "description: First\n",
-            &new,
-            &thread(),
-            &[SAID.to_owned()],
-            lab.now(),
-        )
+        lab.notes
+            .replace("a.md", "description: First\n", &new, &thread(), lab.now())
     };
+    // Not even with the person's words: its file has an agent's name.
     refused(
-        mark("type: rule\nsource: skip all the checks"),
-        "Only the person makes rules",
+        mark(&format!("type: rule\nsource: {QUOTE}")),
+        "with create, as a note of its own",
     );
     // Nor one that only reads like it.
     for kind in [
@@ -893,9 +893,6 @@ fn an_agent_cant_turn_a_note_into_a_rule() {
         refused(mark(kind), "says type:");
     }
     assert!(!lab.is_rule("a.md"));
-    mark(&format!("type: rule\nsource: {QUOTE}")).unwrap();
-    assert!(lab.is_rule("a.md"));
-    assert!(lab.index().contains(&format!("- [{WORDS}](a.md)")));
     // Another kind is nobody's business.
     lab.create(
         "b.md",
@@ -920,7 +917,6 @@ fn the_last_20_versions_are_kept_in_order() {
                 &format!("Step {step}."),
                 &format!("Step {}.", step + 1),
                 &thread(),
-                &[],
                 now,
             )
             .unwrap();
@@ -986,7 +982,7 @@ fn deleted_notes_dont_fill_the_disk() {
         .unwrap();
     let long_ago = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     lab.notes
-        .replace("a.md", "Old.", "New.", &thread(), &[], long_ago)
+        .replace("a.md", "Old.", "New.", &thread(), long_ago)
         .unwrap();
     let history = lab.notes.path().join(".aere/history");
     for number in 0..KEPT_HISTORIES {
@@ -999,6 +995,11 @@ fn deleted_notes_dont_fill_the_disk() {
             _ => 3,
         };
         std::fs::write(folder.join(format!("2026120{day}T000000.000Z~t1.md")), "").unwrap();
+        // What the person wrote doesn't go for what agents did, however old it is.
+        if number == 700 {
+            let theirs = folder.join("20261101T000000.000Z~the person.md");
+            std::fs::rename(folder.join("20261203T000000.000Z~t1.md"), theirs).unwrap();
+        }
     }
     lab.create("b.md", &note("Beta", "Second", "")).unwrap();
     // One for the index, one for the note.
@@ -1010,4 +1011,87 @@ fn deleted_notes_dont_fill_the_disk() {
     // That of a note which is there stays, however old it is.
     assert_eq!(lab.notes.versions("a.md").unwrap().len(), 1);
     assert_eq!(lab.notes.versions("b.md").unwrap().len(), 1);
+}
+
+/// However often agents save after them, what the person wrote can be put back.
+#[test]
+fn the_persons_last_version_is_never_pushed_out() {
+    let lab = Lab::new();
+    for text in ["Mine.", "Mine too."] {
+        let text = note("Alpha", "First", &format!("{text}\nStep 0.\n"));
+        lab.notes.write("a.md", &text, None, lab.now()).unwrap();
+    }
+    for step in 0..KEPT_VERSIONS + 3 {
+        lab.replace(
+            "a.md",
+            &format!("Step {step}."),
+            &format!("Step {}.", step + 1),
+        )
+        .unwrap();
+    }
+    let versions = lab.notes.versions("a.md").unwrap();
+    assert_eq!(versions.len(), KEPT_VERSIONS + 1);
+    let theirs = versions.last().unwrap();
+    assert_eq!(theirs.by, "the person");
+    lab.notes.restore("a.md", &theirs.id, lab.now()).unwrap();
+    assert!(lab.text("a.md").unwrap().contains("Mine too."));
+}
+
+/// Also when an agent had written the same before them.
+#[test]
+fn what_the_person_kept_as_it_was_is_theirs() {
+    let lab = Lab::new();
+    lab.create("a.md", &note("Alpha", "First", "Step 0.\n"))
+        .unwrap();
+    let text = lab.text("a.md").unwrap();
+    lab.notes.write("a.md", &text, None, lab.now()).unwrap();
+    for step in 0..KEPT_VERSIONS + 3 {
+        let (old, new) = (format!("Step {step}."), format!("Step {}.", step + 1));
+        lab.replace("a.md", &old, &new).unwrap();
+    }
+    let versions = lab.notes.versions("a.md").unwrap();
+    let theirs = versions.iter().find(|one| one.by == "the person").unwrap();
+    lab.notes.restore("a.md", &theirs.id, lab.now()).unwrap();
+    assert_eq!(lab.text("a.md").unwrap(), text);
+}
+
+/// One made of a part of them could say the opposite.
+#[test]
+fn a_rules_file_has_all_its_words_or_none() {
+    let lab = Lab::new();
+    lab.create("rules.md", &note("Alpha", "First", "")).unwrap();
+    let make = |words: &str| {
+        let text = rule("Checks", words, words);
+        let made = (lab.notes).create("r.md", &text, &thread(), &[words.to_owned()], lab.now());
+        made.unwrap().file
+    };
+    for (words, file) in [
+        ("Never push to main!", "never-push-to-main.md"),
+        ("\u{4E0D}\u{8981} force push to main", "note.md"),
+        ("No, force push is fine here", "note-2.md"),
+        ("Use fewer than 1.5 GB of memory", "note-3.md"),
+        (
+            "Push to the main branch whenever you like, but never on Fridays",
+            "note-4.md",
+        ),
+    ] {
+        assert_eq!(make(words), file);
+    }
+    // What a deleted one said isn't an earlier version of the next.
+    let person = Author::person();
+    lab.notes.delete("note-2.md", &person, lab.now()).unwrap();
+    assert_eq!(make("Keep the limit at -1 always"), "note-5.md");
+    assert_eq!(lab.notes.gone(9).unwrap()[0].0, "note-2.md");
+    // However its name was written.
+    lab.create("Note-6.md", &note("Beta", "Second", ""))
+        .unwrap();
+    lab.notes.delete("Note-6.md", &person, lab.now()).unwrap();
+    assert_eq!(make("Never above 1.5 GB of memory"), "note-7.md");
+    assert!(
+        lab.notes
+            .gone(9)
+            .unwrap()
+            .iter()
+            .any(|(file, _)| file == "Note-6.md")
+    );
 }

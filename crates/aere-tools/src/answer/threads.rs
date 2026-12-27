@@ -21,6 +21,10 @@ pub enum Problem {
     MessageGone,
     AgentNotSetUp(Agent),
     ThreadsFull,
+    /// The coordinator started so many since the person last wrote.
+    StartedTooMany,
+    /// The person stopped the coordinator, and something it left running goes on.
+    PersonStoppedYou,
     /// A message would start a thread that rests or is resolved.
     ThreadsFullToWake(ThreadId),
     ThreadsFullToReopen,
@@ -42,6 +46,7 @@ pub enum Problem {
     TooManyExchanges,
     ReportedTooMany,
     NoCoordinator,
+    CantWakeCoordinator,
     CoordinatorQueueFull,
     QuestionsFull,
     Other(OtherProject),
@@ -120,6 +125,12 @@ impl Problem {
                 "This project already has {threads} threads, the most at once. Wait for one to be resolved, or message \
                  one of them instead."
             ),
+            Self::StartedTooMany => {
+                "Not started: you've started many threads since the person last wrote. Say where things stand and wait for \
+                 them."
+                    .to_owned()
+            }
+            Self::PersonStoppedYou => "Not done: the person stopped you. End your turn and wait for them.".to_owned(),
             Self::ThreadsFullToWake(id) => format!(
                 "Thread {id} isn't running, and the project already has {threads} threads running. Wait for one to be \
                  resolved."
@@ -170,6 +181,9 @@ impl Problem {
             ),
             Self::NoCoordinator => {
                 "This project has no coordinator chat yet. Use report to ask the person.".to_owned()
+            }
+            Self::CantWakeCoordinator => {
+                "The coordinator can't be reached now. Try again later, or use report.".to_owned()
             }
             Self::CoordinatorQueueFull => {
                 "The coordinator has too many messages waiting. Try again later, or use report."
@@ -274,6 +288,8 @@ pub enum StartedBy {
     /// Another chat that the person made a thread.
     HandOver,
     Coordinator,
+    /// An automation that an agent saved.
+    Automation,
 }
 
 /// A thread from before Aere restarted.
@@ -357,6 +373,7 @@ fn row(row: &Row) -> String {
         StartedBy::Plan => "started by the person from your plan",
         StartedBy::HandOver => "handed over by the person",
         StartedBy::Coordinator => "started by the coordinator",
+        StartedBy::Automation => "started by an agent's automation",
     };
     parts.push(by.to_owned());
     let mut all = parts.join(" · ");

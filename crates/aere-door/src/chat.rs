@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 
-use aere_wire::{Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool};
+use aere_wire::{Card, Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool};
 use loft_protocol::{
-    Delta, Event, Item, ItemBody, ItemStatus, NoticeLevel, QueuedMessage, RuntimeRequest, Snapshot,
-    Thread, ThreadStatus, Turn, TurnStatus,
+    Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
+    RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus,
 };
+use serde::Deserialize as _;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::asks::Waiting;
@@ -72,9 +74,14 @@ impl LiveChat {
         Some((chat, requests))
     }
 
+    /// Whether the snapshot, or what was heard since, had it already.
+    pub fn has(&self, seq: u64) -> bool {
+        seq <= self.seq
+    }
+
     /// Returns whether it changed. What a snapshot had already is passed over.
     pub fn hear(&mut self, seq: u64, event: &Event) -> bool {
-        if seq <= self.seq {
+        if self.has(seq) {
             return false;
         }
         self.seq = seq;
@@ -153,6 +160,10 @@ impl LiveChat {
         }
     }
 
+    pub fn card(&self, id: Id) -> Option<Card> {
+        card(self.items.values().rev(), id)
+    }
+
     fn running_turn(&self) -> Option<&Turn> {
         self.turn
             .as_ref()
@@ -209,27 +220,29 @@ impl LiveChat {
             ("needsYou", format!("Needs you \u{00B7} {}", ask.words()))
         } else if running.is_some() {
             ("working", "Working\u{2026}".to_owned())
+        } else if thread.status == ThreadStatus::Archived || thread.is_resolved() {
+            ("resting", "Resolved".to_owned())
         } else if let Some(failure) = failure {
             ("failed", one_line(failure, 160))
-        } else if thread.status == ThreadStatus::Archived {
-            ("resting", "Resolved".to_owned())
         } else if thread.is_waiting() {
             ("waiting", "Working in the background\u{2026}".to_owned())
         } else {
             ("resting", ASLEEP.to_owned())
         };
         let ask = asks.first().map(|ask| ask.ask(self.step_of(ask)));
+        // The person's. Of an agent's the app would say that they wrote it.
+        let theirs = || self.queue.iter().filter(|one| one.is_persons());
         ChatState {
             title: title(thread),
             agent: thread.harness.to_string(),
             agent_name: agent_name(thread.harness.as_str()),
-            is_coordinator: false,
+            is_coordinator: thread.is_coordinator(),
             status: status.into(),
             line,
             turn_seconds: running.map(|turn| (now_ms - turn.started_at_ms).max(0) as f64 / 1_000.0),
             turn: running.map(|turn| turn.started_at_ms - REFERENCE_MS),
-            waiting: self.queue.iter().map(|one| one.text.clone()).collect(),
-            held: (!self.queue.is_empty()).then(|| {
+            waiting: theirs().map(|one| one.text.clone()).collect(),
+            held: theirs().next().is_some().then(|| {
                 let held = |one: &QueuedMessage| {
                     Some(Held {
                         id: i64::try_from(one.id).ok()?,
@@ -237,7 +250,7 @@ impl LiveChat {
                         files: None,
                     })
                 };
-                self.queue.iter().map(held).collect()
+                theirs().map(held).collect()
             }),
             ask,
             asks_more: asks.len().saturating_sub(1) as i64,
@@ -319,6 +332,8 @@ fn is_seen(item: &Item) -> bool {
         ItemBody::AssistantMessage { text } => {
             !text.is_empty() || item.status == ItemStatus::InProgress
         }
+        // Of a thread that was deleted.
+        ItemBody::Card { card, words } => !card.is_null() || !words.is_empty(),
         _ => true,
     }
 }
@@ -330,8 +345,13 @@ fn place(item: &Item) -> i64 {
 fn entry(item: &Item) -> Entry {
     let new = |kind: &str, text: &str| Entry::new(place(item), kind, text);
     match &item.body {
-        ItemBody::UserMessage { text, attachments } => {
+        ItemBody::UserMessage {
+            text,
+            attachments,
+            from,
+        } => {
             let mut entry = new("user", text);
+            entry.from = from.as_ref().map(written_by);
             if !attachments.is_empty() {
                 let names = attachments.iter().map(|file| one_line(&file.name, 200));
                 entry.files = Some(names.collect());
@@ -353,6 +373,14 @@ fn entry(item: &Item) -> Entry {
             entry.is_problem = Some(true);
             entry
         }
+        ItemBody::Card { card, words } => match card_json(card) {
+            Some(card) => {
+                let mut entry = new("card", words);
+                entry.card = Some(card);
+                entry
+            }
+            None => new("notice", words),
+        },
         ItemBody::ContextSummary { .. } => new("notice", "Goes on from an earlier chat"),
         ItemBody::Handoff { to_harness, .. } => {
             let name = agent_name(to_harness.as_str());
@@ -361,6 +389,52 @@ fn entry(item: &Item) -> Entry {
         ItemBody::ToolCall { .. } | ItemBody::Reasoning { .. } => {
             steps::activity(place(item), &[item])
         }
+    }
+}
+
+pub(crate) fn card<'a>(items: impl Iterator<Item = &'a Item>, id: Id) -> Option<Card> {
+    let mut cards = items.filter_map(|item| match &item.body {
+        ItemBody::Card { card, .. } => Card::deserialize(card).ok(),
+        _ => None,
+    });
+    cards.find(|card| card.id == id)
+}
+
+/// A card as a device draws it. `None`: one that it doesn't know, so its words are shown.
+fn card_json(card: &Value) -> Option<String> {
+    let away = &card["kind"]["away"];
+    if away.is_null() {
+        return Some(Card::deserialize(card).ok()?.json());
+    }
+    let part = |part: &Value| {
+        let state = part["standing"].as_str()?.to_lowercase();
+        let mut part = part.as_object()?.clone();
+        part.remove("standing");
+        part.insert("state".into(), state.into());
+        Some(Value::Object(part))
+    };
+    let parts: Option<Vec<_>> = away["parts"].as_array()?.iter().map(part).collect();
+    let line = json!({ "parts": parts?, "away": away["away"].as_str()? });
+    Some(json!({ "id": card["id"], "kind": { "away": { "_0": line } } }).to_string())
+}
+
+/// Who wrote a message that the person didn't.
+fn written_by(from: &MessageFrom) -> String {
+    match from {
+        // What it said with it, the person never wrote.
+        MessageFrom::Forwarded { note: Some(note) } => format!(
+            "you, passed on by the coordinator, which adds: {}",
+            one_line(note, 400)
+        ),
+        MessageFrom::Forwarded { note: None } => "you, passed on by the coordinator".into(),
+        MessageFrom::Updates => Entry::THREAD_UPDATES.into(),
+        MessageFrom::Answer => Entry::CARD_ANSWERS.into(),
+        MessageFrom::Coordinator => "the coordinator".into(),
+        MessageFrom::Thread { number } => format!("thread t{number}"),
+        MessageFrom::OtherProject { name } => {
+            format!("the coordinator of {}", one_line(name, 200))
+        }
+        MessageFrom::Automation => "an agent's automation".into(),
     }
 }
 
