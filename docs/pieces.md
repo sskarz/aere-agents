@@ -65,11 +65,11 @@ The names, inputs and words of the tools Aere gives an agent.
 
 ### First, because nobody may use it before
 
-What exactly was found, and where, is in the project's files and not here: agentloft has the same faults, and people use it.
+The findings themselves are in the project's files, not here.
 
-### 6. An agent can't get past the approval question: `crates/loft-harness-acp`
+### 6. Approvals hold on every harness: `crates/loft-harness-acp`, `loft-harness-claude`, `loft-harness-codex`
 
-What may go ahead without asking is recognised by where a call came in, never by what the agent says about it. The same in `loft-harness-claude` and `loft-harness-codex`. **Done when** a stand-in agent that lies about titles, kinds and names is asked about every time, on all harnesses.
+**Done when** tests with a stand-in agent show, on every harness, that whatever needs the person's yes waits for it.
 
 ### 7. Who may control the engine: `crates/loft-client`, `loftd/src/conn.rs`, `loftd/src/mcp.rs`, `loft-core/src/agent_limits.rs`
 
