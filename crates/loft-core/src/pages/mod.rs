@@ -23,6 +23,7 @@ mod demonstrate;
 mod holds;
 mod keys;
 mod origins;
+mod programs;
 mod sound;
 mod tools;
 mod views;
@@ -37,11 +38,12 @@ mod uploads;
 
 pub use agents::{HandoffOutcome, Handover, normalize_origins, seen_url, valid_name};
 pub use automation::{AGENT_PAGE_SIZE, DriveOptions, is_file_url};
+pub use programs::{Installed, Programs};
 pub use views::{StateKeeper, ViewRequest};
 
-/// Which browser the daemon would run, or why it can't (`browser_status`).
-pub fn find_browser(configured: Option<&str>) -> Result<std::path::PathBuf, String> {
-    chrome::find(configured)
+/// The browsers installed on this computer, the one to prefer first.
+pub fn installed_browsers() -> Vec<PathBuf> {
+    chrome::installed()
 }
 
 use crate::BusMsg;
@@ -100,6 +102,9 @@ const PROFILE_TRIES: u32 = 50;
 /// How long a browser that was asked to close may take.
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(1500);
 const PROFILE_AGAIN: Duration = Duration::from_millis(100);
+/// How long a browser may take until it first answers. A new one on a slow
+/// disk, looked through by a virus scanner, takes its time.
+const STARTS_WITHIN: Duration = Duration::from_secs(60);
 /// How often a watched page's title is looked at: Chrome announces a title
 /// around navigations, not when a page changes it.
 const TITLE_EVERY: Duration = Duration::from_millis(1500);
@@ -158,9 +163,21 @@ pub struct Pages {
     kept_from: Mutex<Vec<String>>,
     /// The daemon is going down: no browser starts any more.
     over: AtomicBool,
+    programs: Programs,
+}
+
+/// Why a browser didn't start.
+#[derive(Debug)]
+enum NotStarted {
+    /// Its profile couldn't be set up; no other browser would do better.
+    Profile(std::io::Error),
+    /// The program doesn't run.
+    Program(String),
 }
 
 struct Browser {
+    /// The program it is.
+    exe: PathBuf,
     cdp: Arc<Cdp>,
     /// What it was started with ([`Pages::keep_from`]).
     kept_from: Vec<String>,
@@ -442,7 +459,101 @@ fn check_url(url: &str) -> Result<String, ErrorBody> {
     }
 }
 
+/// Delete the profile of a browser that was stopped. Its helpers end a
+/// moment after it, and may write there until then.
+async fn delete_profile(profile: &Path) {
+    for tries_left in (0..PROFILE_TRIES).rev() {
+        match tokio::fs::remove_dir_all(profile).await {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                if tries_left == 0 {
+                    tracing::warn!(%err, "couldn't delete a browser profile");
+                }
+            }
+            _ if !profile.exists() => return,
+            _ => {}
+        }
+        tokio::time::sleep(PROFILE_AGAIN).await;
+    }
+}
+
+/// Whether `program` runs here and draws a page, tried with a profile that
+/// is thrown away.
+pub async fn try_browser(program: &Path) -> Result<(), String> {
+    let profile = tempfile::tempdir().map_err(|e| e.to_string())?;
+    chrome::prepare(profile.path()).map_err(|e| e.to_string())?;
+    let args = chrome::args(profile.path(), false, &[]);
+    let (cdp, _events) = Cdp::launch(program, &args)?;
+    let tried = async {
+        answers(&cdp).await?;
+        let created = cdp
+            .send("Target.createTarget", json!({ "url": "about:blank" }), None)
+            .await?;
+        let attach = json!({ "targetId": created["targetId"], "flatten": true });
+        let page = cdp.send("Target.attachToTarget", attach, None).await?;
+        let sum = json!({ "expression": "40 + 2" });
+        let sum = cdp
+            .send("Runtime.evaluate", sum, page["sessionId"].as_str())
+            .await?;
+        match sum["result"]["value"].as_i64() {
+            Some(42) => Ok(()),
+            _ => Err("its pages don't work".to_owned()),
+        }
+    }
+    .await;
+    // Asked first: one that is killed leaves files in the temporary folder.
+    let close = cdp.send_within("Browser.close", json!({}), None, CLOSE_TIMEOUT);
+    let _ = close.await;
+    cdp.kill_and_wait().await;
+    delete_profile(profile.path()).await;
+    match tried {
+        // Said better by what it wrote, if that tells.
+        #[cfg(target_os = "linux")]
+        Err(reason) => {
+            let why = why_not(program, &args).await;
+            delete_profile(profile.path()).await;
+            Err(why.unwrap_or(reason))
+        }
+        tried => tried,
+    }
+}
+
+/// Run `program` once more and read why it ends.
+#[cfg(target_os = "linux")]
+async fn why_not(program: &Path, args: &[String]) -> Option<String> {
+    use tokio::io::AsyncReadExt as _;
+    const WITHIN: Duration = Duration::from_secs(10);
+    const MOST: u64 = 64 * 1024;
+    let mut child = tokio::process::Command::new(program)
+        // There is no pipe for it this time.
+        .args(args.iter().filter(|a| *a != "--remote-debugging-pipe"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut wrote = Vec::new();
+    let mut from = child.stderr.take()?.take(MOST);
+    let _ = tokio::time::timeout(WITHIN, from.read_to_end(&mut wrote)).await;
+    let _ = child.kill().await;
+    aere_chrome::why(&String::from_utf8_lossy(&wrote))
+}
+
+/// Wait until a browser that was just started answers.
+async fn answers(cdp: &Cdp) -> Result<(), String> {
+    cdp.send_within("Browser.getVersion", json!({}), None, STARTS_WITHIN)
+        .await
+        .map(|_| ())
+}
+
 impl Pages {
+    pub fn new(programs: Programs) -> Self {
+        Self {
+            programs,
+            ..Self::default()
+        }
+    }
+
     /// The browsers that run now.
     fn running(&self) -> Vec<Arc<Browser>> {
         lock(&self.browsers)
@@ -491,7 +602,7 @@ impl Pages {
         idle.retain(|browser| lock(&browser.pages).is_empty());
         end_all(idle, "The browser was idle.").await;
         let kept_from = lock(&self.kept_from).clone();
-        let browser = Browser::start(executable, profile, &kept_from, bus).await?;
+        let browser = self.start(executable, profile, &kept_from, bus).await?;
         // Known before it is ready: whoever asked may stop waiting, and then
         // it is ended, and the next one waits for that.
         let unready = Unready(Some(browser.clone()));
@@ -502,6 +613,96 @@ impl Pages {
         browser.get_ready().await?;
         unready.done();
         Ok(browser)
+    }
+
+    /// Start the browser the person named, or the first that runs.
+    async fn start(
+        &self,
+        configured: Option<&str>,
+        profile: &Path,
+        kept_from: &[String],
+        bus: broadcast::Sender<BusMsg>,
+    ) -> Result<Arc<Browser>, ErrorBody> {
+        let choice = self.programs.choose(configured)?;
+        let copies = self.programs.copies();
+        let is_copy = |program: &Path| copies.is_some_and(|copies| copies.holds(program));
+        let mut failed: Vec<(&PathBuf, String)> = Vec::new();
+        for program in &choice.programs {
+            match Browser::start(program, profile, kept_from, bus.clone()).await {
+                Ok(browser) => {
+                    for (program, _) in failed {
+                        self.programs.broke(program);
+                    }
+                    self.programs.works(program);
+                    self.tidy_copies(program);
+                    return Ok(browser);
+                }
+                Err(NotStarted::Profile(err)) => {
+                    return Err(internal(format!("browser profile: {err}")));
+                }
+                Err(NotStarted::Program(reason)) => {
+                    tracing::warn!(exe = %program.display(), %reason, "a browser doesn't start");
+                    failed.push((program, reason));
+                }
+            }
+        }
+        if choice.named {
+            let reason = failed.pop().map(|(_, reason)| reason).unwrap_or_default();
+            return Err(internal(format!(
+                "The browser chosen in Settings ▸ Browser doesn't start: {reason}."
+            )));
+        }
+        if let Some((_, reason)) = failed.iter().find(|(program, _)| is_copy(program)) {
+            // It ran when it was set up: another one wouldn't do better.
+            return Err(internal(format!(
+                "The browser doesn't start: {reason}. If that goes on, remove it in Settings ▸ \
+                 Browser and set it up again."
+            )));
+        }
+        for (program, _) in failed {
+            self.programs.broke(program);
+        }
+        Err(programs::none())
+    }
+
+    /// Delete the versions of the copy that nothing runs from, now that
+    /// `started` does. With `opening` held.
+    fn tidy_copies(&self, started: &Path) {
+        let Some(copies) = self.programs.copies().filter(|c| c.holds(started)).cloned() else {
+            return;
+        };
+        let mut used: Vec<PathBuf> = self.running().iter().map(|b| b.exe.clone()).collect();
+        used.push(started.to_owned());
+        tokio::task::spawn_blocking(move || copies.tidy(&used));
+    }
+
+    pub fn programs(&self) -> &Programs {
+        &self.programs
+    }
+
+    /// Stop the browsers that run from Aere's copy, and delete it.
+    pub async fn remove_copy(&self) -> std::io::Result<()> {
+        let Some(copies) = self.programs.copies().cloned() else {
+            return Ok(());
+        };
+        let _nobody_opens = self.opening.lock().await;
+        let mut its = self.running();
+        its.retain(|browser| copies.holds(&browser.exe));
+        end_all(its, "The browser was removed.").await;
+        // Its helpers end a moment after it, and Windows deletes no program
+        // that runs.
+        let mut tries_left = PROFILE_TRIES;
+        loop {
+            let copies = copies.clone();
+            let removed = tokio::task::spawn_blocking(move || copies.remove())
+                .await
+                .map_err(std::io::Error::other)?;
+            tries_left -= 1;
+            if removed.is_ok() || tries_left == 0 {
+                return removed;
+            }
+            tokio::time::sleep(PROFILE_AGAIN).await;
+        }
     }
 
     /// How many tabs are open, whichever project's.
@@ -528,20 +729,7 @@ impl Pages {
             browser.end("The project was removed.");
             browser.cdp.kill_and_wait().await;
         }
-        // The browser's helpers end a moment after it, and may write there
-        // until then.
-        for tries_left in (0..PROFILE_TRIES).rev() {
-            match tokio::fs::remove_dir_all(profile).await {
-                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                    if tries_left == 0 {
-                        tracing::warn!(%err, "couldn't delete a removed project's browser profile");
-                    }
-                }
-                _ if !profile.exists() => return,
-                _ => {}
-            }
-            tokio::time::sleep(PROFILE_AGAIN).await;
-        }
+        delete_profile(profile).await;
     }
 
     /// No page reaches this port, on any address, nor these names: the
@@ -939,25 +1127,25 @@ impl Browser {
     }
 
     async fn start(
-        executable: Option<&str>,
+        exe: &Path,
         profile: &Path,
         kept_from: &[String],
         bus: broadcast::Sender<BusMsg>,
-    ) -> Result<Arc<Self>, ErrorBody> {
-        let exe = chrome::find(executable)
-            .map_err(|reason| ErrorBody::new(ErrorCode::Unsupported, reason))?;
+    ) -> Result<Arc<Self>, NotStarted> {
         // Set up before the browser reads it; without it there is no browser.
-        let not_ready = |e: std::io::Error| internal(format!("browser profile: {e}"));
-        std::fs::create_dir_all(profile).map_err(not_ready)?;
+        std::fs::create_dir_all(profile).map_err(NotStarted::Profile)?;
         #[cfg(unix)]
         {
             // Cookies and logins live here: the user's eyes only.
             use std::os::unix::fs::PermissionsExt as _;
             let _ = std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700));
         }
-        chrome::prepare(profile).map_err(not_ready)?;
-        let (cdp, events, sound) = Self::launch(&exe, profile, kept_from).await?;
+        chrome::prepare(profile).map_err(NotStarted::Profile)?;
+        let (cdp, events, sound) = Self::launch(exe, profile, kept_from)
+            .await
+            .map_err(NotStarted::Program)?;
         let browser = Arc::new(Self {
+            exe: exe.to_owned(),
             cdp,
             kept_from: kept_from.to_vec(),
             bus,
@@ -1039,17 +1227,22 @@ impl Browser {
             mpsc::UnboundedReceiver<Event>,
             Option<sound::Sound>,
         ),
-        ErrorBody,
+        String,
     > {
         let args = |sound| chrome::args(profile, sound, kept_from);
-        let (cdp, events) = Cdp::launch(exe, &args(true)).map_err(internal)?;
+        let (cdp, events) = Cdp::launch(exe, &args(true))?;
+        if let Err(reason) = answers(&cdp).await {
+            // The next one may use this profile.
+            cdp.kill_and_wait().await;
+            return Err(reason);
+        }
         match sound::Sound::load(&cdp, profile).await {
             Ok(sound) => Ok((cdp, events, Some(sound))),
             Err(err) => {
                 tracing::warn!(%err, "the browser won't load its sound extension; it runs muted");
                 drop(events);
                 cdp.kill_and_wait().await;
-                let (cdp, events) = Cdp::launch(exe, &args(false)).map_err(internal)?;
+                let (cdp, events) = Cdp::launch(exe, &args(false))?;
                 Ok((cdp, events, None))
             }
         }

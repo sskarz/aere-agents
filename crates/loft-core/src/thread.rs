@@ -26,7 +26,8 @@ pub(crate) enum ThreadCmd {
     /// answer, one of `options` (dropped unanswered if the turn ends first).
     AskAgent {
         title: String,
-        reason: String,
+        /// The card's `detail`: its `decision_reason`, at least.
+        detail: serde_json::Value,
         options: Vec<DecisionKind>,
         decided: oneshot::Sender<DecisionKind>,
     },
@@ -407,11 +408,11 @@ impl ThreadActor {
         match cmd {
             ThreadCmd::AskAgent {
                 title,
-                reason,
+                detail,
                 options,
                 decided,
             } => {
-                if let Err(err) = self.ask_agent(title, reason, options, decided) {
+                if let Err(err) = self.ask_agent(title, detail, options, decided) {
                     tracing::warn!(?err, "ask about an agent's action");
                 }
             }
@@ -1433,7 +1434,7 @@ impl ThreadActor {
     fn ask_agent(
         &mut self,
         title: String,
-        reason: String,
+        detail: serde_json::Value,
         options: Vec<DecisionKind>,
         decided: oneshot::Sender<DecisionKind>,
     ) -> CoreResult<()> {
@@ -1445,7 +1446,7 @@ impl ThreadActor {
             item_id: None,
             kind: RequestKind::ToolApproval,
             title: format!("Agentloft: {title}"),
-            detail: serde_json::json!({ "decision_reason": reason }),
+            detail,
             options,
             status: RequestStatus::Open,
             decision: None,

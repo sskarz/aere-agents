@@ -123,7 +123,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `resume_at_reset` | no | yes | |
 | `interrupt` | asks unless started | yes | Stops the running turn |
 | `stop_subagent` | no | yes | |
-| `respond_request` | no | yes | The person's answer to an approval or a question |
+| `respond_request` | no | yes | The person's answer to an approval or a question. Elsewhere: no yes to setting up a browser |
 | `list_threads` | own | no | Lists only what it may read |
 | `read_thread` | project | no | |
 | `thread_outcome` | project | no | |
@@ -215,6 +215,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_capture` | no | browser | |
 | `page_annotate` | no | browser | |
 | `page_unpin` | no | browser | |
+| `browser_app` | no | no | Which browser the pages run in; downloading one, and deleting it |
 | `page_handoff_done` | no | browser | The person is done with a tab an agent handed them |
 | `show_view` | own | no | |
 | `view_open` | no | yes | |

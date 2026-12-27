@@ -335,6 +335,7 @@ impl Core {
     /// The thread's turn ended: what was allowed or refused for it is over.
     /// Also before one begins: a card may have been answered in between.
     pub(crate) fn sites_turn_ended(self: &Arc<Self>, thread: &ThreadId) {
+        self.setup.turn_ended(thread);
         if self.sites.turn_ended(thread) {
             self.sites_narrowed(thread);
         }

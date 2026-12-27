@@ -182,11 +182,23 @@ impl Core {
         reason: String,
         options: Vec<DecisionKind>,
     ) -> CoreResult<Option<DecisionKind>> {
+        let detail = serde_json::json!({ "decision_reason": reason });
+        self.ask_agent_with(from, title, detail, options).await
+    }
+
+    /// [`Core::ask_agent_for`], with the card's whole `detail`.
+    pub(crate) async fn ask_agent_with(
+        self: &Arc<Self>,
+        from: &ThreadId,
+        title: String,
+        detail: serde_json::Value,
+        options: Vec<DecisionKind>,
+    ) -> CoreResult<Option<DecisionKind>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.thread_handle(from)?
             .send(crate::thread::ThreadCmd::AskAgent {
                 title,
-                reason,
+                detail,
                 options,
                 decided: tx,
             })

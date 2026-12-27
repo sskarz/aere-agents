@@ -151,7 +151,12 @@ const KEYS: &[Key] = &[
     Key {
         key: "browser.executable",
         kind: Kind::Text,
-        about: "Path of the Chromium-family browser run for the web client's browser tab; null = the first of Chrome, Chromium, Edge or Brave installed",
+        about: "Path of the Chromium-family browser run for the web client's browser tab; null = the first of Chrome, Chromium, Edge or Brave installed, else the Chrome that was set up",
+    },
+    Key {
+        key: "browser.keep_updated",
+        kind: Kind::Bool,
+        about: "Look for a newer version of the Chrome that was set up for agents' pages, once a day while it is used, and download it; null = on",
     },
     Key {
         key: "browser.human_input",

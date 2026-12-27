@@ -599,6 +599,7 @@ impl Core {
             thread_id: id.clone(),
         }])?;
         self.sites_thread_deleted(id);
+        self.browser_thread_deleted(id);
         Ok(Response::Ok)
     }
 

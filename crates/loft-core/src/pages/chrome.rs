@@ -1,28 +1,37 @@
 // Changed for Aere Agents.
 //! Finding a Chromium-family browser on this machine. Agentloft doesn't
-//! ship one: it runs the one that is installed, headless, with a profile of
-//! its own.
+//! ship one: it runs one that is installed, headless, with a profile of its
+//! own, or the one it set up when the person asked for that
+//! (`browser_app.rs`).
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-/// What the user is told when there is none.
-pub const MISSING: &str = "The browser needs Google Chrome, Chromium, Microsoft Edge or Brave installed on this computer.";
+/// The browser the person named in the settings, if they did.
+pub fn configured(executable: Option<&str>) -> Option<Result<PathBuf, String>> {
+    let path = executable.map(str::trim).filter(|p| !p.is_empty())?;
+    let path = loft_config::expand_tilde(path);
+    Some(if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!("No browser at {}.", path.display()))
+    })
+}
 
-/// The browser to run: the configured one, else the first installed.
-pub fn find(configured: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(path) = configured.map(str::trim).filter(|p| !p.is_empty()) {
-        let path = loft_config::expand_tilde(path);
-        return if path.is_file() {
-            Ok(path)
-        } else {
-            Err(format!("No browser at {}.", path.display()))
-        };
+/// The browsers that are installed, the one to prefer first.
+pub fn installed() -> Vec<PathBuf> {
+    let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for path in candidates() {
+        if !path.is_file() {
+            continue;
+        }
+        // `google-chrome` and `google-chrome-stable` are one program.
+        let real = loft_config::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !found.iter().any(|(_, known)| *known == real) {
+            found.push((path, real));
+        }
     }
-    candidates()
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(|| MISSING.to_owned())
+    found.into_iter().map(|(path, _)| path).collect()
 }
 
 fn candidates() -> Vec<PathBuf> {
@@ -63,10 +72,13 @@ fn candidates() -> Vec<PathBuf> {
             "chromium",
             "chromium-browser",
             "microsoft-edge",
+            "microsoft-edge-stable",
             "brave-browser",
         ];
         let path = std::env::var_os("PATH").unwrap_or_default();
-        for dir in std::env::split_paths(&path) {
+        // An app started from a menu may know fewer folders than a shell.
+        let usual = ["/usr/bin", "/usr/local/bin", "/snap/bin"].map(PathBuf::from);
+        for dir in std::env::split_paths(&path).chain(usual) {
             out.extend(names.iter().map(|name| dir.join(name)));
         }
     }
@@ -188,11 +200,13 @@ mod tests {
     fn a_configured_browser_must_exist() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("chrome");
-        assert!(find(Some(&exe.to_string_lossy())).is_err());
+        let named = || configured(Some(&exe.to_string_lossy()));
+        assert!(named().unwrap().is_err());
         std::fs::write(&exe, "").unwrap();
-        assert_eq!(find(Some(&exe.to_string_lossy())).unwrap(), exe);
+        assert_eq!(named().unwrap().unwrap(), exe);
         // Blank means "find one".
-        assert_eq!(find(Some("  ")).is_ok(), find(None).is_ok());
+        assert_eq!(configured(Some("  ")), None);
+        assert_eq!(configured(None), None);
     }
 
     #[test]

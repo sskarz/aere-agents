@@ -1,0 +1,120 @@
+# While "set up a browser" is being built: Google's own Chrome, downloaded and
+# run on real machines. Leaves this branch before the pull request.
+name: Browser setup
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [claude/project-thread-ls4do1]
+
+concurrency:
+  group: browser-setup
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: |
+          cargo test --locked -p loftd --test live_browser --no-run
+          mkdir -p "$RUNNER_TEMP/try"
+          cp "$(ls -t target/debug/deps/live_browser-* | grep -v '\.d$' | head -1)" "$RUNNER_TEMP/try/live"
+          echo "LIVE=$RUNNER_TEMP/try/live" >> "$GITHUB_ENV"
+      - name: What this machine has
+        run: |
+          grep . /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/user/max_user_namespaces || true
+          for name in google-chrome chromium chromium-browser microsoft-edge brave-browser; do command -v "$name" || true; done
+          curl -sS https://googlechromelabs.github.io/chrome-for-testing/LATEST_RELEASE_STABLE; echo
+      - name: Ubuntu as it comes, with its Chrome
+        run: $LIVE --ignored --nocapture live_a_computer_with_a_browser
+      - name: Ubuntu as it comes, without one
+        run: $LIVE --ignored --nocapture live_a_system_that_refuses_a_copy
+      - name: Chromium from the app store
+        run: |
+          sudo snap install chromium
+          mkdir -p "$HOME/.aere-try"
+          echo "--- at work?"
+          TMPDIR="$HOME/.aere-try" AERE_INSTALLED=/snap/bin/chromium timeout 300 $LIVE --ignored --nocapture live_a_computer_with_a_browser || echo "no"
+      - name: A system without the lock, without a browser
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          $LIVE --ignored --nocapture live_a_computer_without_a_browser
+      - name: A system without the lock, with a browser that doesn't start
+        run: $LIVE --ignored --nocapture live_a_computer_whose_browser_does_not_start
+      - name: A system without Chrome's libraries
+        run: |
+          docker run --rm --user 1000:1000 -v "$RUNNER_TEMP/try:/try:ro" -e HOME=/tmp ubuntu:24.04 \
+            /try/live --ignored --nocapture live_a_system_that_lacks_a_part
+
+  windows:
+    name: Windows
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo test --locked -p loftd --test live_browser --no-run
+      - name: With its browsers
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_with_a_browser
+      - name: Without one
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_without_a_browser
+      - name: With one that doesn't start
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_whose_browser_does_not_start
+      - name: The tests without a network, many times
+        run: |
+          for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
+          cargo test --locked -p loft-core --lib --no-run
+          for i in $(seq 25); do cargo test --locked -p loft-core --lib -q browser_app || exit 1; done
+
+  # Macs are few and others wait for them.
+  mac:
+    name: Mac
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[mac]')
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: With its browsers
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_with_a_browser
+      - name: Without one
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_without_a_browser
+      - name: With one that doesn't start
+        run: cargo test --locked -p loftd --test live_browser -- --ignored --nocapture live_a_computer_whose_browser_does_not_start
+      - name: The tests without a network, many times
+        run: |
+          for i in $(seq 25); do cargo test --locked -p aere-chrome -q || exit 1; done
+          cargo test --locked -p loft-core --lib --no-run
+          for i in $(seq 25); do cargo test --locked -p loft-core --lib -q browser_app || exit 1; done

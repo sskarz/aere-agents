@@ -12,6 +12,7 @@ name = "agentloftd"
 path = "src/main.rs"
 
 [dependencies]
+aere-chrome.workspace = true
 loft-protocol.workspace = true
 loft-config.workspace = true
 loft-store.workspace = true

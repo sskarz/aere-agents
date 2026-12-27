@@ -8,6 +8,7 @@ mod agent_role;
 mod agent_updates;
 mod automations;
 mod browser;
+mod browser_app;
 mod cleanup;
 mod context;
 pub mod devices;
@@ -219,6 +220,8 @@ pub struct CoreOptions {
     pub fetch: Option<Fetcher>,
     /// Asks the web for model prices (`None`: never asks).
     pub fetch_prices: Option<PriceFetcher>,
+    /// The browsers of this computer, and the way to one where there is none.
+    pub browser: BrowserParts,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -233,6 +236,8 @@ pub struct CoreOptions {
 }
 
 pub use agent_updates::Fetcher;
+pub use browser_app::{BrowserParts, Trial};
+pub use pages::Installed;
 pub use usage::PriceFetcher;
 
 impl Default for CoreOptions {
@@ -251,6 +256,7 @@ impl Default for CoreOptions {
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
             fetch_prices: None,
+            browser: BrowserParts::default(),
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
@@ -269,6 +275,7 @@ pub struct Core {
     terminals: terminals::Terminals,
     /// The daemon's own browser and its pages (ADR-0017).
     pages: pages::Pages,
+    setup: Arc<browser_app::Setup>,
     /// The sites the person let agents use there (ADR-0017 §11).
     sites: sites::Sites,
     /// Simulators and emulators (ADR-0020).
@@ -505,7 +512,12 @@ impl Core {
                 .or(std::env::var("AGENTLOFT_FAKE_VOICE").ok().as_ref())
                 .is_some_and(|v| v == "1"),
         });
+        let chrome = opts.paths.as_ref().map(|p| p.private_dir().join("chrome"));
+        let setup = Arc::new(browser_app::Setup::new(&opts.browser, chrome));
+        let programs =
+            pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
+            setup,
             agent_keys: Default::default(),
             devices,
             voice,
@@ -515,7 +527,7 @@ impl Core {
             threads: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             terminals: terminals::Terminals::default(),
-            pages: pages::Pages::default(),
+            pages: pages::Pages::new(programs),
             sites: sites::Sites::default(),
             worktree_lock: tokio::sync::Mutex::new(()),
             pull_requests: Default::default(),
@@ -1490,15 +1502,19 @@ impl Core {
     /// which browser. A thread that isn't one of ours (a file looked at
     /// outside any) shares a profile with nothing in it.
     fn browser_setup(&self, thread: &ThreadId) -> CoreResult<(PathBuf, Option<String>)> {
+        let profile = self.browser_folder(thread)?;
+        self.update_browser();
+        Ok((profile, self.config().browser.executable))
+    }
+
+    /// The folder of the browser profile the thread's pages have.
+    fn browser_folder(&self, thread: &ThreadId) -> CoreResult<PathBuf> {
         let project = self.with_store(|s| s.thread(thread))?.map(|t| t.project_id);
-        let profile = match &project {
+        match &project {
             Some(project) => self.browser_profile(project),
             None => self.browser_home().map(|home| home.join("files")),
         }
-        .ok_or_else(|| {
-            ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here.")
-        })?;
-        Ok((profile, self.config().browser.executable))
+        .ok_or_else(|| ErrorBody::new(ErrorCode::Unsupported, "The browser isn't available here."))
     }
 
     fn browser_home(&self) -> Option<PathBuf> {
@@ -2492,6 +2508,7 @@ impl Core {
             }
             Request::DeleteAutomation { id } => self.delete_automation(&id),
             Request::RunAutomation { id } => self.run_automation_now(&id).await,
+            Request::BrowserApp { action } => self.browser_app(action).await,
             Request::VoiceStatus => self.voice_status(),
             Request::VoiceDownload { model } => self.voice_download(&model),
             Request::VoiceCancelDownload { model } => self.voice_cancel_download(&model),
@@ -2928,6 +2945,7 @@ impl Core {
     /// Stop all harness sessions and terminals (daemon shutdown).
     pub async fn shutdown(&self) {
         self.terminals.shutdown();
+        self.setup.cancel();
         self.pages.shutdown().await;
         secrets::sweep_secrets_dir(&self.opts.secrets_dir);
         let handles: Vec<ThreadHandle> = lock(&self.threads).drain().map(|(_, h)| h).collect();
@@ -3530,6 +3548,8 @@ fn expand_tilde(path: &str) -> PathBuf {
     }
 }
 
+#[cfg(test)]
+mod browser_app_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
