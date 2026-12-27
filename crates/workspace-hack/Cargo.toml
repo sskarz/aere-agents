@@ -42,6 +42,8 @@ half = { version = "2", features = ["bytemuck", "num-traits", "rand_distr", "use
 hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17" }
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16", features = ["serde"] }
 icu_locale_core = { version = "2", default-features = false, features = ["alloc", "zerovec"] }
+icu_normalizer = { version = "2" }
+icu_properties = { version = "2" }
 icu_provider = { version = "2", default-features = false, features = ["alloc", "baked"] }
 image = { version = "0.25", default-features = false, features = ["dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "pnm", "qoi", "rayon", "tga", "tiff", "webp"] }
 indexmap = { version = "2", features = ["serde"] }
@@ -53,10 +55,12 @@ memmap2 = { version = "0.9", default-features = false, features = ["stable_deref
 moxcms = { version = "0.8", features = ["in_place"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
+percent-encoding = { version = "2" }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 rand_distr = { version = "0.5" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
+rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
 rust-i18n-support = { version = "4", default-features = false, features = ["codegen"] }
 semver = { version = "1" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
@@ -139,9 +143,8 @@ objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["CVBase", "CVBuffer", "CVHostTime", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn", "objc2", "objc2-metal", "std"] }
 objc2-foundation = { version = "0.3" }
 objc2-metal = { version = "0.3" }
-percent-encoding = { version = "2" }
 raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "time"] }
+rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "termios", "time"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", default-features = false, features = ["serde"] }
 time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing"] }
@@ -164,7 +167,7 @@ objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
 objc2-foundation = { version = "0.3" }
 once_cell = { version = "1" }
 percent-encoding = { version = "2" }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "time"] }
+rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "termios", "time"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", default-features = false, features = ["serde"] }
 ureq = { version = "3", default-features = false, features = ["gzip", "native-tls"] }
@@ -188,9 +191,8 @@ objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["CVBase", "CVBuffer", "CVHostTime", "CVImageBuffer", "CVMetalTexture", "CVMetalTextureCache", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn", "objc2", "objc2-metal", "std"] }
 objc2-foundation = { version = "0.3" }
 objc2-metal = { version = "0.3" }
-percent-encoding = { version = "2" }
 raw-window-handle = { version = "0.6", default-features = false, features = ["std"] }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "time"] }
+rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "termios", "time"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", default-features = false, features = ["serde"] }
 time = { version = "0.3", default-features = false, features = ["formatting", "macros", "parsing"] }
@@ -213,7 +215,7 @@ objc2-core-foundation = { version = "0.3", features = ["CFBase"] }
 objc2-foundation = { version = "0.3" }
 once_cell = { version = "1" }
 percent-encoding = { version = "2" }
-rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "time"] }
+rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "termios", "time"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 semver = { version = "1", default-features = false, features = ["serde"] }
 ureq = { version = "3", default-features = false, features = ["gzip", "native-tls"] }

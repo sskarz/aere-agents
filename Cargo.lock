@@ -119,6 +119,7 @@ dependencies = [
  "tempfile",
  "unicode-segmentation",
  "uuid",
+ "workspace-hack",
 ]
 
 [[package]]
@@ -11925,6 +11926,8 @@ dependencies = [
  "http",
  "httparse",
  "icu_locale_core",
+ "icu_normalizer",
+ "icu_properties",
  "icu_provider",
  "image",
  "indexmap",
@@ -11950,6 +11953,7 @@ dependencies = [
  "raw-window-handle",
  "regex-automata",
  "regex-syntax",
+ "rusqlite",
  "rust-i18n-support",
  "rustix",
  "rustls-pki-types",
