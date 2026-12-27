@@ -17,7 +17,7 @@ use loft_protocol::{
 
 use crate::agents::{self, Agent, MODE};
 use crate::asks::NOT_WAITING;
-use crate::chat::engine_id;
+use crate::chat::{self, engine_id};
 use crate::engine::{Engine, Made, NewChat};
 use crate::files::{self, Files, NOT_THERE};
 use crate::folders;
@@ -32,6 +32,9 @@ pub(crate) const CANT_DO: &str = "That couldn\u{2019}t be done on that machine."
 pub(crate) const NO_AGENT: &str = "No agent is ready on that machine. Set one up there first.";
 const CANT_START: &str = "The chat couldn't be started on that machine.";
 const AT_WORK: &str = "It\u{2019}s still working. Stop it first.";
+/// One from another agent isn't shown on a device.
+const MESSAGE_WAITS: &str =
+    "A message still waits for that thread. Send or remove it on the computer it runs on first.";
 const CANT_THAT_WAY: &str =
     "That question can't be answered that way from here. Open its thread and answer it there.";
 const CANT_ANSWER_HERE: &str =
@@ -162,7 +165,11 @@ pub(crate) async fn resolve(engine: Arc<dyn Engine>, thread: Thread, resolved: b
     }
     for request in requests {
         match engine.ask(request).await {
-            Err(error) if error.code == ErrorCode::Conflict => return Some(AT_WORK.into()),
+            Err(error) if error.code == ErrorCode::Conflict => {
+                let is_idle = thread.status == ThreadStatus::Idle && !thread.is_waiting();
+                let is_idle = is_idle || thread.status == ThreadStatus::Error;
+                return Some(if is_idle { MESSAGE_WAITS } else { AT_WORK }.into());
+            }
             Err(error) => return Some(why(&error, CANT_DO)),
             Ok(_) => {}
         }
@@ -170,23 +177,23 @@ pub(crate) async fn resolve(engine: Arc<dyn Engine>, thread: Thread, resolved: b
     None
 }
 
-/// A button on one of the cards in `chat`, or words typed into it.
+/// A button on one of the cards in `chat`, or words typed into it. `known`: the card, where the chat is held here.
 pub(crate) async fn press_card(
     engine: Arc<dyn Engine>,
     chat: Thread,
     card: Id,
+    known: Option<Card>,
     action: Option<String>,
     words: Vec<String>,
 ) -> Problem {
-    let Ok(Snapshot::Thread { items, .. }) = engine.look(Topic::Thread(chat.id.clone())).await
-    else {
-        return Some(GONE.into());
+    let card = match known {
+        Some(card) => Some(card),
+        None => match engine.look(Topic::Thread(chat.id.clone())).await {
+            Ok(Snapshot::Thread { items, .. }) => chat::card(items.iter().rev(), card),
+            _ => None,
+        },
     };
-    let mut cards = items.iter().filter_map(|item| match &item.body {
-        ItemBody::Card { card, .. } => serde_json::from_value::<Card>(card.clone()).ok(),
-        _ => None,
-    });
-    let Some(card) = cards.find(|one| one.id == card) else {
+    let Some(card) = card else {
         return Some(GONE.into());
     };
     let (thread, request, press, otherwise) = match card.kind {

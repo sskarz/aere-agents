@@ -886,6 +886,10 @@ impl Host {
         for change in &coming.changes {
             match change {
                 Change::Event(envelope) => {
+                    // From before the snapshot, as after changes were lost. It knows better.
+                    if chat.has(envelope.seq) {
+                        continue;
+                    }
                     chat.hear(envelope.seq, &envelope.event);
                     if let EngineEvent::RequestOpened { request }
                     | EngineEvent::RequestUpdated { request } = &envelope.event
@@ -1736,8 +1740,10 @@ impl Host {
                 ..
             } => match thread(chat) {
                 Some(thread) => {
+                    let known = self.live.get(&thread.id);
+                    let known = known.and_then(|live| live.chat.card(card));
                     let (chat, words) = (thread.clone(), words.unwrap_or_default());
-                    Begun::job(jobs::press_card(engine, chat, card, action, words))
+                    Begun::job(jobs::press_card(engine, chat, card, known, action, words))
                 }
                 None => Begun::no(GONE),
             },

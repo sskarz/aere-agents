@@ -4,17 +4,20 @@ use std::time::Duration;
 
 use aere_inbox::{AwayLine, AwayPart, Standing};
 use aere_wire::{
-    Card, CardKind, Chat, Choice, DeviceKind, Entry, Event, ONLY_ON_THE_HOST,
+    Card, CardKind, Chat, Choice, DeviceKind, Entry, Event, Id, ONLY_ON_THE_HOST,
     Project as WireProject, Question,
 };
 use loft_protocol::{
-    CardPress, ErrorBody, ErrorCode, Event as EngineEvent, ItemBody, ItemStatus, PermissionMode,
-    Request, RequestKind, RuntimeRequest, Thread, ThreadId, ThreadStatus, TurnStatus,
+    CardPress, ErrorBody, ErrorCode, Event as EngineEvent, HarnessId, ItemBody, ItemStatus,
+    PermissionMode, Request, RequestKind, RuntimeRequest, Thread, ThreadId, ThreadStatus,
+    TurnStatus,
 };
 use serde_json::{Value, json};
 
 use super::devices::asked;
-use super::fake::{CHAT, COORDINATOR, PROJECT, coordinator, item, numbered, request, thread, turn};
+use super::fake::{
+    CHAT, COORDINATOR, PROJECT, coordinator, item, numbered, project, request, thread, turn,
+};
 use super::room::{Phone, Room};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -122,6 +125,7 @@ async fn a_thread_that_is_done_says_so() {
     // How its last turn ended doesn't matter any more.
     done.status = ThreadStatus::Error;
     room.engine.state().threads[0] = done;
+    room.engine.state().turns = vec![turn(1, TurnStatus::Failed)];
     let row = listed(&mut room).await.threads.remove(0);
     assert_eq!(
         (row.group.as_str(), row.line.as_str()),
@@ -200,6 +204,80 @@ async fn a_question_that_comes_and_goes_meanwhile_is_gone() {
     assert_eq!(listed(&mut room).await.needs_you, 0);
 }
 
+/// Whichever of the two is looked at first, it isn't lost between them.
+#[tokio::test]
+async fn a_question_between_two_looks_is_there() {
+    let mut room = with_coordinator();
+    let request = question();
+    room.engine.state().meanwhile = vec![EngineEvent::RequestOpened { request }];
+    assert_eq!(listed(&mut room).await.needs_you, 1);
+}
+
+/// It came while its chat was looked up, and was answered while changes were lost.
+#[tokio::test]
+async fn a_lost_answer_doesnt_bring_its_question_back() {
+    let mut room = with_coordinator();
+    let conn = room.phone().await;
+    room.is_slow = true;
+    let watch = asked(json!({ "watch": { "chat": CHAT } }));
+    room.line(conn, &aere_wire::line(&watch)).await;
+    let request = question();
+    room.engine.happen(EngineEvent::RequestOpened { request });
+    room.settle().await;
+    {
+        let mut state = room.engine.state();
+        state.requests.clear();
+        state.changes.push_back(crate::Change::Missed);
+    }
+    room.settle().await;
+    room.go_on().await;
+    room.wait(SECOND).await;
+    assert_eq!(listed(&mut room).await.needs_you, 0);
+    assert_eq!(seen(&mut room, conn, CHAT).await.state.ask, None);
+}
+
+#[tokio::test]
+async fn the_question_that_came_first_is_answered_first() {
+    let mut room = with_coordinator();
+    let mut later = question();
+    (later.id.0, later.opened_at_ms) = (CARD.to_lowercase(), 2);
+    room.engine.state().requests = vec![later, question()];
+    let conn = room.phone().await;
+    // Only the list has looked at them.
+    let answer = json!({ "id": "a", "chat": CHAT, "request": ASK, "option": "choice.1" });
+    room.engine.told();
+    let problem = room.press(conn, &asked(json!({ "answer": answer }))).await;
+    assert_eq!(problem, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(&told[..], [Request::RespondRequest { request_id, .. }] if request_id.as_str() == ASK),
+        "{told:?}"
+    );
+}
+
+/// Only so many that are done are listed. One that asks something is among the others.
+#[tokio::test]
+async fn an_old_thread_that_asks_is_listed() {
+    let mut room = with_coordinator();
+    {
+        let mut state = room.engine.state();
+        state.threads[0] = numbered(thread(CHAT, PROJECT), true);
+        for n in 1..=51 {
+            let id = format!("ab12cd34-0000-4000-9000-{n:012}");
+            let mut done = numbered(thread(&id, PROJECT), true);
+            done.created_at_ms += n;
+            state.threads.push(done);
+        }
+        state.requests.push(question());
+    }
+    let shown = listed(&mut room).await;
+    let ids: Vec<_> = shown.threads.iter().map(|it| it.id.to_string()).collect();
+    assert_eq!((shown.needs_you, ids.len()), (1, 51));
+    assert_eq!(ids[0].to_lowercase(), CHAT);
+    // The newest of the others.
+    assert!(ids[1].ends_with("02") && ids[50].ends_with("51"), "{ids:?}");
+}
+
 fn to_coordinator() -> aere_wire::Request {
     asked(json!({ "send": { "id": "a", "project": PROJECT, "text": "Hi" } }))
 }
@@ -242,12 +320,89 @@ async fn the_first_message_to_a_project_begins_its_coordinator() {
 #[tokio::test]
 async fn one_that_was_written_to_stays_as_it_is() {
     let mut room = with_coordinator();
-    room.engine.state().usual_mode = Some(PermissionMode::FullAccess);
+    room.engine.state().threads[2].permission_mode = Some(PermissionMode::FullAccess);
     let conn = room.phone().await;
     room.engine.told();
     assert_eq!(room.press(conn, &to_coordinator()).await, None);
     let told = room.engine.told();
     assert!(matches!(&told[..], [open, write] if opens(open) && writes(write)));
+}
+
+/// Opened on the computer and never written to: it is the phone that begins it.
+#[tokio::test]
+async fn one_that_was_only_opened_asks_first_too() {
+    let mut room = with_coordinator();
+    {
+        let own = &mut room.engine.state().threads[2];
+        own.permission_mode = Some(PermissionMode::FullAccess);
+        own.started_at_ms = None;
+    }
+    let conn = room.phone().await;
+    room.engine.told();
+    assert_eq!(room.press(conn, &to_coordinator()).await, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(
+            &told[..],
+            [open, Request::SetPermissionMode { mode: Some(PermissionMode::AskAll), .. }, write]
+                if opens(open) && writes(write)
+        ),
+        "{told:?}"
+    );
+}
+
+/// Each project has its own, with the agent it was begun with.
+#[tokio::test]
+async fn a_message_goes_to_the_coordinator_of_its_project() {
+    let mut room = with_coordinator();
+    let other = OTHER.replace("0004", "0005");
+    {
+        let mut state = room.engine.state();
+        state.threads[2].harness = HarnessId("codex".into());
+        state.projects.push(project(OTHER, "Other", "/other"));
+        let mut own = coordinator(OTHER);
+        own.id.0 = other;
+        own.harness = HarnessId("opencode".into());
+        state.threads.push(own);
+    }
+    let conn = room.phone().await;
+    for (id, agent) in [(PROJECT, "codex"), (OTHER, "opencode")] {
+        room.engine.told();
+        let send = json!({ "send": { "id": id, "project": id, "text": "Hi" } });
+        room.press(conn, &asked(send)).await;
+        let told = room.engine.told();
+        let Some(Request::OpenCoordinator {
+            project_id,
+            harness,
+        }) = told.first()
+        else {
+            panic!("{told:?}");
+        };
+        assert_eq!((project_id.as_str(), harness.as_str()), (id, agent));
+    }
+}
+
+#[tokio::test]
+async fn files_go_to_a_coordinator_too() {
+    let mut room = with_coordinator();
+    let conn = room.phone().await;
+    let file = Id::new();
+    let part = json!({ "file": file, "name": "a.txt", "total": 2, "from": 0, "data": "SGk=" });
+    room.ask(conn, &asked(json!({ "file": { "id": "f", "_1": part } })))
+        .await;
+    let send = |id: &str, files: &[Id]| {
+        asked(json!({ "send": { "id": id, "project": PROJECT, "text": "Hi", "files": files } }))
+    };
+    room.engine.told();
+    let problem = room.press(conn, &send("a", &[file, Id::new()])).await;
+    assert_eq!(problem.as_deref(), Some(crate::files::NOT_THERE));
+    assert_eq!(room.engine.told(), []);
+    assert_eq!(room.press(conn, &send("b", &[file])).await, None);
+    let told = room.engine.told();
+    assert!(
+        matches!(&told[..], [_, Request::Enqueue { attachments, .. }] if attachments.len() == 1),
+        "{told:?}"
+    );
 }
 
 #[tokio::test]
@@ -286,6 +441,17 @@ async fn a_message_that_begins_one_waits_for_the_agents() {
     let told = room.engine.told();
     assert_eq!(told.iter().filter(|it| opens(it)).count(), 1);
     assert_eq!(told.iter().filter(|it| writes(it)).count(), 1);
+}
+
+#[tokio::test]
+async fn without_an_agent_there_is_no_coordinator() {
+    let mut room = Room::new();
+    room.engine.state().has_no_agents = true;
+    let conn = room.phone().await;
+    room.engine.told();
+    let problem = room.press(conn, &to_coordinator()).await;
+    assert_eq!(problem.as_deref(), Some(crate::jobs::NO_AGENT));
+    assert_eq!(room.engine.told(), []);
 }
 
 fn shown(card: &Card) -> ItemBody {
@@ -545,18 +711,53 @@ async fn threads_are_resolved_and_the_coordinator_stays() {
         room.engine.told();
         assert_eq!(room.press(conn, &edit("a", CHAT, what)).await, None);
         assert_eq!(room.engine.told(), expected, "{what}");
-        for (n, what) in ["resolve", "reopen", "close", "delete"].iter().enumerate() {
-            let own = edit(&format!("c{n}"), COORDINATOR, what);
+        let edits = ["resolve", "reopen", "close", "delete", "rename"];
+        for (n, what) in edits.iter().enumerate() {
+            let mut own =
+                json!({ "id": format!("c{n}"), "chat": COORDINATOR, "_2": { *what: {} } });
+            if *what == "rename" {
+                own["_2"] = json!({ "rename": { "_0": "Mine" } });
+            }
+            let own = asked(json!({ "edit": own }));
             let problem = room.press(conn, &own).await.expect("a problem");
             assert!(problem.contains("goes with its project"), "{problem}");
         }
         assert_eq!(room.engine.told(), []);
     }
 
+    // What to do about it depends on why it can't be.
+    use ThreadStatus::{Error, Running};
+    for (status, why) in [
+        (Running, "still working"),
+        (Idle, "message still waits"),
+        (Error, "message still waits"),
+    ] {
+        let mut room = with_coordinator();
+        room.engine.state().threads[0] = one(false, status);
+        let conn = room.phone().await;
+        let at_work = ErrorBody::new(ErrorCode::Conflict, "the thread is still at work");
+        room.engine.state().refuses = Some(("SetThreadResolved", at_work));
+        let problem = room.press(conn, &edit("a", CHAT, "resolve")).await;
+        let problem = problem.expect("a problem");
+        assert!(problem.contains(why), "{status:?}: {problem}");
+    }
+}
+
+/// A chat that is watched for long keeps more than the engine tells somebody new.
+#[tokio::test]
+async fn a_card_far_up_in_a_watched_chat_is_still_pressed() {
     let mut room = with_coordinator();
+    let id = CARD.parse().expect("an id");
+    let kind = asks(None);
+    put(&room, COORDINATOR, 1, shown(&Card { id, kind }));
     let conn = room.phone().await;
-    let at_work = ErrorBody::new(ErrorCode::Conflict, "the thread is still at work");
-    room.engine.state().refuses = Some(("SetThreadResolved", at_work));
-    let problem = room.press(conn, &edit("a", CHAT, "resolve")).await;
-    assert!(problem.expect("a problem").contains("still working"));
+    seen(&mut room, conn, COORDINATOR).await;
+    room.engine.state().items.clear();
+    room.engine.told();
+    let yes = press(1, COORDINATOR, button("allowOnce"));
+    assert_eq!(room.press(conn, &yes).await, None);
+    assert!(matches!(
+        &room.engine.told()[..],
+        [Request::PressCard { .. }]
+    ));
 }

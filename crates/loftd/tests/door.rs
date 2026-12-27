@@ -420,6 +420,50 @@ async fn a_project_goes_on_from_another_machine() {
     env.daemon.shutdown().await;
 }
 
+/// It asked before anybody was there to be told.
+#[tokio::test]
+async fn a_question_from_before_is_shown_to_whoever_comes() {
+    let mut env = Env::start().await;
+    let folder = env._dir.path().join("app");
+    std::fs::create_dir(&folder).unwrap();
+    let add = Request::AddProject {
+        path: folder.to_string_lossy().into_owned(),
+        name: None,
+    };
+    let Response::Project { project } = env.app.request(add).await.unwrap() else {
+        panic!()
+    };
+    let create = Request::CreateThread {
+        project_id: project.id,
+        harness: HarnessId(HarnessId::FAKE.into()),
+        title: None,
+    };
+    let Response::Thread { thread } = env.app.request(create).await.unwrap() else {
+        panic!()
+    };
+    let send = Request::SendMessage {
+        thread_id: thread.id,
+        text: "approve".into(),
+        attachments: Vec::new(),
+    };
+    env.app.request(send).await.unwrap();
+    let asks = async {
+        while env.daemon.core.open_requests().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(HUNG, asks).await.expect("it asks");
+
+    let mut line = let_in(&mut env).await;
+    // The question itself, not only that the thread waits.
+    let mut heard = Heard::default();
+    let row = heard
+        .until(&mut line, |heard| heard.thread().cloned())
+        .await;
+    assert!(row.question.is_some(), "{row:?}");
+    env.daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn an_agents_program_is_told_that_this_isnt_for_it() {
     let env = Env::start().await;

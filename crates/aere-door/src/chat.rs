@@ -7,6 +7,7 @@ use loft_protocol::{
     Delta, Event, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, QueuedMessage,
     RuntimeRequest, Snapshot, Thread, ThreadStatus, Turn, TurnStatus,
 };
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -73,9 +74,14 @@ impl LiveChat {
         Some((chat, requests))
     }
 
+    /// Whether the snapshot, or what was heard since, had it already.
+    pub fn has(&self, seq: u64) -> bool {
+        seq <= self.seq
+    }
+
     /// Returns whether it changed. What a snapshot had already is passed over.
     pub fn hear(&mut self, seq: u64, event: &Event) -> bool {
-        if seq <= self.seq {
+        if self.has(seq) {
             return false;
         }
         self.seq = seq;
@@ -152,6 +158,10 @@ impl LiveChat {
             self.lines.clear();
             self.changed_from = Some(0);
         }
+    }
+
+    pub fn card(&self, id: Id) -> Option<Card> {
+        card(self.items.values().rev(), id)
     }
 
     fn running_turn(&self) -> Option<&Turn> {
@@ -382,11 +392,19 @@ fn entry(item: &Item) -> Entry {
     }
 }
 
+pub(crate) fn card<'a>(items: impl Iterator<Item = &'a Item>, id: Id) -> Option<Card> {
+    let mut cards = items.filter_map(|item| match &item.body {
+        ItemBody::Card { card, .. } => Card::deserialize(card).ok(),
+        _ => None,
+    });
+    cards.find(|card| card.id == id)
+}
+
 /// A card as a device draws it. `None`: one that it doesn't know, so its words are shown.
 fn card_json(card: &Value) -> Option<String> {
     let away = &card["kind"]["away"];
     if away.is_null() {
-        return Some(serde_json::from_value::<Card>(card.clone()).ok()?.json());
+        return Some(Card::deserialize(card).ok()?.json());
     }
     let part = |part: &Value| {
         let state = part["standing"].as_str()?.to_lowercase();

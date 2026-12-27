@@ -32,8 +32,12 @@ pub struct State {
     pub asked: Vec<Request>,
     pub changes: VecDeque<Change>,
     pub usual_mode: Option<PermissionMode>,
+    /// None is installed.
+    pub has_no_agents: bool,
     /// Messages wait behind others.
     pub is_queueing: bool,
+    /// Happens between the look at the projects and the one at the open questions.
+    pub meanwhile: Vec<Event>,
     /// The next request with this in its `{:?}` is refused.
     pub refuses: Option<(&'static str, ErrorBody)>,
 }
@@ -184,6 +188,12 @@ impl State {
         self.changes.push_back(Change::Event(Arc::new(envelope)));
     }
 
+    fn go_on_meanwhile(&mut self) {
+        for event in std::mem::take(&mut self.meanwhile) {
+            self.happen(event);
+        }
+    }
+
     fn answer(&mut self, request: Request) -> Result<Response, ErrorBody> {
         self.asked.push(request.clone());
         let is = |(part, _): &mut (&str, _)| format!("{request:?}").contains(*part);
@@ -193,7 +203,7 @@ impl State {
         Ok(match request {
             Request::ProbeHarness { harness } => Response::HarnessStatus {
                 status: HarnessStatus {
-                    installed: harness.as_str() != "opencode",
+                    installed: harness.as_str() != "opencode" && !self.has_no_agents,
                     path: None,
                     version: None,
                     error: None,
@@ -334,11 +344,26 @@ impl Engine for Fake {
     }
 
     fn look(&self, topic: Topic) -> BoxFuture<'_, Result<Snapshot, ErrorBody>> {
-        async { self.state().look(topic) }.boxed()
+        async {
+            let mut state = self.state();
+            let is_all = topic == Topic::Workspace;
+            let snapshot = state.look(topic);
+            if is_all {
+                state.go_on_meanwhile();
+            }
+            snapshot
+        }
+        .boxed()
     }
 
     fn open_requests(&self) -> BoxFuture<'_, Result<Vec<RuntimeRequest>, ErrorBody>> {
-        async { Ok(self.state().requests.clone()) }.boxed()
+        async {
+            let mut state = self.state();
+            let open = state.requests.clone();
+            state.go_on_meanwhile();
+            Ok(open)
+        }
+        .boxed()
     }
 
     fn follow(&self) -> BoxStream<'static, Change> {
