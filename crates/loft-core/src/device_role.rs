@@ -8,13 +8,14 @@
 //! [`Core::handle_device`] lets through only those named here: whatever the
 //! door gets wrong, a device reaches no file, no terminal, no setting and no
 //! browser. A new request is refused until somebody adds it. What isn't a
-//! request is in `device_shelf.rs`.
+//! request is in `device_shelf.rs`: what agents made, read only, and the one
+//! setting that a phone may change.
 
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     Attachment, CardPress,
     DecisionKind::{AllowOnce, AllowSession},
-    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request, Response,
+    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, NoteDraft, Project, ProjectId, Request, Response,
     RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
 };
 use std::path::{Path, PathBuf};
@@ -88,6 +89,21 @@ impl Core {
                 return self
                     .press_card(&project_id, &thread_id, &request_id, &press, true)
                     .await;
+            }
+            // The device can't make a rule, nor lose one by not knowing: one
+            // that was written by hand isn't shown as one.
+            Request::SaveNote {
+                project_id,
+                draft,
+                over,
+            } => {
+                let text = over.as_ref().map(|over| &*over.text);
+                let is_rule = text.is_some_and(aere_notes::says_rule);
+                Request::SaveNote {
+                    project_id,
+                    draft: NoteDraft { is_rule, ..draft },
+                    over,
+                }
             }
             // The device doesn't show who wrote it.
             Request::SendQueued { ref thread_id, id } | Request::Dequeue { ref thread_id, id }

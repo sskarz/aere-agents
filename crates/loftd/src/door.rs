@@ -175,9 +175,16 @@ impl Engine for OnCore {
     }
 
     fn follow(&self) -> BoxStream<'static, Change> {
-        futures::stream::unfold(self.core.subscribe(), |mut bus| async move {
+        let both = (self.core.subscribe(), self.core.config_changes());
+        futures::stream::unfold(both, |(mut bus, mut settings)| async move {
             loop {
-                let change = match bus.recv().await {
+                let told = tokio::select! {
+                    told = bus.recv() => told,
+                    Ok(()) = settings.changed() => {
+                        return Some((Change::Settings, (bus, settings)));
+                    }
+                };
+                let change = match told {
                     Ok(BusMsg::Event(event)) => Change::Event(event),
                     Ok(BusMsg::Delta(delta)) => Change::Delta(delta),
                     // Terminals, pages, simulators: no device's business.
@@ -185,7 +192,7 @@ impl Engine for OnCore {
                     Err(broadcast::error::RecvError::Lagged(_)) => Change::Missed,
                     Err(broadcast::error::RecvError::Closed) => return None,
                 };
-                return Some((change, bus));
+                return Some((change, (bus, settings)));
             }
         })
         .boxed()

@@ -441,11 +441,11 @@ async fn a_phone_keeps_notes_here() {
     let own: Id = project.id.as_str().parse().unwrap();
     let mut line = let_in_as(&mut env, device_of(DeviceKind::Phone)).await;
     // What agents made in it: nothing yet, and that is said.
-    line.told(|event| match event {
-        Told::Artifacts { project, items } if project == own => Some(assert!(items.is_empty())),
+    let made = line.told(|event| match event {
+        Told::Artifacts { project, items } if project == own => Some(items),
         _ => None,
-    })
-    .await;
+    });
+    assert!(made.await.is_empty());
     line.say(&json!({ "notes": { "_0": true } })).await;
     for (id, owner) in [("a", own), ("b", Id::NO_PROJECT)] {
         let save = json!({ "owner": owner, "name": "Units", "text": "Kelvin, never Celsius" });
@@ -481,6 +481,18 @@ async fn a_phone_keeps_notes_here() {
     assert_eq!(text.await.as_deref(), Some("Kelvin, never Celsius"));
     let config = std::fs::read_to_string(env.paths.config_file()).unwrap();
     assert!(config.contains("remember_chats = false"), "{config}");
+
+    // The person turns it on again here.
+    let on = Request::ChangeSetting {
+        key: "threads.remember_chats".into(),
+        value: json!(true),
+    };
+    env.app.request(on).await.unwrap();
+    line.told(|event| match event {
+        Told::Notes { notes } => notes.is_on.then_some(()),
+        _ => None,
+    })
+    .await;
     env.daemon.shutdown().await;
 }
 

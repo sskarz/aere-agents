@@ -23,6 +23,8 @@ pub const CHATS: &str = "ab12cd34-0000-4000-8000-0000000000cc";
 #[derive(Default)]
 pub struct Fake(Mutex<State>);
 
+type Files = Vec<(&'static str, Vec<u8>)>;
+
 #[derive(Default)]
 pub struct State {
     seq: u64,
@@ -48,12 +50,18 @@ pub struct State {
     pub is_held_up: Option<tokio::sync::oneshot::Receiver<()>>,
     /// How many of the next looks at the projects fail.
     pub cant_look: usize,
+    /// And at one chat too.
+    pub cant_look_at_chats: bool,
     pub forgets: bool,
+    /// The settings can't be written.
+    pub cant_set: bool,
+    /// What an artifact is can't be read, but its files can.
+    pub cant_say_what: bool,
     pub notes: Vec<FakeNote>,
     /// Someone else writes this into the first note just before the next one is saved.
     pub overtaken_by: Option<&'static str>,
     /// The project, what it is, and the bytes of its files: every version has the same.
-    pub made: Vec<(Uuid, MadeThing, Vec<(&'static str, Vec<u8>)>)>,
+    pub made: Vec<(Uuid, MadeThing, Files)>,
     /// The files that were read from the store.
     pub served: Vec<String>,
 }
@@ -64,6 +72,11 @@ pub struct FakeNote {
     pub info: NoteInfo,
     pub body: String,
     pub is_gone: bool,
+}
+
+/// Some systems don't tell `A.md` from `a.md`.
+fn is_called(note: &FakeNote, file: &str) -> bool {
+    note.info.file.eq_ignore_ascii_case(file)
 }
 
 pub fn note(project: &'static str, file: &str, body: &str) -> FakeNote {
@@ -342,9 +355,9 @@ impl State {
                 };
                 Response::Notes { notes }
             }
-            Request::ReadNote { project_id, file } => self
-                .note(&project_id, &file)
-                .map(|one| Self::as_read(one))?,
+            Request::ReadNote { project_id, file } => {
+                self.note(&project_id, &file).map(Self::as_read)?
+            }
             Request::SaveNote {
                 project_id,
                 draft,
@@ -358,20 +371,22 @@ impl State {
                     None => format!("{}.md", draft.name.to_lowercase().replace(' ', "-")),
                 };
                 let is_it =
-                    |one: &FakeNote| one.project == project_id.as_str() && one.info.file == file;
+                    |one: &FakeNote| one.project == project_id.as_str() && is_called(one, &file);
                 let old = self.notes.iter().find(|one| is_it(one) && !one.is_gone);
-                if let Some(old) = old
-                    && over.is_none_or(|over| over.text != format!("---\n{}", old.body))
-                {
+                let has_changed =
+                    |old: &FakeNote| over.is_none_or(|it| it.text != format!("---\n{}", old.body));
+                if old.is_some_and(has_changed) {
                     let words = "This note was changed meanwhile.";
                     return Err(ErrorBody::new(ErrorCode::Conflict, words));
                 }
+                let was_rule = old.is_some_and(|old| old.info.is_rule);
                 self.notes.retain(|one| !is_it(one));
                 let known = [CHATS, PROJECT].into_iter();
                 let project = known.clone().find(|id| *id == project_id.as_str());
                 let mut new = note(project.expect("a project"), &file, &draft.body);
                 new.info.name = draft.name;
-                new.info.is_rule = draft.is_rule;
+                // As the engine does with a device's.
+                new.info.is_rule = was_rule;
                 new.info.by = Some("the person".into());
                 if !draft.description.is_empty() {
                     new.info.description = draft.description;
@@ -392,7 +407,9 @@ impl State {
             } => {
                 assert_eq!(version, "last");
                 let mut notes = self.notes.iter_mut();
-                let one = notes.find(|one| one.info.file == file).expect("a note");
+                let one =
+                    notes.find(|one| one.project == project_id.as_str() && one.info.file == file);
+                let one = one.expect("a note");
                 one.is_gone = false;
                 self.happen(Event::NotesChanged { project_id });
                 Response::Ok
@@ -431,7 +448,7 @@ impl State {
         let gone = ErrorBody::new(ErrorCode::NotFound, "that note isn't there");
         let mut notes = self.notes.iter_mut();
         let is_it = |one: &&mut FakeNote| {
-            one.project == project.as_str() && one.info.file == file && !one.is_gone
+            one.project == project.as_str() && is_called(one, file) && !one.is_gone
         };
         notes.find(is_it).ok_or(gone)
     }
@@ -544,7 +561,7 @@ impl Engine for Fake {
         async {
             let mut state = self.state();
             let is_all = topic == Topic::Workspace;
-            if is_all && state.cant_look > 0 {
+            if (is_all || state.cant_look_at_chats) && state.cant_look > 0 {
                 state.cant_look -= 1;
                 return Err(ErrorBody::new(ErrorCode::Internal, "the disk is busy"));
             }
@@ -604,8 +621,15 @@ impl Engine for Fake {
     }
 
     fn set_remembers(&self, on: bool) -> BoxFuture<'_, Result<(), ErrorBody>> {
-        self.state().forgets = !on;
-        async { Ok(()) }.boxed()
+        async move {
+            let mut state = self.state();
+            if state.cant_set {
+                return Err(ErrorBody::new(ErrorCode::Internal, "read-only"));
+            }
+            state.forgets = !on;
+            Ok(())
+        }
+        .boxed()
     }
 
     fn artifacts(
@@ -644,6 +668,9 @@ impl Engine for Fake {
     fn artifact(&self, id: Uuid) -> BoxFuture<'_, Result<Option<MadeThing>, ErrorBody>> {
         async move {
             let state = self.state();
+            if state.cant_say_what {
+                return Err(ErrorBody::new(ErrorCode::Internal, "the disk is busy"));
+            }
             let found = state.made.iter().find(|(one, ..)| *one == id);
             Ok(found.map(|(_, thing, _)| thing.clone()))
         }

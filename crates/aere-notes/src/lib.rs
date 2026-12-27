@@ -54,7 +54,7 @@ pub use checks::{claims_rule, is_note_name};
 pub use meta::Author;
 pub use notes::{Note, Notebook, Notes, Overview, Saved, Version};
 pub use refusal::Refusal;
-pub use text::{Front, body, compose, is_start_line, start_line};
+pub use text::{Front, body, compose, is_start_line, says_rule, start_line};
 pub use tidy::{Finish, Outcome, Run, Snapshot, Tally, Tidy};
 
 pub const INDEX: &str = "MEMORY.md";

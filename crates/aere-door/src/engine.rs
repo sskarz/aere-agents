@@ -130,6 +130,8 @@ impl<T> Made<T> {
 pub enum Change {
     Event(Arc<EventEnvelope>),
     Delta(Delta),
+    /// Something in the person's settings here.
+    Settings,
     /// Some were lost: what is held has to be looked at again.
     Missed,
 }

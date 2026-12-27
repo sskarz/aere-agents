@@ -17,7 +17,8 @@ use uuid::Uuid;
 use super::devices::asked;
 use super::fake::{CHAT, CHATS, PLAIN, PROJECT, item, note};
 use super::room::{Phone, Room};
-use crate::engine::{MadeThing, MadeVersion};
+use crate::engine::{Change, MadeThing, MadeVersion};
+use crate::host::Out;
 use crate::notes::{GONE, NOT_OPEN};
 
 const SECOND: Duration = Duration::from_secs(1);
@@ -150,6 +151,7 @@ async fn notes_that_couldnt_be_read_are_asked_for_again() {
     let busy = ErrorBody::new(ErrorCode::Internal, "the disk is busy");
     room.engine.state().refuses = Some((PROJECT, busy));
     let notes = follow_notes(&mut room, conn).await;
+    // Not said as one that has none.
     assert_eq!(notes.projects.map(|all| all.len()), Some(0));
     room.wait(Duration::from_secs(6)).await;
     let said = notes_in(room.events(conn));
@@ -169,7 +171,7 @@ async fn a_phone_reads_and_writes_a_note() {
     for (owner, file) in [
         (PROJECT, "none.md"),
         (NOBODYS, "grid.md"),
-        (PROJECT, "Index.md"),
+        (PROJECT, aere_notes::INDEX),
     ] {
         assert_eq!(text_of(&mut room, conn, owner, file).await, None);
     }
@@ -311,14 +313,17 @@ async fn a_phone_deletes_a_note_and_takes_it_back() {
     assert_eq!(problem.as_deref(), Some(GONE));
 }
 
-/// It holds what its owner may see, not what agents wrote.
+/// A phone doesn't show it.
 #[tokio::test]
 async fn the_index_isnt_a_note() {
     let mut room = Room::new();
     let index = note(PROJECT, aere_notes::INDEX, "All of them");
     room.engine.state().notes = vec![index];
     let conn = room.phone().await;
-    let file = aere_notes::INDEX.to_uppercase();
+    for file in [aere_notes::INDEX, "memory.md"] {
+        assert_eq!(text_of(&mut room, conn, PROJECT, file).await, None);
+    }
+    let file = aere_notes::INDEX.to_lowercase();
     let save = json!({ "save": { "owner": PROJECT, "file": file, "name": "x", "text": "y" } });
     let put = json!({ "putBack": { "owner": PROJECT, "file": file } });
     let delete = json!({ "delete": { "owner": PROJECT, "file": file } });
@@ -533,7 +538,7 @@ async fn a_phone_opens_one_from_its_project() {
     }
 }
 
-/// Nor through a chat that says nothing of it, nor as another machine.
+/// Nor through a chat that says nothing of it.
 #[tokio::test]
 async fn one_that_isnt_named_there_isnt_shown() {
     let mut room = with_artifacts();
@@ -669,12 +674,18 @@ async fn another_machine_gets_neither() {
     for ask in asks {
         room.line(conn, &aere_wire::line(&asked(ask))).await;
     }
+    // One that gets them is beside it.
+    let phone = room.phone().await;
+    follow_notes(&mut room, phone).await;
+    room.wait(SECOND).await;
+    let mut events = room.events(conn);
     let delete = json!({ "delete": { "owner": PROJECT, "file": "grid.md" } });
     assert!(room.press(conn, &change_note("c", delete)).await.is_some());
     let delete = edit("d", PROJECT, MADE, json!({ "delete": {} }));
     assert!(room.press(conn, &delete).await.is_some());
     room.wait(SECOND).await;
-    for event in room.events(conn) {
+    events.extend(room.events(conn));
+    for event in events {
         let told = matches!(
             event,
             Event::Notes { .. }
@@ -696,4 +707,255 @@ async fn what_belongs_to_a_project_that_was_removed_says_so() {
     let problem = room.press(conn, &change_note("a", save)).await;
     assert_eq!(problem.as_deref(), Some(NOT_OPEN));
     assert_eq!(saves(&room), 0);
+}
+
+fn note_of(owner: &str, text: &str, was: &str) -> Value {
+    json!({ "save": { "owner": owner, "file": "grid.md", "name": "Grid", "text": text, "was": was } })
+}
+
+/// What is told of the one note there is, and what was done.
+fn told(events: Vec<Event>) -> Vec<String> {
+    let told = events.into_iter().filter_map(|event| match event {
+        Event::Notes { notes } => {
+            let groups = notes.projects.into_iter().flatten();
+            let lines = groups.flat_map(|group| group.notes).map(|note| note.line);
+            Some(lines.collect::<Vec<_>>().join(", "))
+        }
+        Event::Done { id, .. } => Some(format!("{id} done")),
+        _ => None,
+    });
+    told.collect()
+}
+
+/// It read the notes before the person saved, and is heard after it.
+#[tokio::test]
+async fn a_saved_note_doesnt_jump_back() {
+    let mut room = Room::new();
+    room.engine.state().notes = vec![note(PROJECT, "grid.md", "Twelve wide")];
+    let conn = room.phone().await;
+    follow_notes(&mut room, conn).await;
+    let project_id = ProjectId(PROJECT.into());
+    room.engine.happen(EngineEvent::NotesChanged { project_id });
+    room.settle().await;
+    room.now.steady += SECOND;
+    room.host.tick(room.now);
+    let mut before = Vec::new();
+    for out in room.host.take_out(room.now) {
+        if let Out::Start(job) = out {
+            before.push(job.await);
+        }
+    }
+    assert_eq!(before.len(), 1);
+    let save = change_note("a", note_of(PROJECT, "Ten wide", "Twelve wide"));
+    room.line(conn, &aere_wire::line(&save)).await;
+    for done in before {
+        room.host.done(done, room.now);
+    }
+    room.settle().await;
+    room.wait(SECOND).await;
+    assert_eq!(told(room.events(conn)), ["Ten wide", "a done"]);
+}
+
+#[tokio::test]
+async fn a_note_that_was_deleted_meanwhile_is_made_again() {
+    let mut room = Room::new();
+    let mut gone = note(PROJECT, "grid.md", "Twelve wide");
+    gone.is_gone = true;
+    room.engine.state().notes = vec![gone];
+    let conn = room.phone().await;
+    let save = change_note("a", note_of(PROJECT, "Ten wide", "Twelve wide"));
+    assert_eq!(room.press(conn, &save).await, None);
+    // The same words once more, though they were read before that.
+    let save = change_note("b", note_of(PROJECT, "Ten wide", "Twelve wide"));
+    assert_eq!(room.press(conn, &save).await, None);
+    let state = room.engine.state();
+    assert_eq!(state.notes.len(), 1);
+    assert_eq!(
+        (state.notes[0].body.as_str(), state.notes[0].is_gone),
+        ("Ten wide", false)
+    );
+}
+
+#[tokio::test]
+async fn what_is_far_too_long_isnt_even_kept_in_line() {
+    let mut room = with_artifacts();
+    let conn = room.phone().await;
+    room.is_slow = true;
+    let long = "x".repeat(1 << 20);
+    let file = |what: &str| json!({ (what): { "owner": PROJECT, "file": long } });
+    let presses = [
+        change_note("a", note_of(PROJECT, &long, "")),
+        change_note("b", note_of(PROJECT, "", &long)),
+        change_note("c", file("delete")),
+        change_note("d", file("putBack")),
+        edit("e", PROJECT, MADE, json!({ "rename": { "_0": long } })),
+    ];
+    for press in presses {
+        // While the engine takes its time nothing else would be answered.
+        assert!(room.press(conn, &press).await.is_some());
+    }
+}
+
+/// A machine that is new has nothing to look up.
+#[tokio::test]
+async fn a_phone_hears_that_there_is_nothing() {
+    let mut room = Room::new();
+    room.engine.state().projects.clear();
+    room.engine.state().threads.clear();
+    let conn = room.come_in(&Phone::new(DeviceKind::Phone)).await;
+    let follow = asked(json!({ "notes": { "_0": true } }));
+    room.line(conn, &aere_wire::line(&follow)).await;
+    room.wait(SECOND).await;
+    let events = room.events(conn);
+    assert_eq!(lists_in(&events), [(Id::NO_PROJECT, &[][..])]);
+    let said = notes_in(events);
+    assert_eq!(said.len(), 1);
+    assert_eq!(
+        (&said[0].groups[0].notes[..], said[0].groups.len()),
+        (&[][..], 1)
+    );
+    assert_eq!(said[0].projects.as_deref(), Some(&[][..]));
+
+    // Asked again, as by a screen that was opened again.
+    room.line(conn, &aere_wire::line(&follow)).await;
+    assert_eq!(notes_in(room.events(conn)).len(), 1);
+}
+
+#[tokio::test]
+async fn a_project_that_was_removed_takes_its_notes_along() {
+    let mut room = with_artifacts();
+    room.engine.state().notes = vec![note(PROJECT, "grid.md", "Twelve wide")];
+    let conn = room.phone().await;
+    follow_notes(&mut room, conn).await;
+    let project_id = ProjectId(PROJECT.into());
+    room.engine
+        .happen(EngineEvent::ProjectRemoved { project_id });
+    room.settle().await;
+    room.wait(SECOND).await;
+    let said = notes_in(room.events(conn));
+    assert_eq!(
+        said.last().and_then(|it| it.projects.as_deref()),
+        Some(&[][..])
+    );
+    let shown = look(&mut room, conn, PROJECT, MADE, None).await;
+    assert_eq!(shown.state, ArtifactState::Missing);
+}
+
+/// The person did it on the machine itself.
+#[tokio::test]
+async fn a_phone_hears_that_remembering_was_turned_off() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    follow_notes(&mut room, conn).await;
+    room.engine.state().forgets = true;
+    room.engine.state().changes.push_back(Change::Settings);
+    room.settle().await;
+    let said = notes_in(room.events(conn));
+    assert_eq!(said.iter().map(|it| it.is_on).collect::<Vec<_>>(), [false]);
+}
+
+#[tokio::test]
+async fn a_setting_that_cant_be_changed_says_so() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    room.engine.state().cant_set = true;
+    let remember = change_note("a", json!({ "remember": { "_0": false } }));
+    assert!(room.press(conn, &remember).await.is_some());
+}
+
+/// Some changes were lost: any of it may be different.
+#[tokio::test]
+async fn after_missed_changes_all_is_looked_at_again() {
+    let mut room = with_artifacts();
+    room.engine.state().notes = vec![note(PROJECT, "grid.md", "Twelve wide")];
+    let conn = room.phone().await;
+    follow_notes(&mut room, conn).await;
+    let of_big = |from: usize| Some(part("big.js", from as i64));
+    look(&mut room, conn, PROJECT, MADE, of_big(0)).await;
+    {
+        let mut state = room.engine.state();
+        state.notes[0].info.description = "Ten wide".into();
+        state.made.remove(0);
+        state.changes.push_back(Change::Missed);
+    }
+    room.settle().await;
+    let rest = look(&mut room, conn, PROJECT, MADE, of_big(MAX_PART_BYTES)).await;
+    assert_eq!(rest.state, ArtifactState::Gone);
+    room.wait(SECOND).await;
+    assert_eq!(told(room.events(conn)), Vec::<String>::new());
+    let conn = room.phone().await;
+    let notes = follow_notes(&mut room, conn).await;
+    assert_eq!(notes.projects.unwrap()[0].notes[0].line, "Ten wide");
+}
+
+/// The phone has the first part of a file and asks for the rest.
+#[tokio::test]
+async fn a_deleted_one_isnt_given_any_more() {
+    let mut room = with_artifacts();
+    let conn = room.phone().await;
+    let of_big = |from: usize| Some(part("big.js", from as i64));
+    look(&mut room, conn, PROJECT, MADE, of_big(0)).await;
+    room.engine.state().made.remove(0);
+    room.engine.happen(EngineEvent::ArtifactsChanged {
+        project_id: ProjectId(PROJECT.into()),
+        artifact_id: ArtifactId(MADE.into()),
+        open_in: None,
+    });
+    room.settle().await;
+    let rest = look(&mut room, conn, PROJECT, MADE, of_big(MAX_PART_BYTES)).await;
+    assert_eq!(rest.state, ArtifactState::Gone);
+}
+
+/// Whether it is of that project can't be known then.
+#[tokio::test]
+async fn while_the_engine_cant_say_what_one_is_nothing_of_it_is_given() {
+    let mut room = with_artifacts();
+    let conn = room.phone().await;
+    room.engine.state().cant_say_what = true;
+    let of = Id::NO_PROJECT.to_string();
+    for ask in [None, Some(part("index.html", 0))] {
+        let shown = look(&mut room, conn, &of, MADE, ask).await;
+        assert_eq!((shown.state, shown.part), (ArtifactState::Later, None));
+    }
+    assert!(room.engine.state().served.is_empty());
+}
+
+#[tokio::test]
+async fn a_picture_that_is_no_small_one_is_left_out() {
+    let mut room = with_artifacts();
+    let conn = room.phone().await;
+    room.engine.state().made[0].1.picture = Some(vec![0; 200 * 1_024 + 1]);
+    let shown = look(&mut room, conn, PROJECT, MADE, None).await;
+    assert_eq!((shown.state, shown.picture), (ArtifactState::Here, None));
+}
+
+/// A line may be 8 MB. A longer one would be dropped, and the phone get none.
+#[tokio::test]
+async fn so_many_notes_that_they_dont_fit_are_said_as_far_as_they_do() {
+    let mut room = Room::new();
+    let words = "\"".repeat(1_000);
+    let many = (0..20_000).map(|n| note(PROJECT, &format!("{n}.md"), &words));
+    room.engine.state().notes = many.collect();
+    let conn = room.phone().await;
+    let notes = follow_notes(&mut room, conn).await;
+    let said = notes.projects.unwrap()[0].notes.len();
+    assert!((1_000..20_000).contains(&said), "{said}");
+}
+
+/// The host is only woken when it says so.
+#[tokio::test]
+async fn it_says_when_it_wants_to_look_again() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    follow_notes(&mut room, conn).await;
+    room.wait(Duration::from_secs(700)).await;
+    let is_soon = |room: &Room| {
+        let soon = room.now.steady + SECOND;
+        room.host.deadline().is_some_and(|at| at <= soon)
+    };
+    assert!(!is_soon(&room));
+    let project_id = ProjectId(PROJECT.into());
+    room.engine.happen(EngineEvent::NotesChanged { project_id });
+    room.settle().await;
+    assert!(is_soon(&room));
 }

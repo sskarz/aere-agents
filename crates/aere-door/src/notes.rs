@@ -16,6 +16,7 @@ use crate::text::one_line;
 
 pub(crate) const GONE: &str = "That note isn\u{2019}t there any more.";
 pub(crate) const NOT_OPEN: &str = "What it belongs to isn\u{2019}t open on that machine any more.";
+pub(crate) const TOO_LONG: &str = "That note is too long. Split it into two.";
 /// Of a name that comes from the text.
 const MAX_START: usize = 40;
 /// Saved over what an agent wrote at that moment, when the person said that theirs counts.
@@ -102,6 +103,26 @@ pub(crate) async fn read(engine: Arc<dyn Engine>, project: ProjectId, file: Stri
     Some(found.body.trim().to_owned())
 }
 
+/// Longer than any note with its name, before anybody looks at it. Many may wait in line.
+pub(crate) fn is_too_long(change: &NoteChange) -> bool {
+    // One that the person wrote by hand may be longer than those saved here.
+    const MOST: usize = 64 * 1_024;
+    match change {
+        NoteChange::Save {
+            file,
+            name,
+            text,
+            was,
+            ..
+        } => {
+            let long = |it: &Option<String>| it.as_ref().is_some_and(|it| it.len() > MOST);
+            name.len() > MOST || text.len() > MOST || long(was) || long(file)
+        }
+        NoteChange::Delete { file, .. } | NoteChange::PutBack { file, .. } => file.len() > MOST,
+        NoteChange::Remember { .. } => false,
+    }
+}
+
 /// `project`: the one that `change` is about.
 pub(crate) async fn change(
     engine: &dyn Engine,
@@ -150,7 +171,7 @@ async fn save(
     }
     // The store counts it too, with the lines above it.
     if text.len() > aere_notes::MAX_NOTE_BYTES {
-        return Err(no("That note is too long. Split it into two."));
+        return Err(no(TOO_LONG));
     }
     let name = match one_line(name, aere_notes::MAX_NAME_CHARACTERS) {
         name if name.is_empty() => one_line(&aere_notes::start_line(text), MAX_START),
@@ -181,7 +202,8 @@ async fn save(
         let draft = NoteDraft {
             name: name.clone(),
             description: own_line.map_or_else(String::new, |old| old.info.description.clone()),
-            is_rule: old.as_ref().is_some_and(|old| old.info.is_rule),
+            // A rule stays one: the engine sees to it.
+            is_rule: false,
             body: text.to_owned(),
         };
         let over = NoteSeen {
@@ -254,6 +276,9 @@ async fn delete(engine: &dyn Engine, project: &ProjectId, file: String) -> Resul
 }
 
 async fn put_back(engine: &dyn Engine, project: &ProjectId, file: &str) -> Result<(), ErrorBody> {
+    if file.eq_ignore_ascii_case(aere_notes::INDEX) {
+        return Err(no(GONE));
+    }
     if find(engine, project, file).await?.is_some() {
         return Ok(());
     }

@@ -2,8 +2,8 @@
 //! The memory that agents share, and the person's hand in it.
 
 use super::*;
-use crate::BusMsg;
 use crate::agent_role::SessionKey;
+use crate::{BusMsg, CoreResult};
 use loft_protocol::{
     DecisionKind, ErrorCode, Event, NoteDraft, NoteInfo, NoteSeen, NoteVersion, NotesOverview,
     RequestId, RequestStatus,
@@ -488,6 +488,48 @@ async fn the_person_writes_changes_and_restores_notes() {
 }
 
 /// The windows ask again when they hear of it: never because somebody asked.
+/// Its phone saves over it without knowing: a rule that was written by hand
+/// isn't shown as one.
+#[tokio::test]
+async fn a_device_neither_makes_nor_loses_a_rule() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let received = std::path::Path::new("/nowhere");
+    let save = |body: &str, is_rule: bool, over: Option<NoteSeen>| Request::SaveNote {
+        project_id: lead.project.clone(),
+        draft: NoteDraft {
+            name: "Units".into(),
+            body: body.into(),
+            is_rule,
+            ..NoteDraft::default()
+        },
+        over,
+    };
+    let text = |answer: CoreResult<Response>| match answer {
+        Ok(Response::Note { text, .. }) => text,
+        other => panic!("{other:?}"),
+    };
+    let made = core.handle_device(save("Kelvin", true, None), received);
+    let plain = text(made.await);
+    assert!(!plain.contains("type: rule"), "{plain}");
+
+    let folder = lead.machine.path("notes");
+    let folder = folder.join(lead.project.as_str().to_uppercase());
+    let by_hand = "---\nname: Units\ndescription: x\ntype: rule\n---\nKelvin\n";
+    std::fs::write(folder.join("units.md"), by_hand).unwrap();
+    let over = NoteSeen {
+        file: "units.md".into(),
+        text: by_hand.into(),
+    };
+    let saved = core.handle_device(save("Kelvin, never Celsius", false, Some(over)), received);
+    let saved = text(saved.await);
+    assert!(saved.contains("type: rule"), "{saved}");
+    let change = json!({ "command": "str_replace", "path": "/memories/units.md",
+        "old_str": "never", "new_str": "or" });
+    let refused = lead.mate().memory(change).await;
+    assert!(refused.is_error, "{}", refused.text);
+}
+
 #[tokio::test]
 async fn each_change_is_told_once() {
     let lead = Lead::new(rest).await;

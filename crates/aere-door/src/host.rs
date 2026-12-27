@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use aere_secure::{GREETING_TIME, Gate, Guest, Next, Now, Step, Way};
@@ -48,6 +48,8 @@ const CHAT_PAUSE: Duration = Duration::from_millis(100);
 const LIST_PAUSE: Duration = Duration::from_millis(300);
 /// A device that lost its connection comes back and asks for what it missed.
 const STREAM_LIFETIME: Duration = Duration::from_secs(600);
+/// All notes go in one line, which may be 8 MB. Quotes and the like take twice their bytes there.
+const MAX_NOTES_BYTES: usize = 3 << 20;
 const PRESS_TIME: Duration = Duration::from_secs(120);
 /// For an agent's program to say its version. One that doesn't isn't ready.
 const PROBE_TIME: Duration = Duration::from_secs(30);
@@ -57,6 +59,8 @@ const LIMITS_PAUSE: Duration = Duration::from_secs(240);
 
 const NOT_ALLOWED: &str = "That machine doesn't let this one in any more.";
 const CANT: &str = "That machine can't do that.";
+/// Of an artifact. A longer name isn't cut, it is something else.
+const MAX_TITLE_BYTES: usize = 10_000;
 const TOO_LONG: &str = "That message is too long.";
 const COORDINATOR_STAYS: &str = "A project's own chat goes with its project.";
 
@@ -114,6 +118,7 @@ pub(crate) enum Done {
         device: String,
         id: String,
         problem: Problem,
+        fresh: Option<Fresh>,
     },
     Look {
         conn: u64,
@@ -131,7 +136,7 @@ pub(crate) enum Done {
 }
 
 /// A list as it is after a press changed it. A device hears it before the answer: until then it shows what it wants it to be.
-enum Fresh {
+pub(crate) enum Fresh {
     Notes(ProjectId, Vec<Note>),
     Artifacts(ProjectId, Vec<ArtifactItem>),
 }
@@ -166,7 +171,6 @@ pub(crate) struct Host {
     notes: Kept<Note>,
     artifacts: Kept<ArtifactItem>,
     served: Arc<Mutex<Served>>,
-    fresh: Arc<Mutex<Vec<Fresh>>>,
     out: Vec<Out>,
 }
 
@@ -264,7 +268,7 @@ struct Coming {
 
 enum Begun {
     Done(Problem),
-    Job(BoxFuture<'static, Problem>),
+    Job(BoxFuture<'static, (Problem, Option<Fresh>)>),
 }
 
 impl Begun {
@@ -273,7 +277,7 @@ impl Begun {
     }
 
     fn job(job: impl Future<Output = Problem> + Send + 'static) -> Self {
-        Self::Job(job.boxed())
+        Self::Job(job.map(|problem| (problem, None)).boxed())
     }
 }
 
@@ -306,7 +310,6 @@ impl Host {
             notes: Kept::default(),
             artifacts: Kept::default(),
             served: Arc::default(),
-            fresh: Arc::default(),
             out: Vec::new(),
         }
     }
@@ -693,6 +696,10 @@ impl Host {
             for (conn, _) in self.all_in() {
                 self.say_list_to(conn);
             }
+            // There may be other projects.
+            self.keep_up(now);
+            self.say_notes();
+            self.say_artifacts();
         }
         self.live.retain(|_, live| {
             live.unwatched
@@ -763,6 +770,7 @@ impl Host {
 
     pub fn changed(&mut self, change: Change, now: Now) {
         match &change {
+            Change::Settings => self.say_notes(),
             Change::Missed => self.start_over(now),
             Change::Event(envelope) => {
                 match &mut self.state {
@@ -875,12 +883,13 @@ impl Host {
                 device,
                 id,
                 problem,
+                fresh,
             } => {
                 if let Some(one) = self.devices.get_mut(&device) {
                     // Another than that is Stop, which waits for nothing.
                     one.busy.take_if(|busy| *busy == id);
                 }
-                self.take_fresh();
+                self.take_fresh(fresh, now);
                 self.finish(&device, &id, problem, now);
                 self.next_press(&device, now);
                 self.rest();
@@ -1028,7 +1037,7 @@ impl Host {
                 Change::Delta(delta) => {
                     chat.grow(delta);
                 }
-                Change::Missed => {}
+                Change::Settings | Change::Missed => {}
             }
         }
         self.list_at.get_or_insert(now.steady + LIST_PAUSE);
@@ -1356,13 +1365,11 @@ impl Host {
         }
     }
 
-    fn take_fresh(&mut self) {
-        let fresh = std::mem::take(&mut *lock(&self.fresh));
-        for fresh in fresh {
-            match fresh {
-                Fresh::Notes(project, list) => self.notes.put(project, list),
-                Fresh::Artifacts(project, list) => self.artifacts.put(project, list),
-            }
+    fn take_fresh(&mut self, fresh: Option<Fresh>, now: Now) {
+        match fresh {
+            Some(Fresh::Notes(project, list)) => self.notes.put(project, list, now.steady),
+            Some(Fresh::Artifacts(project, list)) => self.artifacts.put(project, list, now.steady),
+            None => {}
         }
         self.say_notes();
         self.say_artifacts();
@@ -1375,23 +1382,34 @@ impl Host {
         if conns.is_empty() || self.state != Follow::Here || !self.notes.is_known() {
             return;
         }
-        let of = |project: &ProjectId| {
-            let notes = self.notes.of(project)?;
+        let mut room = MAX_NOTES_BYTES;
+        // One whose notes couldn't be read is left out: an empty one would say that there are none.
+        let mut of = |project: &ProjectId| {
+            let mut notes = self.notes.of(project)?.to_vec();
+            notes.retain(|note| {
+                let bytes = note.name.len() + note.line.len() + note.by.len() + note.file.len();
+                let left = room.checked_sub(bytes + 200);
+                room = left.unwrap_or(0);
+                left.is_some()
+            });
             Some(NoteGroup {
                 id: self.work.place(project),
                 name: None,
-                notes: notes.to_vec(),
+                notes,
             })
         };
-        let none = || NoteGroup {
-            id: Id::NO_PROJECT,
-            name: None,
-            notes: Vec::new(),
+        let chats = match self.work.chats() {
+            Some(project) => of(project),
+            None => Some(NoteGroup {
+                id: Id::NO_PROJECT,
+                name: None,
+                notes: Vec::new(),
+            }),
         };
         let shown = self.work.shown_projects();
         let notes = Notes {
             is_on: self.engine.remembers(),
-            groups: vec![self.work.chats().and_then(of).unwrap_or_else(none)],
+            groups: chats.into_iter().collect(),
             projects: Some(shown.filter_map(|project| of(&project.id)).collect()),
         };
         for conn in conns {
@@ -1534,40 +1552,41 @@ impl Host {
                 _ => Begun::no(notes::NOT_OPEN),
             };
         }
-        let fresh = self.fresh.clone();
-        Begun::job(async move {
+        let job = async move {
             let project = match known {
                 Some(project) => project,
                 // No chat was begun outside projects yet.
                 None => match engine.chats().await {
                     Ok(project) => project,
-                    Err(_) => return Some(jobs::CANT_DO.to_owned()),
+                    Err(_) => return (Some(jobs::CANT_DO.to_owned()), None),
                 },
             };
             let problem = notes::change(&*engine, &project, change).await;
             if problem.is_none()
                 && let Ok(list) = notes::list(&*engine, project.clone()).await
             {
-                lock(&fresh).push(Fresh::Notes(project, list));
+                return (None, Some(Fresh::Notes(project, list)));
             }
-            problem
-        })
+            (problem, None)
+        };
+        Begun::Job(job.boxed())
     }
 
     fn change_artifact(&self, project: Id, artifact: Id, edit: ArtifactEdit) -> Begun {
         let Some(project) = self.owner(project) else {
             return Begun::no(NO_PROJECT);
         };
-        let (engine, fresh) = (self.engine.clone(), self.fresh.clone());
-        Begun::job(async move {
+        let engine = self.engine.clone();
+        let job = async move {
             let problem = artifacts::edit(&*engine, &project, artifact, edit).await;
             if problem.is_none()
                 && let Ok(list) = artifacts::list(&*engine, project.clone()).await
             {
-                lock(&fresh).push(Fresh::Artifacts(project, list));
+                return (None, Some(Fresh::Artifacts(project, list)));
             }
-            problem
-        })
+            (problem, None)
+        };
+        Begun::Job(job.boxed())
     }
 
     // Agents
@@ -1700,6 +1719,20 @@ impl Host {
         }
         if let Some(id) = asked.press() {
             let id = id.to_owned();
+            let too_long = match &asked {
+                Asked::ChangeNote { change, .. } if notes::is_too_long(change) => {
+                    Some(notes::TOO_LONG)
+                }
+                Asked::ArtifactEdit {
+                    edit: ArtifactEdit::Rename { title },
+                    ..
+                } if title.len() > MAX_TITLE_BYTES => Some("That name is too long."),
+                _ => None,
+            };
+            if let Some(why) = too_long {
+                let problem = Some(why.to_owned());
+                return self.say(conn, Event::Done { id, problem });
+            }
             let press = Press {
                 id,
                 asked,
@@ -1900,6 +1933,7 @@ impl Host {
             }
             let stop = jobs::stop(self.engine.clone(), thread);
             tracing::debug!("a device stops a turn");
+            let stop = stop.map(|problem| (problem, None));
             return self.start_press(device, press.id, stop.boxed());
         }
         one.queue.push_back(press);
@@ -1960,21 +1994,26 @@ impl Host {
         }
     }
 
-    fn start_press(&mut self, device: &str, id: String, job: BoxFuture<'static, Problem>) {
+    fn start_press(
+        &mut self,
+        device: &str,
+        id: String,
+        job: BoxFuture<'static, (Problem, Option<Fresh>)>,
+    ) {
         let device = device.to_owned();
         let job = async move {
             // On its own: what was begun is done to its end, though nobody waits any more.
-            let problem = match tokio::time::timeout(PRESS_TIME, tokio::spawn(job)).await {
-                Ok(Ok(problem)) => problem,
-                Ok(Err(_)) => Some(jobs::CANT_DO.to_owned()),
-                Err(_) => {
-                    Some("That took too long. Look on that machine whether it was done.".to_owned())
-                }
+            let no = |why: &str| (Some(why.to_owned()), None);
+            let (problem, fresh) = match tokio::time::timeout(PRESS_TIME, tokio::spawn(job)).await {
+                Ok(Ok(done)) => done,
+                Ok(Err(_)) => no(jobs::CANT_DO),
+                Err(_) => no("That took too long. Look on that machine whether it was done."),
             };
             Done::Press {
                 device,
                 id,
                 problem,
+                fresh,
             }
         };
         self.out.push(Out::Start(job.boxed()));
@@ -2387,10 +2426,6 @@ impl Host {
             | ProjectChange::Model { .. } => Begun::no(CANT),
         }
     }
-}
-
-fn lock<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
-    it.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Whether a card in `chat`, as devices have it, is about `artifact`.
