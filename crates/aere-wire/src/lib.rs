@@ -6,8 +6,8 @@
 //! more. So a field or a case may be added here, but what is there never changes its name or meaning. A new field goes inside its
 //! case (`{"ping":{"at":1}}`): a line with something beside the case is not read here.
 //!
-//! The lines in `recorded/` were written by today's Swift code, and the tests read and write every one of them (all but
-//! `links.jsonl`, which waits for the crate that opens the secure line).
+//! The lines in `recorded/` were written by today's Swift code. The tests here read and write those of this crate; the others are
+//! `aere-secure`'s.
 //!
 //! What an entry, a tool, a question, a card, a request, an event or a greeting says is not in its `{:?}`, only what it is: an answer
 //! may be a password. The lists (projects, notes, options) do print their words. Log none of them.

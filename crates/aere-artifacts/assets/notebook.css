@@ -1,0 +1,54 @@
+/* Aere's notebook look for pages that agents make. */
+:root {
+  --aere-paper: #F7F5EF;
+  --aere-card: #FFFDF8;
+  --aere-ink: #151515;
+  --aere-ink-2: #5B5953;
+  --aere-ink-faint: #BDB9AF;
+  --aere-accent: #C92A2A;
+  --aere-dots: #D9D5CB;
+  --aere-radius: 10px;
+  --aere-shadow: 4px 4px 0 #151515;
+  color-scheme: light dark;
+  --aere-font: -apple-system, "SF Pro Text", system-ui, sans-serif;
+  --aere-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --aere-paper: #141413;
+    --aere-card: #1D1D1B;
+    --aere-ink: #F2F0E8;
+    --aere-ink-2: #A8A59C;
+    --aere-ink-faint: #4D4B46;
+    --aere-accent: #FF6B6B;
+    --aere-dots: #2E2D2A;
+    --aere-shadow: 4px 4px 0 #F2F0E8;
+  }
+}
+html { background: var(--aere-paper); color: var(--aere-ink); font-family: var(--aere-font); }
+.aere-dots {
+  background-color: var(--aere-paper);
+  background-image: radial-gradient(var(--aere-dots) 1px, transparent 1.2px);
+  background-size: 18px 18px;
+}
+.aere-card {
+  background: var(--aere-card); color: var(--aere-ink);
+  border: 1.5px solid var(--aere-ink); border-radius: var(--aere-radius);
+  box-shadow: var(--aere-shadow); padding: 16px 18px;
+}
+.aere-button {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  font: 600 13px/1 var(--aere-font); color: var(--aere-ink); background: var(--aere-card);
+  border: 1.5px solid var(--aere-ink); border-radius: 999px; padding: 7px 14px;
+  box-shadow: 2px 2px 0 var(--aere-ink);
+}
+.aere-button:active { transform: translate(2px, 2px); box-shadow: none; }
+.aere-button.primary { background: var(--aere-ink); color: var(--aere-paper); }
+.aere-chip {
+  display: inline-flex; align-items: center; gap: 4px; font: 500 11px/1 var(--aere-font);
+  color: var(--aere-ink-2); border: 1px solid var(--aere-ink-faint); border-radius: 999px; padding: 3px 8px;
+}
+.aere-accent { color: var(--aere-accent); }
+h1, h2, h3 { color: var(--aere-ink); }
+a { color: var(--aere-accent); }
+hr { border: 0; border-top: 1px solid var(--aere-ink-faint); }
