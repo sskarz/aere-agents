@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Wire types shared by `agentloftd` and its clients (PLAN §1.6).
 //!
 //! Everything here is plain serde data: no I/O, no async, no GPUI. Frames are
@@ -1081,11 +1082,18 @@ pub enum Request {
         project_id: ProjectId,
     },
     /// Run one or all `[[verify]]` verification gates in `thread_id`'s working
-    /// directory (`Response::VerifyResults`).
+    /// directory (`Response::VerifyResults`). None runs while the person has
+    /// not allowed every one of them (`Response::VerifyAsk`).
     RunVerify {
         thread_id: ThreadId,
         #[serde(default)]
         check: Option<String>,
+    },
+    /// The person was shown these commands of a project's checks or actions
+    /// and allowed them, to the letter, from now on.
+    AllowCommands {
+        project_id: ProjectId,
+        commands: Vec<String>,
     },
     /// Check GitHub Releases for a newer Agentloft build (`Response::AppUpdate`).
     CheckAppUpdate,
@@ -1414,6 +1422,11 @@ pub enum Response {
     },
     VerifyResults {
         results: Vec<VerifyCheckResult>,
+    },
+    /// The checks whose commands the person has to allow first
+    /// (`Request::AllowCommands`), then ask for the run again.
+    VerifyAsk {
+        checks: Vec<VerifyCheckSpec>,
     },
     AppUpdate {
         update: AppUpdateInfo,

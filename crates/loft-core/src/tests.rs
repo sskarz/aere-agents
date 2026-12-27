@@ -5282,6 +5282,147 @@ async fn git_file_action_stages_unstages_and_discards() {
     assert_eq!(err.code, ErrorCode::BadRequest);
 }
 
+/// A core whose files are kept in `home`, as the daemon's are.
+fn core_in(home: &std::path::Path) -> Arc<Core> {
+    Core::new(
+        Store::open(&home.join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            config_file: Some(home.join("config.toml")),
+            ..Default::default()
+        },
+    )
+}
+
+/// The commands `RunVerify` wants allowed; empty when it ran.
+async fn asked(core: &Arc<Core>, thread: &Thread, check: Option<&str>) -> Vec<String> {
+    let answer = core
+        .handle(Request::RunVerify {
+            thread_id: thread.id.clone(),
+            check: check.map(str::to_owned),
+        })
+        .await
+        .unwrap();
+    match answer {
+        Response::VerifyAsk { checks } => {
+            assert!(!checks.is_empty(), "nothing to ask about");
+            checks.into_iter().map(|c| c.command).collect()
+        }
+        Response::VerifyResults { results } => {
+            assert!(results.iter().all(|r| r.passed), "{results:?}");
+            vec![]
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn allow(core: &Arc<Core>, project: &ProjectId, commands: &[&str]) {
+    core.handle(Request::AllowCommands {
+        project_id: project.clone(),
+        commands: commands.iter().map(|&c| c.to_owned()).collect(),
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_projects_checks_run_only_once_the_person_allowed_their_commands() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let p = work.path();
+    std::fs::create_dir_all(p.join(".agentloft")).unwrap();
+    let config = |checks: &[(&str, &str)]| {
+        let text: String = checks
+            .iter()
+            .map(|(name, command)| format!("[[verify]]\nname = '{name}'\ncommand = '{command}'\n"))
+            .collect();
+        std::fs::write(p.join(".agentloft/config.toml"), text).unwrap();
+    };
+    let (one, two) = ("echo x>one.txt", "echo x>two.txt");
+    config(&[("One", one), ("Two", two)]);
+    let core = core_in(home.path());
+    let thread = new_thread(&core, p).await;
+    let project = thread.project_id.clone();
+
+    // Nothing runs before the answer, not even the check already allowed.
+    assert_eq!(asked(&core, &thread, None).await, [one, two]);
+    allow(&core, &project, &[one]).await;
+    assert_eq!(asked(&core, &thread, None).await, [two]);
+    assert!(!p.join("one.txt").exists() && !p.join("two.txt").exists());
+
+    // The allowed one alone runs.
+    assert!(asked(&core, &thread, Some("One")).await.is_empty());
+    assert!(p.join("one.txt").exists() && !p.join("two.txt").exists());
+    allow(&core, &project, &[two]).await;
+    assert!(asked(&core, &thread, None).await.is_empty());
+    assert!(p.join("two.txt").exists());
+
+    // Another command under the same name asks again, however close.
+    let changed = "echo x >two.txt";
+    config(&[("One", one), ("Two", changed)]);
+    assert_eq!(asked(&core, &thread, None).await, [changed]);
+    config(&[("One", one), ("Two", two)]);
+
+    // Another project's yes doesn't count.
+    let other_work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(other_work.path().join(".agentloft")).unwrap();
+    std::fs::copy(
+        p.join(".agentloft/config.toml"),
+        other_work.path().join(".agentloft/config.toml"),
+    )
+    .unwrap();
+    let other = new_thread(&core, other_work.path()).await;
+    assert_eq!(asked(&core, &other, None).await, [one, two]);
+
+    // The answer outlives the daemon.
+    core.shutdown().await;
+    drop(core);
+    let core = core_in(home.path());
+    assert!(asked(&core, &thread, None).await.is_empty());
+    assert_eq!(asked(&core, &other, None).await, [one, two]);
+    core.shutdown().await;
+    drop(core);
+
+    // A file that can't be read allows nothing.
+    std::fs::write(home.path().join("commands-allowed.json"), "{").unwrap();
+    let core = core_in(home.path());
+    assert_eq!(asked(&core, &thread, None).await, [one, two]);
+}
+
+#[tokio::test]
+async fn an_action_says_whether_the_person_allowed_its_command() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join(".agentloft")).unwrap();
+    std::fs::write(
+        work.path().join(".agentloft/config.toml"),
+        "[[actions]]\nname = 'Dev'\ncommand = 'npm run dev'\n\
+         [[actions]]\nname = 'Test'\ncommand = 'npm test'\n",
+    )
+    .unwrap();
+    let core = core_in(home.path());
+    let project = new_thread(&core, work.path()).await.project_id;
+    let allowed = async || {
+        let request = Request::ProjectActions {
+            project_id: project.clone(),
+        };
+        let Response::Actions { actions } = core.handle(request).await.unwrap() else {
+            panic!("expected the actions");
+        };
+        actions.iter().map(|a| a.allowed).collect::<Vec<_>>()
+    };
+    assert_eq!(allowed().await, [false, false]);
+    allow(&core, &project, &["npm test"]).await;
+    assert_eq!(allowed().await, [false, true]);
+
+    let nowhere = Request::AllowCommands {
+        project_id: ProjectId::new(),
+        commands: vec!["npm test".into()],
+    };
+    let err = core.handle(nowhere).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
 #[tokio::test]
 async fn verify_checks_and_hunk_patch_and_app_update() {
     let f = fixture();
@@ -5321,6 +5462,13 @@ async fn verify_checks_and_hunk_patch_and_app_update() {
         panic!("expected VerifyChecks");
     };
     assert_eq!(checks.len(), 2);
+    f.core
+        .handle(Request::AllowCommands {
+            project_id: thread.project_id.clone(),
+            commands: checks.into_iter().map(|c| c.command).collect(),
+        })
+        .await
+        .unwrap();
 
     let Response::VerifyResults { results } = f
         .core

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Workbench wire types: file system, diffs, terminals and client calls.
 
 use crate::ids::{ItemId, ProjectId, TerminalId, ThreadId, TurnId};
@@ -144,6 +145,10 @@ pub struct ProjectAction {
     /// A page to show in the browser panel once the command has started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_url: Option<String>,
+    /// The person allowed this very command in this project. If not, they
+    /// are shown it and asked before it is typed (`Request::AllowCommands`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allowed: bool,
 }
 
 /// The reattach key (`Request::TerminalOpen`) of the terminal a thread
@@ -233,6 +238,7 @@ mod tests {
             command: "npm test".into(),
             icon: None,
             preview_url: None,
+            allowed: false,
         };
         let json = serde_json::to_string(&action).unwrap();
         assert_eq!(json, r#"{"name":"Test","command":"npm test"}"#);

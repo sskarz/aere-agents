@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Agentloft GPUI views. All state comes from `agentloftd` through
 //! [`store::AppStore`]; views never spawn processes or touch storage.
 
@@ -14,6 +15,7 @@ mod branch_picker;
 pub mod brand;
 mod browser_paste;
 mod btw;
+mod command_text;
 mod completion;
 mod context_inspector;
 mod details;

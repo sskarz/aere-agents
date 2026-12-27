@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Changes view: the diff of the last turn, the whole thread, or uncommitted
 //! work, from git checkpoints (ADR-0008), rendered with gpui-kit's Diff.
 //!
@@ -6,6 +7,7 @@
 //! per-file Stage/Discard actions on uncommitted changes, change navigation,
 //! and 1-click AI diff review.
 
+use crate::command_text;
 use crate::press::ClaimsPress as _;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, request_in};
@@ -25,7 +27,7 @@ use gpui_kit::{
 };
 use loft_protocol::{
     DiffResult, DiffScope, FsRoot, GitFileActionKind, Request, Response, ThreadId,
-    VerifyCheckResult,
+    VerifyCheckResult, VerifyCheckSpec,
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
@@ -118,8 +120,16 @@ struct VerifyPanel {
     results: Vec<VerifyCheckResult>,
     /// True once a run completed with zero configured `[[verify]]` checks.
     no_checks_configured: bool,
+    /// Checks whose commands the person has to allow before any runs.
+    ask: Option<VerifyAsk>,
     error: Option<String>,
     expanded: HashSet<String>,
+}
+
+struct VerifyAsk {
+    checks: Vec<VerifyCheckSpec>,
+    /// The one check that was asked for, or all of them.
+    check: Option<String>,
 }
 
 struct DraftComment {
@@ -414,8 +424,10 @@ impl ChangesView {
         self.verify.running = true;
         self.verify.error = None;
         self.verify.no_checks_configured = false;
+        self.verify.ask = None;
         cx.notify();
         let single = check.is_some();
+        let asked = check.clone();
         let body = Request::RunVerify {
             thread_id: self.thread_id.clone(),
             check,
@@ -447,6 +459,12 @@ impl ChangesView {
                         this.verify.results = results;
                     }
                 }
+                Ok(Response::VerifyAsk { checks }) => {
+                    this.verify.ask = Some(VerifyAsk {
+                        checks,
+                        check: asked,
+                    });
+                }
                 Ok(other) => {
                     this.verify.error = Some(format!("unexpected response: {other:?}"));
                 }
@@ -456,6 +474,44 @@ impl ChangesView {
             }
             cx.notify();
         });
+    }
+
+    /// The person saw the commands of `verify.ask` and allowed them: remember
+    /// that, then run the checks.
+    fn allow_verify(&mut self, cx: &mut Context<Self>) {
+        let Some(project_id) = self
+            .store
+            .read(cx)
+            .workspace
+            .threads
+            .iter()
+            .find(|t| t.id == self.thread_id)
+            .map(|t| t.project_id.clone())
+        else {
+            return;
+        };
+        let Some(ask) = self.verify.ask.take() else {
+            return;
+        };
+        self.verify.running = true;
+        cx.notify();
+        let body = Request::AllowCommands {
+            project_id,
+            commands: ask.checks.into_iter().map(|c| c.command).collect(),
+        };
+        request_in(
+            &self.store,
+            body,
+            cx,
+            move |this, result, cx| match result {
+                Ok(_) => this.run_verify(ask.check, cx),
+                Err(err) => {
+                    this.verify.running = false;
+                    this.verify.error = Some(err.message);
+                    cx.notify();
+                }
+            },
+        );
     }
 
     fn open_or_init_verify_config(&mut self, cx: &mut Context<Self>) {
@@ -1497,6 +1553,45 @@ impl ChangesView {
             );
         } else if let Some(err) = &self.verify.error {
             content = content.child(div().text_xs().text_color(p.danger).child(err.clone()));
+        } else if let Some(ask) = &self.verify.ask {
+            // Every command in full, above the button that allows them.
+            for check in &ask.checks {
+                content = content.child(
+                    v_flex()
+                        .gap_0p5()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.foreground)
+                                .child(command_text::shown(&check.name)),
+                        )
+                        .child(
+                            div()
+                                .font_family(p.mono.clone())
+                                .text_color(p.muted_foreground)
+                                .child(command_text::shown(&check.command)),
+                        ),
+                );
+            }
+            content = content.child(
+                h_flex().child(
+                    div()
+                        .id("verify-allow")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(p.border)
+                        .text_xs()
+                        .text_color(p.foreground)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(p.hover))
+                        .child("Allow and run")
+                        .claims_press()
+                        .on_click(cx.listener(|this, _, _, cx| this.allow_verify(cx))),
+                ),
+            );
         } else if self.verify.no_checks_configured {
             content = content.child(
                 h_flex()
