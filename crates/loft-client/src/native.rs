@@ -9,8 +9,8 @@ use futures::stream::SplitSink;
 use futures::{SinkExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_protocol::{
-    ClientKind, ClientMsg, ErrorBody, ErrorCode, Hello, MAX_FRAME_LEN, PROTOCOL_VERSION, Request,
-    ServerMsg,
+    ClientKind, ClientMsg, ErrorBody, ErrorCode, Hello, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN,
+    PROTOCOL_VERSION, Request, SecretString, ServerMsg,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,36 +19,66 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 impl Client {
-    /// Connect and perform the hello handshake. Must run inside a tokio
-    /// runtime (the I/O tasks are spawned on it).
+    /// Connect to the daemon of `paths` as the person's own program, and
+    /// perform the hello handshake. Must run inside a tokio runtime (the
+    /// I/O tasks are spawned on it).
     pub async fn connect(
-        socket: &Path,
+        paths: &Paths,
         kind: ClientKind,
         build: &str,
     ) -> Result<(Client, mpsc::UnboundedReceiver<ClientEvent>)> {
-        Self::connect_with(socket, kind, build, &[]).await
+        Self::connect_with(paths, kind, build, &[]).await
+    }
+
+    /// Connect as a program of the agent's session that `key` belongs to
+    /// ([`crate::key::from_env`]).
+    pub async fn connect_as_agent(
+        paths: &Paths,
+        key: &SecretString,
+        kind: ClientKind,
+        build: &str,
+    ) -> Result<(Client, mpsc::UnboundedReceiver<ClientEvent>)> {
+        let mut stream = reach(paths).await?;
+        crate::key::send(&mut stream, key).await?;
+        // The daemon takes no more than this from an agent.
+        Self::handshake(stream, kind, build, &[], MAX_AGENT_FRAME_LEN).await
     }
 
     /// Connect advertising `capabilities` (e.g. `"browser"`).
     pub async fn connect_with(
-        socket: &Path,
+        paths: &Paths,
         kind: ClientKind,
         build: &str,
         capabilities: &[&str],
     ) -> Result<(Client, mpsc::UnboundedReceiver<ClientEvent>)> {
-        let stream = crate::local::connect(socket)
+        let mut stream = reach(paths).await?;
+        crate::key::show_app(&mut stream, paths)
             .await
-            .with_context(|| format!("connect {}", socket.display()))?;
+            .context("show the running agentloftd its key")?;
         Self::connect_over(stream, kind, build, capabilities).await
     }
 
-    /// Connect over any byte stream that reaches the daemon (its socket, or
-    /// a bridge to it on another computer).
+    /// Connect over any byte stream that reaches the daemon and has said who
+    /// is calling (a bridge to it on another computer does that itself).
     pub async fn connect_over<S>(
         stream: S,
         kind: ClientKind,
         build: &str,
         capabilities: &[&str],
+    ) -> Result<(Client, mpsc::UnboundedReceiver<ClientEvent>)>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+    {
+        Self::handshake(stream, kind, build, capabilities, MAX_FRAME_LEN).await
+    }
+
+    /// [`Client::connect_over`], sending no message longer than `longest`.
+    async fn handshake<S>(
+        stream: S,
+        kind: ClientKind,
+        build: &str,
+        capabilities: &[&str],
+        longest: usize,
     ) -> Result<(Client, mpsc::UnboundedReceiver<ClientEvent>)>
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
@@ -64,7 +94,9 @@ impl Client {
             client_build: build.to_owned(),
             capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
         });
-        sink.send(Bytes::from(serde_json::to_vec(&hello)?)).await?;
+        // A daemon that refuses us may be gone already: what it said first
+        // tells more than that this couldn't be sent.
+        let sent = sink.send(Bytes::from(serde_json::to_vec(&hello)?)).await;
         let welcome = match source.next().await {
             Some(Ok(frame)) => match serde_json::from_slice::<ServerMsg>(&frame)? {
                 ServerMsg::Welcome(w) => w,
@@ -74,20 +106,30 @@ impl Client {
             Some(Err(e)) => return Err(e.into()),
             None => bail!("daemon closed the connection during handshake"),
         };
+        sent?;
 
         let pending: Pending = Arc::default();
         let (tx, mut out_rx) = mpsc::unbounded_channel::<ClientMsg>();
         // Dropped when the writer stops (it failed, or every handle to the
         // connection is gone): the reader then ends the connection too.
         let (writing, mut writer_done) = oneshot::channel::<()>();
+        // The same the other way: nobody would hear an answer.
+        let (reading, mut reader_done) = oneshot::channel::<()>();
         let writer_pending = pending.clone();
         tokio::spawn(async move {
             let _writing = writing;
-            while let Some(msg) = out_rx.recv().await {
+            loop {
+                let msg = tokio::select! {
+                    msg = out_rx.recv() => msg,
+                    _ = &mut reader_done => break,
+                };
+                let Some(msg) = msg else {
+                    break;
+                };
                 let Ok(bytes) = serde_json::to_vec(&msg) else {
                     continue;
                 };
-                if bytes.len() > MAX_FRAME_LEN {
+                if bytes.len() > longest {
                     // Too large to send: that request fails, nothing else.
                     tracing::warn!(len = bytes.len(), "a request is too large to send");
                     if let ClientMsg::Request { id, .. } = msg {
@@ -107,14 +149,19 @@ impl Client {
                 }
                 if let Err(err) = sink.send(Bytes::from(bytes)).await {
                     tracing::warn!(%err, "couldn't write to agentloftd; reconnecting");
-                    return;
+                    break;
                 }
             }
+            // From here on a request fails at once, and none that got in
+            // before waits for an answer nobody will read.
+            drop(out_rx);
+            crate::fail_all(&writer_pending);
         });
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let reader_pending = pending.clone();
         tokio::spawn(async move {
+            let _reading = reading;
             loop {
                 let frame = tokio::select! {
                     frame = source.next() => frame,
@@ -144,6 +191,14 @@ impl Client {
 
         Ok((Client::new(tx, pending, welcome), events_rx))
     }
+}
+
+/// The daemon's socket, before anything is said on it.
+async fn reach(paths: &Paths) -> Result<crate::local::ClientStream> {
+    let socket = paths.socket_file();
+    crate::local::connect(&socket)
+        .await
+        .with_context(|| format!("connect {}", socket.display()))
 }
 
 /// Where the daemon binary lives: `$AGENTLOFT_DAEMON_BIN`, else next to the
@@ -189,19 +244,18 @@ pub async fn connect_or_spawn(
     build: &str,
     capabilities: &[&str],
 ) -> Result<(Client, mpsc::UnboundedReceiver<ClientEvent>)> {
-    let socket = paths.socket_file();
     // Fast lock-free path when a current daemon is already listening.
-    if let Ok(conn) = Client::connect_with(&socket, kind, build, capabilities).await
+    if let Ok(conn) = Client::connect_with(paths, kind, build, capabilities).await
         && !is_stale(conn.0.welcome(), daemon_bin)
     {
         return Ok(conn);
     }
 
     // Only one caller per socket restarts an outdated daemon or spawns a fresh one.
-    let lock = spawn_lock(&socket);
+    let lock = spawn_lock(&paths.socket_file());
     let _guard = lock.lock().await;
 
-    if let Ok(conn) = Client::connect_with(&socket, kind, build, capabilities).await {
+    if let Ok(conn) = Client::connect_with(paths, kind, build, capabilities).await {
         if !is_stale(conn.0.welcome(), daemon_bin) {
             return Ok(conn);
         }
@@ -238,7 +292,7 @@ pub async fn connect_or_spawn(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut wait_ms = 5u64;
     loop {
-        match Client::connect_with(&socket, kind, build, capabilities).await {
+        match Client::connect_with(paths, kind, build, capabilities).await {
             Ok(conn) => return Ok(conn),
             Err(err) if tokio::time::Instant::now() >= deadline => {
                 return Err(err).context("agentloftd did not come up within 10s");

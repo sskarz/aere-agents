@@ -323,15 +323,12 @@ impl Core {
             cmd.current_dir(&cwd)
                 .env_clear()
                 .envs(env.iter())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
-            let outcome =
-                tokio::time::timeout(std::time::Duration::from_secs(180), cmd.output()).await;
+                .stdin(std::process::Stdio::null());
+            let limit = std::time::Duration::from_secs(180);
+            let outcome = loft_harness::process::output_within(&mut cmd, limit).await;
             let duration_ms = started.elapsed().as_millis() as u64;
             let (passed, exit_code, output) = match outcome {
-                Ok(Ok(out)) => {
+                Ok(Some(out)) => {
                     let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     if !stderr.is_empty() {
@@ -346,8 +343,8 @@ impl Core {
                         tail_output(&combined, 6 * 1024),
                     )
                 }
-                Ok(Err(e)) => (false, None, format!("Failed to start check: {e}")),
-                Err(_) => (false, None, "Check timed out after 180 seconds.".into()),
+                Err(e) => (false, None, format!("Failed to start check: {e}")),
+                Ok(None) => (false, None, "Check timed out after 180 seconds.".into()),
             };
             results.push(VerifyCheckResult {
                 name: spec.name,
@@ -518,11 +515,12 @@ impl Core {
             return Err(bad("path cannot be empty"));
         }
         tokio::task::spawn_blocking(move || {
-            let repo = loft_git::repo_root(&base).unwrap_or(base);
+            // In the thread's folder, which the diff's paths start from: it
+            // can be one inside the repository.
             match action {
-                GitFileActionKind::Stage => loft_git::stage_file(&repo, &rel),
-                GitFileActionKind::Unstage => loft_git::unstage_file(&repo, &rel),
-                GitFileActionKind::Discard => loft_git::discard_file(&repo, &rel),
+                GitFileActionKind::Stage => loft_git::stage_file(&base, &rel),
+                GitFileActionKind::Unstage => loft_git::unstage_file(&base, &rel),
+                GitFileActionKind::Discard => loft_git::discard_file(&base, &rel),
             }
         })
         .await
@@ -549,14 +547,10 @@ impl Core {
         validate_patch_paths(patch)?;
         let dir = self.root_dir(&FsRoot::Thread(thread_id.clone()))?;
         let patch = patch.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let repo = loft_git::repo_root(&dir)
-                .ok_or_else(|| anyhow::anyhow!("{} is not a git repository", dir.display()))?;
-            loft_git::apply_patch(&repo, &patch, cached, reverse)
-        })
-        .await
-        .map_err(internal)?
-        .map_err(|e| bad(e.to_string()))
+        tokio::task::spawn_blocking(move || loft_git::apply_patch(&dir, &patch, cached, reverse))
+            .await
+            .map_err(internal)?
+            .map_err(|e| bad(e.to_string()))
     }
 
     pub(crate) fn list_threads_json(

@@ -29,8 +29,7 @@ chacha20 = { version = "0.10", default-features = false, features = ["rng", "xch
 chrono = { version = "0.4", features = ["serde"] }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
+digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 either = { version = "1", features = ["use_std"] }
 euclid = { version = "0.22", features = ["libm"] }
 fallible-iterator = { version = "0.3", features = ["std"] }
@@ -101,7 +100,6 @@ anstyle = { version = "1" }
 base64 = { version = "0.23" }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
-digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "std"] }
 either = { version = "1", features = ["use_std"] }
 fastrand = { version = "2" }
 flate2 = { version = "1", features = ["zlib-rs"] }
@@ -123,7 +121,6 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 simd-adler32 = { version = "0.3" }
 smallvec = { version = "1", default-features = false, features = ["const_new", "union"] }
 stable_deref_trait = { version = "1" }
-subtle = { version = "2", features = ["const-generics"] }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 toml_datetime = { version = "1", features = ["serde"] }
@@ -162,7 +159,7 @@ ureq = { version = "3", default-features = false, features = ["gzip", "native-tl
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 block2 = { version = "0.6" }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
+digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 errno = { version = "0.3" }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }
@@ -211,7 +208,7 @@ ureq = { version = "3", default-features = false, features = ["gzip", "native-tl
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block-buffer = { version = "0.12", default-features = false, features = ["zeroize"] }
 block2 = { version = "0.6" }
-digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
+digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 errno = { version = "0.3" }
 getrandom = { version = "0.4", default-features = false, features = ["std", "sys_rng"] }

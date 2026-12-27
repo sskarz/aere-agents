@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Out-of-band secret delivery on the host machine.
 //!
 //! Secrets submitted by the user (desktop or mobile web UI) go straight from
@@ -17,7 +18,7 @@ const MAX_LABEL_CHARS: usize = 200;
 const MAX_REASON_CHARS: usize = 1_000;
 const MAX_ENV_KEY_CHARS: usize = 128;
 const MAX_SECRET_BYTES: usize = 256 * 1024;
-const EPHEMERAL_PREFIX: &str = "secret-";
+pub(crate) const EPHEMERAL_PREFIX: &str = "secret-";
 
 fn bad(msg: impl Into<String>) -> ErrorBody {
     ErrorBody::new(ErrorCode::BadRequest, msg)

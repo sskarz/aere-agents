@@ -1,6 +1,8 @@
+<!-- Changed for Aere Agents. -->
 # ADR-0019: Open your computers from a website: Cloudflare Tunnel for the connection, Google sign-in for finding them
 
-- **Status:** Accepted. Implemented 2026-11-15. The same day: Tailscale sharing (§1) and Funnel were removed, and public sharing (§4) is Cloudflare Tunnel's; a public computer is shown in place on the website (§5).
+- **Status:** Taken out of Aere Agents on 2026-12-26 (piece 8): no website, no account, no tunnel, see [`network.md`](../network.md). What follows describes agentloft.
+- **Status in agentloft:** Accepted. Implemented 2026-11-15. The same day: Tailscale sharing (§1) and Funnel were removed, and public sharing (§4) is Cloudflare Tunnel's; a public computer is shown in place on the website (§5).
 - **Date:** 2026-11-15
 
 ## Context

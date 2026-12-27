@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! `agentloftd`: owns the store, harness sessions and the Unix socket that
 //! clients connect to (ADR-0001, PLAN §1.6).
 
@@ -36,7 +37,8 @@ pub struct DaemonOptions {
     pub paths: Paths,
     pub harnesses: Vec<Arc<dyn Harness>>,
     pub capture_login_env: bool,
-    /// Ask npm and Homebrew for the agents' latest releases (off in tests).
+    /// Ask npm and Homebrew for the agents' latest releases, and models.dev
+    /// for prices, when an app shows them (off in tests).
     pub check_agent_updates: bool,
     /// Attach `agentloftd mcp` to agent sessions (None in tests).
     pub mcp_bridge: Option<loft_core::McpBridge>,
@@ -57,13 +59,12 @@ pub struct Daemon {
     web_task: tokio::task::JoinHandle<()>,
     /// Deletes archived threads past `threads.delete_archived_after_days`.
     cleanup_task: tokio::task::JoinHandle<()>,
-    /// Keeps the model prices for cost estimates a day fresh at most.
-    prices_task: tokio::task::JoinHandle<()>,
     /// Starts automations' runs when they are due.
     automations_task: tokio::task::JoinHandle<()>,
     limits_task: tokio::task::JoinHandle<()>,
     /// Keeps threads' open pull requests (state, checks, review) current.
     pull_requests_task: tokio::task::JoinHandle<()>,
+    app_key_file: std::path::PathBuf,
     _lock: File,
 }
 
@@ -78,16 +79,15 @@ impl Daemon {
         reaper::reap_orphans(&store);
 
         let env_cache = paths.run_dir().join("login-env.json");
-        let (initial_env, env_ready_tx, env_ready_rx) = if opts.capture_login_env {
-            if let Some(cached) = load_env_cache(&env_cache) {
-                (Arc::new(cached), None, None)
-            } else {
-                let (tx, rx) = watch::channel(false);
-                (Arc::new(loft_config::process_env()), Some(tx), Some(rx))
-            }
+        let mut initial_env = loft_config::process_env();
+        let (env_ready_tx, env_ready_rx) = if opts.capture_login_env {
+            initial_env.extend(load_env_cache(&env_cache));
+            let (tx, rx) = watch::channel(false);
+            (Some(tx), Some(rx))
         } else {
-            (Arc::new(loft_config::process_env()), None, None)
+            (None, None)
         };
+        let initial_env = Arc::new(initial_env);
         let config = loft_config::Config::load(&paths).unwrap_or_else(|err| {
             tracing::warn!(%err, "invalid config.toml; using defaults");
             loft_config::Config::default()
@@ -119,14 +119,28 @@ impl Daemon {
                     std::sync::Arc::new(|url: &str| http::get_text(url, 1 << 20))
                         as loft_core::Fetcher
                 }),
+                fetch_prices: opts.check_agent_updates.then(|| {
+                    let paths = paths.clone();
+                    Arc::new(move |url: &str| prices::fetch_and_save(&paths, url))
+                        as loft_core::PriceFetcher
+                }),
                 env_ready: env_ready_rx,
                 ..CoreOptions::default()
             },
         );
+        if let Some(catalog) = prices::saved(&paths) {
+            core.set_price_catalog(catalog);
+        }
         let recovered = core.recover().map_err(|e| anyhow::anyhow!(e))?;
         if recovered > 0 {
             tracing::warn!(recovered, "marked turns interrupted after unclean shutdown");
         }
+
+        // New each time, and in place before anyone can connect.
+        let app_key = web::auth::new_secret().context("make the app's key")?;
+        let app_key = Arc::new(loft_protocol::SecretString::new(app_key));
+        loft_client::key::write(&paths, &app_key)
+            .with_context(|| format!("write {}", paths.app_key_file().display()))?;
 
         let socket = paths.socket_file();
         let listener = Listener::bind(&socket)
@@ -143,7 +157,13 @@ impl Daemon {
         };
         // Accept local UI clients immediately so the window connects without
         // waiting on web access setup or the interactive login shell.
-        let task = tokio::spawn(accept_loop(listener, hub, shutdown_rx, paths.clone()));
+        let task = tokio::spawn(accept_loop(
+            listener,
+            hub,
+            app_key,
+            shutdown_rx,
+            paths.clone(),
+        ));
         if opts.capture_login_env {
             let core_env = core.clone();
             tokio::spawn(async move {
@@ -162,10 +182,9 @@ impl Daemon {
         }
         // Up (or refused, with the reason recorded) before we return, so a
         // status asked at once is true; then it follows the config.
-        web.apply(&core.config().web).await;
+        web.follow().await;
         let web_task = web.follow_config();
         let cleanup_task = core.spawn_archive_cleanup();
-        let prices_task = prices::spawn(core.clone(), paths.clone());
         let automations_task = core.spawn_automations();
         let limits_task = core.spawn_limit_resumes();
         let pull_requests_task = core.spawn_pull_requests();
@@ -176,10 +195,10 @@ impl Daemon {
             task,
             web_task,
             cleanup_task,
-            prices_task,
             automations_task,
             limits_task,
             pull_requests_task,
+            app_key_file: paths.app_key_file(),
             _lock: lock,
         })
     }
@@ -193,13 +212,17 @@ impl Daemon {
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         self.cleanup_task.abort();
-        self.prices_task.abort();
         self.automations_task.abort();
         self.limits_task.abort();
         self.pull_requests_task.abort();
         let _ = self.web_task.await;
         self.core.shutdown().await;
         let _ = self.task.await;
+        // Good for nothing now, and an older daemon doesn't know of keys.
+        let _ = std::fs::remove_file(&self.app_key_file);
+        // Said outright: a program being started right now holds a copy of
+        // the file for a moment, and with it the lock.
+        let _ = self._lock.unlock();
         tracing::info!("agentloftd stopped");
     }
 }
@@ -207,6 +230,7 @@ impl Daemon {
 async fn accept_loop(
     mut listener: Listener,
     hub: conn::Hub,
+    app_key: Arc<loft_protocol::SecretString>,
     mut shutdown_rx: watch::Receiver<bool>,
     paths: Paths,
 ) {
@@ -218,7 +242,7 @@ async fn accept_loop(
                         tracing::warn!("rejected connection from another user");
                         continue;
                     }
-                    tokio::spawn(conn::serve_local(stream, hub.clone()));
+                    tokio::spawn(conn::serve_local(stream, hub.clone(), app_key.clone()));
                 }
                 Err(err) => {
                     tracing::error!(%err, "accept failed");
@@ -300,14 +324,40 @@ fn device_backends(
     loft_core::devices::system_backends(env)
 }
 
-fn load_env_cache(path: &std::path::Path) -> Option<std::collections::HashMap<String, String>> {
-    let bytes = std::fs::read(path).ok()?;
-    let map: std::collections::HashMap<String, String> = serde_json::from_slice(&bytes).ok()?;
-    (!map.is_empty()).then_some(map)
+/// What is kept of the login environment between runs: where programs and
+/// devices are, which is asked before the login shell has answered. Nothing
+/// else: people keep keys in it. An agent starts once it is all here.
+const KEPT_ENV: [&str; 9] = [
+    "PATH",
+    "DEVELOPER_DIR",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "ANDROID_USER_HOME",
+    "ANDROID_AVD_HOME",
+    "ANDROID_EMULATOR_HOME",
+    "ANDROID_ADB_SERVER_PORT",
+    "ADB_VENDOR_KEYS",
+];
+
+fn load_env_cache(path: &std::path::Path) -> std::collections::HashMap<String, String> {
+    let kept: std::collections::HashMap<String, String> = std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    only_kept(&kept)
+}
+
+fn only_kept(
+    env: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    KEPT_ENV
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), env.get(*key)?.clone())))
+        .collect()
 }
 
 fn save_env_cache(path: &std::path::Path, env: &std::collections::HashMap<String, String>) {
-    let Ok(bytes) = serde_json::to_vec(env) else {
+    let Ok(bytes) = serde_json::to_vec(&only_kept(env)) else {
         return;
     };
     let tmp = path.with_extension("json.tmp");
@@ -325,5 +375,27 @@ fn save_env_cache(path: &std::path::Path, env: &std::collections::HashMap<String
         } else {
             let _ = std::fs::remove_file(&tmp);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_where_programs_are_is_kept_of_the_login_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("login-env.json");
+        let env = [("PATH", "/login/bin"), ("SERVICE_TOKEN", "hunter2")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .into();
+        save_env_cache(&file, &env);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("hunter2"));
+        let kept = [("PATH".to_owned(), "/login/bin".to_owned())].into();
+        assert_eq!(load_env_cache(&file), kept);
+
+        // A file from before, with everything in it.
+        std::fs::write(&file, serde_json::to_vec(&env).unwrap()).unwrap();
+        assert_eq!(load_env_cache(&file), kept);
     }
 }

@@ -61,6 +61,9 @@ pub struct Automation {
     /// The thread whose agent made it, if an agent did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<ThreadId>,
+    /// An agent saved it last, not the person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_by_agent: bool,
 }
 
 /// When an automation runs. Times are the daemon machine's local time.
@@ -187,6 +190,7 @@ mod tests {
             last_thread_id: None,
             last_error: None,
             created_by: None,
+            saved_by_agent: false,
         };
         let v = serde_json::to_value(&a).unwrap();
         assert_eq!(v["schedule"]["kind"], "interval");

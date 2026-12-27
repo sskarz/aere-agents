@@ -1,7 +1,7 @@
 // Changed for Aere Agents.
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use loft_config::Paths;
+use loft_config::{LogFile, Paths};
 use loft_harness::Harness;
 use loftd::{Daemon, DaemonOptions};
 use std::path::PathBuf;
@@ -148,6 +148,7 @@ fn main() -> Result<()> {
     // Not `drop`: that waits for a download that may never answer. Long
     // enough for git to finish what it is doing to the person's files.
     runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+    loft_harness::process::end_groups();
     ended
 }
 
@@ -269,14 +270,13 @@ fn terminated() -> std::io::Result<impl std::future::Future<Output = &'static st
     })
 }
 
-/// `agentloftd web`: ask the running daemon (over its Unix socket, so only
-/// this user can) and print what it says.
+/// `agentloftd web`: ask the running daemon (over its Unix socket, with the
+/// app's key, so only this user can) and print what it says.
 async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<()> {
     use loft_protocol::{ClientKind, Request, Response};
-    let (client, _events) =
-        loft_client::Client::connect(&paths.socket_file(), ClientKind::Cli, loftd::BUILD)
-            .await
-            .map_err(|err| anyhow::anyhow!("agentloftd isn't running for this home ({err:#})"))?;
+    let (client, _events) = loft_client::Client::connect(&paths, ClientKind::Cli, loftd::BUILD)
+        .await
+        .map_err(|err| anyhow::anyhow!("agentloftd isn't running for this home ({err:#})"))?;
     let request = if new_link {
         Request::WebRotateToken
     } else if sign_out_all {
@@ -308,26 +308,6 @@ async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<
     if !status.bundle && status.running {
         println!("The web client's files weren't found (build them with `cargo xtask web`).");
     }
-    if let Some(tunnel) = &status.tunnel {
-        match (tunnel.state.as_str(), &tunnel.url, &tunnel.error) {
-            ("on", Some(url), _) => println!("On the internet at {url} (Cloudflare Tunnel)"),
-            (_, _, Some(error)) => println!("Cloudflare Tunnel: {error}"),
-            (state, _, None) => println!("Cloudflare Tunnel: {state}"),
-        }
-    }
-    match &status.website.account {
-        Some(account) => println!(
-            "Linked to {account} on {}{}",
-            status.website.url,
-            status
-                .website
-                .reported_url
-                .as_deref()
-                .map(|url| format!(" (opens {url})"))
-                .unwrap_or_default()
-        ),
-        None => println!("Not linked to {}", status.website.url),
-    }
     if let Some(link) = &status.pairing_url {
         println!("Pairing link (keep it secret): {link}");
     }
@@ -353,11 +333,7 @@ fn init_file_tracing(paths: &Paths, file: &str) {
     let filter =
         EnvFilter::try_from_env("AGENTLOFT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = std::fs::create_dir_all(paths.logs_dir());
-    if let Ok(f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths.logs_dir().join(file))
-    {
+    if let Ok(f) = LogFile::open(paths.logs_dir().join(file)) {
         fmt()
             .with_env_filter(filter)
             .with_ansi(false)
@@ -370,10 +346,7 @@ fn init_tracing(paths: &Paths, foreground: bool) -> Result<()> {
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
     let filter =
         EnvFilter::try_from_env("AGENTLOFT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths.logs_dir().join("agentloftd.log"))?;
+    let file = LogFile::open(paths.logs_dir().join("agentloftd.log"))?;
     let file_layer = fmt::layer()
         .with_ansi(false)
         .with_writer(std::sync::Mutex::new(file));

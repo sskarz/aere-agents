@@ -266,7 +266,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "usage.price_catalog",
         kind: Kind::Text,
-        about: "Where model prices for cost estimates come from each day (models.dev's format); empty = only the built-in prices and [pricing]",
+        about: "Where model prices for cost estimates come from when they are shown, at most once a day (models.dev's format); empty = only the built-in prices and [pricing]",
     },
     Key {
         key: "projects.new_dir",
@@ -513,15 +513,13 @@ impl Core {
                 "current": current,
                 "settable_keys": keys,
                 "themes": { "built_in": BUILTIN_THEMES, "custom": custom },
-                "note": "Unset keys use their defaults. change_setting with null resets one.",
             }),
         })
     }
 
     /// Set one key (`ui.theme`, `harness.codex.default_model`, …).
     pub(crate) fn change_setting(&self, key: &str, value: &Value) -> CoreResult<Response> {
-        let rule = rule(key)
-            .ok_or_else(|| bad(format!("`{key}` isn't a setting; get_settings lists them")))?;
+        let rule = rule(key).ok_or_else(|| bad(format!("`{key}` isn't a setting")))?;
         let setting = to_setting(rule, value)?;
         if key == "ui.palette"
             && let SettingValue::Str(id) = &setting
@@ -534,7 +532,7 @@ impl Core {
                 .join(format!("{stem}.toml"))
                 .exists()
             {
-                return Err(bad(format!("no theme `{id}`; get_settings lists them")));
+                return Err(bad(format!("no theme `{id}`")));
             }
         }
         let home = self.home()?;

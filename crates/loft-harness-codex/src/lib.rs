@@ -6,7 +6,7 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{StderrTail, configure_group, stop_child};
+use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
@@ -260,67 +260,8 @@ fn probe_models(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<Vec<loft_protocol::ModelInfo>> {
-    use std::io::{BufRead as _, Write as _};
-    let mut child = std::process::Command::new(binary)
-        .arg("app-server")
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
-    let mut stdin = child.stdin.take().context("stdin")?;
-    let stdout = child.stdout.take().context("stdout")?;
-    // Read on a thread so a stuck CLI can't hang us past the deadline.
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let wait_for = |id: u64| -> Result<serde_json::Value> {
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let v = rx
-                .recv_timeout(left)
-                .context("codex app-server didn't answer")?;
-            if v["id"] == id {
-                return Ok(v);
-            }
-        }
-    };
-    let mut send = |v: serde_json::Value| -> Result<()> {
-        writeln!(stdin, "{v}")?;
-        Ok(stdin.flush()?)
-    };
-    let result = (|| {
-        send(
-            serde_json::json!({"id": 1, "method": "initialize", "params": {
-                "clientInfo": {"name": "agentloft", "version": env!("CARGO_PKG_VERSION")},
-                "capabilities": {"experimentalApi": true}
-            }}),
-        )?;
-        wait_for(1)?;
-        send(serde_json::json!({"method": "initialized"}))?;
-        send(serde_json::json!({"id": 2, "method": "model/list", "params": {}}))?;
-        let reply = wait_for(2)?;
-        if let Some(err) = reply.get("error") {
-            anyhow::bail!("model/list: {err}");
-        }
-        Ok(translate::models(&reply["result"]))
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    let list = app_server_call(binary, env, "model/list", serde_json::json!({}))?;
+    Ok(translate::models(&list))
 }
 
 /// One request to a short-lived `codex app-server`: its `result`.
@@ -331,15 +272,15 @@ fn app_server_call(
     params: serde_json::Value,
 ) -> Result<serde_json::Value> {
     use std::io::{BufRead as _, Write as _};
-    let mut child = std::process::Command::new(binary)
-        .arg("app-server")
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("app-server")
         .env_clear()
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
+        .stderr(Stdio::null());
+    let mut child =
+        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
@@ -388,8 +329,7 @@ fn app_server_call(
         }
         Ok(reply["result"].clone())
     })();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     result
 }
 
@@ -407,11 +347,8 @@ fn probe_plan_limits(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
+    let mut child =
+        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
@@ -476,10 +413,7 @@ fn probe_plan_limits(
         }))
     })();
     drop(stdin);
-    let pid = child.id();
-    loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     result
 }
 
@@ -510,6 +444,15 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
             "{key}.args={}",
             serde_json::to_string(&server.args).unwrap_or_default()
         ));
+        // Codex starts servers with a few variables of its own choosing,
+        // and those named here.
+        if !server.env.is_empty() {
+            args.push("-c".into());
+            args.push(format!(
+                "{key}.env_vars={}",
+                serde_json::to_string(&server.env).unwrap_or_default()
+            ));
+        }
         // Some calls wait on the person (an approval, a handoff) or on
         // other threads for minutes; Codex gives up on a tool after 60 s.
         args.push("-c".into());
@@ -551,13 +494,14 @@ mod tests {
             new_session_id: None,
             fork_from: None,
             fork_at: None,
-            env: Arc::new(HashMap::new()),
+            env: Arc::new(HashMap::from([("OUR_PASS".into(), "worth-hiding".into())])),
             binary: None,
             extra_args: vec![],
             mcp_servers: vec![loft_harness::McpServer {
                 name: "agentloft".into(),
                 command: "/Apps/Agent loft/agentloftd".into(),
                 args: vec!["mcp".into(), "--thread".into(), "T".into()],
+                env: vec!["OUR_PASS".into()],
             }],
             allowed_tools: vec![],
         }
@@ -572,6 +516,9 @@ mod tests {
             &r#"mcp_servers.agentloft.command="/Apps/Agent loft/agentloftd""#.to_owned()
         ));
         assert!(args.contains(&r#"mcp_servers.agentloft.args=["mcp","--thread","T"]"#.to_owned()));
+        assert!(args.contains(&r#"mcp_servers.agentloft.env_vars=["OUR_PASS"]"#.to_owned()));
+        // By name: anyone on the computer can read a program's arguments.
+        assert!(!args.iter().any(|a| a.contains("worth-hiding")), "{args:?}");
         assert!(args.contains(&"mcp_servers.agentloft.tool_timeout_sec=3600".to_owned()));
         // Asks about our own tools too, unless told that they may run.
         let approve = r#"mcp_servers.agentloft.default_tools_approval_mode="approve""#;
