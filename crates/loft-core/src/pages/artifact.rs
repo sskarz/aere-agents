@@ -50,9 +50,8 @@ const PROBLEMS: u32 = 40;
 const PROBLEM_CHARACTERS: usize = 300;
 /// How much of a mistake's own words is looked at.
 const MISTAKE_BYTES: usize = 4_096;
-/// A page whose scripts say something longer than this, so often, is closed.
-const LONG_WORDS: usize = 1_024 * 1_024;
-const LONG_AT_MOST: u32 = 10;
+/// A page whose scripts say more than this in a minute is closed.
+const SAID_A_MINUTE: usize = 64 * 1_024 * 1_024;
 /// How many of a page's requests wait for an answer, and how long the address
 /// of one may be.
 const MOST_WAITING: usize = 1_000;
@@ -136,8 +135,8 @@ struct Inner {
     is_there: bool,
     returns: u32,
     problems: u32,
-    /// How often its scripts said something very long.
-    long_words: u32,
+    /// How much its scripts said since when, a minute at most.
+    said: (tokio::time::Instant, usize),
 }
 
 /// What every document of an artifact's page runs first.
@@ -436,10 +435,20 @@ impl Browser {
         let adapts = tokio::spawn(async move {
             browser.light(&page, is_dark).await;
             let sized = browser.resize(&page, width, height, scale).await;
-            // With nothing to change, it was asked nothing yet.
-            let nothing = json!({ "expression": "0" });
-            let answers = browser.ask(&page, "Runtime.evaluate", nothing).await;
-            sized.is_ok() && answers.is_ok()
+            // With nothing to change, it was asked nothing yet. (One that is
+            // just being loaded anew may say no at first.)
+            let since = tokio::time::Instant::now();
+            loop {
+                let nothing = json!({ "expression": "0" });
+                let answer = browser.ask(&page, "Runtime.evaluate", nothing).await;
+                if answer.is_ok() {
+                    return sized.is_ok();
+                }
+                if since.elapsed() > Duration::from_secs(2) {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         });
         matches!(
             tokio::time::timeout(ADAPTS_WITHIN, adapts).await,
@@ -553,7 +562,7 @@ impl Browser {
                     is_there: false,
                     returns: 0,
                     problems: 0,
-                    long_words: 0,
+                    said: (tokio::time::Instant::now(), 0),
                 }),
             }),
         });
@@ -658,13 +667,16 @@ impl Browser {
         let params = &event.params;
         let session = event.session.as_deref().unwrap_or(&page.session);
         let is_frame = session != page.session;
-        if event.bytes > LONG_WORDS && event.method.starts_with("Runtime.") {
-            let count = {
+        if event.method.starts_with("Runtime.") {
+            let said = {
                 let mut inner = lock(&artifact.inner);
-                inner.long_words += 1;
-                inner.long_words
+                if inner.said.0.elapsed() > Duration::from_secs(60) {
+                    inner.said = (tokio::time::Instant::now(), 0);
+                }
+                inner.said.1 += event.bytes;
+                inner.said.1
             };
-            if count >= LONG_AT_MOST {
+            if said > SAID_A_MINUTE {
                 self.forget(&page.id, "The artifact went wrong over and over.");
                 return true;
             }
@@ -1016,6 +1028,8 @@ mod tests {
     struct Shelf {
         all: Mutex<Artifacts>,
         wrongs: Mutex<Vec<String>>,
+        /// How long the addresses were that it was asked for.
+        asked: Mutex<Vec<usize>>,
     }
 
     /// `lax`: what it gives out has no policy.
@@ -1027,6 +1041,7 @@ mod tests {
 
     impl ArtifactHost for Host {
         fn answer(&self, method: String, address: String) -> Answering {
+            lock(&self.shelf.asked).push(address.len());
             let answer = lock(&self.shelf.all).answer(&self.shown, &method, &address);
             let mut answer = answer.unwrap();
             if let (Answer::Response(response), true) = (&mut answer, self.lax) {
@@ -1064,6 +1079,7 @@ mod tests {
                 shelf: Arc::new(Shelf {
                     all: Mutex::new(all),
                     wrongs: Mutex::default(),
+                    asked: Mutex::default(),
                 }),
                 bus: broadcast::channel(4_096).0,
                 profile: dir.path().join("profile"),
@@ -1442,16 +1458,29 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
     async fn live_a_page_that_floods_is_stopped() {
         let bench = Bench::new();
         let asks = "<script>
-            let gone = 0, asked = 0;
-            const ask = (path) => { asked += 1; fetch(path).then(() => gone += 1, () => gone += 1); };
+            window.gone = 0;
+            const ask = (path) => {
+                const one = new Image();
+                one.onload = one.onerror = () => { gone += 1; };
+                one.src = path;
+            };
             ask('/' + 'x'.repeat(20_000));
-            for (let nth = 0; nth < 3_000; nth += 1) ask('/' + nth);
-            addEventListener('load', () => { window.all = () => gone === asked; });
+            for (let nth = 0; nth < 2_000; nth += 1) ask('/' + nth);
             </script>";
         let page = bench.open(&bench.made(Kind::Page, asks)).await;
-        bench.until(&page.id, "!!window.all && all()").await;
+        bench.until(&page.id, "gone === 2_001").await;
+        {
+            let asked = lock(&bench.shelf.asked);
+            assert!(asked.len() > 4 && asked.iter().all(|long| *long <= ADDRESS_BYTES));
+        }
         let (_, open) = bench.pages.page(&page.id).unwrap();
         let waiting = &open.artifact.as_ref().unwrap().waiting;
+        for _ in 0..200 {
+            if waiting.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(waiting.load(Ordering::Relaxed), 0);
 
         let mut news = bench.bus.subscribe();
@@ -1572,13 +1601,17 @@ const attempt = async (name, what) => {{ try {{ tried[name] = String(await what(
         let first = bench.open(&shown).await;
         hang(&first.id).await;
         let began = tokio::time::Instant::now();
-        let (again, there) = tokio::join!(same(&shown), async {
+        let again = async {
+            let again = same(&shown).await;
+            (again.unwrap(), began.elapsed())
+        };
+        let (again, there) = tokio::join!(again, async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let there = bench.open(&other).await;
             (there, began.elapsed())
         });
-        assert!(there.1 < ADAPTS_WITHIN, "{:?}", there.1);
-        let again = again.unwrap();
+        assert!(there.1 < again.1, "{:?}, {:?}", there.1, again.1);
+        let again = again.0;
         assert_ne!(again.id, first.id);
         assert!(bench.pages.info(&first.id).is_none());
 

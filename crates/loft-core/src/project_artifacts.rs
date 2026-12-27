@@ -72,9 +72,10 @@ pub(crate) struct Shelf {
     drawing: tokio::sync::Mutex<()>,
     saving: tokio::sync::Mutex<()>,
     /// One for each chat whose agent has a call running.
-    calls: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
-    /// Versions whose small picture couldn't be drawn, and isn't tried again.
-    pub(crate) undrawn: Mutex<HashMap<Uuid, u32>>,
+    pub(crate) calls: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// Versions whose small picture couldn't be drawn, and how often that was
+    /// tried.
+    pub(crate) undrawn: Mutex<HashMap<Uuid, (u32, u32)>>,
     wrongs: Wrongs,
 }
 
@@ -127,6 +128,8 @@ type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
 /// scripts' own words.
 type Wrongs = Arc<Mutex<HashMap<Uuid, (u32, Vec<String>)>>>;
 
+/// How often a small picture is tried: the computer may have been busy.
+const TRIES: u32 = 2;
 /// How many of an artifact are kept.
 const WRONGS: usize = 20;
 
@@ -1204,7 +1207,11 @@ impl Core {
         if let Some(png) = kept {
             return Ok(Response::Picture { png: png.into() });
         }
-        if lock(&self.shelf.undrawn).get(&id) == Some(&version) {
+        let tries = match lock(&self.shelf.undrawn).get(&id) {
+            Some((of, tries)) if *of == version => *tries,
+            _ => 0,
+        };
+        if tries >= TRIES {
             return Err(none());
         }
         let drawn = if artifact.kind == Kind::Image {
@@ -1222,7 +1229,7 @@ impl Core {
                 // Its page closes with it.
                 self.artifact(&ArtifactId(id.to_string())).await?;
                 tracing::debug!(err = %err.message, "an artifact has no picture");
-                lock(&self.shelf.undrawn).insert(id, version);
+                lock(&self.shelf.undrawn).insert(id, (version, tries + 1));
                 return Err(none());
             }
         };

@@ -584,7 +584,7 @@ async fn comments_that_do_not_arrive_are_unsent_again() {
 /// What waits in line is still there after a restart, and isn't sent twice.
 #[tokio::test]
 async fn comments_in_line_stay_sent() {
-    let lead = Lead::new(toil).await;
+    let lead = Lead::with(toil, rest).await;
     lead.mate().does("create_artifact", doc("Prices")).await;
     let on = all(lead.core(), &lead.project).await.remove(0);
     lead.person_writes("Work.").await;
@@ -593,11 +593,17 @@ async fn comments_in_line_stay_sent() {
     let lead = lead.again().await;
     let there = read(lead.core(), &on.id).await.2;
     assert!(there[0].sent.is_some());
-    let queue = lead.core().with_store(|s| s.queue(&lead.chat)).unwrap();
-    let given = super::delivered(lead.core(), &lead.chat);
-    let given = given.iter().map(|(text, _)| text);
-    let texts = queue.iter().map(|m| &m.text).chain(given);
-    assert_eq!(texts.filter(|text| text.contains("Say why.")).count(), 1);
+    // It may leave the line for the chat just now.
+    let is_there_once = || {
+        let queue = lead.core().with_store(|s| s.queue(&lead.chat)).unwrap();
+        let given = super::delivered(lead.core(), &lead.chat);
+        let given = given.iter().map(|(text, _)| text);
+        let texts = queue.iter().map(|m| &m.text).chain(given);
+        texts.filter(|text| text.contains("Say why.")).count() == 1
+    };
+    until("it is there once", is_there_once).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(is_there_once());
 }
 
 /// Its agent goes on with them once its plan has room again.
@@ -696,6 +702,16 @@ async fn a_slow_file_holds_up_nobody() {
     let unpacks = shelf.unpacking.acquire().await.unwrap();
     let prices = json!({ "title": "Prices", "kind": "doc", "path": "prices.md" });
     let mut made = std::pin::pin!(hand.does("create_artifact", prices));
+    let has_its_turn = || {
+        let calls = crate::lock(&shelf.calls);
+        calls.values().any(|call| call.try_lock().is_err())
+    };
+    tokio::select! {
+        _ = &mut made => panic!("it was read"),
+        () = until("it is at work", has_its_turn) => {}
+    }
+    // The same agent's next call waits for that one.
+    let mut next = std::pin::pin!(hand.does("list_artifacts", json!({})));
     let look = json!({ "artifact": "a1" });
     let mut seen = std::pin::pin!(mate.does("read_artifact", look));
     let others = async {
@@ -709,11 +725,13 @@ async fn a_slow_file_holds_up_nobody() {
     tokio::select! {
         biased;
         _ = &mut made => panic!("it was read"),
+        _ = &mut next => panic!("it didn't wait"),
         _ = &mut seen => panic!("it was unpacked"),
         () = others => {}
     }
     drop((reads, unpacks));
     made.await;
+    next.await;
     seen.await;
     assert_eq!(all(core, &lead.project).await.len(), 3);
 }
