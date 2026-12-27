@@ -1,5 +1,6 @@
+// Changed for Aere Agents.
 //! Thread titles written by an agent: after the first message, a one-off
-//! call to a small model names the thread (`[titles]` in config.toml). The
+//! call to an agent names the thread (`[titles]` in config.toml). The
 //! first line of the message stands in until it answers, and stays if it
 //! can't.
 
@@ -50,7 +51,7 @@ pub(crate) fn writer(
         return None;
     }
     let model = match cfg.model.trim() {
-        "" | "auto" => (harness.as_str() == HarnessId::CLAUDE).then(|| "haiku".to_owned()),
+        "" | "auto" => None,
         m => Some(m.to_owned()),
     };
     Some((harness, model))
@@ -133,10 +134,10 @@ mod tests {
     fn picks_the_writer() {
         let mut cfg = loft_config::TitlesConfig::default();
         let claude = HarnessId::claude();
-        assert_eq!(
-            writer(&cfg, &claude),
-            Some((claude.clone(), Some("haiku".into())))
-        );
+        // Nobody is asked unless the user wants it.
+        assert_eq!(writer(&cfg, &claude), None);
+        cfg.generate = true;
+        assert_eq!(writer(&cfg, &claude), Some((claude.clone(), None)));
         let codex = HarnessId(HarnessId::CODEX.into());
         assert_eq!(writer(&cfg, &codex), Some((codex.clone(), None)));
         // Agents that can't answer one-off questions get no title call.
@@ -148,9 +149,6 @@ mod tests {
             writer(&cfg, &claude),
             Some((codex, Some("gpt-5-mini".into())))
         );
-
-        cfg.generate = false;
-        assert_eq!(writer(&cfg, &claude), None);
     }
 
     #[test]

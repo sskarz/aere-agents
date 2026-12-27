@@ -1,7 +1,8 @@
 // Changed for Aere Agents.
 //! ACP harnesses (PLAN §2.6, M6): agents that speak the Agent Client Protocol
 //! (JSON-RPC 2.0 over newline-delimited stdio) — OpenCode (`opencode acp`),
-//! Antigravity (`agy acp`) and Kiro (`kiro-cli acp`).
+//! Antigravity (`agy acp`), Kiro (`kiro-cli acp`) and GitHub Copilot
+//! (`copilot --acp --stdio`).
 //! One agent process per active thread, with the Agentloft MCP server attached
 //! through the session's `mcpServers`.
 //!
@@ -90,6 +91,19 @@ impl AcpHarness {
         Self {
             auth_hint: Some("Run `kiro-cli login` in a terminal on the machine running Agentloft"),
             ..Self::new(HarnessId::KIRO, "Kiro", "kiro-cli", vec!["acp".into()])
+        }
+    }
+
+    /// GitHub Copilot CLI (checked against 1.0.129).
+    pub fn copilot() -> Self {
+        Self {
+            auth_hint: Some("Run `copilot login` in a terminal on the machine running Agentloft"),
+            ..Self::new(
+                HarnessId::COPILOT,
+                "GitHub Copilot",
+                "copilot",
+                vec!["--acp".into(), "--stdio".into()],
+            )
         }
     }
 
@@ -508,8 +522,12 @@ impl Harness for AcpHarness {
         Capabilities {
             client_session_id: false,
             // Antigravity handles a second ACP prompt while one is running;
-            // Kiro accepts mid-turn steering through `_session/steer`.
-            steer: matches!(self.id.as_str(), HarnessId::ANTIGRAVITY | HarnessId::KIRO),
+            // Kiro accepts mid-turn steering through `_session/steer`,
+            // OpenCode and Copilot through `_session/steering`.
+            steer: matches!(
+                self.id.as_str(),
+                HarnessId::ANTIGRAVITY | HarnessId::KIRO | HarnessId::OPENCODE | HarnessId::COPILOT
+            ),
             native_fork: false,
             // Effort is a session config option (`thought_level`) where the
             // agent offers one, set on the live session.
@@ -1046,6 +1064,7 @@ mod tests {
             extra_args: extra,
             mcp_servers: vec![],
             allowed_tools: vec![],
+            standing_note: None,
         }
     }
 
@@ -1053,7 +1072,7 @@ mod tests {
     fn presets() {
         let oc = AcpHarness::opencode();
         assert_eq!(oc.id().as_str(), "opencode");
-        assert!(!oc.capabilities().steer);
+        assert!(oc.capabilities().steer);
         let args = oc.build_args(Path::new("/nonexistent/opencode"), &cfg(vec!["-x".into()]));
         assert_eq!(args, vec!["acp", "-x"]);
         let agy = AcpHarness::antigravity();
@@ -1077,6 +1096,13 @@ mod tests {
         assert!(agy.permission_mode_requires_restart(full.permission_mode, None));
         assert!(!agy.permission_mode_requires_restart(full.permission_mode, full.permission_mode));
         assert!(!agy.permission_mode_requires_restart(None, Some(PermissionMode::AcceptEdits)));
+        let copilot = AcpHarness::copilot();
+        assert_eq!(copilot.id().as_str(), "copilot");
+        assert!(copilot.capabilities().steer);
+        assert_eq!(
+            copilot.build_args(Path::new("/nonexistent/copilot"), &full),
+            ["--acp", "--stdio"]
+        );
         let kiro = AcpHarness::kiro();
         assert_eq!(kiro.id().as_str(), "kiro");
         assert_eq!(kiro.binary_name, "kiro-cli");
@@ -1141,6 +1167,7 @@ mod tests {
                 text: "Hello".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_wanted: false,
             }))
             .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1163,6 +1190,127 @@ mod tests {
         assert!(error.contains("agy acp --login"), "{error}");
         assert!(session.commands.is_closed());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A stand-in for Copilot that answers each line it reads with the
+    /// next of `answers` (an empty one: nothing), and its session.
+    #[cfg(unix)]
+    fn copilot_stand_in(dir: &Path, answers: &[&str]) -> SessionHandle {
+        let binary = dir.join("copilot");
+        let mut script = String::from("#!/bin/sh\n[ \"$*\" = '--acp --stdio' ] || exit 1\n");
+        for answer in answers {
+            script.push_str("read -r request || exit 1\n");
+            if !answer.is_empty() {
+                script.push_str(&format!("printf '%s\\n' '{answer}'\n"));
+            }
+        }
+        script.push_str("read -r request\n");
+        loft_config::write_program(&binary, script).unwrap();
+        let mut config = cfg(Vec::new());
+        config.cwd = dir.to_owned();
+        config.binary = Some(binary);
+        AcpHarness::copilot().open_session(config).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn says(text: &str) -> loft_harness::TurnInput {
+        loft_harness::TurnInput {
+            text: text.into(),
+            images: Vec::new(),
+            handoff: None,
+            name_wanted: false,
+        }
+    }
+
+    /// What `session` said until it ended a turn (included).
+    #[cfg(unix)]
+    async fn until_turn_ends(session: &mut SessionHandle) -> Vec<HarnessEvent> {
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(event) = session.events.recv().await {
+                let ended = matches!(event, HarnessEvent::TurnCompleted { .. });
+                seen.push(event);
+                if ended {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the turn never ended");
+        seen
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_says_how_to_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorded: Vec<&str> = include_str!("../fixtures/copilot-1.0.129-auth-required.jsonl")
+            .lines()
+            .collect();
+        let mut session = copilot_stand_in(dir.path(), &recorded);
+        session
+            .commands
+            .send(SessionCommand::StartTurn(says("Hello")))
+            .unwrap();
+        let seen = until_turn_ends(&mut session).await;
+        assert!(
+            matches!(seen.last(), Some(HarnessEvent::TurnCompleted {
+                status: loft_protocol::TurnStatus::Failed, error: Some(error), ..
+            }) if error.contains("Authentication required") && error.contains("copilot login")),
+            "{seen:?}"
+        );
+    }
+
+    /// A whole turn, with a message put into it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copilot_works_through_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let hello = include_str!("../fixtures/copilot-1.0.129-auth-required.jsonl")
+            .lines()
+            .next()
+            .unwrap();
+        let mut session = copilot_stand_in(
+            dir.path(),
+            &[
+                hello,
+                r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S"}}"#,
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"S","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}}"#,
+                concat!(
+                    r#"{"jsonrpc":"2.0","id":4,"result":{"outcome":"injected"}}"#,
+                    "\n",
+                    r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#
+                ),
+            ],
+        );
+        session
+            .commands
+            .send(SessionCommand::StartTurn(says("Hello")))
+            .unwrap();
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(HarnessEvent::ItemDelta { text, .. }) if text == "Hi") {
+            let next = tokio::time::timeout(Duration::from_secs(30), session.events.recv());
+            seen.push(next.await.expect("no answer").expect("it ended"));
+        }
+        assert!(seen.iter().any(|e| matches!(e,
+            HarnessEvent::SessionReady { native_session_id, .. } if native_session_id == "S")));
+        session
+            .commands
+            .send(SessionCommand::Steer(says("and this")))
+            .unwrap();
+        let seen = until_turn_ends(&mut session).await;
+        assert!(
+            matches!(
+                seen.last(),
+                Some(HarnessEvent::TurnCompleted {
+                    status: loft_protocol::TurnStatus::Completed,
+                    ..
+                })
+            ),
+            "{seen:?}"
+        );
+        // The agent took it: it isn't sent a second time.
+        assert!(!seen.iter().any(|e| matches!(e, HarnessEvent::TurnStarted)));
     }
 
     /// A stand-in ACP agent: answers `initialize` and `session/new` with
@@ -1333,6 +1481,7 @@ read l
                 text: "Start daemon".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_wanted: false,
             }))
             .unwrap();
         let seen = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1404,6 +1553,7 @@ read l
                 text: "Ask me two questions".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_wanted: false,
             }))
             .unwrap();
         let completed = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1493,6 +1643,7 @@ read l
                 text: "Call ask_question with 1 single-select question 'Which fruit?' with options 'Apple', 'Mango'. After I answer, reply with only my chosen fruit.".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_wanted: false,
             }))
             .unwrap();
         let (saw_question, reply_text) = tokio::time::timeout(Duration::from_secs(60), async {
@@ -1764,6 +1915,7 @@ done
                 text: "draw".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_wanted: false,
             }))
             .unwrap();
 
@@ -1848,6 +2000,7 @@ done
                 text: "Invoke a single subagent (TypeName: \"self\", Role: \"Live Ping Helper\", Model: \"flash_lite\") with prompt \"Run `echo LIVE_SUB_PING` and reply LIVE_SUB_PONG.\" Wait for it to finish, then reply DONE.".into(),
                 images: Vec::new(),
                 handoff: None,
+                name_wanted: false,
             }))
             .unwrap();
 

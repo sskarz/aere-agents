@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Forks (ADR-0011): same harness → the provider's native fork; another
 //! harness → a deterministic handoff digest saved as inherited context.
 //! By default the fork gets its own worktree from the parent's current
@@ -20,6 +21,7 @@ pub(crate) fn harness_display(h: &HarnessId) -> String {
         HarnessId::CODEX => "Codex".into(),
         HarnessId::OPENCODE => "OpenCode".into(),
         HarnessId::ANTIGRAVITY => "Antigravity".into(),
+        HarnessId::COPILOT => "GitHub Copilot".into(),
         other => {
             let mut c = other.chars();
             c.next()

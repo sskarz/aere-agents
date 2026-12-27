@@ -416,7 +416,8 @@ pub struct ThreadsConfig {
     /// A message to a thread that has sat idle for `compact_idle_minutes`
     /// with at least `compact_min_tokens` in its context compacts the
     /// conversation first: the agent's prompt cache has expired by then, so
-    /// the whole context would otherwise be read again at full price.
+    /// the whole context would otherwise be read again at full price. Off
+    /// unless asked for: the agent decides when it compacts.
     pub compact_when_idle: bool,
     pub compact_idle_minutes: u32,
     pub compact_min_tokens: u64,
@@ -425,19 +426,26 @@ pub struct ThreadsConfig {
     pub resume_at_reset: bool,
     /// After each turn, offer the agent's guess at the next message in the
     /// empty composer (Tab takes it). The agent is asked once, the way
-    /// thread titles are written.
+    /// thread titles are written. Off unless asked for: it is a request
+    /// to the agent that nobody made.
     pub suggest_next: bool,
+    /// Tell Codex, as a standing instruction, when to use Agentloft's own
+    /// tools: it keeps the notes they come with from its model. Off unless
+    /// asked for: it takes the place of the user's own
+    /// `developer_instructions`.
+    pub codex_note: bool,
 }
 
 impl Default for ThreadsConfig {
     fn default() -> Self {
         Self {
             delete_archived_after_days: 0,
-            compact_when_idle: true,
+            compact_when_idle: false,
             compact_idle_minutes: 60,
             compact_min_tokens: 100_000,
             resume_at_reset: false,
-            suggest_next: true,
+            suggest_next: false,
+            codex_note: false,
         }
     }
 }
@@ -447,12 +455,12 @@ impl Default for ThreadsConfig {
 #[serde(default)]
 pub struct TitlesConfig {
     /// Ask an agent for a short title after the first message; off = the
-    /// first line of the message is the title.
+    /// agent's own title, or the first line of the message. Off unless
+    /// asked for: it is a request to the agent that nobody made.
     pub generate: bool,
     /// Which agent writes it: `thread` (the thread's own) or a harness id.
     pub agent: String,
-    /// Its model; `auto` = a small one (Claude: haiku), else the agent's
-    /// default.
+    /// Its model; `auto` = the agent's default.
     pub model: String,
     /// Added to the prompt (style, language, …).
     pub instructions: String,
@@ -461,7 +469,7 @@ pub struct TitlesConfig {
 impl Default for TitlesConfig {
     fn default() -> Self {
         Self {
-            generate: true,
+            generate: false,
             agent: "thread".into(),
             model: "auto".into(),
             instructions: String::new(),
@@ -1022,6 +1030,7 @@ pub struct HarnessConfigs {
     pub opencode: HarnessConfig,
     pub antigravity: HarnessConfig,
     pub kiro: HarnessConfig,
+    pub copilot: HarnessConfig,
     /// User-defined ACP agents (`[[harness.acp]]` in `config.toml`).
     #[serde(default)]
     pub acp: Vec<CustomAcpConfig>,
@@ -1054,6 +1063,9 @@ pub struct HarnessConfig {
     pub default_permission_mode: String,
     /// Reasoning effort for new threads; `"auto"` = the model's default.
     pub default_effort: String,
+    /// The agent's process is ended once its thread has had nothing to do
+    /// for this long, and started again, with the same conversation, by the
+    /// next message; 0 = never.
     pub idle_timeout_minutes: u64,
     pub extra_args: Vec<String>,
     /// Off: the agent is hidden from pickers (its threads keep working).
@@ -1071,7 +1083,7 @@ impl Default for HarnessConfig {
             default_model: "auto".into(),
             default_permission_mode: "harness-default".into(),
             default_effort: "auto".into(),
-            idle_timeout_minutes: 15,
+            idle_timeout_minutes: 10,
             extra_args: Vec::new(),
             enabled: true,
             env: Default::default(),
@@ -2195,7 +2207,7 @@ name = "No command"
         .unwrap();
         let cfg = Config::load(&Paths::new(dir.path())).unwrap();
         assert_eq!(cfg.harness.claude.path, "/x/claude");
-        assert_eq!(cfg.harness.claude.idle_timeout_minutes, 15);
+        assert_eq!(cfg.harness.claude.idle_timeout_minutes, 10);
     }
 
     #[test]

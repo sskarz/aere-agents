@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Pure translation between `codex app-server` JSON-RPC (JSONL, no
 //! `jsonrpc` field) and canonical harness events. No I/O, so recorded
 //! sessions in `fixtures/` replay in tests.
@@ -37,8 +38,10 @@ enum Pending {
     TurnStart,
     /// The skills Codex has (`skills/list`).
     Skills,
-    /// A request whose answer (or error) doesn't matter.
-    Quiet,
+    /// `/goal <objective>`: Codex starts working toward it by itself.
+    GoalStart,
+    /// The commands Codex left running; an older Codex can't say.
+    Terminals,
     /// `/goal`: show the goal that comes back.
     GoalShow,
     /// `/goal pause|resume|clear`: say this once it's done.
@@ -100,15 +103,6 @@ struct OpenApproval {
     command: Option<Vec<String>>,
 }
 
-const AGENTLOFT_INSTRUCTIONS: &str = "You are running inside Agentloft, which shows each \
-conversation as a thread in its sidebar. When the user asks you to spawn, start or create \
-threads (or Agentloft agents), use the `agentloft` MCP tools: `spawn_thread` for each, then \
-`wait_for_threads` for their replies. Do not use your built-in subagents for that; use them \
-only when the user asks for subagents. Spawned threads use this thread's agent, model, \
-reasoning effort and permissions unless the user names others. To start a thread in another \
-project, pass its name as `project` to `spawn_thread` (never edit Agentloft itself to do it); \
-for a chat with no project, pass `chat`.";
-
 #[derive(Debug, Default)]
 pub struct Translator {
     next_id: u64,
@@ -138,6 +132,9 @@ pub struct Translator {
     pub fork_from: Option<String>,
     /// With `fork_from`: the last turn to keep (`lastTurnId`).
     pub fork_at: Option<String>,
+    /// Said next to Codex's own instructions (`developerInstructions`, in
+    /// place of any the user's config has). `None`: nothing is.
+    pub standing_note: Option<String>,
     /// The server answered `initialize` (other requests may go out).
     ready: bool,
     /// Status queries: their parts so far, and those asked before `ready`.
@@ -154,8 +151,12 @@ pub struct Translator {
     /// Messages for our turn that came before Codex told us its id; they
     /// go out as `turn/steer` once it does.
     steer_backlog: Vec<(String, Vec<String>)>,
-    /// Set the goal active once our turn toward it has started.
-    activate_goal: bool,
+    /// Codex works toward a goal, one turn after the other.
+    goal_active: bool,
+    /// Commands Codex left running (its background terminals).
+    terminals: bool,
+    /// The last `Holds` said.
+    holds: bool,
     next_note: u64,
     /// Codex's own subagents (collab `spawnAgent`): their thread → the
     /// spawn call's item, whose card shows them and holds their steps.
@@ -167,10 +168,6 @@ pub struct Translator {
     /// Spawns whose agent thread hasn't been seen yet, oldest first.
     unclaimed: VecDeque<String>,
 }
-
-/// What `/init` asks Codex to do (Codex's own command isn't available over
-/// the app-server).
-const INIT_PROMPT: &str = "Create an AGENTS.md file at the root of this repository with instructions for coding agents working here: a short overview of the project and its layout, how to build, run and test it, the code style and conventions in use, and anything easy to get wrong. Base it on the code itself (read the build files, README and a sample of the source), keep it concise, and don't invent commands that don't exist.";
 
 /// `(name, path, description)` of the enabled skills in a `skills/list`
 /// result.
@@ -644,18 +641,8 @@ impl Translator {
         )
     }
 
-    /// Standing instructions for a session with the Agentloft MCP server:
-    /// "threads" are Agentloft threads (Codex otherwise reaches for its own
-    /// subagents).
-    fn developer_instructions(&self) -> Option<&'static str> {
-        self.auto_allow_mcp
-            .iter()
-            .any(|s| s == "agentloft")
-            .then_some(AGENTLOFT_INSTRUCTIONS)
-    }
-
     fn open_thread(&mut self) -> Value {
-        let instructions = self.developer_instructions();
+        let instructions = self.standing_note.clone();
         match (self.resume.clone(), self.fork_from.clone()) {
             (Some(id), _) => {
                 let mut params = json!({ "threadId": id });
@@ -737,21 +724,34 @@ impl Translator {
                 json!({ "threadId": thread, "origin": "user" }),
             ))],
             objective => {
-                // Paused until our turn starts, so Codex can't start one first.
-                let clear = self.request(Pending::Quiet, "thread/goal/clear", id);
-                let goal = self.request(
-                    Pending::Quiet,
+                // Codex starts a turn of its own toward an active goal.
+                vec![Out::Send(self.request(
+                    Pending::GoalStart,
                     "thread/goal/set",
-                    json!({ "threadId": thread, "objective": objective, "status": "paused", "origin": "user" }),
-                );
-                let prompt = format!(
-                    "This thread's goal is already set. Do not call create_goal. Start working on it now: {objective}"
-                );
-                self.activate_goal = true;
-                let turn = self.turn_start_request(&prompt, &[], thread);
-                vec![Out::Send(clear), Out::Send(goal), Out::Send(turn)]
+                    json!({ "threadId": thread, "objective": objective, "status": "active", "origin": "user" }),
+                ))]
             }
         }
+    }
+
+    /// Says so when Codex's process begins, or ceases, to hold something
+    /// that would be lost with it while no turn runs.
+    fn holds(&mut self) -> Vec<Out> {
+        let now = self.goal_active || self.terminals;
+        if std::mem::replace(&mut self.holds, now) == now {
+            return vec![];
+        }
+        vec![Out::Event(HarnessEvent::Holds(now))]
+    }
+
+    /// Ask which commands Codex left running.
+    fn ask_terminals(&mut self) -> Option<Out> {
+        let thread = self.thread_id.clone()?;
+        Some(Out::Send(self.request(
+            Pending::Terminals,
+            "thread/backgroundTerminals/list",
+            json!({ "threadId": thread }),
+        )))
     }
 
     /// A reply from Agentloft itself that ends the current turn.
@@ -806,11 +806,6 @@ impl Translator {
                 json!({ "threadId": thread, "target": target }),
             );
         }
-        let text = if trimmed == "/init" {
-            INIT_PROMPT
-        } else {
-            text
-        };
         let mut input = vec![json!({ "type": "text", "text": text })];
         // `$skill` mentions bring the skill along.
         for word in text.split_whitespace() {
@@ -1068,8 +1063,22 @@ impl Translator {
             return vec![];
         };
         match kind {
-            Pending::Quiet => return vec![],
-            Pending::GoalSay(text) => {
+            Pending::Terminals => {
+                self.terminals = v
+                    .pointer("/result/data")
+                    .and_then(Value::as_array)
+                    .is_some_and(|running| !running.is_empty());
+                return self.holds();
+            }
+            // Codex's turn toward the goal has begun already, as ours.
+            Pending::GoalStart if v.get("error").is_none() && !self.own_turn_pending => {
+                return vec![];
+            }
+            Pending::GoalStart | Pending::GoalSay(_) => {
+                let text = match kind {
+                    Pending::GoalSay(text) => text,
+                    _ => "Goal set.",
+                };
                 return match v.get("error") {
                     Some(err) => self.say(format!(
                         "Codex: {}",
@@ -1196,7 +1205,10 @@ impl Translator {
                 Pending::Skills => vec![Out::Event(HarnessEvent::CommandsAvailable(
                     codex_commands(&[]),
                 ))],
-                Pending::Quiet | Pending::GoalShow | Pending::GoalSay(_) => vec![],
+                Pending::GoalStart
+                | Pending::Terminals
+                | Pending::GoalShow
+                | Pending::GoalSay(_) => vec![],
                 Pending::Other | Pending::Query { .. } => vec![Out::Event(HarnessEvent::Notice {
                     level: NoticeLevel::Warning,
                     text: format!("Codex: {msg}"),
@@ -1264,36 +1276,13 @@ impl Translator {
                 if let Some(turn) = result.pointer("/turn/id").and_then(Value::as_str) {
                     self.turn_id = Some(turn.to_owned());
                 }
-                let steers = self.flush_steers();
-                if !steers.is_empty() {
-                    let mut out = steers;
-                    if std::mem::take(&mut self.activate_goal)
-                        && let Some(thread) = self.thread_id.clone()
-                    {
-                        out.push(Out::Send(self.request(
-                            Pending::Quiet,
-                            "thread/goal/set",
-                            json!({ "threadId": thread, "status": "active", "origin": "user" }),
-                        )));
-                    }
-                    return out;
-                }
-                // Our turn toward a new goal is running: let the goal go.
-                if std::mem::take(&mut self.activate_goal)
-                    && let Some(thread) = self.thread_id.clone()
-                {
-                    return vec![Out::Send(self.request(
-                        Pending::Quiet,
-                        "thread/goal/set",
-                        json!({ "threadId": thread, "status": "active", "origin": "user" }),
-                    ))];
-                }
-                vec![]
+                self.flush_steers()
             }
             Pending::Other
             | Pending::Steer(..)
             | Pending::Query { .. }
-            | Pending::Quiet
+            | Pending::GoalStart
+            | Pending::Terminals
             | Pending::GoalShow
             | Pending::GoalSay(_) => vec![],
         }
@@ -1365,9 +1354,20 @@ impl Translator {
                     _ => HarnessEvent::Notice { level, text },
                 })]
             }
-            "item/completed" => item_completed(p.get("item").unwrap_or(&Value::Null), &self.cwd)
-                .map(|e| vec![Out::Event(e)])
-                .unwrap_or_default(),
+            "item/completed" => {
+                let item = p.get("item").unwrap_or(&Value::Null);
+                let mut out: Vec<Out> = item_completed(item, &self.cwd)
+                    .map(Out::Event)
+                    .into_iter()
+                    .collect();
+                // One of the commands left running has ended.
+                if self.terminals
+                    && item.get("type").and_then(Value::as_str) == Some("commandExecution")
+                {
+                    out.extend(self.ask_terminals());
+                }
+                out
+            }
             "item/agentMessage/delta" => delta(p, DeltaChannel::Text),
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
                 delta(p, DeltaChannel::Reasoning)
@@ -1468,9 +1468,26 @@ impl Translator {
                     usage,
                     error,
                 }));
+                out.extend(self.ask_terminals());
                 out.extend(self.leftover_steers());
                 out
             }
+            "thread/goal/updated" => {
+                self.goal_active =
+                    p.pointer("/goal/status").and_then(Value::as_str) == Some("active");
+                self.holds()
+            }
+            "thread/goal/cleared" => {
+                self.goal_active = false;
+                self.holds()
+            }
+            "thread/name/updated" => p
+                .get("threadName")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .map(|name| Out::Event(HarnessEvent::Title(name.to_owned())))
+                .into_iter()
+                .collect(),
             "error" => {
                 let msg = p
                     .pointer("/error/message")
@@ -2489,16 +2506,28 @@ mod tests {
     }
 
     #[test]
-    fn agentloft_sessions_learn_what_threads_are() {
-        let mut t = Translator::new("/tmp/probe".into(), None, None, None);
-        t.auto_allow_mcp = vec!["agentloft".into()];
-        t.initialize();
-        t.start_turn("hi");
-        let out = t.on_line(r#"{"id":1,"result":{}}"#);
-        let Out::Send(start) = &out[1] else { panic!() };
-        assert_eq!(start["method"], "thread/start");
-        let text = start["params"]["developerInstructions"].as_str().unwrap();
-        assert!(text.contains("spawn_thread"), "{text}");
+    fn codex_is_told_nothing_of_ours_unless_asked() {
+        let started = |note: Option<&str>, resume: Option<&str>, fork: Option<&str>| {
+            let mut t = Translator::new("/w".into(), None, None, resume.map(str::to_owned));
+            t.auto_allow_mcp = vec!["agentloft".into()];
+            t.fork_from = fork.map(str::to_owned);
+            t.standing_note = note.map(str::to_owned);
+            t.initialize();
+            let out = t.on_line(r#"{"id":1,"result":{}}"#);
+            let Out::Send(start) = &out[1] else { panic!() };
+            (start["method"].clone(), start["params"].clone())
+        };
+        for (resume, fork, method) in [
+            (None, None, "thread/start"),
+            (Some("T"), None, "thread/resume"),
+            (None, Some("T"), "thread/fork"),
+        ] {
+            let (called, params) = started(None, resume, fork);
+            assert_eq!(called, method);
+            assert!(params.get("developerInstructions").is_none(), "{params}");
+            let (_, params) = started(Some("Be brief."), resume, fork);
+            assert_eq!(params["developerInstructions"], "Be brief.");
+        }
     }
 
     #[test]
@@ -2837,13 +2866,6 @@ mod tests {
             t.turn_start_request("/compact", &[], "T1")["method"],
             "thread/compact/start"
         );
-        let init = t.turn_start_request("/init", &[], "T1");
-        assert!(
-            init["params"]["input"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("AGENTS.md")
-        );
         // Skills arrive as commands that insert `$name`, and a mention sends the skill.
         let id = t.request(Pending::Skills, "skills/list", json!({}))["id"]
             .as_u64()
@@ -2876,27 +2898,46 @@ mod tests {
                 })
                 .collect()
         };
-        // A new goal: cleared, set paused, then our turn; active once it runs.
+        // A new goal is all Codex is given: it starts the turn by itself.
         let out = t.start_turn_with("/goal make the tests pass", &[]);
         let s = sent(&out);
         let methods: Vec<&str> = s.iter().map(|(m, _)| m.as_str()).collect();
-        assert_eq!(
-            methods,
-            ["thread/goal/clear", "thread/goal/set", "turn/start"]
-        );
-        assert_eq!(s[1].1["params"]["status"], "paused");
-        let turn_id = s[2].1["id"].as_u64().unwrap();
-        let out = t.on_line(&format!(
-            r#"{{"id":{turn_id},"result":{{"turn":{{"id":"U1"}}}}}}"#
+        assert_eq!(methods, ["thread/goal/set"]);
+        assert_eq!(s[0].1["params"]["objective"], "make the tests pass");
+        assert_eq!(s[0].1["params"]["status"], "active");
+        // The answer comes first: said, and Codex's turn is one of its own.
+        let id = s[0].1["id"].as_u64().unwrap();
+        let answer = format!(r#"{{"id":{id},"result":{{"goal":{{"status":"active"}}}}}}"#);
+        let begun = r#"{"method":"turn/started","params":{"turn":{"id":"U1"}}}"#;
+        let ended =
+            r#"{"method":"turn/completed","params":{"turn":{"id":"U1","status":"completed"}}}"#;
+        assert!(matches!(
+            events(&t.on_line(&answer)).last(),
+            Some(HarnessEvent::TurnCompleted { .. })
         ));
-        assert_eq!(sent(&out)[0].1["params"]["status"], "active");
-        // Our own turn starting isn't reported again; one Codex starts is.
-        assert!(
-            events(&t.on_line(r#"{"method":"turn/started","params":{"turn":{"id":"U1"}}}"#))
-                .is_empty()
-        );
-        let out = t.on_line(r#"{"method":"turn/started","params":{"turn":{"id":"U2"}}}"#);
-        assert!(matches!(events(&out)[0], HarnessEvent::TurnStarted));
+        assert!(matches!(
+            events(&t.on_line(begun))[..],
+            [HarnessEvent::TurnStarted]
+        ));
+        t.on_line(ended);
+        // The turn begins first: it is the one the user started.
+        let out = t.start_turn_with("/goal make the tests pass", &[]);
+        let id = sent(&out)[0].1["id"].as_u64().unwrap();
+        assert!(events(&t.on_line(begun)).is_empty());
+        let answer = format!(r#"{{"id":{id},"result":{{"goal":{{"status":"active"}}}}}}"#);
+        assert!(t.on_line(&answer).is_empty());
+        t.on_line(ended);
+        // A goal Codex refuses ends the turn, with its reason.
+        let out = t.start_turn_with("/goal make the tests pass", &[]);
+        let id = sent(&out)[0].1["id"].as_u64().unwrap();
+        let out = t.on_line(&format!(
+            r#"{{"id":{id},"error":{{"message":"no goals"}}}}"#
+        ));
+        assert!(events(&out).iter().any(|e| matches!(e, HarnessEvent::ItemCompleted { body: Some(ItemBody::AssistantMessage { text }), .. } if text == "Codex: no goals")));
+        assert!(matches!(
+            events(&out).last(),
+            Some(HarnessEvent::TurnCompleted { .. })
+        ));
         // `/goal pause` answers itself and ends the turn.
         let out = t.start_turn_with("/goal pause", &[]);
         let id = sent(&out)[0].1["id"].as_u64().unwrap();
@@ -2907,6 +2948,71 @@ mod tests {
             Some(HarnessEvent::TurnCompleted { .. })
         ));
         assert!(ev.iter().any(|e| matches!(e, HarnessEvent::ItemCompleted { body: Some(ItemBody::AssistantMessage { text }), .. } if text == "Goal paused.")));
+    }
+
+    #[test]
+    fn a_goal_or_a_command_left_running_keeps_codex() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        let holds = |out: &[Out]| -> Vec<bool> {
+            events(out)
+                .iter()
+                .filter_map(|e| match e {
+                    HarnessEvent::Holds(on) => Some(*on),
+                    _ => None,
+                })
+                .collect()
+        };
+        let goal = |status: &str| {
+            json!({"method": "thread/goal/updated",
+                "params": {"threadId": "T1", "goal": {"status": status}}})
+        };
+        assert_eq!(holds(&t.on_value(&goal("active"))), [true]);
+        assert!(holds(&t.on_value(&goal("active"))).is_empty());
+        assert_eq!(holds(&t.on_value(&goal("complete"))), [false]);
+        assert_eq!(holds(&t.on_value(&goal("active"))), [true]);
+        let cleared = json!({"method": "thread/goal/cleared", "params": {"threadId": "T1"}});
+        assert_eq!(holds(&t.on_value(&cleared)), [false]);
+
+        // Asked after each turn, and again when a command ends.
+        let asked = |out: &[Out]| {
+            out.iter().find_map(|o| match o {
+                Out::Send(v) if v["method"] == "thread/backgroundTerminals/list" => {
+                    Some(v["id"].clone())
+                }
+                _ => None,
+            })
+        };
+        let ended = json!({"method": "turn/completed",
+            "params": {"turn": {"id": "U1", "status": "completed"}}});
+        let command = json!({"method": "item/completed", "params": {"item": {
+            "type": "commandExecution", "id": "c1", "command": "npm start", "status": "completed"}}});
+        let id = asked(&t.on_value(&ended)).expect("asked after the turn");
+        let running = json!({"id": id, "result": {"data": [{"processId": "1"}]}});
+        assert_eq!(holds(&t.on_value(&running)), [true]);
+        let id = asked(&t.on_value(&command)).expect("asked when a command ends");
+        let none = json!({"id": id, "result": {"data": []}});
+        assert_eq!(holds(&t.on_value(&none)), [false]);
+        assert!(asked(&t.on_value(&command)).is_none());
+        // A Codex that can't say has nothing to report.
+        let id = asked(&t.on_value(&ended)).unwrap();
+        let old = json!({"id": id, "error": {"code": -32601, "message": "unknown method"}});
+        assert!(t.on_value(&old).is_empty());
+    }
+
+    #[test]
+    fn a_name_codex_has_for_the_thread_is_passed_on() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.thread_id = Some("T1".into());
+        let named = |thread: &str, name: Value| {
+            json!({"method": "thread/name/updated",
+                "params": {"threadId": thread, "threadName": name}})
+        };
+        let out = t.on_value(&named("T1", json!("Fix the login")));
+        assert!(matches!(&events(&out)[..], [HarnessEvent::Title(n)] if n == "Fix the login"));
+        assert!(t.on_value(&named("T1", Value::Null)).is_empty());
+        // A subagent's name isn't the thread's.
+        assert!(t.on_value(&named("T2", json!("Other"))).is_empty());
     }
 
     #[test]

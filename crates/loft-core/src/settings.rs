@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings on the user's behalf (agents, through the Agentloft MCP
 //! server): read them, change one key at a time (only known keys, with
 //! their types checked), and add colour themes. The app watches
@@ -29,6 +30,7 @@ const AGENTS: &[&str] = &[
     HarnessId::OPENCODE,
     HarnessId::ANTIGRAVITY,
     HarnessId::KIRO,
+    HarnessId::COPILOT,
 ];
 
 /// What a setting holds.
@@ -164,7 +166,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "titles.generate",
         kind: Kind::Bool,
-        about: "Name new threads with a short title an agent writes after the first message; false = the message's first line",
+        about: "Name new threads with a short title an agent is asked for after the first message; false (default) = the title the agent gives by itself, or the message's first line",
     },
     Key {
         key: "titles.agent",
@@ -174,7 +176,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "titles.model",
         kind: Kind::Text,
-        about: "Model for thread titles; \"auto\" = haiku for Claude, the agent's default otherwise",
+        about: "Model for thread titles; \"auto\" = the agent's default",
     },
     Key {
         key: "titles.instructions",
@@ -189,7 +191,7 @@ const KEYS: &[Key] = &[
     Key {
         key: "threads.compact_when_idle",
         kind: Kind::Bool,
-        about: "Compact a thread's conversation before a message sent after it sat idle (its prompt cache gone); off = never",
+        about: "Compact a thread's conversation before a message sent after it sat idle (its prompt cache gone); off (default) = never",
     },
     Key {
         key: "threads.compact_idle_minutes",
@@ -209,7 +211,12 @@ const KEYS: &[Key] = &[
     Key {
         key: "threads.suggest_next",
         kind: Kind::Bool,
-        about: "After each turn, offer the agent's guess at your next message in the empty composer (Tab takes it); the agent is asked once per turn, Claude on Haiku (default on)",
+        about: "After each turn, offer the agent's guess at your next message in the empty composer (Tab takes it); the agent is asked once per turn (default off)",
+    },
+    Key {
+        key: "threads.codex_note",
+        kind: Kind::Bool,
+        about: "Tell Codex, as a standing instruction in place of its own developer_instructions, when to use Agentloft's tools (default off)",
     },
     Key {
         key: "voice.enabled",
@@ -311,6 +318,11 @@ const AGENT_KEYS: &[Key] = &[
             "full-access",
         ]),
         about: "Permissions for new threads",
+    },
+    Key {
+        key: "idle_timeout_minutes",
+        kind: Kind::Int(0, 10080),
+        about: "The agent's process is ended once its thread has had nothing to do for this long, and comes back with the next message; 0 = never (default 10)",
     },
     Key {
         key: "path",

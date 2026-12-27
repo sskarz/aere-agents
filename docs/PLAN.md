@@ -601,7 +601,7 @@ branch_prefix = "agentloft/"
 path = "auto"               # or absolute path
 default_model = "auto"      # auto = harness default
 default_permission_mode = "harness-default"
-idle_timeout_minutes = 15
+idle_timeout_minutes = 10   # with nothing to do; 0 = never ended
 
 [harness.codex]
 path = "auto"

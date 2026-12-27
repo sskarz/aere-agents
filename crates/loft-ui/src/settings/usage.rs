@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings ▸ Usage: what the agents have used across every thread, in
 //! tokens or cost (by day, agent, model, project and thread, from the
 //! daemon's `UsageReport`), and each installed agent's plan limits.
@@ -490,6 +491,7 @@ fn agent_name(id: &str) -> String {
         HarnessId::OPENCODE => "OpenCode".into(),
         HarnessId::ANTIGRAVITY => "Antigravity".into(),
         HarnessId::KIRO => "Kiro".into(),
+        HarnessId::COPILOT => "GitHub Copilot".into(),
         other => other.to_owned(),
     }
 }

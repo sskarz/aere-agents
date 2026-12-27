@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Settings → Agents: every agent in a list (logo, version, on/off), and
 //! for the selected one its defaults for new threads (model, reasoning,
 //! permissions), how it runs (binary, arguments, environment) and which of
@@ -18,12 +19,13 @@ use gpui_kit::{
 use loft_config::{HarnessConfig, SettingValue};
 use loft_protocol::{HarnessId, ModelInfo, PermissionMode};
 
-pub(super) const AGENTS: [(&str, &str); 5] = [
+pub(super) const AGENTS: [(&str, &str); 6] = [
     (HarnessId::CLAUDE, "Claude Code"),
     (HarnessId::CODEX, "Codex"),
     (HarnessId::OPENCODE, "OpenCode"),
     (HarnessId::ANTIGRAVITY, "Antigravity"),
     (HarnessId::KIRO, "Kiro"),
+    (HarnessId::COPILOT, "GitHub Copilot"),
 ];
 
 /// Per-agent text fields, rebuilt when another agent is selected.
@@ -88,6 +90,7 @@ fn agent_config(config: &loft_config::Config, id: &str) -> HarnessConfig {
         HarnessId::OPENCODE => config.harness.opencode.clone(),
         HarnessId::ANTIGRAVITY => config.harness.antigravity.clone(),
         HarnessId::KIRO => config.harness.kiro.clone(),
+        HarnessId::COPILOT => config.harness.copilot.clone(),
         _ => config.harness.claude.clone(),
     }
 }

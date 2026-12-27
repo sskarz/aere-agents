@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Domain model shared over the wire (PLAN §1.4).
 
 use crate::ids::*;
@@ -136,11 +137,6 @@ pub fn codex_builtin_commands() -> Vec<SlashCommandInfo> {
             "goal",
             "[objective | pause | resume | clear]",
             "Set a goal Codex keeps working toward until it is done (no argument: show it)",
-        ),
-        c(
-            "init",
-            "",
-            "Create an AGENTS.md with instructions for this repository",
         ),
         c("status", "", "Account, limits and this thread's token use"),
         c("model", "", "Choose the model and reasoning effort"),

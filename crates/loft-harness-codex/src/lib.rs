@@ -116,6 +116,7 @@ impl Harness for CodexHarness {
         // `mcp__agentloft` in allowed_tools → auto-approve that server's tools.
         translator.fork_from = cfg.fork_from.clone();
         translator.fork_at = cfg.fork_at.clone();
+        translator.standing_note = cfg.standing_note.clone();
         translator.auto_allow_mcp = cfg
             .allowed_tools
             .iter()
@@ -548,6 +549,7 @@ mod tests {
                 args: vec!["mcp".into(), "--thread".into(), "T".into()],
             }],
             allowed_tools: vec![],
+            standing_note: None,
         };
         let args = build_args(&cfg);
         assert_eq!(args[0], "app-server");

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The main window: an integrated sidebar (search, projects → threads,
 //! status), a breadcrumb header, the conversation timeline and a floating
 //! composer.
@@ -6987,6 +6988,7 @@ impl WorkspaceView {
             (HarnessId::OPENCODE, "OpenCode", ""),
             (HarnessId::ANTIGRAVITY, "Antigravity", ""),
             (HarnessId::KIRO, "Kiro", ""),
+            (HarnessId::COPILOT, "GitHub Copilot", ""),
         ] {
             let Some(status) = statuses.get(&HarnessId(id.into())) else {
                 continue;
@@ -8665,6 +8667,7 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
         HarnessId::OPENCODE => "OpenCode",
         HarnessId::ANTIGRAVITY => "Antigravity",
         HarnessId::KIRO => "Kiro",
+        HarnessId::COPILOT => "Copilot",
         HarnessId::FAKE => "Echo",
         _ => "Agent",
     }

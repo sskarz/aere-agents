@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The harness abstraction (PLAN §2.1–2.3).
 //!
 //! A [`Harness`] opens [`SessionHandle`]s. A session is an actor: the core sends
@@ -45,6 +46,10 @@ pub struct SessionConfig {
     pub mcp_servers: Vec<McpServer>,
     /// Tools the harness may use without asking (e.g. `mcp__agentloft`).
     pub allowed_tools: Vec<String>,
+    /// Said to the agent next to its own instructions for the whole
+    /// session. `None` unless the user asked for it: an agent works as it
+    /// does on its own.
+    pub standing_note: Option<String>,
 }
 
 /// A stdio MCP server to attach to an agent session.
@@ -89,6 +94,9 @@ pub struct TurnInput {
     pub text: String,
     pub images: Vec<ImageInput>,
     pub handoff: Option<HandoffContext>,
+    /// The thread has no name yet: an agent that names a conversation only
+    /// when its app asks (Claude Code) is asked to.
+    pub name_wanted: bool,
 }
 
 impl TurnInput {
@@ -199,6 +207,16 @@ pub enum HarnessEvent {
     /// Work the agent started that is still going (background shells,
     /// subagents): what each is. Empty once all have finished.
     BackgroundTasks(Vec<String>),
+    /// Whether the agent's process holds something, though no turn runs,
+    /// that ending it would lose (a job it scheduled, a goal it works
+    /// toward, a command it left running): it isn't ended for having
+    /// nothing to do.
+    Holds(bool),
+    /// The agent can't pick a conversation up again in a new process: this
+    /// one isn't ended for having nothing to do.
+    CannotResume,
+    /// The agent's own name for the conversation.
+    Title(String),
     TurnStarted,
     ItemStarted {
         native_id: String,

@@ -91,7 +91,9 @@ One pull request each, from the list in the project's files. And read what nobod
 
 ### 11. Agents as Aere treats them: `crates/loft-harness*`, `loft-core/src/thread.rs`
 
-Aere never changes how an agent behaves. Off by default: compacting while idle, suggesting what comes next, a standing note to Codex, `--allow-dangerously-skip-permissions` for Claude Code. Modes, models and commands are read from the agent, never written into the code. Add Copilot and check Antigravity and OpenCode against `Aere AgentKit/AgentAdapterCopies` and the rest of today's list. An agent that has nothing to do is ended after a while and comes back with the next message (today: 10 minutes; not while something runs in the background).
+Aere never changes how an agent behaves. Off by default: compacting while idle, suggesting what comes next, a standing note to Codex, `--allow-dangerously-skip-permissions` for Claude Code. Modes, models and commands are read from the agent, never written into the code. Add Copilot. An agent that has nothing to do is ended after a while and comes back with the next message (today: 10 minutes; not while something runs in the background).
+
+[`agents.md`](agents.md) says what Aere does and doesn't do to an agent. Two pull requests: the first has everything but the modes; the second reads the modes from the agent, so that a thread keeps the agent's own mode instead of one from a fixed list.
 
 ### 12. The coordinator, notes, artifacts and tools in the engine: `crates/loft-core`, `crates/loftd`
 
