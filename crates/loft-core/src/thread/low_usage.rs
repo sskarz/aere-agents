@@ -32,8 +32,8 @@ use crate::{Core, CoreResult};
 use loft_harness::modes::{Picked, fitting};
 use loft_protocol::{
     AttachmentRef, ErrorBody, ErrorCode, HarnessId, Item, ItemBody, ItemStatus, LeftAgent,
-    LeftStage, LimitStop, LowUsage, NoticeLevel, OtherAgent, PermissionMode, Response, Thread,
-    ThreadStatus, Told, Turn, TurnStatus,
+    LeftStage, LimitStop, LowUsage, MessageFrom, NoticeLevel, OtherAgent, PermissionMode, Response,
+    Thread, ThreadStatus, Told, Turn, TurnStatus,
 };
 use loft_store::now_ms;
 
@@ -120,13 +120,17 @@ impl Core {
         let Some(turn) = turns.into_iter().next_back() else {
             return Ok(false);
         };
+        if crate::projects::was_held(&turn) {
+            // Nothing was begun, and its message is still in line.
+            return Ok(false);
+        }
         // One that tried and couldn't begin left it to the one before.
         let by_another = turn.harness.as_ref().is_some_and(|h| *h != thread.harness)
             || self.could_not_begin(thread, &turn)?;
         let cut_off = matches!(turn.status, TurnStatus::Failed | TurnStatus::Interrupted);
         let command = || {
             let said = self.turn_prompt(&thread.id, &turn.id);
-            said.is_ok_and(|(text, _)| super::is_slash_command(&text))
+            said.is_ok_and(|said| super::is_slash_command(&said.text))
         };
         Ok(by_another && cut_off && !command())
     }
@@ -141,26 +145,33 @@ impl Core {
             TurnStatus::Interrupted if at_limit => {}
             _ => return Ok(false),
         }
-        let mut was_to_go_on = false;
-        for item in self.with_store(|s| s.items(&turn.thread_id))? {
-            if item.turn_id.as_ref() != Some(&turn.id) {
-                continue;
-            }
-            match item.body {
-                ItemBody::Handoff {
-                    carries_on: true,
-                    after_limit: true,
-                    ..
-                } => was_to_go_on = true,
-                ItemBody::Handoff { .. }
-                | ItemBody::UserMessage { .. }
-                | ItemBody::Notice { .. }
-                | ItemBody::Error { .. } => {}
-                _ => return Ok(false),
-            }
-        }
-        Ok(was_to_go_on)
+        let items = self.with_store(|s| s.items(&turn.thread_id))?;
+        Ok(took_over(turn, &items) == Some(false))
     }
+}
+
+/// If in `turn` an agent was to go on for one that a limit had stopped:
+/// whether it did anything.
+pub(crate) fn took_over(turn: &Turn, items: &[Item]) -> Option<bool> {
+    let (mut was_to_go_on, mut has_begun) = (false, turn.acted);
+    let of_turn = items
+        .iter()
+        .filter(|i| i.turn_id.as_ref() == Some(&turn.id));
+    for item in of_turn {
+        match item.body {
+            ItemBody::Handoff {
+                carries_on: true,
+                after_limit: true,
+                ..
+            } => was_to_go_on = true,
+            ItemBody::Handoff { .. }
+            | ItemBody::UserMessage { .. }
+            | ItemBody::Notice { .. }
+            | ItemBody::Error { .. } => {}
+            _ => has_begun = true,
+        }
+    }
+    was_to_go_on.then_some(has_begun)
 }
 
 impl ThreadActor {
@@ -284,6 +295,8 @@ impl ThreadActor {
         self.carries_on = false;
         self.look.in_a_row = 0;
         self.thread.limit = limit;
+        self.stay_at_limit(self.thread.is_resolved());
+        let limit = self.thread.limit;
         self.save_quietly()?;
         if limit.is_some() {
             self.core.limit_changed(&self.thread.id, limit);
@@ -346,8 +359,21 @@ impl ThreadActor {
     /// Whether the thread is between two agents, or between two messages
     /// until it's known who gets the next, for who waits for it.
     pub(super) fn say_if_changing(&self) {
-        let changing = self.look.decides || self.look.holds_queue || self.carries_on;
+        let changing = self.is_changing();
         self.core.plan_use.set_changing(&self.thread.id, changing);
+    }
+
+    pub(super) fn is_changing(&self) -> bool {
+        self.look.decides || self.look.holds_queue || self.carries_on
+    }
+
+    /// What is in line goes to the agent that goes on, as soon as that is
+    /// known, or once the turn is over that this one goes on with.
+    pub(super) fn hold_queue(&mut self) {
+        if self.is_changing() {
+            self.look.holds_queue = true;
+            self.send_next = false;
+        }
     }
 
     /// A turn is over as `status`, which nobody was told yet: nobody takes the
@@ -362,7 +388,7 @@ impl ThreadActor {
     /// The person stopped it before another agent went on: a limit's agent has
     /// the chat again. What is in line stays there, as when they stop a turn.
     pub(super) fn stop_changing(&mut self) -> bool {
-        let changing = self.look.decides || self.look.holds_queue || self.carries_on;
+        let changing = self.is_changing();
         if changing {
             self.look.holds_queue = false;
             let starts = std::mem::take(&mut self.carries_on);
@@ -469,6 +495,11 @@ impl ThreadActor {
 
     fn look_at_usage(&mut self) {
         self.look_is_moot();
+        if self.thread.is_resolved() {
+            #[cfg(test)]
+            self.core.plan_use.looked();
+            return;
+        }
         let by_itself = self.when_low() != WhenLow::Ask;
         let harness = self.thread.harness.clone();
         let model = self
@@ -550,7 +581,7 @@ impl ThreadActor {
     }
 
     fn act_on(&mut self, low: bool, found: Found) -> CoreResult<()> {
-        if self.thread.status == ThreadStatus::Archived {
+        if self.thread.status == ThreadStatus::Archived || self.thread.is_resolved() {
             return Ok(());
         }
         if low && let Some(to) = self.pick(&found) {
@@ -680,7 +711,7 @@ impl ThreadActor {
         if !self.carries_on || self.turn.is_some() {
             return;
         }
-        if let Err(err) = self.send_message(super::CARRY_ON.to_owned(), self.pictures_before()) {
+        if let Err(err) = self.send_go_on(self.pictures_before()) {
             self.carries_on = false;
             tracing::warn!(thread = %self.thread.id, err = %err.message, "go on with another agent");
             let text = format!(
@@ -713,7 +744,7 @@ impl ThreadActor {
         let turns = self.core.with_store(|s| s.turns(thread));
         let last = turns.ok().and_then(|t| t.into_iter().next_back());
         last.and_then(|turn| self.core.turn_prompt(thread, &turn.id).ok())
-            .map_or_else(Vec::new, |(_, attached)| attached)
+            .map_or_else(Vec::new, |said| said.attachments)
     }
 
     /// The mode in which `to` goes on. How much it allows, never by a name: the
@@ -827,8 +858,10 @@ pub(super) fn told<'a>(items: impl Iterator<Item = &'a Item>) -> Told {
     let mut told = Told::default();
     for item in items.filter(|i| i.parent_id.is_none()) {
         match &item.body {
-            ItemBody::UserMessage { text, .. }
-                if text != super::CARRY_ON && !super::is_slash_command(text) =>
+            ItemBody::UserMessage { from, text, .. }
+                if text != super::CARRY_ON
+                    && *from != Some(MessageFrom::Updates)
+                    && !super::is_slash_command(text) =>
             {
                 let line = short(text);
                 if told.asked.is_empty() {

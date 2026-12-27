@@ -46,6 +46,10 @@ pub(crate) struct PlanUse {
     /// How many looks at a thread's agent are over.
     #[cfg(test)]
     looks: std::sync::atomic::AtomicUsize,
+    /// Whether it is time to try again to go on after a reset, for a test
+    /// that can't leave that to the clock.
+    #[cfg(test)]
+    reset_time: Mutex<Option<bool>>,
 }
 
 /// What an agent said of its plan.
@@ -180,6 +184,14 @@ impl PlanUse {
         for heard in lock(&self.heard).values_mut() {
             heard.asked = None;
         }
+    }
+
+    pub(crate) fn is_reset_time(&self) -> Option<bool> {
+        *lock(&self.reset_time)
+    }
+
+    pub(crate) fn set_reset_time(&self, is_time: bool) {
+        *lock(&self.reset_time) = Some(is_time);
     }
 
     pub(crate) fn looked(&self) {

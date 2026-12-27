@@ -3,7 +3,9 @@
 //! session (ADR-0013). It bridges tool calls to the daemon:
 //! - `browser_*` drive the thread's page of the daemon's browser (ADR-0017),
 //!   which the user sees in the thread's Browser tab;
-//! - `list_threads` / `read_thread` / `get_thread_diff` read other threads;
+//! - a project's own tools (`list_threads`, `start_thread`, `report`, …) are
+//!   the daemon's: it says which this chat has, and does what they ask;
+//! - `read_chat` / `get_thread_diff` read other chats;
 //! - `show_ui` shows a page of the agent's own HTML in the chat (ADR-0018).
 //! - `device_*` use the iOS simulators and Android emulators the user sees in
 //!   the Device panel (ADR-0020, `mcp_devices.rs`).
@@ -15,10 +17,11 @@ use anyhow::{Context as _, Result};
 use loft_client::Client;
 use loft_config::Paths;
 use loft_protocol::{
-    ClientKind, DEFAULT_SECRET_TTL_SECONDS, DiffScope, HarnessId, MAX_SECRET_TTL_SECONDS,
-    MIN_SECRET_TTL_SECONDS, PermissionMode, ReadDetail, Request, Response, SecretTarget, ThreadId,
+    ClientKind, DEFAULT_SECRET_TTL_SECONDS, DiffScope, MAX_SECRET_TTL_SECONDS,
+    MIN_SECRET_TTL_SECONDS, ReadDetail, Request, Response, SecretTarget, ThreadId,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -33,11 +36,12 @@ pub async fn run(paths: Paths, thread_id: ThreadId) -> Result<()> {
             .await
             .context("connect to agentloftd")?;
     drop(key);
+    let project = Arc::new(ProjectTools::ask(&client).await?);
     // What the agent's points on each device are in (`mcp_devices`).
     let pictures = crate::mcp_devices::Pictures::new(&paths, Some(&thread_id));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     // Replies go out as they are ready: a call that waits for a person
-    // (`browser_handoff`) or for other threads doesn't hold up the rest.
+    // (`browser_handoff`) doesn't hold up the rest.
     let (out, mut replies) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -80,15 +84,11 @@ pub async fn run(paths: Paths, thread_id: ThreadId) -> Result<()> {
                         .unwrap_or(PROTOCOL_VERSION),
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "agentloft", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": format!(
-                        "Agentloft tools. {BROWSER_INSTRUCTIONS} {INSTRUCTIONS} {} {}",
-                        crate::mcp_tabs::INSTRUCTIONS,
-                        crate::mcp_devices::INSTRUCTIONS,
-                    ),
+                    "instructions": project.instructions(),
                 }),
             ),
             "ping" => ok_reply(id, json!({})),
-            "tools/list" => ok_reply(id, json!({ "tools": tools() })),
+            "tools/list" => ok_reply(id, json!({ "tools": project.with(tools()) })),
             "tools/call" => {
                 let name = params
                     .get("name")
@@ -97,9 +97,13 @@ pub async fn run(paths: Paths, thread_id: ThreadId) -> Result<()> {
                     .to_owned();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 let (client, thread_id, out) = (client.clone(), thread_id.clone(), out.clone());
-                let pictures = pictures.clone();
+                let (pictures, project) = (pictures.clone(), project.clone());
                 tokio::spawn(async move {
-                    let result = call_tool(&client, &thread_id, &pictures, &name, &args).await;
+                    let result = if project.has(&name) {
+                        project_tool(&client, name, args).await
+                    } else {
+                        call_tool(&client, &thread_id, &pictures, &name, &args).await
+                    };
                     let _ = out.send(ok_reply(id, result));
                 });
                 continue;
@@ -112,6 +116,58 @@ pub async fn run(paths: Paths, thread_id: ThreadId) -> Result<()> {
     drop(out);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), writer).await;
     Ok(())
+}
+
+/// The tools this chat has as part of its project, and what its agent is told
+/// of that part. Asked for once: a list that changes makes an agent read its
+/// whole conversation again.
+#[derive(serde::Deserialize)]
+struct ProjectTools {
+    tools: Vec<Value>,
+    instructions: String,
+}
+
+impl ProjectTools {
+    async fn ask(client: &Client) -> Result<Self> {
+        match client.request(Request::AgentTools).await {
+            Ok(Response::Json { value }) => Ok(serde_json::from_value(value)?),
+            Ok(other) => anyhow::bail!("unexpected response: {other:?}"),
+            Err(err) => anyhow::bail!("its project's tools: {}", err.message),
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool["name"] == name)
+    }
+
+    fn with(&self, mut others: Vec<Value>) -> Vec<Value> {
+        others.extend(self.tools.iter().cloned());
+        others
+    }
+
+    /// Its part comes first: agents are shown only the beginning of a long
+    /// text (Claude Code 2,048 characters, Codex about 330).
+    fn instructions(&self) -> String {
+        let ours = format!(
+            "Agentloft tools. {BROWSER_INSTRUCTIONS} {INSTRUCTIONS} {} {}",
+            crate::mcp_tabs::INSTRUCTIONS,
+            crate::mcp_devices::INSTRUCTIONS,
+        );
+        match self.instructions.as_str() {
+            "" => ours,
+            part => format!("{part}\n\n{ours}"),
+        }
+    }
+}
+
+/// The daemon's answer is a tool's result as it is.
+async fn project_tool(client: &Client, name: String, arguments: Value) -> Value {
+    let call = Request::AgentToolCall { name, arguments };
+    match client.request(call).await {
+        Ok(Response::Json { value }) => value,
+        Ok(other) => text_result(format!("unexpected response: {other:?}"), true),
+        Err(err) => text_result(err.message, true),
+    }
 }
 
 /// The browser part of the server's instructions (spec `tabs-and-texts.md`
@@ -138,13 +194,8 @@ with to continue there. To look closer at a tab or change how it presents itself
 `browser_screenshot` (any region, numbered elements), `browser_screenshot_diff`, \
 `browser_network`, `browser_console`, `browser_recording`, `browser_emulate`.";
 
-const INSTRUCTIONS: &str = "`list_threads`/`read_thread` read other Agentloft threads (other agents' work) in this project. \
-Orchestration: `spawn_thread` starts another agent in its own Agentloft thread (the user sees \
-it in the sidebar); it runs in parallel, so spawn several before waiting. `wait_for_threads` \
-waits for them and returns each one's latest reply; `send_to_thread` follows up and \
-`stop_thread` stops one. Spawned threads use this thread's agent, model, reasoning effort and \
-permissions unless the user explicitly asked for something else; `list_agents` lists what's \
-available. Agentloft's settings and projects are the user's: tell them what to change. \
+const INSTRUCTIONS: &str = "`read_chat` reads a chat the user mentioned with @. \
+Agentloft's settings and projects are the user's: tell them what to change. \
 Automations: `create_automation` has Agentloft start a new thread with a prompt on a schedule \
 (every N minutes, daily at a time, cron, or once); `list_automations`, `update_automation` (also \
 pauses and resumes), `run_automation` and `delete_automation` manage them. \
@@ -311,55 +362,6 @@ pub fn tools() -> Vec<Value> {
             &[],
         ),
         tool(
-            "list_agents",
-            "List the coding agents available to spawn (Claude Code, Codex, …): whether each is installed, its models with their reasoning efforts, the permission modes, and this thread's own settings (the defaults for spawn_thread).",
-            json!({}),
-            &[],
-        ),
-        tool(
-            "spawn_thread",
-            "Start another agent in a new Agentloft thread (this is what the user means by spawning, starting or creating threads; prefer it over built-in subagents when they say threads) with `prompt` as its first message, and return its thread_id at once (it runs in parallel; use wait_for_threads for the result). By default it gets THIS thread's agent, model, reasoning effort and permissions and works in the same checkout: only set agent/model/effort/permission_mode when the user explicitly asked for them. The prompt must stand alone: the new agent doesn't see this conversation.",
-            json!({
-                "prompt": { "type": "string", "description": "Complete, self-contained task for the new agent" },
-                "title": { "type": "string", "description": "Short sidebar title (default: the prompt's first line)" },
-                "agent": { "type": "string", "description": "claude | codex | opencode | antigravity | kiro | copilot (default: this thread's)" },
-                "model": { "type": "string", "description": "Model id from list_agents (default: this thread's, or the agent's default)" },
-                "effort": { "type": "string", "description": "Reasoning effort, e.g. low | medium | high | xhigh | max" },
-                "permission_mode": { "type": "string", "enum": ["read-only", "ask-all", "accept-edits", "auto", "full-access"] },
-                "worktree": { "type": "boolean", "description": "Work in a new git worktree branched from this thread's current state instead of sharing this checkout (use when agents edit files in parallel)", "default": false },
-                "top_level": { "type": "boolean", "description": "Show it as a separate top-level thread in the sidebar instead of nested under this one (when the user asks for separate, standalone or top-level threads). You can still wait for, message and stop it.", "default": false },
-                "chat": { "type": "boolean", "description": "Start it as a chat with no project (an empty folder of its own) when the user asks for a chat.", "default": false }
-            }),
-            &["prompt"],
-        ),
-        tool(
-            "thread_status",
-            "Where a thread stands: running / idle / waiting_for_approval / error, its settings, its latest reply, and its last turn's timing, tokens, cost and how full its context is.",
-            json!({ "thread_id": { "type": "string" } }),
-            &["thread_id"],
-        ),
-        tool(
-            "wait_for_threads",
-            "Wait until the given threads are finished (not running and not waiting on background work they started), failed, or waiting for the user's approval, up to timeout_seconds, and return each one's status and latest reply. If some are still running when it returns, call it again.",
-            json!({
-                "thread_ids": { "type": "array", "items": { "type": "string" } },
-                "timeout_seconds": { "type": "integer", "default": 50, "minimum": 1, "maximum": 600 }
-            }),
-            &["thread_ids"],
-        ),
-        tool(
-            "send_to_thread",
-            "Send a message to a thread this thread spawned. If it's running, the message steers its current turn (it reads it at its next step, without stopping); otherwise it starts a new turn.",
-            json!({ "thread_id": { "type": "string" }, "message": { "type": "string" } }),
-            &["thread_id", "message"],
-        ),
-        tool(
-            "stop_thread",
-            "Stop the current turn of a thread. One this thread spawned stops at once; any other only once the user agrees (they're asked, unless this thread has full access).",
-            json!({ "thread_id": { "type": "string" } }),
-            &["thread_id"],
-        ),
-        tool(
             loft_view::TOOL,
             SHOW_UI,
             json!({
@@ -369,14 +371,8 @@ pub fn tools() -> Vec<Value> {
             &["html"],
         ),
         tool(
-            "list_threads",
-            "List Agentloft threads (other agent conversations), optionally filtered by a title query: threads in this project, ones this thread started or was started from, and ones the user mentioned to it with @.",
-            json!({ "query": { "type": "string" } }),
-            &[],
-        ),
-        tool(
-            "read_thread",
-            "Read another thread's transcript, with each turn's time, tokens, cost and context size and when each message came. detail=summary (default) gives requests and answers; full adds tool calls with how long each took.",
+            "read_chat",
+            "Read another chat's transcript, by its thread_id: one the user mentioned with @, or an automation's run. detail=summary (default) gives requests and answers, with when each came and what each turn took; full adds tool calls.",
             json!({
                 "thread_id": { "type": "string" },
                 "detail": { "type": "string", "enum": ["summary", "full"] }
@@ -385,7 +381,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "get_thread_diff",
-            "Get the code changes of a thread as a unified diff (defaults to this thread). scope: last_turn | thread | working_tree | origin (everything not pushed: vs the upstream branch).",
+            "Get the code changes of a thread as a unified diff (defaults to this thread; another of the project is t2 or its thread_id). scope: last_turn | thread | working_tree | origin (everything not pushed: vs the upstream branch).",
             json!({
                 "thread_id": { "type": "string" },
                 "scope": { "type": "string", "enum": ["last_turn", "thread", "working_tree", "origin"] }
@@ -941,9 +937,6 @@ async fn call_tool(
     if name == loft_view::TOOL {
         return show_ui(client, thread, args).await;
     }
-    if let Some(result) = orchestrate(client, thread, name, args).await {
-        return result;
-    }
     if let Some(result) = crate::mcp_automations::call(client, thread, name, args).await {
         return result;
     }
@@ -956,12 +949,7 @@ async fn call_tool(
         return result;
     }
     let request = match name {
-        "list_threads" => Request::ListThreads {
-            query: args.get("query").and_then(Value::as_str).map(str::to_owned),
-            project_id: None,
-            from: Some(thread.clone()),
-        },
-        "read_thread" => match args.get("thread_id").and_then(Value::as_str) {
+        "read_chat" => match args.get("thread_id").and_then(Value::as_str) {
             Some(id) => Request::ReadThread {
                 thread_id: ThreadId(id.to_owned()),
                 detail: match args.get("detail").and_then(Value::as_str) {
@@ -1161,25 +1149,11 @@ fn shown_text(report: &Value) -> String {
     }
 }
 
-/// The agents a thread may spawn, in the order they're offered.
-const AGENTS: [&str; 6] = [
-    HarnessId::CLAUDE,
-    HarnessId::CODEX,
-    HarnessId::OPENCODE,
-    HarnessId::ANTIGRAVITY,
-    HarnessId::KIRO,
-    HarnessId::COPILOT,
-];
-
-/// Where thread `id` stands, as thread `me`'s agent may see it.
-pub(crate) async fn outcome(
-    client: &Client,
-    me: &ThreadId,
-    id: &ThreadId,
-) -> Result<Value, String> {
+/// Where this agent's own thread stands, and what it runs with.
+pub(crate) async fn own_thread(client: &Client, me: &ThreadId) -> Result<Value, String> {
     match client
         .request(Request::ThreadOutcome {
-            thread_id: id.clone(),
+            thread_id: me.clone(),
             from: Some(me.clone()),
         })
         .await
@@ -1204,196 +1178,6 @@ pub(crate) fn refuse_project(args: &Value) -> Option<Value> {
              project is the user's to start something in; ask them.",
             true,
         )
-    })
-}
-
-/// Orchestration tools; `None` for any other tool.
-async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -> Option<Value> {
-    let str_arg = |k: &str| {
-        args.get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    Some(match name {
-        "list_agents" => {
-            let mut agents = Vec::new();
-            for id in AGENTS {
-                let harness = HarnessId(id.into());
-                let status = match client
-                    .request(Request::ProbeHarness {
-                        harness: harness.clone(),
-                    })
-                    .await
-                {
-                    Ok(Response::HarnessStatus { status }) => status,
-                    _ => continue,
-                };
-                let models = if status.installed {
-                    match client
-                        .request(Request::ListModels {
-                            harness,
-                            refresh: false,
-                        })
-                        .await
-                    {
-                        Ok(Response::Models { models, .. }) => models
-                            .into_iter()
-                            .map(|m| {
-                                json!({
-                                    "id": m.id, "name": m.display_name, "default": m.is_default,
-                                    "efforts": m.efforts, "default_effort": m.default_effort,
-                                })
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    }
-                } else {
-                    Vec::new()
-                };
-                agents.push(json!({
-                    "agent": id, "installed": status.installed,
-                    "version": status.version, "models": models,
-                }));
-            }
-            let current = outcome(client, me, me).await.unwrap_or(Value::Null);
-            json_result(&json!({
-                "this_thread": {
-                    "agent": current["agent"], "model": current["model"],
-                    "effort": current["effort"], "permission_mode": current["permission_mode"],
-                },
-                "agents": agents,
-                "permission_modes": ["read-only", "ask-all", "accept-edits", "auto", "full-access"],
-            }))
-        }
-        "spawn_thread" => {
-            if let Some(no) = refuse_project(args) {
-                return Some(no);
-            }
-            let Some(prompt) = str_arg("prompt") else {
-                return Some(text_result("prompt is required", true));
-            };
-            let permission_mode = match str_arg("permission_mode") {
-                None => None,
-                Some(m) => match serde_json::from_value::<PermissionMode>(json!(m)) {
-                    Ok(m) => Some(m),
-                    Err(_) => {
-                        return Some(text_result(format!("unknown permission_mode `{m}`"), true));
-                    }
-                },
-            };
-            let request = Request::SpawnThread {
-                from: me.clone(),
-                prompt,
-                title: str_arg("title"),
-                harness: str_arg("agent").map(HarnessId),
-                model: str_arg("model"),
-                effort: str_arg("effort"),
-                permission_mode,
-                worktree: args
-                    .get("worktree")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                top_level: args
-                    .get("top_level")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                chat: args.get("chat").and_then(Value::as_bool).unwrap_or(false),
-            };
-            match client.request(request).await {
-                Ok(Response::Thread { thread }) => json_result(&json!({
-                    "thread_id": thread.id, "title": thread.title, "agent": thread.harness,
-                    "model": thread.model, "effort": thread.effort,
-                    "permission_mode": thread.permission_mode, "cwd": thread.cwd,
-                    "next": "It is running. Call wait_for_threads with this thread_id for its reply.",
-                })),
-                Ok(other) => text_result(format!("unexpected response: {other:?}"), true),
-                Err(err) => text_result(err.message, true),
-            }
-        }
-        "thread_status" => match str_arg("thread_id") {
-            None => text_result("thread_id is required", true),
-            Some(id) => match outcome(client, me, &ThreadId(id)).await {
-                Ok(v) => json_result(&v),
-                Err(e) => text_result(e, true),
-            },
-        },
-        "wait_for_threads" => {
-            let ids: Vec<ThreadId> = args
-                .get("thread_ids")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| ThreadId(s.to_owned()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if ids.is_empty() {
-                return Some(text_result("thread_ids is required", true));
-            }
-            let timeout = args
-                .get("timeout_seconds")
-                .and_then(Value::as_u64)
-                .unwrap_or(50)
-                .clamp(1, 600);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
-            loop {
-                let mut states = Vec::new();
-                for id in &ids {
-                    states.push(match outcome(client, me, id).await {
-                        Ok(v) => v,
-                        Err(e) => json!({ "thread_id": id, "status": "unknown", "error": e }),
-                    });
-                }
-                // Still at it: a turn running, or background work it started.
-                let running = states
-                    .iter()
-                    .filter(|s| {
-                        s["status"] == "running" || s["status"] == "waiting_on_background_work"
-                    })
-                    .count();
-                if running == 0 || std::time::Instant::now() >= deadline {
-                    break json_result(&json!({
-                        "still_running": running,
-                        "threads": states,
-                    }));
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-            }
-        }
-        "send_to_thread" => {
-            let Some(id) = str_arg("thread_id").map(ThreadId) else {
-                return Some(text_result("thread_id is required", true));
-            };
-            let Some(message) = str_arg("message") else {
-                return Some(text_result("message is required", true));
-            };
-            match client
-                .request(Request::Steer {
-                    thread_id: id,
-                    text: message,
-                    attachments: Vec::new(),
-                })
-                .await
-            {
-                Ok(_) => text_result("Sent. Call wait_for_threads for the reply.", false),
-                Err(err) => text_result(err.message, true),
-            }
-        }
-        "stop_thread" => {
-            // Its own spawned threads it stops at once; for any other the
-            // daemon asks the person first.
-            let Some(id) = str_arg("thread_id").map(ThreadId) else {
-                return Some(text_result("thread_id is required", true));
-            };
-            match client.request(Request::Interrupt { thread_id: id }).await {
-                Ok(_) => text_result("Stopped.", false),
-                Err(err) => text_result(err.message, true),
-            }
-        }
-        _ => return None,
     })
 }
 

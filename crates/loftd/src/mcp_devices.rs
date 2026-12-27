@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The Agentloft MCP server's device tools (ADR-0020): agents use the iOS
 //! simulators and Android emulators on the daemon's computer, the same ones
 //! the user watches in the Device panel. Points are pixels of the latest

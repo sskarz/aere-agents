@@ -41,6 +41,9 @@ async fn prepared(lines: &[String], line: &str) -> (Room, u64) {
             text: "next".into(),
             attachments: Vec::new(),
             queued_at_ms: 1,
+            from: None,
+            most: None,
+            is_held: false,
         };
         state.queues.push((ThreadId(CHAT.into()), vec![waits]));
         assert_eq!(PLAIN, EARLIER);

@@ -150,7 +150,12 @@ fn historical_entry(
         ItemBody::ContextSummary { text } if include_inherited => {
             (HandoffRole::User, "inherited_context", text.clone())
         }
-        ItemBody::UserMessage { text, .. } => (HandoffRole::User, "user_message", text.clone()),
+        // As the earlier agent got it: who wrote it, if not the person.
+        ItemBody::UserMessage { text, from, .. } => (
+            HandoffRole::User,
+            "user_message",
+            crate::projects::delivered(from.as_ref(), text),
+        ),
         ItemBody::AssistantMessage { text } if !text.trim().is_empty() => {
             (HandoffRole::Assistant, "assistant_message", text.clone())
         }
@@ -307,7 +312,7 @@ pub(crate) fn prepare_handoff(input: HandoffInput<'_>) -> PreparedHandoff {
     let coverage = format!(
         "Cross-harness context handoff ({strategy_label}). Thread: {thread_id}. Covered turns: {from_ord}-{to_ord}.\n\
          Source item range: {range_first} through {range_last}.\n\
-         Recover omitted details only when the request needs them using the agentloft MCP tools (`read_thread` with thread_id=\"{thread_id}\", `get_thread_diff`). Items included below need no read."
+         Recover omitted details only when the request needs them using the agentloft MCP tools (`read_chat` with thread_id=\"{thread_id}\", `get_thread_diff`). Items included below need no read."
     );
 
     let max_omitted = entries.len();
@@ -410,20 +415,24 @@ pub(crate) fn prepare_handoff(input: HandoffInput<'_>) -> PreparedHandoff {
     }
 }
 
+/// What was asked in a thread, and by whom if that wasn't the person.
+fn requests(items: &[Item]) -> Vec<String> {
+    let asked = items.iter().filter_map(|item| match &item.body {
+        ItemBody::UserMessage { text, from, .. } if !text.trim().is_empty() => {
+            Some(crate::projects::delivered(from.as_ref(), text.trim()))
+        }
+        _ => None,
+    });
+    asked.collect()
+}
+
 pub(crate) fn digest(
     parent: &Thread,
     harness_name: &str,
     items: &[Item],
     files: &[DiffFileStat],
 ) -> String {
-    let requests: Vec<&str> = items
-        .iter()
-        .filter_map(|i| match &i.body {
-            ItemBody::UserMessage { text, .. } => Some(text.trim()),
-            _ => None,
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
+    let requests = requests(items);
     let outcome = items.iter().rev().find_map(|i| match &i.body {
         ItemBody::AssistantMessage { text } if !text.trim().is_empty() => Some(text.trim()),
         _ => None,
@@ -488,7 +497,7 @@ pub(crate) fn digest(
 
     let mut out = clip(&out, BUDGET);
     out.push_str(&format!(
-        "\nThe full history is in Agentloft thread `{}`. Use the agentloft MCP tools (`read_thread`, `get_thread_diff`) if you need more detail.\n\nThis is background context. Follow the user's next message below.\n",
+        "\nThe full history is in Agentloft thread `{}`. Use the agentloft MCP tools (`read_chat`, `get_thread_diff`) if you need more detail.\n\nThis is background context. Follow the user's next message below.\n",
         parent.id
     ));
     out
@@ -510,13 +519,7 @@ pub(crate) fn pr_body(
         out.push_str(&clip(text, 4_000));
         out.push_str("\n\n");
     }
-    let requests: Vec<&str> = items
-        .iter()
-        .filter_map(|i| match &i.body {
-            ItemBody::UserMessage { text, .. } if !text.trim().is_empty() => Some(text.trim()),
-            _ => None,
-        })
-        .collect();
+    let requests = requests(items);
     if !requests.is_empty() {
         out.push_str("## Requests\n\n");
         for r in requests.iter().take(MAX_REQUESTS) {
@@ -627,11 +630,13 @@ mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         };
         let items = vec![
             item(ItemBody::UserMessage {
                 text: "Add a greet()\nfunction".into(),
                 attachments: vec![],
+                from: None,
             }),
             item(ItemBody::ToolCall {
                 tool: "TodoWrite".into(),
@@ -677,6 +682,8 @@ mod tests {
             checkpoint_before: None,
             checkpoint_after: None,
             native_turn: None,
+            acted: false,
+            most: None,
             changes: None,
             context: None,
             model: Some("model-a".into()),
@@ -709,6 +716,7 @@ mod tests {
                 ItemBody::UserMessage {
                     text: "Fix\x07 the parser".into(),
                     attachments: vec![],
+                    from: None,
                 },
             ),
             turn_item(
@@ -785,6 +793,7 @@ mod tests {
                 ItemBody::UserMessage {
                     text: "ORIGINAL GOAL".into(),
                     attachments: vec![],
+                    from: None,
                 },
             ),
             turn_item(
@@ -802,6 +811,7 @@ mod tests {
                 ItemBody::UserMessage {
                     text: format!("middle-2 {filler}"),
                     attachments: vec![],
+                    from: None,
                 },
             ),
             turn_item(
@@ -819,6 +829,7 @@ mod tests {
                 ItemBody::UserMessage {
                     text: "LATEST USER".into(),
                     attachments: vec![],
+                    from: None,
                 },
             ),
             turn_item(
@@ -872,6 +883,7 @@ mod tests {
                 ItemBody::UserMessage {
                     text: "Hi".into(),
                     attachments: vec![],
+                    from: None,
                 },
             ),
             turn_item(

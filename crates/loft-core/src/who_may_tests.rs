@@ -6,14 +6,15 @@
 
 use crate::agent_role::SessionKey;
 use crate::devices::fake::{FakeBackend, FakeEvent};
+use crate::project_tests::{call, coordinator, newest_thread};
 use crate::sites::Wanted;
 use crate::tests::{agent_of, answer_agent, git, new_thread, thread_snapshot, wait_for};
 use crate::{AgentPass, Core, CoreOptions, CoreResult, RemotePolicy};
 use loft_harness::fake::FakeHarness;
 use loft_protocol::{
-    Attachment, Automation, AutomationId, AutomationSpec, DecisionKind, DeviceApp, DeviceSetting,
-    ErrorCode, Event, HarnessId, ItemBody, ModelInfo, PermissionMode, Request, RequestKind,
-    RequestStatus, Response, RuntimeRequest, Schedule, Thread, ThreadId, ThreadStatus,
+    Automation, AutomationId, AutomationSpec, DecisionKind, DeviceApp, DeviceSetting, ErrorCode,
+    Event, HarnessId, ItemBody, ModelInfo, PermissionMode, Request, RequestKind, RequestStatus,
+    Response, RuntimeRequest, Schedule, StartedBy, Thread, ThreadRole, ThreadStatus,
 };
 use loft_store::Store;
 use serde_json::{Value, json};
@@ -116,9 +117,17 @@ impl Fixture {
                 .to_string_lossy()
                 .into_owned(),
         );
+        // It counts as set up.
+        let program = path("home").join("codex");
+        std::fs::write(&program, "").unwrap();
+        config.harness.codex.path = program.to_string_lossy().into_owned();
         let core = Core::new(
             Store::open(&dir.path().join("db.sqlite")).unwrap(),
-            vec![Arc::new(FakeHarness), Arc::new(Another)],
+            vec![
+                Arc::new(FakeHarness),
+                Arc::new(Another("another")),
+                Arc::new(Another(HarnessId::CODEX)),
+            ],
             CoreOptions {
                 config,
                 paths: Some(loft_config::Paths::new(path("home"))),
@@ -315,10 +324,8 @@ async fn every_request_is_answered_as_the_page_says() {
                 "yes" => [Through; 4],
                 "own" => [Through, Refused, Refused, Refused],
                 "own, asks" => [Got::Asked, Refused, Refused, Refused],
-                "started" => [Refused, Through, Refused, Refused],
                 "project" => [Through, Through, Through, Refused],
                 "project, asks" => [ask, ask, ask, Refused],
-                "asks unless started" => [ask, Through, ask, Refused],
                 word => panic!("{op}: the page doesn't explain `{word}`"),
             };
             for (thread, expected) in [&f.me, &f.child, &f.sibling, &f.other]
@@ -448,11 +455,6 @@ async fn an_agent_cannot_ask_as_another_thread() {
     let from = Some(f.other.id.clone());
     let thread_id = f.other.id.clone();
     for req in [
-        Request::ListThreads {
-            query: None,
-            project_id: None,
-            from: from.clone(),
-        },
         Request::ReadThread {
             thread_id: thread_id.clone(),
             detail: Default::default(),
@@ -471,47 +473,14 @@ async fn an_agent_cannot_ask_as_another_thread() {
         let what = format!("{req:?}");
         assert_eq!(f.agent(req, &agent).await, Got::Refused, "{what}");
     }
-    // Left out, it isn't the person: the list has what the agent may read.
-    let listed = f
-        .core
-        .handle_agent(
-            Request::ListThreads {
-                query: None,
-                project_id: None,
-                from: None,
-            },
-            &agent,
-        )
-        .await
-        .unwrap();
-    let Response::Json { value } = listed else {
-        panic!("{listed:?}")
-    };
-    let has = |t: &ThreadId| value.to_string().contains(t.as_str());
-    assert!(has(&f.sibling.id) && has(&f.child.id), "{value}");
-    assert!(!has(&f.other.id), "{value}");
-    // Nor by writing to a thread it started: the reference the person would
-    // use to let that one read another is only words.
-    use loft_protocol::thread_ref::{CLOSE, ID, OPEN};
-    let named = format!("Look at\n{OPEN}T{ID}{}{CLOSE}", f.other.id.as_str());
-    f.core
-        .handle_agent(
-            Request::Steer {
-                thread_id: f.child.id.clone(),
-                text: named,
-                attachments: vec![],
-            },
-            &agent,
-        )
-        .await
-        .unwrap();
-    let (_child_key, child) = agent_of(&f.core, &f.child.id);
-    let read = Request::ReadThread {
-        thread_id: f.other.id.clone(),
+    // Left out, it isn't the person.
+    let read = |thread: &Thread| Request::ReadThread {
+        thread_id: thread.id.clone(),
         detail: Default::default(),
         from: None,
     };
-    assert_eq!(f.agent(read, &child).await, Got::Refused);
+    assert_eq!(f.agent(read(&f.sibling), &agent).await, Got::Through);
+    assert_eq!(f.agent(read(&f.other), &agent).await, Got::Refused);
 }
 
 /// Chats are all kept in one built-in project, but have nothing to do with
@@ -544,7 +513,7 @@ async fn a_chats_agent_cannot_read_other_chats() {
     assert_eq!(f.agent(read(&theirs), &agent).await, Got::Refused);
 }
 
-/// What an agent asks for when it starts a thread.
+/// A thread of the same project's, made of `from`.
 fn spawn(from: &Thread) -> Request {
     Request::SpawnThread {
         from: from.id.clone(),
@@ -665,7 +634,8 @@ async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
     ] {
         git(&repo, args);
     }
-    let me = new_thread(&f.core, &repo).await;
+    let project = new_thread(&f.core, &repo).await.project_id;
+    let me = coordinator(&f.core, &project).await;
     let (_key, agent) = agent_of(&f.core, &me.id);
     let ran = |t: &Thread| {
         let (now, _, _, _) = thread_snapshot(&f.core, &t.id);
@@ -681,26 +651,31 @@ async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
             agent: None,
         };
         f.core.handle(unset).await.unwrap();
-        let mut req = spawn(&me);
-        if let Request::SpawnThread { worktree, .. } = &mut req {
-            *worktree = true;
-        }
-        let child = thread_in(f.core.handle_agent(req, &agent).await);
+        let apart = json!({ "agent": "codex", "task": "look", "workplace": "own_copy" });
+        let started = call(&f.core, &agent, "start_thread", apart).await;
+        assert!(!started.is_error, "{}", started.text);
+        let child = newest_thread(&f.core, &project);
         wait_for(&f.core, &child.id, |t, _| {
             t.status == ThreadStatus::WaitingApproval
         })
         .await;
         assert!(!ran(&child));
         let (_, _, _, requests) = thread_snapshot(&f.core, &child.id);
+        let answer = Request::RespondRequest {
+            thread_id: child.id.clone(),
+            request_id: requests[0].id.clone(),
+            decision,
+            reply: None,
+        };
+        // One that couldn't be written down is given again.
         f.core
-            .handle(Request::RespondRequest {
-                thread_id: child.id.clone(),
-                request_id: requests[0].id.clone(),
-                decision,
-                reply: None,
+            .with_store(|s| {
+                s.life.fails_once(0);
+                Ok(())
             })
-            .await
             .unwrap();
+        assert!(f.core.handle(answer.clone()).await.is_err());
+        f.core.handle(answer).await.unwrap();
         f.at_rest(&child).await;
         assert_eq!(ran(&child), decision == DecisionKind::AllowOnce);
         if decision == DecisionKind::AllowOnce {
@@ -772,8 +747,9 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
             f.at_rest(&next).await;
             after = next;
         }
-        // One the person saved last goes on wherever they let it.
-        let spec = saved.spec.clone();
+        // One with the person's own words goes on wherever they let it.
+        let mut spec = saved.spec.clone();
+        spec.prompt = "the person's own words".into();
         automation_in(f.core.handle(save(Some(&made.id), spec)).await);
         for (mode, id, words) in [
             (Some(PermissionMode::AcceptEdits), None, "accept-edits"),
@@ -804,11 +780,11 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
 }
 
 /// [`FakeHarness`] as another agent.
-struct Another;
+struct Another(&'static str);
 
 impl loft_harness::Harness for Another {
     fn id(&self) -> HarnessId {
-        HarnessId("another".into())
+        HarnessId(self.0.into())
     }
 
     fn capabilities(&self) -> loft_harness::Capabilities {
@@ -894,7 +870,6 @@ async fn an_agent_hears_little_of_the_agents_set_up() {
 async fn another_agent_is_told_its_mode() {
     let f = Fixture::new().await;
     f.at_rest(&f.me).await;
-    let (_key, agent) = agent_of(&f.core, &f.me.id);
     let to_another = || {
         let mut req = spawn(&f.me);
         if let Request::SpawnThread { harness, .. } = &mut req {
@@ -905,9 +880,9 @@ async fn another_agent_is_told_its_mode() {
     // Nobody picked one yet: the agent's own automatic mode. For an agent it
     // starts that is the most, not left to that one.
     let auto = Some(PermissionMode::Auto);
-    let same = thread_in(f.core.handle_agent(spawn(&f.me), &agent).await);
+    let same = thread_in(f.core.handle(spawn(&f.me)).await);
     assert_eq!((same.permission_mode, same.mode_open), (auto, false));
-    let other = thread_in(f.core.handle_agent(to_another(), &agent).await);
+    let other = thread_in(f.core.handle(to_another()).await);
     assert_eq!((other.permission_mode, other.mode_open), (auto, false));
     let unset = Request::SetPermissionMode {
         thread_id: f.me.id.clone(),
@@ -916,67 +891,10 @@ async fn another_agent_is_told_its_mode() {
         agent: None,
     };
     f.core.handle(unset).await.unwrap();
-    let same = thread_in(f.core.handle_agent(spawn(&f.me), &agent).await);
+    let same = thread_in(f.core.handle(spawn(&f.me)).await);
     assert_eq!((same.permission_mode, same.mode_open), (None, false));
-    let other = thread_in(f.core.handle_agent(to_another(), &agent).await);
+    let other = thread_in(f.core.handle(to_another()).await);
     assert_eq!(other.permission_mode, Some(PermissionMode::AskAll));
-}
-
-/// How many threads an agent may have running holds when it starts many at
-/// once, and what it writes has a length.
-#[tokio::test]
-async fn an_agent_starts_so_many_and_writes_so_much() {
-    let f = Fixture::new().await;
-    f.at_rest(&f.child).await;
-    let (_key, agent) = agent_of(&f.core, &f.me.id);
-    let mut starting = tokio::task::JoinSet::new();
-    for _ in 0..20 {
-        let mut req = spawn(&f.me);
-        if let Request::SpawnThread { prompt, .. } = &mut req {
-            // It is still running when the last one is asked for.
-            *prompt = "approve".into();
-        }
-        let (core, agent) = (f.core.clone(), agent.clone());
-        starting.spawn(async move { core.handle_agent(req, &agent).await.is_ok() });
-    }
-    let started = starting.join_all().await;
-    assert_eq!(started.into_iter().filter(|ok| *ok).count(), 8);
-    // One that is done is as good as a new one when it is written to.
-    let write = |text: &str| Request::Steer {
-        thread_id: f.child.id.clone(),
-        text: text.into(),
-        attachments: Vec::new(),
-    };
-    let more = f.core.handle_agent(write("approve"), &agent).await;
-    assert_eq!(more.unwrap_err().code, ErrorCode::BadRequest);
-    // The person may, and what runs already may be written to.
-    f.core.handle(write("approve")).await.unwrap();
-    wait_for(&f.core, &f.child.id, |t, _| {
-        t.status == ThreadStatus::WaitingApproval
-    })
-    .await;
-    f.core.handle_agent(write("go on"), &agent).await.unwrap();
-
-    let (_key, agent) = agent_of(&f.core, &f.sibling.id);
-    let with = |words: &str, name: &str| {
-        let mut req = spawn(&f.sibling);
-        if let Request::SpawnThread { prompt, title, .. } = &mut req {
-            *prompt = words.into();
-            *title = Some(name.into());
-        }
-        f.core.handle_agent(req, &agent)
-    };
-    let long = with(&"x".repeat(300 * 1024), "long").await.unwrap_err();
-    assert_eq!(long.code, ErrorCode::BadRequest);
-    let named = thread_in(with("look", &"one\ntwo ".repeat(1000)).await);
-    assert!(!named.title.contains('\n'));
-    assert_eq!(named.title.chars().count(), 201);
-    let mut req = spawn(&f.sibling);
-    if let Request::SpawnThread { model, .. } = &mut req {
-        *model = Some("m".repeat(1000));
-    }
-    let long = f.core.handle_agent(req, &agent).await.unwrap_err();
-    assert_eq!(long.code, ErrorCode::BadRequest);
 }
 
 /// What an agent writes that arrives as a message names no thread for the
@@ -989,11 +907,14 @@ async fn an_agents_words_name_no_thread() {
     let named = naming(&f.other);
     let names = |text: &str| loft_protocol::thread_ref::ids(text).count() > 0;
     assert!(names(&named));
-    let mut req = spawn(&f.me);
-    if let Request::SpawnThread { prompt, .. } = &mut req {
-        *prompt = named.clone();
-    }
-    let child = thread_in(f.core.handle_agent(req, &agent).await);
+    let lead = coordinator(&f.core, &f.me.project_id).await;
+    let (_lead_key, lead) = agent_of(&f.core, &lead.id);
+    let started = json!({ "agent": "codex", "task": named, "title": "Look" });
+    let started = call(&f.core, &lead, "start_thread", started).await;
+    assert!(!started.is_error, "{}", started.text);
+    let child = newest_thread(&f.core, &f.me.project_id);
+    wait_for(&f.core, &child.id, |_, turns| !turns.is_empty()).await;
+    assert!(first_message(&f.core, &child).contains("Look at"));
     assert!(!names(&first_message(&f.core, &child)));
 
     let mut spec = automation(&f.me, Some(PermissionMode::AskAll));
@@ -1028,18 +949,6 @@ async fn an_agents_words_name_no_thread() {
         suggested.contains(line) && !names(&suggested),
         "{suggested}"
     );
-    // Nor does it have the daemon read a file for it.
-    let attach = Request::Steer {
-        thread_id: f.child.id.clone(),
-        text: "look".into(),
-        attachments: vec![Attachment {
-            name: "a.txt".into(),
-            mime: "text/plain".into(),
-            data: Default::default(),
-            path: Some("/etc/hosts".into()),
-        }],
-    };
-    assert_eq!(f.agent(attach, &agent).await, Got::Refused);
 }
 
 /// An automation whose agent isn't set up any more can still go, and an
@@ -1182,15 +1091,14 @@ async fn a_persons_fork_is_not_the_agents() {
             })
             .await,
     );
-    let (_key, agent) = agent_of(&f.core, &f.me.id);
-    let steer = Request::Steer {
-        thread_id: fork.id.clone(),
-        text: "go on".into(),
-        attachments: vec![],
+    let Some(ThreadRole::Thread {
+        number, started_by, ..
+    }) = fork.role
+    else {
+        panic!("{fork:?}")
     };
-    assert_eq!(f.agent(steer, &agent).await, Got::Refused);
-    let stop = Request::Interrupt { thread_id: fork.id };
-    assert_eq!(f.agent(stop, &agent).await, Got::Asked);
+    assert_eq!(started_by, StartedBy::Person);
+    assert_ne!(Some(number), f.me.number());
 }
 
 /// Chats are in one folder, but the pages an agent opens there are its own
@@ -1402,4 +1310,311 @@ async fn an_agent_asks_before_it_changes_a_devices_apps() {
     let (no, ()) = tokio::join!(ask, late);
     no.unwrap_err();
     assert_eq!(changed(), 3);
+}
+
+impl Fixture {
+    async fn give(&self, thread: &Thread, mode: PermissionMode) {
+        let set = Request::SetPermissionMode {
+            thread_id: thread.id.clone(),
+            mode: Some(mode),
+            id: None,
+            agent: None,
+        };
+        self.core.handle(set).await.unwrap();
+    }
+
+    fn turns_of(&self, thread: &Thread) -> Vec<loft_protocol::Turn> {
+        self.core.with_store(|s| s.turns(&thread.id)).unwrap()
+    }
+
+    fn held(&self, thread: &Thread) -> Vec<bool> {
+        let queue = self.core.with_store(|s| s.queue(&thread.id)).unwrap();
+        queue.iter().map(|m| m.is_held).collect()
+    }
+}
+
+/// While a card holds the first message of an agent's thread up, the person
+/// lets the thread do more: then it waits for them, whether it was the
+/// agent's own or one it passed on.
+#[tokio::test]
+async fn a_message_behind_a_card_gets_no_more_rights() {
+    for (pass_on, answer) in [
+        ("none", DecisionKind::AllowOnce),
+        ("latest", DecisionKind::Deny),
+    ] {
+        let f = Fixture::new().await;
+        let repo = f.dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+        let setup = "[worktree]\nsetup = \"echo > ran.txt\"\n";
+        std::fs::write(repo.join(".agentloft/config.toml"), setup).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "setup"],
+        ] {
+            git(&repo, args);
+        }
+        let project = new_thread(&f.core, &repo).await.project_id;
+        let lead = coordinator(&f.core, &project).await;
+        f.give(&lead, PermissionMode::AskAll).await;
+        let words = Request::SendMessage {
+            thread_id: lead.id.clone(),
+            text: "please look".into(),
+            attachments: vec![],
+        };
+        f.core.handle(words).await.unwrap();
+        f.at_rest(&lead).await;
+        let (_key, agent) = agent_of(&f.core, &lead.id);
+        let start = json!({ "agent": "codex", "title": "Look", "pass_on": pass_on,
+                            "workplace": "own_copy", "task": "look" });
+        let started = call(&f.core, &agent, "start_thread", start).await;
+        assert!(!started.is_error, "{}", started.text);
+        let child = newest_thread(&f.core, &project);
+        wait_for(&f.core, &child.id, |t, _| {
+            t.status == ThreadStatus::WaitingApproval
+        })
+        .await;
+        f.give(&child, PermissionMode::FullAccess).await;
+        let (_, _, _, requests) = thread_snapshot(&f.core, &child.id);
+        let decided = Request::RespondRequest {
+            thread_id: child.id.clone(),
+            request_id: requests[0].id.clone(),
+            decision: answer,
+            reply: None,
+        };
+        f.core.handle(decided).await.unwrap();
+        f.at_rest(&child).await;
+        assert_eq!(f.held(&child), [true], "{pass_on}");
+        assert_eq!(f.turns_of(&child).len(), 1);
+        // The person sends it, and it is what it was.
+        let queue = f.core.with_store(|s| s.queue(&child.id)).unwrap();
+        let send = Request::SendQueued {
+            thread_id: child.id.clone(),
+            id: queue[0].id,
+        };
+        f.core.handle(send).await.unwrap();
+        wait_for(&f.core, &child.id, |_, turns| {
+            turns.len() == 2 && turns[1].status == loft_protocol::TurnStatus::Completed
+        })
+        .await;
+        assert!(f.held(&child).is_empty());
+    }
+}
+
+/// Going on after a limit is going on with what the agent wrote.
+#[tokio::test]
+async fn going_on_at_the_reset_gets_no_more_rights() {
+    let f = Fixture::new().await;
+    let lead = coordinator(&f.core, &f.me.project_id).await;
+    f.give(&lead, PermissionMode::AskAll).await;
+    let (_key, agent) = agent_of(&f.core, &lead.id);
+    for (mode, goes_on) in [
+        (PermissionMode::FullAccess, false),
+        (PermissionMode::AskAll, true),
+    ] {
+        let start = json!({ "agent": "codex", "title": "Look", "pass_on": "none",
+                            "task": "limit:3600" });
+        let started = call(&f.core, &agent, "start_thread", start).await;
+        assert!(!started.is_error, "{}", started.text);
+        let child = newest_thread(&f.core, &f.me.project_id);
+        wait_for(&f.core, &child.id, |t, turns| {
+            t.limit.is_some() && turns.last().is_some_and(|t| t.status.is_terminal())
+        })
+        .await;
+        let resume = Request::ResumeAtReset {
+            thread_id: child.id.clone(),
+            on: true,
+        };
+        f.core.handle(resume).await.unwrap();
+        f.give(&child, mode).await;
+        f.core.resume_due(loft_store::now_ms() + 3_700_000);
+        wait_for(&f.core, &child.id, |t, _| t.limit.is_none()).await;
+        f.at_rest(&child).await;
+        let turns = f.turns_of(&child).len();
+        assert_eq!(
+            (turns, f.held(&child).len()),
+            (1 + usize::from(goes_on), usize::from(!goes_on))
+        );
+        assert!(f.held(&child).iter().all(|held| *held));
+    }
+}
+
+/// Nor does an automation an agent wrote, whatever mode it says or doesn't.
+#[tokio::test]
+async fn an_automation_without_a_mode_goes_on_with_no_more_rights() {
+    let f = Fixture::new().await;
+    f.mode(PermissionMode::AskAll).await;
+    let (_key, agent) = agent_of(&f.core, &f.me.id);
+    let mut spec = automation(&f.me, Some(PermissionMode::AskAll));
+    spec.reuse_thread = true;
+    let (made, _) = f.with_a_yes(save(None, spec), &agent).await;
+    let made = automation_in(made);
+    for has_mode in [true, false] {
+        if !has_mode {
+            let mut spec = made.spec.clone();
+            spec.permission_mode = None;
+            automation_in(f.core.handle(save(Some(&made.id), spec)).await);
+        }
+        let run = || Request::RunAutomation {
+            id: made.id.clone(),
+        };
+        let first = thread_in(f.core.handle(run()).await);
+        f.at_rest(&first).await;
+        let next = thread_in(f.core.handle(run()).await);
+        assert_eq!(next.id, first.id, "with a mode: {has_mode}");
+        f.at_rest(&next).await;
+        assert!(f.turns_of(&next).iter().all(|turn| turn.most.is_some()));
+        f.give(&first, PermissionMode::FullAccess).await;
+        let next = thread_in(f.core.handle(run()).await);
+        assert_ne!(next.id, first.id, "with a mode: {has_mode}");
+        f.at_rest(&next).await;
+        assert!(f.held(&next).is_empty());
+    }
+}
+
+/// An agent whose program ends once a file is there.
+struct Ends(std::path::PathBuf);
+
+impl loft_harness::Harness for Ends {
+    fn id(&self) -> HarnessId {
+        HarnessId(HarnessId::FAKE.into())
+    }
+
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        FakeHarness.capabilities()
+    }
+
+    fn open_session(
+        &self,
+        cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        if self.0.exists() {
+            return FakeHarness.open_session(cfg);
+        }
+        let (handle, ends) = loft_harness::SessionHandle::pair();
+        let go = self.0.clone();
+        tokio::spawn(async move {
+            ends.emit(loft_harness::HarnessEvent::SessionReady {
+                models: vec![],
+                native_session_id: "one".into(),
+                model: None,
+                slash_commands: vec![],
+            });
+            while !go.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            ends.emit(loft_harness::HarnessEvent::Exited {
+                code: Some(1),
+                stderr_tail: String::new(),
+            });
+        });
+        Ok(handle)
+    }
+}
+
+/// A setup ends with the turn that it was for, also if that ends because the
+/// agent's program did.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_setup_ends_with_its_turn() {
+    for runs in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("home/private")).unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join(".agentloft")).unwrap();
+        // The first one never ends by itself.
+        let setup = if runs {
+            "echo $$ >> began; [ $(wc -l < began) -gt 1 ] || exec sleep 3600"
+        } else {
+            "echo $$ >> began"
+        };
+        let config = format!("[worktree]\nsetup = {setup:?}\n");
+        std::fs::write(repo.join(".agentloft/config.toml"), config).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "."],
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "setup"],
+        ] {
+            git(&repo, args);
+        }
+        let gone = dir.path().join("gone");
+        let core = Core::new(
+            Store::open(&dir.path().join("db.sqlite")).unwrap(),
+            vec![Arc::new(Ends(gone.clone()))],
+            CoreOptions {
+                paths: Some(loft_config::Paths::new(dir.path().join("home"))),
+                flush_interval: Duration::from_millis(20),
+                worktrees_dir: dir.path().join("worktrees"),
+                ..Default::default()
+            },
+        );
+        let id = new_thread(&core, &repo).await.id;
+        let worktree = Request::SetThreadWorkspace {
+            thread_id: id.clone(),
+            worktree: true,
+            base: None,
+        };
+        core.handle(worktree).await.unwrap();
+        let send = || Request::SendMessage {
+            thread_id: id.clone(),
+            text: "go".into(),
+            attachments: vec![],
+        };
+        core.handle(send()).await.unwrap();
+        let asks = |t: &Thread| t.status == ThreadStatus::WaitingApproval;
+        wait_for(&core, &id, |t, _| asks(t)).await;
+        let (_, _, _, requests) = thread_snapshot(&core, &id);
+        let yes = |request: &RuntimeRequest| Request::RespondRequest {
+            thread_id: id.clone(),
+            request_id: request.id.clone(),
+            decision: DecisionKind::AllowOnce,
+            reply: None,
+        };
+        let began = || {
+            let cwd = thread_snapshot(&core, &id).0.cwd;
+            let text = std::fs::read_to_string(Path::new(&cwd).join("began")).unwrap_or_default();
+            text.lines().map(str::to_owned).collect::<Vec<_>>()
+        };
+        let recorded = || {
+            let all = core.with_store(|s| s.processes()).unwrap();
+            all.iter()
+                .filter(|(_, kind, _)| kind == crate::SETUP)
+                .count()
+        };
+        if runs {
+            core.handle(yes(&requests[0])).await.unwrap();
+            wait_for(&core, &id, |_, _| began().len() == 1).await;
+            // An engine that is killed now leaves it to the next one.
+            assert_eq!(recorded(), 1);
+        }
+        std::fs::write(&gone, "").unwrap();
+        let is_over = |turns: &[loft_protocol::Turn], n: usize| {
+            turns.len() == n && turns[n - 1].status.is_terminal()
+        };
+        wait_for(&core, &id, |_, turns| is_over(turns, 1)).await;
+        if runs {
+            let pid = began()[0].clone();
+            let lives = || {
+                let mut asked = std::process::Command::new("kill");
+                asked.args(["-0", &pid]);
+                let asked = asked.stderr(std::process::Stdio::null()).status();
+                asked.unwrap().success()
+            };
+            wait_for(&core, &id, |_, _| !lives() && recorded() == 0).await;
+        }
+        // The next message finds nothing of it, and asks for itself.
+        core.handle(send()).await.unwrap();
+        if !runs {
+            wait_for(&core, &id, |t, _| asks(t)).await;
+            assert!(core.handle(yes(&requests[0])).await.is_err());
+            let (t, _, _, all) = thread_snapshot(&core, &id);
+            assert!(asks(&t) && began().is_empty());
+            let open = all.iter().filter(|r| r.status == RequestStatus::Open);
+            let open: Vec<_> = open.collect();
+            assert_eq!(open.len(), 1, "{all:?}");
+            core.handle(yes(open[0])).await.unwrap();
+        }
+        wait_for(&core, &id, |_, turns| is_over(turns, 2)).await;
+        assert_eq!(began().len(), 1 + usize::from(runs));
+    }
 }

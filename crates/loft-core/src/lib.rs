@@ -22,6 +22,8 @@ mod pages;
 mod plan_use;
 mod ports;
 mod project_files;
+mod project_tools;
+mod projects;
 mod prompts;
 mod pull_requests;
 mod remote;
@@ -49,12 +51,13 @@ use loft_protocol::{
     Topic, TurnStatus,
 };
 use loft_store::{Store, now_ms};
+pub use projects::{AppHere, ChatSeen, Notice};
 pub use remote::RemotePolicy;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use thread::{ThreadCmd, ThreadHandle};
+use thread::{Outgoing, ThreadCmd, ThreadHandle};
 use tokio::sync::{broadcast, oneshot};
 
 /// A directory's file list and when it was taken.
@@ -132,6 +135,19 @@ pub enum BusMsg {
 const UNWATCHED_VIEW_WIDTH: u32 = 760;
 /// How long a view gets to load and run before `show_ui` answers.
 const VIEW_CHECK: Duration = Duration::from_millis(2500);
+
+/// How a message goes to a thread that may be at work.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// Not then.
+    Send,
+    /// Not then either, and nobody wrote it now: an automation's.
+    Scheduled,
+    /// Into the running turn.
+    Steer,
+    /// After the running turn.
+    Queue,
+}
 
 /// How agent sessions reach the Agentloft MCP server (`agentloftd mcp`).
 #[derive(Debug, Clone)]
@@ -240,6 +256,9 @@ pub struct CoreOptions {
     /// Signals when background login-shell env capture has populated `Core`'s
     /// live env (`None` when env is already ready at construction time).
     pub env_ready: Option<tokio::sync::watch::Receiver<bool>>,
+    /// How many times faster than real the projects' inboxes let time pass
+    /// (tests: they wait up to minutes).
+    pub inbox_speed: u32,
     /// How long an agent may have nothing to do before its process is
     /// ended, in place of `[harness.*] idle_timeout_minutes` (tests).
     pub idle_timeout: Option<Duration>,
@@ -273,6 +292,7 @@ impl Default for CoreOptions {
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
             env_ready: None,
+            inbox_speed: 1,
             idle_timeout: None,
         }
     }
@@ -280,6 +300,9 @@ impl Default for CoreOptions {
 
 pub struct Core {
     store: Mutex<Store>,
+    projects: projects::Projects,
+    /// Held while a coordinator's thread is counted and made.
+    starting_threads: Mutex<()>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,
@@ -321,8 +344,6 @@ pub struct Core {
     plan_limits: Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
     /// What the agents have used of their plans (`plan_use.rs`).
     plan_use: plan_use::PlanUse,
-    /// Worktree setup commands to run before a thread's first prompt.
-    pending_setup: Mutex<HashMap<ThreadId, String>>,
     /// The worktree setup command the user allowed per project (by id),
     /// kept in `<private>/setup-approved.json`: a project's own config names
     /// it, so a cloned repository (or an agent editing that file) must not
@@ -539,6 +560,8 @@ impl Core {
         let programs =
             pages::Programs::new(opts.browser.installed.clone(), setup.copies().cloned());
         Arc::new(Self {
+            projects: projects::Projects::open(&store, opts.inbox_speed),
+            starting_threads: Mutex::default(),
             setup,
             agent_keys: Default::default(),
             devices,
@@ -562,7 +585,6 @@ impl Core {
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
             plan_use: Default::default(),
-            pending_setup: Mutex::new(HashMap::new()),
             setup_approved: Mutex::new(HashMap::new()),
             allowed_commands: Default::default(),
             pending_notes: Mutex::new(HashMap::new()),
@@ -611,15 +633,7 @@ impl Core {
 
     /// Append events, update projections and broadcast — atomically ordered.
     pub(crate) fn commit(&self, events: Vec<Event>) -> CoreResult<Vec<EventEnvelope>> {
-        if events.is_empty() {
-            return Ok(vec![]);
-        }
-        let mut store = lock(&self.store);
-        let envs = store.commit(events).map_err(internal)?;
-        for env in &envs {
-            let _ = self.bus.send(BusMsg::Event(Arc::new(env.clone())));
-        }
-        Ok(envs)
+        self.commit_step(events, None)
     }
 
     pub(crate) fn publish_delta(&self, delta: Delta) {
@@ -627,15 +641,13 @@ impl Core {
     }
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> CoreResult<T> {
-        f(&mut lock(&self.store)).map_err(internal)
+        let mut store = lock(&self.store);
+        let _in_store = InStore::enter();
+        f(&mut store).map_err(internal)
     }
 
     pub(crate) fn live(&self) -> MutexGuard<'_, HashMap<ItemId, Item>> {
         lock(&self.live)
-    }
-
-    pub(crate) fn take_pending_setup(&self, thread: &ThreadId) -> Option<String> {
-        lock(&self.pending_setup).remove(thread)
     }
 
     fn setup_approvals_file(&self) -> Option<PathBuf> {
@@ -718,17 +730,29 @@ impl Core {
         &self,
         thread_id: &ThreadId,
         turn_id: &loft_protocol::TurnId,
-    ) -> CoreResult<(String, Vec<loft_protocol::AttachmentRef>)> {
+    ) -> CoreResult<Outgoing> {
         let items = self.with_store(|s| s.items(thread_id))?;
+        let mut by: Option<Option<loft_protocol::MessageFrom>> = None;
         let mut texts = Vec::new();
         let mut images = Vec::new();
         for item in items {
             if item.turn_id.as_ref() != Some(turn_id) || item.parent_id.is_some() {
                 continue;
             }
-            if let loft_protocol::ItemBody::UserMessage { text, attachments } = item.body {
+            if let loft_protocol::ItemBody::UserMessage {
+                text,
+                attachments,
+                from,
+            } = item.body
+            {
+                // All of it counts as the first one's. That is no more than
+                // it is, but for what an agent wrote into the person's.
+                let is_same = *by.get_or_insert_with(|| from.clone()) == from;
                 if !text.trim().is_empty() {
-                    texts.push(text);
+                    texts.push(match from {
+                        Some(_) if !is_same => projects::delivered(from.as_ref(), &text),
+                        _ => text,
+                    });
                 }
                 images.extend(
                     attachments
@@ -743,30 +767,74 @@ impl Core {
                 "that turn has no message to send again",
             ));
         }
-        Ok((texts.join("\n\n"), images))
+        Ok(Outgoing {
+            text: texts.join("\n\n"),
+            attachments: images,
+            from: by.flatten(),
+            most: None,
+        })
     }
 
-    /// Start a turn. `by_person`: it isn't an automation's.
-    async fn send_message(
+    /// The person wrote a message.
+    async fn person_sends(
         self: &Arc<Self>,
-        thread_id: &ThreadId,
+        id: &ThreadId,
         text: String,
         attachments: Vec<loft_protocol::Attachment>,
-        by_person: bool,
+        way: Way,
     ) -> CoreResult<Response> {
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
         }
+        let attachments = self.store_attachments(id, attachments).await?;
+        if let projects::Heard::Answer = self.person_typed(id, &text, &attachments).await {
+            return Ok(Response::Ok);
+        }
+        let message = Outgoing::typed(text, attachments);
+        let mut sent = self.send_in(id, message.clone(), way).await;
+        // Their coordinator, or a thread, wrote there a moment ago.
+        if matches!(&sent, Err(err) if err.code == ErrorCode::Conflict)
+            && way == Way::Send
+            && self.is_at_work_for_others(id)
+        {
+            sent = self.send_in(id, message, Way::Queue).await;
+        }
+        if sent.is_err() {
+            self.person_not_heard(id);
+        }
+        sent
+    }
+
+    /// Give thread `id` a message, as if the person had sent it there.
+    pub(crate) async fn send_in(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        message: Outgoing,
+        way: Way,
+    ) -> CoreResult<Response> {
         let _ = self.env_async().await;
-        let attachments = self.store_attachments(thread_id, attachments).await?;
-        self.ensure_workspace(thread_id, &text).await?;
-        self.thread_call(thread_id, |reply| ThreadCmd::SendMessage {
-            text,
-            attachments,
-            by_person,
-            reply,
+        self.ensure_workspace(id, &message.text).await?;
+        self.thread_call(id, |reply| match way {
+            Way::Send | Way::Scheduled => ThreadCmd::SendMessage {
+                message,
+                by_person: way == Way::Send,
+                reply,
+            },
+            Way::Steer => ThreadCmd::Steer { message, reply },
+            Way::Queue => ThreadCmd::Enqueue { message, reply },
         })
         .await
+    }
+
+    /// A project keeps its coordinator.
+    fn check_no_coordinator(&self, id: &ThreadId) -> CoreResult<()> {
+        if self.is_coordinator(id) {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "a project's coordinator goes only with the project",
+            ));
+        }
+        Ok(())
     }
 
     /// Validate and store uploaded images and files; the agent gets paths.
@@ -1397,14 +1465,19 @@ impl Core {
             events.push(Event::ItemUpserted { item });
         }
         for mut request in requests {
+            // It waits for the person, not for a program that is gone.
+            if projects::is_ask_person(&request) {
+                continue;
+            }
             request.status = RequestStatus::Expired;
             events.push(Event::RequestUpdated { request });
         }
         let recovered_turns = turns.len();
+        let resumed = self.resume_projects(&turns)?;
         for mut turn in turns {
             turn.status = TurnStatus::Interrupted;
             turn.ended_at_ms = Some(now);
-            turn.error = Some("Agentloft daemon restarted during this turn".into());
+            turn.error = Some(projects::RESTARTED.into());
             events.push(Event::TurnUpdated { turn });
         }
         for mut thread in threads {
@@ -1434,7 +1507,9 @@ impl Core {
                 events.push(Event::ThreadUpdated { thread });
             }
         }
+        events.extend(resumed);
         self.commit(events)?;
+        self.number_old_threads()?;
         Ok(recovered_turns)
     }
 
@@ -1993,39 +2068,52 @@ impl Core {
                 thread_id,
                 text,
                 attachments,
-            } => self.send_message(&thread_id, text, attachments, true).await,
+            } => {
+                self.person_sends(&thread_id, text, attachments, Way::Send)
+                    .await
+            }
             Request::Steer {
                 thread_id,
                 text,
                 attachments,
             } => {
-                if text.trim().is_empty() && attachments.is_empty() {
-                    return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
-                }
-                let _ = self.env_async().await;
-                let attachments = self.store_attachments(&thread_id, attachments).await?;
-                self.ensure_workspace(&thread_id, &text).await?;
-                self.thread_call(&thread_id, |reply| ThreadCmd::Steer {
-                    text,
-                    attachments,
-                    reply,
-                })
-                .await
+                self.person_sends(&thread_id, text, attachments, Way::Steer)
+                    .await
             }
             Request::Enqueue {
                 thread_id,
                 text,
                 attachments,
             } => {
-                if text.trim().is_empty() && attachments.is_empty() {
-                    return Err(ErrorBody::new(ErrorCode::BadRequest, "empty message"));
-                }
-                let _ = self.env_async().await;
-                let attachments = self.store_attachments(&thread_id, attachments).await?;
-                self.ensure_workspace(&thread_id, &text).await?;
-                self.thread_call(&thread_id, |reply| ThreadCmd::Enqueue {
-                    text,
-                    attachments,
+                self.person_sends(&thread_id, text, attachments, Way::Queue)
+                    .await
+            }
+            Request::OpenCoordinator {
+                project_id,
+                harness,
+            } => self.open_coordinator(project_id, harness).await,
+            Request::PressCard {
+                project_id,
+                thread_id,
+                request_id,
+                press,
+            } => {
+                self.press_card(&project_id, &thread_id, &request_id, &press, false)
+                    .await
+            }
+            Request::AgentTools | Request::AgentToolCall { .. } => Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "only an agent has these tools",
+            )),
+            Request::SetThreadResolved {
+                thread_id,
+                resolved,
+            } => {
+                self.thread_call(&thread_id, |reply| ThreadCmd::Resolve {
+                    resolved,
+                    stop: false,
+                    by_agent: false,
+                    step: None,
                     reply,
                 })
                 .await
@@ -2092,7 +2180,9 @@ impl Core {
                 if sets_up {
                     self.begin_browser();
                 }
-                let done = self.respond(&thread_id, request_id, decision, answer).await;
+                let done = self
+                    .respond(&thread_id, request_id, decision, answer, None, false)
+                    .await;
                 if sets_up {
                     self.answer_browser_cards().await;
                 }
@@ -2542,17 +2632,13 @@ impl Core {
             }
             Request::RetryTurn { thread_id, turn_id } => {
                 let _ = self.env_async().await;
-                let (text, attachments) = self.turn_prompt(&thread_id, &turn_id)?;
-                self.ensure_workspace(&thread_id, &text).await?;
-                self.thread_call(&thread_id, |reply| ThreadCmd::SendMessage {
-                    text,
-                    attachments,
-                    by_person: true,
-                    reply,
-                })
-                .await
+                let message = self.turn_prompt(&thread_id, &turn_id)?;
+                self.send_in(&thread_id, message, Way::Send).await
             }
-            Request::DeleteThread { thread_id } => self.delete_thread(&thread_id).await,
+            Request::DeleteThread { thread_id } => {
+                self.check_no_coordinator(&thread_id)?;
+                self.delete_thread(&thread_id).await
+            }
             Request::CleanUpWorktree { thread_id } => {
                 self.clean_up_worktree(&thread_id, true).await
             }
@@ -2584,6 +2670,7 @@ impl Core {
             }
             Request::UnarchiveThread { thread_id } => self.unarchive_thread(&thread_id).await,
             Request::ArchiveThread { thread_id, force } => {
+                self.check_no_coordinator(&thread_id)?;
                 self.archive_thread(&thread_id, force).await
             }
             Request::SpawnThread {
@@ -3022,7 +3109,7 @@ impl Core {
     }
 
     fn new_chat(&self, id: ThreadId, project: Project, harness: HarnessId) -> CoreResult<Thread> {
-        let mut thread = self.new_thread(id, &project, harness, None)?;
+        let mut thread = self.create_in(id, &project, harness, None)?;
         let own = std::path::Path::new(&project.root_path).join(thread.id.as_str());
         std::fs::create_dir_all(&own).map_err(internal)?;
         thread.cwd = own.to_string_lossy().into_owned();
@@ -3034,7 +3121,7 @@ impl Core {
     }
 
     /// The project's own default agent comes first (Settings ▸ Projects).
-    fn projects_harness(&self, project: &Project, otherwise: HarnessId) -> HarnessId {
+    pub(crate) fn projects_harness(&self, project: &Project, otherwise: HarnessId) -> HarnessId {
         let own = project.defaults.agent.clone();
         own.filter(|a| self.harness(a).is_some())
             .unwrap_or(otherwise)
@@ -3046,23 +3133,77 @@ impl Core {
         harness: HarnessId,
         title: Option<String>,
     ) -> CoreResult<Response> {
-        let project = self
-            .with_store(|s| s.project(&project_id))?
-            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
+        let project = self.project(&project_id)?;
         let harness = self.projects_harness(&project, harness);
-        self.new_thread(ThreadId::new(), &project, harness, title)
+        self.create_in(ThreadId::new(), &project, harness, title)
             .map(|thread| Response::Thread { thread })
     }
 
-    fn new_thread(
+    /// The person starts a thread of `project`.
+    fn create_in(
         &self,
         id: ThreadId,
         project: &Project,
         harness: HarnessId,
         title: Option<String>,
     ) -> CoreResult<Thread> {
-        // So do its other defaults.
-        let d = project.defaults.clone();
+        let mut thread = self.new_thread(id, project, harness, title)?;
+        thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+        self.commit(vec![Event::ThreadCreated {
+            thread: thread.clone(),
+        }])?;
+        Ok(thread)
+    }
+
+    pub(crate) fn project(&self, id: &ProjectId) -> CoreResult<Project> {
+        self.with_store(|s| s.project(id))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))
+    }
+
+    /// What a new thread of `project` is there. Chats outside projects have
+    /// no coordinator, so they are nothing.
+    pub(crate) fn role_in(
+        &self,
+        project: &Project,
+        started_by: loft_protocol::StartedBy,
+    ) -> CoreResult<Option<loft_protocol::ThreadRole>> {
+        if self.is_chats(project) {
+            return Ok(None);
+        }
+        Ok(Some(loft_protocol::ThreadRole::Thread {
+            number: self.with_store(|s| s.new_thread_number(&project.id))?,
+            started_by,
+            resolved: false,
+        }))
+    }
+
+    /// Threads from before projects had numbers for them get theirs, the
+    /// oldest first.
+    fn number_old_threads(&self) -> CoreResult<()> {
+        let (projects, mut threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
+        threads.retain(|t| t.role.is_none());
+        threads.sort_by_key(|t| t.created_at_ms);
+        for mut thread in threads {
+            let Some(project) = projects.iter().find(|p| p.id == thread.project_id) else {
+                continue;
+            };
+            thread.role = self.role_in(project, loft_protocol::StartedBy::Person)?;
+            if thread.role.is_some() {
+                self.commit(vec![Event::ThreadUpdated { thread }])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A thread as the project's defaults have it, not created yet.
+    pub(crate) fn new_thread(
+        &self,
+        id: ThreadId,
+        project: &Project,
+        harness: HarnessId,
+        title: Option<String>,
+    ) -> CoreResult<Thread> {
+        let d = &project.defaults;
         if self.harness(&harness).is_none() {
             return Err(ErrorBody::new(
                 ErrorCode::BadRequest,
@@ -3084,7 +3225,7 @@ impl Core {
         let own = d.agent.as_ref() == Some(&harness);
         let model = d.model.clone().filter(|_| own).or(model);
         let effort = d.effort.clone().filter(|_| own).or(effort);
-        let thread = Thread {
+        Ok(Thread {
             id,
             project_id: project.id.clone(),
             title: title.unwrap_or_else(|| "New thread".into()),
@@ -3118,11 +3259,8 @@ impl Core {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
-        };
-        self.commit(vec![Event::ThreadCreated {
-            thread: thread.clone(),
-        }])?;
-        Ok(thread)
+            role: None,
+        })
     }
 
     /// Stop a thread's running turn, and the turns of the threads its agent
@@ -3159,24 +3297,6 @@ impl Core {
         }
         // Nothing of its own to stop, but something it started was.
         if stopped { Ok(Response::Ok) } else { own }
-    }
-
-    /// The person's answer to a request, given on this computer.
-    pub(crate) async fn respond(
-        self: &Arc<Self>,
-        thread_id: &ThreadId,
-        request_id: loft_protocol::RequestId,
-        decision: loft_protocol::DecisionKind,
-        answer: Option<loft_protocol::RequestReply>,
-    ) -> CoreResult<Response> {
-        self.thread_call(thread_id, |reply| ThreadCmd::Respond {
-            request_id,
-            decision,
-            answer,
-            is_elsewhere: false,
-            reply,
-        })
-        .await
     }
 
     async fn thread_call(
@@ -3255,7 +3375,57 @@ impl Core {
     pub(crate) fn forget_process(&self, pid: u32) {
         let _ = self.with_store(|s| s.forget_process(pid));
     }
+
+    /// The same, until what this gives back is dropped.
+    pub(crate) fn recorded(
+        self: &Arc<Self>,
+        pid: u32,
+        kind: &str,
+        thread: &ThreadId,
+    ) -> impl Drop + Send + use<> {
+        struct Recorded(Arc<Core>, u32);
+        impl Drop for Recorded {
+            fn drop(&mut self) {
+                self.0.forget_process(self.1);
+            }
+        }
+        self.record_process(pid, kind, thread);
+        Recorded(self.clone(), pid)
+    }
 }
+
+/// This thread has the store, and takes no lock now that comes before it.
+/// Two threads that took them the other way round would wait for ever, which
+/// happens seldom: debug builds look each time.
+pub(crate) struct InStore;
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static IN_STORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl InStore {
+    fn enter() -> Self {
+        #[cfg(debug_assertions)]
+        IN_STORE.set(true);
+        Self
+    }
+
+    pub(crate) fn is_not_entered() {
+        #[cfg(debug_assertions)]
+        assert!(!IN_STORE.get(), "this lock comes before the store's");
+    }
+}
+
+impl Drop for InStore {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        IN_STORE.set(false);
+    }
+}
+
+/// How a project's setup command is recorded: it can be any program.
+pub const SETUP: &str = "setup";
 
 /// `[harness.<id>]` settings for a harness (defaults when unknown).
 impl Core {
@@ -3827,6 +3997,8 @@ fn expand_tilde(path: &str) -> PathBuf {
 
 #[cfg(test)]
 mod browser_app_tests;
+#[cfg(test)]
+mod project_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

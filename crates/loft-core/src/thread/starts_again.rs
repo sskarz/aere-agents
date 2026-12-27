@@ -145,6 +145,9 @@ impl ThreadActor {
         if self.thread.starts_again != starts_again {
             self.thread.starts_again = starts_again;
             if let Err(err) = self.save_quietly() {
+                // As in the store, until it can be written.
+                self.thread.starts_again = !starts_again;
+                self.write_end_later();
                 tracing::warn!(thread = %self.thread.id, err = %err.message, "save that an agent starts again");
             }
         }

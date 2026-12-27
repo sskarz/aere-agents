@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The engine as it ships, a chat with the stand-in agent, and nothing that
 //! tries to reach another computer. The one thing it may ask for by itself,
 //! model prices, it asks for when they are shown.

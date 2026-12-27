@@ -245,6 +245,37 @@ pub struct Thread {
     /// mirrored in `native_session_id`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harness_sessions: BTreeMap<String, HarnessSessionState>,
+    /// Its part in its project. `None`: a chat outside projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ThreadRole>,
+}
+
+/// A chat's part in its project.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ThreadRole {
+    /// The one chat that plans the project's work with the person, starts
+    /// threads and hears from them.
+    Coordinator,
+    /// A piece of the work.
+    Thread {
+        /// 3 for "t3": what the project's agents call it. Never used again
+        /// in its project.
+        number: u32,
+        started_by: StartedBy,
+        /// Nothing is left for it to do. A message opens it again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resolved: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StartedBy {
+    Person,
+    Coordinator,
+    /// An automation that an agent saved. (The person's own start theirs.)
+    Automation,
 }
 
 /// Per-harness session state kept across cross-harness handoffs.
@@ -290,6 +321,22 @@ impl Thread {
     /// `started_at_ms` have a native session by then).
     pub fn is_started(&self) -> bool {
         self.started_at_ms.is_some() || self.native_session_id.is_some()
+    }
+
+    pub fn is_coordinator(&self) -> bool {
+        self.role == Some(ThreadRole::Coordinator)
+    }
+
+    /// 3 for a project's thread "t3".
+    pub fn number(&self) -> Option<u32> {
+        match self.role? {
+            ThreadRole::Thread { number, .. } => Some(number),
+            ThreadRole::Coordinator => None,
+        }
+    }
+
+    pub fn is_resolved(&self) -> bool {
+        matches!(self.role, Some(ThreadRole::Thread { resolved: true, .. }))
     }
 
     /// The draft, if it has anything in it.
@@ -338,6 +385,7 @@ impl Thread {
             suggestion,
             handover,
             harness_sessions,
+            role,
         } = self;
         Thread {
             id: id.clone(),
@@ -373,6 +421,7 @@ impl Thread {
             suggestion: suggestion.clone(),
             handover: handover.clone(),
             harness_sessions: harness_sessions.clone(),
+            role: *role,
         }
     }
 }
@@ -610,6 +659,55 @@ pub struct QueuedMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
     pub queued_at_ms: i64,
+    /// Who wrote it, when that wasn't the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<MessageFrom>,
+    /// The agent that wrote it. While the thread may do more than that one,
+    /// the message waits for the person to send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<Writer>,
+    /// It does so now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_held: bool,
+}
+
+/// An agent that wrote to another, and the mode it was in then
+/// (`Thread::permission_mode`, `Thread::mode_id`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Writer {
+    pub agent: HarnessId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+}
+
+/// Who a message to an agent comes from, when it isn't the person. The
+/// daemon says so to the agent; nothing in the message's text does.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "who", rename_all = "snake_case")]
+pub enum MessageFrom {
+    /// The person's own message to the coordinator, passed on to a thread
+    /// word for word. `note`: what the coordinator said with it.
+    Forwarded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// The app, about the project's threads.
+    Updates,
+    /// The app, with the person's answer to what the agent asked them.
+    Answer,
+    Coordinator,
+    /// The project's thread with this number.
+    Thread {
+        number: u32,
+    },
+    /// The coordinator of another project, by the project's name.
+    OtherProject {
+        name: String,
+    },
+    /// An automation that an agent saved: its prompt.
+    Automation,
 }
 
 /// Where a fork came from (ADR-0011).
@@ -804,6 +902,13 @@ pub struct Turn {
     /// once when it ends; older turns get it the first time it's asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<crate::DiffFileStat>>,
+    /// The agent used a project's tool that does something. Written down
+    /// before the tool is used: after a restart such a turn has begun.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acted: bool,
+    /// Of the message it is about: [`QueuedMessage::most`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<Writer>,
     /// How full the agent's context was at its latest step in this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUse>,
@@ -932,6 +1037,18 @@ pub enum ItemBody {
         /// Images sent with the message.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<AttachmentRef>,
+        /// Who wrote it, when that wasn't the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<MessageFrom>,
+    },
+    /// What happened in the project, in its coordinator's chat: a thread
+    /// started, reported, ended or asks something. The item's id is the
+    /// card's, and a card that changes is this item again.
+    Card {
+        /// As `aere-wire`'s `Card` is written. An app that can't draw it
+        /// shows `words`.
+        card: serde_json::Value,
+        words: String,
     },
     AssistantMessage {
         text: String,

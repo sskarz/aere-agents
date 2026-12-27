@@ -16,14 +16,13 @@
 //!   it spawned or was started from, plus threads the person named in a
 //!   message of theirs in it (the composer's `@`, `loft_protocol::thread_ref`).
 //!   This holds in every mode: full access is about the caller's own work.
-//! - Whatever deletes, or lasts beyond the turn (automations, stopping a
-//!   thread it didn't start), is asked about in the thread first
-//!   ([`Core::ask_agent`]). Full access isn't asked.
+//! - Whatever deletes, or lasts beyond the turn (automations), is asked about
+//!   in the thread first ([`Core::ask_agent`]). Full access isn't asked.
 
 use crate::{Core, CoreResult};
 use loft_protocol::{
     Automation, DecisionKind, ErrorBody, ErrorCode, HarnessId, ItemBody, PermissionMode, Thread,
-    ThreadId,
+    ThreadId, Writer,
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -46,12 +45,29 @@ pub(crate) fn thread_level(mode: Option<PermissionMode>) -> PermissionMode {
 }
 
 /// How much a thread's agent may do at most: everything, in a mode of its own
-/// nobody knows, or as it works by itself.
+/// nobody knows, or as it works by itself. Also where it is left to the agent
+/// which one that is, and it hasn't said yet.
 pub(crate) fn thread_reach(thread: &Thread) -> PermissionMode {
+    let is_unsaid = thread.mode_open && thread.native_session_id.is_none();
     thread
         .permission_mode
-        .filter(|_| !thread.mode_unsure)
+        .filter(|_| !thread.mode_unsure && !is_unsaid)
         .unwrap_or(PermissionMode::FullAccess)
+}
+
+/// Thread `me`'s agent as the one that writes a message.
+pub(crate) fn writer(me: &Thread) -> Writer {
+    Writer {
+        agent: me.harness.clone(),
+        mode: me.permission_mode,
+        mode_id: me.mode_id.clone(),
+    }
+}
+
+/// Whether thread `to`'s agent may do more than the one that writes to it.
+/// Two of the same agent in the same mode may do the same.
+pub(crate) fn has_more(to: &Thread, by: &Writer) -> bool {
+    writer(to) != *by && rank(thread_reach(to)) > rank(thread_level(by.mode))
 }
 
 pub(crate) fn label(mode: PermissionMode) -> &'static str {
@@ -127,7 +143,7 @@ impl Core {
     }
 
     /// Refuse what thread `from`'s agent would have `other` do if that may do
-    /// more than it. Two of the same agent in the same mode may do the same.
+    /// more than it.
     pub(crate) fn check_agent_reaches(
         &self,
         from: &ThreadId,
@@ -135,8 +151,7 @@ impl Core {
         what: &str,
     ) -> CoreResult<()> {
         let (caller, _) = self.caller_mode(from)?;
-        let mode = |t: &Thread| (t.harness.clone(), t.permission_mode, t.mode_id.clone());
-        if mode(&caller) == mode(other) {
+        if !has_more(other, &writer(&caller)) {
             return Ok(());
         }
         self.check_agent_grants(from, thread_reach(other), what)
@@ -168,7 +183,9 @@ impl Core {
             .with_store(|s| s.items(id))?
             .iter()
             .filter_map(|i| match &i.body {
-                ItemBody::UserMessage { text, .. } => Some(text),
+                ItemBody::UserMessage {
+                    text, from: None, ..
+                } => Some(text),
                 _ => None,
             })
             .flat_map(|t| loft_protocol::thread_ref::ids(t))

@@ -44,6 +44,14 @@ fn is_said(item: &loft_protocol::Item) -> bool {
     matches!(item.body, ItemBody::UserMessage { .. })
 }
 
+/// News from the project's threads: a quiet line, never a message of the
+/// person's.
+pub fn is_news(body: &ItemBody) -> bool {
+    use loft_protocol::MessageFrom::{Thread, Updates};
+    matches!(body, ItemBody::UserMessage { from: Some(Thread { .. } | Updates), attachments, .. }
+        if attachments.is_empty())
+}
+
 /// What of a turn's `work` stays in view while it is folded under "Worked
 /// for …": what the user said along the way (a steer is part of the
 /// conversation, not of the agent's work), agents still at work, and views
@@ -62,7 +70,7 @@ fn shown_when_folded(
 /// Whether item `ix` is something the user said into a turn already under
 /// way (a steer), not the message that started it.
 pub fn is_steer(items: &[loft_protocol::Item], ix: usize) -> bool {
-    let Some(item) = items.get(ix).filter(|item| is_said(item)) else {
+    let Some(item) = (items.get(ix)).filter(|item| is_said(item) && !is_news(&item.body)) else {
         return false;
     };
     let Some(turn) = &item.turn_id else {
@@ -105,6 +113,7 @@ mod steer_tests {
             ItemBody::UserMessage {
                 text: text.into(),
                 attachments: Vec::new(),
+                from: None,
             },
         )
     }
@@ -130,6 +139,14 @@ mod steer_tests {
         assert!(!is_steer(&items, 1), "not something the user said");
         assert!(!is_steer(&items, 5), "the next turn's own prompt");
         assert!(!is_steer(&items, 99));
+
+        // News from a thread isn't the person's word.
+        let mut told = items.clone();
+        if let ItemBody::UserMessage { from, .. } = &mut told[2].body {
+            *from = Some(loft_protocol::MessageFrom::Thread { number: 3 });
+        }
+        assert!(is_news(&told[2].body) && !is_steer(&told, 2));
+        assert_eq!(shown_when_folded(&told, &[1, 2, 3], |_| false), [2]);
 
         // Folded, the steer shows and the agent's steps don't.
         let work = [1, 2, 3];
@@ -3756,7 +3773,18 @@ impl AppStore {
     /// Say something in a thread as the user, from outside the composer
     /// (a button in a view the agent drew): sent now, or queued behind the
     /// turn that is running, as a typed message would be.
+    ///
+    /// In a project it goes into the composer instead: the person's word
+    /// allows more there than the click on a button that an agent named.
     pub fn say(&mut self, thread_id: ThreadId, text: String, cx: &mut Context<Self>) {
+        let is_plain = self.threads.get(&thread_id).is_some_and(|t| {
+            let model = &t.read(cx).model;
+            model.as_ref().is_some_and(|m| m.thread.role.is_none())
+        });
+        if !is_plain {
+            self.give_back(thread_id, Outgoing::new(text, Vec::new()), cx);
+            return;
+        }
         let running = self.threads.get(&thread_id).is_some_and(|t| {
             t.read(cx)
                 .model

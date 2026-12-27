@@ -11,13 +11,15 @@
 //! once per missed occurrence; a run due while the last one is still going
 //! is skipped.
 
-use crate::{Core, CoreResult, agent_limits, internal};
+use crate::thread::Outgoing;
+use crate::{Core, CoreResult, Way, agent_limits, internal};
 use chrono::{
     DateTime, Datelike as _, Duration as Span, Local, NaiveDate, NaiveTime, TimeZone as _,
 };
 use loft_protocol::{
-    Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId,
-    PermissionMode, Project, Response, Schedule, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
+    Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId, MessageFrom,
+    PermissionMode, Project, Response, Schedule, StartedBy, Thread, ThreadId, ThreadStatus,
+    ThreadWorkspace, Writer,
 };
 use loft_store::now_ms;
 use std::path::Path;
@@ -68,12 +70,21 @@ impl Core {
             return Ok(None);
         };
         Ok(self.with_store(|s| s.thread(last))?.filter(|t| {
-            let has = agent_limits::thread_reach(t);
             t.status != ThreadStatus::Archived
                 && t.project_id == a.spec.project_id
-                && (a.spec.permission_mode.filter(|_| a.saved_by_agent))
-                    .is_none_or(|mode| agent_limits::rank(has) <= agent_limits::rank(mode))
+                && !(self.writer_of(a, &t.harness)).is_some_and(|by| agent_limits::has_more(t, &by))
         }))
+    }
+
+    /// Who wrote the prompt of `a`, if an agent did: it counts as one with
+    /// what the automation names, or with what new threads of `agent` start
+    /// with.
+    fn writer_of(&self, a: &Automation, agent: &HarnessId) -> Option<Writer> {
+        a.saved_by_agent.then(|| Writer {
+            agent: agent.clone(),
+            mode: Some(self.mode_or_default(agent, a.spec.permission_mode)),
+            mode_id: None,
+        })
     }
 
     /// Create (`id: None`) or change an automation.
@@ -92,9 +103,11 @@ impl Core {
         let automation = match id {
             Some(id) => {
                 let mut a = self.load_automation(&id)?;
+                // The person may change only when it runs.
+                a.saved_by_agent = saved_by_agent
+                    || a.saved_by_agent && a.spec.prompt.trim() == spec.prompt.trim();
                 a.spec = spec;
                 a.updated_at_ms = now;
-                a.saved_by_agent = saved_by_agent;
                 a
             }
             None => Automation {
@@ -284,7 +297,8 @@ impl Core {
     /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
         if let Some(prev) = self.goes_on_in(a)? {
-            Box::pin(self.send_message(&prev.id, a.spec.prompt.clone(), Vec::new(), false)).await?;
+            let message = prompt_of(a, self.writer_of(a, &prev.harness));
+            self.send_in(&prev.id, message, Way::Scheduled).await?;
             return Ok(self.with_store(|s| s.thread(&prev.id))?.unwrap_or(prev));
         }
         let project = self
@@ -352,6 +366,14 @@ impl Core {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: self.role_in(
+                &project,
+                if a.saved_by_agent {
+                    StartedBy::Automation
+                } else {
+                    StartedBy::Person
+                },
+            )?,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -360,7 +382,9 @@ impl Core {
         // prompt; then the message starts the turn.
         let sent = async {
             self.ensure_workspace(&id, &a.spec.name).await?;
-            Box::pin(self.send_message(&id, a.spec.prompt.clone(), Vec::new(), false)).await
+            let by = a.saved_by_agent.then(|| agent_limits::writer(&thread));
+            let message = prompt_of(a, by);
+            self.send_in(&id, message, Way::Scheduled).await
         }
         .await;
         if let Err(err) = sent {
@@ -450,6 +474,16 @@ impl Core {
             None
         };
         Ok(a)
+    }
+}
+
+/// The message of a run. What an agent wrote isn't the person's word, also
+/// when they allowed the automation.
+fn prompt_of(a: &Automation, by: Option<Writer>) -> Outgoing {
+    Outgoing {
+        from: a.saved_by_agent.then_some(MessageFrom::Automation),
+        most: by,
+        ..Outgoing::typed(a.spec.prompt.clone(), Vec::new())
     }
 }
 

@@ -217,7 +217,11 @@ impl State {
             } => {
                 let ordinal = self.items.len() as u64 + 1;
                 let attachments = Vec::new();
-                let body = ItemBody::UserMessage { text, attachments };
+                let body = ItemBody::UserMessage {
+                    text,
+                    attachments,
+                    from: None,
+                };
                 let mut item = item(
                     &format!("item-{ordinal}"),
                     ordinal,

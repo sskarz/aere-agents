@@ -361,6 +361,7 @@ mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         };
         let item = Item {
             id: ItemId::new(),

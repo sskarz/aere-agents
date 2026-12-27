@@ -60,9 +60,19 @@ impl Core {
     }
 
     /// Stop the thread's agent session (its actor) and its terminals.
-    pub(crate) async fn stop_thread_actor(&self, id: &ThreadId) {
+    /// Fails, with all left as it is, if it knows of something that can't be
+    /// written down now.
+    pub(crate) async fn stop_thread_actor(self: &Arc<Self>, id: &ThreadId) -> CoreResult<()> {
         // Before the next actor can be asked for something.
         self.sites.stopping(id);
+        let is_there = lock(&self.threads).get(id).is_some_and(|h| !h.is_closed());
+        if is_there {
+            let settle = |reply| ThreadCmd::Settle { reply };
+            if let Err(err) = self.thread_call(id, settle).await {
+                self.sites.stays(id);
+                return Err(err);
+            }
+        }
         let handle = lock(&self.threads).remove(id);
         if let Some(handle) = handle {
             let (tx, rx) = oneshot::channel();
@@ -72,6 +82,7 @@ impl Core {
         }
         self.terminals
             .close_prefix(&format!("thread:{}", id.as_str()));
+        Ok(())
     }
 
     /// Whether the thread's worktree can go now without losing anything.
@@ -257,7 +268,7 @@ impl Core {
                 "not everything in this worktree is in {base} yet"
             )));
         }
-        self.stop_thread_actor(id).await;
+        self.stop_thread_actor(id).await?;
         // A message may have come in while the agent was stopping.
         let thread = self.load_thread(id)?;
         if matches!(
