@@ -669,6 +669,13 @@ async fn a_thread_an_agent_starts_asks_about_its_setup_each_time() {
     };
     let allowed = || f.core.setup_approved(&me.project_id, "echo > ran.txt");
     for decision in [DecisionKind::AllowOnce, DecisionKind::Deny] {
+        // Also with the agent left to its own habits.
+        let unset = Request::SetPermissionMode {
+            thread_id: me.id.clone(),
+            mode: (decision == DecisionKind::Deny).then_some(PermissionMode::Auto),
+            id: None,
+        };
+        f.core.handle(unset).await.unwrap();
         let mut req = spawn(&me);
         if let Request::SpawnThread { worktree, .. } = &mut req {
             *worktree = true;
@@ -722,7 +729,9 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
         spec.prompt = "the agent's own words".into();
         // None picked is the automatic one: more than the agent has.
         spec.permission_mode = None;
-        let more = f.core.handle_agent(save(Some(&made.id), spec.clone()), &agent);
+        let more = f
+            .core
+            .handle_agent(save(Some(&made.id), spec.clone()), &agent);
         assert_eq!(more.await.unwrap_err().code, ErrorCode::Forbidden);
         spec.permission_mode = Some(PermissionMode::AskAll);
         let (saved, _) = f.with_a_yes(save(Some(&made.id), spec), &agent).await;

@@ -1591,6 +1591,50 @@ read l
         }
     }
 
+    /// The picked mode, and each one picked later, reach the program, and a
+    /// message waits for them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_picked_mode_reaches_the_program() {
+        use loft_harness::fake::was_told;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("told");
+        let binary = dir.path().join("opencode");
+        let script = loft_harness::fake::recorder(
+            &[
+                (r#""initialize""#, r#"{"jsonrpc":"2.0","id":1,"result":{}}"#),
+                (
+                    r#""session/new""#,
+                    r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"S","modes":{"currentModeId":"build","availableModes":[{"id":"build","name":"Build"},{"id":"plan","name":"Plan"}]}}}"#,
+                ),
+                (
+                    r#""modeId":"plan""#,
+                    r#"{"jsonrpc":"2.0","id":3,"result":{}}"#,
+                ),
+                (
+                    r#""modeId":"build""#,
+                    r#"{"jsonrpc":"2.0","id":4,"result":{}}"#,
+                ),
+            ],
+            &log,
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        let mut config = cfg(Vec::new());
+        config.cwd = dir.path().to_owned();
+        config.binary = Some(binary);
+        config.mode_id = Some("plan".into());
+        let session = AcpHarness::opencode().open_session(config).unwrap();
+        let say = |command| session.commands.send(command).unwrap();
+        was_told(&log, &[r#""modeId":"plan""#]).await;
+        say(SessionCommand::SetPermissionMode(
+            None,
+            Some("build".into()),
+        ));
+        say(SessionCommand::StartTurn(says("go")));
+        was_told(&log, &[r#""modeId":"build""#, r#""session/prompt""#]).await;
+        say(SessionCommand::Shutdown);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_session_forwards_elicitation_reply() {

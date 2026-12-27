@@ -68,6 +68,39 @@ pub fn stand_in(
     script
 }
 
+/// A stand-in agent program for tests (a `sh` script) that keeps what it was
+/// started with (a line) and every line it reads in the file `log`, and
+/// answers each as [`stand_in`] does.
+pub fn recorder(talk: &[(&str, &str)], log: &std::path::Path) -> String {
+    let log = log.display();
+    let mut script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\nwhile read -r line; do\n\
+         printf '%s\\n' \"$line\" >> '{log}'\ncase \"$line\" in\n"
+    );
+    for (when, say) in talk {
+        script += &format!("*'{when}'*) printf '%s\\n' '{say}';;\n");
+    }
+    script + "esac\ndone\n"
+}
+
+/// Waits until a [`recorder`] was told all of `parts`, each after the one
+/// before it.
+pub async fn was_told(log: &std::path::Path, parts: &[&str]) {
+    let mut told = String::new();
+    for _ in 0..3000 {
+        told = std::fs::read_to_string(log).unwrap_or_default();
+        let mut rest = Some(&told[..]);
+        for part in parts {
+            rest = rest.and_then(|rest| Some(rest.split_once(part)?.1));
+        }
+        if rest.is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not told {parts:?}: {told}");
+}
+
 /// Starts a turn, says no to every approval the person is asked for, and
 /// returns their titles when the turn has ended.
 pub async fn deny_all(session: &mut SessionHandle) -> Vec<String> {

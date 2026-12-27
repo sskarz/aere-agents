@@ -5732,7 +5732,7 @@ mod tests {
         // Each pick, and the agent's yes or no to each request.
         for case in 0..3 * 3 * 3 * 16 {
             let picks = [case % 3, case / 3 % 3, case / 9 % 3].map(|i| ids[i]);
-            let mut yes = (0..4).map(|n| case / 27 >> n & 1 == 1);
+            let mut yes = (0..4).map(|n| (case / 27) >> n & 1 == 1);
             let mut t = translator(None);
             with_modes(&mut t, "yolo", &ids);
             let mut is_in = "yolo".to_owned();

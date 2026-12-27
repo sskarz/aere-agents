@@ -457,11 +457,11 @@ impl Render for BoardPage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use loft_protocol::{HarnessId, PullRequest, PullRequestChecks, ThreadId};
 
-    fn thread(status: ThreadStatus) -> Thread {
+    pub(crate) fn thread(status: ThreadStatus) -> Thread {
         Thread {
             id: ThreadId::new(),
             project_id: ProjectId("p".into()),

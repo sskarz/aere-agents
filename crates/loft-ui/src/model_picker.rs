@@ -17,7 +17,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{HarnessId, ModeInfo, ModelInfo, PermissionMode, ThreadId};
+use loft_protocol::{HarnessId, ModeInfo, ModelInfo, PermissionMode, Thread, ThreadId};
 
 pub enum PickerEvent {
     Close,
@@ -119,20 +119,21 @@ impl ModelPicker {
                 let running = m.running_turn().is_some() || waiting_bg;
                 (m.thread.clone(), started, running, waiting_bg)
             });
-        let current_mode_id = thread.as_ref().and_then(|(t, ..)| t.mode_id.clone());
-        let (harness, started, running, waiting_bg, current_model, current_effort, current_mode) =
-            match thread {
-                Some((t, started, running, waiting_bg)) => (
-                    t.harness,
-                    started,
-                    running,
-                    waiting_bg,
-                    t.model,
-                    t.effort,
-                    t.permission_mode,
-                ),
-                None => (HarnessId::claude(), false, false, false, None, None, None),
-            };
+        let modes = thread
+            .as_ref()
+            .map(|(t, ..)| store.modes_of(t).to_vec())
+            .unwrap_or_default();
+        let (current_mode, current_mode_id) = match &thread {
+            Some((t, ..)) => mode_of(t, &modes),
+            None => (None, None),
+        };
+        let current_mode_id = current_mode_id.map(str::to_owned);
+        let (harness, started, running, waiting_bg, current_model, current_effort) = match thread {
+            Some((t, started, running, waiting_bg)) => {
+                (t.harness, started, running, waiting_bg, t.model, t.effort)
+            }
+            None => (HarnessId::claude(), false, false, false, None, None),
+        };
         let all = store.models.get(&harness).cloned().unwrap_or_default();
         let hidden = store
             .hidden_models
@@ -153,7 +154,6 @@ impl ModelPicker {
             })
             .collect();
         let models_loading = store.is_models_loading(&harness);
-        let modes = store.modes.get(&harness).cloned().unwrap_or_default();
         Snapshot {
             current_mode_id,
             modes,
@@ -646,12 +646,12 @@ impl ModelPicker {
             } else {
                 picked == Some(mode)
             };
-            let name = SharedString::from(mode.name.clone());
+            let name = own_name(mode);
             let tip = match &mode.description {
-                Some(what) => SharedString::from(format!("{}: {what}", mode.name)),
+                Some(what) => SharedString::from(format!("{name}: {what}")),
                 None => name.clone(),
             };
-            let (level, id) = (mode.level, mode.id.clone());
+            let (level, id) = (mode.level.filter(|_| !mode.at_least), mode.id.clone());
             strip = strip.child(
                 div()
                     .id(("picker-mode", ix))
@@ -739,7 +739,51 @@ fn picked_mode<'a>(
     level?;
     match id {
         Some(_) => modes.iter().find(|m| m.id.as_deref() == id),
-        None => modes.iter().find(|m| m.level == level),
+        None => modes.iter().find(|m| m.level == level && !m.at_least),
+    }
+}
+
+/// The level and id of `thread`'s mode, to be looked up in its agent's
+/// `modes`. One nobody picked is the agent's automatic one only if it has
+/// such a mode; else the agent says what it is in once it runs.
+pub fn mode_of<'a>(
+    thread: &'a Thread,
+    modes: &[ModeInfo],
+) -> (Option<PermissionMode>, Option<&'a str>) {
+    let automatic = |m: &ModeInfo| {
+        matches!(
+            m.level,
+            Some(PermissionMode::Auto | PermissionMode::AcceptEdits)
+        ) && !m.at_least
+    };
+    let unsaid = thread.mode_open && thread.mode_id.is_none();
+    if unsaid && !modes.is_empty() && !modes.iter().any(automatic) {
+        return (None, None);
+    }
+    (thread.permission_mode, thread.mode_id.as_deref())
+}
+
+/// How much a thread's mode allows, if that is known: the agent may have
+/// one that allows more than it says.
+pub fn known_level(
+    modes: &[ModeInfo],
+    level: Option<PermissionMode>,
+    id: Option<&str>,
+) -> Option<PermissionMode> {
+    match (picked_mode(modes, level, id), id) {
+        (Some(mode), _) => mode.level.filter(|_| !mode.at_least),
+        (None, Some(_)) => None,
+        (None, None) => level,
+    }
+}
+
+/// `mode`'s name, which always tells if it never asks.
+fn own_name(mode: &ModeInfo) -> SharedString {
+    let tells = mode.name.to_lowercase().contains("full access");
+    if mode.level == Some(PermissionMode::FullAccess) && !tells {
+        format!("{} (full access)", mode.name).into()
+    } else {
+        mode.name.clone().into()
     }
 }
 
@@ -750,7 +794,7 @@ pub fn mode_name(
     id: Option<&str>,
 ) -> SharedString {
     match (picked_mode(modes, level, id), id) {
-        (Some(mode), _) => mode.name.clone().into(),
+        (Some(mode), _) => own_name(mode),
         (None, Some(id)) => id.to_owned().into(),
         (None, None) => crate::workspace::mode_label(level).into(),
     }
@@ -1067,6 +1111,48 @@ mod tests {
         assert_eq!(name(Some(AcceptEdits), None), "Auto-accept edits");
         assert_eq!(name(None, None), "The agent's own default");
         assert_eq!(mode_name(&[], Some(Auto), None).to_string(), "Auto");
+        let level = |level, id| known_level(&modes, level, id);
+        assert_eq!(level(Some(Auto), None), Some(Auto));
+        assert_eq!(level(Some(AcceptEdits), None), Some(AcceptEdits));
+        assert_eq!(level(Some(ReadOnly), Some("mine")), None);
+        assert_eq!(level(Some(ReadOnly), Some("gone")), None);
+        // One that says it asks, and may do more without.
+        let build = ModeInfo {
+            at_least: true,
+            ..mode(Some("build"), "Build", Some(AskAll))
+        };
+        let yolo = mode(Some("yolo"), "YOLO", Some(FullAccess));
+        let modes = [build, yolo];
+        let name = |level, id| mode_name(&modes, level, id).to_string();
+        assert_eq!(name(Some(AskAll), None), "Ask before acting");
+        assert_eq!(known_level(&modes, Some(AskAll), Some("build")), None);
+        assert_eq!(name(Some(FullAccess), None), "YOLO (full access)");
+    }
+
+    /// A mode nobody picked isn't said to be automatic when the agent has no
+    /// such mode.
+    #[test]
+    fn a_mode_nobody_picked_is_what_the_agent_has() {
+        use PermissionMode::*;
+        let mut thread = crate::board::tests::thread(loft_protocol::ThreadStatus::Idle);
+        thread.permission_mode = Some(Auto);
+        thread.mode_open = true;
+        let has = |level| {
+            [ModeInfo {
+                level: Some(level),
+                ..Default::default()
+            }]
+        };
+        assert_eq!(mode_of(&thread, &has(ReadOnly)), (None, None));
+        assert_eq!(mode_of(&thread, &has(AcceptEdits)), (Some(Auto), None));
+        assert_eq!(mode_of(&thread, &[]), (Some(Auto), None));
+        // It said which.
+        thread.mode_id = Some("build".into());
+        let said = (Some(Auto), Some("build"));
+        assert_eq!(mode_of(&thread, &has(ReadOnly)), said);
+        thread.mode_id = None;
+        thread.mode_open = false;
+        assert_eq!(mode_of(&thread, &has(ReadOnly)), (Some(Auto), None));
     }
 
     fn model(id: &str, resolved: Option<&str>, default: bool) -> ModelInfo {

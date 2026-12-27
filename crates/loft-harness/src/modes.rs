@@ -258,6 +258,111 @@ mod tests {
         assert_eq!(tidy((0..500).map(|n| mode(&n.to_string()))).len(), 64);
     }
 
+    /// A name can't pass for another by what isn't seen in it.
+    #[test]
+    fn only_what_can_be_seen_is_kept_of_a_name() {
+        assert_eq!(
+            line("Plan\u{202e}\u{200b} \u{7}\n mode\u{feff}", 80),
+            "Plan mode"
+        );
+        assert_eq!(line("Größe 計画 ✓", 8), "Größe 計画");
+        let mut hidden = mode("hidden");
+        hidden.name = "\u{200b}\u{2066}".into();
+        let list = tidy([mode("pl\u{200b}an"), hidden]);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].name, "Hidden", "by its id");
+    }
+
+    fn picked(level: Option<PermissionMode>, id: Option<&str>, open: bool) -> Picked {
+        Picked {
+            level,
+            id: id.map(str::to_owned),
+            open,
+        }
+    }
+
+    #[test]
+    fn a_mode_that_stands_in_never_counts_as_more_than_was_picked() {
+        let at_least = |id: &str| ModeInfo {
+            at_least: true,
+            ..mode(id)
+        };
+        for (pick, is, now) in [
+            // The very level: still picked by it.
+            (
+                picked(Some(Auto), None, false),
+                Some(mode("auto")),
+                picked(Some(Auto), None, false),
+            ),
+            (
+                picked(None, None, true),
+                Some(mode("auto")),
+                picked(Some(Auto), None, true),
+            ),
+            (
+                picked(Some(Auto), None, false),
+                Some(mode("default")),
+                picked(Some(AskAll), Some("default"), false),
+            ),
+            // One that may do more than it says goes by its name.
+            (
+                picked(Some(AskAll), None, false),
+                Some(at_least("default")),
+                picked(Some(AskAll), Some("default"), false),
+            ),
+            (
+                picked(Some(AskAll), None, false),
+                Some(mode("yolo")),
+                picked(Some(AskAll), Some("yolo"), false),
+            ),
+            (
+                picked(None, None, true),
+                Some(mode("yolo")),
+                picked(Some(Auto), Some("yolo"), true),
+            ),
+            // Of one nobody knows the least is said.
+            (
+                picked(Some(Auto), None, true),
+                Some(mode("mine")),
+                picked(Some(ReadOnly), Some("mine"), true),
+            ),
+            (
+                picked(Some(Auto), None, true),
+                None,
+                picked(None, None, true),
+            ),
+        ] {
+            assert_eq!(pick.stands_for(is.as_ref()), now, "{pick:?} {is:?}");
+        }
+    }
+
+    #[test]
+    fn with_none_picked_only_a_known_automatic_mode_is_used() {
+        let at_least = |id: &str| ModeInfo {
+            at_least: true,
+            ..mode(id)
+        };
+        for (modes, id) in [
+            (
+                vec![mode("default"), mode("acceptEdits")],
+                Some("acceptEdits"),
+            ),
+            (vec![mode("acceptEdits"), mode("auto")], Some("auto")),
+            (vec![mode("default"), mode("yolo"), mode("mine")], None),
+            (vec![at_least("auto")], None),
+            (vec![], None),
+        ] {
+            assert_eq!(unpicked(&modes).and_then(|m| m.id.as_deref()), id);
+        }
+        let only = [at_least("default")];
+        assert!(fitting(&only, AskAll).is_none());
+        assert!(fitting(&only, FullAccess).is_none());
+        let [build] = only;
+        assert!(!no_more_than(&build, &mode("default")));
+        assert!(no_more_than(&mode("plan"), &build));
+        assert!(!no_more_than(&mode("mine"), &mode("yolo")));
+    }
+
     #[test]
     fn a_level_never_becomes_a_freer_mode() {
         let all: Vec<ModeInfo> = ["mine", "yolo", "auto", "acceptEdits", "default", "plan"]

@@ -5756,18 +5756,12 @@ impl WorkspaceView {
             .effort
             .as_deref()
             .map(|e| crate::model_picker::effort_label(e).to_owned());
-        // A mode of unknown reach is shown by its name alone.
-        let current_mode = model.thread.permission_mode.map(|level| {
-            let id = model.thread.mode_id.as_deref();
-            let modes = self.store.read(cx).modes.get(&model.thread.harness);
-            let modes = modes.map(Vec::as_slice).unwrap_or_default();
-            let known = id.is_none_or(|id| {
-                let picked = modes.iter().find(|m| m.id.as_deref() == Some(id));
-                picked.is_some_and(|m| m.level.is_some())
-            });
-            let name = crate::model_picker::mode_name(modes, Some(level), id);
-            (known.then_some(level), name)
-        });
+        let current_mode = {
+            use crate::model_picker::{known_level, mode_name, mode_of};
+            let modes = self.store.read(cx).modes_of(&model.thread);
+            let (level, id) = mode_of(&model.thread, modes);
+            level.map(|_| (known_level(modes, level, id), mode_name(modes, level, id)))
+        };
         let harness = model.thread.harness.clone();
         let scroller_state = state.scroller.clone();
         let following = scroller_state.read(cx).is_following_tail();

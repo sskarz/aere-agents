@@ -270,10 +270,9 @@ struct ThreadActor {
     session_model: Option<String>,
     /// Said to the agent ahead of the next prompt (e.g. after a revert).
     pending_note: Option<String>,
-    /// What this turn's prompt began with (a note, another agent's
-    /// conversation), until the agent does something: said again with the
-    /// next one if the turn ends without that.
-    unheard: Option<(Option<String>, Option<loft_harness::HandoffContext>)>,
+    /// The note in this turn's prompt, until the agent does something: said
+    /// again with the next one if the turn ends without that.
+    unheard: Option<String>,
     core: Arc<Core>,
     thread: Thread,
     session: Option<SessionHandle>,
@@ -1928,7 +1927,7 @@ impl ThreadActor {
         note: Option<String>,
     ) {
         let handoff = self.pending_handoff_ctx.take();
-        self.unheard = Some((note.clone(), handoff.clone()));
+        self.unheard.clone_from(&note);
         let name_for = (self.given_title.is_some()
             && self.turn.as_ref().is_some_and(|t| t.ordinal == 1)
             && !self.core.config().titles.generate)
@@ -2129,13 +2128,13 @@ impl ThreadActor {
                 _ => None,
             };
             let current = self.thread.permission_mode;
-            // One of the agent's own that isn't known to be for planning.
-            let named = self.thread.mode_id.as_deref();
-            let other = named.is_some_and(|id| {
+            // One of the agent's own of unknown reach isn't for planning.
+            let other = self.thread.mode_id.as_deref().is_some_and(|id| {
                 let mode = self.core.mode_of(&self.thread, id);
-                mode.and_then(|m| m.level) != Some(PermissionMode::ReadOnly)
+                !mode.is_some_and(|m| m.level.is_some() && !m.at_least)
             });
-            let keep = (other && current == Some(PermissionMode::ReadOnly))
+            let keep = other
+                || (current.is_some() && current == mode)
                 || matches!(
                     current,
                     Some(PermissionMode::Auto | PermissionMode::FullAccess)
@@ -2985,14 +2984,13 @@ impl ThreadActor {
         usage: Option<loft_protocol::Usage>,
         error: Option<String>,
     ) -> CoreResult<()> {
-        if let Some((note, handoff)) = self.unheard.take()
+        if let Some(note) = self.unheard.take()
             && status != TurnStatus::Completed
         {
-            self.pending_note = match (note, self.pending_note.take()) {
-                (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
-                (a, b) => a.or(b),
-            };
-            self.pending_handoff_ctx = self.pending_handoff_ctx.take().or(handoff);
+            self.pending_note = Some(match self.pending_note.take() {
+                Some(later) => format!("{note}\n{later}"),
+                None => note,
+            });
         }
         let mut events = Vec::new();
         // A subagent launched in the background works on after the turn,

@@ -1046,6 +1046,20 @@ impl AppStore {
             .unwrap_or_else(|| crate::workspace::pretty_model(model))
     }
 
+    /// The modes `thread`'s agent offers: in its own conversation, if it said
+    /// so there, else anywhere.
+    pub fn modes_of<'a>(
+        &'a self,
+        thread: &'a loft_protocol::Thread,
+    ) -> &'a [loft_protocol::ModeInfo] {
+        let own = thread.harness_sessions.get(thread.harness.as_str());
+        own.map(|own| &own.modes)
+            .filter(|modes| !modes.is_empty())
+            .or_else(|| self.modes.get(&thread.harness))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     /// Whether `harness`'s models are currently being fetched.
     pub fn is_models_loading(&self, harness: &HarnessId) -> bool {
         self.models_loading.contains_key(harness)

@@ -2373,7 +2373,7 @@ mod tests {
         let ids = ["plan", "manual", "bypassPermissions"];
         for case in 0..3 * 3 * 8 {
             let picks = [case % 3, case / 3 % 3].map(|i| ids[i]);
-            let yes = [0, 1].map(|n| case / 9 >> n & 1 == 1);
+            let yes = [0, 1].map(|n| (case / 9) >> n & 1 == 1);
             let turn = case / 36 == 1;
             let (mut t, id) = started(pick(Some(PermissionMode::FullAccess), None), NEW);
             t.on_value(&answered(

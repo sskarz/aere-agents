@@ -682,6 +682,86 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The picked mode, and each one picked later, reach the program.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_picked_mode_reaches_the_program() {
+        use loft_harness::fake::was_told;
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-codex-mode-{}", std::process::id()))
+                .unwrap();
+        let log = dir.join("told");
+        let _ = std::fs::remove_file(&log);
+        let binary = dir.join("codex");
+        let script = loft_harness::fake::recorder(
+            &[
+                (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+                (
+                    r#""thread/start""#,
+                    r#"{"id":2,"result":{"thread":{"id":"T"}}}"#,
+                ),
+            ],
+            &log,
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        let mut c = cfg();
+        c.cwd = dir.clone();
+        c.binary = Some(binary);
+        c.permission_mode = Some(PermissionMode::ReadOnly);
+        c.mode_id = Some("mine".into());
+        let session = CodexHarness.open_session(c).unwrap();
+        was_told(&log, &[r#""thread/start""#]).await;
+        let opened = std::fs::read_to_string(&log).unwrap();
+        assert!(opened.contains(r#""permissions":"mine""#), "{opened}");
+        let pick = |id: &str| {
+            let level = Some(PermissionMode::ReadOnly);
+            let pick = SessionCommand::SetPermissionMode(level, Some(id.into()));
+            session.commands.send(pick).unwrap();
+        };
+        pick("another");
+        let start = SessionCommand::StartTurn(loft_harness::TurnInput {
+            text: "go".into(),
+            images: Vec::new(),
+            handoff: None,
+            name_for: None,
+        });
+        session.commands.send(start).unwrap();
+        was_told(&log, &[r#""permissions":"another""#]).await;
+        let _ = session.commands.send(SessionCommand::Shutdown);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// One too old to list its profiles still gives its models, and what
+    /// every Codex can do.
+    #[cfg(unix)]
+    #[test]
+    fn an_old_codex_gives_its_models() {
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-codex-old-{}", std::process::id()))
+                .unwrap();
+        let binary = dir.join("codex");
+        let script = loft_harness::fake::recorder(
+            &[
+                (r#""initialize""#, r#"{"id":1,"result":{}}"#),
+                (
+                    r#""model/list""#,
+                    r#"{"id":2,"result":{"data":[{"id":"m"}]}}"#,
+                ),
+                (
+                    r#""permissionProfile/list""#,
+                    r#"{"id":3,"error":{"code":-32600,"message":"unknown"}}"#,
+                ),
+            ],
+            &dir.join("told"),
+        );
+        loft_config::write_program(&binary, script).unwrap();
+        let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
+        let offered = CodexHarness.list_models(&env, Some(binary)).unwrap();
+        assert_eq!(offered.models[0].id, "m");
+        assert_eq!(offered.modes, translate::usual_modes());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn plan_limits_reads_account_and_rate_limits() {

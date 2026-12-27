@@ -23,11 +23,13 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 
 Which modes there are is read from the agent, never written into the code: `claude --help`, Codex's `permissionProfile/list`, an ACP agent's `configOptions` or `modes`. The picker shows those, by the agent's own names, and a picked one goes back to the agent by its own id (`Thread::mode_id`).
 
-What Aere does know is how much the modes with a usual name allow (`ModeInfo::level`, `loft-harness/src/modes.rs`). The limits on what an agent may give to others go by that, and so does what is set for all agents: a new thread's default, an automation's mode, a mode an agent names for a thread it starts. A mode nobody knows counts as the least there is, never as more. OpenCode's and Kiro's modes are agents, also the person's own, so only the ones those come with are known.
+What Aere does know is how much the modes with a usual name allow (`ModeInfo::level`, `loft-harness/src/modes.rs`). The limits on what an agent may give to others go by that, and so does what is set for all agents: a new thread's default, an automation's mode, a mode an agent names for a thread it starts. For an agent that asks, a mode nobody knows counts as the least there is; for a thread it wants to have something done in, as the most. None of Kiro's modes is known, and of OpenCode's only that `build` asks at least before some things: their modes are agents, also the person's own, and what those may do is in their settings.
 
-New threads start in the agent's own Auto. One that has none starts in the mode for accepted edits, and one without that stays as it is by itself. `default_permission_mode = "harness-default"` leaves every agent as it is by itself.
+New threads start in the agent's own Auto. One that has none starts in the mode for accepted edits, and one without that stays as it is by itself (OpenCode does). Nobody picked that one, so it stops nothing (`Thread::mode_open`), but the thread shows the mode the agent says it is in, not the one that was hoped for (`HarnessEvent::InMode`). `default_permission_mode = "harness-default"` leaves every agent as it is by itself.
 
-An agent gets no message while it isn't in the mode that was picked: it refused, no longer has it, or has none that only reads. The thread says so, and the person picks another. It goes on by itself only in one that allows less.
+A picked mode is the least that holds. An agent gets no message while it isn't in it: it refused, no longer has it, or none of its modes is known to allow no more than the picked level. The thread says so, and the person picks another. It goes on by itself only in one that allows less, or in the agent's own when full access was picked, and shows that one. Claude Code says what it is in with its first answer, so the first message waits for that. An ACP agent that leaves the picked mode by itself is put back into it once with each message; if it leaves it again, nothing goes out until the person picks.
+
+A running turn takes no message while its agent is being put into another mode.
 
 An agent that keeps the last mode it was given is put back into its own when the person takes a pick back: ACP agents say at the start of a conversation which one that is (`HarnessSessionState::own_mode`).
 

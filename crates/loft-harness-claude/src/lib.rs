@@ -433,8 +433,8 @@ fn probe_modes(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = Asked::spawn(&mut cmd)
-        .with_context(|| format!("spawn {}", binary.display()))?;
+    let mut child =
+        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
     let stdout = child.stdout.take().context("stdout")?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -762,11 +762,12 @@ mod tests {
         ))
         .unwrap();
         let claude = dir.join("claude");
-        let list = |script: &str| {
-            loft_config::write_program(&claude, format!("#!/bin/sh\n{script}\n")).unwrap();
+        let probe = |claude: &std::path::Path, script: &str, limit| {
+            loft_config::write_program(claude, format!("#!/bin/sh\n{script}\n")).unwrap();
             let env = HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
-            probe_modes(&claude, &env, Duration::from_secs(15))
+            probe_modes(claude, &env, limit)
         };
+        let list = |script: &str| probe(&claude, script, Duration::from_secs(60));
         let line = r#"  --permission-mode <mode>  Mode (choices: "auto", "new one")"#;
         // Asked with `--help` and nothing else.
         let modes = list(&format!("[ \"$*\" = --help ] && echo '{line}'")).unwrap();
@@ -774,6 +775,8 @@ mod tests {
         assert_eq!(ids, ["auto", "new one"]);
         assert!(list(&format!("echo '{line}'; exec yes")).unwrap().len() == 2);
         assert!(list("exit 1").unwrap().is_empty());
+        let late = probe(&claude, "exec sleep 600", Duration::from_millis(300));
+        assert!(late.is_err(), "{late:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -897,6 +900,51 @@ mod tests {
         }
         let _ = session.commands.send(SessionCommand::Shutdown);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The picked mode, and each one picked later, reach the program.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_picked_mode_reaches_the_program() {
+        use loft_harness::fake::was_told;
+        use loft_protocol::{ModeInfo, PermissionMode};
+        let dir =
+            loft_config::private_temp_dir(&format!("agentloft-claude-mode-{}", std::process::id()))
+                .unwrap();
+        let hello = r#"{"type":"control_response","response":{"subtype":"success","request_id":"loft_1","response":{"current_permission_mode":"new"}}}"#;
+        let modes = ["plan", "new", "newer"].map(|id| ModeInfo {
+            id: Some(id.into()),
+            name: id.into(),
+            level: loft_harness::modes::level(id),
+            ..Default::default()
+        });
+        for open in [false, true] {
+            let log = dir.join(format!("told-{open}"));
+            let _ = std::fs::remove_file(&log);
+            let binary = dir.join("claude");
+            let script = loft_harness::fake::recorder(&[(r#""initialize""#, hello)], &log);
+            loft_config::write_program(&binary, script).unwrap();
+            let mut c = cfg();
+            c.cwd = dir.clone();
+            c.binary = Some(binary);
+            c.mode_id = Some("new".into());
+            c.mode_open = open;
+            c.modes = modes.to_vec();
+            let session = ClaudeHarness.open_session(c).unwrap();
+            was_told(&log, &[r#""initialize""#]).await;
+            let told = std::fs::read_to_string(&log).unwrap();
+            // Left to the agent, and it has no automatic one.
+            assert_eq!(told.contains("--permission-mode new\n"), !open, "{told}");
+            let pick = |level, id: Option<&str>| {
+                let pick = SessionCommand::SetPermissionMode(level, id.map(str::to_owned));
+                session.commands.send(pick).unwrap();
+            };
+            pick(None, Some("newer"));
+            pick(Some(PermissionMode::ReadOnly), None);
+            was_told(&log, &[r#""mode":"newer""#, r#""mode":"plan""#]).await;
+            let _ = session.commands.send(SessionCommand::Shutdown);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
