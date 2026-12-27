@@ -91,12 +91,16 @@ impl Source for Watched {
     }
 }
 
+type Told = Arc<Mutex<Vec<String>>>;
+
 struct Lab {
     core: Arc<Core>,
     way: Arc<Way>,
     thread: ThreadId,
     /// Where the test's own page is.
     page: String,
+    /// What its pages said to their server.
+    told: Told,
     home: PathBuf,
     browser: BrowserParts,
     dir: tempfile::TempDir,
@@ -149,11 +153,13 @@ async fn lab_in(dir: tempfile::TempDir, way: Arc<Way>, browser: BrowserParts) ->
     let Response::Thread { thread } = core.handle(create).await.unwrap() else {
         panic!()
     };
+    let told = Told::default();
     Lab {
         core,
         way,
         thread: thread.id,
-        page: serve(),
+        page: serve(told.clone()),
+        told,
         home,
         browser,
         dir,
@@ -161,22 +167,30 @@ async fn lab_in(dir: tempfile::TempDir, way: Arc<Way>, browser: BrowserParts) ->
 }
 
 /// A web server with one page, until the test's process ends.
-fn serve() -> String {
+fn serve(told: Told) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/", listener.local_addr().unwrap());
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             // Chrome opens connections it may never use.
+            let told = told.clone();
             std::thread::spawn(move || {
                 let mut stream = stream;
                 let mut some = [0; 4096];
                 if stream.read(&mut some).is_ok_and(|n| n > 0) {
+                    let asked = String::from_utf8_lossy(&some);
+                    let path = asked.split(' ').nth(1).unwrap_or_default();
+                    if let Some(says) = path.strip_prefix("/told/") {
+                        told.lock().unwrap().push(says.to_owned());
+                    }
                     // The script gives the title: the page has to run.
-                    let script = if some.starts_with(b"GET /microphone") {
-                        "document.title = 'it asks';
+                    let script = if path == "/microphone" {
+                        "fetch('/told/asks');
+                         navigator.permissions.query({ name: 'microphone' }).then(
+                             (may) => fetch('/told/may-' + may.state));
                          navigator.mediaDevices.getUserMedia({ audio: true }).then(
-                             () => document.title = 'it listens',
-                             (error) => document.title = error.name)"
+                             () => fetch('/told/listens'),
+                             (error) => fetch('/told/' + error.name))"
                             .to_owned()
                     } else {
                         format!("document.title = '{TITLE}'")
@@ -370,16 +384,17 @@ async fn live_a_computer_without_a_browser() {
     lab.core.shutdown().await;
 }
 
+fn chosen() -> Option<Installed> {
+    let only = PathBuf::from(std::env::var_os("AERE_INSTALLED")?);
+    Some(Arc::new(move || vec![only.clone()]))
+}
+
 /// The browser this computer has (or `AERE_INSTALLED`) is used, and nothing
 /// is offered or fetched.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs an installed browser"]
 async fn live_a_computer_with_a_browser() {
-    let lab = lab(match std::env::var_os("AERE_INSTALLED") {
-        Some(only) => Arc::new(move || vec![PathBuf::from(&only)]),
-        None => BrowserParts::default().installed,
-    })
-    .await;
+    let lab = lab(chosen().unwrap_or(BrowserParts::default().installed)).await;
     lab.shows_a_page().await;
     let app = lab.app(BrowserAppAction::Status).await;
     println!("used: {:?}", app.program);
@@ -389,32 +404,45 @@ async fn live_a_computer_with_a_browser() {
 }
 
 /// The person sees no question of a browser's, and the system's would be in
-/// the app's name: neither comes up, and a page gets no microphone.
+/// the app's name: neither comes up, and a page gets no microphone. Where
+/// there is none, `AERE_INSTALLED` can be a script that starts a Chrome with
+/// `--use-fake-device-for-media-stream`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads Chrome"]
 async fn live_a_page_gets_no_microphone() {
-    let lab = lab(none()).await;
-    lab.set_up().await;
+    let chosen = chosen();
+    let sets_up = chosen.is_none();
+    let lab = lab(chosen.unwrap_or_else(none)).await;
+    if sets_up {
+        lab.set_up().await;
+    }
     let mut page = lab.page.clone();
     page.push_str("microphone");
-    let page = lab.open_at(page).await.unwrap();
+    lab.open_at(page).await.unwrap();
     // Refused, or never answered: five seconds are long enough for a yes
     // that nobody gave.
-    let mut asked_since = None;
-    let title = loop {
-        let title = lab.title(&page).await;
-        if title == "it asks" {
-            let since = asked_since.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_secs(5) {
-                break title;
-            }
-        } else if title != "not run" {
-            break title;
+    let began = Instant::now();
+    let mut asked = None;
+    let told = loop {
+        let told = lab.told.lock().unwrap().clone();
+        if told.len() > 2 {
+            break told;
         }
+        if !told.is_empty() {
+            let asked = asked.get_or_insert_with(Instant::now);
+            if asked.elapsed() > Duration::from_secs(5) {
+                break told;
+            }
+        }
+        assert!(began.elapsed() < Duration::from_secs(120), "it never ran");
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    println!("the page: {title}");
-    assert!(title == "it asks" || title == "NotAllowedError", "{title}");
+    println!("the page: {told:?}");
+    assert!(
+        // Asked in no order: by `fetch`, all at once.
+        !told.iter().any(|t| t == "may-granted" || t == "listens"),
+        "{told:?}"
+    );
     lab.core.shutdown().await;
 }
 

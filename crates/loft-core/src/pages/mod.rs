@@ -493,7 +493,10 @@ pub async fn try_browser(program: &Path, profile: &Path, stop: &Stop) -> Result<
         }
     };
     #[cfg(windows)]
-    let_the_sandbox_in(program).await;
+    tokio::select! {
+        () = let_the_sandbox_in(program) => {}
+        () = stop.told() => return Err(unfit("stopped".into())),
+    }
     chrome::prepare(profile).map_err(|e| unfit(e.to_string()))?;
     let args = chrome::args(profile, false, &[]);
     #[cfg(target_os = "linux")]

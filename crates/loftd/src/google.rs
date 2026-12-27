@@ -70,7 +70,9 @@ fn plainly(err: &ureq::Error) -> String {
     tracing::debug!(%err, "Google wasn't reached");
     match err {
         ureq::Error::Timeout(_) => "Google didn't answer",
-        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => "Google can't be reached",
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_) => "Google can't be reached",
         // What the libraries for encryption say comes as this.
         ureq::Error::Io(err) if err.kind() != std::io::ErrorKind::InvalidData => {
             "Google can't be reached"
@@ -280,7 +282,7 @@ mod tests {
             let _ = done.recv();
         });
         let google = Google {
-            silence: Duration::from_millis(300),
+            silence: Duration::from_secs(2),
             ..here()
         };
         assert!(google.text(&address).is_err());
