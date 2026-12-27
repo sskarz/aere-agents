@@ -342,6 +342,10 @@ pub enum HarnessEvent {
     /// The usage limit of the user's plan is what ends this turn: sent just
     /// before the `TurnCompleted` that fails it.
     LimitReached(LimitHit),
+    /// The message didn't go out because the agent isn't in the mode that was
+    /// picked, or can't be, and the person has to pick another: sent just
+    /// before the `TurnCompleted` that fails it.
+    NeedsMode,
     TurnCompleted {
         status: TurnStatus,
         usage: Option<Usage>,

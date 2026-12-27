@@ -213,6 +213,9 @@ pub struct Thread {
     /// before ran low: said with the next message (`ItemBody::Handoff`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ran_low: bool,
+    /// The agent it had before, as long as the one it has now hasn't worked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<Box<LeftAgent>>,
     /// Started by this automation (one of its runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_id: Option<AutomationId>,
@@ -322,6 +325,7 @@ impl Thread {
             limit,
             low,
             ran_low,
+            left,
             automation_id,
             pull_request,
             landed,
@@ -355,6 +359,7 @@ impl Thread {
             limit: *limit,
             low: low.clone(),
             ran_low: *ran_low,
+            left: left.clone(),
             automation_id: automation_id.clone(),
             pull_request: pull_request.clone(),
             landed: *landed,
@@ -503,6 +508,45 @@ pub struct LimitStop {
     /// Carry on by itself when it resets (`Request::ResumeAtReset`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume: bool,
+}
+
+/// The agent that worked last in a thread, and the thread as it was with it
+/// (`Thread::left`): whoever goes back to it finds everything so.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeftAgent {
+    pub agent: HarnessId,
+    /// As in `Thread`, and so the next three.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_open: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_unsure: bool,
+    /// The person has picked a mode since: that one counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_is_old: bool,
+    /// The limit that stopped it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LimitStop>,
+    #[serde(default)]
+    pub stage: LeftStage,
+}
+
+/// How far the agent after it has come.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftStage {
+    /// It is picked, and waits for a message.
+    #[default]
+    Picked,
+    /// It is to go on with the turn that was cut off.
+    Starts,
+    /// It has taken that up.
+    Began,
+    /// It can't before the person picks another mode, and does then.
+    NeedsMode,
 }
 
 /// What an agent that takes over was told, in short (`ItemBody::Handoff`).

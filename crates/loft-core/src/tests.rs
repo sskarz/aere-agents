@@ -90,8 +90,10 @@ pub(crate) async fn wait_for(
     id: &ThreadId,
     pred: impl Fn(&Thread, &[loft_protocol::Turn]) -> bool,
 ) {
-    // A minute: only something that never comes takes that long.
-    for _ in 0..6000 {
+    // Only something that never comes takes that long. By the clock: a look at
+    // a thread that grows and grows is slow by itself.
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while std::time::Instant::now() < end {
         let (thread, turns, _, _) = thread_snapshot(core, id);
         if pred(&thread, &turns) {
             return;
@@ -2757,6 +2759,7 @@ async fn a_background_subagent_ends_with_its_session() {
         .handle(Request::SetEffort {
             thread_id: thread.id.clone(),
             effort: Some("high".into()),
+            agent: None,
         })
         .await
         .unwrap();
@@ -6668,6 +6671,7 @@ impl Played {
             .handle(Request::SetEffort {
                 thread_id: self.thread.id.clone(),
                 effort: Some(effort.into()),
+                agent: None,
             })
             .await
             .unwrap();

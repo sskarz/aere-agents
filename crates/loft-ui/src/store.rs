@@ -893,13 +893,17 @@ impl Picked {
                 effort: None,
             });
         }
+        // The one it has once these are done.
+        let agent = Some(if another { harness } else { &new.harness }.clone());
         out.extend(self.model.clone().map(|model| Request::SetModel {
             thread_id: id(),
             model,
+            agent: agent.clone(),
         }));
         out.extend(self.effort.clone().map(|effort| Request::SetEffort {
             thread_id: id(),
             effort,
+            agent: agent.clone(),
         }));
         let there = (new.permission_mode, new.mode_id.clone());
         let same = old.harness == *if another { harness } else { &new.harness };
@@ -934,7 +938,7 @@ impl Picked {
                 thread_id: id(),
                 mode,
                 id: name,
-                agent: Some(if another { harness } else { &new.harness }.clone()),
+                agent,
             });
         }
         out
@@ -3822,12 +3826,14 @@ impl AppStore {
         &mut self,
         thread_id: ThreadId,
         model: Option<String>,
+        agent: HarnessId,
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.model = Some(model.clone()));
         let set = Request::SetModel {
             thread_id: thread_id.clone(),
             model,
+            agent: Some(agent),
         };
         self.choose(thread_id, set, cx);
     }
@@ -3836,12 +3842,14 @@ impl AppStore {
         &mut self,
         thread_id: ThreadId,
         effort: Option<String>,
+        agent: HarnessId,
         cx: &mut Context<Self>,
     ) {
         self.pick(&thread_id, |p| p.effort = Some(effort.clone()));
         let set = Request::SetEffort {
             thread_id: thread_id.clone(),
             effort,
+            agent: Some(agent),
         };
         self.choose(thread_id, set, cx);
     }

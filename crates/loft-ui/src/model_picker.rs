@@ -250,12 +250,13 @@ impl ModelPicker {
                 .filter(|e| model.efforts.contains(e))
         });
         let effort_changed = effort != snap.current_effort;
+        let agent = snap.harness.clone();
         self.store.update(cx, |s, cx| {
             if !current {
-                s.set_model(thread_id.clone(), target, cx);
+                s.set_model(thread_id.clone(), target, agent.clone(), cx);
             }
             if effort_changed {
-                s.set_effort(thread_id, effort, cx);
+                s.set_effort(thread_id, effort, agent, cx);
             }
         });
     }

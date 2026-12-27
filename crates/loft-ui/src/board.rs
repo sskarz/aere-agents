@@ -488,6 +488,7 @@ pub(crate) mod tests {
             limit: None,
             low: None,
             ran_low: false,
+            left: None,
             automation_id: None,
             pull_request: None,
             landed: false,

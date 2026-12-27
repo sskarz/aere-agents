@@ -344,6 +344,7 @@ impl Core {
             limit: None,
             low: None,
             ran_low: false,
+            left: None,
             automation_id: Some(a.id.clone()),
             pull_request: None,
             landed: false,

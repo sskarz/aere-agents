@@ -1779,7 +1779,16 @@ impl Translator {
                 Pending::Initialize | Pending::ThreadStart | Pending::TurnStart => {
                     self.told = None;
                     self.not_opened = kind != Pending::TurnStart;
-                    self.not_begun(TurnStatus::Failed, Some(format!("Codex: {msg}")))
+                    // The conversation is open: most likely the profile the
+                    // turn has is gone.
+                    let for_mode = kind == Pending::TurnStart
+                        && mode.is_some_and(|(_, profile)| profile.is_some());
+                    let mut out = Vec::new();
+                    if for_mode {
+                        out.push(Out::Event(HarnessEvent::NeedsMode));
+                    }
+                    out.extend(self.not_begun(TurnStatus::Failed, Some(format!("Codex: {msg}"))));
+                    out
                 }
                 // The turn ended before the message got in: it starts the
                 // next one.
@@ -4983,8 +4992,10 @@ echo two"###,
             let turn = sent_to(&out, "turn/start")[0].clone();
             assert_eq!(turn["params"]["permissions"], "gone");
             let out = t.on_value(&no(&turn["id"]));
-            assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed, error: Some(e), .. }] if e.contains("no such profile")));
+            assert!(
+                matches!(events(&out)[..], [HarnessEvent::NeedsMode, HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed, error: Some(e), .. }] if e.contains("no such profile"))
+            );
         }
         // Another picked while Codex says no: the same conversation in that.
         for (id, method) in [(None, "sandbox"), (Some("new"), "permissions")] {

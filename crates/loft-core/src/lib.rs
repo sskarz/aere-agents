@@ -2431,13 +2431,29 @@ impl Core {
                 command,
                 tab,
             } => self.browser_request(thread_id, command, tab).await,
-            Request::SetModel { thread_id, model } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetModel { model, reply })
-                    .await
+            Request::SetModel {
+                thread_id,
+                model,
+                agent,
+            } => {
+                self.thread_call(&thread_id, |reply| ThreadCmd::SetModel {
+                    model,
+                    agent,
+                    reply,
+                })
+                .await
             }
-            Request::SetEffort { thread_id, effort } => {
-                self.thread_call(&thread_id, |reply| ThreadCmd::SetEffort { effort, reply })
-                    .await
+            Request::SetEffort {
+                thread_id,
+                effort,
+                agent,
+            } => {
+                self.thread_call(&thread_id, |reply| ThreadCmd::SetEffort {
+                    effort,
+                    agent,
+                    reply,
+                })
+                .await
             }
             Request::SetThreadHarness {
                 thread_id,
@@ -3059,6 +3075,7 @@ impl Core {
             limit: None,
             low: None,
             ran_low: false,
+            left: None,
             automation_id: None,
             pull_request: None,
             landed: false,

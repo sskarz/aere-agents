@@ -60,8 +60,8 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `interrupt` | |
 | `respond_request` | A phone: allows once, never for good. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
-| `set_model` | |
-| `set_effort` | |
+| `set_model` | It says whose model was picked, and is refused if the thread has another agent by then |
+| `set_effort` | The same |
 | `set_permission_mode` | It says whose mode was picked, and is refused if the thread has another agent by then. A phone: only modes of Claude Code and Codex known to ask, or as the agent is by itself where new chats begin so. A new chat of a phone asks first where the default is full access |
 | `set_thread_workspace` | For a new chat |
 | `rename_thread` | |

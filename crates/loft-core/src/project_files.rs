@@ -392,6 +392,7 @@ mod tests {
             let effort = Request::SetEffort {
                 thread_id: thread.id.clone(),
                 effort: Some(effort.into()),
+                agent: None,
             };
             self.core.handle(effort).await.unwrap();
         }

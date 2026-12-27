@@ -576,6 +576,7 @@ impl Translator {
                 return vec![];
             }
             let mut out = self.drop_queued();
+            out.push(Out::Event(HarnessEvent::NeedsMode));
             out.extend(self.end_turn(TurnStatus::Failed, Some(why)));
             return out;
         }
@@ -6076,13 +6077,17 @@ mod tests {
         sends(out).iter().filter(is).count()
     }
 
+    /// Why a turn failed for its mode.
     fn failed(out: &[Out]) -> Option<String> {
-        events(out).into_iter().find_map(|e| match e {
-            HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed,
-                error,
-                ..
-            } => error.clone(),
+        events(out).windows(2).find_map(|two| match two {
+            [
+                HarnessEvent::NeedsMode,
+                HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    error,
+                    ..
+                },
+            ] => error.clone(),
             _ => None,
         })
     }

@@ -272,10 +272,9 @@ impl Translator {
             return vec![Out::Event(HarnessEvent::TurnStarted)];
         }
         if let Some(why) = self.mode_blocked.clone() {
-            return vec![
-                Out::Event(HarnessEvent::TurnStarted),
-                Out::Event(not_run(why)),
-            ];
+            let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
+            out.extend(not_run(why));
+            return out;
         }
         self.turn_active = true;
         self.interrupt_requested = false;
@@ -605,7 +604,7 @@ impl Translator {
             match &self.mode_blocked {
                 Some(why) if starts == Some(n) => {
                     self.turn_active = false;
-                    out.push(Out::Event(not_run(why.clone())));
+                    out.extend(not_run(why.clone()));
                 }
                 Some(_) => out.push(not_sent(&text)),
                 None if starts == Some(n) => {
@@ -1983,12 +1982,16 @@ fn not_sent(text: &str) -> Out {
     warning(format!("Not sent: {text}"))
 }
 
-fn not_run(why: String) -> HarnessEvent {
-    HarnessEvent::TurnCompleted {
-        status: TurnStatus::Failed,
-        usage: None,
-        error: Some(why),
-    }
+/// The turn fails because Claude isn't in the picked mode.
+fn not_run(why: String) -> [Out; 2] {
+    [
+        Out::Event(HarnessEvent::NeedsMode),
+        Out::Event(HarnessEvent::TurnCompleted {
+            status: TurnStatus::Failed,
+            usage: None,
+            error: Some(why),
+        }),
+    ]
 }
 
 /// Claude Code has two names for the mode that asks.
@@ -2280,13 +2283,17 @@ mod tests {
             .collect()
     }
 
+    /// Why a turn failed for its mode.
     fn failed(out: &[Out]) -> Option<&str> {
-        out.iter().find_map(|o| match o {
-            Out::Event(HarnessEvent::TurnCompleted {
-                status: TurnStatus::Failed,
-                error: Some(why),
-                ..
-            }) => Some(why.as_str()),
+        out.windows(2).find_map(|two| match two {
+            [
+                Out::Event(HarnessEvent::NeedsMode),
+                Out::Event(HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    error: Some(why),
+                    ..
+                }),
+            ] => Some(why.as_str()),
             _ => None,
         })
     }

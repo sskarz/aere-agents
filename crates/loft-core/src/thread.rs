@@ -4,6 +4,7 @@
 //! streaming deltas into periodic item snapshots.
 
 mod low_usage;
+pub(crate) use low_usage::starts;
 #[cfg(test)]
 mod low_usage_tests;
 
@@ -15,9 +16,9 @@ use loft_harness::{
 };
 use loft_protocol::{
     AttachmentRef, DecisionKind, Delta, DeltaChannel, ErrorBody, ErrorCode, Event, ForkKind,
-    HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LimitStop,
-    PermissionMode, QueuedMessage, RequestId, RequestKind, RequestStatus, Response, RuntimeRequest,
-    Thread, ThreadStatus, Turn, TurnId, TurnStatus,
+    HandoffDelivery, HandoffStrategy, HarnessId, Item, ItemBody, ItemId, ItemStatus, LeftStage,
+    LimitStop, PermissionMode, QueuedMessage, RequestId, RequestKind, RequestStatus, Response,
+    RuntimeRequest, Thread, ThreadStatus, Turn, TurnId, TurnStatus,
 };
 use loft_store::now_ms;
 use std::collections::{HashMap, HashSet};
@@ -104,6 +105,8 @@ pub(crate) enum ThreadCmd {
     },
     /// Internal: go on with the turn a limit ended, on another agent.
     CarryOn,
+    /// The engine was ended while one was starting to.
+    StartCutOff,
     /// The agent's `show_ui` call, as its bridge saw it: answer with the
     /// item that holds it (`{ item_id }`). `make`: if the harness reported
     /// no call of its own (it ran inside some other tool), add an item for
@@ -139,10 +142,14 @@ pub(crate) enum ThreadCmd {
     },
     SetModel {
         model: Option<String>,
+        /// The agent it was picked for.
+        agent: Option<HarnessId>,
         reply: Reply,
     },
     SetEffort {
         effort: Option<String>,
+        /// The agent it was picked for.
+        agent: Option<HarnessId>,
         reply: Reply,
     },
     SetHarness {
@@ -244,7 +251,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         resumed: false,
         look: low_usage::Look::default(),
         carries_on: false,
-        left: None,
+        needs_mode: false,
         send_next: false,
         suggest_after: None,
         self_tx: tx.downgrade(),
@@ -261,6 +268,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         session_harness: None,
         session_pid: None,
         restart_session: false,
+        restart_when_free: false,
         turn: None,
         turn_started: false,
         turn_deferred_handoff: false,
@@ -304,9 +312,8 @@ struct ThreadActor {
     look: low_usage::Look,
     /// Another agent took over a turn that a limit ended (`CarryOn`).
     carries_on: bool,
-    /// The agent of the last turn and its mode, for when the person goes back
-    /// to it before anyone else has worked.
-    left: Option<low_usage::Left>,
+    /// The running turn can't go out in the mode that was picked.
+    needs_mode: bool,
     /// A turn completed with messages queued: send the first.
     send_next: bool,
     /// The turn an agent was asked to suggest a next message after; any
@@ -339,6 +346,9 @@ struct ThreadActor {
     /// A setting the running session can't take live changed: restart it
     /// (resuming the conversation) once it's idle.
     restart_session: bool,
+    /// The same, once nothing it left running in the background would end
+    /// with it. It gets no message before.
+    restart_when_free: bool,
     turn: Option<Turn>,
     /// Whether the harness acknowledged `TurnStarted` for the running turn.
     turn_started: bool,
@@ -505,6 +515,7 @@ impl ThreadActor {
                                 | ThreadCmd::AgentInfo { .. }
                                 | ThreadCmd::SendQueued { .. }
                                 | ThreadCmd::LimitReset
+                                | ThreadCmd::CarryOn
                                 | ThreadCmd::Checkpoint { before: true, .. }
                         ) {
                             self.find_files().await;
@@ -535,12 +546,15 @@ impl ThreadActor {
                     }
                 }
             }
+            if self.thread.waiting_on.is_empty() {
+                self.restart_session |= std::mem::take(&mut self.restart_when_free);
+            }
             if self.restart_session && self.turn.is_none() && self.pending_start.is_none() {
                 self.restart_session = false;
                 self.stop_session().await;
             }
             self.look_again();
-            if std::mem::take(&mut self.send_next) {
+            if !self.restart_when_free && std::mem::take(&mut self.send_next) {
                 self.find_files().await;
                 self.send_next_queued();
                 self.files_found = None;
@@ -667,6 +681,7 @@ impl ThreadActor {
             }
             ThreadCmd::UsageFound { look, low, found } => self.on_usage_found(look, low, found),
             ThreadCmd::CarryOn => self.on_carry_on(),
+            ThreadCmd::StartCutOff => self.on_start_cut_off(),
             ThreadCmd::Interrupt { reply } if self.pending_start.is_some() => {
                 // The prompt never reached the agent; just end the turn.
                 self.pending_start = None;
@@ -875,6 +890,7 @@ impl ThreadActor {
                 if full && res.is_ok() {
                     // More than an earlier answer about the project's files.
                     self.files_answered = None;
+                    self.restart_when_free = false;
                 }
                 if res.is_err() {
                     self.set_picked(previous);
@@ -884,12 +900,21 @@ impl ThreadActor {
                         self.restart_session = true;
                     } else if matches && let Some(s) = &self.session {
                         let _ = s.commands.send(SessionCommand::SetPermissionMode(picked));
-                        self.restart_session |= unasked;
+                        self.restart_when_free |= unasked;
                     }
+                    self.goes_on_in_mode();
                 }
                 let _ = reply.send(res);
             }
-            ThreadCmd::SetModel { model, reply } => {
+            ThreadCmd::SetModel {
+                model,
+                agent,
+                reply,
+            } => {
+                if agent.is_some_and(|agent| agent != self.thread.harness) {
+                    let _ = reply.send(Err(another_agent()));
+                    return;
+                }
                 // What the session said it ran no longer holds.
                 self.session_model = None;
                 if self.thread.model != model {
@@ -906,7 +931,15 @@ impl ThreadActor {
                 let res = self.save_thread().map(|_| Response::Ok);
                 let _ = reply.send(res);
             }
-            ThreadCmd::SetEffort { effort, reply } => {
+            ThreadCmd::SetEffort {
+                effort,
+                agent,
+                reply,
+            } => {
+                if agent.is_some_and(|agent| agent != self.thread.harness) {
+                    let _ = reply.send(Err(another_agent()));
+                    return;
+                }
                 let live = self
                     .core
                     .harness(&self.thread.harness)
@@ -1161,6 +1194,9 @@ impl ThreadActor {
             // Stamp legacy turns that predate `Turn::harness` so handoff
             // attribution and deltas stay exact.
             let mut max_terminal = 0u32;
+            // Its turn is there, but it couldn't be sent anything.
+            let heard_nothing =
+                (self.thread.left.as_ref()).is_some_and(|l| l.stage == LeftStage::NeedsMode);
             for mut t in turns {
                 if t.harness.is_none() {
                     t.harness = Some(old_harness.clone());
@@ -1180,7 +1216,7 @@ impl ThreadActor {
             if self.thread.native_session_id.is_some() {
                 entry.native_session_id = self.thread.native_session_id.clone();
             }
-            if entry.last_seen_ordinal == 0 && max_terminal > 0 {
+            if entry.last_seen_ordinal == 0 && max_terminal > 0 && !heard_nothing {
                 entry.last_seen_ordinal = max_terminal;
             }
             entry.model = self.thread.model.clone();
@@ -1427,6 +1463,12 @@ impl ThreadActor {
                 "a turn is already running in this thread",
             ));
         }
+        if self.restart_when_free && !self.thread.waiting_on.is_empty() {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "Wait for background work to finish: the agent has to be started again for its mode.",
+            ));
+        }
         self.turn_started = false;
         self.turn_deferred_handoff =
             is_slash_command(&text) && text.split_whitespace().next() != Some("/clear");
@@ -1511,7 +1553,7 @@ impl ThreadActor {
                     ran_low: self.thread.ran_low,
                     carries_on: self.carries_on && text == CARRY_ON,
                     after_limit: self.carries_on
-                        && (self.left.as_ref()).is_some_and(low_usage::Left::at_limit),
+                        && (self.thread.left.as_ref()).is_some_and(|left| left.limit.is_some()),
                 },
                 updated_at_ms: now,
                 parent_id: None,
@@ -1579,7 +1621,9 @@ impl ThreadActor {
         self.limit_hit = None;
         self.look_is_moot();
         let carries_on = std::mem::take(&mut self.carries_on) && text == CARRY_ON;
-        self.look.goes_on_for = self.left.take().filter(|_| carries_on);
+        // Back to it if the new agent can't begin; else there is no way back.
+        self.thread.left = self.thread.left.take().filter(|_| carries_on);
+        self.needs_mode = false;
         self.thread.ran_low = false;
         if self.thread.limit.take().is_some() {
             self.thread.low = None;
@@ -2699,6 +2743,7 @@ impl ThreadActor {
     }
 
     async fn stop_session(&mut self) {
+        self.restart_when_free = false;
         self.flush_dirty();
         let harness = self.session_harness.take();
         self.session_key = None;
@@ -2898,7 +2943,7 @@ impl ThreadActor {
             HarnessEvent::TurnStarted if self.turn.is_none() && self.pending_start.is_none() => {
                 self.look_is_moot();
                 self.carries_on = false;
-                self.left = None;
+                self.thread.left = None;
                 let now = now_ms();
                 let ordinal = self
                     .core
@@ -2934,6 +2979,7 @@ impl ThreadActor {
             }
             HarnessEvent::TurnStarted => {
                 self.turn_started = true;
+                self.new_agent_begins(true);
             }
             HarnessEvent::HandoffDelivered { injected } => {
                 if let Some((handoff_id, _)) = &self.active_handoff
@@ -3159,6 +3205,10 @@ impl ThreadActor {
                 error,
             } => self.finish_turn(status, usage, error)?,
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
+            HarnessEvent::NeedsMode => {
+                self.needs_mode = true;
+                self.turn_started = false;
+            }
             HarnessEvent::Holds(holds) => self.holds = holds,
             HarnessEvent::CannotResume => self.cannot_resume = true,
             HarnessEvent::ModesAvailable(modes) => {
@@ -3166,7 +3216,10 @@ impl ThreadActor {
                     self.on_modes(modes)?;
                 }
             }
-            HarnessEvent::Unsent => self.turn_started = false,
+            HarnessEvent::Unsent => {
+                self.turn_started = false;
+                self.new_agent_begins(false);
+            }
             HarnessEvent::InMode { asked, now } => {
                 // Unless the person picked another since.
                 if self.session_matches_harness() && self.picked().same_as(&asked) {
@@ -3176,7 +3229,7 @@ impl ThreadActor {
                     // It may allow less than the picked one.
                     self.core.sites_narrowed(&self.thread.id);
                     // Nobody was asked about what the session started with.
-                    self.restart_session |= self.files_by_mode && !full;
+                    self.restart_when_free |= self.files_by_mode && !full;
                 }
             }
             HarnessEvent::OwnMode(id) if !self.session_matches_harness() => drop(id),
@@ -3263,6 +3316,7 @@ impl ThreadActor {
     }
 
     fn on_session_lost(&mut self, code: Option<i32>, stderr_tail: String) {
+        self.restart_when_free = false;
         self.session = None;
         let harness = self.session_harness.take();
         self.session_key = None;
@@ -3890,15 +3944,16 @@ pub(crate) fn idle_time(
     minutes(crate::harness_config(config, harness).idle_timeout_minutes)
 }
 
-/// A time given in minutes; `None` for 0.
-/// A mode was picked for one the thread no longer has.
+/// A mode, a model or how hard to think was picked for one the thread no
+/// longer has.
 pub(crate) fn another_agent() -> ErrorBody {
     ErrorBody::new(
         ErrorCode::Conflict,
-        "The chat has another agent now. Pick the mode again.",
+        "The chat has another agent now. Pick again.",
     )
 }
 
+/// A time given in minutes; `None` for 0.
 fn minutes(n: u64) -> Option<std::time::Duration> {
     // A year at most, so that nothing overflows.
     (n > 0).then(|| std::time::Duration::from_secs(n.min(525_600) * 60))

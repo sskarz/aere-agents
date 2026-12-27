@@ -8,7 +8,7 @@ use super::*;
 use crate::tests::{new_thread, thread_snapshot, wait_for};
 use crate::{CoreOptions, lock};
 use loft_harness::{Capabilities, Harness, LimitHit, Offered};
-use loft_protocol::{LowUsage, ModeInfo, OtherAgent, Request, ThreadId, Told};
+use loft_protocol::{LeftStage, LowUsage, ModeInfo, OtherAgent, Request, ThreadId, Told};
 use loft_store::Store;
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -33,6 +33,10 @@ struct StandIn {
     /// Answers only while there is a permit.
     door: Arc<Semaphore>,
     fails: Arc<Mutex<Option<Fails>>>,
+    /// The project has something in store for it, without which it can't start.
+    brought: Arc<Mutex<bool>>,
+    /// The one all chats share.
+    shared: std::thread::ThreadId,
 }
 
 /// What goes wrong with an agent, whatever it is told.
@@ -42,6 +46,12 @@ enum Fails {
     /// It takes the message, and that's all.
     AtOnce,
     AfterAWord,
+    /// Its modes don't fit, but for the one that only reads.
+    ForItsMode,
+    /// It opens the conversation until it is stopped.
+    Opening,
+    /// It has the message, and thinks until it is stopped.
+    Thinking,
 }
 
 /// When every plan here resets.
@@ -107,8 +117,30 @@ impl Harness for StandIn {
         Ok(self.report())
     }
 
+    fn project_files(
+        &self,
+        _cwd: &Path,
+        _env: &HashMap<String, String>,
+    ) -> Vec<loft_harness::Brought> {
+        if std::thread::current().id() == self.shared {
+            lock(&self.log).push(format!("{}: looked in everybody's way", self.id));
+        }
+        let hook = loft_harness::Brought {
+            file: "a.json".into(),
+            name: "hook".into(),
+            what: "serve".into(),
+            whole: Some("serve".into()),
+        };
+        lock(&self.brought).then_some(hook).into_iter().collect()
+    }
+
+    fn leaves_out(&self, _brought: &[loft_harness::Brought]) -> bool {
+        false
+    }
+
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
-        let fails = *lock(&self.fails);
+        let reads_only = cfg.permission_mode == Some(PermissionMode::ReadOnly);
+        let fails = lock(&self.fails).filter(|f| *f != Fails::ForItsMode || !reads_only);
         anyhow::ensure!(fails != Some(Fails::ToStart), "nobody is signed in");
         let (handle, mut ends) = SessionHandle::pair();
         let (id, log, go) = (self.id, self.log.clone(), self.go.clone());
@@ -138,7 +170,16 @@ impl Harness for StandIn {
                             None => (input.text.as_str(), ""),
                         };
                         lock(&log).push(format!("{id} ({mode}{told}{files}): {text}"));
+                        if fails == Some(Fails::Opening) {
+                            continue;
+                        }
                         ends.emit(HarnessEvent::TurnStarted);
+                        if fails == Some(Fails::Thinking) {
+                            continue;
+                        }
+                        if fails == Some(Fails::ForItsMode) {
+                            ends.emit(HarnessEvent::NeedsMode);
+                        }
                         if fails == Some(Fails::AfterAWord) {
                             ends.emit(HarnessEvent::ItemStarted {
                                 native_id: "a word".into(),
@@ -181,6 +222,16 @@ impl Harness for StandIn {
                             error: None,
                         });
                     }
+                    SessionCommand::Interrupt => {
+                        if fails == Some(Fails::Opening) {
+                            ends.emit(HarnessEvent::Unsent);
+                        }
+                        ends.emit(HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Interrupted,
+                            usage: None,
+                            error: None,
+                        });
+                    }
                     SessionCommand::Limits { reply } => {
                         lock(&log).push(format!("{id}: asked"));
                         let (used, door) = (used.clone(), door.clone());
@@ -213,6 +264,9 @@ struct Desk {
     used: HashMap<&'static str, Arc<Mutex<Option<f64>>>>,
     events: HashMap<&'static str, Arc<Mutex<Option<loft_harness::events::EventSender>>>>,
     fails: HashMap<&'static str, Arc<Mutex<Option<Fails>>>>,
+    brought: HashMap<&'static str, Arc<Mutex<bool>>>,
+    /// The engine as it is started, once more too.
+    start: Box<dyn Fn() -> Arc<Core>>,
     _dir: tempfile::TempDir,
 }
 
@@ -256,6 +310,7 @@ async fn desk_resting(
     let (log, go) = (Log::default(), Arc::new(Notify::new()));
     let door = Arc::new(Semaphore::new(1));
     let (mut used, mut events, mut fails) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let mut brought = HashMap::new();
     let mut harnesses: Vec<Arc<dyn Harness>> = vec![Arc::new(loft_harness::fake::FakeHarness)];
     for (id, percent) in agents {
         let stand_in = StandIn {
@@ -266,13 +321,17 @@ async fn desk_resting(
             events: Arc::default(),
             door: door.clone(),
             fails: Arc::default(),
+            brought: Arc::default(),
+            shared: std::thread::current().id(),
         };
+        brought.insert(*id, stand_in.brought.clone());
         used.insert(*id, stand_in.used.clone());
         events.insert(*id, stand_in.events.clone());
         fails.insert(*id, stand_in.fails.clone());
         harnesses.push(Arc::new(stand_in));
     }
-    let home = dir.path().to_string_lossy();
+    let at = dir.path().to_owned();
+    let home = at.to_string_lossy();
     let env = [
         ("ANTHROPIC_API_KEY", "none"),
         ("OPENAI_API_KEY", "none"),
@@ -280,21 +339,25 @@ async fn desk_resting(
         ("HOME", &home),
         ("USERPROFILE", &home),
     ];
-    let core = Core::new(
-        Store::open_in_memory().unwrap(),
-        harnesses,
-        CoreOptions {
-            flush_interval: Duration::from_millis(20),
-            // The stand-ins don't say when they have ended.
-            stop_wait: Duration::from_millis(20),
-            idle_timeout: rest,
-            config,
-            env: Arc::new(env.map(|(k, v)| (k.into(), v.into())).into()),
-            attachments_dir: dir.path().join("attachments"),
-            secrets_dir: dir.path().join("secrets"),
-            ..Default::default()
-        },
-    );
+    let env: HashMap<String, String> = env.map(|(k, v)| (k.into(), v.into())).into();
+    let start = move || {
+        Core::new(
+            Store::open(&at.join("db.sqlite")).unwrap(),
+            harnesses.clone(),
+            CoreOptions {
+                flush_interval: Duration::from_millis(20),
+                // The stand-ins don't say when they have ended.
+                stop_wait: Duration::from_millis(20),
+                idle_timeout: rest,
+                config: config.clone(),
+                env: Arc::new(env.clone()),
+                attachments_dir: at.join("attachments"),
+                secrets_dir: at.join("secrets"),
+                ..Default::default()
+            },
+        )
+    };
+    let core = start();
     let folder = dir.path().join("folder");
     std::fs::create_dir(&folder).unwrap();
     let thread = new_thread(&core, &folder).await.id;
@@ -307,6 +370,8 @@ async fn desk_resting(
         used,
         events,
         fails,
+        brought,
+        start: Box::new(start),
         _dir: dir,
     };
     desk.ask(Request::SetThreadHarness {
@@ -407,7 +472,69 @@ impl Desk {
     }
 
     async fn until(&self, there: impl Fn(&Thread, &[Turn]) -> bool) {
-        wait_for(&self.core, &self.thread, there).await;
+        wait_for(&self.core, &self.thread, |thread, turns| {
+            assert!(turns.len() < 20, "the agents pass the chat around for ever");
+            there(thread, turns)
+        })
+        .await;
+    }
+
+    async fn stop(&self) {
+        let thread_id = self.thread.clone();
+        self.ask(Request::Interrupt { thread_id }).await.unwrap();
+    }
+
+    /// The person's answer to what the thread asks.
+    async fn answer(&self, decision: DecisionKind) {
+        self.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+            .await;
+        let asked = thread_snapshot(&self.core, &self.thread).3;
+        let open = asked.iter().find(|r| r.status == RequestStatus::Open);
+        self.ask(Request::RespondRequest {
+            thread_id: self.thread.clone(),
+            request_id: open.unwrap().id.clone(),
+            decision,
+            reply: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    fn brings(&self, agent: &str) {
+        self.brings_if(agent, true);
+    }
+
+    fn brings_if(&self, agent: &str, it_does: bool) {
+        *lock(&self.brought[agent]) = it_does;
+    }
+
+    /// The engine ends, whatever goes on, and is started again.
+    fn restart(&mut self) {
+        self.core = (self.start)();
+        self.core.recover().unwrap();
+        drop(self.core.spawn_limit_resumes());
+    }
+
+    /// The first agent has the chat back from `n` turns, as it was, and waits
+    /// for its reset. Nobody goes on by themselves.
+    async fn is_given_back(&self, n: usize) {
+        self.until(|t, turns| {
+            let ended = turns.iter().all(|t| t.status.is_terminal());
+            t.harness.as_str() == CLAUDE && t.low.is_some() && turns.len() == n && ended
+        })
+        .await;
+        self.until(|_, _| !self.core.is_busy()).await;
+        let now = self.thread();
+        assert!(now.limit.unwrap().resume);
+        assert_eq!((now.left, now.status), (None, ThreadStatus::Idle));
+        assert!(!now.low.unwrap().others.is_empty());
+        assert_eq!(self.core.resume_due(reset() + 60_000), None);
+        self.turns(n + 1).await;
+        let last = self.sent().pop().unwrap();
+        assert!(
+            last.starts_with("claude (") && last.ends_with(CARRY_ON),
+            "{last}"
+        );
     }
 
     /// `n` turns are over.
@@ -838,6 +965,8 @@ async fn agents_whose_limits_stop_them_do_not_pass_a_chat_around() {
             events: Arc::default(),
             door: Arc::new(Semaphore::new(1)),
             fails: Arc::default(),
+            brought: Arc::default(),
+            shared: std::thread::current().id(),
         }))
     };
     let core = Core::new(
@@ -1491,7 +1620,13 @@ async fn another_model_is_another_question() {
     d.until(|t, _| t.low.is_some()).await;
     let thread_id = d.thread.clone();
     let model = Some("another".into());
-    d.ask(Request::SetModel { thread_id, model }).await.unwrap();
+    d.ask(Request::SetModel {
+        thread_id,
+        model,
+        agent: None,
+    })
+    .await
+    .unwrap();
     assert_eq!(d.thread().low, None);
 }
 
@@ -1625,4 +1760,269 @@ fn what_the_new_agent_is_told_fits_a_few_lines() {
     let long = told(&[asked(&"é".repeat(100_000)), asked(&"word ".repeat(100_000))]);
     assert_eq!(long.asked.chars().count(), 241);
     assert_eq!(long.last.chars().count(), 241);
+}
+
+/// It isn't broken: it is to go on, and does once the person has picked a mode
+/// it has. Until then they can also go back.
+#[tokio::test]
+async fn an_agent_without_the_mode_waits_for_another() {
+    let agents = [(CLAUDE, Some(40.0)), (OPENCODE, None)];
+    let mut d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.fails(OPENCODE, Some(Fails::ForItsMode));
+    d.send("limit").await;
+    d.until(|t, _| t.low.is_some()).await;
+    let waits = |t: &Thread, turns: &[Turn], n: usize| {
+        let stage = t.left.as_ref().map(|left| left.stage);
+        turns.len() == n && stage == Some(LeftStage::NeedsMode)
+    };
+    d.hand_off(Some(OPENCODE)).await.unwrap();
+    d.until(|t, turns| waits(t, turns, 2)).await;
+    assert_eq!(d.thread().harness.as_str(), OPENCODE);
+    d.pick(CLAUDE).await;
+    assert!(d.thread().limit.unwrap().resume);
+
+    d.pick(OPENCODE).await;
+    d.picked(OPENCODE).await;
+    d.until(|t, turns| waits(t, turns, 3)).await;
+    // One it refuses too.
+    d.mode(PermissionMode::AskAll).await;
+    d.until(|t, turns| waits(t, turns, 4)).await;
+    // That is still so when the engine was ended.
+    d.restart();
+    d.fails(OPENCODE, None);
+    d.sent();
+    d.mode(PermissionMode::ReadOnly).await;
+    d.turns(5).await;
+    assert_eq!(
+        d.sent(),
+        [format!(r#"opencode ("read-only", told): {CARRY_ON}"#)]
+    );
+    let now = d.thread();
+    assert_eq!((now.harness.as_str(), now.left), (OPENCODE, None));
+}
+
+/// A message of the person's that can't go out in the picked mode isn't sent by
+/// itself when they pick another.
+#[tokio::test]
+async fn only_what_was_cut_off_goes_on_with_the_pick() {
+    let d = desk("ask", &[(OPENCODE, None)], |_| {}).await;
+    d.fails(OPENCODE, Some(Fails::ForItsMode));
+    d.send("one").await;
+    d.turns(1).await;
+    d.mode(PermissionMode::ReadOnly).await;
+    d.send("two").await;
+    d.turns(2).await;
+    assert_eq!(d.sent(), ["opencode (null): one", "opencode (null): two"]);
+}
+
+/// Stopped before it has begun, whichever way, it leaves the chat to the one it
+/// was to go on for.
+#[tokio::test]
+async fn an_agent_stopped_as_it_starts_gives_the_chat_back() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    for how in ["deny", "deny and stop", "stop", "stop, opening"] {
+        for when_low in ["most_left", "ask"] {
+            let d = desk(when_low, &agents, |c| c.threads.resume_at_reset = true).await;
+            match how {
+                "stop, opening" => d.fails(CODEX, Some(Fails::Opening)),
+                _ => d.brings(CODEX),
+            }
+            d.send("limit").await;
+            if when_low == "ask" {
+                d.until(|t, _| t.low.is_some()).await;
+                d.hand_off(Some(CODEX)).await.unwrap();
+            }
+            d.until(|_, turns| turns.len() == 2).await;
+            match how {
+                "deny" => d.answer(DecisionKind::Deny).await,
+                "deny and stop" => d.answer(DecisionKind::DenyAndStop).await,
+                "stop" => {
+                    d.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+                        .await;
+                    d.stop().await;
+                }
+                _ => {
+                    let told = format!(r#"codex ("ask-all", told): {CARRY_ON}"#);
+                    d.heard(&told).await;
+                    d.stop().await;
+                }
+            }
+            d.is_given_back(2).await;
+        }
+    }
+}
+
+/// Once it has begun, a stop is a stop.
+#[tokio::test]
+async fn an_agent_stopped_while_it_works_keeps_the_chat() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.fails(CODEX, Some(Fails::Thinking));
+    d.send("limit").await;
+    let began = |t: &Thread| t.left.as_ref().map(|l| l.stage) == Some(LeftStage::Began);
+    d.until(|t, _| began(t)).await;
+    d.stop().await;
+    d.turns(2).await;
+    d.looks(2).await;
+    let now = d.thread();
+    assert_eq!(
+        (now.harness.as_str(), now.limit, now.left),
+        (CODEX, None, None)
+    );
+}
+
+/// The way back is kept with the chat.
+#[tokio::test]
+async fn an_agent_that_starts_as_the_engine_ends_gives_the_chat_back() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    for how in [None, Some(Fails::Opening), Some(Fails::Thinking)] {
+        let mut d = desk("most_left", &agents, |c| c.threads.resume_at_reset = true).await;
+        d.fails(CODEX, how);
+        d.brings_if(CODEX, how.is_none());
+        d.send("limit").await;
+        match how {
+            None => {
+                d.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+                    .await
+            }
+            Some(Fails::Opening) => {
+                let told = format!(r#"codex ("ask-all", told): {CARRY_ON}"#);
+                d.heard(&told).await;
+            }
+            _ => {
+                d.until(|t, _| t.left.as_ref().is_some_and(|l| l.stage == LeftStage::Began))
+                    .await;
+            }
+        }
+        d.restart();
+        d.is_given_back(2).await;
+    }
+}
+
+/// Nor before its first message was even made.
+#[tokio::test]
+async fn an_agent_that_was_to_start_as_the_engine_ends_gives_the_chat_back() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let mut d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+    d.send("limit").await;
+    d.until(|t, _| t.low.is_some()).await;
+    d.pick(CODEX).await;
+    let mut thread = d.thread();
+    thread.left.as_mut().unwrap().stage = LeftStage::Starts;
+    d.core
+        .commit(vec![Event::ThreadUpdated { thread }])
+        .unwrap();
+    d.restart();
+    d.is_given_back(1).await;
+}
+
+/// It may go on by itself then, and the person has picked for another.
+#[tokio::test]
+async fn a_chat_is_given_back_with_the_lower_of_both_modes() {
+    use PermissionMode::{AskAll, Auto, FullAccess, ReadOnly};
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    for (had, picked, then) in [
+        (Some(Auto), FullAccess, Some(Auto)),
+        (Some(Auto), ReadOnly, Some(ReadOnly)),
+        (None, FullAccess, None),
+        (None, ReadOnly, Some(ReadOnly)),
+        (None, Auto, Some(AskAll)),
+    ] {
+        let d = desk("ask", &agents, |c| c.threads.resume_at_reset = true).await;
+        if let Some(had) = had {
+            d.mode(had).await;
+        }
+        d.fails(CODEX, Some(Fails::Opening));
+        d.send("limit").await;
+        d.until(|t, _| t.low.is_some()).await;
+        d.hand_off(Some(CODEX)).await.unwrap();
+        d.until(|_, _| lock(&d.log).iter().any(|l| l.starts_with("codex (")))
+            .await;
+        d.mode(picked).await;
+        d.stop().await;
+        d.until(|t, _| t.harness.as_str() == CLAUDE).await;
+        assert_eq!(d.thread().permission_mode, then, "{had:?}, {picked:?}");
+        d.is_given_back(2).await;
+    }
+}
+
+/// Looking through a project's folders can take a while.
+#[tokio::test]
+async fn a_takeover_is_in_nobodys_way() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let d = desk("most_left", &agents, |_| {}).await;
+    d.send("limit").await;
+    d.turns(2).await;
+    let log = d.log();
+    assert!(
+        !log.iter().any(|l| l.contains("in everybody's way")),
+        "{log:?}"
+    );
+}
+
+/// What it left running ends with its process. It gets no message meanwhile,
+/// and is ended when that is done.
+#[tokio::test]
+async fn an_agent_that_leaves_full_access_is_ended_once_nothing_runs() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    d.brings(CLAUDE);
+    d.mode(PermissionMode::FullAccess).await;
+    d.send("background").await;
+    d.until(|t, turns| !t.waiting_on.is_empty() && turns[0].status.is_terminal())
+        .await;
+    let mode = |level| loft_harness::modes::Picked {
+        level: Some(level),
+        ..Default::default()
+    };
+    let (asked, now) = (
+        mode(PermissionMode::FullAccess),
+        mode(PermissionMode::AskAll),
+    );
+    d.emit(CLAUDE, HarnessEvent::InMode { asked, now });
+    d.until(|t, _| t.permission_mode == Some(PermissionMode::AskAll))
+        .await;
+    let (thread_id, attachments) = (d.thread.clone(), vec![]);
+    let send = Request::SendMessage {
+        thread_id,
+        text: "two".into(),
+        attachments,
+    };
+    let refused = d.ask(send).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert_eq!(d.thread().waiting_on, ["a build"]);
+    assert!(!d.log().contains(&"claude: ended".to_owned()));
+    d.emit(CLAUDE, HarnessEvent::BackgroundTasks(vec![]));
+    d.heard("claude: ended").await;
+    d.send("two").await;
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(2).await;
+}
+
+/// The pick was on its way as the agent changed.
+#[tokio::test]
+async fn a_model_picked_for_another_agent_is_not_taken() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0)), (CODEX, Some(1.0))], |_| {}).await;
+    d.pick(CODEX).await;
+    let before = d.thread();
+    let model = |agent: &str| Request::SetModel {
+        thread_id: d.thread.clone(),
+        model: Some("one".into()),
+        agent: Some(HarnessId(agent.into())),
+    };
+    let effort = |agent: &str| Request::SetEffort {
+        thread_id: d.thread.clone(),
+        effort: Some("high".into()),
+        agent: Some(HarnessId(agent.into())),
+    };
+    for late in [model(CLAUDE), effort(CLAUDE)] {
+        assert_eq!(d.ask(late).await.unwrap_err().code, ErrorCode::Conflict);
+    }
+    assert_eq!(d.thread(), before);
+    d.ask(model(CODEX)).await.unwrap();
+    d.ask(effort(CODEX)).await.unwrap();
+    let now = d.thread();
+    assert_eq!(
+        (now.model.as_deref(), now.effort.as_deref()),
+        (Some("one"), Some("high"))
+    );
 }

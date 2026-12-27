@@ -336,12 +336,19 @@ pub enum Request {
     SetModel {
         thread_id: ThreadId,
         model: Option<String>,
+        /// Whose model was picked. Refused if the thread has another agent by
+        /// then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<HarnessId>,
     },
     /// Set the reasoning effort (`None` = the model's default). Codex applies
     /// it from the next turn; Claude restarts its process between turns.
     SetEffort {
         thread_id: ThreadId,
         effort: Option<String>,
+        /// As in `SetModel`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<HarnessId>,
     },
     /// Change a thread's harness. Allowed before the first message and
     /// between turns on a started thread (context is handed off when the

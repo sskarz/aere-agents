@@ -212,6 +212,7 @@ async fn live_opencode_turn_approval_interrupt_mcp_resume() {
         .request(Request::SetEffort {
             thread_id: thread.id.clone(),
             effort: Some("high".into()),
+            agent: None,
         })
         .await
         .unwrap();

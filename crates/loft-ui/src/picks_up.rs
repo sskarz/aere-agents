@@ -414,6 +414,7 @@ mod tests {
             text: String::new(),
             told: None,
             ran_low: false,
+            left: None,
             carries_on,
             after_limit,
         })

@@ -328,10 +328,12 @@ pub(crate) fn set(thread: &Thread, option: &str, value: &str) -> Option<Request>
         MODEL => Some(Request::SetModel {
             thread_id,
             model: picked,
+            agent: Some(thread.harness.clone()),
         }),
         THINKING => Some(Request::SetEffort {
             thread_id,
             effort: picked,
+            agent: Some(thread.harness.clone()),
         }),
         MODE => {
             let (mode, id) = match value.strip_prefix(OURS) {
