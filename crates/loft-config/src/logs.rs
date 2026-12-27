@@ -53,11 +53,17 @@ fn append_to(path: &Path) -> io::Result<(File, u64)> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let file = options.open(path)?;
-    // One from before could be read by others.
+    let meta = file.metadata()?;
+    // One from before could be read by others. Not ours to change, it still
+    // is a log.
     #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    let len = file.metadata()?.len();
-    Ok((file, len))
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.is_file() && meta.permissions().mode() & 0o077 != 0 {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok((file, meta.len()))
 }
 
 impl Write for LogFile {

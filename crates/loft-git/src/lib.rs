@@ -17,7 +17,7 @@ pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
-        // Looking at files runs no program that the repository names.
+        // Runs whenever git looks at the files.
         .args(["-c", "core.fsmonitor=false"])
         // Names as they are, not `"\303\244"`.
         .args(["-c", "core.quotePath=false"])
@@ -25,15 +25,30 @@ fn git(dir: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
+    #[cfg(test)]
+    only_the_repositorys_settings(&mut cmd);
     cmd
 }
 
+/// Whatever the person who runs the tests set for themselves.
+#[cfg(test)]
+fn only_the_repositorys_settings(cmd: &mut Command) {
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/nowhere/gitconfig");
+}
+
 /// [`git`] for what happens without the person asking git for anything
-/// (checkpoints, undoing one, showing changes): runs none of the
-/// repository's hooks.
+/// (checkpoints, undoing one, showing changes, fetching): runs none of the
+/// repository's hooks. Filters and merge drivers do run: without git-lfs or
+/// git-crypt the files would be wrong.
 fn git_no_hooks(dir: &Path) -> Command {
+    let nowhere = if cfg!(windows) {
+        r"\\.\NUL"
+    } else {
+        "/dev/null"
+    };
     let mut cmd = git(dir);
-    cmd.args(["-c", "core.hooksPath=/dev/null"]);
+    cmd.arg("-c").arg(format!("core.hooksPath={nowhere}"));
     cmd
 }
 
@@ -338,7 +353,14 @@ pub fn restore_worktree(dir: &Path, commit: &str) -> Result<Vec<String>> {
         .filter(|path| !through_link(dir, path))
         .collect();
     // The person's own file, perhaps, that git only saw because the agent
-    // changed the ignore rules (which are back now).
+    // changed the ignore rules. Those are back once the added ones are gone.
+    // (Not found: rules that ignored their own file, which no checkpoint has.)
+    let (rules, last): (Vec<_>, Vec<_>) = last
+        .into_iter()
+        .partition(|path| Path::new(path).file_name() == Some(".gitignore".as_ref()));
+    for path in rules {
+        remove_added(dir, path);
+    }
     let ignored = ignored(dir, &last)?;
     for path in &last {
         if !ignored.contains(*path) {
@@ -357,7 +379,9 @@ fn ignored(dir: &Path, paths: &[&String]) -> Result<std::collections::HashSet<St
     if paths.is_empty() {
         return Ok(Default::default());
     }
-    let names: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
+    // `./`: this command knows no literal paths, and a name can begin like a
+    // pattern.
+    let names: Vec<String> = paths.iter().map(|p| format!("./{p}")).collect();
     let mut cmd = git_no_hooks(dir);
     cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
     let out = output_with_input(&mut cmd, names.join("\0").as_bytes())?;
@@ -366,7 +390,11 @@ fn ignored(dir: &Path, paths: &[&String]) -> Result<std::collections::HashSet<St
         return Ok(Default::default());
     }
     let out = checked(&cmd, out)?;
-    Ok(out.split_terminator('\0').map(str::to_owned).collect())
+    Ok(out
+        .split_terminator('\0')
+        .filter_map(|path| path.strip_prefix("./"))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Whether one of the folders `path` names below `dir` is a link.
@@ -414,11 +442,13 @@ pub struct Diff {
 
 /// How we ask for diffs: as they are, whatever programs the repository
 /// names for showing them.
-const DIFF: [&str; 6] = [
+const DIFF: [&str; 8] = [
     "diff",
     "--no-color",
     "--no-ext-diff",
     "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
     "-M",
     "--relative",
 ];
@@ -689,17 +719,11 @@ fn parse_numstat(text: &str) -> Vec<FileStat> {
     files
 }
 
-/// An empty repository for a test, whatever the person's own git settings.
+/// An empty repository for a test.
 #[cfg(test)]
 fn test_repo(dir: &Path) {
     run(git(dir).args(["init", "-q", "-b", "main"])).unwrap();
-    for (key, value) in [
-        ("user.name", "t"),
-        ("user.email", "t@t"),
-        ("commit.gpgsign", "false"),
-        // Git for Windows changes line ends otherwise.
-        ("core.autocrlf", "false"),
-    ] {
+    for (key, value) in [("user.name", "t"), ("user.email", "t@t")] {
         run(git(dir).args(["config", key, value])).unwrap();
     }
 }
@@ -783,6 +807,10 @@ mod tests {
             ["a.txt", "b.txt"],
             "the unpushed commit and the uncommitted file"
         );
+        // Also with a tag of that name.
+        run(git(d).args(["tag", &name, "HEAD"])).unwrap();
+        assert_eq!(origin_base(d).unwrap().0, pushed);
+        run(git(d).args(["tag", "-d", &name])).unwrap();
         // An upstream wins over origin's default branch.
         run(git(d).args(["update-ref", "refs/remotes/origin/feature", &pushed])).unwrap();
         run(git(d).args(["remote", "add", "origin", "/nonexistent"])).unwrap();
@@ -958,6 +986,26 @@ mod tests {
         assert_eq!(changed, [".gitignore", "new.txt"]);
         assert!(d.join(".env").exists());
         assert!(!d.join("new.txt").exists());
+
+        // Or by rules of its own, over those there are.
+        std::fs::create_dir(d.join("sub")).unwrap();
+        std::fs::write(d.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(d.join("sub/.env"), "KEY=2\n").unwrap();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/2-before", "before").unwrap();
+        std::fs::write(d.join("sub/.gitignore"), "!.env\n").unwrap();
+        let mut added = vec!["sub/.gitignore"];
+        if cfg!(unix) {
+            // Patterns to git, but only names.
+            added.extend([":!x", ":/y"]);
+            for name in &added[1..] {
+                std::fs::create_dir_all(d.join(name).parent().unwrap()).unwrap();
+                std::fs::write(d.join(name), "").unwrap();
+            }
+            added.sort();
+        }
+        assert_eq!(restore_worktree(d, &before).unwrap(), added);
+        assert!(d.join("sub/.env").exists());
+        assert!(added.iter().all(|name| !d.join(name).exists()));
     }
 
     /// Checkpoints, undoing and showing changes run nothing that the
@@ -987,7 +1035,9 @@ mod tests {
         }
         std::fs::write(d.join(".gitattributes"), "*.txt diff=x\n").unwrap();
         // Ours is what keeps them from running: git alone does.
-        run(Command::new("git").current_dir(d).args(["add", "-A"])).unwrap();
+        let mut plain = Command::new("git");
+        only_the_repositorys_settings(&mut plain);
+        run(plain.current_dir(d).args(["add", "-A"])).unwrap();
         assert!(ran.exists());
         std::fs::remove_file(&ran).unwrap();
 
@@ -1040,7 +1090,7 @@ mod tests {
         let turn = turn_diff(d, &before, &after, true).unwrap();
         let listed: Vec<_> = turn.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(listed, ["other", "ä.sh"]);
-        assert!(turn.patch.contains("+2"));
+        assert!(turn.patch.contains("+++ b/ä.sh\n"), "{}", turn.patch);
     }
 
     /// The agent renamed a file only by its case. Where that is the same
@@ -1504,6 +1554,12 @@ pub fn unstage_file(dir: &Path, rel_path: &str) -> Result<()> {
 /// restores tracked files to `HEAD` and removes newly added / untracked
 /// files.
 pub fn discard_file(dir: &Path, rel_path: &str) -> Result<()> {
+    use std::path::Component;
+    let path = Path::new(rel_path);
+    let below = path.components().all(|c| matches!(c, Component::Normal(_)));
+    if !below || rel_path.is_empty() || in_git_dir(path) {
+        bail!("`{rel_path}` is not a file of the project");
+    }
     let in_head = head(dir).is_some()
         && run(git_paths(dir).args(["ls-tree", "--name-only", "HEAD", "--", rel_path]))
             .is_ok_and(|out| !out.trim().is_empty());
@@ -1526,9 +1582,6 @@ pub fn discard_file(dir: &Path, rel_path: &str) -> Result<()> {
             .is_ok_and(|dir| real.strip_prefix(dir).is_ok_and(|rel| !in_git_dir(rel)));
         if !inside {
             bail!("path resolves outside repository");
-        }
-        if real == dir.canonicalize()? && !meta.file_type().is_symlink() {
-            bail!("not a file of the repository");
         }
         let _ = run(git_paths(dir).args(["rm", "-f", "--ignore-unmatch", "--", rel_path]));
         match std::fs::symlink_metadata(&full) {
@@ -1744,10 +1797,16 @@ mod source_tests {
         assert_eq!(std::fs::read(top.join("old.txt")).unwrap(), b"v2\n");
 
         // Never the folder itself, above it, or git's own.
-        for not in [".", ".git", ".git/config", "sub/../.git", "x/../../y"] {
-            let _ = super::discard_file(top, not);
+        for not in ["", ".", "./", ".git", ".git/config", "sub/../.git", "../x"] {
+            super::discard_file(top, not).expect_err(not);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".git", top.join("link")).unwrap();
+            super::discard_file(top, "link/config").unwrap_err();
         }
         assert!(top.join(".git/config").exists() && top.join("new.txt").exists());
+        assert_eq!(std::fs::read(top.join("old.txt")).unwrap(), b"v2\n");
     }
 
     #[test]

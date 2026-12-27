@@ -38,10 +38,10 @@ fn worktree_start(
     env: &std::collections::HashMap<String, String>,
 ) -> anyhow::Result<(String, String)> {
     let from_remote = |remote: &str, branch: &str| -> anyhow::Result<String> {
-        let rev = format!("{remote}/{branch}");
+        let rev = wt::remote_ref(remote, branch);
         if let Err(err) = wt::fetch(repo, remote, branch, env) {
             if !wt::rev_exists(repo, &rev) {
-                return Err(err.context(format!("couldn't fetch {rev}")));
+                return Err(err.context(format!("couldn't fetch {remote}/{branch}")));
             }
             tracing::warn!("fetch {rev} failed, using the last fetched copy: {err:#}");
         }
@@ -60,7 +60,7 @@ fn worktree_start(
             Ok((branch.clone(), branch))
         }
         None => match wt::default_branch(repo) {
-            Some(branch) if wt::rev_exists(repo, &format!("origin/{branch}")) => {
+            Some(branch) if wt::rev_exists(repo, &wt::remote_ref("origin", &branch)) => {
                 Ok((from_remote("origin", &branch)?, branch))
             }
             Some(branch) => Ok((branch.clone(), branch)),
@@ -199,7 +199,7 @@ impl Core {
                 Some((_, base)) if base != "HEAD" => Some(WorktreeBase {
                     branch: base.clone(),
                     remote: wt::base_remote(&repo, base)
-                        .filter(|r| wt::rev_exists(&repo, &format!("{r}/{base}"))),
+                        .filter(|r| wt::rev_exists(&repo, &wt::remote_ref(r, base))),
                 }),
                 Some(_) => None,
                 None => requested,
@@ -806,7 +806,7 @@ mod tests {
         // With origin: fetched, from origin/main; merges back into main.
         assert_eq!(
             worktree_start(r, None, &env).unwrap(),
-            ("origin/main".into(), "main".into())
+            ("refs/remotes/origin/main".into(), "main".into())
         );
         let local = WorktreeBase {
             branch: "main".into(),

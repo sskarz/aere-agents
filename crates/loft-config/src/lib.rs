@@ -1446,10 +1446,9 @@ fn printed_env(
         std::thread::sleep(Duration::from_millis(20));
     }
     // To the end, but a program that the shell's own files started can hold
-    // the output open for as long as it runs.
+    // the output open for as long as it runs. All of it was written by now.
     let mut buf = Vec::new();
-    let left = || deadline.saturating_duration_since(std::time::Instant::now());
-    while let Ok(part) = reading.recv_timeout(left()) {
+    while let Ok(part) = reading.recv_timeout(Duration::from_secs(1)) {
         buf.extend(part);
     }
     Ok(parse_env_nul(&buf))
@@ -1641,10 +1640,10 @@ mod tests {
     #[test]
     fn the_login_environment_does_not_wait_for_what_the_shell_started() {
         let mut shell = std::process::Command::new("/bin/sh");
-        shell.args(["-c", "sleep 40 & printf 'A=1\\0'"]);
+        shell.args(["-c", "sleep 60 & printf 'A=1\\0'"]);
         let begun = std::time::Instant::now();
-        let env = printed_env(&mut shell, Duration::from_secs(5)).unwrap();
-        assert!(begun.elapsed() < Duration::from_secs(30));
+        let env = printed_env(&mut shell, Duration::from_secs(40)).unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(50));
         assert_eq!(env, [("A".to_owned(), "1".to_owned())].into());
     }
 

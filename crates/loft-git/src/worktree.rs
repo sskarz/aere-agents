@@ -2,7 +2,7 @@
 //! Per-thread worktrees (ADR-0008, PLAN §5.2): created on a new
 //! `agentloft/<slug>` branch, removed on archive, squash-merged back.
 
-use super::{git, run};
+use super::{git, git_no_hooks, run};
 use anyhow::{Result, bail};
 use std::path::Path;
 
@@ -41,12 +41,18 @@ fn branch_exists(dir: &Path, branch: &str) -> bool {
     ref_exists(dir, &format!("refs/heads/{branch}"))
 }
 
-/// What git is told for a branch (`main`, `origin/main`) or a commit's id:
-/// the branch's full name, which no tag shares.
+/// The full name of `remote`'s `branch`, as last fetched.
+pub fn remote_ref(remote: &str, branch: &str) -> String {
+    format!("refs/remotes/{remote}/{branch}")
+}
+
+/// What git is told for a branch (`main`, `origin/main`): its full name,
+/// which no tag or other branch shares. A full name, `HEAD` and a commit's
+/// id stay as they are.
 pub(crate) fn full(repo: &Path, rev: &str) -> Result<String> {
     plain(&[rev])?;
     let id = matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit());
-    if !id {
+    if !id && rev != "HEAD" && !rev.starts_with("refs/") {
         for place in ["heads", "remotes"] {
             let full = format!("refs/{place}/{rev}");
             if ref_exists(repo, &full) {
@@ -90,7 +96,7 @@ pub fn slugify(text: &str, max: usize) -> String {
 /// Remotes that have `branch`, as last fetched (`origin/<branch>` …).
 fn remotes_with(repo: &Path, branch: &str) -> Vec<String> {
     let mut remotes = remotes(repo);
-    remotes.retain(|r| ref_exists(repo, &format!("refs/remotes/{r}/{branch}")));
+    remotes.retain(|r| ref_exists(repo, &remote_ref(r, branch)));
     remotes
 }
 
@@ -201,11 +207,12 @@ pub fn fetch(
     if !remotes(repo).iter().any(|r| r == remote) {
         bail!("this repository has no remote named `{remote}`");
     }
-    let mut cmd = git(repo);
+    let mut cmd = git_no_hooks(repo);
     cmd.envs(env)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
-        .args(["fetch", "-q", "--no-tags", remote, branch]);
+        .args(["fetch", "-q", "--no-tags", remote])
+        .arg(format!("refs/heads/{branch}"));
     run(&mut cmd)?;
     Ok(())
 }
@@ -307,7 +314,7 @@ fn wildcard(pattern: &str, name: &str) -> bool {
 
 /// Tracked changes or untracked (non-ignored) files present.
 pub fn is_dirty(dir: &Path) -> Result<bool> {
-    let out = run(git(dir).args(["status", "--porcelain", "-z"]))?;
+    let out = run(git(dir).args(["status", "--porcelain", "-z", "--untracked-files=normal"]))?;
     Ok(!out.is_empty())
 }
 
@@ -478,7 +485,7 @@ pub fn base_remote(repo: &Path, base: &str) -> Option<String> {
     configured.or_else(|| remotes.into_iter().find(|r| r == "origin"))
 }
 
-/// The revs `base` can be met at: the remote's copy (fetched first with
+/// The full names `base` can be met at: the remote's copy (fetched first with
 /// `fetch_env`; offline, the last fetched copy), then the local branch.
 pub fn base_revs(
     repo: &Path,
@@ -492,13 +499,13 @@ pub fn base_revs(
         {
             tracing::debug!("fetch {remote}/{base}: {err:#}");
         }
-        let rev = format!("{remote}/{base}");
-        if rev_exists(repo, &rev) {
+        let rev = remote_ref(&remote, base);
+        if ref_exists(repo, &rev) {
             revs.push(rev);
         }
     }
-    if rev_exists(repo, base) {
-        revs.push(base.to_owned());
+    if branch_exists(repo, base) {
+        revs.push(format!("refs/heads/{base}"));
     }
     revs
 }
@@ -553,7 +560,7 @@ pub fn pushed_to(repo: &Path, branch: &str) -> Option<String> {
     let local = tip(repo, branch).ok()?;
     remotes_with(repo, branch)
         .into_iter()
-        .find(|r| tip(repo, &format!("{r}/{branch}")).is_ok_and(|t| t == local))
+        .find(|r| tip(repo, &remote_ref(r, branch)).is_ok_and(|t| t == local))
 }
 
 /// A `git push` in `dir` that signs in like [`commit_and_push`] does.
@@ -586,7 +593,8 @@ pub fn delete_remote_branch(
 ) -> Result<()> {
     plain(&[remote, branch])?;
     let mut cmd = push_command(repo, env, gh);
-    cmd.args(["-q", remote, "--delete", branch]);
+    cmd.args(["-q", remote, "--delete"])
+        .arg(format!("refs/heads/{branch}"));
     match run(&mut cmd) {
         Ok(_) => Ok(()),
         Err(err) if err.to_string().contains("remote ref does not exist") => {
@@ -769,7 +777,7 @@ pub fn squash_merge(
     if tree == base_tree.trim() {
         bail!("nothing to merge: `{branch}` changes no files on `{base}`");
     }
-    run(git(repo).args(["merge", "--squash", "-q", &to]))?;
+    run(git(repo).args(["merge", "--squash", "--ff", "-q", &to]))?;
     if let Err(err) = run(git(repo).args(["commit", "-q", "-m", message])) {
         // Leave the main checkout as it was.
         let _ = run(git(repo).args(["reset", "-q", "--merge"]));
@@ -913,8 +921,20 @@ mod tests {
         squash_merge(root, &wt, branch, "main", "Merge").unwrap();
         assert!(root.join("second").exists() && !root.join("first").exists());
 
+        // Nor `HEAD`, nor the remote's copy.
+        run(git(root).args(["update-ref", "refs/heads/HEAD", branch])).unwrap();
+        let main = run(git(root).args(["rev-parse", "refs/heads/main"])).unwrap();
+        assert_eq!(tip(root, "HEAD").unwrap(), main.trim());
+        run(git(root).args(["update-ref", "refs/remotes/origin/main", "main~1"])).unwrap();
+        run(git(root).args(["remote", "add", "origin", "/nowhere"])).unwrap();
+        run(git(root).args(["branch", "origin/main", "refs/heads/main"])).unwrap();
+        let revs = base_revs(root, "main", None);
+        assert_eq!(revs, ["refs/remotes/origin/main", "refs/heads/main"]);
+        assert!(!landed(root, branch, &revs[0]).unwrap());
+
         // Nor a branch for the commit whose id it has as a name.
-        run(git(root).args(["branch", head.trim(), "HEAD"])).unwrap();
+        run(git(root).args(["update-ref", "-d", "refs/heads/HEAD"])).unwrap();
+        run(git(root).args(["branch", head.trim(), "refs/heads/main"])).unwrap();
         assert_eq!(tip(root, head.trim()).unwrap(), head.trim());
     }
 
@@ -947,6 +967,10 @@ mod tests {
             let wt = parent.path().join(format!("wt{n}"));
             add(root, &wt, &branch, "main").unwrap();
             std::fs::write(wt.join("new"), "").unwrap();
+            commit_all(&wt, "work");
+            for name in [&branch, "main"] {
+                run(git(&wt).args(["tag", "-f", name])).unwrap();
+            }
             let to = commit_and_push(&wt, &branch, "main", "New", &env, None).unwrap();
             assert_eq!(to, "origin");
             assert!(branch_exists(&origin, &branch) && !branch_exists(&elsewhere, &branch));
@@ -1062,11 +1086,12 @@ mod tests {
         let url = remote.path().to_string_lossy().into_owned();
         run(git(root).args(["remote", "add", "origin", &url])).unwrap();
         run(git(root).args(["push", "-q", "origin", "main"])).unwrap();
+        run(git(root).args(["push", "-q", "origin", "main:refs/tags/main"])).unwrap();
         let other = tempfile::tempdir().unwrap();
         run(git(other.path()).args(["clone", "-q", &url, "."])).unwrap();
         std::fs::write(other.path().join("remote.txt"), "new\n").unwrap();
         commit_all(other.path(), "remote work");
-        run(git(other.path()).args(["push", "-q", "origin", "main"])).unwrap();
+        run(git(other.path()).args(["push", "-q", "origin", "HEAD:refs/heads/main"])).unwrap();
         run(git(root).args(["branch", "-q", "local-only"])).unwrap();
 
         let env = std::env::vars().collect();

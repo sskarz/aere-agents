@@ -417,9 +417,10 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_takes_too_long_ends_with_all_it_started() {
         let (mut theirs, ours) = std::os::unix::net::UnixStream::pair().unwrap();
-        // Open in the one it starts, too: read to its end when both are gone.
+        // Open in the one it starts, too (as 3: a shell takes 0 from what it
+        // starts beside itself): read to its end when both are gone.
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", "sleep 600 & echo started >&0; wait"])
+        cmd.args(["-c", "exec 3<&0; sleep 600 & wait"])
             .stdin(std::os::fd::OwnedFd::from(ours));
         let run = tokio::spawn(async move {
             let limit = Duration::from_millis(300);
