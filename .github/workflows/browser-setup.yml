@@ -126,7 +126,16 @@ jobs:
       - name: What macOS was asked, and in whose name
         run: |
           log show --last 15m --style compact --predicate 'process == "tccd" OR process == "syspolicyd" OR process == "nehelper" OR process == "CoreServicesUIAgent"' > "$RUNNER_TEMP/asked.log" 2>/dev/null || true
-          grep -iE "chrome|live_browser" "$RUNNER_TEMP/asked.log" | cut -c1-400 | head -80 || true
+          cd "$RUNNER_TEMP"
+          grep AUTHREQ_ATTRIBUTION asked.log | grep -E "for.testing|for Testing|/chrome/1" | grep -oE "msgID=[0-9.]+" | sort -u > ids || true
+          wc -l < ids
+          echo "What was asked for:"
+          grep -E "service=|AUTHREQ_RESULT|PROMPT" asked.log | grep -wFf ids | grep -oE "AUTHREQ_[A-Z]+|service=[A-Za-z]+|preflight=[a-z]+|authValue=[0-9]+|authReason=[0-9]+" | paste -sd' ' - | sed 's/ AUTHREQ/\nAUTHREQ/g' | sort | uniq -c || true
+          echo "In whose name:"
+          grep AUTHREQ_ATTRIBUTION asked.log | grep -wFf ids | grep -oE "(responsible|requesting|accessing)=.TCCDProcess: identifier=[^,]+" | sort | uniq -c || true
+          echo "Any question put up:"
+          grep -E "PROMPTING|CoreServicesUIAgent" asked.log | cut -c1-300 | head -20 || true
+          grep -iE "syspolicyd.*(prompt|denied|block)" asked.log | cut -c1-300 | head -20 || true
       - name: What Google's file is
         run: |
           mkdir "$RUNNER_TEMP/g" && cd "$RUNNER_TEMP/g"
