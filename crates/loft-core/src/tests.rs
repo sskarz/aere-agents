@@ -5004,6 +5004,215 @@ async fn plan_limits_caches_until_refreshed() {
     assert_eq!(err.code, ErrorCode::Unsupported);
 }
 
+/// However many ask at once, or how often it fails: one of its programs runs.
+/// And none of an agent that is turned off.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_started_once_for_its_limits() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::task::Poll;
+
+    #[derive(Clone)]
+    struct Held {
+        calls: Arc<AtomicU32>,
+        go: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl Harness for Held {
+        fn id(&self) -> HarnessId {
+            HarnessId(HarnessId::CODEX.into())
+        }
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            Default::default()
+        }
+        fn open_session(
+            &self,
+            _cfg: loft_harness::SessionConfig,
+        ) -> anyhow::Result<loft_harness::SessionHandle> {
+            anyhow::bail!("unused")
+        }
+        fn plan_limits(
+            &self,
+            _env: &HashMap<String, String>,
+            _binary: Option<PathBuf>,
+        ) -> anyhow::Result<Option<serde_json::Value>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            drop(tokio::runtime::Handle::current().block_on(self.go.acquire())?);
+            anyhow::bail!("nobody answers")
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let held = Held {
+        calls: Arc::default(),
+        go: Arc::new(tokio::sync::Semaphore::new(0)),
+    };
+    let core = |name: &str, options| {
+        let store = Store::open(&dir.path().join(name)).unwrap();
+        Core::new(store, vec![Arc::new(held.clone())], options)
+    };
+    let ask = Request::PlanLimits {
+        harness: HarnessId(HarnessId::CODEX.into()),
+        refresh: false,
+    };
+
+    let mut off = CoreOptions::default();
+    off.config.harness.codex.enabled = false;
+    let err = core("off", off).handle(ask.clone()).await.unwrap_err();
+    assert_eq!(err.message, "this agent is turned off");
+    assert_eq!(held.calls.load(Ordering::SeqCst), 0);
+
+    let core = core("on", CoreOptions::default());
+    let mut asked: Vec<_> = (0..3).map(|_| Box::pin(core.handle(ask.clone()))).collect();
+    // All of them wait, on the program or on each other, before it ends.
+    while held.calls.load(Ordering::SeqCst) == 0 {
+        for one in &mut asked {
+            let once = |cx: &mut std::task::Context<'_>| Poll::Ready(one.as_mut().poll(cx));
+            assert!(std::future::poll_fn(once).await.is_pending());
+        }
+        tokio::task::yield_now().await;
+    }
+    held.go.add_permits(1);
+    for one in asked {
+        let err = one.await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Harness);
+    }
+    assert_eq!(held.calls.load(Ordering::SeqCst), 1);
+
+    // Its turn lasts as long as the program, also when nobody waits for it.
+    held.go.forget_permits(1);
+    let codex = HarnessId(HarnessId::CODEX.into());
+    let mut left = Box::pin(core.handle(ask));
+    while held.calls.load(Ordering::SeqCst) == 1 {
+        let once = |cx: &mut std::task::Context<'_>| Poll::Ready(left.as_mut().poll(cx));
+        assert!(std::future::poll_fn(once).await.is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(left);
+    let mut next = Box::pin(core.plan_use.start(&codex));
+    let once = |cx: &mut std::task::Context<'_>| Poll::Ready(next.as_mut().poll(cx));
+    assert!(std::future::poll_fn(once).await.is_pending());
+    held.go.add_permits(1);
+    next.await;
+}
+
+#[tokio::test]
+async fn nothing_is_kept_of_an_agent_that_doesn_t_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Store::open(&dir.path().join("db")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions::default(),
+    );
+    let ask = Request::PlanLimits {
+        harness: HarnessId("nobody".into()),
+        refresh: true,
+    };
+    let err = core.handle(ask).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(lock(&core.plan_limits).is_empty());
+}
+
+/// The fake agent, as several.
+struct Named(&'static str);
+
+impl Harness for Named {
+    fn id(&self) -> HarnessId {
+        HarnessId(self.0.into())
+    }
+    fn capabilities(&self) -> loft_harness::Capabilities {
+        FakeHarness.capabilities()
+    }
+    fn open_session(
+        &self,
+        cfg: loft_harness::SessionConfig,
+    ) -> anyhow::Result<loft_harness::SessionHandle> {
+        FakeHarness.open_session(cfg)
+    }
+}
+
+#[tokio::test]
+async fn a_whole_chat_s_count_is_kept_only_of_a_chat_one_agent_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let agents = [HarnessId::FAKE, "other"].map(|id| Arc::new(Named(id)) as Arc<dyn Harness>);
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        agents.into(),
+        CoreOptions::default(),
+    );
+    // The first message's agent, what it says it used, and the whole count kept of that.
+    use serde_json::json;
+    let says = |reply: u64, whole: u64| {
+        let whole = json!({ "tokens": { "total": whole }, "cost_usd": 0.5 });
+        format!(
+            "used:{}",
+            json!({ "reply": { "total": reply }, "whole": whole })
+        )
+    };
+    let nothing = "hello".to_owned();
+    for (name, turns) in [
+        (
+            "one agent",
+            vec![
+                (HarnessId::FAKE, says(5, 5), Some(5)),
+                (HarnessId::FAKE, says(6, 11), Some(11)),
+            ],
+        ),
+        (
+            "a silent one first",
+            vec![
+                ("other", nothing.clone(), None),
+                (HarnessId::FAKE, says(5, 5), None),
+            ],
+        ),
+        (
+            "a silent one between",
+            vec![
+                (HarnessId::FAKE, says(5, 5), Some(5)),
+                ("other", nothing.clone(), None),
+                (HarnessId::FAKE, says(6, 11), None),
+                (HarnessId::FAKE, says(6, 17), None),
+            ],
+        ),
+    ] {
+        let thread = new_thread(&core, dir.path()).await.id;
+        for (nth, (agent, text, kept)) in turns.into_iter().enumerate() {
+            let harness = HarnessId(agent.into());
+            if thread_snapshot(&core, &thread).0.harness != harness {
+                let to = Request::SetThreadHarness {
+                    thread_id: thread.clone(),
+                    harness,
+                    model: None,
+                    effort: None,
+                };
+                core.handle(to).await.unwrap();
+            }
+            let send = Request::SendMessage {
+                thread_id: thread.clone(),
+                text,
+                attachments: vec![],
+            };
+            core.handle(send).await.unwrap();
+            wait_for(&core, &thread, |t, turns| {
+                turns.len() == nth + 1 && turn_done(t, turns)
+            })
+            .await;
+            let (now, turns, ..) = thread_snapshot(&core, &thread);
+            let used = loft_protocol::ChatUse::of(&turns);
+            assert_eq!(
+                used.whole.map(|tokens| tokens.total),
+                kept,
+                "{name}, turn {nth}"
+            );
+            assert_eq!(used.cost_usd, kept.map(|_| 0.5), "{name}, turn {nth}");
+            if kept.is_some() {
+                let usage = turns.last().unwrap().usage.as_ref().unwrap();
+                let of = &usage.whole.as_ref().unwrap().conversation;
+                assert!(of.is_some() && *of == now.native_session_id, "{of:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn list_models_caches_until_refreshed() {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -6320,141 +6529,6 @@ async fn verify_checks_and_hunk_patch() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest);
-}
-
-/// The stand-in agent's model at a dollar a token, as fetched at `at_ms`.
-fn fake_prices(at_ms: i64) -> loft_config::pricing::Catalog {
-    use loft_config::pricing::{Catalog, CatalogPrice, Price};
-    let price = Price {
-        input: 1e6,
-        output: 1e6,
-        cache_read: 1e6,
-        cache_write: 1e6,
-    };
-    let above = vec![];
-    Catalog {
-        fetched_at_ms: at_ms,
-        models: [("fake-model".to_owned(), CatalogPrice { price, above })].into(),
-    }
-}
-
-/// A core whose settings are in `dir`, and which fetches prices with `fetch`.
-fn core_with_prices(dir: &std::path::Path, fetch: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
-    Core::new(
-        Store::open(&dir.join("db.sqlite")).unwrap(),
-        vec![Arc::new(FakeHarness)],
-        CoreOptions {
-            paths: Some(scratch_paths(dir)),
-            fetch_prices: Some(Arc::new(move |url| {
-                assert_eq!(url, loft_config::UsageConfig::default().price_catalog);
-                fetch();
-                Ok(fake_prices(loft_store::now_ms()))
-            })),
-            ..Default::default()
-        },
-    )
-}
-
-/// One turn with something to price.
-async fn priced_turn(core: &Arc<Core>, dir: &std::path::Path) {
-    let thread_id = new_thread(core, dir).await.id;
-    core.handle(Request::SendMessage {
-        thread_id: thread_id.clone(),
-        text: "hello".into(),
-        attachments: vec![],
-    })
-    .await
-    .unwrap();
-    wait_for(core, &thread_id, turn_done).await;
-}
-
-/// The cost in a usage report; `None`: nothing in it has a price.
-async fn reported_cost(core: &Arc<Core>) -> Option<f64> {
-    let report = Request::UsageReport {
-        utc_offset_min: 0,
-        from_day: None,
-        to_day: None,
-    };
-    match core.handle(report).await.unwrap() {
-        Response::Json { value } => value["total"]["cost"].as_f64(),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Model prices come from the internet: only when a report is asked for that
-/// has something to price, once however many ask, never once turned off.
-#[tokio::test]
-async fn prices_are_fetched_only_to_be_shown() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let dir = tempfile::tempdir().unwrap();
-    let asked = Arc::new(AtomicUsize::new(0));
-    // The fetch goes on once `go_on` is dropped.
-    let (go_on, wait) = std::sync::mpsc::channel::<()>();
-    let wait = std::sync::Mutex::new(wait);
-    let core = core_with_prices(dir.path(), {
-        let asked = asked.clone();
-        move || {
-            asked.fetch_add(1, Ordering::SeqCst);
-            let _ = wait.lock().unwrap().recv();
-        }
-    });
-    let configure = async |text: &str| {
-        std::fs::write(dir.path().join("private/config.toml"), text).unwrap();
-        core.handle(Request::ReloadConfig).await.unwrap();
-    };
-
-    reported_cost(&core).await;
-    assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing to price");
-
-    priced_turn(&core, dir.path()).await;
-    assert_eq!(asked.load(Ordering::SeqCst), 0, "nobody looked at them");
-
-    configure("[usage]\nprice_catalog = \" \"\n").await;
-    assert_eq!(reported_cost(&core).await, None);
-    assert_eq!(asked.load(Ordering::SeqCst), 0, "turned off");
-
-    // Two at once: one asks, both wait for it, and both use its prices.
-    configure("").await;
-    let release = async {
-        while asked.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        drop(go_on);
-    };
-    let (one, two, ()) = tokio::join!(reported_cost(&core), reported_cost(&core), release);
-    assert!(one.is_some_and(|cost| cost > 10.), "{one:?}");
-    assert_eq!(two, one);
-    assert_eq!(reported_cost(&core).await, one);
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-
-    // Turned off again: those fetched before aren't used either.
-    configure("[usage]\nprice_catalog = \"\"\n").await;
-    assert_eq!(reported_cost(&core).await, None);
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-}
-
-/// Prices kept from before are used as they are for a day.
-#[tokio::test]
-async fn prices_are_fetched_again_after_a_day() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    const HOUR: i64 = 60 * 60 * 1000;
-    // Too old, or from a clock that was ahead.
-    for old in [25, -25] {
-        let dir = tempfile::tempdir().unwrap();
-        let asked = Arc::new(AtomicUsize::new(0));
-        let core = core_with_prices(dir.path(), {
-            let asked = asked.clone();
-            move || {
-                asked.fetch_add(1, Ordering::SeqCst);
-            }
-        });
-        priced_turn(&core, dir.path()).await;
-        for (hours, fetches) in [(23, 0), (old, 1)] {
-            core.set_price_catalog(fake_prices(loft_store::now_ms() - hours * HOUR));
-            assert!(reported_cost(&core).await.is_some());
-            assert_eq!(asked.load(Ordering::SeqCst), fetches, "{hours} hours old");
-        }
-    }
 }
 
 #[tokio::test]

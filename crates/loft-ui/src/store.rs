@@ -1194,10 +1194,6 @@ pub struct AppStore {
     pub worktrees_config: loft_config::WorktreeConfig,
     /// `[voice]` in the settings (dictation), kept current.
     pub voice: loft_config::VoiceConfig,
-    /// `[pricing]` in the settings: API prices over the built-in ones.
-    pub pricing: std::collections::BTreeMap<String, loft_config::ModelPrice>,
-    /// The model prices the daemon fetched (models.dev), as it last saved them.
-    pub price_catalog: Option<std::sync::Arc<loft_config::pricing::Catalog>>,
     /// Models left out of the pickers, per agent.
     pub hidden_models: HashMap<String, Vec<String>>,
     /// Terminal panes fed by `Topic::Terminal` subscriptions.
@@ -1357,8 +1353,6 @@ impl AppStore {
             threads_config: Default::default(),
             worktrees_config: Default::default(),
             voice: Default::default(),
-            pricing: Default::default(),
-            price_catalog: None,
             hidden_models: HashMap::new(),
             terminals: HashMap::new(),
             terminal_subs: HashMap::new(),
@@ -1661,18 +1655,6 @@ impl AppStore {
         self.threads_config = config.threads.clone();
         self.worktrees_config = config.worktrees.clone();
         self.voice = config.voice.clone();
-        self.pricing = config.pricing.clone();
-        let file = loft_config::pricing::catalog_file(&self.paths);
-        let fetched = self.price_catalog.as_ref().map(|c| c.fetched_at_ms);
-        if config.usage.price_catalog_url().is_none() {
-            self.price_catalog = None;
-        } else if let Some(catalog) = crate::host::read_to_string(&file)
-            .ok()
-            .and_then(|text| serde_json::from_str::<loft_config::pricing::Catalog>(&text).ok())
-            .filter(|c| Some(c.fetched_at_ms) != fetched)
-        {
-            self.price_catalog = Some(std::sync::Arc::new(catalog));
-        }
         self.disabled_agents.clear();
         self.hidden_models.clear();
         self.custom_acp = config.harness.acp.clone();

@@ -297,7 +297,7 @@ impl State {
             Request::PlanLimits { .. } => Response::AgentInfo {
                 info: json!({ "subscription_type": "max", "rate_limits": { "limits": [
                     { "group": "session", "percent": 40.0, "resets_at": "2026-12-27T12:00:05Z" },
-                ] } }),
+                ] }, "days": [{ "date": "2026-12-25", "tokens": 7 }] }),
             },
             Request::Enqueue { .. } if self.is_queueing => Response::Ok,
             Request::Enqueue {

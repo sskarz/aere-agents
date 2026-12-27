@@ -304,6 +304,84 @@ async fn a_phone_sees_what_can_be_picked_and_how_much_is_left() {
 }
 
 #[tokio::test]
+async fn a_phone_sees_what_a_chat_used_as_its_agent_says_it() {
+    let mut room = Room::new();
+    let conn = room
+        .come_in(&super::room::Phone::new(aere_wire::DeviceKind::Phone))
+        .await;
+    room.wait(Duration::from_secs(1)).await;
+    seen(&mut room, conn).await;
+    let used = |events: Vec<Event>| {
+        let mut all = events.into_iter().filter_map(|event| match event {
+            Event::Usage { usage } if usage.chat.is_some() => Some(usage),
+            _ => None,
+        });
+        let last = all.next_back();
+        serde_json::to_value(last).expect("JSON")
+    };
+    let mut ended = turn(1, TurnStatus::Completed);
+    // An agent that says nothing: there is nothing to show.
+    room.engine.happen(EngineEvent::TurnUpdated {
+        turn: ended.clone(),
+    });
+    room.settle().await;
+    room.wait(Duration::from_secs(1)).await;
+    assert_eq!(used(room.events(conn)), json!(null));
+
+    let mut usage = json!({
+        "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        "cost_usd": 0.02, "duration_ms": 1, "at_rates": true,
+        "reply": { "total": 100, "cache_read": 60, "new_input": 20, "answer": 15, "thinking": 5,
+            "models": [{ "name": "one\u{202e}", "total": u64::MAX }] },
+        "whole": { "tokens": { "total": 400 }, "cost_usd": 0.068 },
+    });
+    ended.usage = serde_json::from_value(usage.clone()).expect("usage");
+    room.engine.happen(EngineEvent::TurnUpdated {
+        turn: ended.clone(),
+    });
+    room.settle().await;
+    room.wait(Duration::from_secs(1)).await;
+    let days = json!([{ "date": "2026-12-25", "tokens": 7 }]);
+    let chat = serde_json::from_value::<aere_wire::Id>(json!(CHAT)).expect("an id");
+    let mut expected = json!({
+        "agent": "claude", "chat": chat, "limits": [], "days": days,
+        "reply": { "total": 100, "cacheRead": 60, "newInput": 20, "answer": 15, "thinking": 5,
+            "models": [{ "name": "one", "total": i64::MAX }] },
+        "whole": { "total": 400 }, "atRates": "$0.07",
+    });
+    assert_eq!(used(room.events(conn)), expected);
+
+    // The next turn takes nothing of it away while it runs.
+    let next = turn(2, TurnStatus::Running);
+    room.engine.happen(EngineEvent::TurnStarted { turn: next });
+    room.settle().await;
+    room.wait(Duration::from_secs(1)).await;
+    assert_eq!(used(room.events(conn)), json!(null));
+
+    // One that pays for each token.
+    let mut ended = turn(2, TurnStatus::Completed);
+    ended.harness = Some(loft_protocol::HarnessId("claude".into()));
+    usage["at_rates"] = json!(false);
+    ended.usage = serde_json::from_value(usage).expect("usage");
+    room.engine.happen(EngineEvent::TurnUpdated { turn: ended });
+    room.settle().await;
+    room.wait(Duration::from_secs(1)).await;
+    let said = expected.as_object_mut().expect("an object");
+    let price = said.remove("atRates").expect("a price");
+    said.insert("spent".into(), price);
+    assert_eq!(used(room.events(conn)), expected);
+
+    // Another agent went on, and says nothing: what the first one said is over.
+    let mut ended = turn(3, TurnStatus::Completed);
+    ended.harness = Some(loft_protocol::HarnessId("kiro".into()));
+    room.engine.happen(EngineEvent::TurnUpdated { turn: ended });
+    room.settle().await;
+    room.wait(Duration::from_secs(1)).await;
+    let nothing = json!({ "agent": "claude", "chat": chat, "limits": [], "days": days });
+    assert_eq!(used(room.events(conn)), nothing);
+}
+
+#[tokio::test]
 async fn one_that_comes_back_gets_only_what_it_missed() {
     let mut room = Room::new();
     room.engine.state().items = (1..=5)

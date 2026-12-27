@@ -258,8 +258,6 @@ pub struct CoreOptions {
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
-    /// Asks the web for model prices (`None`: never asks).
-    pub fetch_prices: Option<PriceFetcher>,
     /// The browsers of this computer, and the way to one where there is none.
     pub browser: BrowserParts,
     /// The way to agents that aren't installed.
@@ -287,7 +285,6 @@ pub use agent_setup::AgentParts;
 pub use agent_updates::Fetcher;
 pub use browser_app::{BrowserParts, Stop, Trial, Unfit};
 pub use pages::Installed;
-pub use usage::PriceFetcher;
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -310,7 +307,6 @@ impl Default for CoreOptions {
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
-            fetch_prices: None,
             browser: BrowserParts::default(),
             agents: AgentParts::default(),
             device_backends: Vec::new(),
@@ -373,7 +369,7 @@ pub struct Core {
     commands: Mutex<CommandCache>,
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
-    plan_limits: Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
+    plan_limits: Mutex<HashMap<String, (std::time::Instant, CoreResult<serde_json::Value>)>>,
     /// What the agents have used of their plans (`plan_use.rs`).
     plan_use: plan_use::PlanUse,
     /// The worktree setup command the user allowed per project (by id),
@@ -396,10 +392,6 @@ pub struct Core {
     file_walk: tokio::sync::Mutex<()>,
     /// Bumped whenever the live config is replaced.
     config_rev: tokio::sync::watch::Sender<u64>,
-    /// Model prices fetched from models.dev (`Core::usage_report`).
-    price_catalog: std::sync::RwLock<Option<Arc<loft_config::pricing::Catalog>>>,
-    /// When they were last asked for.
-    prices_asked: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// Wakes the automation scheduler when an automation changes.
     automation_wake: Arc<tokio::sync::Notify>,
     /// Threads to carry on when their usage limit resets, and when that is
@@ -631,8 +623,6 @@ impl Core {
             file_index: Mutex::new(HashMap::new()),
             file_walk: tokio::sync::Mutex::new(()),
             config_rev: tokio::sync::watch::channel(0).0,
-            price_catalog: std::sync::RwLock::new(None),
-            prices_asked: tokio::sync::Mutex::new(None),
             automation_wake: Arc::new(tokio::sync::Notify::new()),
             limit_resumes: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
@@ -734,22 +724,6 @@ impl Core {
         from: u64,
     ) -> CoreResult<Option<(Vec<u8>, u64)>> {
         self.terminals.read_since(id, from)
-    }
-
-    /// The model prices fetched last, if any (none once they are turned off).
-    pub fn price_catalog(&self) -> Option<Arc<loft_config::pricing::Catalog>> {
-        self.config().usage.price_catalog_url()?;
-        self.price_catalog
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn set_price_catalog(&self, catalog: loft_config::pricing::Catalog) {
-        *self
-            .price_catalog
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(catalog));
     }
 
     /// The current config (reloaded by the settings window).
@@ -1338,38 +1312,67 @@ impl Core {
     /// share the same answer.
     async fn plan_limits(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
         const FRESH: Duration = Duration::from_secs(30);
-        if !refresh
-            && let Some((at, info)) = lock(&self.plan_limits).get(harness.as_str()).cloned()
-            && at.elapsed() < FRESH
-        {
-            return Ok(Response::AgentInfo { info });
+        let came = std::time::Instant::now();
+        let kept = || {
+            let (at, said) = lock(&self.plan_limits).get(harness.as_str()).cloned()?;
+            // What another one was told meanwhile will do, a failure too.
+            let is_new = at > came || (!refresh && said.is_ok() && at.elapsed() < FRESH);
+            is_new.then(|| said.map(|info| Response::AgentInfo { info }))
+        };
+        if let Some(kept) = kept() {
+            return kept;
         }
+        // (Nothing is kept of a name no agent has.)
         let h = self.harness(harness).ok_or_else(|| {
             ErrorBody::new(
                 ErrorCode::BadRequest,
                 format!("unknown harness `{harness}`"),
             )
         })?;
+        let turn = Arc::new(self.plan_use.start(harness).await);
+        if let Some(kept) = kept() {
+            return kept;
+        }
+        let said = self.start_for_limits(harness, h, turn.clone()).await;
+        if let Ok(info) = &said {
+            self.plan_use.heard(harness, info);
+        }
+        let kept = (std::time::Instant::now(), said.clone());
+        lock(&self.plan_limits).insert(harness.as_str().to_owned(), kept);
+        said.map(|info| Response::AgentInfo { info })
+    }
+
+    async fn start_for_limits(
+        &self,
+        harness: &HarnessId,
+        h: Arc<dyn Harness>,
+        turn: impl Send + 'static,
+    ) -> CoreResult<serde_json::Value> {
         let base_env = self.env_async().await;
         let hcfg = harness_config(&self.config(), harness);
+        if !hcfg.enabled {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "this agent is turned off",
+            ));
+        }
         let binary = (hcfg.path != "auto").then(|| PathBuf::from(&hcfg.path));
         let env = agent_env(&base_env, &hcfg);
-        let got = tokio::task::spawn_blocking(move || h.plan_limits(&env, binary))
+        let program = move || {
+            // Until it ends, also when nobody waits for it any more.
+            let _turn = turn;
+            h.plan_limits(&env, binary)
+        };
+        let got = tokio::task::spawn_blocking(program)
             .await
             .map_err(internal)?
             .map_err(|err| ErrorBody::new(ErrorCode::Harness, format!("{err:#}")))?;
-        let Some(info) = got else {
-            return Err(ErrorBody::new(
+        got.ok_or_else(|| {
+            ErrorBody::new(
                 ErrorCode::Unsupported,
                 "this agent doesn't report plan limits",
-            ));
-        };
-        self.plan_use.heard(harness, &info);
-        lock(&self.plan_limits).insert(
-            harness.as_str().to_owned(),
-            (std::time::Instant::now(), info.clone()),
-        );
-        Ok(Response::AgentInfo { info })
+            )
+        })
     }
 
     async fn list_models(&self, harness: &HarnessId, refresh: bool) -> CoreResult<Response> {
@@ -2098,7 +2101,7 @@ impl Core {
                 utc_offset_min,
                 from_day,
                 to_day,
-            } => self.usage_report(utc_offset_min, from_day, to_day).await,
+            } => self.usage_report(utc_offset_min, from_day, to_day),
             Request::ChangeSetting { key, value } => self.change_setting(&key, &value),
             Request::SaveTheme { toml, select, id } => {
                 self.save_theme(&toml, select, id.as_deref())

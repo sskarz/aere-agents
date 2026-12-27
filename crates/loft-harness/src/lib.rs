@@ -7,6 +7,7 @@
 
 mod asked;
 pub mod brought;
+pub mod counts;
 pub mod events;
 pub mod fake;
 pub mod modes;

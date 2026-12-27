@@ -1,20 +1,17 @@
 // Changed for Aere Agents.
-//! Small HTTPS reads (the agents' latest releases, model prices).
+//! Small HTTPS reads (the agents' latest releases).
 
 use std::io::Read;
 use std::time::Duration;
 
-/// The body of `url`, up to `limit` bytes, given five seconds (an agent's
-/// status waits on it the first time).
+/// The body of `url`, up to `limit` bytes once unpacked, given five seconds
+/// (an agent's status waits on it the first time).
 pub(crate) fn get_text(url: &str, limit: u64) -> anyhow::Result<String> {
-    get(url, limit, Duration::from_secs(5))
-}
-
-/// The body of `url`, up to `limit` bytes once unpacked.
-pub(crate) fn get(url: &str, limit: u64, within: Duration) -> anyhow::Result<String> {
+    let within = Duration::from_secs(5);
     get_through(ureq::Proxy::try_from_env(), url, limit, within)
 }
 
+/// The body of `url`, up to `limit` bytes once unpacked.
 fn get_through(
     proxy: Option<ureq::Proxy>,
     url: &str,

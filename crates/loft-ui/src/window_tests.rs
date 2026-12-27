@@ -770,3 +770,6 @@ fn a_message_answers_the_question_that_is_shown(cx: &mut TestAppContext) {
         [("q", "Neither"), ("q2", "Both")]
     );
 }
+
+#[path = "usage_tests.rs"]
+mod usage;
