@@ -202,6 +202,8 @@ struct OpenRequest {
     /// The agent's JSON-RPC id, echoed back verbatim.
     rpc_id: Value,
     kind: OpenRequestKind,
+    /// The call it is about.
+    step: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -360,7 +362,8 @@ pub struct Translator {
     background_tools: HashMap<String, ToolState>,
     /// Arrival order of `background_tools`.
     background_order: Vec<String>,
-    /// Cancelled tool ids already closed whose late update is ignored.
+    /// Calls that were stopped or refused and are closed already: what is
+    /// still said of them is ignored.
     retired_tools: HashSet<String>,
     /// Subagents launched in the current turn (`agy < 1.5.16` returns
     /// `end_turn` before they reply).
@@ -736,6 +739,10 @@ impl Translator {
     pub fn start_turn_with(&mut self, text: &str, images: Vec<(String, String)>) -> Vec<Out> {
         self.put_back = false;
         self.relisted = 0;
+        if !self.is_antigravity {
+            // Another call may have the same id now.
+            self.retired_tools.clear();
+        }
         self.interrupted = false;
         self.autonomous_turn = false;
         self.autonomous_spoke = false;
@@ -916,11 +923,51 @@ impl Translator {
 
     fn cancel_approvals(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
-        for (native_id, open) in self.approvals.take_all() {
+        let mut steps = Vec::new();
+        for (native_id, mut open) in self.approvals.take_all() {
+            steps.extend(open.step.take());
             out.push(Self::cancelled(open));
             out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
         }
+        for id in steps {
+            out.extend(self.step_refused(&id));
+        }
         out
+    }
+
+    /// The person said no to the call `id`. With its turn over nothing else
+    /// ends it: the agent may never say what became of it.
+    fn step_refused(&mut self, id: &str) -> Vec<Out> {
+        if self.active_prompt.is_some() || self.autonomous_turn {
+            return vec![];
+        }
+        let Some(tool) = self.tools.get_mut(id).filter(|t| t.started && !t.done) else {
+            return vec![];
+        };
+        tool.done = true;
+        let tool = tool.clone();
+        self.retired_tools.insert(id.to_owned());
+        vec![Out::Event(HarnessEvent::ItemCompleted {
+            native_id: id.to_owned(),
+            body: Some(self.item_body(&tool)),
+            tool_result: None,
+            status: ItemStatus::Declined,
+        })]
+    }
+
+    /// The person said yes to the call `id`. One that was closed before it
+    /// asked has no open row to tell that it runs.
+    fn step_allowed(&mut self, id: &str) -> Vec<Out> {
+        if self.left_running.len() >= MAX_LEFT_RUNNING || !self.retired_tools.remove(id) {
+            return vec![];
+        }
+        self.tools.remove(id);
+        let held = !self.left_running.is_empty();
+        self.left_running.insert(id.to_owned());
+        match held {
+            true => vec![],
+            false => vec![Out::Event(HarnessEvent::Holds(true))],
+        }
     }
 
     pub fn set_model(&mut self, model: Option<String>) -> Vec<Out> {
@@ -1371,6 +1418,12 @@ impl Translator {
                 native_id: request_id.to_owned(),
             }),
         ];
+        if let Some(id) = &open.step {
+            out.extend(match decision {
+                DecisionKind::AllowOnce | DecisionKind::AllowSession => self.step_allowed(id),
+                DecisionKind::Deny | DecisionKind::DenyAndStop => self.step_refused(id),
+            });
+        }
         if decision == DecisionKind::DenyAndStop {
             // PLAN §2.7: reject_once/cancel + session/cancel.
             out.extend(self.interrupt());
@@ -2509,19 +2562,28 @@ impl Translator {
 
     /// Keep a request until the person answers it: its name for the core, or
     /// the refusals when the agent uses the id of one that is still open.
-    fn open_request(&mut self, rpc_id: Value, kind: OpenRequestKind) -> Result<String, Vec<Out>> {
+    fn open_request(
+        &mut self,
+        rpc_id: Value,
+        kind: OpenRequestKind,
+        step: Option<String>,
+    ) -> Result<String, Vec<Out>> {
         let id = id_string(&rpc_id);
-        self.approvals
-            .add(&id, OpenRequest { rpc_id, kind })
-            .map_err(|refused| {
-                let mut out = Vec::new();
-                if let Some((native_id, open)) = refused.open {
-                    out.push(Self::cancelled(open));
-                    out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
-                }
-                out.push(Self::cancelled(refused.new));
-                out
-            })
+        let new = OpenRequest { rpc_id, kind, step };
+        self.approvals.add(&id, new).map_err(|refused| {
+            let mut out = Vec::new();
+            let mut steps = vec![refused.new.step.clone()];
+            if let Some((native_id, open)) = refused.open {
+                steps.push(open.step.clone());
+                out.push(Self::cancelled(open));
+                out.push(Out::Event(HarnessEvent::RequestResolved { native_id }));
+            }
+            out.push(Self::cancelled(refused.new));
+            for id in steps.into_iter().flatten() {
+                out.extend(self.step_refused(&id));
+            }
+            out
+        })
     }
 
     fn elicitation(&mut self, rpc_id: Value, p: &Value) -> Vec<Out> {
@@ -2571,13 +2633,14 @@ impl Translator {
         } else {
             format!("{}: {}", self.agent, one_line(first, 200))
         };
-        let native_id = match self.open_request(rpc_id, OpenRequestKind::Elicitation { fields }) {
-            Ok(id) => id,
-            Err(refused) => {
-                out.extend(refused);
-                return out;
-            }
-        };
+        let native_id =
+            match self.open_request(rpc_id, OpenRequestKind::Elicitation { fields }, None) {
+                Ok(id) => id,
+                Err(refused) => {
+                    out.extend(refused);
+                    return out;
+                }
+            };
         out.push(Out::Event(HarnessEvent::RequestOpened {
             native_id,
             kind: RequestKind::Question,
@@ -2641,7 +2704,10 @@ impl Translator {
                 self.retired_tools.contains(id) || self.left_running.contains(id)
             });
         let mut tool = background
-            .or_else(|| self.tools.remove(tool_id.as_ref()?))
+            .or_else(|| match has_place {
+                true => self.tools.get(tool_id.as_ref()?).cloned(),
+                false => self.tools.remove(tool_id.as_ref()?),
+            })
             .unwrap_or_default();
         let status = tool.status.clone();
         tool.merge(call);
@@ -2701,6 +2767,7 @@ impl Translator {
                 self.agent
             );
             out.push(Self::notice(NoticeLevel::Warning, text));
+            out.extend(tool_id.iter().flat_map(|id| self.step_refused(id)));
             return out;
         }
 
@@ -2802,7 +2869,11 @@ impl Translator {
         if canonical.len() == 1 && options.is_empty() {
             canonical.insert(0, DecisionKind::AllowOnce);
         }
-        let native_id = match self.open_request(rpc_id, OpenRequestKind::Permission { options }) {
+        let native_id = match self.open_request(
+            rpc_id,
+            OpenRequestKind::Permission { options },
+            tool_id.clone(),
+        ) {
             Ok(id) => id,
             Err(refused) => {
                 out.extend(refused);
@@ -5321,6 +5392,87 @@ mod tests {
         assert!(!events(&out).iter().any(again), "{out:?}");
     }
 
+    /// A call that asks with no turn running, and what the thread hears of it
+    /// once the person has said `decision`.
+    fn asked_alone(t: &mut Translator, id: u64, decision: DecisionKind) -> Vec<HarnessEvent> {
+        let call = json!({"toolCallId": "a", "kind": "execute", "rawInput": {"command": "ls"}});
+        let (name, ..) = card(&t.on_line(&permission(id, call)));
+        let out = t.respond(&name, decision);
+        assert_eq!(sends(&out).len(), 1);
+        events(&out).into_iter().cloned().collect()
+    }
+
+    #[test]
+    fn a_step_refused_after_its_turn_is_over() {
+        let mut t = ready();
+        let says = |t: &mut Translator, status: &str| {
+            t.on_line(&update(json!({"sessionUpdate": "tool_call_update",
+                "toolCallId": "a", "status": status})))
+        };
+        says(&mut t, "in_progress");
+        let told = asked_alone(&mut t, 1, DecisionKind::Deny);
+        assert!(
+            matches!(
+                &told[..],
+                [
+                    HarnessEvent::RequestResolved { .. },
+                    HarnessEvent::ItemCompleted { native_id, status: ItemStatus::Declined, .. },
+                ] if native_id == "a"
+            ),
+            "{told:?}"
+        );
+        // Said again by the agent, that is no news.
+        assert!(events(&says(&mut t, "in_progress")).is_empty());
+        assert!(events(&says(&mut t, "failed")).is_empty());
+
+        // It asks again and may: closed as it is, it keeps the agent.
+        let told = asked_alone(&mut t, 2, DecisionKind::AllowOnce);
+        assert!(
+            matches!(
+                told[..],
+                [
+                    HarnessEvent::RequestResolved { .. },
+                    HarnessEvent::Holds(true)
+                ]
+            ),
+            "{told:?}"
+        );
+        assert!(events(&says(&mut t, "in_progress")).is_empty());
+        let out = says(&mut t, "completed");
+        assert!(matches!(events(&out)[..], [HarnessEvent::Holds(false)]));
+
+        // In a turn the agent says what became of it.
+        t.start_turn("go");
+        let told = asked_alone(&mut t, 3, DecisionKind::Deny);
+        assert!(
+            matches!(told[..], [HarnessEvent::RequestResolved { .. }]),
+            "{told:?}"
+        );
+        assert_eq!(events(&says(&mut t, "failed")).len(), 1);
+    }
+
+    #[test]
+    fn antigravity_is_kept_by_a_stopped_step_that_asks_again() {
+        let mut t = ready();
+        t.is_antigravity = true;
+        t.retired_tools.insert("a".into());
+        let told = asked_alone(&mut t, 1, DecisionKind::AllowOnce);
+        assert!(
+            matches!(
+                told[..],
+                [
+                    HarnessEvent::RequestResolved { .. },
+                    HarnessEvent::Holds(true)
+                ]
+            ),
+            "{told:?}"
+        );
+        let out = t.on_line(&update(json!({"sessionUpdate": "tool_call_update",
+            "toolCallId": "a", "status": "completed"})));
+        let over = |e: &&HarnessEvent| matches!(e, HarnessEvent::Holds(false));
+        assert!(events(&out).iter().any(over), "{out:?}");
+    }
+
     #[test]
     fn stopping_a_message_that_was_not_sent_answers_who_still_waits() {
         let mut t = ready();
@@ -5335,6 +5487,8 @@ mod tests {
             events(&out).as_slice(),
             [
                 HarnessEvent::RequestResolved { native_id },
+                // The step that asked is over with it.
+                HarnessEvent::ItemCompleted { status: ItemStatus::Declined, .. },
                 HarnessEvent::Unsent,
                 HarnessEvent::TurnCompleted { .. }
             ] if *native_id == name

@@ -172,12 +172,6 @@ fn translator_for(cfg: &SessionConfig) -> Translator {
     translator.fork_from = cfg.fork_from.clone();
     translator.fork_at = cfg.fork_at.clone();
     translator.standing_note = cfg.standing_note.clone();
-    translator.auto_allow_mcp = cfg
-        .mcp_servers
-        .iter()
-        .filter(|s| allowed(cfg, s))
-        .map(|s| s.name.clone())
-        .collect();
     translator
 }
 

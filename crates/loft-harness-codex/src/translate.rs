@@ -185,9 +185,6 @@ pub struct Translator {
     rate_limits: Option<Value>,
     /// The compaction under way (its item id), shown as "Compacting…".
     compacting: Option<String>,
-    /// MCP servers whose tools Codex was started to run without asking
-    /// (`build_args`). A request about one goes to the person like any other.
-    pub auto_allow_mcp: Vec<String>,
     /// Open the session as a native fork of this Codex thread.
     pub fork_from: Option<String>,
     /// With `fork_from`: the last turn to keep (`lastTurnId`).
@@ -3191,7 +3188,6 @@ mod tests {
     fn codex_is_told_nothing_of_ours_unless_asked() {
         let started = |note: Option<&str>, resume: Option<&str>, fork: Option<&str>| {
             let mut t = Translator::new("/w".into(), None, None, resume.map(str::to_owned));
-            t.auto_allow_mcp = vec!["agentloft".into()];
             t.fork_from = fork.map(str::to_owned);
             t.standing_note = note.map(str::to_owned);
             t.initialize();
@@ -3428,7 +3424,6 @@ mod tests {
 
     fn every_step_waits(mode: Option<PermissionMode>) {
         let mut t = Translator::new("/w".into(), None, mode, None);
-        t.auto_allow_mcp = vec!["agentloft".into()];
         for (i, server) in ["agentloft", "github", ""].into_iter().enumerate() {
             let (id, title, detail, _) = card(&t.on_line(&asks_mcp(i as u64, server)));
             assert_eq!(title, format!("MCP: {server} · list_threads"));

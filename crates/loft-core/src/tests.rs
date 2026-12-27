@@ -6428,6 +6428,62 @@ async fn an_agent_with_something_to_do_is_not_ended() {
     }
 }
 
+/// What comes at the moment its time is over goes first. Which of the two
+/// the thread looks at is chance, so there are many of them.
+#[tokio::test]
+async fn what_comes_as_an_agent_would_be_ended_keeps_it() {
+    use loft_harness::HarnessEvent;
+    const MANY: usize = 200;
+    // From the agent: at last that it holds something.
+    let mut p = Played::new(NEVER, |o| o.idle_timeout = Some(Duration::ZERO)).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.ready("S");
+    let mut also: Vec<_> = vec![completed()];
+    also.extend((0..MANY).map(|n| HarnessEvent::Title(format!("Title {n}"))));
+    also.push(HarnessEvent::Holds(true));
+    let loft_harness::SessionCommand::StartTurn(_) = s.command().await else {
+        panic!("not a message")
+    };
+    s.ends.emit(HarnessEvent::TurnStarted);
+    s.says(also);
+    let last = format!("Title {}", MANY - 1);
+    p.until(|t, _| t.title == last).await;
+    tokio::time::sleep(NOTHING_HAPPENS).await;
+    assert!(
+        s.ends.commands.is_empty(),
+        "ended though it holds something"
+    );
+
+    // From the person: at last a message.
+    let mut p = Played::new(NEVER, |o| o.idle_timeout = Some(Duration::ZERO)).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    s.ready("S");
+    let loft_harness::SessionCommand::StartTurn(_) = s.command().await else {
+        panic!("not a message")
+    };
+    s.says(vec![HarnessEvent::TurnStarted, completed()]);
+    let thread = p.core.thread_handle(&p.thread.id).unwrap();
+    for n in 0..MANY {
+        let (reply, _) = tokio::sync::oneshot::channel();
+        let draft = Some(format!("draft {n}"));
+        let sent = thread.send(crate::thread::ThreadCmd::SetDraft { draft, reply });
+        assert!(sent.is_ok());
+    }
+    let (reply, _) = tokio::sync::oneshot::channel();
+    let message = crate::thread::ThreadCmd::SendMessage {
+        text: "more".into(),
+        attachments: vec![],
+        reply,
+    };
+    assert!(thread.send(message).is_ok());
+    let loft_harness::SessionCommand::StartTurn(input) = s.command().await else {
+        panic!("ended with a message on its way")
+    };
+    assert_eq!(input.text, "more");
+}
+
 async fn rename(p: &Played, title: &str) {
     p.core
         .handle(Request::RenameThread {
