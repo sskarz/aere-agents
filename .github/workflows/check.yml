@@ -52,6 +52,12 @@ jobs:
         run: cargo clippy -p 'aere-*' --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test -p 'aere-*' --locked
+      # The fault that is mended in our copy of zbus 5 (vendor/zbus/AERE.md).
+      - name: Our copy of zbus reads on
+        if: matrix.system == 'Linux'
+        run: >
+          cargo test --locked --manifest-path vendor/zbus/Cargo.toml
+          --no-default-features --features p2p,tokio --test not_known
       # A test that fails once in 25 runs is broken (docs/rules.md).
       - name: The same tests in a release build, on one thread, and 25 times over
         run: |

@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use aere_secure::Way;
-use aere_wire::{DeviceKind, Ending, Event, Greeting, Id, Refusal, Request as Asked};
+use aere_wire::{About, DeviceKind, Ending, Event, Greeting, Id, Refusal, Request as Asked};
 use loft_protocol::{
     DecisionKind, ErrorBody, ErrorCode, Event as EngineEvent, PermissionMode, Request, RequestKind,
     ThreadId, ThreadStatus, TurnStatus,
@@ -228,6 +228,23 @@ async fn a_direct_device_leaves_or_asks_again_and_one_over_ssh_cant() {
     let left: Vec<_> = room.host.gate.devices().iter().map(|one| &one.id).collect();
     assert_eq!(left, [phone.identity.id()]);
     assert!(!room.host.is_here(direct.identity.id()));
+}
+
+/// A phone has nothing to open.
+#[tokio::test]
+async fn only_another_machine_is_opened_from_here() {
+    for (kind, is_opened) in [(DeviceKind::Mac, true), (DeviceKind::Phone, false)] {
+        let mut room = Room::new();
+        room.host.gate.set_looking(true);
+        let conn = room.come_in_by(directly(), &Phone::new(kind)).await;
+        room.for_others.clear();
+        let about = About {
+            kind: "macMini".into(),
+            route: None,
+        };
+        room.ask(conn, &Asked::Mutual { about }).await;
+        assert_eq!(!room.for_others.is_empty(), is_opened, "{kind:?}");
+    }
 }
 
 #[tokio::test]

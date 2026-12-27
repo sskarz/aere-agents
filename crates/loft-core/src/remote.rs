@@ -16,8 +16,8 @@
 
 use crate::{Core, CoreResult, expand_tilde, internal};
 use loft_protocol::{
-    ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus, Request, Response, ThreadId,
-    ToolKind, Topic,
+    DecisionKind, ErrorBody, ErrorCode, FileContent, FsRoot, ItemBody, ItemStatus, Request,
+    Response, ThreadId, ToolKind, Topic,
 };
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -598,7 +598,6 @@ impl Core {
             | Request::AgentInfo { .. }
             | Request::PlanLimits { .. }
             | Request::StopSubagent { .. }
-            | Request::RespondRequest { .. }
             | Request::SubmitSecret { .. }
             | Request::SetPermissionMode { .. }
             | Request::SetModel { .. }
@@ -683,6 +682,19 @@ impl Core {
             | Request::VoiceLiveFeed { .. }
             | Request::VoiceLiveFinish { .. }
             | Request::VoiceLiveCancel { .. } => Ok(()),
+
+            // A yes that puts a program on this computer is given there.
+            Request::RespondRequest {
+                thread_id,
+                request_id,
+                decision: DecisionKind::AllowOnce | DecisionKind::AllowSession,
+                ..
+            } if self.asks_for_a_browser(thread_id, request_id)? => {
+                Err(forbidden("Setting up a browser"))
+            }
+            Request::RespondRequest { .. } => Ok(()),
+            // Which program runs here, and downloading one.
+            Request::BrowserApp { .. } => Err(forbidden("Setting up a browser")),
 
             Request::SendMessage { attachments, .. }
             | Request::Steer { attachments, .. }
@@ -809,7 +821,7 @@ impl Core {
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
             // Who else may come in is said at this computer.
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
                 Err(forbidden("Letting other machines in"))
             }
             // Agent-facing requests (the Agentloft MCP server); the UI

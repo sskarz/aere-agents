@@ -396,7 +396,7 @@ impl Core {
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => return Err(not_an_agents("Managing web access")),
-            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } => {
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } | Request::DoorConnect { .. } | Request::DoorConfirm { .. } => {
                 return Err(not_an_agents("Letting other machines in"));
             }
             Request::Shutdown { .. } => return Err(not_an_agents("Stopping the app")),
@@ -478,6 +478,7 @@ impl Core {
             | Request::InspectWorkspaceContext { .. }
             | Request::ProjectIcon { .. }
             | Request::ProjectActions { .. }
+            | Request::BrowserApp { .. }
             | Request::VoiceStatus
             | Request::VoiceDownload { .. }
             | Request::VoiceCancelDownload { .. }

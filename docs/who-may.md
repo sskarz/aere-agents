@@ -58,7 +58,7 @@ An iPhone or another machine comes in at the door (`crates/aere-door`). It speak
 | `send_queued` | |
 | `dequeue` | |
 | `interrupt` | |
-| `respond_request` | A phone: allows once, never for good. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
+| `respond_request` | A phone: allows once, never for good. No device says yes to setting up a browser: that is done on this computer. A yes to a project's setup command counts once from any device, and one to what a project's own files start or allow only for that chat, until Aere stops. A yes to a question of Aere's own lasts as long as that question says: an automation is saved, and a yes to a plugged-in phone, or to apps on a device, holds until the turn or the session is over, or until Aere stops, as picked |
 | `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
 | `set_model` | |
 | `set_effort` | |
@@ -79,6 +79,7 @@ Besides, it can start a chat, and add a project. To pick a folder it sees the na
 
 - One that nobody allowed gets the greeting and nothing more.
 - A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own. That last one needs the port, so a page that is open, or a device that was allowed and comes without SSH.
+- Another machine that the person connects from here may come in here afterwards too. That takes a yes on both sides, each after comparing the digits. Of what it says, this one uses its name, where it is and the names of its projects.
 - Taken out of the list, a device is told nothing new, nothing it says is heard, and what it asked for and isn't begun is dropped. Its connection ends as soon as what was already on its way has gone.
 - The door hears nobody from this computer itself, and the browser that agents drive doesn't reach its ports. An agent's program that runs `agentloftd attach` is refused. One that hides what it is gets as far as the question, which the person answers.
 - Whoever holds a device that was allowed is the person until it is taken out here. That goes for the chats that are there already, in full access too: a phone can't put a chat into it, and what it writes in one that has it is done without a question.
@@ -162,7 +163,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `resume_at_reset` | no | yes | |
 | `interrupt` | asks unless started | yes | Stops the running turn |
 | `stop_subagent` | no | yes | |
-| `respond_request` | no | yes | The person's answer to an approval or a question |
+| `respond_request` | no | yes | The person's answer to an approval or a question. Elsewhere: no yes to setting up a browser |
 | `list_threads` | own | no | Lists only what it may read |
 | `read_thread` | project | no | |
 | `thread_outcome` | project | no | |
@@ -255,6 +256,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_capture` | no | browser | |
 | `page_annotate` | no | browser | |
 | `page_unpin` | no | browser | |
+| `browser_app` | no | no | Which browser the pages run in; downloading one, and deleting it |
 | `page_handoff_done` | no | browser | The person is done with a tab an agent handed them |
 | `show_view` | own | no | |
 | `view_open` | no | yes | |
@@ -278,9 +280,11 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `web_rotate_token` | no | no | |
 | `web_revoke_session` | no | no | |
 | `web_revoke_all_sessions` | no | no | |
-| `door_share` | no | no | Whether devices that were allowed may come in |
-| `door_answer` | no | no | The person's answer to a new one |
+| `door_share` | no | no | Whether devices that were allowed may come in. Turned off, this computer still opens the machines it is connected to |
+| `door_answer` | no | no | The person's answer to a new one. A yes turns sharing on, also for those of before; for another machine once its person said yes too |
 | `door_remove` | no | no | |
+| `door_connect` | no | no | Another machine is connected from here: it opens this one too, once both people said yes. That turns sharing on, also for those of before |
+| `door_confirm` | no | no | The person's own yes to that, after comparing six digits |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |
 | `voice_cancel_download` | no | yes | |

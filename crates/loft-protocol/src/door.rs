@@ -22,6 +22,18 @@ pub struct DoorStatus {
     pub full_until: Option<i64>,
     /// Why it doesn't work, for the person.
     pub problem: Option<String>,
+    /// While the page is open: the machines that could be connected.
+    pub found: Vec<DoorFound>,
+    /// The one that the person is connecting ([`crate::Request::DoorConnect`]).
+    pub connecting: Option<DoorConnecting>,
+}
+
+impl DoorStatus {
+    /// A yes to a new machine turns sharing on, and with it these come in again that were allowed before. The page says so next to Connect
+    /// and Allow, before they are pressed.
+    pub fn let_in_by_a_yes(&self) -> &[DoorDevice] {
+        if self.is_sharing { &[] } else { &self.devices }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,6 +47,52 @@ pub struct DoorDevice {
     pub last_seen: i64,
     /// It is in now.
     pub is_here: bool,
+    /// This computer opens it too. A phone has nothing to open.
+    #[serde(default)]
+    pub machine: Option<DoorMachine>,
+}
+
+/// A machine that this one opens, as far as that goes. There is a line to it while somebody follows the door.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoorMachine {
+    /// "macMini", "linux" and so on, for its picture.
+    pub kind: String,
+    pub state: DoorMachineState,
+    /// Why it is away, for the person.
+    pub problem: Option<String>,
+    /// The names of its projects, as it last said.
+    pub projects: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorMachineState {
+    /// Nobody needed it until now.
+    Off,
+    Reaching,
+    On,
+    Away,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoorFound {
+    /// For [`crate::Request::DoorConnect`]. `None`: Aere doesn't answer there, so its page has to be opened first.
+    pub sign: Option<String>,
+    pub name: String,
+    pub kind: String,
+}
+
+/// The machine that is being connected from here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoorConnecting {
+    pub name: String,
+    pub kind: String,
+    /// Six digits, once it asks its person. The person compares them with those there ([`crate::Request::DoorConfirm`]).
+    pub code: Option<String>,
+    /// Allow was pressed here: it waits for the person there.
+    pub has_said_yes: bool,
+    /// It is over, and this is why.
+    pub problem: Option<String>,
 }
 
 /// A device that wants to come in for the first time.
@@ -49,4 +107,29 @@ pub struct DoorAsking {
     /// It has the person's own login on this computer already. That may be a program that got hold of it.
     #[serde(default)]
     pub is_over_ssh: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_yes_with_sharing_off_lets_in_those_of_before() {
+        let phone = DoorDevice {
+            id: "a key".into(),
+            name: "Phone".into(),
+            is_phone: true,
+            allowed_at: 0,
+            last_seen: 0,
+            is_here: false,
+            machine: None,
+        };
+        let mut status = DoorStatus {
+            devices: vec![phone.clone()],
+            ..DoorStatus::default()
+        };
+        assert_eq!(status.let_in_by_a_yes(), [phone]);
+        status.is_sharing = true;
+        assert!(status.let_in_by_a_yes().is_empty());
+    }
 }

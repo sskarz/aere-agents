@@ -54,12 +54,12 @@ jobs:
         run: zig fetch "git+https://github.com/Vexu/arocc#d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b"
       - name: Format
         run: cargo fmt --all --check
-      # `loft-terminal/test-support`: its view tests run on GPUI's test
+      # `loft-ui/test-support`: the tests that open a window run on GPUI's test
       # platform, which is a feature (crates/loft-terminal/Cargo.toml).
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --features loft-terminal/test-support -- -D warnings
+        run: cargo clippy --workspace --all-targets --features loft-ui/test-support -- -D warnings
       - name: Test
-        run: cargo test --workspace --features loft-terminal/test-support
+        run: cargo test --workspace --features loft-ui/test-support
       # A test that fails once in 25 runs is broken (docs/rules.md).
       - name: The same tests in a release build, on one thread, and 25 times over
         run: |
@@ -67,8 +67,14 @@ jobs:
           cargo test -p 'aere-*' --locked --quiet -- --test-threads=1
           for run in $(seq 25); do
             cargo test -p 'aere-*' --locked --quiet --release > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
-            cargo test -p loftd --locked --test no_network --test who_may --quiet > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
+            cargo test -p loftd --locked --test no_network --test who_may --test door --quiet > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
+            cargo test -p loft-core --locked --lib --quiet browser_app > run.log 2>&1 || { echo "Run $run failed"; cat run.log; exit 1; }
           done
+      # Downloads Google's Chrome, as a person's press does (ADR-0017 §1).
+      - name: Set up a browser where there is none
+        run: |
+          cargo test -p loftd --locked --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
+          cargo test -p loftd --locked --test live_browser -- --ignored --nocapture --exact live_a_page_hears_and_sees_nothing
 
   linux-headless:
     name: Linux (headless crates)
@@ -91,6 +97,16 @@ jobs:
       # the person didn't allow (ADR-0017 §11).
       - name: Test the browser's questions with a real Chrome
         run: cargo test -p loft-core --lib pages::holds -- --ignored --test-threads 4
+      # Downloads Google's Chrome, as a person's press does (ADR-0017 §1):
+      # not on Ubuntu as it comes, whose lock is lifted after that.
+      - name: Set up a browser where there is none
+        run: |
+          live() { cargo test -p loftd --test live_browser -- --ignored --nocapture --exact "$1"; }
+          live live_a_system_that_refuses_a_copy
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          live live_a_computer_without_a_browser
+          live live_a_computer_whose_browser_does_not_start
+          AERE_INSTALLED="$(command -v google-chrome)" live live_a_page_hears_and_sees_nothing
 
   # The desktop app and daemon on the other two platforms the releases are
   # built for.
@@ -171,6 +187,15 @@ jobs:
           cargo test -p loftd --test no_network
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p loftd --test who_may
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p loftd --test door
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p loftd --lib google
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p loft-core --lib -- browser_app programs
+      # Downloads Google's Chrome, as a person's press does (ADR-0017 §1).
+      - name: Set up a browser where there is none
+        run: cargo test -p loftd --test live_browser -- --ignored --nocapture --exact live_a_computer_without_a_browser
 
   web:
     name: Web client (wasm32)

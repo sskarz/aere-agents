@@ -1,5 +1,6 @@
-//! Says on the networks of this machine where it is, as Bonjour does (multicast DNS, RFC 6762), and answers those who ask for that. What
-//! others say there is not kept: a library that collects it would grow with all that anybody on the network sends.
+//! Says on the networks of this machine where it is, as Bonjour does (multicast DNS, RFC 6762), answers those who ask for that, and asks
+//! where others are while somebody here wants to know. What others say otherwise is not kept: a library that collects it would grow with
+//! all that anybody on the network sends.
 
 use std::collections::HashMap;
 use std::io;
@@ -15,13 +16,17 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
-const SERVICE: &str = "_aere-direct._tcp.local";
+use crate::seen::{Search, Seen, Sightings, instance};
+
+pub(crate) const SERVICE: &str = "_aere-direct._tcp.local";
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const PORT: u16 = 5353;
 /// Seconds that others may keep what they heard. A machine that went without a goodbye is forgotten after that.
 const LIFETIME: u32 = 120;
 /// Not the same more often than that, however many ask.
 const PAUSE: Duration = Duration::from_secs(1);
+/// Between two questions: three times as long each time, up to this.
+const MAX_PAUSE: Duration = Duration::from_secs(60);
 const LEAVE_TIME: Duration = Duration::from_secs(1);
 /// A question fits in it. What is longer isn't read to its end, and so isn't one.
 const MAX_QUESTION: usize = 1_500;
@@ -47,8 +52,18 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    fn has(&self, address: Ipv4Addr) -> bool {
-        address.to_bits() & self.mask.to_bits() == self.address.to_bits() & self.mask.to_bits()
+    pub fn has(&self, address: IpAddr) -> bool {
+        match address {
+            IpAddr::V4(it) => {
+                let mask = self.mask.to_bits();
+                it.to_bits() & mask == self.address.to_bits() & mask
+            }
+            // The first half says which network it is.
+            IpAddr::V6(it) => {
+                let network = |it: &Ipv6Addr| it.to_bits() >> 64;
+                self.others.iter().any(|own| network(own) == network(&it))
+            }
+        }
     }
 }
 
@@ -63,7 +78,7 @@ impl Notice {
     }
 
     fn instance(&self) -> String {
-        format!("{}.{SERVICE}", self.sign)
+        instance(&self.sign)
     }
 
     /// Not the machine's name: that would be said to the whole network.
@@ -179,6 +194,8 @@ impl Notice {
 /// Says it while it is held.
 pub(crate) struct Notices {
     notice: watch::Sender<Notice>,
+    search: watch::Sender<Search>,
+    seen: watch::Receiver<Vec<Seen>>,
     task: JoinHandle<()>,
 }
 
@@ -195,8 +212,27 @@ impl Notices {
 
     fn say_on(socket: UdpSocket, to: SocketAddr, notice: Notice) -> Self {
         let (notice, changes) = watch::channel(notice);
-        let task = tokio::spawn(run(Line { socket, to }, changes));
-        Self { notice, task }
+        let (search, searches) = watch::channel(Search::default());
+        let (sees, seen) = watch::channel(Vec::new());
+        let task = tokio::spawn(run(Line { socket, to }, changes, searches, sees));
+        Self {
+            notice,
+            search,
+            seen,
+            task,
+        }
+    }
+
+    pub fn look_for(&self, search: Search) {
+        self.search.send_if_modified(|old| {
+            let is_new = *old != search;
+            *old = search;
+            is_new
+        });
+    }
+
+    pub fn seen(&self) -> watch::Receiver<Vec<Seen>> {
+        self.seen.clone()
     }
 
     pub fn change(&self, notice: Notice) {
@@ -235,19 +271,30 @@ struct Line {
 impl Line {
     async fn say(&self, notice: &Notice, places: &[Place], lifetime: u32) {
         for place in places {
-            let Ok(message) = notice.message(place, lifetime) else {
-                continue;
-            };
-            let socket = socket2::SockRef::from(&self.socket);
-            // It is in there already, or that network is gone.
-            socket.join_multicast_v4(&GROUP, &place.address).ok();
-            let sent = match socket.set_multicast_if_v4(&place.address) {
-                Ok(()) => self.socket.send_to(&message, self.to).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = sent {
-                tracing::debug!(%error, "a network didn't take where this machine is");
+            if let Ok(message) = notice.message(place, lifetime) {
+                self.send(place, &message).await;
             }
+        }
+    }
+
+    async fn ask(&self, search: &Search, places: &[Place]) {
+        if let Ok(question) = search.question() {
+            for place in places {
+                self.send(place, &question).await;
+            }
+        }
+    }
+
+    async fn send(&self, place: &Place, message: &[u8]) {
+        let socket = socket2::SockRef::from(&self.socket);
+        // It is in there already, or that network is gone.
+        socket.join_multicast_v4(&GROUP, &place.address).ok();
+        let sent = match socket.set_multicast_if_v4(&place.address) {
+            Ok(()) => self.socket.send_to(message, self.to).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = sent {
+            tracing::debug!(%error, "a network didn't take a packet");
         }
     }
 }
@@ -265,9 +312,6 @@ impl Answered {
         from: IpAddr,
         now: Instant,
     ) -> Option<&'a Place> {
-        let IpAddr::V4(from) = from else {
-            return None;
-        };
         let place = notice.places.iter().find(|place| place.has(from))?;
         self.0.retain(|_, at| now < *at + PAUSE);
         if self.0.contains_key(&place.address) || !notice.is_asked_for(packet) {
@@ -278,22 +322,53 @@ impl Answered {
     }
 }
 
-async fn run(line: Line, mut changes: watch::Receiver<Notice>) {
+async fn run(
+    line: Line,
+    mut changes: watch::Receiver<Notice>,
+    mut searches: watch::Receiver<Search>,
+    sees: watch::Sender<Vec<Seen>>,
+) {
     let mut notice = changes.borrow_and_update().clone();
     line.say(&notice, &notice.places, LIFETIME).await;
     // Once more, since nobody says that it arrived.
     let mut again = Some(Instant::now() + PAUSE);
     let mut answered = Answered::default();
     let mut packet = [0; MAX_QUESTION];
+    let mut search = Search::default();
+    let mut sightings = Sightings::default();
+    // When to ask, and how long to wait after that.
+    let mut asks: Option<(Instant, Duration)> = None;
     loop {
+        let asks_at = asks.map(|(at, _)| at);
+        let deadline = asks_at.into_iter().chain(sightings.deadline()).min();
         tokio::select! {
             changed = changes.changed() => {
                 if changed.is_err() {
                     return line.say(&notice, &notice.places, 0).await;
                 }
-                notice = changes.borrow_and_update().clone();
+                let old = std::mem::replace(&mut notice, changes.borrow_and_update().clone());
                 line.say(&notice, &notice.places, LIFETIME).await;
                 again = Some(Instant::now() + PAUSE);
+                if notice.places != old.places {
+                    // Others are there.
+                    asks = asks.map(|_| (Instant::now(), PAUSE));
+                }
+            }
+            Ok(()) = searches.changed() => {
+                search = searches.borrow_and_update().clone();
+                asks = (!search.is_for_nothing()).then(|| (Instant::now(), PAUSE));
+            }
+            () = async {
+                match deadline {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let now = Instant::now();
+                if let Some((_, pause)) = asks.take_if(|(at, _)| *at <= now) {
+                    line.ask(&search, &notice.places).await;
+                    asks = Some((now + pause, MAX_PAUSE.min(pause * 3)));
+                }
             }
             () = async {
                 match again {
@@ -314,11 +389,23 @@ async fn run(line: Line, mut changes: watch::Receiver<Notice>) {
                         continue;
                     }
                 };
-                if let Some(place) = answered.takes(&notice, &packet[..count], from, Instant::now()) {
+                let (packet, now) = (&packet[..count], Instant::now());
+                if let Some(place) = answered.takes(&notice, packet, from, now) {
                     line.say(&notice, std::slice::from_ref(place), LIFETIME).await;
+                }
+                let place = notice.places.iter().find(|place| place.has(from));
+                if let (Some(place), IpAddr::V4(from)) = (place, from) {
+                    sightings.take(packet, place, from, &search, now);
                 }
             }
         }
+        sightings.let_go(&search, Instant::now());
+        let all = sightings.all();
+        sees.send_if_modified(|seen| {
+            let is_new = *seen != all;
+            *seen = all;
+            is_new
+        });
     }
 }
 
@@ -500,8 +587,10 @@ mod tests {
     #[tokio::test]
     async fn it_is_said_answered_and_taken_back() {
         let hear = UdpSocket::bind((HERE, 0)).await.expect("a socket");
-        let socket = open((HERE, 0).into()).expect("a socket");
-        let to = SocketAddr::from((HERE, socket.local_addr().expect("its port").port()));
+        assert!(open((HERE, 0).into()).is_ok());
+        // That one may get a port that another program shares.
+        let socket = UdpSocket::bind((HERE, 0)).await.expect("a socket");
+        let to = socket.local_addr().expect("an address");
         let notices = Notices::say_on(socket, hear.local_addr().expect("a port"), notice());
         let mut packet = [0; 2_000];
         let next = async |packet: &mut [u8; 2_000]| {
@@ -533,5 +622,48 @@ mod tests {
             last = next(&mut packet).await;
         }
         assert_eq!(last, (47371, 0));
+    }
+
+    #[tokio::test]
+    async fn it_asks_where_another_one_is_until_it_is_told() {
+        let hear = UdpSocket::bind((HERE, 0)).await.expect("a socket");
+        let socket = UdpSocket::bind((HERE, 0)).await.expect("a socket");
+        let to = socket.local_addr().expect("an address");
+        let notices = Notices::say_on(socket, hear.local_addr().expect("a port"), notice());
+        let mut seen = notices.seen();
+        let sign = "fedcba9876543210".to_owned();
+        notices.look_for(Search {
+            is_for_all: false,
+            signs: [sign.clone()].into(),
+        });
+        let mut packet = [0; 2_000];
+        let asked = async {
+            loop {
+                let count = hear.recv(&mut packet).await.expect("a packet");
+                let packet = Packet::parse(&packet[..count]).expect("a packet");
+                if let Some(question) = packet.questions.first() {
+                    return question.qname.to_string();
+                }
+            }
+        };
+        let asked = tokio::time::timeout(Duration::from_secs(60), asked).await;
+        assert_eq!(asked.expect("in time"), instance(&sign));
+
+        let there = Notice {
+            sign: sign.clone(),
+            ..notice()
+        };
+        let said = there.message(&there.places[0], LIFETIME).expect("a packet");
+        hear.send_to(&said, to).await.expect("sent");
+        let told = seen.wait_for(|seen| !seen.is_empty());
+        let told = tokio::time::timeout(Duration::from_secs(60), told).await;
+        let told = told.expect("in time").expect("it goes on").clone();
+        assert_eq!((&told[0].sign, told[0].route.port), (&sign, 47370));
+
+        // Nobody wants to know it any more.
+        notices.look_for(Search::default());
+        let gone = seen.wait_for(Vec::is_empty);
+        let gone = tokio::time::timeout(Duration::from_secs(60), gone).await;
+        assert!(gone.expect("in time").is_ok());
     }
 }

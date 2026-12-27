@@ -15,6 +15,7 @@ publish = false
 
 [workspace.dependencies]
 # internal: crates named loft-* came from agentloft (Apache-2.0, README.md), those named aere-* are ours (GPL-3.0)
+aere-chrome = { path = "crates/aere-chrome" }
 aere-reader = { path = "crates/aere-reader" }
 aere-secure = { path = "crates/aere-secure" }
 aere-door = { path = "crates/aere-door" }
@@ -24,6 +25,7 @@ aere-inbox = { path = "crates/aere-inbox" }
 aere-wire = { path = "crates/aere-wire" }
 aere-notes = { path = "crates/aere-notes" }
 aere-ink = { path = "crates/aere-ink" }
+aere-cue = { path = "crates/aere-cue" }
 loft-protocol = { path = "crates/loft-protocol" }
 loft-config = { path = "crates/loft-config" }
 loft-store = { path = "crates/loft-store" }
@@ -131,6 +133,13 @@ opt-level = 1
 # in a debug build would stutter.
 [profile.dev.package.loft-raster]
 opt-level = 3
+# So is Cue.
+[profile.dev.package.aere-cue]
+opt-level = 3
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
 
 # Takes in the pictures of documents and pages.
 [profile.dev.package.aere-reader]
@@ -189,3 +198,6 @@ opt-level = 3
 # (vendor/ghostty-vt-sys/README.md says what differs from crates.io).
 [patch.crates-io]
 ghostty-vt-sys = { path = "vendor/ghostty-vt-sys" }
+# zbus 5 with RUSTSEC-2026-0724 fixed, which zbus fixed in 6.9 only; GPUI needs
+# 5 (vendor/zbus/AERE.md).
+zbus = { path = "vendor/zbus" }

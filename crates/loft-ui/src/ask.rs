@@ -83,10 +83,12 @@ impl AskForm {
         }
     }
 
+    /// `takes_keys`: nobody is typing somewhere else.
     pub(crate) fn new(
         request: RuntimeRequest,
         store: Entity<AppStore>,
         agent: &'static str,
+        takes_keys: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -113,13 +115,16 @@ impl AskForm {
                         match event {
                             // A typed answer replaces a single pick.
                             InputEvent::Change => {
+                                this.ignores_key(cx);
                                 let typed = !input.read(cx).value().trim().is_empty();
                                 if typed && !this.questions[ix].multi_select {
                                     this.picked[ix].clear();
                                 }
                                 cx.notify();
                             }
-                            InputEvent::PressEnter { .. } => this.next_or_submit(window, cx),
+                            InputEvent::PressEnter { .. } if !this.ignores_key(cx) => {
+                                this.next_or_submit(window, cx)
+                            }
                             _ => {}
                         }
                     },
@@ -132,9 +137,14 @@ impl AskForm {
         });
         subs.push(
             cx.subscribe_in(&feedback, window, |this, input, event, _, cx| match event {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.ignores_key(cx);
+                    cx.notify()
+                }
                 // Enter sends the feedback typed.
-                InputEvent::PressEnter { .. } if !input.read(cx).value().trim().is_empty() => {
+                InputEvent::PressEnter { .. }
+                    if !input.read(cx).value().trim().is_empty() && !this.ignores_key(cx) =>
+                {
                     this.decide(DecisionKind::Deny, cx);
                 }
                 _ => {}
@@ -151,12 +161,15 @@ impl AskForm {
                 window,
                 |this, input, event, window, cx| match event {
                     InputEvent::Change => {
+                        this.ignores_key(cx);
                         if this.secret_error.is_some() {
                             this.secret_error = None;
                         }
                         cx.notify();
                     }
-                    InputEvent::PressEnter { .. } if !input.read(cx).value().is_empty() => {
+                    InputEvent::PressEnter { .. }
+                        if !input.read(cx).value().is_empty() && !this.ignores_key(cx) =>
+                    {
                         this.submit_secret(Some(window), cx);
                     }
                     _ => {}
@@ -164,9 +177,12 @@ impl AskForm {
             ),
         );
         // A question takes the keys (1–9, ↩) as it opens; a secret form
-        // focuses the masked password field directly (on desktop).
-        let focus = cx.focus_handle();
-        if request.kind == RequestKind::Question {
+        // focuses the masked password field directly (on desktop). Not from
+        // under somebody's hands: the rest of a sentence would answer it. Then
+        // Tab brings them there.
+        let focus = cx.focus_handle().tab_stop(true);
+        if !takes_keys {
+        } else if request.kind == RequestKind::Question {
             window.focus(&focus, cx);
         } else if request.kind == RequestKind::Secret && !crate::theme::is_narrow(window) {
             secret_input.update(cx, |s, cx| s.focus(window, cx));
@@ -383,6 +399,13 @@ impl AskForm {
             });
         });
         cx.notify();
+    }
+
+    /// This key was meant for what had the keys before the form came.
+    fn ignores_key(&self, cx: &App) -> bool {
+        let cards = self.store.read(cx).requests_just_came.clone();
+        let now = cx.background_executor().now();
+        cards.borrow_mut().ignores_key(&self.request.id, now)
     }
 
     /// Keys while the form itself has focus (not one of its fields).
@@ -1055,12 +1078,14 @@ impl Render for AskForm {
         div()
             .relative()
             .child(crate::items::mark_seen(&self.store, &self.request.id, cx))
+            .child(crate::just_came::guard(&self.store, &self.request.id, cx))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
                 // Only when the form itself is focused, not a field in it.
                 let m = &e.keystroke.modifiers;
                 if this.focus.is_focused(window)
                     && !(m.platform || m.control || m.alt)
+                    && !this.ignores_key(cx)
                     && this.on_key(&e.keystroke.key, window, cx)
                 {
                     cx.stop_propagation();

@@ -5,7 +5,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest as _, Sha256};
 
-use crate::identity::{Identity, is_id, is_signed, read_32};
+use crate::identity::{Identity, is_id, is_signed, read_32, sign_of};
 use crate::names::{clean, clean_name};
 
 /// What both sides said, for the signatures and the six digits. A word changed on the way gives other ones.
@@ -100,6 +100,7 @@ pub struct DeviceHandshake {
     kind: DeviceKind,
     nonce: String,
     known_host: Option<String>,
+    sign: Option<String>,
     binding: Option<String>,
     host: Option<Host>,
 }
@@ -156,9 +157,17 @@ impl DeviceHandshake {
             kind,
             nonce,
             known_host,
+            sign: None,
             binding,
             host: None,
         }
+    }
+
+    /// The machine's mark ([`crate::sign_of`]), where the person picked it by that: another one is told nothing more, and shows no digits.
+    #[must_use]
+    pub fn only(mut self, sign: Option<String>) -> Self {
+        self.sign = sign;
+        self
     }
 
     fn kind(&self) -> &'static str {
@@ -251,7 +260,8 @@ impl DeviceHandshake {
             return DeviceStep::Refused(Refusal::WrongProof);
         }
         let name = clean_name(host_name);
-        if self.known_host.as_ref().is_some_and(|known| known != host) {
+        let is_known = self.known_host.as_ref().is_none_or(|known| known == host);
+        if !is_known || self.sign.as_ref().is_some_and(|it| *it != sign_of(host)) {
             return DeviceStep::OtherHost { name };
         }
         self.host = Some(Host {

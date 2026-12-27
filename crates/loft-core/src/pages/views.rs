@@ -308,6 +308,8 @@ impl Browser {
             .as_str()
             .ok_or("the browser made no context for views")?
             .to_owned();
+        self.refuse_devices(json!({ "browserContextId": context }))
+            .await?;
         *lock(&self.view_context) = Some(context.clone());
         Ok(context)
     }

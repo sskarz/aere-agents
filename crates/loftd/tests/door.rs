@@ -2,13 +2,18 @@
 //! Another machine of the person's, from its first word to an agent's answer:
 //! the real daemon and the real `agentloftd attach`, as `ssh` would run it.
 
-use aere_secure::{DeviceHandshake, DeviceStep, DirectLine, Identity, Side};
-use aere_wire::{DeviceKind, Event as Told, Greeting, Id, Numbered, Refusal, Request as Asked};
+use aere_secure::{
+    DeviceHandshake, DeviceStep, DirectLine, Identity, Invite, KeyStore, Side, sign_of,
+};
+use aere_wire::{
+    DeviceKind, Event as Told, Greeting, Id, Numbered, Refusal, Request as Asked, Route,
+};
 use loft_client::{Client, ClientEvent};
 use loft_config::Paths;
 use loft_protocol::*;
 use loftd::door::DoorOptions;
 use loftd::{Daemon, DaemonOptions};
+use std::net::IpAddr;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,6 +40,13 @@ impl Env {
     }
 
     async fn start_with(prepare: impl FnOnce(&Paths)) -> Self {
+        Self::start_as(prepare, Arc::new(aere_door::is_this_machine)).await
+    }
+
+    async fn start_as(
+        prepare: impl FnOnce(&Paths),
+        is_this_machine: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path().join("home"));
         paths.ensure_dirs().unwrap();
@@ -55,7 +67,7 @@ impl Env {
                 is_announced: false,
                 tailscale: Some(Arc::new(|| None)),
                 home: Some(dir.path().to_owned()),
-                is_this_machine: Arc::new(aere_door::is_this_machine),
+                is_this_machine,
             }),
             device_backends: Some(Vec::new()),
         })
@@ -333,6 +345,51 @@ async fn it_listens_only_while_the_page_is_open() {
         .await;
     assert!(!status.is_sharing && status.invite.is_none());
     env.daemon.shutdown().await;
+}
+
+/// Two engines on this computer, each of which takes the other for another computer.
+#[tokio::test]
+async fn the_person_connects_another_computer_from_here() {
+    let elsewhere = || Env::start_as(|_| {}, Arc::new(|_| false));
+    let (mut here, mut there) = (elsewhere().await, elsewhere().await);
+    let port = there.shows(|status| status.port.is_some()).await.port;
+    let keys = KeyStore::open(there.paths.door_dir()).unwrap();
+    let route = Route {
+        addresses: vec!["127.0.0.1".into()],
+        port: port.unwrap(),
+    };
+    let sign = sign_of(keys.identity().unwrap().id());
+    let invite = Invite::new("There".into(), "linux".into(), sign, route);
+
+    let nobody = Request::DoorConnect {
+        to: "0123456789abcdef".into(),
+    };
+    let nobody = here.app.request(nobody).await;
+    assert_eq!(nobody.unwrap_err().code, ErrorCode::NotFound);
+    let connect = Request::DoorConnect { to: invite.text() };
+    assert_eq!(here.app.request(connect).await.unwrap(), Response::Ok);
+    let code = |status: &DoorStatus| status.connecting.as_ref()?.code.clone();
+    let shown = here.shows(|status| code(status).is_some()).await;
+    let code = code(&shown).unwrap();
+    let asked = there.shows(|status| status.asking.is_some()).await;
+    assert_eq!(asked.asking.unwrap().code, code);
+
+    // Both have to say yes, in either order.
+    let yes = Request::DoorAnswer {
+        allow: true,
+        code: code.clone(),
+    };
+    assert_eq!(there.app.request(yes).await.unwrap(), Response::Ok);
+    let yes = Request::DoorConfirm { allow: true, code };
+    assert_eq!(here.app.request(yes).await.unwrap(), Response::Ok);
+    let is_on = |status: &DoorStatus| {
+        let machine = status.devices.first().and_then(|one| one.machine.as_ref());
+        machine.is_some_and(|one| one.state == DoorMachineState::On)
+    };
+    let status = here.shows(is_on).await;
+    assert_eq!((status.devices.len(), status.connecting), (1, None));
+    here.daemon.shutdown().await;
+    there.daemon.shutdown().await;
 }
 
 /// Without a door the app hears why, and it can't be asked for anything.

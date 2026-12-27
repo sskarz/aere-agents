@@ -187,9 +187,13 @@ impl Waiting {
                 .collect();
         }
         let is_plan = self.request.kind == RequestKind::Plan;
+        // The engine takes a yes to that only on its own computer.
+        let is_here_only = self.request.sets_up_a_browser();
+        let is_yes = |it: &DecisionKind| described(*it).1.starts_with("allow");
         self.request
             .options
             .iter()
+            .filter(|decision| !is_here_only || !is_yes(decision))
             .map(|decision| {
                 let name = match decision {
                     DecisionKind::AllowOnce if is_plan => "Yes, and ask before each step",
@@ -389,6 +393,9 @@ impl Waiting {
                 said("covers").map(|text| format!("A yes that lasts covers {}", line(text))),
             );
         }
+        if self.request.sets_up_a_browser() {
+            why.push("You can allow it on the computer it runs on.".into());
+        }
         tool.detail = (!why.is_empty()).then(|| why.join("\n"));
     }
 
@@ -432,7 +439,10 @@ impl Waiting {
                             return Err(NOT_ALL_SEEN.into());
                         }
                     }
-                    return Ok(Some(self.respond(self.request.options[at], None)));
+                    let mut all = self.request.options.iter();
+                    let decision = all.find(|it| described(**it).0 == id);
+                    let decision = *decision.ok_or(NOT_WAITING)?;
+                    return Ok(Some(self.respond(decision, None)));
                 }
                 let picked = self.questions.get(self.at).filter(|_| id != SKIP);
                 let picked = picked.and_then(|question| question.options.get(at));
@@ -568,6 +578,7 @@ fn is_empty(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use loft_protocol::SETS_UP_BROWSER;
     use serde_json::json;
 
     use super::*;
@@ -700,6 +711,30 @@ mod tests {
             json!("a"),
         ] {
             assert_eq!(ask(brought.clone()).is_cut, Some(true), "{brought}");
+        }
+    }
+
+    #[test]
+    fn a_browser_is_allowed_only_where_it_is_set_up() {
+        let why = json!({ SETS_UP_BROWSER: true, "decision_reason": "why" });
+        let mut request = request("r", RequestKind::ToolApproval, why);
+        request.options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
+        let ask = Waiting::new(request.clone()).ask(None);
+        let ids: Vec<_> = ask.options.iter().map(|one| one.id.as_str()).collect();
+        assert_eq!(ids, ["deny"]);
+        let why = "why\nYou can allow it on the computer it runs on.";
+        assert_eq!(ask.tool.detail.as_deref(), Some(why));
+        for is_phone in [true, false] {
+            let answer = |id| {
+                let mut waiting = Waiting::new(request.clone());
+                waiting.answer(Answer::Option(id), is_phone, None)
+            };
+            assert_eq!(answer("allow"), Err(NOT_WAITING.into()));
+            assert_eq!(answer("allowSession"), Err(NOT_WAITING.into()));
+            let Ok(Some(Request::RespondRequest { decision, .. })) = answer("deny") else {
+                panic!("no answer");
+            };
+            assert_eq!(decision, DecisionKind::Deny);
         }
     }
 

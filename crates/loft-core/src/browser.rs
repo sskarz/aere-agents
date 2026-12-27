@@ -189,8 +189,23 @@ impl Core {
     }
 
     /// A tab of the thread in the daemon's browser (started if need be), at
-    /// the size agents' tabs have until a viewer gives them theirs.
+    /// the size agents' tabs have until a viewer gives them theirs. Where
+    /// there is no browser the person is offered one.
     async fn open_page(
+        self: &Arc<Self>,
+        thread_id: &ThreadId,
+        which: pages::Which,
+    ) -> CoreResult<PageId> {
+        match self.open_page_now(thread_id, which.clone()).await {
+            Err(err) if err.code == ErrorCode::NoBrowser => {
+                self.offer_browser(thread_id).await?;
+                self.open_page_now(thread_id, which).await
+            }
+            opened => opened,
+        }
+    }
+
+    async fn open_page_now(
         self: &Arc<Self>,
         thread_id: &ThreadId,
         which: pages::Which,
@@ -337,8 +352,8 @@ impl Core {
         let running = self.pages.browser_running();
         let mut browser = json!({ "running": running });
         match (
-            self.browser_setup(thread_id),
-            pages::find_browser(configured.as_deref()),
+            self.browser_folder(thread_id),
+            self.pages.programs().current(configured.as_deref()),
         ) {
             (Err(err), _) => {
                 browser["available"] = json!(false);
@@ -350,15 +365,17 @@ impl Core {
             }
             (Ok(_), Err(problem)) => {
                 browser["available"] = json!(false);
-                browser["problem"] = json!(problem);
+                browser["problem"] = json!(problem.message);
                 browser["next_step"] = json!(if configured.is_some() {
                     "Settings ▸ Browser ▸ Browser in Agentloft names a program that isn't there. \
                      Ask the user to correct it, or to clear it so an installed Chrome is used, \
                      then try again."
+                } else if self.setup.impossible().is_some() {
+                    "None can be set up here. Ask the user to install Google Chrome \
+                     (google.com/chrome), then try again."
                 } else {
-                    "No Chrome-family browser was found on the computer Agentloft runs on. Ask \
-                     the user to install Google Chrome (or Chromium, Microsoft Edge or Brave) \
-                     there, or to choose an installed one in Settings ▸ Browser, then try again."
+                    "Open a page with browser_navigate: the user is then asked whether a \
+                     browser may be set up, and the page opens once it is."
                 });
             }
         }

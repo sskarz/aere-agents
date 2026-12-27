@@ -7,6 +7,7 @@
 
 mod handoff;
 mod responsive;
+mod setup;
 mod tools;
 pub use tools::{DEVICES, Device, DeviceKind, zoom_step};
 
@@ -27,8 +28,8 @@ use gpui_kit::{
     canvas, div, img, px,
 };
 use loft_protocol::{
-    FsRoot, ItemId, PageAction, PageButton, PageId, PageInfo, PageInput, PageMouse, PageNav,
-    Request, Response, ThreadId, ViewTheme, page_modifiers, thread_ref,
+    ErrorCode, FsRoot, ItemId, PageAction, PageButton, PageId, PageInfo, PageInput, PageMouse,
+    PageNav, Request, Response, ThreadId, ViewTheme, page_modifiers, thread_ref,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -255,6 +256,9 @@ pub struct PageView {
     pending_nav: Option<PageNav>,
     /// Why there is no page (it closed, or wouldn't open).
     note: Option<String>,
+    /// There is no browser for it (`setup.rs`); how many had been set up
+    /// when that was said.
+    no_browser: Option<u64>,
     /// The page as last pictured, and the subscription it came on.
     picture: Option<Arc<RenderImage>>,
     /// A picture is being decoded; the newest to arrive meanwhile waits.
@@ -339,6 +343,7 @@ impl PageView {
                     this.offline = false;
                     cx.notify();
                 }
+                this.follow_setup(cx);
             }),
             // The view going away stops watching the page. It doesn't close
             // browser tabs (the web client, an agent, or another window may be
@@ -381,6 +386,7 @@ impl PageView {
             opening: false,
             pending_nav: None,
             note: None,
+            no_browser: None,
             picture: None,
             decoding: false,
             waiting: None,
@@ -692,6 +698,7 @@ impl PageView {
     fn open(&mut self, size: (u32, u32, f32), cx: &mut Context<Self>) {
         self.opening = true;
         self.note = None;
+        self.no_browser = None;
         self.asked = Some(size);
         let body = match (&self.view, &self.file) {
             (Some(item), _) => {
@@ -754,7 +761,12 @@ impl PageView {
                 // Asked on a connection that ended meanwhile: the redraw
                 // below asks again on the one there is now.
                 Err(err) if lost_connection(&err) => {}
-                Err(err) => this.note = Some(err.message),
+                Err(err) => {
+                    if err.code == ErrorCode::NoBrowser {
+                        this.has_no_browser(cx);
+                    }
+                    this.note = Some(err.message);
+                }
             }
             cx.notify();
         });
@@ -1653,6 +1665,7 @@ impl PageView {
         let arrived = self.arrived.clone();
         let id = entity.entity_id();
         let body = match (&self.note, &self.picture) {
+            (Some(_), _) if self.no_browser.is_some() => self.setup_card(&p, cx),
             (Some(note), _) => v_flex()
                 .size_full()
                 .items_center()
@@ -1872,6 +1885,7 @@ impl Render for PageView {
         let (bounds, focus, entity) = (self.bounds.clone(), self.focus.clone(), cx.entity());
         let id = entity.entity_id();
         let body = match (&self.note, &self.picture) {
+            (Some(_), _) if self.no_browser.is_some() => self.setup_card(&p, cx),
             (Some(note), _) => v_flex()
                 .size_full()
                 .items_center()

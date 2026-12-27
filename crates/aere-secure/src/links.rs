@@ -8,7 +8,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::identity::{is_id, is_sign, read_32};
+use crate::identity::{clean_sign, is_id, read_32};
 use crate::names::clean_name;
 use crate::ssh::{SshKey, SshPublicKey};
 
@@ -91,14 +91,10 @@ impl Invite {
 
     fn from_json(json: &[u8]) -> Result<Self, LinkProblem> {
         let mut invite: Self = serde_json::from_slice(json).map_err(|_| LinkProblem::Unreadable)?;
-        if !is_sign(&invite.sign) {
-            return Err(LinkProblem::Unreadable);
-        }
+        invite.sign = clean_sign(&invite.sign).ok_or(LinkProblem::Unreadable)?;
         invite.route = clean_route(&invite.route).ok_or(LinkProblem::Unreadable)?;
         invite.name = clean_name(&invite.name);
-        // One of a few words. An app draws one that it doesn't know as a Mac.
-        invite.kind.retain(|one| one.is_ascii_alphanumeric());
-        invite.kind.truncate(MAX_KIND);
+        invite.kind = clean_kind(invite.kind);
         Ok(invite)
     }
 }
@@ -267,6 +263,13 @@ fn read<T>(
         Ok(Version { v }) if v > 1 => Err(LinkProblem::Newer),
         _ => Err(LinkProblem::Unreadable),
     }
+}
+
+/// Another machine says that it is this kind: one of a few words. An app draws one that it doesn't know as some computer.
+pub fn clean_kind(mut kind: String) -> String {
+    kind.retain(|one| one.is_ascii_alphanumeric());
+    kind.truncate(MAX_KIND);
+    kind
 }
 
 /// Another machine said this: only what can be an address, each once, and not too many. `None`: nothing of it can be used.

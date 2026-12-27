@@ -59,6 +59,8 @@ pub(crate) async fn serve(stream: Stalled<loft_client::local::ServerStream>, doo
             }
         }
     }
+    // It isn't here any more, however long the command takes.
+    drop(seat);
     leave(framed).await;
 }
 
