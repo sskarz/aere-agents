@@ -342,84 +342,107 @@ fn ready_to_tidy() -> Lab {
     lab
 }
 
-#[test]
-fn a_tidy_killed_or_failed_at_any_step_can_be_undone_or_done_again() {
+fn tidy_that_ends_at_any_step(then: Then) {
     let first = ready_to_tidy();
     let old = State::of(&first);
     let lab = first.copy();
     run_tidy(&lab).unwrap();
     let new = State::of(&lab);
-    for then in [Then::Dead, Then::Fine, Then::Full] {
-        let (mut olds, mut news) = (0, 0);
-        for steps in 0.. {
-            let lab = first.copy();
-            let (is_done, has_failed) = after(steps, then, || run_tidy(&lab).is_ok());
-            let state = State::of(&lab);
-            let snapshots = tidy(&lab).snapshots().unwrap();
-            let kept = snapshots.len();
-            if state == new {
-                news += 1;
-                assert_eq!(kept, 1, "{steps}");
-                tidy(&lab).undo(lab.now()).unwrap();
-                assert_eq!(State::of(&lab), old, "{steps}");
-            } else {
-                olds += 1;
-                assert_eq!(state, old, "half made after {steps} steps");
-                assert!(!is_done);
-                let tally = tidy(&lab).tally().unwrap();
-                assert_eq!(tally.chats, ["x"], "it is still due");
-                if then == Then::Fine {
-                    assert_eq!((kept, tally.last), (0, None), "{steps}");
-                } else if let Some(last) = tally.last {
-                    // An Undo that is offered can be done.
-                    let is_last =
-                        |kept: &crate::Snapshot| Some(&kept.name) == last.snapshot.as_ref();
-                    assert!(snapshots.iter().any(is_last), "{steps}");
-                }
-                run_tidy(&lab).unwrap();
+    let (mut olds, mut news) = (0, 0);
+    for steps in 0.. {
+        let lab = first.copy();
+        let (is_done, has_failed) = after(steps, then, || run_tidy(&lab).is_ok());
+        let state = State::of(&lab);
+        let snapshots = tidy(&lab).snapshots().unwrap();
+        let kept = snapshots.len();
+        if state == new {
+            news += 1;
+            assert_eq!(kept, 1, "{steps}");
+            tidy(&lab).undo(lab.now()).unwrap();
+            assert_eq!(State::of(&lab), old, "{steps}");
+        } else {
+            olds += 1;
+            assert_eq!(state, old, "half made after {steps} steps");
+            assert!(!is_done);
+            let tally = tidy(&lab).tally().unwrap();
+            assert_eq!(tally.chats, ["x"], "it is still due");
+            if then == Then::Fine {
+                assert_eq!((kept, tally.last), (0, None), "{steps}");
+            } else if let Some(last) = tally.last {
+                // An Undo that is offered can be done.
+                let is_last = |kept: &crate::Snapshot| Some(&kept.name) == last.snapshot.as_ref();
+                assert!(snapshots.iter().any(is_last), "{steps}");
             }
-            if !has_failed {
-                break;
-            }
+            run_tidy(&lab).unwrap();
         }
-        assert!(olds > 20 && news > 3, "{olds} old, {news} new");
+        if !has_failed {
+            break;
+        }
     }
+    assert!(olds > 20 && news > 3, "{olds} old, {news} new");
 }
 
 #[test]
-fn an_undo_killed_or_failed_at_any_step_can_be_done_again() {
+fn a_tidy_killed_at_any_step_can_be_undone_or_done_again() {
+    tidy_that_ends_at_any_step(Then::Dead);
+}
+
+#[test]
+fn a_tidy_that_fails_at_any_step_can_be_undone_or_done_again() {
+    tidy_that_ends_at_any_step(Then::Fine);
+}
+
+#[test]
+fn a_tidy_on_a_full_disk_can_be_undone_or_done_again() {
+    tidy_that_ends_at_any_step(Then::Full);
+}
+
+fn undo_that_ends_at_any_step(then: Then) {
     let first = ready_to_tidy();
     let old = State::of(&first);
     run_tidy(&first).unwrap();
     let tidied = State::of(&first);
-    for then in [Then::Dead, Then::Fine, Then::Full] {
-        let (mut before, mut done) = (0, 0);
-        for steps in 0.. {
-            let lab = first.copy();
-            let now = lab.now();
-            let (_, has_failed) = after(steps, then, || tidy(&lab).undo(now).is_ok());
-            let state = State::of(&lab);
-            if state == tidied {
-                before += 1;
-                if then == Then::Fine {
-                    // Nothing of a refused one stays.
-                    assert_eq!(tidy(&lab).snapshots().unwrap().len(), 1, "{steps}");
-                }
-            } else {
-                assert_eq!(state, old, "half made after {steps} steps");
+    let (mut before, mut done) = (0, 0);
+    for steps in 0.. {
+        let lab = first.copy();
+        let now = lab.now();
+        let (_, has_failed) = after(steps, then, || tidy(&lab).undo(now).is_ok());
+        let state = State::of(&lab);
+        if state == tidied {
+            before += 1;
+            if then == Then::Fine {
+                // Nothing of a refused one stays.
+                assert_eq!(tidy(&lab).snapshots().unwrap().len(), 1, "{steps}");
             }
-            if tidy(&lab).tally().unwrap().last.unwrap().undone {
-                done += 1;
-            } else {
-                tidy(&lab).undo(now).unwrap();
-            }
-            assert_eq!(State::of(&lab), old, "{steps}");
-            if !has_failed {
-                break;
-            }
+        } else {
+            assert_eq!(state, old, "half made after {steps} steps");
         }
-        assert!(before > 3 && done > 1, "{before} before, {done} done");
+        if tidy(&lab).tally().unwrap().last.unwrap().undone {
+            done += 1;
+        } else {
+            tidy(&lab).undo(now).unwrap();
+        }
+        assert_eq!(State::of(&lab), old, "{steps}");
+        if !has_failed {
+            break;
+        }
     }
+    assert!(before > 3 && done > 1, "{before} before, {done} done");
+}
+
+#[test]
+fn an_undo_killed_at_any_step_can_be_done_again() {
+    undo_that_ends_at_any_step(Then::Dead);
+}
+
+#[test]
+fn an_undo_that_fails_at_any_step_can_be_done_again() {
+    undo_that_ends_at_any_step(Then::Fine);
+}
+
+#[test]
+fn an_undo_on_a_full_disk_can_be_done_again() {
+    undo_that_ends_at_any_step(Then::Full);
 }
 
 #[test]
