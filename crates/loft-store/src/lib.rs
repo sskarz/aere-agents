@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! SQLite persistence (ADR-0006).
 //!
 //! Domain events are appended to `events` and applied to projection tables in
@@ -885,6 +886,7 @@ mod tests {
             cwd: project.root_path.clone(),
             model: None,
             permission_mode: None,
+            mode_id: None,
             effort: None,
             native_session_id: None,
             status: ThreadStatus::Idle,

@@ -5756,7 +5756,18 @@ impl WorkspaceView {
             .effort
             .as_deref()
             .map(|e| crate::model_picker::effort_label(e).to_owned());
-        let current_mode = model.thread.permission_mode;
+        // A mode of unknown reach is shown by its name alone.
+        let current_mode = model.thread.permission_mode.map(|level| {
+            let id = model.thread.mode_id.as_deref();
+            let modes = self.store.read(cx).modes.get(&model.thread.harness);
+            let modes = modes.map(Vec::as_slice).unwrap_or_default();
+            let known = id.is_none_or(|id| {
+                let picked = modes.iter().find(|m| m.id.as_deref() == Some(id));
+                picked.is_some_and(|m| m.level.is_some())
+            });
+            let name = crate::model_picker::mode_name(modes, Some(level), id);
+            (known.then_some(level), name)
+        });
         let harness = model.thread.harness.clone();
         let scroller_state = state.scroller.clone();
         let following = scroller_state.read(cx).is_following_tail();
@@ -6675,7 +6686,7 @@ impl WorkspaceView {
         harness: &HarnessId,
         model_name: String,
         effort_name: Option<String>,
-        mode: Option<loft_protocol::PermissionMode>,
+        mode: Option<(Option<loft_protocol::PermissionMode>, SharedString)>,
         p: &Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -6700,16 +6711,18 @@ impl WorkspaceView {
                             .child(div().text_color(p.muted_foreground).child(effort))
                     })
                     // The permission mode, when one is chosen.
-                    .when(mode.is_some(), |d| {
-                        let full = mode == Some(loft_protocol::PermissionMode::FullAccess);
+                    .when_some(mode, |d, (level, name)| {
+                        let full = level == Some(loft_protocol::PermissionMode::FullAccess);
                         d.child(div().text_color(p.faint_foreground).child("·"))
                             .child(
                                 h_flex()
                                     .gap_1()
                                     .items_center()
                                     .text_color(if full { p.warning } else { p.muted_foreground })
-                                    .child(Icon::new(crate::model_picker::mode_icon(mode)).xsmall())
-                                    .child(crate::model_picker::mode_short(mode)),
+                                    .child(
+                                        Icon::new(crate::model_picker::mode_icon(level)).xsmall(),
+                                    )
+                                    .child(name),
                             )
                     })
                     .child(
@@ -7763,7 +7776,7 @@ fn pill_button(
 pub(crate) fn mode_label(mode: Option<loft_protocol::PermissionMode>) -> &'static str {
     use loft_protocol::PermissionMode::*;
     match mode {
-        None => "Default permissions",
+        None => "The agent's own default",
         Some(ReadOnly) => "Read-only (plan)",
         Some(AskAll) => "Ask before acting",
         Some(AcceptEdits) => "Auto-accept edits",
@@ -9787,7 +9800,7 @@ const SETTINGS_TEMPLATE: &str = r##"# Agentloft settings — changes apply live.
 
 [harness.claude]
 # path = "auto"
-# default_permission_mode = "harness-default"
+# default_permission_mode = "auto"
 "##;
 
 /// A thread's numbers over all its turns: how full the context is now,

@@ -96,6 +96,8 @@ pub(crate) enum ThreadCmd {
     },
     SetPermissionMode {
         mode: Option<PermissionMode>,
+        /// The agent's own mode that was picked; `mode` is its level.
+        id: Option<String>,
         reply: Reply,
     },
     SetModel {
@@ -679,7 +681,7 @@ impl ThreadActor {
             } => {
                 let _ = reply.send(self.respond(request_id, decision, answer));
             }
-            ThreadCmd::SetPermissionMode { mode, reply } => {
+            ThreadCmd::SetPermissionMode { mode, id, reply } => {
                 let matches = self.session_matches_harness();
                 let restart = matches
                     && self.core.harness(&self.thread.harness).is_some_and(|h| {
@@ -693,6 +695,7 @@ impl ThreadActor {
                     return;
                 }
                 let previous = self.thread.permission_mode;
+                let previous_id = std::mem::replace(&mut self.thread.mode_id, id.clone());
                 self.thread.permission_mode = mode;
                 if previous.is_some() && mode.is_none() {
                     self.thread
@@ -704,10 +707,11 @@ impl ThreadActor {
                 let res = self.save_thread().map(|_| Response::Ok);
                 if res.is_err() {
                     self.thread.permission_mode = previous;
+                    self.thread.mode_id = previous_id;
                 } else if restart {
                     self.restart_session = true;
                 } else if matches && let Some(s) = &self.session {
-                    let _ = s.commands.send(SessionCommand::SetPermissionMode(mode));
+                    let _ = s.commands.send(SessionCommand::SetPermissionMode(mode, id));
                 }
                 let _ = reply.send(res);
             }
@@ -1018,6 +1022,8 @@ impl ThreadActor {
         self.thread.effort = effort
             .or_else(|| saved.as_ref().and_then(|s| s.effort.clone()))
             .or(default_effort);
+        // The other agent's name for the mode means nothing to this one.
+        self.thread.mode_id = None;
         if !started {
             self.thread.permission_mode = default_mode;
         }
@@ -1490,9 +1496,7 @@ impl ThreadActor {
     /// command was allowed for the project before, or the thread has full
     /// access (its agent could run it anyway).
     fn setup_needs_asking(&self, cmd: &str) -> bool {
-        let mode = self
-            .core
-            .mode_or_default(&self.thread.harness, self.thread.permission_mode);
+        let mode = crate::agent_limits::thread_level(self.thread.permission_mode);
         mode != PermissionMode::FullAccess
             && !self.core.setup_approved(&self.thread.project_id, cmd)
     }
@@ -2102,6 +2106,7 @@ impl ThreadActor {
                 && mode == Some(PermissionMode::AskAll));
             if let Some(mode) = mode.filter(|_| !keep) {
                 self.thread.permission_mode = Some(mode);
+                self.thread.mode_id = None;
                 self.save_thread()?;
             }
             // The agent leaves plan mode for the thread's mode (one it
@@ -2111,6 +2116,7 @@ impl ThreadActor {
             {
                 let _ = s.commands.send(SessionCommand::SetPermissionMode(
                     self.thread.permission_mode,
+                    self.thread.mode_id.clone(),
                 ));
             }
         }
@@ -2200,6 +2206,12 @@ impl ThreadActor {
             model: self.thread.model.clone(),
             effort: self.thread.effort.clone(),
             permission_mode: self.thread.permission_mode,
+            mode_id: self.thread.mode_id.clone(),
+            own_mode: self
+                .thread
+                .harness_sessions
+                .get(self.thread.harness.as_str())
+                .and_then(|s| s.own_mode.clone()),
             left_mode,
             resume: self.thread.native_session_id.clone(),
             new_session_id: new_session_id.clone(),
@@ -2692,6 +2704,20 @@ impl ThreadActor {
             HarnessEvent::LimitReached(hit) => self.limit_hit = Some(hit),
             HarnessEvent::Holds(holds) => self.holds = holds,
             HarnessEvent::CannotResume => self.cannot_resume = true,
+            HarnessEvent::ModesAvailable(modes) => {
+                if self.session_matches_harness() {
+                    self.core.set_modes(&self.thread.harness, modes);
+                }
+            }
+            HarnessEvent::OwnMode(id) if !self.session_matches_harness() => drop(id),
+            HarnessEvent::OwnMode(id) => {
+                let harness = self.thread.harness.as_str().to_owned();
+                let entry = self.thread.harness_sessions.entry(harness).or_default();
+                if entry.own_mode.as_ref() != Some(&id) {
+                    entry.own_mode = Some(id);
+                    self.save_thread()?;
+                }
+            }
             HarnessEvent::Title(title) => self.on_agents_title(&title)?,
             HarnessEvent::PromptSuggestion(text) => self.offer_suggestion(text),
             HarnessEvent::Notice { level, text } => {

@@ -71,8 +71,13 @@ const GOAL_RESUMED: &str = "Goal resumed: Codex picks it back up.";
 /// params.
 type Held = Box<(Pending, &'static str, Value)>;
 
-/// The model, effort and mode as picked.
-type Picks = (Option<String>, Option<String>, Option<PermissionMode>);
+/// The model, effort and mode (and Codex's own id for it) as picked.
+type Picks = (
+    Option<String>,
+    Option<String>,
+    Option<PermissionMode>,
+    Option<String>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryPart {
@@ -130,6 +135,8 @@ pub struct Translator {
     /// Reasoning effort, sent with every `turn/start`.
     pub effort: Option<String>,
     pub mode: Option<PermissionMode>,
+    /// The picked mode by Codex's own id, a permission profile.
+    pub mode_id: Option<String>,
     /// Codex may still have a model, an effort or a mode of ours though none
     /// is picked any more: it keeps the last one, also over a resume.
     left_model: bool,
@@ -688,7 +695,14 @@ impl Translator {
         if let Some(mode) = self.mode {
             let (approval, sandbox) = thread_policy(mode);
             params["approvalPolicy"] = json!(approval);
-            params["sandbox"] = json!(sandbox);
+            params["approvalsReviewer"] = json!(reviewer(mode));
+            match &self.mode_id {
+                Some(id) => {
+                    params["approvalPolicy"] = json!(profile_approval(mode));
+                    params["permissions"] = json!(id);
+                }
+                None => params["sandbox"] = json!(sandbox),
+            }
         } else if let Some(own) = self.defaults.as_ref().filter(|_| self.left_mode) {
             // As near as this request can say it; a turn says it in full.
             let sandbox = match own.pointer("/sandbox/type").and_then(Value::as_str) {
@@ -697,12 +711,20 @@ impl Translator {
                 _ => "read-only",
             };
             params["approvalPolicy"] = own["approvalPolicy"].clone();
+            if let Some(reviewer) = own.get("approvalsReviewer").filter(|r| !r.is_null()) {
+                params["approvalsReviewer"] = reviewer.clone();
+            }
             params["sandbox"] = json!(sandbox);
         }
     }
 
     fn picks(&self) -> Picks {
-        (self.model.clone(), self.effort.clone(), self.mode)
+        (
+            self.model.clone(),
+            self.effort.clone(),
+            self.mode,
+            self.mode_id.clone(),
+        )
     }
 
     /// Put the model, effort and mode for this turn and those after it into
@@ -713,13 +735,23 @@ impl Translator {
             let defaults = self.defaults.as_ref().filter(|_| left)?;
             defaults.get(key).filter(|v| !v.is_null()).cloned()
         };
-        let (approval, sandbox) = match self.mode.map(turn_policy) {
+        let (mut approval, sandbox) = match self.mode.map(turn_policy) {
             Some((approval, sandbox)) => (Some(approval), Some(sandbox)),
             None => (
                 own(self.left_mode, "approvalPolicy"),
                 own(self.left_mode, "sandbox"),
             ),
         };
+        let reviewer = match self.mode {
+            Some(mode) => Some(json!(reviewer(mode))),
+            None => own(self.left_mode, "approvalsReviewer"),
+        };
+        // Either a profile or a sandbox, never both.
+        let profile = self.mode.zip(self.mode_id.as_ref());
+        if let Some((mode, _)) = profile {
+            approval = Some(json!(profile_approval(mode)));
+        }
+        let sandbox = sandbox.filter(|_| profile.is_none());
         let model = self.model.as_ref().map(|m| json!(m));
         let effort = self.effort.as_ref().map(|e| json!(e));
         let mut any = false;
@@ -730,7 +762,9 @@ impl Translator {
                 effort.or_else(|| own(self.left_effort, "reasoningEffort")),
             ),
             ("approvalPolicy", approval),
+            ("approvalsReviewer", reviewer),
             ("sandboxPolicy", sandbox),
+            ("permissions", profile.map(|(_, id)| json!(id))),
         ] {
             if let Some(value) = value {
                 params[key] = value;
@@ -1236,6 +1270,11 @@ impl Translator {
         self.tell_goal()
     }
 
+    pub fn set_mode(&mut self, mode: Option<PermissionMode>, id: Option<String>) -> Vec<Out> {
+        self.mode_id = id;
+        self.set_permission_mode(mode)
+    }
+
     pub fn set_permission_mode(&mut self, mode: Option<PermissionMode>) -> Vec<Out> {
         self.left_mode |= self.mode.is_some();
         self.mode = mode;
@@ -1374,7 +1413,8 @@ impl Translator {
                     // A Codex that can't say asks, as the rest of the app
                     // takes a thread with no mode to do.
                     let (approval, sandbox) = turn_policy(PermissionMode::AskAll);
-                    self.defaults = Some(json!({"approvalPolicy": approval, "sandbox": sandbox}));
+                    self.defaults = Some(json!({"approvalPolicy": approval,
+                        "approvalsReviewer": "user", "sandbox": sandbox}));
                     out.push(Out::Event(HarnessEvent::Notice {
                         level: NoticeLevel::Warning,
                         text: "Codex didn't say which mode it has by itself, so it asks before each step.".into(),
@@ -2598,6 +2638,50 @@ fn turn_policy(mode: PermissionMode) -> (Value, Value) {
     (json!(approval), policy)
 }
 
+/// Codex asks when it wants out of the profile that was picked; with full
+/// access there is nothing to ask for.
+fn profile_approval(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::FullAccess => "never",
+        _ => "on-request",
+    }
+}
+
+/// Who answers what Codex asks: the person, but for its automatic mode, where
+/// Codex looks at it by itself. It keeps the last one it had, so it is said
+/// with every mode.
+fn reviewer(mode: PermissionMode) -> &'static str {
+    match mode {
+        PermissionMode::Auto => "auto_review",
+        _ => "user",
+    }
+}
+
+/// `permissionProfile/list` result → picker entries (without those an
+/// administrator doesn't allow). The person's own profiles are among them:
+/// how much those allow isn't known.
+pub fn modes(result: &Value) -> Vec<loft_protocol::ModeInfo> {
+    let listed = result["data"].as_array().into_iter().flatten();
+    loft_harness::modes::tidy(
+        listed
+            .filter(|p| p["allowed"].as_bool() != Some(false))
+            .filter_map(|p| {
+                let id = p["id"].as_str()?;
+                Some(loft_protocol::ModeInfo {
+                    level: match id {
+                        ":read-only" => Some(PermissionMode::ReadOnly),
+                        ":workspace" => Some(PermissionMode::Auto),
+                        ":danger-full-access" => Some(PermissionMode::FullAccess),
+                        _ => None,
+                    },
+                    description: p["description"].as_str().map(str::to_owned),
+                    id: Some(id.to_owned()),
+                    ..Default::default()
+                })
+            }),
+    )
+}
+
 /// `model/list` result → picker entries (hidden models left out).
 pub fn models(result: &Value) -> Vec<loft_protocol::ModelInfo> {
     result["data"]
@@ -3743,6 +3827,112 @@ mod tests {
     /// What sets Codex to work without a `turn/start` of ours runs with the
     /// mode picked last, not the one of the turn before.
     #[test]
+    fn modes_are_codexs_profiles() {
+        let list = modes(&json!({"data": [
+            {"id": ":read-only", "description": null, "allowed": true},
+            {"id": ":workspace", "description": "Works here", "allowed": true},
+            {"id": ":danger-full-access", "allowed": false},
+            {"id": "auto", "description": null, "allowed": true},
+            {"description": "no id"},
+        ], "nextCursor": null}));
+        let list: Vec<_> = list
+            .iter()
+            .map(|m| (m.id.as_deref().unwrap(), m.name.as_str(), m.level))
+            .collect();
+        assert_eq!(
+            list,
+            [
+                (":read-only", "Read only", Some(PermissionMode::ReadOnly)),
+                (":workspace", "Workspace", Some(PermissionMode::Auto)),
+                // The person's own, whatever it is called.
+                ("auto", "Auto", None),
+            ]
+        );
+        assert!(modes(&Value::Null).is_empty(), "too old to know them");
+    }
+
+    #[test]
+    fn a_profile_goes_by_its_id_and_never_with_a_sandbox() {
+        let sent = |out: Vec<Out>| -> Value {
+            let Some(Out::Send(v)) = out.last() else {
+                panic!("{out:?}")
+            };
+            v.clone()
+        };
+        for (level, id, approval, who) in [
+            (PermissionMode::ReadOnly, ":read-only", "on-request", "user"),
+            (
+                PermissionMode::Auto,
+                ":workspace",
+                "on-request",
+                "auto_review",
+            ),
+            (
+                PermissionMode::FullAccess,
+                ":danger-full-access",
+                "never",
+                "user",
+            ),
+            // One nobody knows: the person is asked.
+            (PermissionMode::ReadOnly, "mine", "on-request", "user"),
+        ] {
+            let mut t = Translator::new("/w".into(), None, None, None);
+            t.set_mode(Some(level), Some(id.into()));
+            let open = sent(t.open_thread());
+            assert_eq!(open["method"], "thread/start");
+            t.thread_id = Some("T1".into());
+            let turn = sent(t.start_turn("go"));
+            assert_eq!(turn["method"], "turn/start");
+            for (params, sandbox) in [
+                (&open["params"], "sandbox"),
+                (&turn["params"], "sandboxPolicy"),
+            ] {
+                assert_eq!(params["permissions"], id);
+                assert_eq!(params["approvalPolicy"], approval);
+                assert_eq!(params["approvalsReviewer"], who);
+                assert!(params.get(sandbox).is_none(), "{params}");
+            }
+        }
+    }
+
+    /// Codex keeps who answers its questions from one mode to the next.
+    #[test]
+    fn the_person_is_asked_again_after_the_automatic_mode() {
+        let mode = Some(PermissionMode::Auto);
+        let mut t = Translator::new("/w".into(), None, mode, None);
+        t.thread_id = Some("T1".into());
+        for (level, who) in [
+            (PermissionMode::AskAll, "user"),
+            (PermissionMode::Auto, "auto_review"),
+            (PermissionMode::AcceptEdits, "user"),
+            (PermissionMode::ReadOnly, "user"),
+        ] {
+            t.set_mode(Some(level), None);
+            let mut params = json!({});
+            assert!(t.choose_for_turns(&mut params));
+            assert_eq!(params["approvalsReviewer"], who, "{level:?}");
+            assert!(params.get("permissions").is_none());
+        }
+        // Back to what Codex has by itself.
+        t.defaults = Some(
+            json!({"approvalPolicy": "on-request", "approvalsReviewer": "own",
+            "sandbox": {"type": "readOnly"}}),
+        );
+        t.set_mode(None, None);
+        for take in [
+            Translator::choose_for_turns,
+            |t: &Translator, p: &mut Value| {
+                t.choose(p);
+                true
+            },
+        ] {
+            let mut params = json!({});
+            take(&t, &mut params);
+            assert_eq!(params["approvalsReviewer"], "own");
+        }
+    }
+
+    #[test]
     fn a_goal_or_a_review_runs_with_the_picked_mode() {
         let only = |out: &[Out]| {
             let sent: Vec<Value> = out
@@ -3775,7 +3965,8 @@ mod tests {
             assert_eq!(
                 settings["params"],
                 json!({"threadId": "T1", "model": "m", "effort": "high",
-                    "approvalPolicy": "untrusted", "sandboxPolicy": {"type": "readOnly"}})
+                    "approvalPolicy": "untrusted", "approvalsReviewer": "user",
+                    "sandboxPolicy": {"type": "readOnly"}})
             );
             let taken = json!({"id": settings["id"], "result": {}});
             assert_eq!(only(&t.on_value(&taken))["method"], method);

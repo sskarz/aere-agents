@@ -2125,6 +2125,7 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
         env.client.request(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(mode),
+            id: None,
         })
     };
     set_mode(PermissionMode::AcceptEdits).await.unwrap();

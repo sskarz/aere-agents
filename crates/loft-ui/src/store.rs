@@ -690,6 +690,8 @@ pub struct AppStore {
     pub inbox_read: HashMap<ThreadId, i64>,
     /// Model pickers' options per harness (`ListModels`).
     pub models: HashMap<HarnessId, Vec<loft_protocol::ModelInfo>>,
+    /// The modes each harness offers, from the same answers.
+    pub modes: HashMap<HarnessId, Vec<loft_protocol::ModeInfo>>,
     /// Why the last `ListModels` for a harness failed.
     model_errors: HashMap<HarnessId, String>,
     /// Harnesses with an in-flight `ListModels` request (value = generation).
@@ -810,6 +812,7 @@ impl AppStore {
             unread: Default::default(),
             inbox_read,
             models: HashMap::new(),
+            modes: HashMap::new(),
             model_errors: HashMap::new(),
             models_loading: HashMap::new(),
             models_req_gen: 0,
@@ -1083,8 +1086,9 @@ impl AppStore {
             }
             store.models_loading.remove(&harness);
             match result {
-                Ok(Response::Models { models }) => {
+                Ok(Response::Models { models, modes }) => {
                     store.model_errors.remove(&harness);
+                    store.modes.insert(harness.clone(), modes);
                     store.models.insert(harness, models);
                 }
                 Ok(_) => {}
@@ -3137,10 +3141,15 @@ impl AppStore {
         &mut self,
         thread_id: ThreadId,
         mode: Option<loft_protocol::PermissionMode>,
+        id: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.request(
-            Request::SetPermissionMode { thread_id, mode },
+            Request::SetPermissionMode {
+                thread_id,
+                mode,
+                id,
+            },
             cx,
             |_, _, _| {},
         );

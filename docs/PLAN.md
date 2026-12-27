@@ -33,7 +33,7 @@ Agentloft is a native desktop app, written in Rust with GPUI, that runs several 
 | 13 | **Agents can read other threads** through a built-in, read-only **Agentloft MCP server** attached to every harness. | Decided | [0013](adr/0013-agentloft-mcp-cross-thread-context.md) |
 | 14 | **Remote access** over the user's own **Tailscale** tailnet, or an SSH tunnel. Devices must be paired; nothing is exposed publicly. | SSH built; Tailscale dropped for Cloudflare Tunnel + Google sign-in ([0019](adr/0019-website-and-cloudflare-tunnel.md)) | [0014](adr/0014-remote-access-tailscale.md) |
 | — | Worktree default **`ask`**; branches named **`agentloft/<thread-slug>`**; cross-provider handoff uses a **deterministic digest**; merge-back offers **both local squash-merge and a `gh` PR**. | Decided | §2.8, §5.2 |
-| — | Permission mode: **the harness's own default** unless the user sets a per-harness default in settings, or a per-thread override. | Decided | §2.7 |
+| — | Permission mode (changed for Aere Agents, see `docs/agents.md`): **the harness's own Auto**, or its own default if it has none, unless the user sets a per-harness default in settings, or a per-thread override. | Decided | §2.7 |
 | — | Telemetry: **none**. A `loft-telemetry` no-op trait is the seam for opt-in telemetry later. | Decided | §8 |
 | — | Importing existing Claude and Codex history: **not now**. | Decided | §8 |
 | — | Signing and notarization: **deferred**. Distribute as a direct download. | Decided | §6 |
@@ -368,7 +368,7 @@ Pre-assigning `--session-id` means the native ID is known before the first byte 
 
 ### 2.7 Cross-provider mapping
 
-**Permission modes.** The default is **the harness's own default**: Agentloft passes no mode flag, so `~/.claude/settings.json` and `~/.codex/config.toml` apply. Settings let the user set a per-harness default, and each thread can override it from the composer footer. Agentloft's canonical modes:
+**Permission modes.** The default is the harness's own Auto (`docs/agents.md`, which also says how an agent's own modes are listed and picked). With `"harness-default"` Agentloft passes no mode flag, so `~/.claude/settings.json` and `~/.codex/config.toml` apply. Settings let the user set a per-harness default, and each thread can override it from the composer footer. Agentloft's canonical modes:
 
 | Agentloft mode | Claude `--permission-mode` | Codex `approvalPolicy` + `sandbox` | ACP |
 |---|---|---|---|
@@ -600,12 +600,12 @@ branch_prefix = "agentloft/"
 [harness.claude]
 path = "auto"               # or absolute path
 default_model = "auto"      # auto = harness default
-default_permission_mode = "harness-default"
+default_permission_mode = "auto"
 idle_timeout_minutes = 10   # with nothing to do; 0 = never ended
 
 [harness.codex]
 path = "auto"
-default_permission_mode = "harness-default"
+default_permission_mode = "auto"
 process_mode = "shared"     # shared | per-thread
 
 [[harness.acp]]

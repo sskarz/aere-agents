@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Workbench wire types: file system, diffs, terminals and client calls.
 
 use crate::ids::{ItemId, ProjectId, TerminalId, ThreadId, TurnId};
@@ -262,6 +263,23 @@ pub struct ModelInfo {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+}
+
+/// A mode an agent offers for how much it may do, as the agent itself lists
+/// it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModeInfo {
+    /// The agent's own id for it, for `SetPermissionMode`. `None`: not in
+    /// the agent's list, but something it can be started with, picked by its
+    /// `level`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// How much it lets the agent do; `None` = not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<crate::PermissionMode>,
 }
 
 /// Whether a harness's CLI is installed (Settings → Agents, onboarding).

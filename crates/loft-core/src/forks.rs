@@ -102,23 +102,18 @@ impl Core {
         }
         // Never more than the spawning thread's own mode: its agent's tools
         // here are allowed without asking (`agent_limits`).
-        let have = self.mode_or_default(&parent.harness, parent.permission_mode);
         let permission_mode = match spec.permission_mode {
             Some(wanted) => {
                 self.check_agent_grants(&parent.id, wanted, "the new thread")?;
                 Some(wanted)
             }
-            None => {
-                let inherited = parent.permission_mode;
-                let would = self.mode_or_default(&harness, inherited);
-                if crate::agent_limits::rank(would) > crate::agent_limits::rank(have) {
-                    Some(have)
-                } else {
-                    inherited
-                }
-            }
+            None => parent.permission_mode,
         };
         let same = harness == parent.harness;
+        // The parent's own mode by the agent's name for it, for the same agent.
+        let mode_id = (same && spec.permission_mode.is_none())
+            .then(|| parent.mode_id.clone())
+            .flatten();
         let (default_model, _, default_effort) = crate::thread_defaults(&self.config(), &harness);
         let model = spec.model.or_else(|| {
             if same {
@@ -216,6 +211,7 @@ impl Core {
             cwd,
             model,
             permission_mode,
+            mode_id,
             effort,
             native_session_id: None,
             status: ThreadStatus::Idle,
@@ -376,7 +372,9 @@ impl Core {
             harness,
             cwd,
             model: same.then(|| parent.model.clone()).flatten(),
-            permission_mode: same.then_some(parent.permission_mode).flatten(),
+            // Another agent goes on in its own mode for the same level.
+            permission_mode: parent.permission_mode,
+            mode_id: same.then(|| parent.mode_id.clone()).flatten(),
             effort: same.then(|| parent.effort.clone()).flatten(),
             native_session_id: None,
             status: ThreadStatus::Idle,

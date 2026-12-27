@@ -15,7 +15,8 @@ pub mod translate;
 use anyhow::{Context as _, Result};
 use loft_harness::process::{StderrTail, configure_group, stop_child};
 use loft_harness::{
-    Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
+    Capabilities, Harness, HarnessEvent, Offered, SessionCommand, SessionConfig, SessionEnds,
+    SessionHandle,
 };
 use loft_protocol::{HarnessId, PermissionMode};
 use std::collections::HashMap;
@@ -324,7 +325,8 @@ fn probe_session(
     env: &HashMap<String, String>,
     auth_hint: Option<&str>,
     wait_for_models: bool,
-) -> Result<Vec<loft_protocol::ModelInfo>> {
+    agent: &str,
+) -> Result<Offered> {
     // An empty folder of the user's own, not the shared `/tmp` (on Linux)
     // whose project settings anyone could have planted.
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
@@ -363,6 +365,7 @@ fn probe_session(
         }
     }
     let mut models = translate::offered_models(&session);
+    let modes = translate::offered_modes(&session, agent);
     let mut next = 2;
     // Kiro publishes each model's efforts and default in its model list,
     // even if the current model (e.g. Auto) has no effort selector.
@@ -394,7 +397,7 @@ fn probe_session(
         }
     }
     probe.close_session(next, &init, &id);
-    Ok(models)
+    Ok(Offered { models, modes })
 }
 
 /// The slash commands a short-lived session advertises for `cwd` via ACP's
@@ -565,7 +568,7 @@ impl Harness for AcpHarness {
         &self,
         env: &HashMap<String, String>,
         binary: Option<PathBuf>,
-    ) -> Result<Vec<loft_protocol::ModelInfo>> {
+    ) -> Result<Offered> {
         let binary = match binary {
             Some(b) => b,
             None => self.which(env)?,
@@ -576,6 +579,7 @@ impl Harness for AcpHarness {
             env,
             self.auth_hint,
             self.id == HarnessId::KIRO,
+            &self.id,
         )
     }
 
@@ -644,6 +648,10 @@ impl Harness for AcpHarness {
             cfg.resume.clone(),
             cfg.mcp_servers.clone(),
         );
+        translator.id = self.id.clone();
+        translator.mode_id = cfg.mode_id.clone();
+        translator.own_mode = cfg.own_mode.clone();
+        translator.left_mode = cfg.left_mode;
         translator.is_antigravity = self.id == HarnessId::ANTIGRAVITY;
         translator.is_kiro = self.id == HarnessId::KIRO;
         translator.auth_hint = self.auth_hint.map(str::to_owned);
@@ -935,7 +943,7 @@ async fn run(
                     }) => t.respond_with(&native_request_id, decision, reply.as_ref()),
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
                     Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
-                    Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
+                    Some(SessionCommand::SetPermissionMode(mode, id)) => t.set_mode(mode, id),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 }
             }
@@ -1049,6 +1057,8 @@ mod tests {
             cwd: ".".into(),
             model: None,
             permission_mode: None,
+            mode_id: None,
+            own_mode: None,
             effort: None,
             resume: None,
             new_session_id: None,
@@ -1345,11 +1355,12 @@ read l
             .list_models(&env, Some(agent))
             .unwrap();
         let ids: Vec<_> = models
+            .models
             .iter()
             .map(|m| (m.id.as_str(), m.is_default))
             .collect();
         assert_eq!(ids, vec![("p/a", false), ("p/b", true)]);
-        assert_eq!(models[0].display_name, "A");
+        assert_eq!(models.models[0].display_name, "A");
         let after = std::fs::read_to_string(&log).unwrap();
         assert!(after.contains(r#""method":"session/delete""#), "{after}");
         assert!(after.contains(r#""sessionId":"s1""#), "{after}");

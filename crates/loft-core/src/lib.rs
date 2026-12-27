@@ -280,6 +280,9 @@ pub struct Core {
         Mutex<HashMap<String, (std::time::Instant, loft_protocol::HarnessStatus)>>,
     /// `ListModels` answers per harness (probing Codex starts its CLI).
     models: Mutex<HashMap<String, Vec<loft_protocol::ModelInfo>>>,
+    /// The modes each harness offers, from the same answers and from its
+    /// sessions.
+    modes: Mutex<HashMap<String, Vec<loft_protocol::ModeInfo>>>,
     /// Harnesses whose `list_models` answered (with effort levels, which a
     /// session's own list lacks).
     models_listed: Mutex<std::collections::HashSet<String>>,
@@ -508,6 +511,7 @@ impl Core {
             config: std::sync::RwLock::new(opts.config.clone()),
             env: std::sync::RwLock::new(opts.env.clone()),
             harness_status_cache: Mutex::new(HashMap::new()),
+            modes: Mutex::default(),
             models: Mutex::new(HashMap::new()),
             models_listed: Mutex::new(Default::default()),
             commands: Mutex::new(HashMap::new()),
@@ -1059,6 +1063,50 @@ impl Core {
         all.insert(harness.as_str().to_owned(), models);
     }
 
+    pub(crate) fn set_modes(&self, harness: &HarnessId, modes: Vec<loft_protocol::ModeInfo>) {
+        let modes = loft_harness::modes::tidy(modes);
+        if !modes.is_empty() {
+            lock(&self.modes).insert(harness.as_str().to_owned(), modes);
+        }
+    }
+
+    /// The modes `harness` was last heard to offer.
+    fn modes(&self, harness: &HarnessId) -> Vec<loft_protocol::ModeInfo> {
+        lock(&self.modes)
+            .get(harness.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// How much the mode `id` of a thread's agent lets it do, by the list
+    /// the agent gives: one it doesn't say, or whose name nobody knows,
+    /// counts as the least. Refused if the agent has no such mode.
+    async fn mode_level(
+        &self,
+        thread: &ThreadId,
+        id: &str,
+    ) -> CoreResult<loft_protocol::PermissionMode> {
+        let harness = self
+            .with_store(|s| s.thread(thread))?
+            .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?
+            .harness;
+        if self.modes(&harness).is_empty() {
+            // After a restart nothing has asked the agent yet.
+            self.list_models(&harness, false).await?;
+        }
+        let modes = self.modes(&harness);
+        let mode = modes.iter().find(|m| m.id.as_deref() == Some(id));
+        let mode = mode.ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::BadRequest,
+                "the agent has no such mode (any more)",
+            )
+        })?;
+        Ok(mode
+            .level
+            .unwrap_or(loft_protocol::PermissionMode::ReadOnly))
+    }
+
     /// Slash commands a live session reported for `(harness, cwd)`.
     pub(crate) fn set_commands(
         &self,
@@ -1120,6 +1168,7 @@ impl Core {
         {
             return Ok(Response::Models {
                 models: models.clone(),
+                modes: self.modes(harness),
             });
         }
         let h = self.harness(harness).ok_or_else(|| {
@@ -1136,12 +1185,16 @@ impl Core {
             .await
             .map_err(internal)?
         {
-            Ok(models) => models,
+            Ok(offered) => {
+                self.set_modes(harness, offered.modes);
+                offered.models
+            }
             // What a session reported is better than nothing when loading
             // passively; an explicit refresh surfaces the error.
             Err(_) if !refresh && cached.is_some() => {
                 return Ok(Response::Models {
                     models: cached.unwrap_or_default(),
+                    modes: self.modes(harness),
                 });
             }
             Err(e) => return Err(ErrorBody::new(ErrorCode::Harness, format!("{e:#}"))),
@@ -1151,11 +1204,15 @@ impl Core {
         if models.is_empty() {
             return Ok(Response::Models {
                 models: cached.unwrap_or_default(),
+                modes: self.modes(harness),
             });
         }
         lock(&self.models).insert(harness.as_str().to_owned(), models.clone());
         lock(&self.models_listed).insert(harness.as_str().to_owned());
-        Ok(Response::Models { models })
+        Ok(Response::Models {
+            models,
+            modes: self.modes(harness),
+        })
     }
 
     /// The commands `harness` offers in `cwd` (asked without a session;
@@ -1525,7 +1582,7 @@ impl Core {
             .filter(|p| p.is_absolute())
             .collect();
         let any_local_file = thread.is_some_and(|t| {
-            self.mode_or_default(&t.harness, t.permission_mode)
+            agent_limits::thread_level(t.permission_mode)
                 == loft_protocol::PermissionMode::FullAccess
         });
         pages::DriveOptions {
@@ -1957,9 +2014,20 @@ impl Core {
                 })
                 .await
             }
-            Request::SetPermissionMode { thread_id, mode } => {
+            Request::SetPermissionMode {
+                thread_id,
+                mode,
+                id,
+            } => {
+                // How much one of the agent's own modes allows is what the
+                // agent's list says, never the caller.
+                let mode = match &id {
+                    Some(id) => Some(self.mode_level(&thread_id, id).await?),
+                    None => mode,
+                };
                 self.thread_call(&thread_id, |reply| ThreadCmd::SetPermissionMode {
                     mode,
+                    id,
                     reply,
                 })
                 .await
@@ -2890,6 +2958,7 @@ impl Core {
             cwd: project.root_path,
             model,
             permission_mode,
+            mode_id: None,
             effort,
             native_session_id: None,
             status: ThreadStatus::Idle,

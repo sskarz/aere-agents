@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Automations: a prompt that starts a thread on a schedule.
 //!
 //! The daemon keeps them (the `automations` table, `Event::Automation*`)
@@ -302,6 +303,7 @@ impl Core {
                 .or_else(|| project.defaults.model.clone().filter(|_| own))
                 .or(model),
             permission_mode: a.spec.permission_mode.or(mode),
+            mode_id: None,
             effort: a
                 .spec
                 .effort

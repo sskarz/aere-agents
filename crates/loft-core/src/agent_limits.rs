@@ -40,6 +40,12 @@ pub(crate) fn rank(mode: PermissionMode) -> u8 {
     }
 }
 
+/// What a thread's mode counts as. One left to the agent itself (`None`)
+/// counts as asking, whatever the agent's own settings say.
+pub(crate) fn thread_level(mode: Option<PermissionMode>) -> PermissionMode {
+    mode.unwrap_or(PermissionMode::AskAll)
+}
+
 fn label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => "read-only",
@@ -77,15 +83,14 @@ fn harmless(key: &str) -> bool {
 }
 
 impl Core {
-    /// The mode `harness` runs with when `mode` is unset: the user's
-    /// default for it, else asking.
+    /// The mode a new thread of `harness` runs with when `mode` is unset:
+    /// the user's default for it.
     pub(crate) fn mode_or_default(
         &self,
         harness: &HarnessId,
         mode: Option<PermissionMode>,
     ) -> PermissionMode {
-        mode.or_else(|| crate::thread_defaults(&self.config(), harness).1)
-            .unwrap_or(PermissionMode::AskAll)
+        thread_level(mode.or_else(|| crate::thread_defaults(&self.config(), harness).1))
     }
 
     /// The mode thread `id`'s agent runs with.
@@ -93,7 +98,7 @@ impl Core {
         let thread = self
             .with_store(|s| s.thread(id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "thread not found"))?;
-        let mode = self.mode_or_default(&thread.harness, thread.permission_mode);
+        let mode = thread_level(thread.permission_mode);
         Ok((thread, mode))
     }
 
@@ -201,9 +206,10 @@ impl Core {
         }
         let parts: Vec<&str> = key.split('.').collect();
         if let ["harness", agent, "default_permission_mode"] = parts.as_slice() {
-            // Reset: the agent's own default, which asks.
             let wanted = match value {
-                serde_json::Value::Null => PermissionMode::AskAll,
+                // Reset, to what the setting is by itself.
+                serde_json::Value::Null => PermissionMode::Auto,
+                v if v == "harness-default" => thread_level(None),
                 v => serde_json::from_value(v.clone()).map_err(|_| {
                     ErrorBody::new(ErrorCode::BadRequest, format!("`{v}` isn't a mode"))
                 })?,

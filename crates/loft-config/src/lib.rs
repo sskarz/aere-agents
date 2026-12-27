@@ -1059,7 +1059,9 @@ pub struct HarnessConfig {
     pub path: String,
     /// `"auto"` = the harness's own default model.
     pub default_model: String,
-    /// `"harness-default"` or one of the canonical modes.
+    /// One of the canonical modes: `"auto"` is the agent's own mode for
+    /// working by itself, or what it has by itself if it lists none.
+    /// `"harness-default"` = always what it has by itself.
     pub default_permission_mode: String,
     /// Reasoning effort for new threads; `"auto"` = the model's default.
     pub default_effort: String,
@@ -1081,7 +1083,7 @@ impl Default for HarnessConfig {
         Self {
             path: "auto".into(),
             default_model: "auto".into(),
-            default_permission_mode: "harness-default".into(),
+            default_permission_mode: "auto".into(),
             default_effort: "auto".into(),
             idle_timeout_minutes: 10,
             extra_args: Vec::new(),

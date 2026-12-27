@@ -53,6 +53,10 @@ const VIEW_STEP: usize = 240;
 
 #[derive(Debug, Default)]
 pub struct Translator {
+    /// The mode Claude was started in, until it says which one it has.
+    pub started_in: Option<String>,
+    /// The mode that was asked for last, and the request for it.
+    mode_query: Option<(String, String)>,
     /// How full the main conversation's context is, as last reported.
     context: Option<ContextUse>,
     /// (api message id, block index) → (native item id, channel).
@@ -356,9 +360,10 @@ impl Translator {
         }))]
     }
 
-    pub fn set_permission_mode(&mut self, mode: Option<PermissionMode>) -> Vec<Out> {
+    pub fn set_mode(&mut self, mode: Option<PermissionMode>, id: Option<String>) -> Vec<Out> {
+        let mode = mode_arg(mode, id.as_deref()).unwrap_or_else(|| "default".into());
         let id = self.next_request_id();
-        let mode = mode.map(permission_mode_arg).unwrap_or("default");
+        self.mode_query = Some((id.clone(), mode.clone()));
         vec![Out::Send(json!({
             "type": "control_request", "request_id": id,
             "request": {"subtype": "set_permission_mode", "mode": mode}
@@ -1391,10 +1396,46 @@ impl Translator {
                 result,
             }];
         }
+        if let Some((_, mode)) = self
+            .mode_query
+            .take_if(|(ours, _)| Some(ours.as_str()) == id)
+        {
+            let why = v.pointer("/response/error").and_then(Value::as_str);
+            return why
+                .map(|why| {
+                    Out::Event(HarnessEvent::Notice {
+                        level: NoticeLevel::Warning,
+                        text: format!(
+                            "Claude Code didn't switch to {} and stays in the mode it had: {why}",
+                            loft_harness::modes::name(&mode)
+                        ),
+                    })
+                })
+                .into_iter()
+                .collect();
+        }
         if v.pointer("/response/response/commands").is_some() {
+            let mut out = Vec::new();
+            let has = v.pointer("/response/response/current_permission_mode");
+            if let (Some(asked), Some(has)) = (self.started_in.take(), has.and_then(Value::as_str))
+                && !same_mode(&asked, has)
+            {
+                // Not for this model or account, or an administrator's no.
+                out.push(Out::Event(HarnessEvent::Notice {
+                    level: NoticeLevel::Warning,
+                    text: format!(
+                        "Claude Code works in its mode “{}”: it doesn't have “{}” here.",
+                        loft_harness::modes::name(has),
+                        loft_harness::modes::name(&asked)
+                    ),
+                }));
+            }
             let commands = commands(v);
             if !commands.is_empty() {
-                return vec![Out::Event(HarnessEvent::CommandsAvailable(commands))];
+                out.push(Out::Event(HarnessEvent::CommandsAvailable(commands)));
+            }
+            if !out.is_empty() {
+                return out;
             }
         }
         if v.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
@@ -1655,7 +1696,38 @@ fn add_usage(a: Option<Usage>, b: Option<Usage>) -> Option<Usage> {
     })
 }
 
-pub fn permission_mode_arg(mode: PermissionMode) -> &'static str {
+/// What Claude Code calls the mode: the picked one's own id, else the one
+/// for the level.
+pub fn mode_arg(mode: Option<PermissionMode>, id: Option<&str>) -> Option<String> {
+    id.or_else(|| mode.map(permission_mode_arg))
+        .map(str::to_owned)
+}
+
+/// Claude Code has two names for the mode that asks.
+fn same_mode(a: &str, b: &str) -> bool {
+    let one = |m| if m == "default" { "manual" } else { m };
+    one(a) == one(b)
+}
+
+/// The modes in `claude --help`: `--permission-mode <mode>  … (choices:
+/// "acceptEdits", "auto", …)`.
+pub fn modes(help: &str) -> Vec<loft_protocol::ModeInfo> {
+    let choices = || {
+        let (_, option) = help.split_once("--permission-mode <")?;
+        // Its own text, up to the next option.
+        let option = option.split("\n  -").next()?;
+        let (_, choices) = option.split_once("(choices:")?;
+        Some(choices.split_once(')')?.0)
+    };
+    let ids = choices().unwrap_or_default().split('"').skip(1).step_by(2);
+    loft_harness::modes::tidy(ids.map(|id| loft_protocol::ModeInfo {
+        level: loft_harness::modes::level(id),
+        id: Some(id.to_owned()),
+        ..Default::default()
+    }))
+}
+
+fn permission_mode_arg(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => "plan",
         PermissionMode::AskAll => "default",
@@ -1823,6 +1895,108 @@ pub fn models(response: &Value) -> Vec<loft_protocol::ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modes_come_from_the_help() {
+        // As `claude --help` (2.1.358) prints it.
+        let help = r#"
+  -p, --print                           Print response and exit
+  --permission-mode <mode>              Permission mode to use for the session
+                                        (choices: "acceptEdits", "auto",
+                                        "bypassPermissions", "manual",
+                                        "dontAsk", "plan")
+  --output-format <format>              Output format (choices: "text", "json")
+"#;
+        let list: Vec<_> = modes(help)
+            .into_iter()
+            .map(|m| (m.id.unwrap(), m.name, m.level))
+            .collect();
+        let want = |id: &str, name: &str, level| (id.to_owned(), name.to_owned(), level);
+        assert_eq!(
+            list,
+            [
+                want(
+                    "acceptEdits",
+                    "Accept edits",
+                    Some(PermissionMode::AcceptEdits)
+                ),
+                want("auto", "Auto", Some(PermissionMode::Auto)),
+                want(
+                    "bypassPermissions",
+                    "Bypass permissions",
+                    Some(PermissionMode::FullAccess)
+                ),
+                want("manual", "Manual", Some(PermissionMode::AskAll)),
+                want("dontAsk", "Dont ask", None),
+                want("plan", "Plan", Some(PermissionMode::ReadOnly)),
+            ]
+        );
+        // Never the choices of another option.
+        let without = help.replace("(choices: \"acceptEdits\", \"auto\",", "(one of");
+        for help in [
+            "",
+            "--permission-mode <",
+            "--permission-mode <mode> (choices:",
+            &without,
+        ] {
+            assert!(modes(help).is_empty(), "{help}");
+        }
+    }
+
+    #[test]
+    fn a_mode_claude_does_not_take_is_said() {
+        let notices = |out: Vec<Out>| -> Vec<String> {
+            out.into_iter()
+                .filter_map(|o| match o {
+                    Out::Event(HarnessEvent::Notice { text, .. }) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        // At the start: the answer to `initialize` says which one it is in.
+        let answer = |mode: &str| {
+            json!({"type": "control_response", "response": {"subtype": "success", "request_id": "x",
+                "response": {"commands": [], "current_permission_mode": mode}}})
+        };
+        for (asked, has, said) in [
+            (Some("auto"), "default", true),
+            (Some("auto"), "auto", false),
+            (Some("default"), "manual", false),
+            (Some("manual"), "default", false),
+            (None, "plan", false),
+        ] {
+            let mut t = Translator::new();
+            t.started_in = asked.map(str::to_owned);
+            let texts = notices(t.on_value(&answer(has)));
+            assert_eq!(texts.len(), usize::from(said), "{asked:?} {has}: {texts:?}");
+            assert!(notices(t.on_value(&answer("other"))).is_empty(), "once");
+        }
+        // Later: Claude's no to the switch, by the mode's own id.
+        let mut t = Translator::new();
+        let ask = |t: &mut Translator, id: &str| {
+            let out = t.set_mode(Some(PermissionMode::ReadOnly), Some(id.into()));
+            let [Out::Send(v)] = &out[..] else {
+                panic!("{out:?}")
+            };
+            assert_eq!(
+                v["request"],
+                json!({"subtype": "set_permission_mode", "mode": id})
+            );
+            v["request_id"].clone()
+        };
+        let reply = |id: &Value, subtype: &str| {
+            let mut response = json!({"subtype": subtype, "request_id": id});
+            if subtype == "error" {
+                response["error"] = json!("not now");
+            }
+            json!({"type": "control_response", "response": response})
+        };
+        let id = ask(&mut t, "dontAsk");
+        assert!(notices(t.on_value(&reply(&id, "success"))).is_empty());
+        let id = ask(&mut t, "dontAsk");
+        let texts = notices(t.on_value(&reply(&id, "error")));
+        assert!(matches!(&texts[..], [t] if t.contains("Dont ask") && t.contains("not now")));
+    }
 
     #[test]
     fn model_catalog_from_initialize() {
@@ -3046,7 +3220,7 @@ mod tests {
         for (tool, mode) in tools.iter().flat_map(|t| modes.map(|m| (*t, m))) {
             n += 1;
             let mut t = Translator::new();
-            t.set_permission_mode(mode);
+            t.set_mode(mode, None);
             // Outside a turn and for a subagent, too.
             if n % 2 == 0 {
                 t.start_turn("go");

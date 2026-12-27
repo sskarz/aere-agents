@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Wire types shared by `agentloftd` and its clients (PLAN §1.6).
 //!
 //! Everything here is plain serde data: no I/O, no async, no GPUI. Frames are
@@ -294,9 +295,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reply: Option<RequestReply>,
     },
+    /// Pick a mode: one of the agent's own by its `id` (`ModeInfo`), else
+    /// the one of the agent's that fits `mode`, else (`None`) whatever the
+    /// agent has by itself.
     SetPermissionMode {
         thread_id: ThreadId,
         mode: Option<PermissionMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     /// Switch the model (`None` = the harness default). Applies from the
     /// next turn (Claude switches live).
@@ -1350,6 +1356,9 @@ pub enum Response {
     },
     Models {
         models: Vec<ModelInfo>,
+        /// The modes the agent offers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        modes: Vec<ModeInfo>,
     },
     Commands {
         commands: Vec<SlashCommandInfo>,

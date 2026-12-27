@@ -6,7 +6,8 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 
 - The person's own environment, the way their login shell sets it up, and the folder of the thread.
 - Aere's tools, as one MCP server named `agentloft`. The notes that say when to use them come with the server, not with the prompt.
-- The model, the effort and the mode the person picked. Nothing is sent for one they didn't pick.
+- The model and the effort the person picked. Nothing is sent for one they didn't pick.
+- The mode, see below.
 - What the person wrote. Aere adds words of its own only when something changed under the agent that it can't know: files were put back, the worktree is a new one or its setup failed or was refused, the conversation comes from another agent. After a usage limit it goes on with "Continue where you left off." if the person asked for that (`threads.resume_at_reset`).
 
 ## What only happens when the person turns it on
@@ -17,6 +18,20 @@ As little as it can: an agent works in Aere as it does in its own terminal, with
 | `threads.suggest_next` | Asks the agent for a likely next message after each turn |
 | `titles.generate` | Asks an agent for a title. Without it a thread has the agent's own title, or its first message's first line |
 | `threads.codex_note` | A standing note to Codex about Aere's tools. Codex keeps the MCP server's notes from its model. The note takes the place of the person's own `developer_instructions`, which is why it is off |
+
+## Modes
+
+Which modes there are is read from the agent, never written into the code: `claude --help`, Codex's `permissionProfile/list`, an ACP agent's `configOptions` or `modes`. The picker shows those, by the agent's own names, and a picked one goes back to the agent by its own id (`Thread::mode_id`).
+
+What Aere does know is how much the modes with a usual name allow (`ModeInfo::level`, `loft-harness/src/modes.rs`). The limits on what an agent may give to others go by that, and so does what is set for all agents: a new thread's default, an automation's mode, a mode an agent names for a thread it starts. A mode nobody knows counts as the least there is, never as more. OpenCode's and Kiro's modes are agents, also the person's own, so only the ones those come with are known.
+
+New threads start in the agent's own Auto. One that has none starts in the mode for accepted edits, and one without that stays as it is by itself. `default_permission_mode = "harness-default"` leaves every agent as it is by itself.
+
+An agent gets no message while it isn't in the mode that was picked: it refused, no longer has it, or has none that only reads. The thread says so, and the person picks another. It goes on by itself only in one that allows less.
+
+An agent that keeps the last mode it was given is put back into its own when the person takes a pick back: ACP agents say at the start of a conversation which one that is (`HarnessSessionState::own_mode`).
+
+Codex also keeps who answers its questions (`approvalsReviewer`), so that goes with every mode: Codex itself in Auto, the person in all others.
 
 Claude Code isn't started with `--allow-dangerously-skip-permissions`. It takes full access only from its start, so picking that mode starts it again with the same conversation.
 

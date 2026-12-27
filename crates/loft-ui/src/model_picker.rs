@@ -17,7 +17,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{HarnessId, ModelInfo, PermissionMode, ThreadId};
+use loft_protocol::{HarnessId, ModeInfo, ModelInfo, PermissionMode, ThreadId};
 
 pub enum PickerEvent {
     Close,
@@ -48,6 +48,8 @@ struct Snapshot {
     current_model: Option<String>,
     current_effort: Option<String>,
     current_mode: Option<PermissionMode>,
+    current_mode_id: Option<String>,
+    modes: Vec<ModeInfo>,
     models: Vec<ModelInfo>,
     models_loading: bool,
     agents: Vec<(String, String)>,
@@ -117,6 +119,7 @@ impl ModelPicker {
                 let running = m.running_turn().is_some() || waiting_bg;
                 (m.thread.clone(), started, running, waiting_bg)
             });
+        let current_mode_id = thread.as_ref().and_then(|(t, ..)| t.mode_id.clone());
         let (harness, started, running, waiting_bg, current_model, current_effort, current_mode) =
             match thread {
                 Some((t, started, running, waiting_bg)) => (
@@ -150,7 +153,10 @@ impl ModelPicker {
             })
             .collect();
         let models_loading = store.is_models_loading(&harness);
+        let modes = store.modes.get(&harness).cloned().unwrap_or_default();
         Snapshot {
+            current_mode_id,
+            modes,
             harness,
             started,
             running,
@@ -608,36 +614,56 @@ impl ModelPicker {
 }
 
 impl ModelPicker {
-    /// Permission modes as an icon strip, the chosen one named.
+    /// The modes the agent offers, the chosen one named: an icon for one
+    /// whose name says how much it allows, else its name.
     fn render_permissions(
         &self,
         snap: &Snapshot,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let picked = picked_mode(
+            &snap.modes,
+            snap.current_mode,
+            snap.current_mode_id.as_deref(),
+        );
+        // What the agent has by itself comes first.
+        let own = ModeInfo {
+            name: crate::workspace::mode_label(None).into(),
+            ..Default::default()
+        };
         let mut strip = h_flex()
+            .flex_wrap()
+            .min_w_0()
             .gap(px(2.))
             .p(px(2.))
             .rounded(px(8.))
             .bg(p.background);
-        for mode in MODES {
-            let active = mode == snap.current_mode;
+        for (ix, mode) in std::iter::once(&own).chain(&snap.modes).enumerate() {
+            let is_own = ix == 0;
+            let active = if is_own {
+                snap.current_mode.is_none()
+            } else {
+                picked == Some(mode)
+            };
+            let name = SharedString::from(mode.name.clone());
+            let tip = match &mode.description {
+                Some(what) => SharedString::from(format!("{}: {what}", mode.name)),
+                None => name.clone(),
+            };
+            let (level, id) = (mode.level, mode.id.clone());
             strip = strip.child(
                 div()
-                    .id(SharedString::from(format!(
-                        "picker-mode-{}",
-                        mode_short(mode)
-                    )))
+                    .id(("picker-mode", ix))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .w(px(28.))
                     .h(px(22.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .when(active, |d| {
                         d.bg(p.elevated)
-                            .text_color(if mode == Some(PermissionMode::FullAccess) {
+                            .text_color(if level == Some(PermissionMode::FullAccess) {
                                 p.warning
                             } else {
                                 p.accent
@@ -648,17 +674,22 @@ impl ModelPicker {
                         d.text_color(p.muted_foreground)
                             .hover(|d| d.bg(p.hover).text_color(p.foreground))
                     })
-                    .child(Icon::new(mode_icon(mode)).small())
+                    .map(|d| {
+                        if is_own || level.is_some() {
+                            d.w(px(28.)).child(Icon::new(mode_icon(level)).small())
+                        } else {
+                            d.px_1p5()
+                                .child(div().max_w(px(96.)).truncate().child(name.clone()))
+                        }
+                    })
                     .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(crate::workspace::mode_label(
-                            mode,
-                        ))
-                        .build(window, cx)
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let t = this.thread_id.clone();
+                        let id = id.clone();
                         this.store
-                            .update(cx, |s, cx| s.set_permission_mode(t, mode, cx));
+                            .update(cx, |s, cx| s.set_permission_mode(t, level, id, cx));
                     })),
             );
         }
@@ -688,13 +719,45 @@ impl ModelPicker {
                     .truncate()
                     .text_right()
                     .text_color(p.foreground)
-                    .child(crate::workspace::mode_label(snap.current_mode)),
+                    .child(mode_name(
+                        &snap.modes,
+                        snap.current_mode,
+                        snap.current_mode_id.as_deref(),
+                    )),
             )
             .into_any_element()
     }
 }
 
-/// Every permission mode, `None` (the agent's default) first.
+/// Which of the agent's `modes` a thread is in: the one picked by its `id`,
+/// or the one for the `level` picked elsewhere.
+fn picked_mode<'a>(
+    modes: &'a [ModeInfo],
+    level: Option<PermissionMode>,
+    id: Option<&str>,
+) -> Option<&'a ModeInfo> {
+    level?;
+    match id {
+        Some(_) => modes.iter().find(|m| m.id.as_deref() == id),
+        None => modes.iter().find(|m| m.level == level),
+    }
+}
+
+/// What a thread's mode is called: by its agent, if that says so.
+pub fn mode_name(
+    modes: &[ModeInfo],
+    level: Option<PermissionMode>,
+    id: Option<&str>,
+) -> SharedString {
+    match (picked_mode(modes, level, id), id) {
+        (Some(mode), _) => mode.name.clone().into(),
+        (None, Some(id)) => id.to_owned().into(),
+        (None, None) => crate::workspace::mode_label(level).into(),
+    }
+}
+
+/// Every level new threads can start in, `None` (what the agent has by
+/// itself) first.
 pub const MODES: [Option<PermissionMode>; 6] = [
     None,
     Some(PermissionMode::ReadOnly),
@@ -979,6 +1042,32 @@ fn tag(text: &'static str, p: &Palette) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_goes_by_its_agents_name() {
+        use PermissionMode::*;
+        let mode = |id: Option<&str>, name: &str, level| ModeInfo {
+            id: id.map(str::to_owned),
+            name: name.into(),
+            level,
+            ..Default::default()
+        };
+        let modes = [
+            mode(Some("plan"), "Plan", Some(ReadOnly)),
+            mode(Some("mine"), "Reviewer", None),
+            mode(Some("auto"), "Auto mode", Some(Auto)),
+            mode(None, "Full access", Some(FullAccess)),
+        ];
+        let name = |level, id| mode_name(&modes, level, id).to_string();
+        assert_eq!(name(Some(Auto), None), "Auto mode", "picked by its level");
+        // Never by the level one of unknown reach counts as.
+        assert_eq!(name(Some(ReadOnly), Some("mine")), "Reviewer");
+        assert_eq!(name(Some(ReadOnly), Some("gone")), "gone");
+        assert_eq!(name(Some(FullAccess), None), "Full access");
+        assert_eq!(name(Some(AcceptEdits), None), "Auto-accept edits");
+        assert_eq!(name(None, None), "The agent's own default");
+        assert_eq!(mode_name(&[], Some(Auto), None).to_string(), "Auto");
+    }
 
     fn model(id: &str, resolved: Option<&str>, default: bool) -> ModelInfo {
         ModelInfo {

@@ -468,6 +468,7 @@ async fn approving_a_plan_leaves_read_only_mode() {
         .handle(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::ReadOnly),
+            id: None,
         })
         .await
         .unwrap();
@@ -1883,6 +1884,7 @@ async fn spawned_threads_inherit_settings_and_report_back() {
         .handle(Request::SetPermissionMode {
             thread_id: parent.id.clone(),
             mode: Some(loft_protocol::PermissionMode::AcceptEdits),
+            id: None,
         })
         .await
         .unwrap();
@@ -3446,6 +3448,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
         core.handle(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(mode),
+            id: None,
         })
     };
     set_mode(PermissionMode::ReadOnly).await.unwrap();
@@ -3502,7 +3505,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
     assert!(forbidden(
         automation(Some(PermissionMode::FullAccess)).await
     ));
-    // Unset: the agent's default, which asks.
+    // Unset: the default for new threads, which does more.
     assert!(forbidden(automation(None).await));
     // Within its mode, the person is asked first.
     let (made, _) = tokio::join!(
@@ -3551,6 +3554,33 @@ async fn agents_never_grant_more_than_their_own_mode() {
     );
     assert!(forbidden(set));
     assert_eq!(core.config().ui.theme, "dark");
+
+    // Neither upward by its reset, nor by leaving it to the agent itself.
+    let default_mode = "harness.codex.default_permission_mode";
+    for value in [
+        serde_json::Value::Null,
+        serde_json::json!("harness-default"),
+    ] {
+        assert!(forbidden(setting(default_mode, value, me.clone()).await));
+    }
+
+    // A thread left to what its agent has by itself counts as one that asks,
+    // whatever new ones start in.
+    core.handle(Request::SetPermissionMode {
+        thread_id: thread.id.clone(),
+        mode: None,
+        id: None,
+    })
+    .await
+    .unwrap();
+    assert!(forbidden(spawn(Some(PermissionMode::AcceptEdits)).await));
+    assert!(forbidden(automation(None).await));
+    let Response::Thread { thread: child } = spawn(None).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(child.permission_mode, None);
+    let default = setting(default_mode, serde_json::Value::Null, me.clone());
+    assert!(forbidden(default.await));
 
     // A full-access agent could run anything anyway: no limits, and
     // nothing asked.
@@ -3619,6 +3649,7 @@ async fn agents_read_only_threads_in_their_scope() {
     core.handle(Request::SetPermissionMode {
         thread_id: me.id.clone(),
         mode: Some(PermissionMode::Auto),
+        id: None,
     })
     .await
     .unwrap();
@@ -3728,6 +3759,7 @@ async fn agents_read_only_threads_in_their_scope() {
     core.handle(Request::SetPermissionMode {
         thread_id: me.id.clone(),
         mode: Some(PermissionMode::FullAccess),
+        id: None,
     })
     .await
     .unwrap();
@@ -3799,6 +3831,7 @@ async fn a_secret_request_delivers_out_of_band_without_leaking() {
         .handle(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::FullAccess),
+            id: None,
         })
         .await
         .unwrap();
@@ -4048,6 +4081,7 @@ async fn only_full_access_opens_any_local_file() {
         .handle(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(PermissionMode::FullAccess),
+            id: None,
         })
         .await
         .unwrap();
@@ -4230,17 +4264,21 @@ async fn list_models_caches_until_refreshed() {
             &self,
             _env: &HashMap<String, String>,
             _binary: Option<PathBuf>,
-        ) -> anyhow::Result<Vec<loft_protocol::ModelInfo>> {
+        ) -> anyhow::Result<loft_harness::Offered> {
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 anyhow::bail!("cli unreachable");
             }
-            Ok(vec![loft_protocol::ModelInfo {
+            let model = loft_protocol::ModelInfo {
                 id: format!("model-v{n}"),
                 display_name: format!("Model v{n}"),
                 is_default: true,
                 ..Default::default()
-            }])
+            };
+            Ok(loft_harness::Offered {
+                models: vec![model],
+                modes: Vec::new(),
+            })
         }
     }
 
@@ -4263,10 +4301,10 @@ async fn list_models_caches_until_refreshed() {
         refresh,
     };
 
-    let Response::Models { models: first } = core.handle(ask(false)).await.unwrap() else {
+    let Response::Models { models: first, .. } = core.handle(ask(false)).await.unwrap() else {
         panic!()
     };
-    let Response::Models { models: second } = core.handle(ask(false)).await.unwrap() else {
+    let Response::Models { models: second, .. } = core.handle(ask(false)).await.unwrap() else {
         panic!()
     };
     assert_eq!(first[0].id, "model-v1");
@@ -4274,10 +4312,10 @@ async fn list_models_caches_until_refreshed() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     // Explicit refresh bypasses the cache and updates it for later callers.
-    let Response::Models { models: third } = core.handle(ask(true)).await.unwrap() else {
+    let Response::Models { models: third, .. } = core.handle(ask(true)).await.unwrap() else {
         panic!()
     };
-    let Response::Models { models: fourth } = core.handle(ask(false)).await.unwrap() else {
+    let Response::Models { models: fourth, .. } = core.handle(ask(false)).await.unwrap() else {
         panic!()
     };
     assert_eq!(third[0].id, "model-v2", "refresh picks up new models");
@@ -4291,7 +4329,7 @@ async fn list_models_caches_until_refreshed() {
     fail_next.store(true, Ordering::SeqCst);
     let err = core.handle(ask(true)).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::Harness);
-    let Response::Models { models: fifth } = core.handle(ask(false)).await.unwrap() else {
+    let Response::Models { models: fifth, .. } = core.handle(ask(false)).await.unwrap() else {
         panic!()
     };
     assert_eq!(
@@ -5658,6 +5696,22 @@ impl Harness for PlayedHarness {
         let _ = self.1.send(PlayedSession { cfg, ends });
         Ok(handle)
     }
+
+    fn list_models(
+        &self,
+        _env: &HashMap<String, String>,
+        _binary: Option<PathBuf>,
+    ) -> anyhow::Result<loft_harness::Offered> {
+        let mode = |id: &str| loft_protocol::ModeInfo {
+            id: Some(id.into()),
+            level: loft_harness::modes::level(id),
+            ..Default::default()
+        };
+        Ok(loft_harness::Offered {
+            models: Vec::new(),
+            modes: ["default", "auto", "mine", "yolo"].map(mode).into(),
+        })
+    }
 }
 
 impl PlayedSession {
@@ -6222,6 +6276,7 @@ async fn an_agent_hears_that_its_mode_was_taken_back() {
         let set = Request::SetPermissionMode {
             thread_id: p.thread.id.clone(),
             mode,
+            id: None,
         };
         p.core.handle(set).await.unwrap();
         p.send("go").await;
@@ -6238,6 +6293,7 @@ async fn an_agent_hears_that_its_mode_was_taken_back() {
     let taken_back = Request::SetPermissionMode {
         thread_id: p.thread.id.clone(),
         mode: None,
+        id: None,
     };
     p.core.handle(taken_back).await.unwrap();
     p.run_with(HarnessId::CODEX).await;
@@ -6267,6 +6323,116 @@ async fn an_agent_hears_that_its_mode_was_taken_back() {
         s.turn(vec![]).await;
         s.is_ended().await;
     }
+}
+
+async fn pick(p: &Played, mode: Option<PermissionMode>, id: Option<&str>) -> CoreResult<Response> {
+    p.core
+        .handle(Request::SetPermissionMode {
+            thread_id: p.thread.id.clone(),
+            mode,
+            id: id.map(str::to_owned),
+        })
+        .await
+}
+
+/// One of the agent's own modes goes to it by its name; what it counts as is
+/// what the agent's list says, never what the caller does.
+#[tokio::test]
+async fn an_agents_own_mode_is_picked_by_its_name() {
+    let mut p = Played::new(SOON, |_| {}).await;
+    let now = |p: &Played| (p.now().permission_mode, p.now().mode_id);
+    let named = |id: &str| Some(id.to_owned());
+    assert_eq!(now(&p), (Some(PermissionMode::Auto), None), "a new thread");
+    let full = Some(PermissionMode::FullAccess);
+    // One nobody knows counts as the least.
+    for (id, level) in [
+        ("yolo", PermissionMode::FullAccess),
+        ("mine", PermissionMode::ReadOnly),
+    ] {
+        pick(&p, full, Some(id)).await.unwrap();
+        assert_eq!(now(&p), (Some(level), named(id)));
+    }
+    let err = pick(&p, full, Some("gone")).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert_eq!(now(&p).1, named("mine"), "as it was");
+
+    // At the start of a session, and in a running one.
+    p.send("go").await;
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.mode_id, named("mine"));
+    assert_eq!(s.cfg.own_mode, None);
+    s.ready("S");
+    s.ends
+        .emit(loft_harness::HarnessEvent::OwnMode("default".into()));
+    let loft_harness::SessionCommand::StartTurn(_) = s.command().await else {
+        panic!("not a message")
+    };
+    s.ends.emit(loft_harness::HarnessEvent::TurnStarted);
+    pick(&p, None, Some("auto")).await.unwrap();
+    let told = s.command().await;
+    assert!(matches!(
+        &told,
+        loft_harness::SessionCommand::SetPermissionMode(Some(PermissionMode::Auto), Some(id))
+            if id == "auto"
+    ));
+    s.ends.emit(completed());
+    s.is_ended().await;
+    drop(s);
+
+    // The next one hears which mode the conversation began in.
+    p.send("more").await;
+    let mut s = p.session().await;
+    assert_eq!(s.cfg.mode_id, named("auto"));
+    assert_eq!(s.cfg.own_mode, named("default"));
+    s.turn(vec![]).await;
+    s.is_ended().await;
+    drop(s);
+
+    // A thread its agent starts has the same one, but another agent only
+    // its own for that level; as when the thread itself goes on with it.
+    let spawn = |harness: &str| Request::SpawnThread {
+        from: p.thread.id.clone(),
+        prompt: "look around".into(),
+        title: None,
+        harness: Some(HarnessId(harness.into())),
+        model: None,
+        effort: None,
+        permission_mode: None,
+        worktree: false,
+        top_level: false,
+        project: None,
+        chat: false,
+    };
+    for (harness, id) in [(HarnessId::CODEX, named("auto")), (HarnessId::CLAUDE, None)] {
+        let Response::Thread { thread } = p.core.handle(spawn(harness)).await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(thread.permission_mode, Some(PermissionMode::Auto));
+        assert_eq!(thread.mode_id, id, "{harness}");
+    }
+    p.run_with(HarnessId::CLAUDE).await;
+    assert_eq!(now(&p), (Some(PermissionMode::Auto), None));
+}
+
+/// The modes a session reports are kept for the picker.
+#[tokio::test]
+async fn a_sessions_modes_are_offered() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    p.send("go").await;
+    let mut s = p.session().await;
+    let modes = vec![
+        loft_protocol::ModeInfo {
+            id: Some("reviewer".into()),
+            ..Default::default()
+        };
+        2
+    ];
+    s.turn(vec![loft_harness::HarnessEvent::ModesAvailable(modes)])
+        .await;
+    p.until(turn_done).await;
+    pick(&p, None, Some("reviewer")).await.unwrap();
+    assert_eq!(p.now().permission_mode, Some(PermissionMode::ReadOnly));
+    assert!(pick(&p, None, Some("mine")).await.is_err());
 }
 
 /// The person's own name for a thread stays, though it is what they write
@@ -6447,6 +6613,7 @@ async fn an_answer_closes_only_its_own_question() {
         .handle(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
             mode: Some(loft_protocol::PermissionMode::FullAccess),
+            id: None,
         })
         .await
         .unwrap();

@@ -8,7 +8,8 @@ pub mod translate;
 use anyhow::{Context as _, Result};
 use loft_harness::process::{StderrTail, configure_group, stop_child};
 use loft_harness::{
-    Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
+    Capabilities, Harness, HarnessEvent, Offered, SessionCommand, SessionConfig, SessionEnds,
+    SessionHandle,
 };
 use loft_protocol::HarnessId;
 use std::path::PathBuf;
@@ -43,7 +44,7 @@ impl Harness for CodexHarness {
         &self,
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
-    ) -> Result<Vec<loft_protocol::ModelInfo>> {
+    ) -> Result<Offered> {
         let binary = match binary {
             Some(b) => b,
             None => loft_config::which("codex", env.get("PATH").map(String::as_str).unwrap_or(""))
@@ -145,6 +146,7 @@ fn translator_for(cfg: &SessionConfig) -> Translator {
     );
     translator.effort = cfg.effort.clone();
     translator.left_mode = cfg.left_mode;
+    translator.mode_id = cfg.mode_id.clone();
     translator.fork_from = cfg.fork_from.clone();
     translator.fork_at = cfg.fork_at.clone();
     translator.standing_note = cfg.standing_note.clone();
@@ -217,7 +219,7 @@ async fn run(
                     }
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
                     Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
-                    Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
+                    Some(SessionCommand::SetPermissionMode(mode, id)) => t.set_mode(mode, id),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
                 if dispatch(&events, &mut stdin, &mut waiting, outs).await.is_err() {
@@ -260,11 +262,11 @@ async fn write_json(stdin: &mut ChildStdin, v: &serde_json::Value) -> std::io::R
     stdin.flush().await
 }
 
-/// Ask a short-lived `codex app-server` for `model/list`.
+/// Ask a short-lived `codex app-server` for its models and its modes.
 fn probe_models(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
-) -> Result<Vec<loft_protocol::ModelInfo>> {
+) -> Result<Offered> {
     use std::io::{BufRead as _, Write as _};
     let mut child = std::process::Command::new(binary)
         .arg("app-server")
@@ -321,7 +323,11 @@ fn probe_models(
         if let Some(err) = reply.get("error") {
             anyhow::bail!("model/list: {err}");
         }
-        Ok(translate::models(&reply["result"]))
+        let models = translate::models(&reply["result"]);
+        // A Codex too old to know them has none to pick.
+        send(serde_json::json!({"id": 3, "method": "permissionProfile/list", "params": {}}))?;
+        let modes = translate::modes(&wait_for(3)?["result"]);
+        Ok(Offered { models, modes })
     })();
     let _ = child.kill();
     let _ = child.wait();
@@ -545,12 +551,36 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    /// Asks the installed `codex` (nothing is sent to a model): `cargo test
+    /// -p loft-harness-codex -- --ignored live_modes --nocapture`.
+    #[test]
+    #[ignore = "runs the real `codex`"]
+    fn live_modes() {
+        let env: HashMap<String, String> = std::env::vars().collect();
+        let modes = CodexHarness.list_models(&env, None).unwrap().modes;
+        let known = |id: &str| {
+            let mode = modes.iter().find(|m| m.id.as_deref() == Some(id));
+            mode.unwrap_or_else(|| panic!("no {id} in {modes:?}")).level
+        };
+        assert_eq!(
+            known(":workspace"),
+            Some(loft_protocol::PermissionMode::Auto)
+        );
+        assert_eq!(
+            known(":read-only"),
+            Some(loft_protocol::PermissionMode::ReadOnly)
+        );
+        println!("{modes:#?}");
+    }
+
     fn cfg() -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),
             model: None,
             permission_mode: None,
+            mode_id: None,
+            own_mode: None,
             effort: None,
             resume: None,
             new_session_id: None,

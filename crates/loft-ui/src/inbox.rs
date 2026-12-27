@@ -711,6 +711,7 @@ mod tests {
             cwd: "/tmp".into(),
             model: None,
             permission_mode: None,
+            mode_id: None,
             effort: None,
             native_session_id: None,
             status,

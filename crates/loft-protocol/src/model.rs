@@ -154,8 +154,13 @@ pub struct Thread {
     /// Working directory the agent runs in (repo root or worktree).
     pub cwd: String,
     pub model: Option<String>,
-    /// `None` = the harness's own default (decided; PLAN §2.7).
+    /// How much its agent may do. `None` = whatever the agent has by itself.
+    /// With a `mode_id` whose level isn't known, the least there is.
     pub permission_mode: Option<PermissionMode>,
+    /// The agent's own mode that was picked (`ModeInfo::id`). `None` = the
+    /// one that fits `permission_mode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_id: Option<String>,
     /// Reasoning effort (`low` … `max`); `None` = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -238,6 +243,10 @@ pub struct HarnessSessionState {
     /// have it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub left_mode: bool,
+    /// The mode this harness's conversation began in by itself, for an agent
+    /// that keeps the last one it was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_mode: Option<String>,
 }
 
 impl Thread {
@@ -274,6 +283,7 @@ impl Thread {
             cwd,
             model,
             permission_mode,
+            mode_id,
             effort,
             native_session_id,
             status,
@@ -302,6 +312,7 @@ impl Thread {
             cwd: cwd.clone(),
             model: model.clone(),
             permission_mode: *permission_mode,
+            mode_id: mode_id.clone(),
             effort: effort.clone(),
             native_session_id: native_session_id.clone(),
             status: *status,
@@ -634,8 +645,9 @@ pub enum ThreadStatus {
     Archived,
 }
 
-/// Agentloft's canonical permission modes (PLAN §2.7).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+/// Agentloft's canonical permission modes (PLAN §2.7), from the one that lets
+/// an agent do the least to the one that lets it do everything.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionMode {
     ReadOnly,
