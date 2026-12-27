@@ -1697,7 +1697,7 @@ impl Translator {
                 Self::answer(open, DecisionKind::Deny, None),
                 Out::Event(HarnessEvent::Notice {
                     level: NoticeLevel::Warning,
-                    text: "Codex asked for approval without saying for what, so it was refused"
+                    text: "Codex asked for approval of something it didn't show, so it was refused"
                         .into(),
                 }),
             ];

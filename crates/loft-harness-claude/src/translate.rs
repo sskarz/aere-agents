@@ -1104,7 +1104,8 @@ impl Translator {
             Some("can_use_tool") => {
                 let tool = str_at(request, "tool_name").unwrap_or("tool").to_owned();
                 let input = request.get("input").cloned().unwrap_or(Value::Null);
-                if str_at(request, "tool_name").is_none() && says_nothing(&input) {
+                let named = str_at(request, "tool_name").is_some_and(|n| !n.trim().is_empty());
+                if !named && says_nothing(&input) {
                     let deny = json!({"behavior": "deny", "message": "The request doesn't say what it is for."});
                     return vec![
                         Self::answer(&request_id, &deny),
@@ -1421,7 +1422,9 @@ impl Translator {
                 status: ItemStatus::Failed,
             }));
         }
-        out.extend(self.deny_open());
+        if !goes_on {
+            out.extend(self.deny_open());
+        }
         let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let subtype = str_at(v, "subtype").unwrap_or("success");
         let status = if self.interrupt_requested {
@@ -2138,9 +2141,11 @@ mod tests {
         // Into the running turn: no new turn starts.
         let out = t.steer_with("now say BANANA", &[]);
         assert!(matches!(&out[..], [Out::Send(v)] if v["message"]["content"] == "now say BANANA"));
+        t.on_line(&asks("a", "Bash", json!({"command": "ls"})));
         // Claude finished before taking it in: it goes on with it, so the
-        // turn isn't over yet.
+        // turn isn't over yet, nor is what a subagent asks.
         assert!(!completed(&t.on_line(RESULT)));
+        assert!(!t.respond("a#1", DecisionKind::AllowOnce, None).is_empty());
         assert!(t.turn_active());
         t.on_line(r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"now say BANANA"}}"#);
         assert!(completed(&t.on_line(RESULT)));

@@ -3224,8 +3224,7 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
             ) => file.is_none_or(|f| f != v && inside(f).as_deref() != Some(v)),
             _ => !value.is_null(),
         })
-        .map(|(key, value)| (key.as_str(), value))
-        .chain(diff.map(|diff| ("change", diff)));
+        .map(|(key, value)| (key.as_str(), value));
     let more: Vec<_> = more.collect();
     for (key, value) in more.iter().take(ASKED_FIELDS) {
         let value = match value.as_str() {
@@ -3234,19 +3233,17 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
         };
         // Lines after a field's first stand in from it, to be told from the
         // next field.
-        lines.push(match *key {
-            "change" => format!("change:\n{}", shortened(&value, ASKED_COMMAND_CHARS)),
-            key => {
-                let key = shortened(key, 60).replace('\n', " ⏎ ");
-                let value = shortened(&value, ASKED_FIELD_CHARS);
-                format!("{key}: {}", value.replace('\n', "\n    "))
-            }
-        });
+        let key = shortened(key, 60).replace('\n', " ⏎ ");
+        let value = shortened(&value, ASKED_FIELD_CHARS);
+        lines.push(format!("{key}: {}", value.replace('\n', "\n    ")));
     }
     if more.len() > ASKED_FIELDS {
         let names: Vec<&str> = more[ASKED_FIELDS..].iter().map(|(key, _)| *key).collect();
         let names = shortened(&names.join(", "), ASKED_FIELD_CHARS);
         lines.push(format!("… and {} more: {names}", more.len() - ASKED_FIELDS));
+    }
+    if let Some(diff) = diff.and_then(|diff| diff.as_str()) {
+        lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
@@ -4163,8 +4160,8 @@ mod tests {
         );
         // One field with two lines isn't two.
         assert_eq!(
-            other(json!({"a": "1\ncwd: /w", "b\nc": 2})).unwrap(),
-            "a: 1\n    cwd: /w\nb ⏎ c: 2"
+            other(json!({"change": "1\ncwd: /w", "b\nc": 2})).unwrap(),
+            "change: 1\n    cwd: /w\nb ⏎ c: 2"
         );
         // More than the command.
         assert_eq!(

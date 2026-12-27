@@ -156,8 +156,18 @@ impl ToolState {
     fn says_nothing(&self, cwd: &str) -> bool {
         self.title.trim().is_empty()
             && self.name.as_deref().unwrap_or_default().trim().is_empty()
-            && says_nothing(&self.raw_input)
-            && self.locations.iter().all(|l| str_at(l, "path").is_empty())
+            && match &self.raw_input {
+                // The folder it runs in, which the card leaves out.
+                Value::Object(input) => input.iter().all(|(key, value)| {
+                    let folder = matches!(key.as_str(), "cwd" | "workdir" | "Cwd");
+                    says_nothing(value) || folder && value.as_str() == Some(cwd)
+                }),
+                input => says_nothing(input),
+            }
+            && self.locations.iter().all(|l| {
+                let path = str_at(l, "path");
+                path.is_empty() || path == cwd
+            })
             && content_words(&self.content).is_empty()
             && diff_text(&self.content, cwd).is_empty()
     }
@@ -700,11 +710,13 @@ impl Translator {
             }
             // Not sent yet (session still opening): drop it.
             if self.queued.pop_front().is_some() {
-                return vec![Out::Event(HarnessEvent::TurnCompleted {
+                let mut out = self.cancel_approvals();
+                out.push(Out::Event(HarnessEvent::TurnCompleted {
                     status: TurnStatus::Interrupted,
                     usage: None,
                     error: None,
-                })];
+                }));
+                return out;
             }
             return vec![];
         }
@@ -2067,7 +2079,10 @@ impl Translator {
             .as_ref()
             .and_then(|id| self.background_tools.get(id))
             .cloned();
-        let has_place = background.is_some();
+        let has_place = background.is_some()
+            || tool_id
+                .as_ref()
+                .is_some_and(|id| self.retired_tools.contains(id));
         let mut tool = background
             .or_else(|| self.tools.remove(tool_id.as_ref()?))
             .unwrap_or_default();
@@ -4281,8 +4296,8 @@ mod tests {
     fn a_request_that_says_nothing_is_refused() {
         let mut t = ready();
         t.start_turn("go");
-        let blank = json!({"kind": "execute", "title": " ", "rawInput": {"command": ""},
-            "content": [], "locations": []});
+        let blank = json!({"kind": "execute", "title": " ", "content": [],
+            "rawInput": {"command": "", "cwd": t.cwd}, "locations": [{"path": t.cwd}]});
         for (n, mut call) in [json!({}), blank].into_iter().enumerate() {
             call["toolCallId"] = json!(format!("c{n}"));
             let out = t.on_line(&permission(n as u64, call));
@@ -4308,6 +4323,32 @@ mod tests {
         assert_eq!(card(&out).1, "Shell: make serve");
         let again = |e: &&HarnessEvent| matches!(e, HarnessEvent::ItemStarted { .. });
         assert!(!events(&out).iter().any(again), "{out:?}");
+        t.retired_tools.insert("old".into());
+        let out = t.on_line(&permission(
+            10,
+            json!({"toolCallId": "old", "kind": "execute", "rawInput": {"command": "ls"}}),
+        ));
+        assert_eq!(card(&out).1, "Shell: ls");
+        assert!(!events(&out).iter().any(again), "{out:?}");
+    }
+
+    #[test]
+    fn stopping_a_message_that_was_not_sent_answers_who_still_waits() {
+        let mut t = ready();
+        let (name, ..) = card(&t.on_line(&permission(
+            1,
+            json!({"toolCallId": "a", "kind": "execute", "rawInput": {"command": "ls"}}),
+        )));
+        t.queued.push_back(("go".into(), vec![]));
+        let out = t.interrupt();
+        assert_eq!(sends(&out)[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(matches!(
+            events(&out).as_slice(),
+            [
+                HarnessEvent::RequestResolved { native_id },
+                HarnessEvent::TurnCompleted { .. }
+            ] if *native_id == name
+        ));
     }
 
     #[test]
