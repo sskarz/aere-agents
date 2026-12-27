@@ -1355,8 +1355,8 @@ impl Inbox {
                 "Waits for you",
                 "didn't begin with its message: that waits in its chat for the person to send it, because the thread may do more by now than who wrote it"
                     .to_owned(),
-                "(Its message waits in its chat for you to send it.)".to_owned(),
-                None,
+                "(Its message waits in its chat until the person sends it.)".to_owned(),
+                Some(News::Ended),
             ),
             TurnEnd::Finished | TurnEnd::Stopped => (
                 "Finished",

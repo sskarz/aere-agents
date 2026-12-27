@@ -33,6 +33,8 @@ use tokio::sync::{mpsc, oneshot};
 
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
+/// Of the threads that one notice names.
+const NAMED_THREADS: usize = 10;
 /// What an agent is sent to go on with a turn that was cut off.
 pub(crate) const CARRY_ON: &str = "Continue where you left off.";
 
@@ -2033,7 +2035,10 @@ impl ThreadActor {
             return;
         }
         lost.sort_unstable();
-        let lost: Vec<_> = lost.iter().map(|number| format!("t{number}")).collect();
+        let more = lost.len().saturating_sub(NAMED_THREADS);
+        lost.truncate(NAMED_THREADS);
+        let mut lost: Vec<_> = lost.iter().map(|number| format!("t{number}")).collect();
+        lost.extend((more > 0).then(|| format!("{more} more")));
         let text = format!(
             "{} can't write to {}: more is allowed there than here. Allow as much here, or write there yourself.",
             harness_display(&self.thread.harness),

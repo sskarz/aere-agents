@@ -306,7 +306,8 @@ impl Default for CoreOptions {
 pub struct Core {
     store: Mutex<Store>,
     projects: projects::Projects,
-    /// Held while a coordinator's thread is counted and made.
+    /// Threads that are being opened again. Held while a coordinator's open
+    /// ones are counted, and one more is made.
     starting_threads: Mutex<project_tools::Opening>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,

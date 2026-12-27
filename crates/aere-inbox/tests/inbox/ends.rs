@@ -38,7 +38,7 @@ fn a_turn_that_ends_without_a_report_gets_a_card() {
         (TurnEnd::PlanDeclined, "Plan declined: Last words"),
         (
             TurnEnd::Held,
-            "Waits for you: (Its message waits in its chat for you to send it.)",
+            "Waits for you: (Its message waits in its chat until the person sends it.)",
         ),
     ];
     for (how, card) in ends {

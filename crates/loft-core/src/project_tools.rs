@@ -284,8 +284,10 @@ impl Core {
     /// "Working", "Needs you · Run npm test?", whether it asks the person,
     /// and the turns that says it from.
     fn state_of(&self, thread: &Thread) -> CoreResult<(String, bool, Vec<Turn>)> {
-        let (requests, turns) =
-            self.with_store(|s| Ok((s.requests(&thread.id)?, s.turns(&thread.id)?)))?;
+        let (requests, turns, queue) = self.with_store(|s| {
+            let id = &thread.id;
+            Ok((s.requests(id)?, s.turns(id)?, s.queue(id)?))
+        })?;
         let open = requests.iter().find(|r| r.status == RequestStatus::Open);
         if let Some(open) = open {
             return Ok((format!("Needs you · {}", open.title), true, turns));
@@ -308,6 +310,9 @@ impl Core {
                     "Not begun · the message waits for the person".to_owned()
                 }
                 Some((TurnStatus::Interrupted, _)) => "Stopped".to_owned(),
+                Some(_) if queue.iter().any(|m| m.is_held) => {
+                    "Resting · a message waits for the person to send it".to_owned()
+                }
                 Some(_) => "Resting".to_owned(),
             },
         };

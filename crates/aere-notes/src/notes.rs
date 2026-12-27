@@ -678,10 +678,14 @@ impl Notes {
         let index = plain(index.as_deref().unwrap_or_default());
         // One made of a part of the words could say something else.
         let words = quote.trim_end_matches(['.', '!']);
-        let is_whole = |c: char| c.is_ascii_alphanumeric() || " ,;:'-_".contains(c);
+        let is_whole = |c: char| c.is_ascii_alphanumeric() || c == ' ';
         let is_name = words.len() <= LONGEST_STEM && words.chars().all(is_whole);
-        let stem = if is_name { words } else { "rule" };
-        free_file(listing, stem, |file| lines_with(&index, file).is_empty())
+        let stem = if is_name { words } else { "note" };
+        free_file(listing, stem, |file| {
+            // Nor is that of a deleted note: its versions would pass for the rule's.
+            let is_new = self.folder.versions(file).is_ok_and(|all| all.is_empty());
+            is_new && lines_with(&index, file).is_empty()
+        })
     }
 
     fn check_subject(&self, listing: &Listing, file: &str, front: &Front) -> Result<(), Refusal> {

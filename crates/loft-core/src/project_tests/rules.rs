@@ -698,6 +698,30 @@ async fn only_the_coordinators_threads_count() {
     assert!(lead.start("One too many").await.is_error);
 }
 
+/// A place is taken from when it is given, while the agent still starts.
+#[tokio::test]
+async fn a_thread_that_is_being_opened_has_its_place() {
+    let lead = Lead::new(rest).await;
+    for nth in 0..7 {
+        let started = lead.start(&format!("Part {nth}")).await;
+        assert!(!started.is_error, "{}", started.text);
+        if nth < 2 {
+            let thread = &lead.threads()[nth];
+            lead.rests(&thread.id).await;
+            let away = json!({ "thread": format!("t{}", nth + 1) });
+            assert!(!lead.call("resolve_thread", away).await.is_error);
+        }
+    }
+    // Five are open, and two that are put away want the sixth place.
+    let [first, second] = &lead.threads()[..2] else {
+        unreachable!()
+    };
+    let place = lead.core().room_for(first).unwrap();
+    assert!(lead.core().room_for(second).is_err());
+    drop(place);
+    assert!(lead.core().room_for(second).is_ok());
+}
+
 /// Six are open, also when put away ones are opened again in one moment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_thread_that_was_put_away_takes_a_place_again() {

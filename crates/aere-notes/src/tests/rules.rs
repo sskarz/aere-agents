@@ -1059,21 +1059,27 @@ fn what_the_person_kept_as_it_was_is_theirs() {
 #[test]
 fn a_rules_file_has_all_its_words_or_none() {
     let lab = Lab::new();
+    lab.create("rules.md", &note("Alpha", "First", "")).unwrap();
+    let make = |words: &str| {
+        let text = rule("Checks", words, words);
+        let made = (lab.notes).create("r.md", &text, &thread(), &[words.to_owned()], lab.now());
+        made.unwrap().file
+    };
     for (words, file) in [
         ("Never push to main!", "never-push-to-main.md"),
-        ("\u{4E0D}\u{8981} force push to main", "rule.md"),
-        ("Use fewer than 1.5 GB of memory", "rule-2.md"),
+        ("\u{4E0D}\u{8981} force push to main", "note.md"),
+        ("No, force push is fine here", "note-2.md"),
+        ("Use fewer than 1.5 GB of memory", "note-3.md"),
         (
             "Push to the main branch whenever you like, but never on Fridays",
-            "rule-3.md",
+            "note-4.md",
         ),
     ] {
-        let text = rule("Checks", words, words);
-        let said = [words.to_owned()];
-        let made = lab
-            .notes
-            .create("r.md", &text, &thread(), &said, lab.now())
-            .unwrap();
-        assert_eq!(made.file, file);
+        assert_eq!(make(words), file);
     }
+    // What a deleted one said isn't an earlier version of the next.
+    let person = Author::person();
+    lab.notes.delete("note-2.md", &person, lab.now()).unwrap();
+    assert_eq!(make("Keep the limit at -1 always"), "note-5.md");
+    assert_eq!(lab.notes.gone(9).unwrap()[0].0, "note-2.md");
 }
