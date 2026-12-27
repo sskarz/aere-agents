@@ -7,6 +7,7 @@
 
 pub mod automation;
 pub mod devices;
+pub mod door;
 pub mod ids;
 pub mod model;
 pub mod pages;
@@ -16,6 +17,7 @@ pub mod workbench;
 
 pub use automation::*;
 pub use devices::*;
+pub use door::*;
 pub use ids::*;
 pub use model::*;
 pub use pages::*;
@@ -80,6 +82,10 @@ pub enum ClientMsg {
     Key {
         key: SecretString,
     },
+    /// Instead of [`ClientMsg::Hello`], from the person's own program: another
+    /// machine of theirs is on this connection (`agentloftd attach`). From
+    /// here on each frame, both ways, is one line of `aere-wire`.
+    Attach,
     Hello(Hello),
     Request {
         id: u64,
@@ -850,6 +856,20 @@ pub enum Request {
     },
     /// Sign every browser out (the pairing link keeps working).
     WebRevokeAllSessions,
+    // -- the door for the person's iPhone and other machines ----------------
+    /// Let the devices that were allowed come in, or send them all away.
+    DoorShare {
+        on: bool,
+    },
+    /// Allow or Don't Allow for the device in [`DoorStatus::asking`]. `code`: the digits the person saw.
+    DoorAnswer {
+        allow: bool,
+        code: String,
+    },
+    /// Take a device out of the list ([`DoorDevice::id`]).
+    DoorRemove {
+        id: String,
+    },
     /// Agent-facing thread queries (Agentloft MCP server, ADR-0013).
     ListThreads {
         #[serde(default)]
@@ -1092,6 +1112,10 @@ pub enum Topic {
     /// Pictures and state of one simulator or emulator. Watching it is
     /// what makes it stream; it doesn't boot it.
     Device(DeviceId),
+    /// Who may come in from other machines ([`DoorStatus`]).
+    Door,
+    /// The same, for the page about it: while somebody follows this, a device that is new may ask.
+    DoorPage,
 }
 
 // ---------------------------------------------------------------------------
@@ -1472,6 +1496,8 @@ pub enum Snapshot {
         devices: Vec<DeviceInfo>,
         support: DeviceSupport,
     },
+    /// Comes again whenever something changed.
+    Door { status: DoorStatus },
     /// A device as it is now, with its latest picture if it has one.
     Device {
         seq: u64,

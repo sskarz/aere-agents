@@ -133,6 +133,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aere-door"
+version = "0.0.0"
+dependencies = [
+ "aere-secure",
+ "aere-wire",
+ "futures",
+ "if-addrs",
+ "loft-config",
+ "loft-protocol",
+ "mdns-sd",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tracing",
+ "unicode-properties",
+ "uuid",
+]
+
+[[package]]
 name = "aere-inbox"
 version = "0.0.0"
 dependencies = [
@@ -4729,6 +4751,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "if-addrs"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ignore"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5651,6 +5683,9 @@ dependencies = [
 name = "loftd"
 version = "0.0.13"
 dependencies = [
+ "aere-door",
+ "aere-secure",
+ "aere-wire",
  "anyhow",
  "base64 0.22.1",
  "bytes",
@@ -5914,6 +5949,20 @@ checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
 dependencies = [
  "cfg-if",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "mdns-sd"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f8b7c8adf0f20ef79dcd97e3d53ef9b733ed47496611a9abbccd2f8fd4eeaef"
+dependencies = [
+ "fastrand",
+ "flume",
+ "if-addrs",
+ "mio",
+ "socket-pktinfo",
+ "socket2",
 ]
 
 [[package]]
@@ -9084,6 +9133,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "socket-pktinfo"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebed71a43801aa9e62b6d9a28c5b22802537920532af04b57138973e82961d26"
+dependencies = [
+ "libc",
+ "socket2",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "socket2"
 version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12149,6 +12209,7 @@ dependencies = [
  "fallible-iterator",
  "fastrand",
  "flate2",
+ "flume",
  "foldhash",
  "form_urlencoded",
  "futures-core",
@@ -12175,6 +12236,7 @@ dependencies = [
  "log",
  "memchr",
  "memmap2",
+ "mio",
  "moxcms",
  "nix 0.31.3",
  "num-traits",

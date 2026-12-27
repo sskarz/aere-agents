@@ -8,11 +8,13 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 |---|---|---|
 | **The app**, and the person's own commands | New each time the engine starts | `<home>/run/app.key`, a file only the person's account can read |
 | **An agent** | New for each session of a thread, good until that session ends | Given to the agent's program in its environment, `AGENTLOFT_SESSION_PASS`. Never in arguments, a log or a file of ours |
+| **The person's iPhone or another machine of theirs** | A key of its own, which it made itself. The person said yes to it here, once, after comparing six digits on both sides | The door (`crates/aere-door`), not the socket: a port of its own, or SSH. What is kept here is public: `<home>/door/devices.json` |
 | **A browser elsewhere** | Pairing (ADR-0016). The link's secret is new each time the engine starts; a browser that has paired stays signed in | The web listener, not the socket. The link's secret is kept in no file (on Linux, *Open in browser* puts it in one for 20 seconds), the browsers' only as hashes |
 
 - The key is the first message, alone, with 10 seconds to arrive and 1 KB at most. A wrong one gets the same answer as none.
 - What the caller says about itself after that (`from`, a thread's id, the kind of client) gives it nothing: who it is comes from the key.
 - When a session ends, its key opens nothing any more, and the connections made with it are closed.
+- `agentloftd attach` shows the app's key too, but what comes over it is a device at the door, not the app: the person is asked about it.
 - Another computer over SSH signs in to this one as the person. `agentloftd bridge` reads the app's key there; it never travels.
 
 ## What each may do
@@ -42,6 +44,41 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 
 - **limits**: within what the note says.
 - **terminal**, **browser**: only where that is allowed for the web (`[web] allow_terminal`, `allow_browser`). Unset, it is while only this computer can reach the page, and isn't otherwise. With either, a browser that has paired can do what a shell here can (ADR-0016).
+
+## From the person's other machines
+
+An iPhone or another machine comes in at the door (`crates/aere-door`). It speaks a language of its own, and the door makes these requests of what it says. `Core::handle_device` refuses every other one, whatever the door asks.
+
+| Request | |
+|---|---|
+| `enqueue` | Speaks as the person. Only files that the device itself sent go with it |
+| `send_queued` | |
+| `dequeue` | |
+| `interrupt` | |
+| `respond_request` | A phone: allows once, never for good |
+| `submit_secret` | Typed on the device in a hidden field, sent on the encrypted line |
+| `set_model` | |
+| `set_effort` | |
+| `set_permission_mode` | A phone: not full access |
+| `set_thread_workspace` | For a new chat |
+| `rename_thread` | |
+| `archive_thread` | |
+| `unarchive_thread` | |
+| `delete_thread` | |
+| `rename_project` | |
+| `remove_project` | Its files stay |
+| `probe_harness` | |
+| `list_models` | |
+| `list_commands` | |
+| `plan_limits` | |
+
+Besides, it can start a chat, and add a project: a phone only from the folders it is offered. It follows the list of projects and the chats it opens, and nothing else: no terminal, no browser, no simulator, no file by its path, no setting.
+
+- One that nobody allowed gets the greeting and nothing more, and can't tell from it who else was allowed.
+- A new one is asked about only while the page for it is open here, over SSH while sharing is on, or when Tailscale says that the machine is the person's own.
+- Taken out of the list, its connection ends at once, and what it asked for and isn't begun is dropped.
+- The door hears nobody from this computer itself, and the browser that agents drive doesn't reach its ports. An agent's program that runs `agentloftd attach` is refused. One that hides what it is gets as far as the question, which the person answers.
+- Whoever holds a device that was allowed is the person until it is taken out here.
 
 ## What this can't stop
 
@@ -210,7 +247,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `device_set` | yes | browser | |
 | `device_settings` | yes | browser | |
 
-### Web access and dictation
+### Web access, other machines and dictation
 
 | Request | An agent | A browser elsewhere | |
 |---|---|---|---|
@@ -218,6 +255,9 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `web_rotate_token` | no | no | |
 | `web_revoke_session` | no | no | |
 | `web_revoke_all_sessions` | no | no | |
+| `door_share` | no | no | Whether devices that were allowed may come in |
+| `door_answer` | no | no | The person's answer to a new one |
+| `door_remove` | no | no | |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |
 | `voice_cancel_download` | no | yes | |

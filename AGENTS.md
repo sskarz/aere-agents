@@ -68,6 +68,12 @@ Run the full suite once, in the background if your tool allows it, saving the ou
 - A new connection the daemon makes by itself goes on that page's first table, with its off switch. `crates/loftd/tests/no_network.rs` runs the real daemon through one chat in a plain folder: behind a trap for proxied requests, with stand-ins for the programs it starts, and on Linux under a seccomp filter that ends it when it opens an internet socket. A program the daemon newly learns to start goes into its `PROGRAMS`.
 - When merging from agentloft, leave `cloud/`, `crates/loftd/src/web/{cloudflare,cloudflared_install,website}.rs` and what calls them out.
 
+## The door for the person's iPhone and other machines
+
+- `crates/aere-door`, in the daemon (`crates/loftd/src/door.rs`, `attach.rs`). Its first page says what is where. What a device may ask of the core: `crates/loft-core/src/device_role.rs` and `docs/who-may.md`.
+- Try it without a phone: `cargo test -p loftd --test door` plays another machine against the real daemon over the real `agentloftd attach`. `cargo test -p aere-door` has the recorded lines of today's iPhone app (`src/tests/answers.txt` is what they are answered).
+- Tests never use the usual ports nor say anything on the network: `DaemonOptions::door` is `None`, or has `ports: vec![0]` and `is_announced: false`.
+
 ## Gotchas
 
 - Kiro uses the `kiro` harness and starts `kiro-cli acp` with the CLI's selected engine and sign-in (`kiro-cli login`). Override the executable in `[harness.kiro] path`. CLI 3.6.0+ was checked with a scratch daemon for model selection, streaming, approval, cancellation, mid-turn steering (`_session/steer`), and `session/load` after restart. V3 can advertise models in a separate `config_option_update` after opening a session. The model probe and the first prompt wait briefly for that update. Kiro V3 includes per-model effort levels in `_meta.kiro` on model options, even when Auto has no effort selector. Full Access requests `allow-all` through `_meta.kiro.policyPreset` on new/load. Changing it reloads the session once idle, and Kiro still applies its protected-path and explicit policy rules. Agentloft recognizes its own MCP calls by the structured identity at `_meta.kiro.mcpTool.identity` in the approval request. Mid-turn steering uses `_session/steer` (`{ sessionId, message }`, text-only) while the active `session/prompt` stays in flight; `steering_injected` closes any open assistant text stream so post-steer output starts a fresh message. The Kiro ACP fixtures are in `crates/loft-harness-acp/fixtures/`.

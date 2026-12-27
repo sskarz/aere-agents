@@ -21,6 +21,7 @@ async fn start(paths: &Paths) -> Daemon {
         check_agent_updates: false,
         mcp_bridge: None,
         web_bundle: None,
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await
@@ -67,6 +68,7 @@ async fn full_turn_over_socket_with_reconnect() {
         check_agent_updates: false,
         mcp_bridge: None,
         web_bundle: None,
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await;

@@ -811,6 +811,10 @@ impl Core {
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
             | Request::WebRevokeAllSessions => Err(forbidden("Managing web access")),
+            // Who else may come in is said at this computer.
+            Request::DoorShare { .. } | Request::DoorAnswer { .. } | Request::DoorRemove { .. } => {
+                Err(forbidden("Letting other machines in"))
+            }
             // Agent-facing requests (the Agentloft MCP server); the UI
             // doesn't use them.
             Request::BrowserCall { .. }
@@ -903,6 +907,7 @@ impl Core {
             Topic::Page(_) => Err(browser_off()),
             Topic::Devices | Topic::Device(_) if policy.allow_browser => Ok(()),
             Topic::Devices | Topic::Device(_) => Err(browser_off()),
+            Topic::Door | Topic::DoorPage => Err(forbidden("Letting other machines in")),
         }
     }
 }
@@ -1566,6 +1571,11 @@ mod tests {
                 .check_remote_topic(&Topic::Terminal(id), &with_terminal)
                 .is_ok()
         );
+
+        for topic in [Topic::Door, Topic::DoorPage] {
+            let r = f.core.check_remote_topic(&topic, &with_terminal);
+            assert!(is_forbidden(&r), "{topic:?}");
+        }
 
         for req in [
             Request::Shutdown {

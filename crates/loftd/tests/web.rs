@@ -59,6 +59,7 @@ async fn start_seeded(extra: &str, seed: impl FnOnce(&Paths)) -> Fixture {
         check_agent_updates: false,
         mcp_bridge: None,
         web_bundle: Some(bundle),
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await
@@ -338,6 +339,7 @@ async fn off_unless_enabled() {
         check_agent_updates: false,
         mcp_bridge: None,
         web_bundle: None,
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await
@@ -1368,6 +1370,7 @@ async fn sessions_survive_a_daemon_restart() {
         check_agent_updates: false,
         mcp_bridge: None,
         web_bundle: Some(dir.path().join("bundle")),
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await

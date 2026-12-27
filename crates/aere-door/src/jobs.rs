@@ -1,0 +1,350 @@
+//! What a device asked for, told to the engine step by step. Each answers `None` when it is done, or why it wasn't, in words for the
+//! person who is somewhere else.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use aere_secure::Now;
+use aere_wire::{FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST};
+use loft_protocol::{
+    ErrorBody, ErrorCode, HarnessId, ItemBody, ModelInfo, ProjectId, Request, Response, Snapshot,
+    Thread, ThreadId, ThreadStatus, Topic, TurnStatus,
+};
+
+use crate::agents::{self, Agent, MODE};
+use crate::engine::{Engine, Made, NewChat};
+use crate::files::{Files, NOT_THERE};
+use crate::folders;
+use crate::text::one_line;
+
+pub(crate) type Problem = Option<String>;
+
+pub(crate) const GONE: &str = "That chat isn't there any more.";
+pub(crate) const NO_PROJECT: &str = "This project is archived, or was removed.";
+const CANT_TAKE: &str = "This chat can't take a message right now.";
+pub(crate) const CANT_DO: &str = "That couldn\u{2019}t be done on that machine.";
+pub(crate) const NO_AGENT: &str = "No agent is ready on that machine. Set one up there first.";
+const LOOK_TIME: Duration = Duration::from_secs(6);
+
+/// Its words may be the engine's own, for a person who sits there: only those about the agent help one who doesn't.
+fn why(error: &ErrorBody, otherwise: &str) -> String {
+    match error.code {
+        ErrorCode::NotFound => GONE.into(),
+        ErrorCode::Harness | ErrorCode::Conflict => one_line(&error.message, 300),
+        _ => otherwise.into(),
+    }
+}
+
+pub(crate) async fn ask(engine: Arc<dyn Engine>, request: Request) -> Problem {
+    engine
+        .ask(request)
+        .await
+        .err()
+        .map(|error| why(&error, CANT_DO))
+}
+
+/// `None` as an answer, whatever became of it: a turn that ended meanwhile needn't be stopped.
+pub(crate) async fn stop(engine: Arc<dyn Engine>, thread_id: ThreadId) -> Problem {
+    engine.ask(Request::Interrupt { thread_id }).await.ok();
+    None
+}
+
+/// A message with the files that `device` sent for it.
+pub(crate) struct Message {
+    pub text: String,
+    pub files: Vec<Id>,
+    pub device: String,
+    pub received: Arc<Mutex<Files>>,
+}
+
+impl Message {
+    fn received(&self) -> MutexGuard<'_, Files> {
+        self.received.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn has_all(&self) -> bool {
+        self.received()
+            .attachments(&self.device, &self.files)
+            .is_some()
+    }
+}
+
+pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Problem {
+    let attachments = message
+        .received()
+        .attachments(&message.device, &message.files);
+    let Some(attachments) = attachments else {
+        return Some(NOT_THERE.into());
+    };
+    let thread_id = thread.id.clone();
+    if thread.status == ThreadStatus::Archived {
+        let thread_id = thread_id.clone();
+        if let Err(error) = engine.ask(Request::UnarchiveThread { thread_id }).await {
+            return Some(why(&error, CANT_TAKE));
+        }
+    }
+    let request = Request::Enqueue {
+        thread_id: thread_id.clone(),
+        text: message.text.clone(),
+        attachments,
+    };
+    match engine.ask(request).await {
+        Err(error) => return Some(why(&error, CANT_TAKE)),
+        // It waits behind others.
+        Ok(Response::Ok) => go_on(&*engine, thread_id).await,
+        Ok(_) => {}
+    }
+    message.received().are_done(&message.device, &message.files);
+    None
+}
+
+/// After a turn that was stopped or failed the messages in line wait for the person. They wrote another one: now they go.
+async fn go_on(engine: &dyn Engine, thread_id: ThreadId) {
+    let Ok(Snapshot::Thread { turns, queue, .. }) =
+        engine.look(Topic::Thread(thread_id.clone())).await
+    else {
+        return;
+    };
+    let is_busy = turns.iter().any(|turn| turn.status == TurnStatus::Running);
+    if let Some(first) = queue.first().filter(|_| !is_busy) {
+        let id = first.id;
+        engine.ask(Request::SendQueued { thread_id, id }).await.ok();
+    }
+}
+
+pub(crate) struct Start {
+    pub id: ThreadId,
+    pub place: Place,
+    pub agent: HarnessId,
+    /// As far as they are known. Empty: the agent is asked.
+    pub models: Vec<ModelInfo>,
+    pub picks: BTreeMap<String, String>,
+    pub own_copy: Option<bool>,
+    pub is_phone: bool,
+    pub message: Message,
+}
+
+pub(crate) enum Place {
+    /// Outside all projects.
+    Nowhere,
+    Project(ProjectId),
+    Folder(Typed),
+}
+
+/// A folder as the person typed or picked it, and what is known here to compare it with.
+pub(crate) struct Typed {
+    pub path: String,
+    pub home: PathBuf,
+    pub recent: Vec<PathBuf>,
+    pub projects: Vec<(ProjectId, String, PathBuf)>,
+    pub is_phone: bool,
+}
+
+impl Typed {
+    /// The folder, and the project that is there already.
+    async fn find(self) -> Result<(String, Option<(ProjectId, String)>), String> {
+        off_thread(move || {
+            let place = if self.is_phone {
+                folders::offered(&self.path, &self.home, &self.recent)
+                    .ok_or("Pick that folder on that machine itself.")?
+            } else {
+                folders::whole(&self.path, &self.home)
+            };
+            if place.parent().is_none() {
+                return Err("A whole disk can\u{2019}t be a project.".into());
+            }
+            if !place.is_dir() {
+                return Err(folders::no_folder(&place, &self.home));
+            }
+            let known = self.projects.into_iter().find(|(_, _, path)| {
+                *path == place
+                    || std::fs::canonicalize(path)
+                        .is_ok_and(|path| std::fs::canonicalize(&place).is_ok_and(|it| it == path))
+            });
+            let Some(path) = place.to_str() else {
+                return Err(folders::no_folder(&place, &self.home));
+            };
+            Ok((path.to_owned(), known.map(|(id, name, _)| (id, name))))
+        })
+        .await
+        .unwrap_or_else(|| Err(CANT_DO.into()))
+    }
+}
+
+pub(crate) async fn start(engine: Arc<dyn Engine>, start: Start) -> Problem {
+    if !start.message.has_all() {
+        return Some(NOT_THERE.into());
+    }
+    let mut agent = Agent {
+        models: start.models,
+        ..Agent::default()
+    };
+    if agent.models.is_empty() && start.picks.keys().any(|pick| pick != MODE) {
+        agent.models = models(&*engine, start.agent.clone()).await;
+    }
+    let offered = agent.options(None);
+    if let Some(problem) = agents::problem(&start.picks, &offered, &start.agent, start.is_phone) {
+        return Some(problem);
+    }
+    let project = match start.place {
+        Place::Nowhere => None,
+        Place::Project(id) => Some(id),
+        Place::Folder(typed) => match typed.find().await {
+            Err(problem) => return Some(problem),
+            Ok((_, Some((id, _)))) => Some(id),
+            Ok((path, None)) => {
+                let id = ProjectId::new();
+                match engine.new_project(id, path, None).await {
+                    Ok(made) => Some(made.into_inner().id),
+                    Err(error) => return Some(why(&error, CANT_DO)),
+                }
+            }
+        },
+    };
+    let new = NewChat {
+        id: start.id,
+        project,
+        agent: start.agent,
+    };
+    let thread = match engine.new_chat(new).await {
+        Ok(Made::New(thread)) => thread,
+        Ok(Made::There(thread)) => return begun(engine, thread, start.message).await,
+        Err(error) => return Some(why(&error, "The chat couldn't be started on that machine.")),
+    };
+    let mut requests = Vec::new();
+    if let Some(worktree) = start.own_copy {
+        requests.push(Request::SetThreadWorkspace {
+            thread_id: thread.id.clone(),
+            worktree,
+            base: None,
+        });
+    }
+    // The model first: the thinking is the model's own.
+    for option in &offered {
+        let picked = start.picks.get(&option.id).filter(|value| {
+            let mut choices = option.choices.iter();
+            choices.any(|choice| choice.value == **value)
+        });
+        requests.extend(picked.and_then(|value| agents::set(&thread.id, &option.id, value)));
+    }
+    let mut problem = None;
+    for request in requests {
+        if let Err(error) = engine.ask(request).await {
+            problem = Some(why(&error, CANT_DO));
+            break;
+        }
+    }
+    let id = thread.id.clone();
+    if problem.is_none() {
+        problem = send(engine.clone(), thread, start.message).await;
+    }
+    if problem.is_some() {
+        // Without its first message, or set up otherwise than the person meant, it is nothing. The device can ask again.
+        engine
+            .ask(Request::DeleteThread { thread_id: id })
+            .await
+            .ok();
+    }
+    problem
+}
+
+/// The device asks for a chat that is there: it didn't hear the answer, or the person wrote more meanwhile.
+async fn begun(engine: Arc<dyn Engine>, thread: Thread, message: Message) -> Problem {
+    if let Ok(Snapshot::Thread { items, queue, .. }) =
+        engine.look(Topic::Thread(thread.id.clone())).await
+    {
+        let mut said = items.iter().filter_map(|item| match &item.body {
+            ItemBody::UserMessage { text, .. } => Some(text),
+            _ => None,
+        });
+        if said.any(|text| *text == message.text)
+            || queue.iter().any(|one| one.text == message.text)
+        {
+            return None;
+        }
+    }
+    send(engine, thread, message).await
+}
+
+pub(crate) async fn add_project(
+    engine: Arc<dyn Engine>,
+    id: ProjectId,
+    typed: Typed,
+    name: Option<String>,
+) -> Problem {
+    if typed.path.trim().is_empty() {
+        return Some("Pick a folder for it.".into());
+    }
+    let path = match typed.find().await {
+        // Asked for twice.
+        Ok((_, Some((known, _)))) if known == id => return None,
+        Ok((_, Some((_, name)))) => {
+            return Some(format!("That folder is a project already: {name}."));
+        }
+        Ok((path, None)) => path,
+        Err(problem) => return Some(problem),
+    };
+    let name = name
+        .map(|name| one_line(&name, 80))
+        .filter(|name| !name.is_empty());
+    let made = engine.new_project(id, path, name).await;
+    made.err().map(|error| why(&error, CANT_DO))
+}
+
+pub(crate) async fn make_folder(path: String, home: PathBuf, is_phone: bool) -> Problem {
+    if is_phone {
+        return Some(ONLY_ON_THE_HOST.into());
+    }
+    off_thread(move || folders::make(&path, &home))
+        .await
+        .unwrap_or_else(|| Some(CANT_DO.into()))
+}
+
+/// A folder on a disk that isn't there any more may never answer.
+pub(crate) async fn look(path: Option<String>, home: PathBuf, recent: Vec<PathBuf>) -> Folders {
+    let place = path
+        .as_deref()
+        .map_or_else(|| home.clone(), |path| folders::whole(path, &home));
+    let name = folders::short(&place, &home);
+    let look = off_thread(move || folders::look(path.as_deref(), &home, &recent));
+    match tokio::time::timeout(LOOK_TIME, look).await {
+        Ok(Some(folders)) => folders,
+        _ => Folders {
+            path: Some(place.to_string_lossy().into_owned()),
+            parent: place.parent().map(|it| it.to_string_lossy().into_owned()),
+            problem: Some(format!("{name} doesn\u{2019}t answer.")),
+            ..Folders::default()
+        },
+    }
+}
+
+pub(crate) async fn take_part(
+    files: Arc<Mutex<Files>>,
+    device: String,
+    part: FilePart,
+    now: Now,
+) -> FileState {
+    let took = off_thread(move || {
+        let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.take(&device, &part, now)
+    });
+    took.await.unwrap_or(FileState {
+        have: 0,
+        problem: None,
+    })
+}
+
+pub(crate) async fn models(engine: &dyn Engine, harness: HarnessId) -> Vec<ModelInfo> {
+    let refresh = false;
+    match engine.ask(Request::ListModels { harness, refresh }).await {
+        Ok(Response::Models { models }) => models,
+        _ => Vec::new(),
+    }
+}
+
+/// `None`: it broke.
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}

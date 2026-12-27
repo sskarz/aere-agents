@@ -147,6 +147,8 @@ pub struct Pages {
     /// Addresses no page reaches ([`Pages::keep_from`]), from the next
     /// start of the browser on.
     kept_from: Mutex<Vec<String>>,
+    /// The same, for as long as the daemon runs ([`Pages::always_keep_from`]).
+    always_kept_from: std::sync::OnceLock<Vec<String>>,
 }
 
 struct Browser {
@@ -437,7 +439,8 @@ impl Pages {
         // A dot at the end says the same name in another way.
         wanted.extend(names.iter().flat_map(|n| [n.clone(), format!("{n}.")]));
         let _nobody_opens = self.opening.lock().await;
-        *lock(&self.kept_from) = wanted.clone();
+        *lock(&self.kept_from) = wanted;
+        let wanted = self.kept_from();
         if self.current().is_some_and(|b| b.kept_from != wanted) {
             self.close_browser("The browser starts again, as web access changed.")
                 .await;
@@ -449,6 +452,18 @@ impl Pages {
         lock(&self.kept_from).clear();
     }
 
+    /// No page reaches these ports either, whatever listens there and when.
+    /// Said once, before there is a browser.
+    pub fn always_keep_from(&self, ports: &[u16]) {
+        let ports = ports.iter().map(|port| format!("*:{port}")).collect();
+        self.always_kept_from.set(ports).ok();
+    }
+
+    fn kept_from(&self) -> Vec<String> {
+        let always = self.always_kept_from.get().into_iter().flatten().cloned();
+        always.chain(lock(&self.kept_from).clone()).collect()
+    }
+
     /// With `opening` held.
     async fn start(
         &self,
@@ -456,7 +471,7 @@ impl Pages {
         profile: &Path,
         bus: broadcast::Sender<BusMsg>,
     ) -> Result<Arc<Browser>, ErrorBody> {
-        let kept_from = lock(&self.kept_from).clone();
+        let kept_from = self.kept_from();
         Browser::start(executable, profile, &kept_from, bus).await
     }
 

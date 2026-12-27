@@ -1,3 +1,4 @@
+# Changed for Aere Agents.
 # One build of each dependency, whatever the cargo command: this crate names
 # the dependencies that our crates would otherwise ask for with different
 # features depending on which packages a command selects, with all of those
@@ -29,12 +30,12 @@ chacha20 = { version = "0.10", default-features = false, features = ["rng", "xch
 chrono = { version = "0.4", features = ["serde"] }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
-digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 either = { version = "1", features = ["use_std"] }
 euclid = { version = "0.22", features = ["libm"] }
 fallible-iterator = { version = "0.3", features = ["std"] }
 fastrand = { version = "2" }
 flate2 = { version = "1", features = ["zlib-rs"] }
+flume = { version = "0.12", default-features = false, features = ["async"] }
 foldhash = { version = "0.2" }
 form_urlencoded = { version = "1" }
 futures-core = { version = "0.3" }
@@ -55,6 +56,7 @@ litemap = { version = "0.8", default-features = false, features = ["alloc"] }
 log = { version = "0.4", default-features = false, features = ["serde", "std"] }
 memchr = { version = "2" }
 memmap2 = { version = "0.9", default-features = false, features = ["stable_deref_trait"] }
+mio = { version = "1", features = ["net", "os-ext"] }
 moxcms = { version = "0.8", features = ["in_place"] }
 num-traits = { version = "0.2", features = ["i128", "libm"] }
 once_cell = { version = "1" }
@@ -131,6 +133,7 @@ winnow = { version = "0.7" }
 [target.aarch64-apple-darwin.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
+digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 errno = { version = "0.3" }
 gpui-component = { version = "0.9", default-features = false, features = ["tree-sitter-languages"] }
@@ -180,6 +183,7 @@ zeroize = { version = "1", features = ["derive"] }
 [target.x86_64-apple-darwin.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
+digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 errno = { version = "0.3" }
 gpui-component = { version = "0.9", default-features = false, features = ["tree-sitter-languages"] }

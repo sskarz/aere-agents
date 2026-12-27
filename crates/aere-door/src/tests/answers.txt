@@ -1,0 +1,72 @@
+watch chat, 0 entries
+watch chat, 0 entries
+unwatch 
+seen 
+send p1 done | Enqueue
+send p1: Projects have no coordinator on that machine yet. Start a thread in it instead.
+stop p2 done | Interrupt
+answer p3: That question was already answered, or the agent moved on.
+answer p3 done | RespondRequest
+card p4: That chat isn't there any more.
+card p4: That chat isn't there any more.
+move p5 done
+register p6: A setup link can't be used for that machine yet.
+folders p7 folders code recent Some(1)
+folders p7 folders app,other recent None
+projectSettings p8 settings false
+media p9 media Missing
+media p9 media Missing
+media p9 media Missing
+artifact p10 artifact Missing
+artifact p10 artifact Missing
+file p11 has 9 None
+newChat p12: That machine can't do that.
+newChat p12 done | Enqueue
+newChat p12 done | Enqueue
+option p13 done | SetModel
+alerts p14: That machine can’t send alerts yet.
+alerts p14 done
+tryAlert p15: That machine can’t send alerts yet.
+usage 
+notes notes false
+note p16 note false
+offersBrowser 
+browseWaits 
+browsed 
+browsed 
+mutual 
+mutual 
+forgetMe ended | closed
+askAgain closed
+ping pong
+project p20: That folder is a project already: App.
+project p20: Pick a folder for it.
+project p20 done | RenameProject
+project p20 done | RemoveProject
+project p20: That can only be allowed on the Mac itself. From here you can allow it once.
+project p20: That machine can't do that.
+project p20: That machine can't do that.
+project p20: That machine can't do that.
+project p20: That machine can't do that.
+project p20: That can only be allowed on the Mac itself. From here you can allow it once.
+edit p21 done | RenameThread
+edit p21 done | ArchiveThread
+edit p21 done | UnarchiveThread
+edit p21: A thread is resolved or deleted, not closed.
+edit p21 done | DeleteThread
+edit p21: There’s nothing new on that thread’s branch to bring in.
+queue p22 done | SendQueued
+queue p22 done | Dequeue
+queue p22 done | Dequeue
+port port 3 Shut { problem: Some(Refused) }
+port 
+port 
+port 
+port 
+port 
+port 
+changeNote p23: That machine keeps no notes.
+changeNote p23: That machine keeps no notes.
+changeNote p23: That machine keeps no notes.
+changeNote p23: That machine keeps no notes.
+changeNote p23: That machine keeps no notes.

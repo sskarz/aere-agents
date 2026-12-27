@@ -1,0 +1,270 @@
+//! What a phone sees of a chat while its agent works.
+
+use std::time::Duration;
+
+use aere_wire::{Chat, Event, Stream};
+use loft_protocol::{
+    Delta, DeltaChannel, Event as EngineEvent, Item, ItemBody, ItemId, ItemStatus, NoticeLevel,
+    Request, RequestKind, RequestReply, ThreadId, ToolKind, TurnStatus,
+};
+use serde_json::json;
+
+use super::devices::{asked, watch};
+use super::fake::{CHAT, item, request, turn};
+use super::room::Room;
+
+fn tool(id: &str, ordinal: u64, kind: ToolKind, input: serde_json::Value) -> Item {
+    let body = ItemBody::ToolCall {
+        tool: "tool".into(),
+        tool_kind: kind,
+        title: "Does it".into(),
+        input,
+        output: None,
+        is_error: false,
+        images: Vec::new(),
+    };
+    item(id, ordinal, ItemStatus::Completed, body)
+}
+
+fn answer(id: &str, ordinal: u64, status: ItemStatus, text: &str) -> Item {
+    let text = text.into();
+    item(id, ordinal, status, ItemBody::AssistantMessage { text })
+}
+
+/// The whole chat, as a phone that comes now gets it.
+async fn seen(room: &mut Room, conn: u64) -> Chat {
+    let events = room.ask(conn, &watch()).await;
+    let mut chats = events.into_iter().filter_map(|event| match event {
+        Event::Chat { chat } => Some(*chat),
+        _ => None,
+    });
+    chats.next().expect("the chat")
+}
+
+#[tokio::test]
+async fn an_answer_grows_and_each_part_comes_once() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let mut chat = seen(&mut room, conn).await;
+    room.engine.happen(EngineEvent::TurnStarted {
+        turn: turn(1, TurnStatus::Running),
+    });
+    let new = answer("i1", 1, ItemStatus::InProgress, "");
+    room.engine.happen(EngineEvent::ItemUpserted { item: new });
+    room.settle().await;
+    let delta = |offset, text: &str| Delta {
+        thread_id: ThreadId(CHAT.into()),
+        item_id: ItemId("i1".into()),
+        channel: DeltaChannel::Text,
+        offset,
+        text: text.into(),
+    };
+    // The second comes again with more, the last leaves a gap.
+    for delta in [
+        delta(0, "Good "),
+        delta(5, "mor"),
+        delta(5, "morning"),
+        delta(40, "?"),
+    ] {
+        room.host.changed(crate::Change::Delta(delta), room.now);
+    }
+    room.wait(Duration::from_secs(1)).await;
+    for event in room.events(conn) {
+        if let Event::Changed { change } = event {
+            assert!(chat.apply(&change), "it fits");
+        }
+    }
+    let [entry] = &chat.entries[..] else {
+        panic!("{:?}", chat.entries);
+    };
+    assert_eq!(
+        (entry.text.as_str(), entry.is_streaming),
+        ("Good morning", Some(true))
+    );
+    assert_eq!(chat.state.status, "working");
+    assert_eq!(chat.state.turn, Some(7));
+    // One that comes later has the same.
+    let whole = seen(&mut room, conn).await;
+    assert_eq!(whole.entries, chat.entries);
+    assert_eq!(Stream::new(whole).chat().state.status, "working");
+}
+
+#[tokio::test]
+async fn steps_stand_together_between_what_is_said() {
+    let mut room = Room::new();
+    {
+        let mut state = room.engine.state();
+        let edit = json!({ "file_path": "/a/b.rs", "old_string": "x", "new_string": "y" });
+        let mut helper = tool("i4", 4, ToolKind::Command, json!({}));
+        helper.parent_id = Some(ItemId("i3".into()));
+        let text = "Careful".into();
+        let level = NoticeLevel::Warning;
+        state.items = vec![
+            answer("i1", 1, ItemStatus::Completed, "First"),
+            tool(
+                "i2",
+                2,
+                ToolKind::Command,
+                json!({ "command": "ls", "description": "Looks" }),
+            ),
+            tool("i3", 3, ToolKind::FileChange, edit),
+            helper,
+            answer("i5", 5, ItemStatus::Completed, ""),
+            answer("i6", 6, ItemStatus::Completed, "Last"),
+            item(
+                "i7",
+                7,
+                ItemStatus::Completed,
+                ItemBody::Notice { level, text },
+            ),
+        ];
+    }
+    let conn = room.phone().await;
+    let chat = seen(&mut room, conn).await;
+    let kinds: Vec<_> = chat
+        .entries
+        .iter()
+        .map(|one| (one.kind.as_str(), one.id))
+        .collect();
+    assert_eq!(
+        kinds,
+        [("agent", 1), ("activity", 2), ("agent", 6), ("notice", 7)]
+    );
+    assert_eq!(chat.entries[3].is_problem, Some(true));
+    let activity = chat.entries[1].activity.as_ref().expect("the steps");
+    let said = serde_json::to_value(activity).expect("JSON").to_string();
+    for part in ["\"ls\"", "Looks", "/a/b.rs", "\"x\"", "\"y\""] {
+        assert!(said.contains(part), "{part} in {said}");
+    }
+}
+
+#[tokio::test]
+async fn several_questions_are_asked_one_after_the_other_and_answered_together() {
+    let mut room = Room::new();
+    let detail = json!({ "questions": [
+        { "id": "a", "question": "Which?", "options": [{ "label": "One" }, { "label": "Two" }] },
+        { "id": "b", "question": "And?", "options": [{ "label": "Three" }], "allow_other": true },
+    ] });
+    room.engine.state().threads[0].status = loft_protocol::ThreadStatus::WaitingApproval;
+    room.engine
+        .state()
+        .requests
+        .push(request("r", RequestKind::Question, detail));
+    let conn = room.phone().await;
+    let chat = seen(&mut room, conn).await;
+    let ask = chat.state.ask.expect("a question");
+    assert_eq!(
+        (ask.id.as_str(), chat.state.status.as_str()),
+        ("r.0", "needsYou")
+    );
+    room.engine.told();
+
+    let press = |id: &str, request: &str, how: (&str, serde_json::Value)| {
+        let mut press = json!({ "id": id, "chat": CHAT, "request": request });
+        press[how.0] = how.1;
+        asked(json!({ "answer": press }))
+    };
+    let two = press("p1", "r.0", ("option", json!("choice.1")));
+    assert_eq!(room.press(conn, &two).await, None);
+    assert!(room.engine.told().is_empty());
+    // A second press on what was shown before doesn't answer the next one.
+    let again = press("p2", "r.0", ("option", json!("choice.0")));
+    assert!(room.press(conn, &again).await.is_some());
+    assert_eq!(
+        seen(&mut room, conn).await.state.ask.map(|ask| ask.id),
+        Some("r.1".into())
+    );
+    let words = press("p3", "r.1", ("words", json!(["My own"])));
+    assert_eq!(room.press(conn, &words).await, None);
+    let told = room.engine.told();
+    let [
+        Request::RespondRequest {
+            reply: Some(RequestReply { answers, .. }),
+            ..
+        },
+    ] = &told[..]
+    else {
+        panic!("{told:?}");
+    };
+    let answers = serde_json::to_value(answers).expect("JSON").to_string();
+    assert!(
+        answers.contains("Two") && answers.contains("My own"),
+        "{answers}"
+    );
+
+    // The person answered it on this machine: it goes away there too.
+    let mut answered = request("r", RequestKind::Question, json!({}));
+    answered.status = loft_protocol::RequestStatus::Resolved;
+    room.engine
+        .happen(EngineEvent::RequestUpdated { request: answered });
+    room.settle().await;
+    let late = press("p4", "r.1", ("words", json!(["Late"])));
+    assert!(room.press(conn, &late).await.is_some());
+    assert_eq!(seen(&mut room, conn).await.state.ask, None);
+}
+
+/// It is typed into a hidden field there, and stands nowhere afterwards.
+#[tokio::test]
+async fn a_secret_goes_to_the_engine_and_nowhere_else() {
+    let mut room = Room::new();
+    let detail = json!({ "secret": {
+        "label": "Password", "reason": "To sign in", "target": { "kind": "ephemeral_file" }, "resolved_path": "/run/x",
+    } });
+    room.engine
+        .state()
+        .requests
+        .push(request("r", RequestKind::Secret, detail));
+    let conn = room.phone().await;
+    let ask = seen(&mut room, conn).await.state.ask.expect("a question");
+    let question = ask.question.expect("what it is about");
+    assert!(question.is_secret);
+    assert!(question.text.contains("/run/x"), "{}", question.text);
+    room.engine.told();
+    let press = json!({ "id": "p1", "chat": CHAT, "request": ask.id, "words": ["hunter2"] });
+    room.line(conn, json!({ "answer": press }).to_string().as_bytes())
+        .await;
+    room.wait(Duration::from_secs(1)).await;
+    let told = room.engine.told();
+    let [
+        Request::SubmitSecret {
+            value: Some(value), ..
+        },
+    ] = &told[..]
+    else {
+        panic!("{told:?}");
+    };
+    assert_eq!(value.expose(), "hunter2");
+    for line in room.lines(conn) {
+        assert!(!String::from_utf8_lossy(&line).contains("hunter2"));
+    }
+}
+
+#[tokio::test]
+async fn a_phone_sees_what_can_be_picked_and_how_much_is_left() {
+    let mut room = Room::new();
+    let conn = room
+        .come_in(&super::room::Phone::new(aere_wire::DeviceKind::Phone))
+        .await;
+    room.wait(Duration::from_secs(1)).await;
+    let events = room.events(conn);
+    let said = |events: &[Event]| {
+        let all = events
+            .iter()
+            .map(|event| serde_json::to_string(event).expect("JSON"));
+        all.collect::<Vec<_>>().join("\n")
+    };
+    let words = said(&events);
+    for part in [
+        "Sonnet",
+        "Opus",
+        "review",
+        "Look at the changes",
+        "\"used\":0.4",
+        "Max",
+    ] {
+        assert!(words.contains(part), "{part} in {words}");
+    }
+    // The same isn't said again.
+    let events = room.ask(conn, &asked(json!({ "usage": {} }))).await;
+    assert_eq!(events, []);
+}
