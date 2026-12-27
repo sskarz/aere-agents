@@ -161,6 +161,11 @@ pub struct Thread {
     /// one that fits `permission_mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_id: Option<String>,
+    /// Nobody picked the mode: the agent works in its own Auto, or as it does
+    /// by itself if it has none. `permission_mode` and `mode_id` say in which
+    /// one it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mode_open: bool,
     /// Reasoning effort (`low` … `max`); `None` = the model's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -247,6 +252,10 @@ pub struct HarnessSessionState {
     /// that keeps the last one it was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub own_mode: Option<String>,
+    /// The modes the agent offers in this conversation, where they aren't
+    /// the ones `ListModels` answers with (OpenCode's differ by project).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<crate::ModeInfo>,
 }
 
 impl Thread {
@@ -284,6 +293,7 @@ impl Thread {
             model,
             permission_mode,
             mode_id,
+            mode_open,
             effort,
             native_session_id,
             status,
@@ -313,6 +323,7 @@ impl Thread {
             model: model.clone(),
             permission_mode: *permission_mode,
             mode_id: mode_id.clone(),
+            mode_open: *mode_open,
             effort: effort.clone(),
             native_session_id: native_session_id.clone(),
             status: *status,

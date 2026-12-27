@@ -35,6 +35,10 @@ pub struct SessionConfig {
     /// The agent's own mode to use, when one of those was picked;
     /// `permission_mode` is then only how much it lets the agent do.
     pub mode_id: Option<String>,
+    /// Nobody picked the mode (`modes::Picked::open`).
+    pub mode_open: bool,
+    /// The modes the agent was last heard to offer; empty if it wasn't asked.
+    pub modes: Vec<loft_protocol::ModeInfo>,
     /// The mode the conversation to resume began in by itself, if known.
     pub own_mode: Option<String>,
     /// No mode is picked, but the conversation to resume or fork ran in one:
@@ -64,12 +68,27 @@ pub struct SessionConfig {
     pub standing_note: Option<String>,
 }
 
+impl SessionConfig {
+    /// Which mode the session is to be in.
+    pub fn picked(&self) -> modes::Picked {
+        modes::Picked {
+            level: self.permission_mode,
+            id: self.mode_id.clone(),
+            open: self.mode_open,
+        }
+    }
+}
+
 /// A stdio MCP server to attach to an agent session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpServer {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
+    /// Variables of [`SessionConfig::env`] this server needs. Handed on by
+    /// name, or on the agent's stdin: never a value in its arguments, which
+    /// every program on the computer can read.
+    pub env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +236,12 @@ pub enum HarnessEvent {
     },
     /// The modes the agent offers in this session.
     ModesAvailable(Vec<loft_protocol::ModeInfo>),
+    /// The agent works in the mode `now`, and not in the one it was `asked`
+    /// to: it has none such, or none was picked.
+    InMode {
+        asked: modes::Picked,
+        now: modes::Picked,
+    },
     /// The mode a new conversation has by itself, before anything was asked
     /// of it.
     OwnMode(String),

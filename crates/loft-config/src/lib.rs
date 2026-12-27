@@ -3,7 +3,10 @@
 //! environment used to spawn agent CLIs (PLAN §1.7, §4.1, §4.5).
 
 pub mod icons;
+mod logs;
 pub mod pricing;
+
+pub use logs::LogFile;
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
@@ -13,6 +16,15 @@ use std::time::Duration;
 
 /// Environment variable that relocates the whole data home (tests, dev).
 pub const HOME_ENV: &str = "AGENTLOFT_HOME";
+
+/// Names the thread an agent process works for, in its environment.
+pub const THREAD_ENV: &str = "AGENTLOFT_THREAD_ID";
+
+/// The key an agent's own programs reach the daemon with, in its
+/// environment: good for that agent's session only (`docs/who-may.md`). Not
+/// called a key or a token here, because Codex leaves variables called that
+/// out of what its commands get.
+pub const SESSION_PASS_ENV: &str = "AGENTLOFT_SESSION_PASS";
 
 /// The file `cargo xtask bundle` puts in a dev bundle's `Resources`.
 pub const DEV_MARKER: &str = "dev-build";
@@ -106,6 +118,11 @@ impl Paths {
     pub fn lock_file(&self) -> PathBuf {
         self.run_dir().join("agentloftd.lock")
     }
+    /// The key the person's own programs show the daemon. New each time the
+    /// daemon starts, readable by the person alone (`loft_client::key`).
+    pub fn app_key_file(&self) -> PathBuf {
+        self.run_dir().join("app.key")
+    }
     pub fn logs_dir(&self) -> PathBuf {
         self.home.join("logs")
     }
@@ -138,7 +155,7 @@ impl Paths {
         self.home.join("themes")
     }
 
-    /// Web access secrets: the pairing token and signed-in sessions
+    /// Web access: the browsers that are signed in, their secrets as hashes
     /// (private, 0700; see ADR-0016).
     pub fn web_dir(&self) -> PathBuf {
         self.home.join("web")
@@ -382,9 +399,17 @@ impl VoiceConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct UsageConfig {
-    /// Where the daemon gets model prices each day (models.dev's format);
-    /// empty: only the built-in prices and `[pricing]`.
+    /// Where the daemon gets model prices (models.dev's format) when they
+    /// are shown, at most once a day; empty: only the built-in prices and
+    /// `[pricing]`.
     pub price_catalog: String,
+}
+
+impl UsageConfig {
+    /// `price_catalog`, unless it is turned off.
+    pub fn price_catalog_url(&self) -> Option<&str> {
+        Some(self.price_catalog.trim()).filter(|url| !url.is_empty())
+    }
 }
 
 impl Default for UsageConfig {
@@ -627,7 +652,7 @@ pub struct WebConfig {
     /// encrypted (a VPN interface).
     pub allow_insecure_remote: bool,
     /// Extra names browsers may reach the listener by (the `Host` header),
-    /// e.g. a reverse proxy's or tunnel's hostname.
+    /// e.g. a reverse proxy's hostname.
     pub allowed_hosts: Vec<String>,
     /// How long a paired browser stays signed in.
     pub session_days: u32,
@@ -639,26 +664,6 @@ pub struct WebConfig {
     /// machine, with its network and the logins kept in that browser.
     /// Unset: as for terminals.
     pub allow_browser: Option<bool>,
-    /// Public with Cloudflare Tunnel: this computer's own address on the
-    /// internet, e.g. `agentloft-desk.example.com` (a name in a zone of the
-    /// Cloudflare account `cloudflare_cert` logs in to). The daemon creates
-    /// the tunnel and its DNS record once, then runs `cloudflared` for it,
-    /// so a phone needs nothing installed. Only a ticket from the website
-    /// (Google sign-in) signs a browser in there; pairing links don't
-    /// (ADR-0019). `"quick"`: a quick tunnel instead, with no account or
-    /// domain ([`WebConfig::QUICK_TUNNEL`]); it runs only while this
-    /// computer is linked to the website.
-    pub tunnel: Option<String>,
-    /// The `cloudflared` command to run. Unset: `cloudflared` on PATH, else
-    /// Homebrew's.
-    pub cloudflared_cli: Option<String>,
-    /// The Cloudflare login (`cloudflared tunnel login`'s origin
-    /// certificate) to create the tunnel with. Unset: cloudflared's own
-    /// default (`~/.cloudflared/cert.pem`).
-    pub cloudflare_cert: Option<String>,
-    /// The website this computer can be linked to, to open it from
-    /// anywhere signed in there. Unset: [`WebConfig::DEFAULT_WEBSITE`].
-    pub website: Option<String>,
 }
 
 impl Default for WebConfig {
@@ -676,10 +681,6 @@ impl Default for WebConfig {
             session_days: 30,
             allow_terminal: None,
             allow_browser: None,
-            tunnel: None,
-            cloudflared_cli: None,
-            cloudflare_cert: None,
-            website: None,
         }
     }
 }
@@ -700,88 +701,18 @@ pub struct WebPlan {
     pub private_peers_only: bool,
     /// The address the pairing link uses, if one was chosen.
     pub link_host: Option<String>,
-    /// Cloudflare Tunnel puts the listener on the internet at this name.
-    pub tunnel: Option<String>,
 }
 
 impl WebPlan {
     /// Only this machine can reach the listener: a loopback address, and no
-    /// proxy or tunnel names in front of it.
+    /// proxy names in front of it.
     pub fn local_only(&self) -> bool {
-        self.addr.ip().is_loopback() && self.allowed_hosts.is_empty() && self.tunnel.is_none()
+        self.addr.ip().is_loopback() && self.allowed_hosts.is_empty()
     }
 }
 
 impl WebConfig {
     pub const DEFAULT_PORT: u16 = 4780;
-    pub const DEFAULT_WEBSITE: &str = "https://agentloft.promptanddone.com";
-    /// `tunnel = "quick"`: a Cloudflare quick tunnel. No Cloudflare account
-    /// and no domain: Cloudflare gives it a random `*.trycloudflare.com`
-    /// address, a new one each time it starts, which the website is told.
-    pub const QUICK_TUNNEL: &str = "quick";
-
-    /// Whether `tunnel` asks for a quick tunnel.
-    pub fn quick_tunnel(&self) -> bool {
-        self.tunnel().ok().flatten().as_deref() == Some(Self::QUICK_TUNNEL)
-    }
-
-    /// The website to link to: `website`, else the default. Only HTTPS, or
-    /// plain HTTP to this computer (a local copy of the site, for testing).
-    pub fn website(&self) -> Result<String, String> {
-        let site = self
-            .website
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(Self::DEFAULT_WEBSITE)
-            .trim_end_matches('/');
-        let local = ["http://localhost:", "http://127.0.0.1:", "http://[::1]:"]
-            .iter()
-            .any(|prefix| site.starts_with(prefix));
-        let host = site
-            .strip_prefix("https://")
-            .or_else(|| local.then(|| site.split_once("://").map_or("", |(_, rest)| rest)))
-            .unwrap_or("");
-        let clean = !host.is_empty()
-            && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
-        if clean {
-            Ok(site.to_owned())
-        } else {
-            Err(format!("`{site}` isn't an https:// address"))
-        }
-    }
-
-    /// The public name for Cloudflare Tunnel, if one is set: a lowercase
-    /// DNS name with at least one dot, nothing else.
-    pub fn tunnel(&self) -> Result<Option<String>, String> {
-        let Some(name) = self
-            .tunnel
-            .as_deref()
-            .map(|n| n.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|n| !n.is_empty())
-        else {
-            return Ok(None);
-        };
-        if name == Self::QUICK_TUNNEL {
-            return Ok(Some(name));
-        }
-        let labels_ok = name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
-        if name.contains('.') && name.len() <= 253 && labels_ok {
-            Ok(Some(name))
-        } else {
-            Err(format!(
-                "`{name}` isn't a host name like agentloft-desk.example.com"
-            ))
-        }
-    }
 
     /// Check the section against the safety rules. A non-loopback address
     /// is refused unless TLS is configured or `allow_insecure_remote` is set.
@@ -847,7 +778,6 @@ impl WebConfig {
                 .map(str::trim)
                 .filter(|h| !h.is_empty())
                 .map(str::to_ascii_lowercase),
-            tunnel: self.tunnel()?,
         };
         // A shell, or a browser on this machine, is as much as this
         // machine's own user can already do, so both come with a local-only
@@ -1244,6 +1174,18 @@ pub enum SettingValue {
     Unset,
 }
 
+/// A new file that only this user can read, from its first moment.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // Left by a process of the same number that was killed.
+    let _ = std::fs::remove_file(path);
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
+}
+
 /// Set one key in `config.toml` (e.g. `["ui", "theme"]`), keeping the rest
 /// of the file — comments and formatting included — as the user wrote it.
 pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result<()> {
@@ -1265,7 +1207,7 @@ pub fn write_setting(paths: &Paths, key: &[&str], value: SettingValue) -> Result
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = file.with_extension(format!("toml.{}-{n}.tmp", std::process::id()));
-    let written = std::fs::write(&tmp, edited)
+    let written = write_private(&tmp, edited.as_bytes())
         .and_then(|()| match std::fs::metadata(&file) {
             Ok(meta) => std::fs::set_permissions(&tmp, meta.permissions()),
             Err(_) => Ok(()),
@@ -1352,7 +1294,7 @@ pub fn capture_login_env(timeout: Duration) -> HashMap<String, String> {
     }
     match run_login_shell_env(timeout) {
         Ok(mut captured) if captured.contains_key("PATH") => {
-            forget_working_dir(&mut captured);
+            forget_session(&mut captured);
             env.extend(captured);
         }
         Ok(_) => tracing::warn!("login shell env had no PATH; using fallback"),
@@ -1364,11 +1306,20 @@ pub fn capture_login_env(timeout: Duration) -> HashMap<String, String> {
 }
 
 /// This process's environment, for the processes it starts in folders of
-/// their own: without `PWD` and `OLDPWD`.
+/// their own: without `PWD` and `OLDPWD`, nor the thread and the key of an
+/// agent this process may have been started by.
 pub fn process_env() -> HashMap<String, String> {
     let mut env = std::env::vars().collect();
-    forget_working_dir(&mut env);
+    forget_session(&mut env);
     env
+}
+
+/// What belongs to the shell or the agent an environment was taken from, not
+/// to the programs it is passed on to.
+fn forget_session(env: &mut HashMap<String, String>) {
+    forget_working_dir(env);
+    env.remove(THREAD_ENV);
+    env.remove(SESSION_PASS_ENV);
 }
 
 /// `PWD` and `OLDPWD` name the folder of the shell they were captured from.
@@ -1398,26 +1349,38 @@ fn stable_path_var(path: &str) -> String {
         .join(&PATH_SEPARATOR.to_string())
 }
 
+fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let mut cmd = std::process::Command::new(&shell);
+    cmd.args(["-l", "-i", "-c", "env -0"]);
+    printed_env(&mut cmd, timeout).with_context(|| format!("run {shell}"))
+}
+
+/// The environment that `cmd` prints (as `env -0` does).
 // Runs a shell: never in a browser, so std's clock is fine here.
 #[allow(clippy::disallowed_methods)]
-fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
+fn printed_env(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> Result<HashMap<String, String>> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let mut child = Command::new(&shell)
-        .args(["-l", "-i", "-c", "env -0"])
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("spawn {shell}"))?;
+        .spawn()?;
 
     let mut stdout = child.stdout.take().context("no stdout")?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+    let (read, reading) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut part = [0; 8192];
+        while let Ok(n @ 1..) = stdout.read(&mut part) {
+            if read.send(part[..n].to_vec()).is_err() {
+                break;
+            }
+        }
     });
 
     let deadline = std::time::Instant::now() + timeout;
@@ -1432,7 +1395,12 @@ fn run_login_shell_env(timeout: Duration) -> Result<HashMap<String, String>> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let buf = reader.join().unwrap_or_default();
+    // To the end, but a program that the shell's own files started can hold
+    // the output open for as long as it runs. All of it was written by now.
+    let mut buf = Vec::new();
+    while let Ok(part) = reading.recv_timeout(Duration::from_secs(1)) {
+        buf.extend(part);
+    }
     Ok(parse_env_nul(&buf))
 }
 
@@ -1607,11 +1575,40 @@ mod tests {
         paths.ensure_dirs().unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&home), 0o700);
-        std::fs::write(paths.config_file(), "").unwrap();
-        std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o600))
+        write_setting(&paths, &["ui", "theme"], SettingValue::Str("dark".into())).unwrap();
+        assert_eq!(mode(&paths.config_file()), 0o600, "a new one");
+        // One the person opened to others stays as they made it.
+        std::fs::set_permissions(paths.config_file(), std::fs::Permissions::from_mode(0o640))
             .unwrap();
         write_setting(&paths, &["ui", "theme"], SettingValue::Str("dark".into())).unwrap();
-        assert_eq!(mode(&paths.config_file()), 0o600);
+        assert_eq!(mode(&paths.config_file()), 0o640);
+    }
+
+    /// A shell's own files can start a program that never ends and has the
+    /// output open.
+    #[cfg(unix)]
+    #[test]
+    fn the_login_environment_does_not_wait_for_what_the_shell_started() {
+        let mut shell = std::process::Command::new("/bin/sh");
+        shell.args(["-c", "sleep 60 & printf 'A=1\\0'"]);
+        let begun = std::time::Instant::now();
+        let env = printed_env(&mut shell, Duration::from_secs(40)).unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(50));
+        assert_eq!(env, [("A".to_owned(), "1".to_owned())].into());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_file_replaces_one_left_behind() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("new");
+        std::fs::write(&file, "left by another, and longer").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&file, b"mine").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
@@ -1731,18 +1728,18 @@ mod tests {
         let local = WebConfig::default();
         assert!(local.plan().unwrap().local_only());
         assert!(local.plan().unwrap().allow_terminal);
-        // Reachable from elsewhere (another address, or a proxy or tunnel
-        // in front of a loopback one): not unless asked for.
+        // Reachable from elsewhere (another address, or a proxy in
+        // front of a loopback one): not unless asked for.
         let lan = WebConfig {
             bind: "0.0.0.0".into(),
             allow_insecure_remote: true,
             ..WebConfig::default()
         };
-        let tunnel = WebConfig {
+        let proxied = WebConfig {
             allowed_hosts: vec!["desk.example".into()],
             ..WebConfig::default()
         };
-        for remote in [&lan, &tunnel] {
+        for remote in [&lan, &proxied] {
             let plan = remote.plan().unwrap();
             assert!(!plan.local_only());
             assert!(!plan.allow_terminal);
@@ -1763,7 +1760,7 @@ mod tests {
 
         // The daemon's browser follows the same rule, on its own switch.
         assert!(local.plan().unwrap().allow_browser);
-        assert!(!tunnel.plan().unwrap().allow_browser);
+        assert!(!proxied.plan().unwrap().allow_browser);
         let no_browser = WebConfig {
             allow_browser: Some(false),
             ..WebConfig::default()
@@ -1833,70 +1830,14 @@ mod tests {
     }
 
     #[test]
-    fn web_website_is_https_or_this_computer() {
-        let site = |s: &str| {
-            WebConfig {
-                website: Some(s.into()),
-                ..WebConfig::default()
-            }
-            .website()
-        };
-        assert_eq!(
-            WebConfig::default().website().unwrap(),
-            WebConfig::DEFAULT_WEBSITE
-        );
-        assert_eq!(site("https://example.com/").unwrap(), "https://example.com");
-        assert_eq!(
-            site("http://127.0.0.1:8787").unwrap(),
-            "http://127.0.0.1:8787"
-        );
-        assert_eq!(
-            site("http://localhost:8787").unwrap(),
-            "http://localhost:8787"
-        );
-        assert!(site("http://example.com").is_err(), "plain HTTP elsewhere");
-        assert!(site("https://exa mple.com").is_err());
-        assert!(site("https://").is_err());
-        assert!(site("ftp://example.com").is_err());
-    }
-
-    #[test]
     fn removed_settings_are_ignored_in_an_older_config() {
-        // Settings of a sharing mode that was removed (ADR-0019 §1).
+        // agentloft's, for opening this computer from the internet.
         let cfg: Config = toml::from_str(
-            "[web]\nenabled = true\ntailscale = true\nfunnel = true\ntailscale_cli = \"/x/tailscale\"\n",
+            "[web]\nenabled = true\ntunnel = \"quick\"\nwebsite = \"https://example.com\"\nfunnel = true\n",
         )
         .unwrap();
         assert!(cfg.web.enabled);
         assert!(cfg.web.plan().unwrap().local_only());
-    }
-
-    #[test]
-    fn a_public_tunnel_needs_a_plain_host_name_and_is_not_local_only() {
-        let with = |name: &str| WebConfig {
-            tunnel: Some(name.into()),
-            ..WebConfig::default()
-        };
-        let plan = with(" Agentloft-Desk.Example.com. ").plan().unwrap();
-        assert_eq!(plan.tunnel.as_deref(), Some("agentloft-desk.example.com"));
-        assert!(
-            plan.addr.ip().is_loopback(),
-            "cloudflared proxies to loopback"
-        );
-        assert!(!plan.local_only());
-        assert!(!plan.allow_terminal && !plan.allow_browser);
-        assert_eq!(with("").plan().unwrap().tunnel, None);
-        for bad in [
-            "localhost",
-            "https://desk.example.com",
-            "desk.example.com/x",
-            "desk..example.com",
-            "-desk.example.com",
-            "desk.example.com:443",
-            "desk example.com",
-        ] {
-            assert!(with(bad).plan().is_err(), "{bad}");
-        }
     }
 
     #[test]
@@ -2120,8 +2061,8 @@ name = "No command"
 
     #[test]
     fn agents_env_has_no_working_dir() {
-        let mut env = parse_env_nul(b"PATH=/a\0PWD=/somewhere\0OLDPWD=/before\0");
-        forget_working_dir(&mut env);
+        let mut env = parse_env_nul(b"PATH=/a\0PWD=/somewhere\0OLDPWD=/before\0AGENTLOFT_THREAD_ID=t\0AGENTLOFT_SESSION_PASS=x\0");
+        forget_session(&mut env);
         assert_eq!(env.keys().collect::<Vec<_>>(), vec!["PATH"]);
         let env = process_env();
         assert!(!env.contains_key("PWD") && !env.contains_key("OLDPWD"));

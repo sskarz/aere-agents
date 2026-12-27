@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Cleaning up worktrees whose work is already in their base branch
 //! (`[worktrees] cleanup`). A worktree thread is *landed* when nothing is
 //! uncommitted in its worktree and its branch's work is in the base (merged
@@ -90,7 +91,10 @@ impl Core {
         };
         let repo = PathBuf::from(project.root_path);
         let head = merged_head(thread);
-        let env = fetch.then(|| self.env());
+        let env = match fetch {
+            true => Some(self.env_async().await),
+            false => None,
+        };
         blocking(move || {
             wt::worktree_landed(
                 &repo,
@@ -117,7 +121,7 @@ impl Core {
             return;
         }
         let cleans_up = self.config().worktrees.cleans_up();
-        let landed = match self.look_landed(&thread, fetch).await {
+        let landed = match self.look_landed(&thread, fetch && cleans_up).await {
             // Only shown (and acted on) when cleaning up is on.
             Ok(landed) => landed && cleans_up,
             Err(err) => {
@@ -144,8 +148,10 @@ impl Core {
     }
 
     /// Look at every worktree thread (the hourly sweep): each repository's
-    /// bases are fetched once, then each thread is looked at.
+    /// bases are fetched once, then each thread is looked at. With cleaning
+    /// up turned off nothing would be shown or done, so nothing is fetched.
     pub async fn check_all_landed(self: &Arc<Self>) {
+        let fetches = self.config().worktrees.cleans_up();
         let Ok(threads) = self.with_store(|s| s.threads()) else {
             return;
         };
@@ -161,13 +167,14 @@ impl Core {
             let ThreadWorkspace::Worktree { base, .. } = &thread.workspace else {
                 continue;
             };
-            if !fetched.insert((thread.project_id.clone(), base.clone())) {
+            if !fetches || !fetched.insert((thread.project_id.clone(), base.clone())) {
                 continue;
             }
             let Ok(Some(project)) = self.with_store(|s| s.project(&thread.project_id)) else {
                 continue;
             };
-            let (repo, base, env) = (PathBuf::from(project.root_path), base.clone(), self.env());
+            let env = self.env_async().await;
+            let (repo, base) = (PathBuf::from(project.root_path), base.clone());
             let _ = blocking(move || {
                 wt::base_revs(&repo, &base, Some(&env));
                 Ok(())
@@ -195,6 +202,8 @@ impl Core {
             let thread = self.load_thread(id)?;
             let _ = self.look_landed(&thread, true).await;
         }
+        // Before the lock: right after a start the login shell is still busy.
+        let env = self.env_async().await;
         let _guard = self.worktree_lock.lock().await;
         let thread = self.load_thread(id)?;
         let ThreadWorkspace::Worktree { path, branch, base } = thread.workspace.clone() else {
@@ -256,7 +265,6 @@ impl Core {
             .with_store(|s| s.project(&thread.project_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "project not found"))?;
         let cfg = self.config().worktrees.clone();
-        let env = self.env();
         let gh = loft_config::which("gh", env.get("PATH").map(String::as_str).unwrap_or(""));
         let pr_merged = merged_head(&thread).is_some();
         let (repo, dir, b) = (
@@ -338,7 +346,7 @@ impl Core {
     /// Worktree folders and Agentloft branches no active thread works in.
     pub(crate) async fn worktree_leftovers(&self) -> CoreResult<Response> {
         let mut leftovers = Vec::new();
-        for (project, scan) in self.leftover_scans()? {
+        for (project, scan) in self.leftover_scans().await? {
             let found = blocking(move || scan.run(true)).await;
             match found {
                 Ok(found) => leftovers.extend(found.into_iter().map(|f| f.into_leftover(&project))),
@@ -355,9 +363,11 @@ impl Core {
         &self,
         wanted: Vec<WorktreeLeftover>,
     ) -> CoreResult<Response> {
+        // Waits for the login shell, before the lock.
+        self.env_async().await;
         let _guard = self.worktree_lock.lock().await;
         let (mut folders, mut branches, mut kept) = (0, 0, 0);
-        for (project, scan) in self.leftover_scans()? {
+        for (project, scan) in self.leftover_scans().await? {
             let mine: Vec<&WorktreeLeftover> =
                 wanted.iter().filter(|w| w.project_id == project).collect();
             if mine.is_empty() {
@@ -444,10 +454,11 @@ impl Core {
     }
 
     /// What to look through in each git project.
-    fn leftover_scans(&self) -> CoreResult<Vec<(ProjectId, LeftoverScan)>> {
+    async fn leftover_scans(&self) -> CoreResult<Vec<(ProjectId, LeftoverScan)>> {
         let threads = self.with_store(|s| s.threads())?;
         let prefix = self.config().worktrees.branch_prefix.clone();
         let worktrees_dir = self.opts().worktrees_dir.clone();
+        let env = self.env_async().await;
         let mut scans = Vec::new();
         for project in self.with_store(|s| s.projects())? {
             let mine = threads.iter().filter(|t| t.project_id == project.id);
@@ -458,7 +469,7 @@ impl Core {
                 active_folders: HashSet::new(),
                 active_branches: HashSet::new(),
                 archived: HashMap::new(),
-                env: self.env(),
+                env: env.clone(),
             };
             for t in mine {
                 let branch = match &t.workspace {

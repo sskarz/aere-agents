@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Git through the `git` CLI (ADR-0008): checkpoints captured into hidden
 //! refs without touching the user's index or branches, and diffs between
 //! them. All functions are blocking; call them from `spawn_blocking`.
@@ -16,15 +17,57 @@ pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir)
+        // Runs whenever git looks at the files.
+        .args(["-c", "core.fsmonitor=false"])
+        // Names as they are, not `"\303\244"`.
+        .args(["-c", "core.quotePath=false"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .stdin(Stdio::null());
+    #[cfg(test)]
+    only_the_repositorys_settings(&mut cmd);
+    cmd
+}
+
+/// Whatever the person who runs the tests set for themselves.
+#[cfg(test)]
+fn only_the_repositorys_settings(cmd: &mut Command) {
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/nowhere/gitconfig");
+}
+
+/// [`git`] for what happens without the person asking git for anything
+/// (checkpoints, undoing one, showing changes, fetching): runs none of the
+/// repository's hooks. Filters and merge drivers do run: without git-lfs or
+/// git-crypt the files would be wrong.
+fn git_no_hooks(dir: &Path) -> Command {
+    let nowhere = if cfg!(windows) {
+        r"\\.\NUL"
+    } else {
+        "/dev/null"
+    };
+    let mut cmd = git(dir);
+    cmd.arg("-c").arg(format!("core.hooksPath={nowhere}"));
+    cmd
+}
+
+/// [`git_no_hooks`] for a command that is given files' names. A name is only
+/// that file's: `*` and `:/x` are names an agent can give a file, and
+/// patterns to git otherwise.
+fn git_paths(dir: &Path) -> Command {
+    let mut cmd = git_no_hooks(dir);
+    cmd.env("GIT_LITERAL_PATHSPECS", "1");
     cmd
 }
 
 fn run(cmd: &mut Command) -> Result<String> {
     let out = cmd.output().context("run git")?;
+    checked(cmd, out)
+}
+
+/// What git printed, or why it failed.
+fn checked(cmd: &Command, out: std::process::Output) -> Result<String> {
     if !out.status.success() {
         // Some failures (`commit` with nothing to commit) explain on stdout.
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -34,13 +77,35 @@ fn run(cmd: &mut Command) -> Result<String> {
         } else {
             stderr.trim()
         };
-        bail!(
-            "git {:?} failed: {}",
-            cmd.get_args().collect::<Vec<_>>(),
-            why
-        );
+        // Without our own `-c` settings.
+        let mut args: Vec<_> = cmd.get_args().collect();
+        while args.first().is_some_and(|a| *a == "-c") {
+            args.drain(..2);
+        }
+        bail!("git {args:?} failed: {why}");
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// [`run`] with `input` on git's stdin.
+fn run_with_input(cmd: &mut Command, input: &[u8]) -> Result<String> {
+    let out = output_with_input(cmd, input)?;
+    checked(cmd, out)
+}
+
+fn output_with_input(cmd: &mut Command, input: &[u8]) -> Result<std::process::Output> {
+    use std::io::Write as _;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run git")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // Refused early, git stops reading; why is on stderr.
+        let _ = stdin.write_all(input);
+    }
+    child.wait_with_output().context("run git")
 }
 
 /// Root of the work tree containing `dir`, if it is inside a git repo.
@@ -138,7 +203,7 @@ enum Seed {
 
 fn index_tree(dir: &Path, index: &Path, seed: Seed) -> Result<String> {
     let git = || {
-        let mut cmd = git(dir);
+        let mut cmd = git_no_hooks(dir);
         cmd.env("GIT_INDEX_FILE", index);
         cmd
     };
@@ -231,13 +296,16 @@ pub fn checkpoint(dir: &Path, ref_name: &str, message: &str) -> Result<String> {
         cmd.args(["-p", parent]);
     }
     let commit = run(&mut cmd)?.trim().to_owned();
-    run(git(dir).args(["update-ref", ref_name, &commit]))?;
+    run(git_no_hooks(dir).args(["update-ref", ref_name, &commit]))?;
     Ok(commit)
 }
 
 /// Make the work tree under `dir` match `commit` again (revert to a
 /// checkpoint): files added since are removed, changed or deleted ones are
 /// restored. The index and `HEAD` are untouched. Returns the paths changed.
+///
+/// Files are brought back before any is removed: if git can't bring them
+/// back, nothing was removed. Stopped half-way, doing it again finishes it.
 pub fn restore_worktree(dir: &Path, commit: &str) -> Result<Vec<String>> {
     let now = snapshot_tree(dir)?;
     let out = run(git(dir).args([
@@ -259,36 +327,101 @@ pub fn restore_worktree(dir: &Path, commit: &str) -> Result<Vec<String>> {
             _ => restore.push(path.to_owned()),
         }
     }
-    for path in &removed {
-        let file = dir.join(path);
-        if std::fs::remove_file(&file).is_ok() {
-            // Drop directories the agent created and left empty.
-            let mut parent = file.parent();
-            while let Some(p) = parent {
-                if p == dir || std::fs::remove_dir(p).is_err() {
-                    break;
-                }
-                parent = p.parent();
-            }
-        }
+    // A new file named like one to bring back but for its case: on most Macs
+    // and on Windows both are one file, so it goes first.
+    let back: std::collections::HashSet<String> =
+        restore.iter().map(|p: &String| p.to_lowercase()).collect();
+    let (first, last): (Vec<_>, Vec<_>) = removed
+        .iter()
+        .partition(|path| back.contains(&path.to_lowercase()));
+    for path in first {
+        remove_added(dir, path);
     }
     if !restore.is_empty() {
-        let mut cmd = git(dir);
-        cmd.args(["restore", "--worktree", "--source", commit, "--"])
-            .args(&restore);
-        run(&mut cmd)?;
+        // On stdin: a turn can change more files than a command line holds.
+        run_with_input(
+            git_paths(dir)
+                .args(["restore", "--worktree", "--source", commit])
+                .args(["--pathspec-from-file=-", "--pathspec-file-nul"]),
+            restore.join("\0").as_bytes(),
+        )?;
+    }
+    // Not through a link that was brought back in the place of the agent's
+    // folder: it leads to files that aren't the agent's.
+    let last: Vec<_> = last
+        .into_iter()
+        .filter(|path| !through_link(dir, path))
+        .collect();
+    // The person's own file, perhaps, that git only saw because the agent
+    // changed the ignore rules. Those are back once the added ones are gone.
+    // (Not found: rules that ignored their own file, which no checkpoint has.)
+    let (rules, last): (Vec<_>, Vec<_>) = last
+        .into_iter()
+        .partition(|path| Path::new(path).file_name() == Some(".gitignore".as_ref()));
+    for path in rules {
+        remove_added(dir, path);
+    }
+    let ignored = ignored(dir, &last)?;
+    for path in &last {
+        if !ignored.contains(*path) {
+            remove_added(dir, path);
+        }
     }
     let mut changed = removed;
+    changed.retain(|path| !ignored.contains(path));
     changed.extend(restore);
     changed.sort();
     Ok(changed)
+}
+
+/// Those of `paths` that the ignore rules name.
+fn ignored(dir: &Path, paths: &[&String]) -> Result<std::collections::HashSet<String>> {
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    // `./`: this command knows no literal paths, and a name can begin like a
+    // pattern.
+    let names: Vec<String> = paths.iter().map(|p| format!("./{p}")).collect();
+    let mut cmd = git_no_hooks(dir);
+    cmd.args(["check-ignore", "--no-index", "-z", "--stdin"]);
+    let out = output_with_input(&mut cmd, names.join("\0").as_bytes())?;
+    // 1: none of them.
+    if out.status.code() == Some(1) {
+        return Ok(Default::default());
+    }
+    let out = checked(&cmd, out)?;
+    Ok(out
+        .split_terminator('\0')
+        .filter_map(|path| path.strip_prefix("./"))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Whether one of the folders `path` names below `dir` is a link.
+fn through_link(dir: &Path, path: &str) -> bool {
+    let mut folders = Path::new(path).ancestors().skip(1);
+    folders.any(|folder| folder != Path::new("") && dir.join(folder).is_symlink())
+}
+
+/// Remove a file the agent added, and the folders it left empty.
+fn remove_added(dir: &Path, path: &str) {
+    let file = dir.join(path);
+    if std::fs::remove_file(&file).is_ok() {
+        let mut parent = file.parent();
+        while let Some(p) = parent {
+            if p == dir || std::fs::remove_dir(p).is_err() {
+                break;
+            }
+            parent = p.parent();
+        }
+    }
 }
 
 /// Delete all checkpoint refs under `prefix` (e.g. when a thread is deleted).
 pub fn delete_refs(dir: &Path, prefix: &str) -> Result<()> {
     let refs = run(git(dir).args(["for-each-ref", "--format=%(refname)", prefix]))?;
     for r in refs.lines().filter(|l| !l.is_empty()) {
-        run(git(dir).args(["update-ref", "-d", r]))?;
+        run(git_no_hooks(dir).args(["update-ref", "-d", r]))?;
     }
     Ok(())
 }
@@ -307,39 +440,40 @@ pub struct Diff {
     pub files: Vec<FileStat>,
 }
 
+/// How we ask for diffs: as they are, whatever programs the repository
+/// names for showing them.
+const DIFF: [&str; 8] = [
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "-M",
+    "--relative",
+];
+
 /// Diff between two tree-ish ids (commits or trees).
 pub fn diff(dir: &Path, from: &str, to: &str) -> Result<Diff> {
-    let common = ["--no-color", "--no-ext-diff", "-M", "--relative"];
     // Side by side: each compares the two trees from scratch.
-    let (patch, numstat) = std::thread::scope(|scope| {
-        let patch = scope.spawn(|| run(git(dir).arg("diff").args(common).args([from, to])));
-        let numstat = run(git(dir)
-            .arg("diff")
-            .args(common)
-            .arg("--numstat")
-            .args([from, to]));
-        (patch.join(), numstat)
+    let (patch, files) = std::thread::scope(|scope| {
+        let patch = scope.spawn(|| run(git(dir).args(DIFF).args([from, to, "--"])));
+        let files = diff_stat(dir, from, to);
+        (patch.join(), files)
     });
     let patch =
         patch.map_err(|_| anyhow::anyhow!("git diff: the thread running it panicked"))??;
     Ok(Diff {
         patch,
-        files: parse_numstat(&numstat?),
+        files: files?,
     })
 }
 
 /// Per-file line counts between two tree-ish ids (no patch text).
 pub fn diff_stat(dir: &Path, from: &str, to: &str) -> Result<Vec<FileStat>> {
     let numstat = run(git(dir)
-        .arg("diff")
-        .args([
-            "--no-color",
-            "--no-ext-diff",
-            "-M",
-            "--relative",
-            "--numstat",
-        ])
-        .args([from, to]))?;
+        .args(DIFF)
+        .args(["--numstat", "-z", from, to, "--"]))?;
     Ok(parse_numstat(&numstat))
 }
 
@@ -369,10 +503,10 @@ pub fn turn_diff(dir: &Path, from: &str, to: &str, with_patch: bool) -> Result<D
     if with_patch {
         // Only the kept files' patches, a batch of paths at a time.
         for batch in files.chunks(200) {
-            let mut cmd = git(dir);
-            cmd.args(["diff", "--no-color", "--no-ext-diff", "-M", "--relative"])
+            let mut cmd = git_paths(dir);
+            cmd.args(DIFF)
                 .args([from, to, "--"])
-                .args(batch.iter().map(|f| format!(":(literal){}", f.path)));
+                .args(batch.iter().map(|f| &f.path));
             patch.push_str(&run(&mut cmd)?);
         }
     }
@@ -485,7 +619,8 @@ pub fn origin_base(dir: &Path) -> Option<(String, String)> {
         .ok()?;
         Some(name)
     })?;
-    let base = run(git(dir).args(["merge-base", "HEAD", &upstream]))
+    let there = worktree::full(dir, &upstream).ok()?;
+    let base = run(git(dir).args(["merge-base", "HEAD", &there]))
         .ok()
         .and_then(trimmed)?;
     Some((base, upstream))
@@ -558,35 +693,38 @@ fn file_patches(patch: &str) -> Vec<&str> {
         .collect()
 }
 
+/// `--numstat -z`: `added TAB removed TAB path NUL`, and for a renamed file
+/// an empty path followed by `old NUL new NUL`.
 fn parse_numstat(text: &str) -> Vec<FileStat> {
-    text.lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            let added = parts.next()?;
-            let removed = parts.next()?;
-            let path = parts.next()?.to_owned();
-            let binary = added == "-" && removed == "-";
-            Some(FileStat {
-                path: normalize_rename(&path),
-                added: added.parse().unwrap_or(0),
-                removed: removed.parse().unwrap_or(0),
-                binary,
-            })
-        })
-        .collect()
+    let mut fields = text.split_terminator('\0');
+    let mut files = Vec::new();
+    while let Some(field) = fields.next() {
+        let mut parts = field.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next())
+        else {
+            break;
+        };
+        let path = if path.is_empty() {
+            fields.nth(1).unwrap_or_default()
+        } else {
+            path
+        };
+        files.push(FileStat {
+            path: path.to_owned(),
+            added: added.parse().unwrap_or(0),
+            removed: removed.parse().unwrap_or(0),
+            binary: added == "-" && removed == "-",
+        });
+    }
+    files
 }
 
-/// `src/{a => b}.rs` / `a => b` → the new path.
-fn normalize_rename(path: &str) -> String {
-    if let (Some(open), Some(close)) = (path.find('{'), path.find('}'))
-        && let Some(arrow) = path[open..close].find(" => ")
-    {
-        let new = &path[open + arrow + 4..close];
-        return format!("{}{}{}", &path[..open], new, &path[close + 1..]).replace("//", "/");
-    }
-    match path.split_once(" => ") {
-        Some((_, new)) => new.to_owned(),
-        None => path.to_owned(),
+/// An empty repository for a test.
+#[cfg(test)]
+fn test_repo(dir: &Path) {
+    run(git(dir).args(["init", "-q", "-b", "main"])).unwrap();
+    for (key, value) in [("user.name", "t"), ("user.email", "t@t")] {
+        run(git(dir).args(["config", key, value])).unwrap();
     }
 }
 
@@ -597,7 +735,7 @@ mod tests {
     fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
-        run(git(d).args(["init", "-q"])).unwrap();
+        test_repo(d);
         std::fs::write(d.join("a.txt"), "one\ntwo\n").unwrap();
         run(git(d).args(["add", "."])).unwrap();
         run(git(d).args([
@@ -669,6 +807,10 @@ mod tests {
             ["a.txt", "b.txt"],
             "the unpushed commit and the uncommitted file"
         );
+        // Also with a tag of that name.
+        run(git(d).args(["tag", &name, "HEAD"])).unwrap();
+        assert_eq!(origin_base(d).unwrap().0, pushed);
+        run(git(d).args(["tag", "-d", &name])).unwrap();
         // An upstream wins over origin's default branch.
         run(git(d).args(["update-ref", "refs/remotes/origin/feature", &pushed])).unwrap();
         run(git(d).args(["remote", "add", "origin", "/nonexistent"])).unwrap();
@@ -780,6 +922,243 @@ mod tests {
             restore_worktree(d, &before).unwrap().is_empty(),
             "idempotent"
         );
+    }
+
+    /// A file at a name in the way, and a folder at a file's.
+    #[test]
+    fn restoring_changes_files_into_folders_and_back() {
+        let dir = repo();
+        let d = dir.path();
+        std::fs::create_dir(d.join("was-folder")).unwrap();
+        std::fs::write(d.join("was-folder/x"), "x").unwrap();
+        std::fs::write(d.join("was-file"), "f").unwrap();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        std::fs::remove_dir_all(d.join("was-folder")).unwrap();
+        std::fs::write(d.join("was-folder"), "now a file").unwrap();
+        std::fs::remove_file(d.join("was-file")).unwrap();
+        std::fs::create_dir(d.join("was-file")).unwrap();
+        std::fs::write(d.join("was-file/y"), "y").unwrap();
+        restore_worktree(d, &before).unwrap();
+        assert_eq!(std::fs::read(d.join("was-folder/x")).unwrap(), b"x");
+        assert_eq!(std::fs::read(d.join("was-file")).unwrap(), b"f");
+        assert!(restore_worktree(d, &before).unwrap().is_empty());
+    }
+
+    /// The agent made a folder where the checkpoint has a link. Brought back,
+    /// the link leads to files that were never the agent's.
+    #[cfg(unix)]
+    #[test]
+    fn restoring_a_link_leaves_what_it_leads_to() {
+        use std::os::unix::fs::symlink;
+        let dir = repo();
+        let d = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        for folder in [outside.path().to_path_buf(), d.join("src")] {
+            std::fs::create_dir_all(folder.join("sub")).unwrap();
+            std::fs::write(folder.join("sub/mine"), "mine").unwrap();
+        }
+        symlink(outside.path(), d.join("out")).unwrap();
+        symlink("src", d.join("in")).unwrap();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        for link in ["out", "in"] {
+            std::fs::remove_file(d.join(link)).unwrap();
+            std::fs::create_dir_all(d.join(link).join("sub")).unwrap();
+            std::fs::write(d.join(link).join("sub/mine"), "the agent's").unwrap();
+        }
+        restore_worktree(d, &before).unwrap();
+        assert!(d.join("out").is_symlink() && d.join("in").is_symlink());
+        for folder in [outside.path().to_path_buf(), d.join("src")] {
+            assert_eq!(std::fs::read(folder.join("sub/mine")).unwrap(), b"mine");
+        }
+    }
+
+    /// A file only the ignore rules kept out of the checkpoint isn't new.
+    #[test]
+    fn restoring_the_ignore_rules_keeps_what_they_name() {
+        let dir = repo();
+        let d = dir.path();
+        std::fs::write(d.join(".gitignore"), "/.env\n").unwrap();
+        std::fs::write(d.join(".env"), "KEY=1\n").unwrap();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        std::fs::write(d.join(".gitignore"), "").unwrap();
+        std::fs::write(d.join("new.txt"), "").unwrap();
+        let changed = restore_worktree(d, &before).unwrap();
+        assert_eq!(changed, [".gitignore", "new.txt"]);
+        assert!(d.join(".env").exists());
+        assert!(!d.join("new.txt").exists());
+
+        // Or by rules of its own, over those there are.
+        std::fs::create_dir(d.join("sub")).unwrap();
+        std::fs::write(d.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(d.join("sub/.env"), "KEY=2\n").unwrap();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/2-before", "before").unwrap();
+        std::fs::write(d.join("sub/.gitignore"), "!.env\n").unwrap();
+        let mut added = vec!["sub/.gitignore"];
+        if cfg!(unix) {
+            // Patterns to git, but only names.
+            added.extend([":!x", ":/y"]);
+            for name in &added[1..] {
+                std::fs::create_dir_all(d.join(name).parent().unwrap()).unwrap();
+                std::fs::write(d.join(name), "").unwrap();
+            }
+            added.sort();
+        }
+        assert_eq!(restore_worktree(d, &before).unwrap(), added);
+        assert!(d.join("sub/.env").exists());
+        assert!(added.iter().all(|name| !d.join(name).exists()));
+    }
+
+    /// Checkpoints, undoing and showing changes run nothing that the
+    /// repository names.
+    #[cfg(unix)]
+    #[test]
+    fn looking_at_a_repository_runs_none_of_its_programs() {
+        let dir = repo();
+        let d = dir.path();
+        let ran = d.join(".git/ran");
+        // Written by another process: one that a test beside this starts at
+        // the same moment would have the file open, and it couldn't be run.
+        let mut write = Command::new("/bin/sh");
+        write.current_dir(d.join(".git")).args([
+            "-ec",
+            "printf '#!/bin/sh\\necho \"$0\" >> \"%s\"\\n' \"$PWD/ran\" > program
+             chmod +x program
+             mkdir -p hooks
+             for hook in post-checkout post-index-change reference-transaction
+             do cp program hooks/$hook; done",
+        ]);
+        run(&mut write).unwrap();
+        let program = d.join(".git/program");
+        let program = program.to_str().unwrap();
+        for key in ["core.fsmonitor", "diff.x.textconv", "diff.external"] {
+            run(git(d).args(["config", key, program])).unwrap();
+        }
+        std::fs::write(d.join(".gitattributes"), "*.txt diff=x\n").unwrap();
+        // Ours is what keeps them from running: git alone does.
+        let mut plain = Command::new("git");
+        only_the_repositorys_settings(&mut plain);
+        run(plain.current_dir(d).args(["add", "-A"])).unwrap();
+        assert!(ran.exists());
+        std::fs::remove_file(&ran).unwrap();
+
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1", "before").unwrap();
+        std::fs::write(d.join("a.txt"), "changed\n").unwrap();
+        let after = checkpoint(d, "refs/agentloft/checkpoints/t/2", "after").unwrap();
+        diff_working_tree(d).unwrap();
+        turn_diff(d, &before, &after, true).unwrap();
+        restore_worktree(d, &before).unwrap();
+        delete_refs(d, "refs/agentloft/checkpoints/t").unwrap();
+        assert!(!ran.exists(), "{:?}", std::fs::read_to_string(&ran));
+    }
+
+    /// The list of changed files says each one's own name, or the wrong file
+    /// is shown, or none.
+    #[test]
+    fn changed_files_are_listed_by_their_own_names() {
+        let dir = repo();
+        let d = dir.path();
+        std::fs::create_dir(d.join("src")).unwrap();
+        std::fs::write(d.join("src/old.txt"), "a\nb\nc\nd\n").unwrap();
+        commit_all(d, "files", None);
+        std::fs::rename(d.join("src/old.txt"), d.join("src/new.txt")).unwrap();
+        let mut names = vec!["src/new.txt", "ä.sh"];
+        if cfg!(unix) {
+            names.extend(["x => a.txt", "{b => c}", "tab\there"]);
+        }
+        for name in &names[1..] {
+            std::fs::write(d.join(name), "1\n").unwrap();
+        }
+        names.sort();
+        let files = diff_working_tree(d).unwrap().files;
+        let mut listed: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        listed.sort();
+        assert_eq!(listed, names);
+        let count = |name| {
+            let f = files.iter().find(|f| f.path == name).unwrap();
+            (f.added, f.removed, f.binary)
+        };
+        assert_eq!(count("src/new.txt"), (0, 0, false));
+        assert_eq!(count("ä.sh"), (1, 0, false));
+
+        // Also when something was committed during the turn.
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1", "before").unwrap();
+        std::fs::write(d.join("other"), "").unwrap();
+        run(git(d).args(["add", "other"])).unwrap();
+        run(git(d).args(["commit", "-qm", "other"])).unwrap();
+        std::fs::write(d.join("ä.sh"), "2\n").unwrap();
+        let after = checkpoint(d, "refs/agentloft/checkpoints/t/2", "after").unwrap();
+        let turn = turn_diff(d, &before, &after, true).unwrap();
+        let listed: Vec<_> = turn.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(listed, ["other", "ä.sh"]);
+        assert!(turn.patch.contains("+++ b/ä.sh\n"), "{}", turn.patch);
+    }
+
+    /// The agent renamed a file only by its case. Where that is the same
+    /// file, the old one must not be brought back and then removed.
+    #[test]
+    fn restoring_a_name_of_another_case_keeps_the_file() {
+        let dir = repo();
+        let d = dir.path();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        std::fs::rename(d.join("a.txt"), d.join("A.txt")).unwrap();
+        // Git keeps the old name on such a disk unless it is told.
+        run(git(d).args(["rm", "-q", "--cached", "a.txt"])).unwrap();
+        commit_all(d, "renamed", None);
+        restore_worktree(d, &before).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.join("a.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        let names: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != ".git")
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
+    }
+
+    /// Git can't bring the old file back (its content is gone from the
+    /// repository): the agent's files are all still there.
+    #[test]
+    fn a_restore_that_fails_removes_nothing() {
+        let dir = repo();
+        let d = dir.path();
+        std::fs::write(d.join("old.txt"), "only in the checkpoint\n").unwrap();
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        let blob = run(git(d).args(["rev-parse", &format!("{before}:old.txt")])).unwrap();
+        let (folder, rest) = blob.trim().split_at(2);
+        let object = git_dir(d).join("objects").join(folder).join(rest);
+        std::fs::write(d.join("old.txt"), "changed\n").unwrap();
+        std::fs::write(d.join("new.txt"), "the agent's\n").unwrap();
+        // Objects are read-only, which Windows takes for the file's removal.
+        std::fs::rename(&object, d.join(".git/taken-away")).unwrap();
+        assert!(restore_worktree(d, &before).is_err());
+        assert!(d.join("new.txt").exists());
+    }
+
+    #[test]
+    fn more_files_than_a_command_line_holds_are_restored() {
+        let dir = repo();
+        let d = dir.path();
+        // Over 2 MiB of names, more than Linux takes. A Mac takes 1 MiB (and
+        // paths of 1 KiB), Windows 32 KiB (and no long paths).
+        let (folder, count) = if cfg!(windows) {
+            (d.join("n".repeat(150)), 300)
+        } else {
+            let deep = "n".repeat(240);
+            (d.join(&deep).join(&deep).join(&deep), 3_000)
+        };
+        std::fs::create_dir_all(&folder).unwrap();
+        let name = |i: usize| folder.join(format!("file-{i}"));
+        for i in 0..count {
+            std::fs::write(name(i), "").unwrap();
+        }
+        let before = checkpoint(d, "refs/agentloft/checkpoints/t/1-before", "before").unwrap();
+        for i in 0..count {
+            std::fs::remove_file(name(i)).unwrap();
+        }
+        assert_eq!(restore_worktree(d, &before).unwrap().len(), count);
+        assert!((0..count).all(|i| name(i).exists()));
     }
 
     #[test]
@@ -990,18 +1369,11 @@ mod tests {
     fn works_in_repo_without_commits_and_detects_non_repo() {
         let dir = tempfile::tempdir().unwrap();
         assert!(repo_root(dir.path()).is_none());
-        run(git(dir.path()).args(["init", "-q"])).unwrap();
+        test_repo(dir.path());
         std::fs::write(dir.path().join("x"), "1\n").unwrap();
         let wt = diff_working_tree(dir.path()).unwrap();
         assert_eq!(wt.files.len(), 1);
         assert!(repo_root(dir.path()).is_some());
-    }
-
-    #[test]
-    fn rename_paths() {
-        assert_eq!(normalize_rename("src/{a => b}.rs"), "src/b.rs");
-        assert_eq!(normalize_rename("old.rs => new.rs"), "new.rs");
-        assert_eq!(normalize_rename("src/{ => sub}/x.rs"), "src/sub/x.rs");
     }
 }
 
@@ -1164,68 +1536,81 @@ fn which(bin: &str, env: &std::collections::HashMap<String, String>) -> bool {
 
 /// Stage a single path (added, modified, or deleted) into the git index.
 pub fn stage_file(dir: &Path, rel_path: &str) -> Result<()> {
-    run(git(dir).args(["add", "--", rel_path]))?;
+    run(git_paths(dir).args(["add", "--", rel_path]))?;
     Ok(())
 }
 
 /// Unstage a single path from the git index without modifying the working tree.
 pub fn unstage_file(dir: &Path, rel_path: &str) -> Result<()> {
     if head(dir).is_some() {
-        run(git(dir).args(["reset", "-q", "HEAD", "--", rel_path]))?;
+        run(git_paths(dir).args(["reset", "-q", "HEAD", "--", rel_path]))?;
     } else {
-        run(git(dir).args(["rm", "--cached", "-q", "--ignore-unmatch", "--", rel_path]))?;
+        run(git_paths(dir).args(["rm", "--cached", "-q", "--ignore-unmatch", "--", rel_path]))?;
     }
     Ok(())
 }
 
-/// Discard working-tree and staged changes for a single path: restores tracked
-/// files to `HEAD` and removes newly added / untracked files.
+/// Discard working-tree and staged changes for a single path under `dir`:
+/// restores tracked files to `HEAD` and removes newly added / untracked
+/// files.
 pub fn discard_file(dir: &Path, rel_path: &str) -> Result<()> {
+    use std::path::Component;
+    let path = Path::new(rel_path);
+    let below = path.components().all(|c| matches!(c, Component::Normal(_)));
+    if !below || rel_path.is_empty() || in_git_dir(path) {
+        bail!("`{rel_path}` is not a file of the project");
+    }
     let in_head = head(dir).is_some()
-        && run(git(dir).args(["ls-tree", "--name-only", "HEAD", "--", rel_path]))
+        && run(git_paths(dir).args(["ls-tree", "--name-only", "HEAD", "--", rel_path]))
             .is_ok_and(|out| !out.trim().is_empty());
     if in_head {
-        run(git(dir).args(["checkout", "HEAD", "--", rel_path]))?;
+        run(git_paths(dir).args(["checkout", "HEAD", "--", rel_path]))?;
         return Ok(());
     }
     // Staged new file or purely untracked file.
-    let _ = run(git(dir).args(["rm", "-f", "--ignore-unmatch", "--", rel_path]));
-    let root = repo_root(dir).unwrap_or_else(|| dir.to_path_buf());
-    let full = root.join(rel_path);
+    let full = dir.join(rel_path);
     if let Ok(meta) = std::fs::symlink_metadata(&full) {
-        if meta.file_type().is_symlink() {
-            // Remove the symlink itself without following its target.
-            if let Some(parent) = full.parent()
-                && let (Ok(c_root), Ok(c_parent)) = (root.canonicalize(), parent.canonicalize())
-                && !c_parent.starts_with(&c_root)
-            {
-                bail!("path resolves outside repository");
-            }
-            std::fs::remove_file(&full)
-                .with_context(|| format!("remove untracked symlink {rel_path}"))?;
+        // Where it really is; for a link where the link is, not its target.
+        let real = if meta.file_type().is_symlink() {
+            full.parent().unwrap_or(dir).canonicalize()
         } else {
-            if let (Ok(c_root), Ok(c_full)) = (root.canonicalize(), full.canonicalize())
-                && !c_full.starts_with(&c_root)
-            {
-                bail!("path resolves outside repository");
-            }
-            if meta.is_dir() {
-                std::fs::remove_dir_all(&full)
-                    .with_context(|| format!("remove untracked dir {rel_path}"))?;
-            } else {
-                std::fs::remove_file(&full)
-                    .with_context(|| format!("remove untracked file {rel_path}"))?;
-            }
+            full.canonicalize()
         }
+        .with_context(|| format!("find {rel_path}"))?;
+        let inside = dir
+            .canonicalize()
+            .is_ok_and(|dir| real.strip_prefix(dir).is_ok_and(|rel| !in_git_dir(rel)));
+        if !inside {
+            bail!("path resolves outside repository");
+        }
+        let _ = run(git_paths(dir).args(["rm", "-f", "--ignore-unmatch", "--", rel_path]));
+        match std::fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&full),
+            Ok(_) => std::fs::remove_file(&full),
+            // `git rm` did it.
+            Err(_) => Ok(()),
+        }
+        .with_context(|| format!("remove untracked {rel_path}"))?;
+    } else {
+        let _ = run(git_paths(dir).args(["rm", "-f", "--ignore-unmatch", "--", rel_path]));
     }
     Ok(())
 }
 
+/// Whether this path in a work tree is git's own folder or in it.
+fn in_git_dir(rel: &Path) -> bool {
+    rel.components()
+        .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
 /// Apply a unified diff patch against the index (`cached`) or working tree,
-/// optionally reversed (`reverse`) for hunk-level staging or discarding.
+/// optionally reversed (`reverse`) for hunk-level staging or discarding. Its
+/// paths are relative to `dir`, as in the diffs from here.
 pub fn apply_patch(dir: &Path, patch: &str, cached: bool, reverse: bool) -> Result<()> {
-    use std::io::Write as _;
-    let mut cmd = git(dir);
+    let prefix = run(git(dir).args(["rev-parse", "--show-prefix"]))?;
+    let root =
+        repo_root(dir).with_context(|| format!("{} is not in a git repository", dir.display()))?;
+    let mut cmd = git(&root);
     cmd.arg("apply")
         .arg("--unidiff-zero")
         .arg("--whitespace=nowarn");
@@ -1235,21 +1620,11 @@ pub fn apply_patch(dir: &Path, patch: &str, cached: bool, reverse: bool) -> Resu
     if reverse {
         cmd.arg("-R");
     }
-    cmd.arg("-")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().context("spawn git apply")?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(patch.as_bytes())
-            .context("write patch to git apply")?;
+    let prefix = prefix.trim_end_matches('\n');
+    if !prefix.is_empty() {
+        cmd.arg(format!("--directory={prefix}"));
     }
-    let out = child.wait_with_output().context("wait git apply")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("git apply failed: {}", stderr.trim());
-    }
+    run_with_input(cmd.arg("-"), patch.as_bytes())?;
     Ok(())
 }
 
@@ -1296,9 +1671,7 @@ mod source_tests {
     fn stage_unstage_and_discard_files() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
-        super::run(super::git(p).args(["init", "-q"])).unwrap();
-        super::run(super::git(p).args(["config", "user.email", "t@e.com"])).unwrap();
-        super::run(super::git(p).args(["config", "user.name", "Test"])).unwrap();
+        super::test_repo(p);
 
         std::fs::write(p.join("tracked.txt"), "v1\n").unwrap();
         super::stage_file(p, "tracked.txt").unwrap();
@@ -1330,13 +1703,117 @@ mod source_tests {
         assert!(!p.join("untracked.txt").exists());
     }
 
+    /// Windows has no file of such a name.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_named_like_a_pattern_is_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        super::test_repo(p);
+        let git = |args: &[&str]| super::run(super::git(p).args(args)).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(p.join(name), text).unwrap();
+        let read = |name: &str| std::fs::read_to_string(p.join(name)).unwrap();
+        let staged = || git(&["diff", "--cached", "--name-only"]);
+        // `[0-9].txt` also means `1.txt` to git, and sorts after it.
+        let odd = "[0-9].txt";
+
+        // Without a commit yet.
+        write("1.txt", "v1\n");
+        write(odd, "v1\n");
+        super::stage_file(p, odd).unwrap();
+        assert_eq!(staged().trim(), odd);
+        super::stage_file(p, "1.txt").unwrap();
+        super::unstage_file(p, odd).unwrap();
+        assert_eq!(git(&["ls-files"]).trim(), "1.txt");
+        super::discard_file(p, odd).unwrap();
+        assert!(!p.join(odd).exists() && p.join("1.txt").exists());
+
+        // Both committed, both changed.
+        write(odd, "v1\n");
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+        write("1.txt", "v2\n");
+        write(odd, "v2\n");
+        git(&["add", "-A"]);
+        super::unstage_file(p, odd).unwrap();
+        assert_eq!(staged().trim(), "1.txt");
+        super::discard_file(p, odd).unwrap();
+        assert_eq!((read("1.txt"), read(odd)), ("v2\n".into(), "v1\n".into()));
+
+        // Undone and shown with a commit in between: `:!1.txt` would be all
+        // files but that one.
+        if cfg!(unix) {
+            let not = ":!1.txt";
+            write(not, "v1\n");
+            write("2.txt", "v1\n");
+            let before = super::checkpoint(p, "refs/agentloft/checkpoints/t/1", "b").unwrap();
+            git(&["commit", "-qm", "moved", "--allow-empty"]);
+            write(not, "v2\n");
+            write("1.txt", "v3\n");
+            let after = super::checkpoint(p, "refs/agentloft/checkpoints/t/2", "a").unwrap();
+            let turn = super::turn_diff(p, &before, &after, true).unwrap();
+            assert_eq!(turn.files.len(), 2);
+            assert!(turn.patch.contains("+v3") && turn.patch.contains(not));
+            super::restore_worktree(p, &before).unwrap();
+            assert_eq!((read("1.txt"), read(not)), ("v2\n".into(), "v1\n".into()));
+        }
+    }
+
+    /// A project can be a folder inside a repository: its paths start there.
+    #[test]
+    fn files_are_those_of_the_folder_asked_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        super::test_repo(top);
+        let sub = top.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        for folder in [top, &sub] {
+            std::fs::write(folder.join("old.txt"), "v1\n").unwrap();
+        }
+        super::run(super::git(top).args(["add", "-A"])).unwrap();
+        super::run(super::git(top).args(["commit", "-qm", "init"])).unwrap();
+        for folder in [top, &sub] {
+            std::fs::write(folder.join("old.txt"), "v2\n").unwrap();
+            std::fs::write(folder.join("new.txt"), "new\n").unwrap();
+        }
+        let staged = || {
+            super::run(super::git(top).args(["diff", "--cached", "--name-only"]))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        super::stage_file(&sub, "new.txt").unwrap();
+        assert_eq!(staged(), "sub/new.txt");
+        super::unstage_file(&sub, "new.txt").unwrap();
+        assert_eq!(staged(), "");
+        // A hunk as the diff of that folder gives it.
+        let patch = "--- a/old.txt\n+++ b/old.txt\n@@ -1 +1 @@\n-v1\n+v2\n";
+        super::apply_patch(&sub, patch, true, false).unwrap();
+        assert_eq!(staged(), "sub/old.txt");
+        super::discard_file(&sub, "new.txt").unwrap();
+        super::discard_file(&sub, "old.txt").unwrap();
+        assert!(!sub.join("new.txt").exists() && top.join("new.txt").exists());
+        assert_eq!(std::fs::read(sub.join("old.txt")).unwrap(), b"v1\n");
+        assert_eq!(std::fs::read(top.join("old.txt")).unwrap(), b"v2\n");
+
+        // Never the folder itself, above it, or git's own.
+        for not in ["", ".", "./", ".git", ".git/config", "sub/../.git", "../x"] {
+            super::discard_file(top, not).expect_err(not);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(".git", top.join("link")).unwrap();
+            super::discard_file(top, "link/config").unwrap_err();
+        }
+        assert!(top.join(".git/config").exists() && top.join("new.txt").exists());
+        assert_eq!(std::fs::read(top.join("old.txt")).unwrap(), b"v2\n");
+    }
+
     #[test]
     fn apply_patch_stages_and_discards_single_hunk() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
-        super::run(super::git(p).args(["init", "-q"])).unwrap();
-        super::run(super::git(p).args(["config", "user.email", "t@e.com"])).unwrap();
-        super::run(super::git(p).args(["config", "user.name", "Test"])).unwrap();
+        super::test_repo(p);
 
         let orig = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n";
         std::fs::write(p.join("f.txt"), orig).unwrap();

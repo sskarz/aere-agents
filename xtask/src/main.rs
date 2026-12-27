@@ -579,7 +579,7 @@ fn stop_dev() -> Result<()> {
     if !socket.exists() {
         return Ok(());
     }
-    // Minimal protocol client: hello + shutdown request.
+    // Minimal protocol client: the app's key, hello + shutdown request.
     use std::io::{Read, Write};
     let mut s = std::os::unix::net::UnixStream::connect(&socket)?;
     let send = |s: &mut std::os::unix::net::UnixStream, json: &str| -> Result<()> {
@@ -587,6 +587,12 @@ fn stop_dev() -> Result<()> {
         s.write_all(json.as_bytes())?;
         Ok(())
     };
+    // Random letters and digits: nothing in it to escape.
+    let key = std::fs::read_to_string(dev_home().join("run/app.key"))?;
+    send(
+        &mut s,
+        &format!(r#"{{"type":"key","key":"{}"}}"#, key.trim()),
+    )?;
     send(
         &mut s,
         r#"{"type":"hello","protocol_version":1,"client_kind":"cli","client_build":"xtask"}"#,

@@ -3,7 +3,7 @@
 //! tokens or cost (by day, agent, model, project and thread, from the
 //! daemon's `UsageReport`), and each installed agent's plan limits.
 
-use super::{SettingsView, web::heading};
+use super::{SettingsView, row, web::heading};
 use crate::plan_limits::{LIMIT_AGENTS, limit_agent_available};
 use crate::spinner::Spinner;
 use crate::theme::Palette;
@@ -13,12 +13,14 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::date_picker::{
     DatePicker, DatePickerEvent, DatePickerState, DateRangePreset, DateTime,
 };
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, prelude::FluentBuilder as _, px, relative,
 };
+use loft_config::SettingValue;
 use loft_protocol::{HarnessId, Request, Response};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -27,6 +29,8 @@ use std::collections::HashMap;
 pub(super) struct UsagePage {
     report: Option<Value>,
     loading: bool,
+    /// The last one asked for didn't come: asked again only by the person.
+    failed: bool,
     /// The local days shown (days since 1970-01-01); `None`: since the
     /// first turn / up to today. The page opens on the last 30 days.
     from: Option<i64>,
@@ -48,12 +52,13 @@ enum Limits<'a> {
 }
 
 impl SettingsView {
-    /// Ask the daemon for the report and the agents for their limits.
-    pub(super) fn refresh_usage(&mut self, force_limits: bool, cx: &mut Context<Self>) {
+    /// Ask the daemon for the report.
+    pub(super) fn refresh_usage_report(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.store.read(cx).client() else {
             return;
         };
         self.usage.loading = true;
+        self.usage.failed = false;
         let offset = chrono::Local::now().offset().local_minus_utc() / 60;
         let report = client.request(Request::UsageReport {
             utc_offset_min: offset,
@@ -64,8 +69,14 @@ impl SettingsView {
             let result = report.await;
             let _ = this.update(cx, |this, cx| {
                 this.usage.loading = false;
+                this.usage.failed = !matches!(result, Ok(Response::Json { .. }));
                 match result {
-                    Ok(Response::Json { value }) => this.usage.report = Some(value),
+                    Ok(Response::Json { value }) => {
+                        this.usage.report = Some(value);
+                        // It may have brought newer prices, which a chat's
+                        // cost uses too.
+                        this.store.update(cx, |s, cx| s.reload_agent_prefs(cx));
+                    }
                     Ok(_) => {}
                     Err(err) => this.error = Some(err.message),
                 }
@@ -73,6 +84,15 @@ impl SettingsView {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Ask the daemon for the report and the agents for their limits.
+    pub(super) fn refresh_usage(&mut self, force_limits: bool, cx: &mut Context<Self>) {
+        let Some(client) = self.store.read(cx).client() else {
+            return;
+        };
+        self.refresh_usage_report(cx);
         // Limits: asked directly of each installed agent (no thread session).
         for (agent, _) in LIMIT_AGENTS {
             if !limit_agent_available(self.store.read(cx), agent) {
@@ -148,12 +168,13 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let picker = self.usage_picker(window, cx);
-        if self.usage.report.is_none() && !self.usage.loading {
+        if self.usage.report.is_none() && !self.usage.loading && !self.usage.failed {
             self.refresh_usage(false, cx);
         }
         let metric = self.usage.metric;
         let mut page = v_flex().gap_1().child(self.usage_toolbar(&picker, p, cx));
         match self.usage.report.clone() {
+            None if self.usage.failed => {}
             None => {
                 page = page.child(
                     h_flex()
@@ -188,6 +209,7 @@ impl SettingsView {
                     .child(self.breakdown(&r, metric, p, cx));
             }
         }
+        page = page.child(self.prices_row(p, cx));
         page = page.child(heading(
             "Plan limits",
             "Asked directly of each installed agent (uses no tokens).",
@@ -203,6 +225,27 @@ impl SettingsView {
             page = page.child(limits_card(agent, name, state, p));
         }
         page.pb_8().into_any_element()
+    }
+
+    /// Whether newer model prices are looked up on the internet.
+    fn prices_row(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        row(
+            "Look up current prices",
+            "From models.dev, when you open this page.",
+            Switch::new("usage-prices")
+                .checked(self.config.usage.price_catalog_url().is_some())
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    let value = if *on {
+                        SettingValue::Unset
+                    } else {
+                        SettingValue::Str(String::new())
+                    };
+                    this.write(&["usage", "price_catalog"], value, true, cx);
+                }))
+                .into_any_element(),
+            p,
+        )
+        .into_any_element()
     }
 
     fn usage_toolbar(
@@ -650,7 +693,7 @@ fn hero(r: &Value, metric: Metric, range: &str, narrow: bool, p: &Palette) -> An
                             .child(Icon::new(IconName::Info).xsmall())
                             .tooltip(|window, cx| {
                                 gpui_kit::component::tooltip::Tooltip::new(
-                                    "What the tokens would cost at API list prices. Claude Code works this out itself for each turn; for the other agents it is each turn's tokens times its model's price (built in, or [pricing] in config.toml). A subscription bills differently.",
+                                    "What the tokens would cost at API list prices. Claude Code works this out itself for each turn; for the other agents it is each turn's tokens times its model's price. A subscription bills differently.",
                                 )
                                 .build(window, cx)
                             }),

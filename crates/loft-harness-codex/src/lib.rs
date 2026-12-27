@@ -6,12 +6,13 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{StderrTail, configure_group, stop_child};
+use loft_harness::modes::Picked;
+use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, Offered, SessionCommand, SessionConfig, SessionEnds,
     SessionHandle,
 };
-use loft_protocol::HarnessId;
+use loft_protocol::{HarnessId, PermissionMode};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -109,6 +110,10 @@ impl Harness for CodexHarness {
         }
         let translator = translator_for(&cfg);
         let (mut handle, ends) = SessionHandle::pair();
+        let (asked, now) = (cfg.picked(), starts_in(&cfg));
+        if now != asked {
+            ends.emit(HarnessEvent::InMode { asked, now });
+        }
         handle.pid = child.id();
         tokio::spawn(async move {
             let events = ends.events.clone();
@@ -136,17 +141,34 @@ enum RunEnd {
     Eof,
 }
 
+/// The mode a session starts in. Codex has an automatic one, unless an
+/// administrator took it away: then what it has by itself.
+fn starts_in(cfg: &SessionConfig) -> Picked {
+    let picked = cfg.picked();
+    if !picked.open {
+        return picked;
+    }
+    let has = cfg.modes.is_empty()
+        || (cfg.modes.iter()).any(|m| m.level == Some(PermissionMode::Auto) && !m.at_least);
+    Picked {
+        level: has.then_some(PermissionMode::Auto),
+        id: None,
+        open: true,
+    }
+}
+
 /// What `cfg` says, in Codex's words.
 fn translator_for(cfg: &SessionConfig) -> Translator {
+    let picked = starts_in(cfg);
     let mut translator = Translator::new(
         cfg.cwd.to_string_lossy().into_owned(),
         cfg.model.clone(),
-        cfg.permission_mode,
+        picked.level,
         cfg.resume.clone(),
     );
     translator.effort = cfg.effort.clone();
     translator.left_mode = cfg.left_mode;
-    translator.mode_id = cfg.mode_id.clone();
+    translator.mode_id = picked.id;
     translator.fork_from = cfg.fork_from.clone();
     translator.fork_at = cfg.fork_at.clone();
     translator.standing_note = cfg.standing_note.clone();
@@ -267,71 +289,22 @@ fn probe_models(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<Offered> {
-    use std::io::{BufRead as _, Write as _};
-    let mut child = std::process::Command::new(binary)
-        .arg("app-server")
-        .env_clear()
-        .envs(env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
-    let mut stdin = child.stdin.take().context("stdin")?;
-    let stdout = child.stdout.take().context("stdout")?;
-    // Read on a thread so a stuck CLI can't hang us past the deadline.
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout)
-            .lines()
-            .map_while(Result::ok)
-        {
-            if let Ok(v) = serde_json::from_str(&line)
-                && tx.send(v).is_err()
-            {
-                break;
-            }
-        }
-    });
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let wait_for = |id: u64| -> Result<serde_json::Value> {
-        loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
-            let v = rx
-                .recv_timeout(left)
-                .context("codex app-server didn't answer")?;
-            if v["id"] == id {
-                return Ok(v);
-            }
-        }
+    let mut answers = app_server_calls(
+        binary,
+        env,
+        &[
+            ("model/list", serde_json::json!({})),
+            ("permissionProfile/list", serde_json::json!({})),
+        ],
+    )?
+    .into_iter();
+    let models = translate::models(&answers.next().context("no answer")??);
+    // One too old to list them is told of the usual ones another way.
+    let modes = match answers.next() {
+        Some(Ok(list)) => translate::modes(&list),
+        _ => translate::usual_modes(),
     };
-    let mut send = |v: serde_json::Value| -> Result<()> {
-        writeln!(stdin, "{v}")?;
-        Ok(stdin.flush()?)
-    };
-    let result = (|| {
-        send(
-            serde_json::json!({"id": 1, "method": "initialize", "params": {
-                "clientInfo": {"name": "agentloft", "version": env!("CARGO_PKG_VERSION")},
-                "capabilities": {"experimentalApi": true}
-            }}),
-        )?;
-        wait_for(1)?;
-        send(serde_json::json!({"method": "initialized"}))?;
-        send(serde_json::json!({"id": 2, "method": "model/list", "params": {}}))?;
-        let reply = wait_for(2)?;
-        if let Some(err) = reply.get("error") {
-            anyhow::bail!("model/list: {err}");
-        }
-        let models = translate::models(&reply["result"]);
-        // A Codex too old to know them has none to pick.
-        send(serde_json::json!({"id": 3, "method": "permissionProfile/list", "params": {}}))?;
-        let modes = translate::modes(&wait_for(3)?["result"]);
-        Ok(Offered { models, modes })
-    })();
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    Ok(Offered { models, modes })
 }
 
 /// One request to a short-lived `codex app-server`: its `result`.
@@ -341,16 +314,27 @@ fn app_server_call(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    let mut answers = app_server_calls(binary, env, &[(method, params)])?;
+    answers.pop().context("no answer")?
+}
+
+/// Requests to a short-lived `codex app-server`, one after the other: the
+/// `result` of each.
+fn app_server_calls(
+    binary: &std::path::Path,
+    env: &std::collections::HashMap<String, String>,
+    calls: &[(&str, serde_json::Value)],
+) -> Result<Vec<Result<serde_json::Value>>> {
     use std::io::{BufRead as _, Write as _};
-    let mut child = std::process::Command::new(binary)
-        .arg("app-server")
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("app-server")
         .env_clear()
         .envs(env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
+        .stderr(Stdio::null());
+    let mut child =
+        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     // Read on a thread so a stuck CLI can't hang us past the deadline.
@@ -392,15 +376,18 @@ fn app_server_call(
         )?;
         wait_for(1)?;
         send(serde_json::json!({"method": "initialized"}))?;
-        send(serde_json::json!({"id": 2, "method": method, "params": params}))?;
-        let reply = wait_for(2)?;
-        if let Some(err) = reply.get("error") {
-            anyhow::bail!("{method}: {err}");
+        let mut answers = Vec::new();
+        for (id, (method, params)) in (2..).zip(calls) {
+            send(serde_json::json!({"id": id, "method": method, "params": params}))?;
+            let mut reply = wait_for(id)?;
+            answers.push(match reply.get("error") {
+                Some(err) => Err(anyhow::anyhow!("{method}: {err}")),
+                None => Ok(reply["result"].take()),
+            });
         }
-        Ok(reply["result"].clone())
+        Ok(answers)
     })();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     result
 }
 
@@ -418,11 +405,8 @@ fn probe_plan_limits(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("spawn {}", binary.display()))?;
+    let mut child =
+        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
     let mut stdin = child.stdin.take().context("stdin")?;
     let stdout = child.stdout.take().context("stdout")?;
     let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
@@ -487,10 +471,7 @@ fn probe_plan_limits(
         }))
     })();
     drop(stdin);
-    let pid = child.id();
-    loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     result
 }
 
@@ -521,6 +502,15 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
             "{key}.args={}",
             serde_json::to_string(&server.args).unwrap_or_default()
         ));
+        // Codex starts servers with a few variables of its own choosing,
+        // and those named here.
+        if !server.env.is_empty() {
+            args.push("-c".into());
+            args.push(format!(
+                "{key}.env_vars={}",
+                serde_json::to_string(&server.env).unwrap_or_default()
+            ));
+        }
         // Some calls wait on the person (an approval, a handoff) or on
         // other threads for minutes; Codex gives up on a tool after 60 s.
         args.push("-c".into());
@@ -580,19 +570,22 @@ mod tests {
             model: None,
             permission_mode: None,
             mode_id: None,
+            mode_open: false,
+            modes: Vec::new(),
             own_mode: None,
             effort: None,
             resume: None,
             new_session_id: None,
             fork_from: None,
             fork_at: None,
-            env: Arc::new(HashMap::new()),
+            env: Arc::new(HashMap::from([("OUR_PASS".into(), "worth-hiding".into())])),
             binary: None,
             extra_args: vec![],
             mcp_servers: vec![loft_harness::McpServer {
                 name: "agentloft".into(),
                 command: "/Apps/Agent loft/agentloftd".into(),
                 args: vec!["mcp".into(), "--thread".into(), "T".into()],
+                env: vec!["OUR_PASS".into()],
             }],
             allowed_tools: vec![],
             standing_note: None,
@@ -609,6 +602,9 @@ mod tests {
             &r#"mcp_servers.agentloft.command="/Apps/Agent loft/agentloftd""#.to_owned()
         ));
         assert!(args.contains(&r#"mcp_servers.agentloft.args=["mcp","--thread","T"]"#.to_owned()));
+        assert!(args.contains(&r#"mcp_servers.agentloft.env_vars=["OUR_PASS"]"#.to_owned()));
+        // By name: anyone on the computer can read a program's arguments.
+        assert!(!args.iter().any(|a| a.contains("worth-hiding")), "{args:?}");
         assert!(args.contains(&"mcp_servers.agentloft.tool_timeout_sec=3600".to_owned()));
         // Asks about our own tools too, unless told that they may run.
         let approve = r#"mcp_servers.agentloft.default_tools_approval_mode="approve""#;

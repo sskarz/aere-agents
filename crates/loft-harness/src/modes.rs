@@ -70,14 +70,10 @@ pub fn tidy(modes: impl IntoIterator<Item = ModeInfo>) -> Vec<ModeInfo> {
         let fits = mode
             .id
             .as_ref()
-            .is_none_or(|id| !id.is_empty() && id.len() <= MAX_ID);
+            .is_none_or(|id| !id.is_empty() && id.len() <= MAX_ID && !id.chars().any(unseen));
         if !fits || out.iter().any(|m| m.id == mode.id) {
             continue;
         }
-        let line = |text: &str, max: usize| -> String {
-            let words: Vec<&str> = text.split_whitespace().collect();
-            words.join(" ").chars().take(max).collect()
-        };
         mode.name = line(&mode.name, MAX_NAME);
         if mode.name.is_empty() {
             mode.name = line(&name(mode.id.as_deref().unwrap_or_default()), MAX_NAME);
@@ -91,21 +87,107 @@ pub fn tidy(modes: impl IntoIterator<Item = ModeInfo>) -> Vec<ModeInfo> {
     out
 }
 
+/// Which mode a thread is to be in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Picked {
+    pub level: Option<PermissionMode>,
+    /// The agent's own id for it, if it was picked by that.
+    pub id: Option<String>,
+    /// Nobody picked one: the agent's own Auto, else what it has by itself.
+    pub open: bool,
+}
+
+impl Picked {
+    /// What it comes to in the agent's mode `mode`, which stands in for it
+    /// (`None`: the agent names none).
+    pub fn stands_for(&self, mode: Option<&ModeInfo>) -> Picked {
+        let most = match self.level {
+            _ if self.open => PermissionMode::Auto,
+            level => level.unwrap_or(PermissionMode::AskAll),
+        };
+        let exact = |m: &&ModeInfo| m.level == Some(most) && !m.at_least;
+        match mode {
+            Some(mode) if self.id.is_none() && exact(&mode) => Picked {
+                level: Some(most),
+                ..self.clone()
+            },
+            Some(mode) => Picked {
+                level: Some(mode.level.unwrap_or(PermissionMode::ReadOnly).min(most)),
+                id: mode.id.clone(),
+                open: self.open,
+            },
+            None => Picked {
+                open: self.open,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+fn of_level(modes: &[ModeInfo], tries: &[PermissionMode]) -> Option<usize> {
+    let is = |m: &ModeInfo, l| m.level == Some(l) && !m.at_least;
+    tries
+        .iter()
+        .find_map(|l| modes.iter().position(|m| is(m, *l)))
+}
+
 /// The mode of `modes` for a `level` that was picked by itself. Never one
-/// that allows more than it: `None` is "whatever the agent has by itself"
-/// (for read-only: there is none).
+/// that allows more than it, or of which that isn't known.
 pub fn fitting(modes: &[ModeInfo], level: PermissionMode) -> Option<&ModeInfo> {
     use PermissionMode::*;
     let tries: &[PermissionMode] = match level {
         ReadOnly => &[ReadOnly],
         AskAll => &[AskAll],
         AcceptEdits => &[AcceptEdits, AskAll],
-        Auto => &[Auto, AcceptEdits],
-        FullAccess => &[FullAccess, AskAll],
+        Auto => &[Auto, AcceptEdits, AskAll],
+        FullAccess => &[FullAccess, Auto, AcceptEdits, AskAll],
     };
-    tries
-        .iter()
-        .find_map(|l| modes.iter().find(|m| m.level == Some(*l)))
+    Some(&modes[of_level(modes, tries)?])
+}
+
+/// The mode of `modes` when nobody picked one: the agent's Auto, or the one
+/// for accepted edits. `None`: what it has by itself.
+pub fn unpicked(modes: &[ModeInfo]) -> Option<&ModeInfo> {
+    let tries = [PermissionMode::Auto, PermissionMode::AcceptEdits];
+    Some(&modes[of_level(modes, &tries)?])
+}
+
+/// Whether the mode `is` surely allows no more than `wanted`.
+pub fn no_more_than(is: &ModeInfo, wanted: &ModeInfo) -> bool {
+    match (is.level, wanted.level) {
+        (Some(a), Some(b)) => a <= b && !is.at_least,
+        _ => false,
+    }
+}
+
+/// What a level is called where the agent has no mode, and so no name, for
+/// it.
+pub fn level_name(level: PermissionMode) -> &'static str {
+    match level {
+        PermissionMode::ReadOnly => "Read-only",
+        PermissionMode::AskAll => "Ask before acting",
+        PermissionMode::AcceptEdits => "Auto-accept edits",
+        PermissionMode::Auto => "Auto",
+        PermissionMode::FullAccess => "Full access",
+    }
+}
+
+fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}'
+            | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// `text` of an agent as one plain line of at most `max` characters, without
+/// what can't be seen or turns the text around it.
+pub fn line(text: &str, max: usize) -> String {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|word| word.chars().filter(|c| !unseen(*c)).collect::<String>())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.join(" ").chars().take(max).collect()
 }
 
 #[cfg(test)]

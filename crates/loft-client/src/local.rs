@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The daemon's local socket, on every desktop platform: a Unix socket on
 //! macOS and Linux, a named pipe on Windows (`Paths::socket_file` names
 //! either). The daemon listens with [`Listener`]; the app, the CLI, the MCP
@@ -190,6 +191,31 @@ mod windows {
         match (process_user(Some(pid)), process_user(None)) {
             (Some(theirs), Some(mine)) => theirs == mine,
             _ => false,
+        }
+    }
+
+    /// The account this process runs as, written out (`S-1-5-…`).
+    #[allow(unsafe_code)]
+    pub(crate) fn user_sid() -> Option<String> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+        // u32s: aligned as a SID is.
+        let bytes = process_user(None)?;
+        let mut sid = vec![0u32; bytes.len().div_ceil(4)];
+        for (i, byte) in bytes.iter().enumerate() {
+            sid[i / 4] |= u32::from(*byte) << (8 * (i % 4));
+        }
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `sid` holds a whole SID the system gave us; the text it is
+        // turned into is checked, ends in a zero, and is freed once.
+        unsafe {
+            if ConvertSidToStringSidW(sid.as_mut_ptr().cast(), &mut text) == 0 {
+                return None;
+            }
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let said = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            LocalFree(text.cast());
+            Some(said)
         }
     }
 

@@ -267,7 +267,7 @@ pub struct ModelInfo {
 
 /// A mode an agent offers for how much it may do, as the agent itself lists
 /// it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModeInfo {
     /// The agent's own id for it, for `SetPermissionMode`. `None`: not in
     /// the agent's list, but something it can be started with, picked by its
@@ -280,6 +280,10 @@ pub struct ModeInfo {
     /// How much it lets the agent do; `None` = not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<crate::PermissionMode>,
+    /// It lets the agent do that much, and maybe more without asking: it
+    /// never stands for a level that was picked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_least: bool,
 }
 
 /// Whether a harness's CLI is installed (Settings → Agents, onboarding).
@@ -510,16 +514,4 @@ pub struct VerifyCheckResult {
     pub output: String,
     #[serde(default)]
     pub duration_ms: u64,
-}
-
-/// Latest Agentloft release check (`Request::CheckAppUpdate`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AppUpdateInfo {
-    pub current: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub update_available: bool,
 }

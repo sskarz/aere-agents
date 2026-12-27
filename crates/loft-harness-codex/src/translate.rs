@@ -711,9 +711,7 @@ impl Translator {
                 _ => "read-only",
             };
             params["approvalPolicy"] = own["approvalPolicy"].clone();
-            if let Some(reviewer) = own.get("approvalsReviewer").filter(|r| !r.is_null()) {
-                params["approvalsReviewer"] = reviewer.clone();
-            }
+            params["approvalsReviewer"] = own_reviewer(own);
             params["sandbox"] = json!(sandbox);
         }
     }
@@ -744,7 +742,11 @@ impl Translator {
         };
         let reviewer = match self.mode {
             Some(mode) => Some(json!(reviewer(mode))),
-            None => own(self.left_mode, "approvalsReviewer"),
+            None => self
+                .defaults
+                .as_ref()
+                .filter(|_| self.left_mode)
+                .map(own_reviewer),
         };
         // Either a profile or a sandbox, never both.
         let profile = self.mode.zip(self.mode_id.as_ref());
@@ -2650,6 +2652,12 @@ fn profile_approval(mode: PermissionMode) -> &'static str {
 /// Who answers what Codex asks: the person, but for its automatic mode, where
 /// Codex looks at it by itself. It keeps the last one it had, so it is said
 /// with every mode.
+fn own_reviewer(own: &Value) -> Value {
+    let reviewer = own.get("approvalsReviewer").filter(|r| !r.is_null());
+    // Codex would stay with the last one it was told.
+    reviewer.cloned().unwrap_or_else(|| json!("user"))
+}
+
 fn reviewer(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::Auto => "auto_review",
@@ -2680,6 +2688,19 @@ pub fn modes(result: &Value) -> Vec<loft_protocol::ModeInfo> {
                 })
             }),
     )
+}
+
+/// The modes of a Codex too old to list its profiles: what it is told with a
+/// sandbox and when to ask.
+pub fn usual_modes() -> Vec<loft_protocol::ModeInfo> {
+    use PermissionMode::*;
+    [ReadOnly, AskAll, AcceptEdits, Auto, FullAccess]
+        .map(|level| loft_protocol::ModeInfo {
+            name: loft_harness::modes::level_name(level).into(),
+            level: Some(level),
+            ..Default::default()
+        })
+        .into()
 }
 
 /// `model/list` result → picker entries (hidden models left out).
@@ -3824,8 +3845,6 @@ mod tests {
         }
     }
 
-    /// What sets Codex to work without a `turn/start` of ours runs with the
-    /// mode picked last, not the one of the turn before.
     #[test]
     fn modes_are_codexs_profiles() {
         let list = modes(&json!({"data": [
@@ -3848,7 +3867,11 @@ mod tests {
                 ("auto", "Auto", None),
             ]
         );
-        assert!(modes(&Value::Null).is_empty(), "too old to know them");
+        assert!(modes(&Value::Null).is_empty());
+        // Picked by their level: the sandbox and approvals say those.
+        for mode in usual_modes() {
+            assert!(mode.id.is_none() && mode.level.is_some() && !mode.name.is_empty());
+        }
     }
 
     #[test]
@@ -3895,6 +3918,49 @@ mod tests {
         }
     }
 
+    /// However a conversation is opened, it is in the picked mode.
+    #[test]
+    fn a_picked_mode_opens_every_conversation() {
+        let auto = Some(PermissionMode::Auto);
+        for (level, id, who) in [
+            (auto, None, "auto_review"),
+            (auto, Some(":workspace"), "auto_review"),
+            (Some(PermissionMode::AskAll), None, "user"),
+            (Some(PermissionMode::ReadOnly), Some("mine"), "user"),
+        ] {
+            for (resume, fork) in [(None, None), (Some("T1"), None), (None, Some("T1"))] {
+                let mut t = Translator::new("/w".into(), None, level, resume.map(str::to_owned));
+                t.fork_from = fork.map(str::to_owned);
+                t.mode_id = id.map(str::to_owned);
+                let out = t.open_thread();
+                let [Out::Send(open)] = &out[..] else {
+                    panic!("{out:?}")
+                };
+                assert_eq!(open["params"]["approvalsReviewer"], who, "{open}");
+                assert_eq!(open["params"]["permissions"].as_str(), id, "{open}");
+                assert_eq!(
+                    open["params"].get("sandbox").is_some(),
+                    id.is_none(),
+                    "{open}"
+                );
+            }
+        }
+    }
+
+    /// A goal under way hears of another profile, also one that allows as
+    /// much.
+    #[test]
+    fn a_goal_is_told_of_another_profile() {
+        let mut t = Translator::new("/w".into(), None, Some(PermissionMode::ReadOnly), None);
+        t.mode_id = Some("mine".into());
+        t.thread_id = Some("T1".into());
+        t.on_value(&json!({"method": "thread/goal/updated",
+            "params": {"threadId": "T1", "goal": {"status": "active"}}}));
+        let before = t.picks();
+        t.set_mode(Some(PermissionMode::ReadOnly), Some("other".into()));
+        assert!(t.picks() != before);
+    }
+
     /// Codex keeps who answers its questions from one mode to the next.
     #[test]
     fn the_person_is_asked_again_after_the_automatic_mode() {
@@ -3932,6 +3998,8 @@ mod tests {
         }
     }
 
+    /// What sets Codex to work without a `turn/start` of ours runs with the
+    /// mode picked last, not the one of the turn before.
     #[test]
     fn a_goal_or_a_review_runs_with_the_picked_mode() {
         let only = |out: &[Out]| {
@@ -4117,7 +4185,12 @@ mod tests {
     /// Codex's own mode, not in the one taken back.
     #[test]
     fn a_conversation_is_opened_in_codexs_own_mode() {
-        for fork in [false, true] {
+        for (fork, reviewer) in [
+            (false, None),
+            (true, None),
+            (false, Some("own")),
+            (true, Some("own")),
+        ] {
             let resume = (!fork).then(|| "T1".to_owned());
             let mut t = Translator::new("/w".into(), None, None, resume);
             t.fork_from = fork.then(|| "T1".to_owned());
@@ -4135,18 +4208,21 @@ mod tests {
             let ask = sent(t.on_line(r#"{"id":1,"result":{}}"#));
             assert_eq!(ask.len(), 1);
             assert_eq!(ask[0]["params"]["ephemeral"], true);
+            let who = reviewer.unwrap_or("user");
             let out = sent(t.on_value(&json!({"id": ask[0]["id"], "result": {
-                "thread": {"id": "A"}, "approvalPolicy": "on-request",
+                "thread": {"id": "A"}, "approvalPolicy": "on-request", "approvalsReviewer": reviewer,
                 "sandbox": {"type": "workspaceWrite", "networkAccess": true}}})));
             let open = out.last().unwrap();
             let method = if fork { "thread/fork" } else { "thread/resume" };
             assert_eq!(open["method"], method);
             assert_eq!(open["params"]["approvalPolicy"], "on-request");
+            assert_eq!(open["params"]["approvalsReviewer"], who);
             assert_eq!(open["params"]["sandbox"], "workspace-write");
             let answer = json!({"id": open["id"], "result": {"thread": {"id": "T1"}}});
             let out = sent(t.on_value(&answer));
             let turn = out.iter().find(|v| v["method"] == "turn/start").unwrap();
             assert_eq!(turn["params"]["sandboxPolicy"]["networkAccess"], true);
+            assert_eq!(turn["params"]["approvalsReviewer"], who);
         }
     }
 

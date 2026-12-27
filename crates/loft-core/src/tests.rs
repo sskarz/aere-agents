@@ -31,7 +31,7 @@ fn fixture() -> Fixture {
     }
 }
 
-async fn new_thread(core: &Arc<Core>, dir: &std::path::Path) -> Thread {
+pub(crate) async fn new_thread(core: &Arc<Core>, dir: &std::path::Path) -> Thread {
     let Response::Project { project } = core
         .handle(Request::AddProject {
             path: dir.to_string_lossy().into_owned(),
@@ -56,7 +56,7 @@ async fn new_thread(core: &Arc<Core>, dir: &std::path::Path) -> Thread {
     thread
 }
 
-fn thread_snapshot(
+pub(crate) fn thread_snapshot(
     core: &Core,
     id: &ThreadId,
 ) -> (
@@ -77,7 +77,7 @@ fn thread_snapshot(
     }
 }
 
-async fn wait_for(
+pub(crate) async fn wait_for(
     core: &Core,
     id: &ThreadId,
     pred: impl Fn(&Thread, &[loft_protocol::Turn]) -> bool,
@@ -678,7 +678,7 @@ async fn unknown_harness_and_missing_thread_are_errors() {
     assert_eq!(err.code, ErrorCode::BadRequest);
 }
 
-fn git(dir: &std::path::Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &std::path::Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .current_dir(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
@@ -1156,6 +1156,64 @@ async fn automatic_cleanup_never_deletes_a_remote_branch() {
         "",
         "the remote branch is kept"
     );
+}
+
+/// The hourly look at the worktrees asks their remotes for nothing when
+/// cleaning up is turned off.
+#[tokio::test]
+async fn the_sweep_fetches_only_to_clean_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, remote) = (dir.path().join("repo"), dir.path().join("remote.git"));
+    std::fs::create_dir_all(&repo).unwrap();
+    git(dir.path(), &["init", "-q", "--bare", "remote.git"]);
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "t"]);
+    git(&repo, &["config", "user.email", "t@t"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    let origin = remote.to_string_lossy();
+    git(&repo, &["remote", "add", "origin", &origin]);
+    git(&repo, &["push", "-q", "-u", "origin", "main"]);
+    let config_file = dir.path().join("config.toml");
+    let core = Core::new(
+        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+        vec![Arc::new(FakeHarness)],
+        CoreOptions {
+            worktrees_dir: dir.path().join("worktrees"),
+            config_file: Some(config_file.clone()),
+            ..Default::default()
+        },
+    );
+    let thread = new_thread(&core, &repo).await;
+    core.handle(Request::SetThreadWorkspace {
+        thread_id: thread.id.clone(),
+        worktree: true,
+        base: None,
+    })
+    .await
+    .unwrap();
+    core.handle(Request::SendMessage {
+        thread_id: thread.id.clone(),
+        text: "hello".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(&core, &thread.id, turn_done).await;
+
+    // Something new at the remote, which this copy forgets it knew.
+    let old = git(&repo, &["rev-parse", "main"]);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "more"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let new = git(&repo, &["rev-parse", "main"]);
+    let known = "refs/remotes/origin/main";
+    git(&repo, &["update-ref", known, old.trim()]);
+    for (cleanup, knows) in [("off", &old), ("offer", &new)] {
+        let config = format!("[worktrees]\ncleanup = \"{cleanup}\"\n");
+        std::fs::write(&config_file, config).unwrap();
+        core.handle(Request::ReloadConfig).await.unwrap();
+        core.check_all_landed().await;
+        assert_eq!(&git(&repo, &["rev-parse", known]), knows, "{cleanup}");
+    }
 }
 
 #[tokio::test]
@@ -1792,12 +1850,12 @@ fn agents_get_the_device_command_on_their_path() {
     let sep = loft_config::PATH_SEPARATOR;
     let base = std::collections::HashMap::from([("PATH".to_owned(), "/bin".to_owned())]);
     let hcfg = loft_config::HarnessConfig::default();
-    let env = crate::session_env(&base, &hcfg, Some(&bridge), &thread);
+    let env = crate::session_env(&base, &hcfg, Some(&bridge), &thread, None);
     let bin = bridge.bin_dir().to_string_lossy().into_owned();
     assert_eq!(env["PATH"], format!("{bin}{sep}/bin"));
     assert_eq!(env[THREAD_ENV], "t-1");
     // Without the bridge there is no command, but the thread is still named.
-    let env = crate::session_env(&base, &hcfg, None, &thread);
+    let env = crate::session_env(&base, &hcfg, None, &thread, None);
     assert_eq!(env["PATH"], "/bin");
     assert_eq!(env[THREAD_ENV], "t-1");
 
@@ -1902,7 +1960,6 @@ async fn spawned_threads_inherit_settings_and_report_back() {
                 permission_mode: None,
                 worktree: false,
                 top_level: false,
-                project: None,
                 chat: false,
             })
             .await
@@ -2024,59 +2081,34 @@ async fn chats_get_a_folder_of_their_own_in_one_project() {
 }
 
 #[tokio::test]
-async fn threads_can_be_spawned_in_another_project_or_as_a_chat() {
+async fn threads_can_be_spawned_as_a_chat() {
     let f = fixture();
     let caller = new_thread(&f.core, f._dir.path()).await;
-    let other = tempfile::tempdir().unwrap();
-    let Response::Project { project } = f
+    let Response::Thread { thread } = f
         .core
-        .handle(Request::AddProject {
-            path: other.path().to_string_lossy().into_owned(),
-            name: Some("Dispatch".into()),
+        .handle(Request::SpawnThread {
+            from: caller.id.clone(),
+            prompt: "look around".into(),
+            title: None,
+            harness: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            worktree: false,
+            top_level: false,
+            chat: true,
         })
         .await
         .unwrap()
     else {
         panic!()
     };
-    let spawn = |project: Option<&str>, chat: bool| {
-        let (core, from) = (f.core.clone(), caller.id.clone());
-        let project = project.map(str::to_owned);
-        async move {
-            core.handle(Request::SpawnThread {
-                from,
-                prompt: "look around".into(),
-                title: None,
-                harness: None,
-                model: None,
-                effort: None,
-                permission_mode: None,
-                worktree: false,
-                top_level: false,
-                project,
-                chat,
-            })
-            .await
-        }
-    };
-    // By name, case aside: in that project's folder, its own row there.
-    let Response::Thread { thread } = spawn(Some("dispatch"), false).await.unwrap() else {
-        panic!()
-    };
-    assert_eq!(thread.project_id, project.id);
-    assert_eq!(thread.cwd, project.root_path);
+    // In a folder of its own, its own row in the sidebar.
+    assert_ne!(thread.project_id, caller.project_id);
+    assert!(thread.cwd.ends_with(thread.id.as_str()));
     let link = thread.parent.unwrap();
     assert!(link.detached);
     assert_eq!(link.thread_id, caller.id);
-    // As a chat.
-    let Response::Thread { thread } = spawn(None, true).await.unwrap() else {
-        panic!()
-    };
-    assert_ne!(thread.project_id, caller.project_id);
-    assert!(thread.cwd.ends_with(thread.id.as_str()));
-    // An unknown project names the ones there are.
-    let err = spawn(Some("nowhere"), false).await.unwrap_err();
-    assert!(err.message.contains("Dispatch"), "{}", err.message);
 }
 
 #[tokio::test]
@@ -2198,7 +2230,7 @@ async fn project_defaults_shape_new_threads() {
 }
 
 #[tokio::test]
-async fn agents_change_settings_and_add_themes() {
+async fn settings_are_changed_and_themes_added() {
     let dir = tempfile::tempdir().unwrap();
     let config_file = dir.path().join("config.toml");
     let core = Core::new(
@@ -2216,14 +2248,12 @@ async fn agents_change_settings_and_add_themes() {
     call(Request::ChangeSetting {
         key: "ui.theme".into(),
         value: serde_json::json!("dark"),
-        from: None,
     })
     .await
     .unwrap();
     call(Request::ChangeSetting {
         key: "harness.codex.default_model".into(),
         value: serde_json::json!("gpt-6"),
-        from: None,
     })
     .await
     .unwrap();
@@ -2240,7 +2270,6 @@ async fn agents_change_settings_and_add_themes() {
             call(Request::ChangeSetting {
                 key: key.into(),
                 value,
-                from: None,
             })
             .await
             .is_err()
@@ -3207,7 +3236,6 @@ async fn stopping_a_thread_stops_the_threads_it_spawned() {
                     permission_mode: None,
                     worktree: false,
                     top_level,
-                    project: None,
                     chat: false,
                 })
                 .await
@@ -3426,6 +3454,17 @@ async fn tab_tools_without_a_browser() {
     assert_eq!(t.status, ThreadStatus::Idle);
 }
 
+/// The key of a session of `thread`'s agent, and who holds it. Dropping the
+/// key ends the session.
+pub(crate) fn agent_of(
+    core: &Core,
+    thread: &ThreadId,
+) -> (crate::agent_role::SessionKey, crate::AgentPass) {
+    let key = core.agent_keys.issue(thread);
+    let agent = core.agent_with_key(key.expose()).unwrap();
+    (key, agent)
+}
+
 /// Agentloft's tools are allowed without asking in every mode, so through
 /// them an agent never gets more than its own thread's permission mode.
 #[tokio::test]
@@ -3444,6 +3483,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
         },
     );
     let thread = new_thread(&core, &work).await;
+    let (_key, agent) = agent_of(&core, &thread.id);
     let set_mode = |mode: PermissionMode| {
         core.handle(Request::SetPermissionMode {
             thread_id: thread.id.clone(),
@@ -3454,47 +3494,44 @@ async fn agents_never_grant_more_than_their_own_mode() {
     set_mode(PermissionMode::ReadOnly).await.unwrap();
     let forbidden = |r: CoreResult<Response>| matches!(r, Err(e) if e.code == ErrorCode::Forbidden);
     let spawn = |mode: Option<PermissionMode>| {
-        core.handle(Request::SpawnThread {
-            from: thread.id.clone(),
-            prompt: "look around".into(),
-            title: None,
-            harness: None,
-            model: None,
-            effort: None,
-            permission_mode: mode,
-            worktree: false,
-            top_level: false,
-            project: None,
-            chat: false,
-        })
-    };
-    let setting = |key: &str, value: serde_json::Value, from: Option<ThreadId>| {
-        core.handle(Request::ChangeSetting {
-            key: key.into(),
-            value,
-            from,
-        })
-    };
-    let automation = |mode: Option<PermissionMode>| {
-        core.handle(Request::SaveAutomation {
-            id: None,
-            spec: AutomationSpec {
-                name: "Nightly".into(),
-                prompt: "check the build".into(),
-                project_id: thread.project_id.clone(),
-                schedule: Schedule::Interval { minutes: 60 },
-                enabled: false,
-                harness: Some(HarnessId(HarnessId::FAKE.into())),
+        core.handle_agent(
+            Request::SpawnThread {
+                from: thread.id.clone(),
+                prompt: "look around".into(),
+                title: None,
+                harness: None,
                 model: None,
                 effort: None,
                 permission_mode: mode,
                 worktree: false,
-                reuse_thread: false,
+                top_level: false,
+                chat: false,
             },
-            from: Some(thread.id.clone()),
-        })
+            &agent,
+        )
     };
-    let me = Some(thread.id.clone());
+    let automation = |mode: Option<PermissionMode>| {
+        core.handle_agent(
+            Request::SaveAutomation {
+                id: None,
+                spec: AutomationSpec {
+                    name: "Nightly".into(),
+                    prompt: "check the build".into(),
+                    project_id: thread.project_id.clone(),
+                    schedule: Schedule::Interval { minutes: 60 },
+                    enabled: false,
+                    harness: Some(HarnessId(HarnessId::FAKE.into())),
+                    model: None,
+                    effort: None,
+                    permission_mode: mode,
+                    worktree: false,
+                    reuse_thread: false,
+                },
+                from: Some(thread.id.clone()),
+            },
+            &agent,
+        )
+    };
 
     // A read-only thread starts nothing that may do more.
     assert!(forbidden(spawn(Some(PermissionMode::FullAccess)).await));
@@ -3514,55 +3551,38 @@ async fn agents_never_grant_more_than_their_own_mode() {
     );
     made.unwrap();
 
-    // Nor changes what runs, or the default mode of new threads upward.
-    for (key, value) in [
-        ("harness.claude.path", serde_json::json!("/tmp/not-claude")),
-        (
-            "harness.claude.extra_args",
-            serde_json::json!(["--settings", "{}"]),
-        ),
-        (
-            "harness.claude.env",
-            serde_json::json!({"NODE_OPTIONS": "--import=x"}),
-        ),
-        ("browser.executable", serde_json::json!("/tmp/not-chrome")),
-        (
-            "harness.codex.default_permission_mode",
-            serde_json::json!("full-access"),
-        ),
-    ] {
-        assert!(forbidden(setting(key, value, me.clone()).await), "{key}");
-    }
-    let (set, _) = tokio::join!(
-        setting("ui.theme", serde_json::json!("dark"), me.clone()),
-        answer_agent(&core, &thread.id, DecisionKind::AllowOnce)
-    );
-    set.unwrap();
-    let (set, _) = tokio::join!(
-        setting(
-            "harness.codex.default_permission_mode",
-            serde_json::json!("read-only"),
-            me.clone(),
-        ),
-        answer_agent(&core, &thread.id, DecisionKind::AllowOnce)
-    );
-    set.unwrap();
-    // Declined, it isn't changed.
-    let (set, _) = tokio::join!(
-        setting("ui.theme", serde_json::json!("light"), me.clone()),
+    // A thread it started that the person has since given more isn't one it
+    // can work through.
+    let steer = || {
+        core.handle_agent(
+            Request::Steer {
+                thread_id: child.id.clone(),
+                text: "go on".into(),
+                attachments: vec![],
+            },
+            &agent,
+        )
+    };
+    steer().await.unwrap();
+    core.handle(Request::SetPermissionMode {
+        thread_id: child.id.clone(),
+        mode: Some(PermissionMode::Auto),
+        id: None,
+    })
+    .await
+    .unwrap();
+    assert!(forbidden(steer().await));
+
+    // Declined, it isn't made.
+    let (made, _) = tokio::join!(
+        automation(Some(PermissionMode::ReadOnly)),
         answer_agent(&core, &thread.id, DecisionKind::Deny)
     );
-    assert!(forbidden(set));
-    assert_eq!(core.config().ui.theme, "dark");
-
-    // Neither upward by its reset, nor by leaving it to the agent itself.
-    let default_mode = "harness.codex.default_permission_mode";
-    for value in [
-        serde_json::Value::Null,
-        serde_json::json!("harness-default"),
-    ] {
-        assert!(forbidden(setting(default_mode, value, me.clone()).await));
-    }
+    assert!(forbidden(made));
+    let Response::Json { value } = core.handle(Request::ListAutomations).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(value.as_array().unwrap().len(), 1);
 
     // A thread left to what its agent has by itself counts as one that asks,
     // whatever new ones start in.
@@ -3579,34 +3599,18 @@ async fn agents_never_grant_more_than_their_own_mode() {
         panic!()
     };
     assert_eq!(child.permission_mode, None);
-    let default = setting(default_mode, serde_json::Value::Null, me.clone());
-    assert!(forbidden(default.await));
 
-    // A full-access agent could run anything anyway: no limits, and
-    // nothing asked.
+    // A full-access agent could run anything anyway: nothing is asked.
     set_mode(PermissionMode::FullAccess).await.unwrap();
-    let quick = |f| tokio::time::timeout(Duration::from_secs(5), f);
-    quick(setting(
-        "harness.claude.path",
-        serde_json::json!("/tmp/x"),
-        me.clone(),
-    ))
-    .await
-    .expect("asked a full-access agent")
-    .unwrap();
+    let quick = |f| tokio::time::timeout(Duration::from_secs(30), f);
     quick(automation(Some(PermissionMode::FullAccess)))
         .await
         .expect("asked a full-access agent")
         .unwrap();
-    // The person in the app is not an agent.
-    set_mode(PermissionMode::ReadOnly).await.unwrap();
-    setting("browser.executable", serde_json::json!("/tmp/y"), None)
-        .await
-        .unwrap();
 }
 
 /// Answer the next thing an agent's own tools asked about in `thread`.
-async fn answer_agent(core: &Arc<Core>, thread: &ThreadId, decision: DecisionKind) {
+pub(crate) async fn answer_agent(core: &Arc<Core>, thread: &ThreadId, decision: DecisionKind) {
     wait_for(core, thread, |t, _| {
         t.status == ThreadStatus::WaitingApproval
     })
@@ -3627,7 +3631,7 @@ async fn answer_agent(core: &Arc<Core>, thread: &ThreadId, decision: DecisionKin
     .unwrap();
 }
 
-/// Below full access an agent reads its own project's threads, the ones it
+/// In every mode an agent reads its own project's threads, the ones it
 /// started or was started from, and the ones the person named to it with
 /// `@`; never others because an agent's own text names them.
 #[tokio::test]
@@ -3640,6 +3644,7 @@ async fn agents_read_only_threads_in_their_scope() {
         Store::open(&dir.path().join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
+            chats_dir: dir.path().join("chats"),
             config_file: Some(dir.path().join("config.toml")),
             flush_interval: Duration::from_millis(20),
             ..Default::default()
@@ -3684,7 +3689,7 @@ async fn agents_read_only_threads_in_their_scope() {
     };
     core.commit(vec![Event::ItemUpserted { item: forged }])
         .unwrap();
-    // It starts one there itself.
+    // It starts one in another project itself (the chats').
     let Response::Thread { thread: child } = core
         .handle(Request::SpawnThread {
             from: me.id.clone(),
@@ -3696,8 +3701,7 @@ async fn agents_read_only_threads_in_their_scope() {
             permission_mode: None,
             worktree: false,
             top_level: false,
-            project: Some(there.to_string_lossy().into_owned()),
-            chat: false,
+            chat: true,
         })
         .await
         .unwrap()
@@ -3755,7 +3759,7 @@ async fn agents_read_only_threads_in_their_scope() {
     // The child sees its parent too.
     read(&me.id, Some(child.id.clone())).await.unwrap();
 
-    // Full access: everything.
+    // Full access is about its own work, not about other projects.
     core.handle(Request::SetPermissionMode {
         thread_id: me.id.clone(),
         mode: Some(PermissionMode::FullAccess),
@@ -3763,8 +3767,8 @@ async fn agents_read_only_threads_in_their_scope() {
     })
     .await
     .unwrap();
-    read(&unnamed.id, from.clone()).await.unwrap();
-    assert!(listed(from.clone()).await.contains(unnamed.id.as_str()));
+    assert!(read(&unnamed.id, from.clone()).await.is_err());
+    assert!(!listed(from.clone()).await.contains(unnamed.id.as_str()));
 }
 
 /// What an agent asks to do through Agentloft's tools waits for the
@@ -3774,11 +3778,11 @@ async fn an_agents_ask_waits_for_the_person() {
     let f = fixture();
     let thread = new_thread(&f.core, f._dir.path()).await;
     let ask = || {
-        f.core.handle(Request::AgentApproval {
-            thread_id: thread.id.clone(),
-            title: "remove the project “x”".into(),
-            reason: "because".into(),
-        })
+        f.core.ask_agent(
+            &thread.id,
+            "delete the automation “x”".into(),
+            "because".into(),
+        )
     };
     let (allowed, _) = tokio::join!(
         ask(),
@@ -5325,7 +5329,7 @@ async fn git_file_action_stages_unstages_and_discards() {
 }
 
 #[tokio::test]
-async fn verify_checks_and_hunk_patch_and_app_update() {
+async fn verify_checks_and_hunk_patch() {
     let f = fixture();
     let work = tempfile::tempdir().unwrap();
     let p = work.path();
@@ -5409,28 +5413,141 @@ async fn verify_checks_and_hunk_patch_and_app_update() {
         .await
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::BadRequest);
+}
 
-    // App update check with fake fetcher.
-    let dir = tempfile::tempdir().unwrap();
-    let core_with_fetch = Core::new(
-        Store::open(&dir.path().join("db.sqlite")).unwrap(),
+/// The stand-in agent's model at a dollar a token, as fetched at `at_ms`.
+fn fake_prices(at_ms: i64) -> loft_config::pricing::Catalog {
+    use loft_config::pricing::{Catalog, CatalogPrice, Price};
+    let price = Price {
+        input: 1e6,
+        output: 1e6,
+        cache_read: 1e6,
+        cache_write: 1e6,
+    };
+    let above = vec![];
+    Catalog {
+        fetched_at_ms: at_ms,
+        models: [("fake-model".to_owned(), CatalogPrice { price, above })].into(),
+    }
+}
+
+/// A core whose settings are in `dir`, and which fetches prices with `fetch`.
+fn core_with_prices(dir: &std::path::Path, fetch: impl Fn() + Send + Sync + 'static) -> Arc<Core> {
+    Core::new(
+        Store::open(&dir.join("db.sqlite")).unwrap(),
         vec![Arc::new(FakeHarness)],
         CoreOptions {
-            fetch: Some(Arc::new(|_| {
-                Ok(r#"{"tag_name":"v99.0.0","html_url":"https://github.com/agentloft/agentloft/releases/tag/v99.0.0"}"#.into())
+            config_file: Some(dir.join("config.toml")),
+            fetch_prices: Some(Arc::new(move |url| {
+                assert_eq!(url, loft_config::UsageConfig::default().price_catalog);
+                fetch();
+                Ok(fake_prices(loft_store::now_ms()))
             })),
             ..Default::default()
         },
-    );
-    let Response::AppUpdate { update } = core_with_fetch
-        .handle(Request::CheckAppUpdate)
-        .await
-        .unwrap()
-    else {
-        panic!("expected AppUpdate");
+    )
+}
+
+/// One turn with something to price.
+async fn priced_turn(core: &Arc<Core>, dir: &std::path::Path) {
+    let thread_id = new_thread(core, dir).await.id;
+    core.handle(Request::SendMessage {
+        thread_id: thread_id.clone(),
+        text: "hello".into(),
+        attachments: vec![],
+    })
+    .await
+    .unwrap();
+    wait_for(core, &thread_id, turn_done).await;
+}
+
+/// The cost in a usage report; `None`: nothing in it has a price.
+async fn reported_cost(core: &Arc<Core>) -> Option<f64> {
+    let report = Request::UsageReport {
+        utc_offset_min: 0,
+        from_day: None,
+        to_day: None,
     };
-    assert!(update.update_available);
-    assert_eq!(update.latest.as_deref(), Some("99.0.0"));
+    match core.handle(report).await.unwrap() {
+        Response::Json { value } => value["total"]["cost"].as_f64(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Model prices come from the internet: only when a report is asked for that
+/// has something to price, once however many ask, never once turned off.
+#[tokio::test]
+async fn prices_are_fetched_only_to_be_shown() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    // The fetch goes on once `go_on` is dropped.
+    let (go_on, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let core = core_with_prices(dir.path(), {
+        let asked = asked.clone();
+        move || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            let _ = wait.lock().unwrap().recv();
+        }
+    });
+    let configure = async |text: &str| {
+        std::fs::write(dir.path().join("config.toml"), text).unwrap();
+        core.handle(Request::ReloadConfig).await.unwrap();
+    };
+
+    reported_cost(&core).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "nothing to price");
+
+    priced_turn(&core, dir.path()).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "nobody looked at them");
+
+    configure("[usage]\nprice_catalog = \" \"\n").await;
+    assert_eq!(reported_cost(&core).await, None);
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "turned off");
+
+    // Two at once: one asks, both wait for it, and both use its prices.
+    configure("").await;
+    let release = async {
+        while asked.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(go_on);
+    };
+    let (one, two, ()) = tokio::join!(reported_cost(&core), reported_cost(&core), release);
+    assert!(one.is_some_and(|cost| cost > 10.), "{one:?}");
+    assert_eq!(two, one);
+    assert_eq!(reported_cost(&core).await, one);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    // Turned off again: those fetched before aren't used either.
+    configure("[usage]\nprice_catalog = \"\"\n").await;
+    assert_eq!(reported_cost(&core).await, None);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// Prices kept from before are used as they are for a day.
+#[tokio::test]
+async fn prices_are_fetched_again_after_a_day() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const HOUR: i64 = 60 * 60 * 1000;
+    // Too old, or from a clock that was ahead.
+    for old in [25, -25] {
+        let dir = tempfile::tempdir().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let core = core_with_prices(dir.path(), {
+            let asked = asked.clone();
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        priced_turn(&core, dir.path()).await;
+        for (hours, fetches) in [(23, 0), (old, 1)] {
+            core.set_price_catalog(fake_prices(loft_store::now_ms() - hours * HOUR));
+            assert!(reported_cost(&core).await.is_some());
+            assert_eq!(asked.load(Ordering::SeqCst), fetches, "{hours} hours old");
+        }
+    }
 }
 
 #[tokio::test]
@@ -6400,7 +6517,6 @@ async fn an_agents_own_mode_is_picked_by_its_name() {
         permission_mode: None,
         worktree: false,
         top_level: false,
-        project: None,
         chat: false,
     };
     for (harness, id) in [(HarnessId::CODEX, named("auto")), (HarnessId::CLAUDE, None)] {
@@ -6479,7 +6595,6 @@ async fn a_spawned_thread_takes_its_agents_title() {
                 permission_mode: None,
                 worktree: false,
                 top_level: false,
-                project: None,
                 chat: false,
             })
             .await
@@ -6716,4 +6831,139 @@ async fn a_question_ends_with_the_session_that_asked_it() {
     );
     let late = answer(&f.core, &thread.id, "a", DecisionKind::AllowOnce).await;
     assert!(late.is_err());
+}
+
+#[tokio::test]
+async fn shutting_down_waits_once_for_all_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(
+        Store::open_in_memory().unwrap(),
+        vec![],
+        CoreOptions {
+            stop_wait: Duration::from_millis(200),
+            secrets_dir: dir.path().join("secrets"),
+            ..Default::default()
+        },
+    );
+    let mut stuck = Vec::new();
+    for _ in 0..200 {
+        let (thread, commands) = tokio::sync::mpsc::unbounded_channel();
+        lock(&core.threads).insert(ThreadId::new(), thread);
+        // Kept, or its answer would come at once: gone.
+        stuck.push(commands);
+    }
+    // One after another they would take 50 seconds.
+    tokio::time::timeout(Duration::from_secs(25), core.shutdown())
+        .await
+        .expect("waited for each");
+    for commands in &mut stuck {
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(thread::ThreadCmd::Shutdown { .. })
+        ));
+    }
+}
+
+/// An adapter that doesn't answer keeps nothing running.
+#[cfg(unix)]
+#[test]
+fn an_agent_that_does_not_stop_is_ended() {
+    use loft_harness::{HarnessEvent, SessionCommand, SessionConfig, SessionHandle};
+    use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+    struct StuckHarness(u32);
+
+    impl Harness for StuckHarness {
+        fn id(&self) -> HarnessId {
+            HarnessId("stuck".into())
+        }
+        fn capabilities(&self) -> loft_harness::Capabilities {
+            Default::default()
+        }
+        fn open_session(&self, _cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
+            let (mut handle, mut ends) = SessionHandle::pair();
+            handle.pid = Some(self.0);
+            tokio::spawn(async move {
+                while let Some(cmd) = ends.commands.recv().await {
+                    if matches!(cmd, SessionCommand::StartTurn(_)) {
+                        ends.emit(HarnessEvent::TurnStarted);
+                        ends.emit(HarnessEvent::TurnCompleted {
+                            status: TurnStatus::Completed,
+                            usage: None,
+                            error: None,
+                        });
+                    }
+                }
+                std::future::pending::<()>().await;
+            });
+            Ok(handle)
+        }
+    }
+
+    let mut agent = std::process::Command::new("sleep")
+        .arg("600")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = agent.id();
+    let dir = tempfile::tempdir().unwrap();
+    // As in the engine, which exits as soon as `shutdown` returns: what
+    // isn't done by then never is.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let core = Core::new(
+            Store::open_in_memory().unwrap(),
+            vec![Arc::new(StuckHarness(pid))],
+            CoreOptions {
+                stop_wait: Duration::from_secs(2),
+                secrets_dir: dir.path().join("secrets"),
+                ..Default::default()
+            },
+        );
+        let Response::Project { project } = core
+            .handle(Request::AddProject {
+                path: dir.path().to_string_lossy().into_owned(),
+                name: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Response::Thread { thread } = core
+            .handle(Request::CreateThread {
+                project_id: project.id,
+                harness: HarnessId("stuck".into()),
+                title: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        core.handle(Request::SendMessage {
+            thread_id: thread.id.clone(),
+            text: "hello".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+        wait_for(&core, &thread.id, turn_done).await;
+        core.shutdown().await;
+    });
+    runtime.shutdown_background();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let ended = loop {
+        if let Some(status) = agent.try_wait().unwrap() {
+            break Some(status);
+        }
+        if std::time::Instant::now() > deadline {
+            agent.kill().unwrap();
+            agent.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let signal = ended.expect("still running").signal();
+    assert_eq!(signal, Some(loft_harness::process::SIGKILL));
 }

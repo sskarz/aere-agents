@@ -712,6 +712,7 @@ mod tests {
             model: None,
             permission_mode: None,
             mode_id: None,
+            mode_open: false,
             effort: None,
             native_session_id: None,
             status,

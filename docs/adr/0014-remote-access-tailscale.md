@@ -1,5 +1,7 @@
+<!-- Changed for Aere Agents. -->
 # ADR-0014: Remote access over the user's own Tailscale tailnet, or SSH
 
+- **In Aere Agents:** only `ssh` is left; the website and Cloudflare Tunnel are taken out ([`network.md`](../network.md)).
 - **Status:** Partly superseded. The `ssh` mode is implemented (2026-11-14) and stays. The Tailscale modes are dropped: `tailscale-serve` was built and then removed on 2026-11-15, and reaching a computer from elsewhere is now Cloudflare Tunnel plus the website's Google sign-in ([ADR-0019](0019-website-and-cloudflare-tunnel.md)). `tailnet-bind` and device keys won't be built.
 - **Date:** 2026-11-09
 
@@ -84,7 +86,7 @@ The product owner wants a secure tunnel and suggested the user's own Tailscale. 
 **`ssh` mode (2026-11-14).** A desktop window opens on another computer's Agentloft (File ▸ Connect to Another Computer…). Changes from the design above:
 - The client runs `ssh -T -o BatchMode=yes <host> '<find agentloftd> bridge'` rather than forwarding the socket with `ssh -L`. `agentloftd bridge` starts the daemon there if it isn't running and joins its stdin and stdout to the daemon's socket. This needs no socket paths, no `AllowStreamLocalForwarding`, and nothing listening anywhere.
 - A Windows computer has no `sh` (its SSH server uses `cmd` or PowerShell): when the first command fails to run there, the client signs in once more with one for Windows, which looks in the installer's folder and on `PATH` (2026-12-26).
-- The connection is the daemon's ordinary local one (`Peer::Local`): whoever can sign in over SSH can already run a shell there, so no pairing and no second factor.
+- The connection is the daemon's ordinary local one (the app's, `Peer::App`: the bridge shows that computer's own key, [`who-may.md`](../who-may.md)): whoever can sign in over SSH can already run a shell there, so no pairing and no second factor.
 - SSH runs without a terminal: password prompts and unknown host keys fail with a message saying to run `ssh <host>` in Terminal first. Signing in uses the user's keys, agent and `~/.ssh/config`.
 - One window shows one computer. Its store learns that computer's homes from `UiFiles`. Images and project icons come over `ReadPath` / `ProjectIcon`. The side panel's browser is the daemon's streamed page. Finder, editors, the folder browser and in-place video are left out.
 - Not yet: copying Agentloft to a computer that lacks it, password prompts, and Settings for the other computer (the Settings window is always this computer's).

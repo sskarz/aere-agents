@@ -5,7 +5,7 @@
 pub mod translate;
 
 use anyhow::{Context as _, Result};
-use loft_harness::process::{StderrTail, configure_group, stop_child};
+use loft_harness::process::{Asked, StderrTail, configure_group, stop_child};
 use loft_harness::{
     Capabilities, Harness, HarnessEvent, Offered, SessionCommand, SessionConfig, SessionEnds,
     SessionHandle,
@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, Command};
-use translate::{Out, Translator, mode_arg};
+use translate::{Out, Translator, start_mode};
 
 /// Environment variables that make a nested `claude` think it runs inside
 /// another Claude Code session.
@@ -72,7 +72,7 @@ impl Harness for ClaudeHarness {
         };
         // Two programs that know nothing of each other: at the same time.
         std::thread::scope(|s| {
-            let modes = s.spawn(|| probe_modes(&binary, env));
+            let modes = s.spawn(|| probe_modes(&binary, env, Duration::from_secs(15)));
             let models = probe_models(&binary, env)?;
             let modes = modes.join().ok().and_then(|modes| {
                 modes
@@ -143,10 +143,11 @@ impl Harness for ClaudeHarness {
 
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
-        let mode = mode_arg(cfg.permission_mode, cfg.mode_id.as_deref());
+        let mut t = Translator::new();
+        t.starts_in(cfg.picked(), cfg.modes.clone());
         tokio::spawn(async move {
             let events = ends.events.clone();
-            match run(ends, stdin, stdout, mode).await {
+            match run(ends, stdin, stdout, t).await {
                 RunEnd::Shutdown(stdin) => {
                     drop(stdin);
                     stop_child(&mut child, Duration::from_secs(2), Duration::from_secs(5)).await;
@@ -190,11 +191,9 @@ async fn run(
     mut ends: SessionEnds,
     mut stdin: ChildStdin,
     stdout: tokio::process::ChildStdout,
-    mode: Option<String>,
+    mut t: Translator,
 ) -> RunEnd {
     let events = ends.events.clone();
-    let mut t = Translator::new();
-    t.started_in = mode;
     let mut waiting: std::collections::HashMap<
         String,
         tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
@@ -359,9 +358,11 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         args.extend(["--effort".into(), effort.clone()]);
     }
     // Only when the user chose one; otherwise Claude's own default applies.
-    if let Some(mode) = mode_arg(cfg.permission_mode, cfg.mode_id.as_deref()) {
+    if let Some(mode) = start_mode(&cfg.picked(), &cfg.modes) {
         args.extend(["--permission-mode".into(), mode]);
     }
+    // Claude Code hands its own environment on to the servers it starts, so
+    // what they need of it (`McpServer::env`) isn't named here.
     if !cfg.mcp_servers.is_empty() {
         let servers: serde_json::Map<String, serde_json::Value> = cfg
             .mcp_servers
@@ -416,6 +417,7 @@ fn probe_models(
 fn probe_modes(
     binary: &std::path::Path,
     env: &std::collections::HashMap<String, String>,
+    limit: Duration,
 ) -> Result<Vec<loft_protocol::ModeInfo>> {
     use std::io::Read as _;
     /// Its help is some 20 KB.
@@ -431,10 +433,7 @@ fn probe_modes(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd
-        .spawn()
+    let mut child = Asked::spawn(&mut cmd)
         .with_context(|| format!("spawn {}", binary.display()))?;
     let stdout = child.stdout.take().context("stdout")?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -443,8 +442,8 @@ fn probe_modes(
         let _ = stdout.take(MAX_HELP).read_to_end(&mut help);
         let _ = tx.send(help);
     });
-    let help = rx.recv_timeout(Duration::from_secs(15));
-    kill_probe(child);
+    let help = rx.recv_timeout(limit);
+    drop(child);
     let help = help.context("claude --help didn't end")?;
     Ok(translate::modes(&String::from_utf8_lossy(&help)))
 }
@@ -487,7 +486,7 @@ fn spawn_probe(
     env: &std::collections::HashMap<String, String>,
     cwd: &std::path::Path,
     extra_args: &[&str],
-) -> Result<std::process::Child> {
+) -> Result<Asked> {
     let mut cmd = std::process::Command::new(binary);
     cmd.args([
         "-p",
@@ -520,17 +519,7 @@ fn spawn_probe(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    cmd.spawn()
-        .with_context(|| format!("spawn {}", binary.display()))
-}
-
-fn kill_probe(mut child: std::process::Child) {
-    let pid = child.id();
-    loft_harness::process::signal_group(pid, loft_harness::process::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+    Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))
 }
 
 /// Ask a short-lived `claude` for its account plan limits (`get_usage` with
@@ -597,7 +586,7 @@ fn probe_plan_limits(
         }
     })();
     drop(stdin);
-    kill_probe(child);
+    drop(child);
     result
 }
 
@@ -639,7 +628,7 @@ fn probe_initialize(
         }
     })();
     drop(stdin);
-    kill_probe(child);
+    drop(child);
     result
 }
 
@@ -672,6 +661,8 @@ mod tests {
             model: None,
             permission_mode: None,
             mode_id: None,
+            mode_open: false,
+            modes: Vec::new(),
             own_mode: None,
             effort: None,
             resume: None,
@@ -774,7 +765,7 @@ mod tests {
         let list = |script: &str| {
             loft_config::write_program(&claude, format!("#!/bin/sh\n{script}\n")).unwrap();
             let env = HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
-            probe_modes(&claude, &env)
+            probe_modes(&claude, &env, Duration::from_secs(15))
         };
         let line = r#"  --permission-mode <mode>  Mode (choices: "auto", "new one")"#;
         // Asked with `--help` and nothing else.
@@ -793,6 +784,7 @@ mod tests {
             name: "agentloft".into(),
             command: "/bin/agentloftd".into(),
             args: vec!["mcp".into()],
+            env: vec!["OUR_PASS".into()],
         });
         c.allowed_tools.push("mcp__agentloft".into());
         let args = build_args(&c);

@@ -16,8 +16,7 @@ use loft_client::Client;
 use loft_config::Paths;
 use loft_protocol::{
     ClientKind, DEFAULT_SECRET_TTL_SECONDS, DiffScope, HarnessId, MAX_SECRET_TTL_SECONDS,
-    MIN_SECRET_TTL_SECONDS, PermissionMode, ProjectId, ReadDetail, Request, Response, SecretTarget,
-    ThreadId,
+    MIN_SECRET_TTL_SECONDS, PermissionMode, ReadDetail, Request, Response, SecretTarget, ThreadId,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -25,10 +24,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub async fn run(paths: Paths, thread_id: ThreadId) -> Result<()> {
+    // The daemon goes by the key, not by `thread_id`: a thread that isn't
+    // this session's gets nothing.
+    let key = loft_client::key::from_env()
+        .context("no session key: only an agent started by Agentloft runs this")?;
     let (client, _events) =
-        Client::connect(&paths.socket_file(), ClientKind::McpBridge, crate::BUILD)
+        Client::connect_as_agent(&paths, &key, ClientKind::McpBridge, crate::BUILD)
             .await
             .context("connect to agentloftd")?;
+    drop(key);
     // What the agent's points on each device are in (`mcp_devices`).
     let pictures = crate::mcp_devices::Pictures::new(&paths, Some(&thread_id));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -139,10 +143,7 @@ it in the sidebar); it runs in parallel, so spawn several before waiting. `wait_
 waits for them and returns each one's latest reply; `send_to_thread` follows up and \
 `stop_thread` stops one. Spawned threads use this thread's agent, model, reasoning effort and \
 permissions unless the user explicitly asked for something else; `list_agents` lists what's \
-available. Agentloft itself: when the user asks to change its settings (theme, colours, fonts, \
-sidebar, agent defaults, folders…), use `get_settings` then `change_setting`; `save_theme` adds a \
-colour theme; `create_project`, `clone_project`, `add_project`, `update_project` (name, icon, \
-new-thread defaults) and `remove_project` manage projects. Changes show in the app at once. \
+available. Agentloft's settings and projects are the user's: tell them what to change. \
 Automations: `create_automation` has Agentloft start a new thread with a prompt on a schedule \
 (every N minutes, daily at a time, cron, or once); `list_automations`, `update_automation` (also \
 pauses and resumes), `run_automation` and `delete_automation` manage them. \
@@ -310,7 +311,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "list_agents",
-            "List the coding agents available to spawn (Claude Code, Codex, …): whether each is installed, its models with their reasoning efforts, the permission modes, the projects threads can be started in, and this thread's own settings (the defaults for spawn_thread).",
+            "List the coding agents available to spawn (Claude Code, Codex, …): whether each is installed, its models with their reasoning efforts, the permission modes, and this thread's own settings (the defaults for spawn_thread).",
             json!({}),
             &[],
         ),
@@ -326,7 +327,6 @@ pub fn tools() -> Vec<Value> {
                 "permission_mode": { "type": "string", "enum": ["read-only", "ask-all", "accept-edits", "auto", "full-access"] },
                 "worktree": { "type": "boolean", "description": "Work in a new git worktree branched from this thread's current state instead of sharing this checkout (use when agents edit files in parallel)", "default": false },
                 "top_level": { "type": "boolean", "description": "Show it as a separate top-level thread in the sidebar instead of nested under this one (when the user asks for separate, standalone or top-level threads). You can still wait for, message and stop it.", "default": false },
-                "project": { "type": "string", "description": "Start it in another Agentloft project (its name, root path or id; see list_agents) when the user names one. Default: this thread's project." },
                 "chat": { "type": "boolean", "description": "Start it as a chat with no project (an empty folder of its own) when the user asks for a chat.", "default": false }
             }),
             &["prompt"],
@@ -359,83 +359,6 @@ pub fn tools() -> Vec<Value> {
             &["thread_id"],
         ),
         tool(
-            "get_settings",
-            "Read Agentloft's settings: current values (config.toml), every key you can change with its type, and the colour themes there are. Use it before changing settings.",
-            json!({}),
-            &[],
-        ),
-        tool(
-            "change_setting",
-            "Change one Agentloft setting for the user (only when they ask), e.g. ui.theme = \"dark\", ui.palette = \"studio\", ui.accent = \"#7c5cff\", ui.font_size = 15, harness.codex.default_model = \"gpt-6\". value null resets it. Takes effect in the app at once.",
-            json!({
-                "key": { "type": "string", "description": "Dotted key from get_settings, e.g. ui.theme" },
-                "value": { "description": "New value (string, number, boolean, list or table), or null for the default" }
-            }),
-            &["key", "value"],
-        ),
-        tool(
-            "save_theme",
-            "Create (or replace, by name) a colour theme and optionally switch to it. `toml` is a theme file: name = \"…\", optional description, then [dark] and [light] tables, each with background, foreground and accent (#rrggbb) and optionally sidebar, surface, border, muted, muted_text, hover, selected, bubble, input.",
-            json!({
-                "toml": { "type": "string" },
-                "select": { "type": "boolean", "default": true, "description": "Switch to it now" }
-            }),
-            &["toml"],
-        ),
-        tool(
-            "create_project",
-            "Create a new project for the user: a git repository (README, first commit) in their new-projects folder, optionally published as a private GitHub repository.",
-            json!({
-                "name": { "type": "string" },
-                "github": { "type": "boolean", "default": false }
-            }),
-            &["name"],
-        ),
-        tool(
-            "clone_project",
-            "Clone a repository as a new project (into the user's Add Project folder): a git URL, or owner/repo with github = true.",
-            json!({
-                "source": { "type": "string" },
-                "github": { "type": "boolean", "default": false }
-            }),
-            &["source"],
-        ),
-        tool(
-            "update_project",
-            "Change a project (by name, path or id): rename it, set its icon (an image file path; null = automatic, its favicon), or the defaults for its new threads (agent, model, effort, workspace = local | worktree | null).",
-            json!({
-                "project": { "type": "string" },
-                "name": { "type": "string" },
-                "icon": { "type": ["string", "null"], "description": "Image file path, or null for automatic" },
-                "agent": { "type": ["string", "null"] },
-                "model": { "type": ["string", "null"] },
-                "effort": { "type": ["string", "null"] },
-                "workspace": { "type": ["string", "null"], "enum": ["local", "worktree", null] }
-            }),
-            &["project"],
-        ),
-        tool(
-            "remove_project",
-            "Remove a project from Agentloft (by name, path or id). Deletes its threads; its files on disk are not touched. Only when the user explicitly asks to remove that project.",
-            json!({ "project": { "type": "string" } }),
-            &["project"],
-        ),
-        tool(
-            "list_projects",
-            "List the Agentloft projects: id, name, root path, how many threads, whether it's the built-in Chats project, and which one this thread is in (`current`).",
-            json!({}),
-            &[],
-        ),
-        tool(
-            "add_project",
-            "Add a folder as an Agentloft project (when the user asks), returning its id. An existing project with that folder is returned as is.",
-            json!({
-                "path": { "type": "string", "description": "The folder (absolute, or ~/…)" },
-                "name": { "type": "string", "description": "Display name (default: the folder's name)" }
-            }),
-            &["path"],
-        ),
-        tool(
             loft_view::TOOL,
             SHOW_UI,
             json!({
@@ -446,8 +369,8 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "list_threads",
-            "List Agentloft threads (other agent conversations), optionally filtered by a title query and/or a project (its name, path or id). Unless this thread has full access, only threads in this project, ones this thread started or was started from, and ones the user mentioned to it with @.",
-            json!({ "query": { "type": "string" }, "project": { "type": "string" } }),
+            "List Agentloft threads (other agent conversations), optionally filtered by a title query: threads in this project, ones this thread started or was started from, and ones the user mentioned to it with @.",
+            json!({ "query": { "type": "string" } }),
             &[],
         ),
         tool(
@@ -1032,24 +955,11 @@ async fn call_tool(
         return result;
     }
     let request = match name {
-        "list_threads" => {
-            let project_id = match args
-                .get("project")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
-                None => None,
-                Some(want) => match find_project(client, want).await {
-                    Ok(p) => p["id"].as_str().map(|id| ProjectId(id.to_owned())),
-                    Err(e) => return text_result(e, true),
-                },
-            };
-            Request::ListThreads {
-                query: args.get("query").and_then(Value::as_str).map(str::to_owned),
-                project_id,
-                from: Some(thread.clone()),
-            }
-        }
+        "list_threads" => Request::ListThreads {
+            query: args.get("query").and_then(Value::as_str).map(str::to_owned),
+            project_id: None,
+            from: Some(thread.clone()),
+        },
         "read_thread" => match args.get("thread_id").and_then(Value::as_str) {
             Some(id) => Request::ReadThread {
                 thread_id: ThreadId(id.to_owned()),
@@ -1283,77 +1193,17 @@ pub(crate) fn json_result(v: &Value) -> Value {
     text_result(serde_json::to_string_pretty(v).unwrap_or_default(), false)
 }
 
-/// Ask the person in thread `me` whether its agent may do `title`
-/// (something that deletes or lasts beyond the turn; `agent_limits` in
-/// `loft-core`). Full access isn't asked. `Err` is the tool's answer.
-pub(crate) async fn confirm(
-    client: &Client,
-    me: &ThreadId,
-    title: String,
-    reason: impl Into<String>,
-) -> Result<(), Value> {
-    match client
-        .request(Request::AgentApproval {
-            thread_id: me.clone(),
-            title,
-            reason: reason.into(),
-        })
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(err) => Err(text_result(err.message, true)),
-    }
-}
-
-/// A thread this one spawned (only those may be messaged or stopped).
-async fn own_child(
-    client: &Client,
-    me: &ThreadId,
-    args: &Value,
-) -> Result<(ThreadId, Value), Value> {
-    let Some(id) = args.get("thread_id").and_then(Value::as_str) else {
-        return Err(text_result("thread_id is required", true));
-    };
-    let id = ThreadId(id.to_owned());
-    let state = outcome(client, me, &id)
-        .await
-        .map_err(|e| text_result(e, true))?;
-    if state["spawned_by"].as_str() != Some(me.as_str()) {
-        return Err(text_result(
-            "only threads this thread spawned can be messaged or stopped",
+/// Said instead of quietly starting it here, for an agent that still knows
+/// the tools as they were.
+pub(crate) fn refuse_project(args: &Value) -> Option<Value> {
+    let said = |p: &&Value| !p.is_null() && p.as_str().is_none_or(|p| !p.trim().is_empty());
+    args.get("project").filter(said).map(|_| {
+        text_result(
+            "there is no `project` here: it runs in this thread's own project. Another \
+             project is the user's to start something in; ask them.",
             true,
-        ));
-    }
-    Ok((id, state))
-}
-
-async fn projects(client: &Client) -> Result<Vec<Value>, String> {
-    match client.request(Request::ListProjects).await {
-        Ok(Response::Json {
-            value: Value::Array(list),
-        }) => Ok(list),
-        Ok(other) => Err(format!("unexpected response: {other:?}")),
-        Err(err) => Err(err.message),
-    }
-}
-
-/// A project by id, name (any case) or root path.
-pub(crate) async fn find_project(client: &Client, want: &str) -> Result<Value, String> {
-    let list = projects(client).await?;
-    let want = want.trim();
-    list.iter()
-        .find(|p| {
-            p["id"].as_str() == Some(want)
-                || p["name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(want))
-                || p["path"].as_str() == Some(want.trim_end_matches('/'))
-        })
-        .cloned()
-        .ok_or_else(|| {
-            let names: Vec<&str> = list.iter().filter_map(|p| p["name"].as_str()).collect();
-            format!("no project `{want}`; projects: {}", names.join(", "))
-        })
+        )
+    })
 }
 
 /// Orchestration tools; `None` for any other tool.
@@ -1366,289 +1216,6 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
             .map(str::to_owned)
     };
     Some(match name {
-        "list_projects" => {
-            let mut list = match projects(client).await {
-                Ok(l) => l,
-                Err(e) => return Some(text_result(e, true)),
-            };
-            let current = outcome(client, me, me)
-                .await
-                .ok()
-                .and_then(|o| o["project_id"].as_str().map(str::to_owned));
-            for p in &mut list {
-                p["current"] = json!(current.is_some() && p["id"].as_str() == current.as_deref());
-            }
-            json_result(&Value::Array(list))
-        }
-        // Agents' environment values (API keys) and web access left out, as
-        // for a browser session.
-        "get_settings" => match client.request(Request::GetSettings).await {
-            Ok(Response::Json { value }) => json_result(&loft_core::redact_settings(value)),
-            Ok(other) => text_result(format!("unexpected response: {other:?}"), true),
-            Err(err) => text_result(err.message, true),
-        },
-        "change_setting" => {
-            let Some(key) = str_arg("key") else {
-                return Some(text_result("key is required", true));
-            };
-            let value = args.get("value").cloned().unwrap_or(Value::Null);
-            let request = Request::ChangeSetting {
-                key,
-                value,
-                from: Some(me.clone()),
-            };
-            match client.request(request).await {
-                Ok(Response::Text { text }) => text_result(text, false),
-                Ok(_) => text_result("Changed.", false),
-                Err(err) => text_result(err.message, true),
-            }
-        }
-        "save_theme" => {
-            let Some(toml) = args.get("toml").and_then(Value::as_str).map(str::to_owned) else {
-                return Some(text_result("toml is required", true));
-            };
-            let select = args.get("select").and_then(Value::as_bool).unwrap_or(true);
-            if let Err(declined) = confirm(
-                client,
-                me,
-                if select {
-                    "save a colour theme and switch to it".into()
-                } else {
-                    "save a colour theme".into()
-                },
-                "The agent asked to add a theme to Agentloft's settings.",
-            )
-            .await
-            {
-                return Some(declined);
-            }
-            match client
-                .request(Request::SaveTheme {
-                    toml,
-                    select,
-                    id: None,
-                })
-                .await
-            {
-                Ok(Response::Text { text }) => text_result(text, false),
-                Ok(_) => text_result("Saved.", false),
-                Err(err) => text_result(err.message, true),
-            }
-        }
-        "create_project" | "clone_project" => {
-            let github = args.get("github").and_then(Value::as_bool).unwrap_or(false);
-            let request = if name == "create_project" {
-                let Some(project) = str_arg("name") else {
-                    return Some(text_result("name is required", true));
-                };
-                Request::CreateProject {
-                    parent: None,
-                    name: project,
-                    github,
-                }
-            } else {
-                let Some(source) = str_arg("source") else {
-                    return Some(text_result("source is required", true));
-                };
-                // Clones go in the user's Add Project folder.
-                let parent = match client.request(Request::GetSettings).await {
-                    Ok(Response::Json { value }) => value["current"]["projects"]["base_dir"]
-                        .as_str()
-                        .map(str::to_owned),
-                    _ => None,
-                }
-                .unwrap_or_else(|| "~".into());
-                Request::CloneProject {
-                    parent,
-                    source,
-                    github,
-                }
-            };
-            let title = match &request {
-                Request::CreateProject { name, github, .. } => format!(
-                    "create the project “{name}”{}",
-                    if *github {
-                        " and its GitHub repository"
-                    } else {
-                        ""
-                    }
-                ),
-                Request::CloneProject { source, parent, .. } => {
-                    format!("clone {source} into {parent} as a project")
-                }
-                _ => String::new(),
-            };
-            if let Err(declined) = confirm(
-                client,
-                me,
-                title,
-                "The agent asked to add a project to Agentloft.",
-            )
-            .await
-            {
-                return Some(declined);
-            }
-            match client.request(request).await {
-                Ok(Response::Project { project }) => json_result(&json!({
-                    "project_id": project.id, "name": project.name, "path": project.root_path,
-                })),
-                Ok(other) => text_result(format!("unexpected response: {other:?}"), true),
-                Err(err) => text_result(err.message, true),
-            }
-        }
-        "update_project" | "remove_project" => {
-            let Some(want) = str_arg("project") else {
-                return Some(text_result("project is required", true));
-            };
-            let found = match find_project(client, &want).await {
-                Ok(p) => p,
-                Err(e) => return Some(text_result(e, true)),
-            };
-            let Some(id) = found["id"].as_str().map(|s| ProjectId(s.to_owned())) else {
-                return Some(text_result("project not found", true));
-            };
-            let project_name = found["name"].as_str().unwrap_or("?").to_owned();
-            let asked = if name == "remove_project" {
-                confirm(
-                    client,
-                    me,
-                    format!("remove the project “{project_name}”"),
-                    "Its threads leave Agentloft's sidebar; its files on disk stay.",
-                )
-                .await
-            } else {
-                let changes: Vec<String> =
-                    ["name", "icon", "agent", "model", "effort", "workspace"]
-                        .iter()
-                        .filter_map(|k| args.get(*k).map(|v| format!("{k} → {v}")))
-                        .collect();
-                confirm(
-                    client,
-                    me,
-                    format!(
-                        "change the project “{project_name}”: {}",
-                        changes.join(", ")
-                    ),
-                    "The agent asked to change a project's name, icon or new-thread defaults.",
-                )
-                .await
-            };
-            if let Err(declined) = asked {
-                return Some(declined);
-            }
-            if name == "remove_project" {
-                return Some(
-                    match client
-                        .request(Request::RemoveProject { project_id: id })
-                        .await
-                    {
-                        Ok(_) => text_result(
-                            format!("Removed {} (its files are untouched).", found["name"]),
-                            false,
-                        ),
-                        Err(err) => text_result(err.message, true),
-                    },
-                );
-            }
-            let mut done = Vec::new();
-            if let Some(new_name) = str_arg("name") {
-                if let Err(err) = client
-                    .request(Request::RenameProject {
-                        project_id: id.clone(),
-                        name: new_name.clone(),
-                    })
-                    .await
-                {
-                    return Some(text_result(err.message, true));
-                }
-                done.push(format!("renamed to {new_name}"));
-            }
-            if let Some(icon) = args.get("icon") {
-                let icon = icon.as_str().map(str::to_owned);
-                let auto = icon.is_none();
-                if let Err(err) = client
-                    .request(Request::SetProjectIcon {
-                        project_id: id.clone(),
-                        icon,
-                    })
-                    .await
-                {
-                    return Some(text_result(err.message, true));
-                }
-                done.push(if auto {
-                    "icon set to automatic".into()
-                } else {
-                    "icon set".into()
-                });
-            }
-            let touches = ["agent", "model", "effort", "workspace"]
-                .iter()
-                .any(|k| args.get(*k).is_some());
-            if touches {
-                // Start from the project's current defaults.
-                let mut d: loft_protocol::ProjectDefaults =
-                    serde_json::from_value(found["defaults"].clone()).unwrap_or_default();
-                let opt = |k: &str| args.get(k).map(|v| v.as_str().map(str::to_owned));
-                if let Some(v) = opt("agent") {
-                    d.agent = v.map(HarnessId);
-                }
-                if let Some(v) = opt("model") {
-                    d.model = v;
-                }
-                if let Some(v) = opt("effort") {
-                    d.effort = v;
-                }
-                if let Some(v) = opt("workspace") {
-                    d.worktree = v.map(|w| w == "worktree");
-                }
-                if let Err(err) = client
-                    .request(Request::SetProjectDefaults {
-                        project_id: id.clone(),
-                        defaults: d,
-                    })
-                    .await
-                {
-                    return Some(text_result(err.message, true));
-                }
-                done.push("new-thread defaults set".into());
-            }
-            if done.is_empty() {
-                text_result(
-                    "Nothing to change: pass name, icon, agent, model, effort or workspace.",
-                    true,
-                )
-            } else {
-                text_result(format!("{}: {}.", found["name"], done.join(", ")), false)
-            }
-        }
-        "add_project" => {
-            let Some(path) = str_arg("path") else {
-                return Some(text_result("path is required", true));
-            };
-            if let Err(declined) = confirm(
-                client,
-                me,
-                format!("add the folder {path} as a project"),
-                "The agent asked to add a project to Agentloft.",
-            )
-            .await
-            {
-                return Some(declined);
-            }
-            match client
-                .request(Request::AddProject {
-                    path,
-                    name: str_arg("name"),
-                })
-                .await
-            {
-                Ok(Response::Project { project }) => json_result(&json!({
-                    "id": project.id, "name": project.name, "path": project.root_path,
-                })),
-                Ok(other) => text_result(format!("unexpected response: {other:?}"), true),
-                Err(err) => text_result(err.message, true),
-            }
-        }
         "list_agents" => {
             let mut agents = Vec::new();
             for id in AGENTS {
@@ -1690,12 +1257,7 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
                 }));
             }
             let current = outcome(client, me, me).await.unwrap_or(Value::Null);
-            let projects = match client.request(Request::ListProjects).await {
-                Ok(Response::Json { value }) => value,
-                _ => Value::Null,
-            };
             json_result(&json!({
-                "projects": projects,
                 "this_thread": {
                     "agent": current["agent"], "model": current["model"],
                     "effort": current["effort"], "permission_mode": current["permission_mode"],
@@ -1705,6 +1267,9 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
             }))
         }
         "spawn_thread" => {
+            if let Some(no) = refuse_project(args) {
+                return Some(no);
+            }
             let Some(prompt) = str_arg("prompt") else {
                 return Some(text_result("prompt is required", true));
             };
@@ -1733,7 +1298,6 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
                     .get("top_level")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                project: str_arg("project"),
                 chat: args.get("chat").and_then(Value::as_bool).unwrap_or(false),
             };
             match client.request(request).await {
@@ -1799,9 +1363,8 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
             }
         }
         "send_to_thread" => {
-            let (id, _) = match own_child(client, me, args).await {
-                Ok(c) => c,
-                Err(e) => return Some(e),
+            let Some(id) = str_arg("thread_id").map(ThreadId) else {
+                return Some(text_result("thread_id is required", true));
             };
             let Some(message) = str_arg("message") else {
                 return Some(text_result("message is required", true));
@@ -1819,30 +1382,10 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
             }
         }
         "stop_thread" => {
-            // Its own spawned threads it stops at once; any other only if
-            // the person agrees.
-            let id = match own_child(client, me, args).await {
-                Ok((id, _)) => id,
-                Err(refused) => {
-                    let Some(id) = str_arg("thread_id").map(ThreadId) else {
-                        return Some(refused);
-                    };
-                    let state = match outcome(client, me, &id).await {
-                        Ok(state) => state,
-                        Err(e) => return Some(text_result(e, true)),
-                    };
-                    if let Err(declined) = confirm(
-                        client,
-                        me,
-                        format!("stop the thread “{}”", state["title"].as_str().unwrap_or("?")),
-                        "The agent asked to stop another thread's running turn, one it didn't start.",
-                    )
-                    .await
-                    {
-                        return Some(declined);
-                    }
-                    id
-                }
+            // Its own spawned threads it stops at once; for any other the
+            // daemon asks the person first.
+            let Some(id) = str_arg("thread_id").map(ThreadId) else {
+                return Some(text_result("thread_id is required", true));
             };
             match client.request(Request::Interrupt { thread_id: id }).await {
                 Ok(_) => text_result("Stopped.", false),
@@ -1972,6 +1515,20 @@ fn execute_result(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_named_in_a_call_is_refused_not_ignored() {
+        for none in [
+            json!({}),
+            json!({ "project": null }),
+            json!({ "project": " " }),
+        ] {
+            assert!(refuse_project(&none).is_none(), "{none}");
+        }
+        for some in [json!({ "project": "web" }), json!({ "project": 7 })] {
+            assert!(refuse_project(&some).is_some(), "{some}");
+        }
+    }
 
     #[test]
     fn tool_schemas_are_well_formed() {

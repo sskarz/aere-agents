@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // A release build on Windows is a GUI program: no console window behind it.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -95,10 +96,7 @@ fn init_tracing(paths: &Paths) {
     use tracing_subscriber::{EnvFilter, fmt};
     let filter =
         EnvFilter::try_from_env("AGENTLOFT_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(paths.logs_dir().join("agentloft.log"));
+    let file = loft_config::LogFile::open(paths.logs_dir().join("agentloft.log"));
     match file {
         Ok(file) => fmt()
             .with_env_filter(filter)

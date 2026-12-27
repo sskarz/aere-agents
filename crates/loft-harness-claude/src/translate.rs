@@ -4,10 +4,12 @@
 //! No I/O lives here, so recorded CLI transcripts (`fixtures/`) can be replayed
 //! in tests. Unknown message types are ignored (tolerant parsing, PLAN §2.10).
 
+use loft_harness::modes::{Picked, fitting, line, no_more_than, unpicked};
 use loft_harness::{Asked, HarnessEvent, ToolResult, says_nothing};
 use loft_protocol::{
-    ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, NoticeLevel, PermissionMode,
-    Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus, Usage,
+    ContextUse, DecisionKind, DeltaChannel, ItemBody, ItemStatus, ModeInfo, NoticeLevel,
+    PermissionMode, Question, QuestionOption, RequestKind, RequestReply, ToolKind, TurnStatus,
+    Usage,
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -53,10 +55,24 @@ const VIEW_STEP: usize = 240;
 
 #[derive(Debug, Default)]
 pub struct Translator {
-    /// The mode Claude was started in, until it says which one it has.
-    pub started_in: Option<String>,
-    /// The mode that was asked for last, and the request for it.
-    mode_query: Option<(String, String)>,
+    /// The mode that was picked, and what Claude was told for it (`None`:
+    /// nothing, it works as it does by itself).
+    picked: Picked,
+    told: Option<String>,
+    /// The modes this Claude Code is known to have.
+    modes: Vec<ModeInfo>,
+    /// The mode it says it is in.
+    mode_now: Option<String>,
+    /// Our `initialize`, until it is answered: with the mode it started in.
+    init_query: Option<String>,
+    /// Switches to a mode that aren't answered, oldest first.
+    mode_queries: Vec<(String, String)>,
+    /// Why it gets no messages: it isn't in the mode that was picked.
+    mode_blocked: Option<String>,
+    /// Messages that wait until it is known which mode it is in. The first
+    /// begins the turn if `turn_held`.
+    held: Vec<(String, Vec<(String, String)>)>,
+    turn_held: bool,
     /// How full the main conversation's context is, as last reported.
     context: Option<ContextUse>,
     /// (api message id, block index) → (native item id, channel).
@@ -206,8 +222,17 @@ impl Translator {
 
     // -- outgoing -----------------------------------------------------------
 
+    /// The mode of a session that starts, and Claude's name for it to start
+    /// it with.
+    pub fn starts_in(&mut self, picked: Picked, modes: Vec<ModeInfo>) {
+        self.told = start_mode(&picked, &modes);
+        self.picked = picked;
+        self.modes = modes;
+    }
+
     pub fn initialize(&mut self) -> Value {
         let id = self.next_request_id();
+        self.init_query = Some(id.clone());
         json!({"type": "control_request", "request_id": id, "request": {"subtype": "initialize", "hooks": null}})
     }
 
@@ -230,6 +255,19 @@ impl Translator {
 
     /// A prompt with images, given as `(mime, base64)`.
     pub fn start_turn_with(&mut self, text: &str, images: &[(String, String)]) -> Vec<Out> {
+        if self.finding_mode() {
+            self.held.push((text.to_owned(), images.to_vec()));
+            self.turn_active = true;
+            self.turn_held = true;
+            self.interrupt_requested = false;
+            return vec![Out::Event(HarnessEvent::TurnStarted)];
+        }
+        if let Some(why) = self.mode_blocked.clone() {
+            return vec![
+                Out::Event(HarnessEvent::TurnStarted),
+                Out::Event(not_run(why)),
+            ];
+        }
         self.turn_active = true;
         self.interrupt_requested = false;
         self.awaiting_echo = false;
@@ -260,6 +298,13 @@ impl Translator {
     pub fn steer_with(&mut self, text: &str, images: &[(String, String)]) -> Vec<Out> {
         if !self.turn_active {
             return self.start_turn_with(text, images);
+        }
+        if self.finding_mode() {
+            self.held.push((text.to_owned(), images.to_vec()));
+            return vec![];
+        }
+        if self.mode_blocked.is_some() {
+            return vec![not_sent(text)];
         }
         self.unechoed.push_back((true, text.to_owned()));
         let content = if images.is_empty() {
@@ -299,6 +344,16 @@ impl Translator {
     pub fn interrupt(&mut self) -> Vec<Out> {
         if !self.turn_active {
             return vec![];
+        }
+        // Claude has nothing of this turn yet.
+        self.held.clear();
+        if std::mem::take(&mut self.turn_held) {
+            self.turn_active = false;
+            return vec![Out::Event(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                usage: None,
+                error: None,
+            })];
         }
         self.interrupt_requested = true;
         let id = self.next_request_id();
@@ -361,13 +416,119 @@ impl Translator {
     }
 
     pub fn set_mode(&mut self, mode: Option<PermissionMode>, id: Option<String>) -> Vec<Out> {
-        let mode = mode_arg(mode, id.as_deref()).unwrap_or_else(|| "default".into());
+        let picked = Picked {
+            level: mode,
+            id,
+            open: false,
+        };
+        let mode = start_mode(&picked, &self.modes).unwrap_or_else(|| "default".into());
+        self.picked = picked;
+        self.told = Some(mode.clone());
+        self.mode_blocked = None;
         let id = self.next_request_id();
-        self.mode_query = Some((id.clone(), mode.clone()));
+        self.mode_queries.push((id.clone(), mode.clone()));
         vec![Out::Send(json!({
             "type": "control_request", "request_id": id,
             "request": {"subtype": "set_permission_mode", "mode": mode}
         }))]
+    }
+
+    /// Whether an answer is still to come that says which mode it is in.
+    fn finding_mode(&self) -> bool {
+        !self.mode_queries.is_empty()
+            || (self.init_query.is_some() && (self.told.is_some() || self.picked.open))
+    }
+
+    fn mode_named(&self, id: &str) -> ModeInfo {
+        let listed = self.modes.iter().find(|m| {
+            let listed = m.id.as_deref();
+            listed.is_some_and(|m| same_mode(m, id))
+        });
+        listed.cloned().unwrap_or_else(|| ModeInfo {
+            id: Some(id.to_owned()),
+            name: line(&loft_harness::modes::name(id), 80),
+            level: loft_harness::modes::level(id),
+            ..Default::default()
+        })
+    }
+
+    /// Claude said which mode it is in, or `why` it isn't in the one it was
+    /// told to: it goes on only in one that surely allows no more.
+    fn on_mode(&mut self, why: Option<&str>) -> Vec<Out> {
+        if self.finding_mode() {
+            return vec![];
+        }
+        let mut out = Vec::new();
+        let told = self.told.clone();
+        let now = self
+            .mode_now
+            .clone()
+            .or_else(|| told.clone().filter(|_| why.is_none()));
+        let wanted = told.as_deref().map(|id| self.mode_named(id));
+        let is = now.as_deref().map(|id| self.mode_named(id));
+        let same = |a: &ModeInfo, b: &ModeInfo| {
+            a.id.as_deref()
+                .zip(b.id.as_deref())
+                .is_some_and(|(a, b)| same_mode(a, b))
+        };
+        let differs = wanted
+            .as_ref()
+            .filter(|wanted| !is.as_ref().is_some_and(|is| same(is, wanted)));
+        if let Some(wanted) = differs {
+            let why = match why {
+                Some(why) => format!(": {}", line(why, 300)),
+                None => " here.".into(),
+            };
+            let text = format!(
+                "Claude Code works in its mode “{}”, not in “{}”{why}",
+                is.as_ref().map_or("the one it had", |is| &is.name),
+                wanted.name
+            );
+            if is.as_ref().is_some_and(|is| no_more_than(is, wanted)) {
+                if !self.picked.open {
+                    out.push(warning(text));
+                }
+            } else {
+                let text = format!("{text} Pick another mode to go on.");
+                out.push(warning(text.clone()));
+                self.mode_blocked = Some(text);
+            }
+        }
+        if self.mode_blocked.is_none()
+            && (told.is_some() || self.picked.open)
+            && let Some(is) = &is
+        {
+            let picked = self.picked.id.as_deref();
+            let asked = self.picked.clone();
+            let now = if picked.is_some_and(|id| is.id.as_deref().is_some_and(|m| same_mode(m, id)))
+            {
+                asked.clone()
+            } else {
+                asked.stands_for(Some(is))
+            };
+            if now != asked {
+                self.picked = now.clone();
+                out.push(Out::Event(HarnessEvent::InMode { asked, now }));
+            }
+        }
+        let held = std::mem::take(&mut self.held);
+        let starts = std::mem::take(&mut self.turn_held);
+        for (n, (text, images)) in held.into_iter().enumerate() {
+            match &self.mode_blocked {
+                Some(why) if starts && n == 0 => {
+                    self.turn_active = false;
+                    out.push(Out::Event(not_run(why.clone())));
+                }
+                Some(_) => out.push(not_sent(&text)),
+                None if starts && n == 0 => {
+                    let sent = self.start_turn_with(&text, &images);
+                    let begun = |o: &Out| matches!(o, Out::Event(HarnessEvent::TurnStarted));
+                    out.extend(sent.into_iter().filter(|o| !begun(o)));
+                }
+                None => out.extend(self.steer_with(&text, &images)),
+            }
+        }
+        out
     }
 
     /// A turn ends, and its cards with it: whoever still waits (a subagent
@@ -474,7 +635,8 @@ impl Translator {
         match serde_json::from_str::<Value>(line) {
             Ok(v) => self.on_value(&v),
             Err(err) => {
-                tracing::warn!(%err, line = %truncate(line, 200), "unparseable claude stdout line");
+                // Not the line itself: it can hold anything the agent read.
+                tracing::warn!(%err, len = line.len(), "unparseable claude stdout line");
                 vec![]
             }
         }
@@ -1396,46 +1558,31 @@ impl Translator {
                 result,
             }];
         }
-        if let Some((_, mode)) = self
-            .mode_query
-            .take_if(|(ours, _)| Some(ours.as_str()) == id)
+        if let Some(at) = self
+            .mode_queries
+            .iter()
+            .position(|(ours, _)| Some(ours.as_str()) == id)
         {
+            let (_, mode) = self.mode_queries.remove(at);
             let why = v.pointer("/response/error").and_then(Value::as_str);
-            return why
-                .map(|why| {
-                    Out::Event(HarnessEvent::Notice {
-                        level: NoticeLevel::Warning,
-                        text: format!(
-                            "Claude Code didn't switch to {} and stays in the mode it had: {why}",
-                            loft_harness::modes::name(&mode)
-                        ),
-                    })
-                })
-                .into_iter()
-                .collect();
+            if why.is_none() {
+                self.mode_now = Some(mode);
+            }
+            return self.on_mode(why);
+        }
+        let mut out = Vec::new();
+        if id.is_some() && id == self.init_query.as_deref() {
+            self.init_query = None;
+            // One too old to say it took what it was started with.
+            let has = v.pointer("/response/response/current_permission_mode");
+            let has = has.and_then(Value::as_str).filter(|m| m.len() <= 256);
+            self.mode_now = has.map(str::to_owned).or_else(|| self.told.clone());
+            out = self.on_mode(None);
         }
         if v.pointer("/response/response/commands").is_some() {
-            let mut out = Vec::new();
-            let has = v.pointer("/response/response/current_permission_mode");
-            if let (Some(asked), Some(has)) = (self.started_in.take(), has.and_then(Value::as_str))
-                && !same_mode(&asked, has)
-            {
-                // Not for this model or account, or an administrator's no.
-                out.push(Out::Event(HarnessEvent::Notice {
-                    level: NoticeLevel::Warning,
-                    text: format!(
-                        "Claude Code works in its mode “{}”: it doesn't have “{}” here.",
-                        loft_harness::modes::name(has),
-                        loft_harness::modes::name(&asked)
-                    ),
-                }));
-            }
             let commands = commands(v);
             if !commands.is_empty() {
                 out.push(Out::Event(HarnessEvent::CommandsAvailable(commands)));
-            }
-            if !out.is_empty() {
-                return out;
             }
         }
         if v.pointer("/response/subtype").and_then(Value::as_str) == Some("error") {
@@ -1443,12 +1590,9 @@ impl Translator {
                 .pointer("/response/error")
                 .and_then(Value::as_str)
                 .unwrap_or("control request failed");
-            return vec![Out::Event(HarnessEvent::Notice {
-                level: NoticeLevel::Warning,
-                text: format!("Claude: {msg}"),
-            })];
+            out.push(warning(format!("Claude: {msg}")));
         }
-        vec![]
+        out
     }
 
     /// Drops the messages an echo stands for; whether there were any. After
@@ -1696,11 +1840,43 @@ fn add_usage(a: Option<Usage>, b: Option<Usage>) -> Option<Usage> {
     })
 }
 
-/// What Claude Code calls the mode: the picked one's own id, else the one
-/// for the level.
-pub fn mode_arg(mode: Option<PermissionMode>, id: Option<&str>) -> Option<String> {
-    id.or_else(|| mode.map(permission_mode_arg))
-        .map(str::to_owned)
+/// What Claude Code is told for the mode `picked`: that one's own id, else
+/// its name for the level, or for one that allows less if it is known to have
+/// no such mode. `None`: nothing.
+pub fn start_mode(picked: &Picked, modes: &[ModeInfo]) -> Option<String> {
+    if let Some(id) = picked.id.as_ref().filter(|_| !picked.open) {
+        return Some(id.clone());
+    }
+    let level = picked.level.filter(|_| !picked.open);
+    let id = |mode: Option<&ModeInfo>| mode.and_then(|m| m.id.clone());
+    match level {
+        _ if picked.open && !modes.is_empty() => id(unpicked(modes)),
+        _ if picked.open => Some(permission_mode_arg(PermissionMode::Auto).into()),
+        // It says no by itself to one it doesn't have.
+        Some(level) => {
+            id(fitting(modes, level)).or_else(|| Some(permission_mode_arg(level).into()))
+        }
+        None => None,
+    }
+}
+
+fn warning(text: String) -> Out {
+    Out::Event(HarnessEvent::Notice {
+        level: NoticeLevel::Warning,
+        text,
+    })
+}
+
+fn not_sent(text: &str) -> Out {
+    warning(format!("Not sent: {text}"))
+}
+
+fn not_run(why: String) -> HarnessEvent {
+    HarnessEvent::TurnCompleted {
+        status: TurnStatus::Failed,
+        usage: None,
+        error: Some(why),
+    }
 }
 
 /// Claude Code has two names for the mode that asks.
@@ -1943,59 +2119,303 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_mode_claude_does_not_take_is_said() {
-        let notices = |out: Vec<Out>| -> Vec<String> {
-            out.into_iter()
-                .filter_map(|o| match o {
-                    Out::Event(HarnessEvent::Notice { text, .. }) => Some(text),
-                    _ => None,
-                })
-                .collect()
+    fn modes_of(ids: &[&str]) -> Vec<ModeInfo> {
+        let mode = |id: &&str| ModeInfo {
+            id: Some((*id).into()),
+            level: loft_harness::modes::level(id),
+            ..Default::default()
         };
-        // At the start: the answer to `initialize` says which one it is in.
-        let answer = |mode: &str| {
-            json!({"type": "control_response", "response": {"subtype": "success", "request_id": "x",
-                "response": {"commands": [], "current_permission_mode": mode}}})
-        };
-        for (asked, has, said) in [
-            (Some("auto"), "default", true),
-            (Some("auto"), "auto", false),
-            (Some("default"), "manual", false),
-            (Some("manual"), "default", false),
-            (None, "plan", false),
-        ] {
-            let mut t = Translator::new();
-            t.started_in = asked.map(str::to_owned);
-            let texts = notices(t.on_value(&answer(has)));
-            assert_eq!(texts.len(), usize::from(said), "{asked:?} {has}: {texts:?}");
-            assert!(notices(t.on_value(&answer("other"))).is_empty(), "once");
+        loft_harness::modes::tidy(ids.iter().map(mode))
+    }
+
+    fn pick(level: Option<PermissionMode>, id: Option<&str>) -> Picked {
+        Picked {
+            level,
+            id: id.map(str::to_owned),
+            open: false,
         }
-        // Later: Claude's no to the switch, by the mode's own id.
+    }
+
+    fn open() -> Picked {
+        Picked {
+            level: Some(PermissionMode::Auto),
+            id: None,
+            open: true,
+        }
+    }
+
+    /// A Claude that was asked for `picked`, and our question to it.
+    fn started(picked: Picked, modes: &[&str]) -> (Translator, Value) {
         let mut t = Translator::new();
-        let ask = |t: &mut Translator, id: &str| {
-            let out = t.set_mode(Some(PermissionMode::ReadOnly), Some(id.into()));
-            let [Out::Send(v)] = &out[..] else {
-                panic!("{out:?}")
-            };
-            assert_eq!(
-                v["request"],
-                json!({"subtype": "set_permission_mode", "mode": id})
-            );
-            v["request_id"].clone()
-        };
-        let reply = |id: &Value, subtype: &str| {
-            let mut response = json!({"subtype": subtype, "request_id": id});
-            if subtype == "error" {
-                response["error"] = json!("not now");
+        t.starts_in(picked, modes_of(modes));
+        let id = t.initialize()["request_id"].clone();
+        (t, id)
+    }
+
+    fn answered(id: &Value, response: Value) -> Value {
+        json!({"type": "control_response", "response": {"subtype": "success", "request_id": id,
+            "response": response}})
+    }
+
+    fn prompts(out: &[Out]) -> Vec<&str> {
+        out.iter()
+            .filter_map(|o| match o {
+                Out::Send(v) if v["type"] == "user" => v["message"]["content"].as_str(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn failed(out: &[Out]) -> Option<&str> {
+        out.iter().find_map(|o| match o {
+            Out::Event(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Failed,
+                error: Some(why),
+                ..
+            }) => Some(why.as_str()),
+            _ => None,
+        })
+    }
+
+    fn in_mode(out: &[Out]) -> Option<(Option<PermissionMode>, Option<&str>)> {
+        out.iter().find_map(|o| match o {
+            Out::Event(HarnessEvent::InMode { now, .. }) => Some((now.level, now.id.as_deref())),
+            _ => None,
+        })
+    }
+
+    const NEW: &[&str] = &[
+        "acceptEdits",
+        "auto",
+        "bypassPermissions",
+        "manual",
+        "dontAsk",
+        "plan",
+    ];
+    const OLD: &[&str] = &["acceptEdits", "bypassPermissions", "default", "plan"];
+
+    /// The first message waits until Claude says which mode it is in, and
+    /// goes only if that allows no more than the picked one.
+    #[test]
+    fn the_first_message_waits_for_the_mode() {
+        use PermissionMode::*;
+        for (picked, modes, told, has, runs, said) in [
+            (
+                pick(Some(Auto), None),
+                NEW,
+                Some("auto"),
+                "auto",
+                true,
+                None,
+            ),
+            (
+                pick(Some(AskAll), None),
+                NEW,
+                Some("manual"),
+                "default",
+                true,
+                None,
+            ),
+            (
+                pick(Some(AskAll), None),
+                &[],
+                Some("default"),
+                "manual",
+                true,
+                None,
+            ),
+            (
+                pick(Some(Auto), Some("auto")),
+                NEW,
+                Some("auto"),
+                "manual",
+                true,
+                Some((AskAll, "manual")),
+            ),
+            // The one that was picked is the least it may be.
+            (
+                pick(Some(ReadOnly), None),
+                NEW,
+                Some("plan"),
+                "acceptEdits",
+                false,
+                None,
+            ),
+            (
+                pick(Some(ReadOnly), Some("dontAsk")),
+                NEW,
+                Some("dontAsk"),
+                "default",
+                false,
+                None,
+            ),
+            (
+                pick(Some(ReadOnly), Some("dontAsk")),
+                NEW,
+                Some("dontAsk"),
+                "dontAsk",
+                true,
+                None,
+            ),
+            (
+                pick(Some(AskAll), None),
+                NEW,
+                Some("manual"),
+                "new",
+                false,
+                None,
+            ),
+            // One too old for its automatic mode.
+            (
+                pick(Some(Auto), None),
+                OLD,
+                Some("acceptEdits"),
+                "acceptEdits",
+                true,
+                Some((AcceptEdits, "acceptEdits")),
+            ),
+            (
+                open(),
+                OLD,
+                Some("acceptEdits"),
+                "acceptEdits",
+                true,
+                Some((AcceptEdits, "acceptEdits")),
+            ),
+            (
+                open(),
+                NEW,
+                Some("auto"),
+                "default",
+                true,
+                Some((AskAll, "manual")),
+            ),
+            (open(), NEW, Some("auto"), "auto", true, None),
+            (open(), &[], Some("auto"), "auto", true, None),
+            (
+                open(),
+                &["default", "plan"],
+                None,
+                "default",
+                true,
+                Some((AskAll, "default")),
+            ),
+            (Picked::default(), NEW, None, "plan", true, None),
+        ] {
+            let case = format!("{picked:?} {has}");
+            let (mut t, id) = started(picked, modes);
+            assert_eq!(t.told.as_deref(), told, "{case}");
+            let out = t.start_turn("go");
+            let waits = told.is_some() || t.picked.open;
+            assert_eq!(prompts(&out).is_empty(), waits, "{case}");
+            let begun = |o: &Out| matches!(o, Out::Event(HarnessEvent::TurnStarted));
+            assert!(out.iter().any(begun), "{case}");
+            t.steer_with("and", &[]);
+            let commands = json!([{"name": "compact", "description": ""}]);
+            let out = t.on_value(&answered(
+                &id,
+                json!({"commands": commands, "current_permission_mode": has}),
+            ));
+            if waits {
+                assert_eq!(
+                    prompts(&out),
+                    if runs { &["go", "and"][..] } else { &[] },
+                    "{case}"
+                );
+                assert!(!out.iter().any(begun), "{case}: once");
             }
-            json!({"type": "control_response", "response": response})
-        };
-        let id = ask(&mut t, "dontAsk");
-        assert!(notices(t.on_value(&reply(&id, "success"))).is_empty());
-        let id = ask(&mut t, "dontAsk");
-        let texts = notices(t.on_value(&reply(&id, "error")));
-        assert!(matches!(&texts[..], [t] if t.contains("Dont ask") && t.contains("not now")));
+            assert_eq!(failed(&out).is_none(), runs, "{case}");
+            assert_eq!(
+                in_mode(&out),
+                said.map(|(l, id)| (Some(l), Some(id))),
+                "{case}"
+            );
+            let listed = |o: &Out| matches!(o, Out::Event(HarnessEvent::CommandsAvailable(_)));
+            assert!(out.iter().any(listed), "{case}");
+            // The same with the next one.
+            if !runs {
+                let out = t.start_turn("go on");
+                assert!(prompts(&out).is_empty() && failed(&out).is_some(), "{case}");
+                t.set_mode(None, None);
+                assert!(t.mode_blocked.is_none());
+            }
+        }
+        // One that doesn't say, or says no to the question.
+        for answer in [
+            answered(&json!("loft_1"), json!({"commands": []})),
+            json!({"type": "control_response",
+                "response": {"subtype": "error", "request_id": "loft_1", "error": "what?"}}),
+        ] {
+            let (mut t, _) = started(pick(Some(ReadOnly), None), NEW);
+            t.start_turn("go");
+            assert_eq!(prompts(&t.on_value(&answer)), ["go"]);
+        }
+        // Stopped while it waits: nothing goes, then or later.
+        let (mut t, id) = started(pick(Some(ReadOnly), None), NEW);
+        t.start_turn("go");
+        let out = t.interrupt();
+        assert!(matches!(
+            &out[..],
+            [Out::Event(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                ..
+            })]
+        ));
+        let out = t.on_value(&answered(&id, json!({"current_permission_mode": "plan"})));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// However many picks are under way, and whatever becomes of each, no
+    /// message goes while Claude may do more than the last one allows.
+    #[test]
+    fn picks_in_a_row_end_in_the_last_one() {
+        let level = |id: &str| loft_harness::modes::level(id).unwrap();
+        let ids = ["plan", "manual", "bypassPermissions"];
+        for case in 0..3 * 3 * 8 {
+            let picks = [case % 3, case / 3 % 3].map(|i| ids[i]);
+            let yes = [0, 1].map(|n| case / 9 >> n & 1 == 1);
+            let turn = case / 36 == 1;
+            let (mut t, id) = started(pick(Some(PermissionMode::FullAccess), None), NEW);
+            t.on_value(&answered(
+                &id,
+                json!({"current_permission_mode": "bypassPermissions"}),
+            ));
+            if turn {
+                assert_eq!(prompts(&t.start_turn("first")), ["first"]);
+            }
+            let asked = picks.map(|p| {
+                let out = t.set_mode(Some(level(p)), None);
+                let [Out::Send(v)] = &out[..] else { panic!() };
+                assert_eq!(
+                    v["request"],
+                    json!({"subtype": "set_permission_mode", "mode": p})
+                );
+                v["request_id"].clone()
+            });
+            let mut out = t.steer_with("go", &[]);
+            assert!(prompts(&out).is_empty());
+            let mut is_in = "bypassPermissions";
+            for n in 0..2 {
+                let answer = if yes[n] {
+                    is_in = picks[n];
+                    answered(&asked[n], json!({}))
+                } else {
+                    json!({"type": "control_response", "response":
+                        {"subtype": "error", "request_id": asked[n], "error": "not now"}})
+                };
+                assert!(prompts(&out).is_empty(), "{case}: before the last answer");
+                out.extend(t.on_value(&answer));
+            }
+            let runs = level(is_in) <= level(picks[1]);
+            assert_eq!(
+                prompts(&out).len(),
+                usize::from(runs),
+                "{case}: {is_in} for {picks:?}"
+            );
+            let not = |o: &Out| matches!(o, Out::Event(HarnessEvent::Notice { text, .. }) if text == "Not sent: go");
+            assert_eq!(out.iter().any(not), !runs && turn, "{case}");
+            assert_eq!(failed(&out).is_some(), !runs && !turn, "{case}");
+        }
     }
 
     #[test]
@@ -2016,6 +2436,36 @@ mod tests {
         assert!(!models[1].is_default);
         assert_eq!(models[1].resolved_id, None, "same as the id");
         assert!(models[1].efforts.is_empty());
+    }
+
+    /// A line can hold anything the agent read, a key too.
+    #[test]
+    fn a_line_that_is_not_json_stays_out_of_the_log() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            for line in ["hunter2", "{\"key\": \"hunter2\"", "{\"key\": hunter2}"] {
+                assert!(Translator::new().on_line(line).is_empty());
+            }
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("unparseable").count(), 3, "{log}");
+        assert!(!log.contains("hunter2"), "{log}");
     }
 
     fn replay(fixture: &str) -> (Translator, Vec<Out>) {

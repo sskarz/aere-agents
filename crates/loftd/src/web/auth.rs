@@ -1,9 +1,10 @@
+// Changed for Aere Agents.
 //! Who may use web access (ADR-0016): the pairing token, the sessions it
 //! was exchanged for, and a brake on wrong guesses.
 //!
-//! - The **pairing token** is 256 random bits, kept in `<home>/web/token`
-//!   (mode 0600). The desktop app shows it inside a link; a browser trades
-//!   it once for a session.
+//! - The **pairing token** is 256 random bits, new each time the daemon
+//!   starts and kept in no file. The desktop app shows it inside a link; a
+//!   browser trades it once for a session, which outlives the token.
 //! - A **session** is another 256 random bits, handed to the browser as an
 //!   HttpOnly cookie. Only its SHA-256 is kept (in memory and in
 //!   `<home>/web/sessions.json`), so reading that file signs nobody in.
@@ -61,7 +62,7 @@ fn unhex(s: &str) -> Option<Hash> {
 }
 
 /// A fresh secret: 256 bits from the OS, as 43 URL-safe characters.
-fn new_secret() -> std::io::Result<String> {
+pub(crate) fn new_secret() -> std::io::Result<String> {
     let mut bytes = [0u8; SECRET_BYTES];
     getrandom::fill(&mut bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
@@ -90,9 +91,6 @@ struct StoredSession {
     created_ms: i64,
     last_seen_ms: i64,
     expires_ms: i64,
-    /// Made from a ticket from the website (Google sign-in), not pairing.
-    #[serde(default)]
-    ticket: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -106,7 +104,6 @@ struct Session {
     created_ms: i64,
     last_seen_ms: i64,
     expires_ms: i64,
-    ticket: bool,
 }
 
 /// A session a request proved it holds.
@@ -114,9 +111,6 @@ struct Session {
 pub(crate) struct Authed {
     pub id: String,
     pub expires_ms: i64,
-    /// Made from a ticket from the website: the only kind the public
-    /// address takes.
-    pub ticket: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -261,6 +255,8 @@ impl Auth {
     /// until web access is first used.
     pub(crate) fn new(dir: PathBuf) -> Arc<Self> {
         let mut state = State::default();
+        // Where the token was kept before; it is good for nothing now.
+        let _ = std::fs::remove_file(dir.join("token"));
         let now = now_ms();
         if let Ok(text) = std::fs::read_to_string(dir.join("sessions.json"))
             && let Ok(mut stored) = serde_json::from_str::<Vec<StoredSession>>(&text)
@@ -282,7 +278,6 @@ impl Auth {
                             created_ms: s.created_ms,
                             last_seen_ms: s.last_seen_ms,
                             expires_ms: s.expires_ms,
-                            ticket: s.ticket,
                         },
                     );
                 }
@@ -299,29 +294,13 @@ impl Auth {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn token_file(&self) -> PathBuf {
-        self.dir.join("token")
-    }
-
     /// The pairing token, created on first use.
     pub(crate) fn token(&self) -> std::io::Result<String> {
         let mut state = self.lock();
         if let Some(token) = &state.token {
             return Ok(token.clone());
         }
-        let file = self.token_file();
-        let token = match std::fs::read_to_string(&file) {
-            Ok(text) if text.trim().len() >= 43 => {
-                // Tighten a file someone loosened.
-                private_mode(&file, 0o600)?;
-                text.trim().to_owned()
-            }
-            _ => {
-                let token = new_secret()?;
-                write_private(&self.dir, &file, token.as_bytes())?;
-                token
-            }
-        };
+        let token = new_secret()?;
         state.token = Some(token.clone());
         Ok(token)
     }
@@ -329,7 +308,6 @@ impl Auth {
     /// Replace the pairing token and sign every browser out.
     pub(crate) fn rotate_token(&self) -> std::io::Result<()> {
         let token = new_secret()?;
-        write_private(&self.dir, &self.token_file(), token.as_bytes())?;
         self.lock().token = Some(token);
         self.revoke_all();
         Ok(())
@@ -367,29 +345,16 @@ impl Auth {
             tracing::warn!(%addr, "web access: wrong pairing token");
             return Err(PairError::Invalid);
         }
-        self.open_session(addr, device_label(user_agent), ttl, false)
+        self.open_session(addr, device_label(user_agent), ttl)
     }
 
-    /// How long `addr` must wait before its next try, if it must (too many
-    /// wrong tokens or tickets).
-    pub(crate) fn locked_out(&self, addr: IpAddr) -> Option<Duration> {
-        self.lock().limiter.wait(addr, Instant::now())
-    }
-
-    /// Count a wrong ticket (or token) from `addr` against it.
-    pub(crate) fn failed(&self, addr: IpAddr) {
-        self.lock().limiter.fail(addr, Instant::now());
-    }
-
-    /// Sign a browser in, its right to proven elsewhere (the pairing token,
-    /// or a ticket from the website: `ticket`). Returns the session secret
-    /// (shown to the browser once) and when it expires.
-    pub(crate) fn open_session(
+    /// Sign a browser in, its right to proven by the pairing token. Returns
+    /// the session secret (shown to the browser once) and when it expires.
+    fn open_session(
         &self,
         addr: IpAddr,
         label: String,
         ttl: Duration,
-        ticket: bool,
     ) -> Result<(String, Authed), PairError> {
         let secret = new_secret().map_err(|e| PairError::Internal(e.to_string()))?;
         let hash = sha256(secret.as_bytes());
@@ -405,12 +370,10 @@ impl Auth {
             last_seen_ms: created_ms,
             expires_ms: created_ms
                 .saturating_add(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX)),
-            ticket,
         };
         let authed = Authed {
             id: session.id.clone(),
             expires_ms: session.expires_ms,
-            ticket,
         };
         tracing::info!(%addr, session = %session.id, label = %session.label, "web access: browser paired");
         {
@@ -459,7 +422,6 @@ impl Auth {
         Some(Authed {
             id: session.id.clone(),
             expires_ms: session.expires_ms,
-            ticket: session.ticket,
         })
     }
 
@@ -545,7 +507,6 @@ impl Auth {
                 created_ms: s.created_ms,
                 last_seen_ms: s.last_seen_ms,
                 expires_ms: s.expires_ms,
-                ticket: s.ticket,
             })
             .collect();
         let result = serde_json::to_vec_pretty(&stored)
@@ -570,7 +531,7 @@ fn private_mode(_: &Path, _: u32) -> std::io::Result<()> {
 
 /// Write `bytes` to `file` in the private directory `dir`: created 0600
 /// under a temporary name, then renamed into place.
-pub(crate) fn write_private(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_private(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     std::fs::create_dir_all(dir)?;
     private_mode(dir, 0o700)?;
@@ -648,9 +609,16 @@ mod tests {
     }
 
     #[test]
-    fn token_is_long_random_and_private() {
-        let (dir, auth) = auth();
+    fn token_is_long_random_and_in_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let web = dir.path().join("web");
+        // As an older daemon left it.
+        std::fs::create_dir(&web).unwrap();
+        let old = "o".repeat(43);
+        std::fs::write(web.join("token"), &old).unwrap();
+        let auth = Auth::new(web.clone());
         let token = auth.token().unwrap();
+        assert_ne!(token, old);
         // 32 bytes → 43 base64url characters.
         assert_eq!(token.len(), 43);
         assert!(
@@ -659,32 +627,13 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         );
         assert_eq!(auth.token().unwrap(), token, "stable until rotated");
-        // A second daemon on the same home reads the same token.
-        assert_eq!(Auth::new(dir.path().join("web")).token().unwrap(), token);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&dir.path().join("web/token")), 0o600);
-            assert_eq!(mode(&dir.path().join("web")), 0o700);
+        // Each start of the daemon has its own.
+        assert_ne!(Auth::new(web.clone()).token().unwrap(), token);
+        auth.pair(&token, addr(1), "", TTL).unwrap();
+        for entry in std::fs::read_dir(&web).unwrap() {
+            let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            assert!(!text.contains(&token) && !text.contains(&old));
         }
-        let (_d2, other) = self::auth();
-        assert_ne!(other.token().unwrap(), token);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_loosened_token_file_is_tightened() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, auth) = auth();
-        auth.token().unwrap();
-        let file = dir.path().join("web/token");
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        Auth::new(dir.path().join("web")).token().unwrap();
-        assert_eq!(
-            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
     }
 
     #[test]
@@ -854,11 +803,12 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join("web/sessions.json"))
-                .unwrap()
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
+            let mode = |file: &str| {
+                let file = std::fs::metadata(dir.path().join(file)).unwrap();
+                file.permissions().mode() & 0o777
+            };
+            assert_eq!(mode("web/sessions.json"), 0o600);
+            assert_eq!(mode("web"), 0o700);
         }
 
         let reopened = Auth::new(dir.path().join("web"));

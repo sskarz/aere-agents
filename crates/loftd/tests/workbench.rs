@@ -1,11 +1,14 @@
+// Changed for Aere Agents.
 //! Workbench features end to end over the real socket: scoped files,
 //! checkpoints + diffs, daemon-owned terminals, and the agent → MCP bridge →
 //! daemon → browser path (ADR-0017).
 
+mod agents;
+
+use agents::Agents;
 use loft_client::model::ThreadModel;
 use loft_client::{Client, ClientEvent};
 use loft_config::Paths;
-use loft_harness::Harness;
 use loft_protocol::*;
 use loftd::{Daemon, DaemonOptions};
 use std::path::Path;
@@ -23,6 +26,7 @@ struct Env {
     client: Client,
     rx: UnboundedReceiver<ClientEvent>,
     project: Project,
+    agents: Agents,
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -55,19 +59,19 @@ async fn setup_with(devices: Vec<Arc<dyn loft_core::devices::Backend>>) -> Env {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-qm", "init"]);
 
-    let harnesses: Vec<Arc<dyn Harness>> = vec![Arc::new(loft_harness::fake::FakeHarness)];
+    let agents = Agents::default();
     let daemon = Daemon::start(DaemonOptions {
         paths: paths.clone(),
-        harnesses,
+        harnesses: vec![Arc::new(agents.clone())],
         capture_login_env: false,
         check_agent_updates: false,
-        mcp_bridge: None,
+        mcp_bridge: Agents::bridge(&paths),
         web_bundle: None,
         device_backends: Some(devices),
     })
     .await
     .unwrap();
-    let (client, rx) = Client::connect(&paths.socket_file(), ClientKind::Test, "t")
+    let (client, rx) = Client::connect(&paths, ClientKind::Test, "t")
         .await
         .unwrap();
     let Response::Project { project } = client
@@ -88,6 +92,7 @@ async fn setup_with(devices: Vec<Arc<dyn loft_core::devices::Backend>>) -> Env {
         client,
         rx,
         project,
+        agents,
     }
 }
 
@@ -340,7 +345,7 @@ async fn terminals_stream_output_and_accept_input() {
         .unwrap();
 
     // A late subscriber gets the scrollback replayed.
-    let (late, mut late_rx) = Client::connect(&env.paths.socket_file(), ClientKind::Test, "t")
+    let (late, mut late_rx) = Client::connect(&env.paths, ClientKind::Test, "t")
         .await
         .unwrap();
     late.subscribe(Topic::Terminal(terminal.id.clone()));
@@ -558,10 +563,12 @@ struct Bridge {
 }
 
 impl Bridge {
-    async fn start(paths: &Paths, thread: &ThreadId) -> Self {
+    async fn start(env: &Env, thread: &ThreadId) -> Self {
+        let key = env.agents.key(&env.paths, thread).await;
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentloftd"))
             .args(["mcp", "--thread", thread.as_str(), "--home"])
-            .arg(&paths.home)
+            .arg(&env.paths.home)
+            .env(loft_core::SESSION_PASS_ENV, key.expose())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -655,7 +662,7 @@ async fn agents_drive_the_browser_through_the_mcp_bridge() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
 
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
     let list = bridge
         .rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
         .await;
@@ -700,7 +707,7 @@ async fn agents_use_devices_through_the_mcp_bridge() {
     let mut env = setup_with(vec![ios.clone(), android.clone()]).await;
     let thread = fake_thread(&env).await;
     env.client.subscribe(Topic::Thread(thread.id.clone()));
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
     let text = |v: &serde_json::Value| -> String {
         v["content"]
             .as_array()
@@ -942,7 +949,7 @@ async fn agents_pinch_fold_and_change_settings_through_the_mcp_bridge() {
     let fold = Arc::new(FakeBackend::foldable(Duration::from_millis(50)));
     let env = setup_with(vec![phone.clone(), fold.clone()]).await;
     let thread = fake_thread(&env).await;
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
     let text = |v: &serde_json::Value| -> String {
         v["content"]
             .as_array()
@@ -1196,8 +1203,9 @@ async fn agent_device_runs_the_device_tools_from_a_shell() {
     let thread = fake_thread(&env).await;
     let home = env.paths.home.clone();
     let thread_id = thread.id.clone();
+    let key = env.agents.key(&env.paths, &thread.id).await;
     let cli = move |args: &[&str]| {
-        let (home, thread_id) = (home.clone(), thread_id.clone());
+        let (home, thread_id, key) = (home.clone(), thread_id.clone(), key.clone());
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         async move {
             let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_agentloftd"))
@@ -1206,6 +1214,7 @@ async fn agent_device_runs_the_device_tools_from_a_shell() {
                 .arg("device")
                 .args(&args)
                 .env(loft_core::THREAD_ENV, thread_id.as_str())
+                .env(loft_core::SESSION_PASS_ENV, key.expose())
                 .output()
                 .await
                 .unwrap();
@@ -1370,7 +1379,7 @@ async fn agent_device_runs_the_device_tools_from_a_shell() {
     );
 
     // The thread's MCP tools take points in the CLI's screenshot's pixels.
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
     let tapped = bridge
         .tool(
             "device_tap",
@@ -1414,7 +1423,7 @@ async fn live_agents_drive_the_daemons_browser() {
     )
     .unwrap();
 
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
     // An agent opens a page it built: a local file.
     let nav = bridge
         .tool(
@@ -1658,7 +1667,7 @@ async fn scripts_reach_the_daemon_through_the_mcp_bridge() {
     .unwrap();
     env.client.request(Request::ReloadConfig).await.unwrap();
     let thread = fake_thread(&env).await;
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
     let empty = bridge
         .tool("browser_execute", serde_json::json!({ "script": " " }))
         .await;
@@ -1734,7 +1743,7 @@ async fn live_a_script_drives_the_daemons_browser() {
     });
     let env = setup().await;
     let thread = fake_thread(&env).await;
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
 
     let script = format!(
         r#"
@@ -1855,7 +1864,7 @@ async fn live_a_script_types_and_pastes_into_an_editor() {
     });
     let env = setup().await;
     let thread = fake_thread(&env).await;
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
 
     let script = format!(
         r#"
@@ -1946,7 +1955,7 @@ async fn live_agents_name_their_tabs_and_hand_them_over() {
     env.client.subscribe(Topic::Workspace);
     let page = env.repo.join("docs.html");
     std::fs::write(&page, "<!doctype html><title>Docs</title><h1>Docs</h1>").unwrap();
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
 
     let opened = bridge
         .tool(
@@ -2112,10 +2121,10 @@ async fn answer_agent_ask(
     }
 }
 
-/// Below full access an agent's Agentloft tools read only its own project
-/// (plus threads it started or the person named), and whatever deletes or
-/// lasts is asked about in its thread first; a full-access agent is neither
-/// limited nor asked.
+/// An agent's Agentloft tools read only its own project (plus threads it
+/// started or the person named), and whatever deletes or lasts is asked
+/// about in its thread first. A full-access agent isn't asked, and reads no
+/// more.
 #[tokio::test]
 async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
     use serde_json::json;
@@ -2160,7 +2169,7 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
         panic!()
     };
 
-    let mut bridge = Bridge::start(&env.paths, &thread.id).await;
+    let mut bridge = Bridge::start(&env, &thread.id).await;
     let text = |r: &serde_json::Value| r["content"][0]["text"].as_str().unwrap_or("").to_owned();
 
     // Reads stay in the project.
@@ -2177,20 +2186,22 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
         assert_eq!(r["isError"], true, "{tool}: {r}");
     }
 
-    // Removing a project is asked about; declined, nothing happens.
-    let (removed, asked) = tokio::join!(
-        bridge.tool("remove_project", json!({ "project": "Elsewhere" })),
-        answer_agent_ask(&env.client, &mut env.rx, DecisionKind::Deny),
-    );
-    assert!(asked.title.contains("Elsewhere"), "{asked:?}");
-    assert_eq!(removed["isError"], true, "{removed}");
-    assert!(text(&removed).contains("declined"), "{removed}");
-    let Response::Json { value: projects } =
-        env.client.request(Request::ListProjects).await.unwrap()
-    else {
-        panic!()
-    };
-    assert!(projects.to_string().contains("Elsewhere"));
+    // It is told that there is no starting anything elsewhere, rather than
+    // finding it here.
+    for (tool, args) in [
+        (
+            "spawn_thread",
+            json!({ "prompt": "look", "project": "Elsewhere" }),
+        ),
+        (
+            "create_automation",
+            json!({ "name": "x", "prompt": "x", "every_minutes": 60, "project": "Elsewhere" }),
+        ),
+    ] {
+        let r = bridge.tool(tool, args).await;
+        assert_eq!(r["isError"], true, "{tool}: {r}");
+        assert!(text(&r).contains("project"), "{tool}: {r}");
+    }
 
     // An automation it can't raise above its own mode, created or changed;
     // within it, it is asked about.
@@ -2209,17 +2220,26 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
         )
         .await;
     assert_eq!(raised["isError"], true, "{raised}");
+    // Declined, it isn't deleted.
+    let nightly = json!({ "automation": "Nightly" });
+    let (deleted, asked) = tokio::join!(
+        bridge.tool("delete_automation", nightly.clone()),
+        answer_agent_ask(&env.client, &mut env.rx, DecisionKind::Deny),
+    );
+    assert!(asked.title.contains("Nightly"), "{asked:?}");
+    assert_eq!(deleted["isError"], true, "{deleted}");
+    assert!(text(&deleted).contains("declined"), "{deleted}");
+    let listed = bridge.tool("list_automations", json!({})).await;
+    assert!(text(&listed).contains("Nightly"), "{listed}");
 
-    // Full access: no limits, nothing asked.
+    // Full access: nothing asked. Another project is still another project.
     set_mode(PermissionMode::FullAccess).await.unwrap();
     let r = bridge
         .tool("read_thread", json!({ "thread_id": hidden.id }))
         .await;
-    assert_eq!(r["isError"], false, "{r}");
-    let removed = bridge
-        .tool("remove_project", json!({ "project": "Elsewhere" }))
-        .await;
-    assert_eq!(removed["isError"], false, "{removed}");
+    assert_eq!(r["isError"], true, "{r}");
+    let deleted = bridge.tool("delete_automation", nightly).await;
+    assert_eq!(deleted["isError"], false, "{deleted}");
 
     bridge.stop().await;
     env.daemon.shutdown().await;

@@ -10,7 +10,7 @@ use loft_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::mcp::{find_project, json_result, outcome, text_result, tool};
+use crate::mcp::{json_result, outcome, refuse_project, text_result, tool};
 
 /// How a schedule is given to the tools (any one of these).
 fn schedule_properties() -> Value {
@@ -31,7 +31,6 @@ fn spec_properties(create: bool) -> Value {
     let mut p = json!({
         "name": { "type": "string", "description": "Short name; it is also each run's thread title" },
         "prompt": { "type": "string", "description": "What the agent is asked on each run. Each run is a fresh thread that sees nothing else, so it must stand alone" },
-        "project": { "type": "string", "description": "Project to run in (name, path or id). Default: this thread's project" },
         "agent": { "type": "string", "description": "claude | codex | opencode | antigravity | kiro | copilot (default: this thread's)" },
         "model": { "type": "string", "description": "Model id from list_agents (default: this thread's)" },
         "effort": { "type": "string", "description": "Reasoning effort (default: this thread's)" },
@@ -58,7 +57,7 @@ pub(crate) fn tools() -> Vec<Value> {
     vec![
         tool(
             "list_automations",
-            "List the user's automations (prompts Agentloft runs on a schedule, each run in a new thread): id, name, prompt, project, schedule (in words too), agent settings, whether it's on, its next and last run, and the thread its last run started.",
+            "List this project's automations (prompts Agentloft runs on a schedule, each run in a new thread): id, name, prompt, project, schedule (in words too), agent settings, whether it's on, its next and last run, and the thread its last run started.",
             json!({}),
             &[],
         ),
@@ -243,6 +242,9 @@ pub(crate) async fn call(
             Err(e) => text_result(e.message, true),
         },
         "create_automation" | "update_automation" => {
+            if let Some(no) = refuse_project(args) {
+                return Some(no);
+            }
             let create = name == "create_automation";
             let schedule = match schedule(args) {
                 Ok(s) => s,
@@ -254,13 +256,6 @@ pub(crate) async fn call(
                     Ok(m) => Some(m),
                     Err(_) => return err(format!("unknown permission_mode `{m}`")),
                 },
-            };
-            let project = match str_arg("project") {
-                Some(want) => match find_project(client, &want).await {
-                    Ok(p) => p["id"].as_str().map(|id| ProjectId(id.to_owned())),
-                    Err(e) => return err(e),
-                },
-                None => None,
             };
             let (id, mut spec) = if create {
                 let Some(schedule) = schedule.clone() else {
@@ -275,9 +270,8 @@ pub(crate) async fn call(
                     Err(e) => return err(e),
                 };
                 let s = |k: &str| here[k].as_str().map(str::to_owned);
-                let Some(project_id) = project.clone().or_else(|| s("project_id").map(ProjectId))
-                else {
-                    return err("which project? pass `project`".into());
+                let Some(project_id) = s("project_id").map(ProjectId) else {
+                    return err("this thread has no project".into());
                 };
                 let spec = AutomationSpec {
                     name: String::new(),
@@ -310,10 +304,6 @@ pub(crate) async fn call(
             }
             if let Some(v) = str_arg("prompt") {
                 spec.prompt = v;
-                set(true);
-            }
-            if let Some(p) = project {
-                spec.project_id = p;
                 set(true);
             }
             if let Some(s) = schedule {
@@ -382,24 +372,7 @@ pub(crate) async fn call(
                 Err(e) => return err(e),
             };
             let id: AutomationId = a.id.clone();
-            let what = if name == "delete_automation" {
-                "delete"
-            } else {
-                "run now"
-            };
-            if let Err(declined) = crate::mcp::confirm(
-                client,
-                me,
-                format!("{what} the automation “{}”", a.spec.name),
-                format!(
-                    "Its prompt: {}",
-                    a.spec.prompt.chars().take(400).collect::<String>()
-                ),
-            )
-            .await
-            {
-                return Some(declined);
-            }
+            // The daemon asks the person first.
             if name == "delete_automation" {
                 match client.request(Request::DeleteAutomation { id }).await {
                     Ok(_) => text_result(

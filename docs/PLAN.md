@@ -1,3 +1,4 @@
+<!-- Changed for Aere Agents. -->
 # Agentloft — Architecture & Delivery Plan
 
 | | |
@@ -31,7 +32,7 @@ Agentloft is a native desktop app, written in Rust with GPUI, that runs several 
 | 11 | A thread is **pinned to one provider**. **Forks can target any provider**: a native fork for the same provider, a context handoff otherwise. | Decided | [0011](adr/0011-threads-forks-provider-pinning.md) |
 | 12 | **Multiple windows. Window groups are user-defined and not tied to a project**, so one tabbed group can hold agents from different projects. | Decided | [0012](adr/0012-multi-window-and-window-groups.md) |
 | 13 | **Agents can read other threads** through a built-in, read-only **Agentloft MCP server** attached to every harness. | Decided | [0013](adr/0013-agentloft-mcp-cross-thread-context.md) |
-| 14 | **Remote access** over the user's own **Tailscale** tailnet, or an SSH tunnel. Devices must be paired; nothing is exposed publicly. | SSH built; Tailscale dropped for Cloudflare Tunnel + Google sign-in ([0019](adr/0019-website-and-cloudflare-tunnel.md)) | [0014](adr/0014-remote-access-tailscale.md) |
+| 14 | **Remote access** over the user's own **Tailscale** tailnet, or an SSH tunnel. Devices must be paired; nothing is exposed publicly. | SSH built; Tailscale dropped for Cloudflare Tunnel + Google sign-in ([0019](adr/0019-website-and-cloudflare-tunnel.md)), which Aere Agents took out ([network.md](network.md)) | [0014](adr/0014-remote-access-tailscale.md) |
 | — | Worktree default **`ask`**; branches named **`agentloft/<thread-slug>`**; cross-provider handoff uses a **deterministic digest**; merge-back offers **both local squash-merge and a `gh` PR**. | Decided | §2.8, §5.2 |
 | — | Permission mode (changed for Aere Agents, see `docs/agents.md`): **the harness's own Auto**, or its own default if it has none, unless the user sets a per-harness default in settings, or a per-thread override. | Decided | §2.7 |
 | — | Telemetry: **none**. A `loft-telemetry` no-op trait is the seam for opt-in telemetry later. | Decided | §8 |

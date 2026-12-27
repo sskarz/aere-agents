@@ -47,11 +47,40 @@ pub(crate) struct SpawnSpec {
     pub permission_mode: Option<loft_protocol::PermissionMode>,
     pub worktree: bool,
     pub top_level: bool,
-    pub project: Option<String>,
     pub chat: bool,
 }
 
+/// Whether a turn runs in it, or waits for the person.
+pub(crate) fn is_busy(thread: &Thread) -> bool {
+    matches!(
+        thread.status,
+        ThreadStatus::Running | ThreadStatus::WaitingApproval
+    )
+}
+
 impl Core {
+    /// Refuse one more running thread to `parent`'s agent if so many of
+    /// those it started run already.
+    pub(crate) fn check_running_children(&self, parent: &ThreadId) -> CoreResult<()> {
+        let running = self
+            .with_store(|s| s.threads())?
+            .iter()
+            .filter(|t| {
+                t.parent
+                    .as_ref()
+                    .is_some_and(|p| &p.thread_id == parent && p.kind == ForkKind::Spawned)
+                    && is_busy(t)
+            })
+            .count();
+        if running >= MAX_RUNNING_CHILDREN {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                format!("{running} spawned threads are still running; wait for some first"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Orchestration: `spec.from`'s agent starts another thread. Unless
     /// asked otherwise it gets the same agent, model, effort and
     /// permissions, and works in the same checkout.
@@ -79,37 +108,24 @@ impl Core {
                 "spawned threads may not nest deeper than {MAX_SPAWN_DEPTH}"
             )));
         }
-        let running = threads
-            .iter()
-            .filter(|t| {
-                t.parent
-                    .as_ref()
-                    .is_some_and(|p| p.thread_id == parent.id && p.kind == ForkKind::Spawned)
-                    && matches!(
-                        t.status,
-                        ThreadStatus::Running | ThreadStatus::WaitingApproval
-                    )
-            })
-            .count();
-        if running >= MAX_RUNNING_CHILDREN {
-            return Err(bad(format!(
-                "{running} spawned threads are still running; wait for some first"
-            )));
-        }
+        self.check_running_children(&parent.id)?;
         let harness = spec.harness.unwrap_or_else(|| parent.harness.clone());
         if self.harness(&harness).is_none() {
             return Err(bad(format!("unknown agent `{harness}`")));
         }
         // Never more than the spawning thread's own mode: its agent's tools
         // here are allowed without asking (`agent_limits`).
+        let same = harness == parent.harness;
         let permission_mode = match spec.permission_mode {
             Some(wanted) => {
                 self.check_agent_grants(&parent.id, wanted, "the new thread")?;
                 Some(wanted)
             }
-            None => parent.permission_mode,
+            None if same => parent.permission_mode,
+            // Left unset, another agent would go by its own habits.
+            None => Some(crate::agent_limits::thread_level(parent.permission_mode)),
         };
-        let same = harness == parent.harness;
+        let mode_open = same && spec.permission_mode.is_none() && parent.mode_open;
         // The parent's own mode by the agent's name for it, for the same agent.
         let mode_id = (same && spec.permission_mode.is_none())
             .then(|| parent.mode_id.clone())
@@ -130,8 +146,7 @@ impl Core {
             }
         });
         let id = ThreadId::new();
-        // Another project (or a chat): that project's folder, or a fresh
-        // worktree there, and a thread of its own in its section.
+        // A chat: a folder and a thread of its own.
         let elsewhere = if spec.chat {
             let chats = self.chats_project()?;
             let own = Path::new(&chats.root_path).join(id.as_str());
@@ -141,39 +156,6 @@ impl Core {
                 own.to_string_lossy().into_owned(),
                 ThreadWorkspace::Local,
             ))
-        } else if let Some(want) = spec
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|w| !w.is_empty())
-        {
-            let projects = self.with_store(|s| s.projects())?;
-            let wanted = crate::expand_tilde(want);
-            let found = projects.iter().find(|p| {
-                p.id.as_str() == want
-                    || p.name.eq_ignore_ascii_case(want)
-                    || Path::new(&p.root_path) == wanted
-                    || loft_config::canonicalize(&wanted)
-                        .is_ok_and(|c| Path::new(&p.root_path) == c)
-            });
-            let Some(found) = found.cloned() else {
-                let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
-                return Err(bad(format!(
-                    "no project `{want}`; projects: {}",
-                    names.join(", ")
-                )));
-            };
-            (found.id != parent.project_id).then(|| {
-                let workspace = if spec.worktree
-                    && loft_git::repo_root(Path::new(&found.root_path)).is_some()
-                {
-                    ThreadWorkspace::NewWorktree { base: None }
-                } else {
-                    self.default_workspace(&found.root_path)
-                };
-                let root = found.root_path.clone();
-                (found, root, workspace)
-            })
         } else {
             None
         };
@@ -192,7 +174,7 @@ impl Core {
         };
         let title = spec
             .title
-            .map(|t| t.trim().to_owned())
+            .map(|t| crate::agent_limits::one_line(&t, 200))
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| {
                 let line = prompt.lines().next().unwrap_or(&prompt).trim();
@@ -212,6 +194,7 @@ impl Core {
             model,
             permission_mode,
             mode_id,
+            mode_open,
             effort,
             native_session_id: None,
             status: ThreadStatus::Idle,
@@ -365,6 +348,14 @@ impl Core {
             self.fork_workspace(&parent, &id, start).await?
         };
         let now = now_ms();
+        // Another agent goes on in its own mode for the same level, or in its
+        // automatic one if nobody picked any.
+        let (permission_mode, mode_open) = if same || !parent.mode_open {
+            (parent.permission_mode, parent.mode_open)
+        } else {
+            let default = crate::thread_defaults(&self.config(), &harness).1;
+            (default, crate::mode_open(default))
+        };
         let thread = Thread {
             id,
             project_id: parent.project_id.clone(),
@@ -372,9 +363,9 @@ impl Core {
             harness,
             cwd,
             model: same.then(|| parent.model.clone()).flatten(),
-            // Another agent goes on in its own mode for the same level.
-            permission_mode: parent.permission_mode,
+            permission_mode,
             mode_id: same.then(|| parent.mode_id.clone()).flatten(),
+            mode_open,
             effort: same.then(|| parent.effort.clone()).flatten(),
             native_session_id: None,
             status: ThreadStatus::Idle,
