@@ -37,7 +37,7 @@ pub(crate) fn rank(mode: PermissionMode) -> u8 {
     }
 }
 
-fn label(mode: PermissionMode) -> &'static str {
+pub(crate) fn label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => "read-only",
         PermissionMode::AskAll => "ask-all",
@@ -95,43 +95,54 @@ impl Core {
 
     /// Which other threads thread `from`'s agent may read.
     pub(crate) fn agent_reads(&self, from: &ThreadId) -> CoreResult<Readable> {
+        let mut readable = self.reads_unnamed(from)?;
+        readable.named = self.named_in(from)?;
+        Ok(readable)
+    }
+
+    /// The same, but for those the person named.
+    fn reads_unnamed(&self, from: &ThreadId) -> CoreResult<Readable> {
         let (caller, _) = self.caller_mode(from)?;
-        // Only the person's own messages grant: an agent's text naming a
-        // thread grants nothing, nor does what one agent sends another
-        // (`thread_ref::without_ids`).
-        let items = self.with_store(|s| s.items(from))?;
-        let named = items
+        let project = self.with_store(|s| s.project(&caller.project_id))?;
+        Ok(Readable {
+            in_project: project.is_some_and(|p| !self.is_chats(&p)),
+            caller,
+            named: HashSet::new(),
+        })
+    }
+
+    /// The threads the person named in thread `id`. Only their own messages
+    /// count: an agent's text naming a thread grants nothing, nor does what
+    /// one agent sends another (`thread_ref::without_ids`).
+    fn named_in(&self, id: &ThreadId) -> CoreResult<HashSet<ThreadId>> {
+        Ok(self
+            .with_store(|s| s.items(id))?
             .iter()
             .filter_map(|i| match &i.body {
                 ItemBody::UserMessage { text, .. } => Some(text),
                 _ => None,
             })
             .flat_map(|t| loft_protocol::thread_ref::ids(t))
-            .collect();
-        let project = self.with_store(|s| s.project(&caller.project_id))?;
-        let chats = loft_config::canonicalize(&self.opts().chats_dir)
-            .unwrap_or_else(|_| self.opts().chats_dir.clone());
-        Ok(Readable {
-            in_project: project.is_some_and(|p| std::path::Path::new(&p.root_path) != chats),
-            caller,
-            named,
-        })
+            .collect())
     }
 
     /// Refuse thread `target` to thread `from`'s agent if it may not read it.
     pub(crate) fn check_agent_reads(&self, from: &ThreadId, target: &ThreadId) -> CoreResult<()> {
-        let readable = self.agent_reads(from)?;
-        let thread = self.with_store(|s| s.thread(target))?;
-        match thread {
-            Some(t) if readable.allows(&t) => Ok(()),
-            // Not said apart from a thread that doesn't exist.
-            _ => Err(ErrorBody::new(
-                ErrorCode::NotFound,
-                "thread not found among those this thread may read: threads in its own \
-                 project, ones it started or was started from, and ones the user mentioned \
-                 to it with @",
-            )),
+        if let Some(target) = self.with_store(|s| s.thread(target))?
+            // The whole conversation is read only if nothing else allows it:
+            // agents ask this every second while they wait for a thread.
+            && (self.reads_unnamed(from)?.allows(&target)
+                || self.named_in(from)?.contains(&target.id))
+        {
+            return Ok(());
         }
+        // Not said apart from a thread that doesn't exist.
+        Err(ErrorBody::new(
+            ErrorCode::NotFound,
+            "thread not found among those this thread may read: threads in its own \
+             project, ones it started or was started from, and ones the user mentioned \
+             to it with @",
+        ))
     }
 
     /// Ask the person in thread `from` whether its agent may do `title`
@@ -172,6 +183,21 @@ pub(crate) fn shorten(text: &str, max: usize) -> String {
         Some((at, _)) => format!("{}…", &text[..at]),
         None => text.to_owned(),
     }
+}
+
+/// `text` on one line of at most `max` characters, for a name or a title.
+pub(crate) fn one_line(text: &str, max: usize) -> String {
+    let line = text
+        // The last two turn the direction of what follows.
+        .split(|c: char| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    shorten(&line, max)
 }
 
 /// What a thread's agent may read besides its own thread.

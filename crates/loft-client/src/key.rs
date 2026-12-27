@@ -29,8 +29,22 @@ pub fn from_env() -> Option<SecretString> {
         .map(SecretString::new)
 }
 
-/// The app's key, as the running daemon wrote it. Read it after connecting:
-/// a daemon writes its key before it listens.
+/// Say on a new connection to the daemon of `paths` that this is one of the
+/// person's own programs.
+///
+/// The key is read now that the daemon is reached: it writes its key before
+/// it listens, so this is its own and not the one's before it. No key at all
+/// means a daemon from before there were any, still running after an update.
+/// It is greeted as it knows, so that it can be asked to make way.
+pub async fn show_app(stream: &mut (impl AsyncWrite + Unpin), paths: &Paths) -> io::Result<()> {
+    match read(paths) {
+        Ok(key) => send(stream, &key).await,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// The app's key, as the running daemon wrote it.
 pub fn read(paths: &Paths) -> io::Result<SecretString> {
     use std::io::Read as _;
     let mut key = String::new();
@@ -161,6 +175,32 @@ mod tests {
         assert!(!paths.app_key_file().with_extension("new").exists());
     }
 
+    /// A daemon from before there were keys is greeted as it knows.
+    #[tokio::test]
+    async fn no_key_is_shown_where_there_is_none() {
+        use tokio::io::AsyncReadExt as _;
+        let (_dir, paths) = home();
+        let shown = async |paths: &Paths| {
+            let (mut to, mut from) = tokio::io::duplex(4096);
+            show_app(&mut to, paths).await.unwrap();
+            drop(to);
+            let mut said = Vec::new();
+            from.read_to_end(&mut said).await.unwrap();
+            said
+        };
+        assert!(shown(&paths).await.is_empty());
+        write(&paths, &SecretString::new("one")).unwrap();
+        let said = shown(&paths).await;
+        assert_eq!(
+            said[..4],
+            u32::try_from(said.len() - 4).unwrap().to_be_bytes()
+        );
+        let ClientMsg::Key { key } = serde_json::from_slice(&said[4..]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(key.expose(), "one");
+    }
+
     #[cfg(unix)]
     #[test]
     fn only_the_person_can_read_the_key() {
@@ -185,6 +225,9 @@ mod tests {
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", ask])
             .env("KEY_FILE", paths.app_key_file())
+            // PowerShell 7's, if these tests were started from there: this
+            // older one can't load its modules.
+            .env_remove("PSModulePath")
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);

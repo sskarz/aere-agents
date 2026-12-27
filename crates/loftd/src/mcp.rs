@@ -1192,26 +1192,16 @@ pub(crate) fn json_result(v: &Value) -> Value {
     text_result(serde_json::to_string_pretty(v).unwrap_or_default(), false)
 }
 
-/// A thread this one spawned (only those may be messaged or stopped).
-async fn own_child(
-    client: &Client,
-    me: &ThreadId,
-    args: &Value,
-) -> Result<(ThreadId, Value), Value> {
-    let Some(id) = args.get("thread_id").and_then(Value::as_str) else {
-        return Err(text_result("thread_id is required", true));
-    };
-    let id = ThreadId(id.to_owned());
-    let state = outcome(client, me, &id)
-        .await
-        .map_err(|e| text_result(e, true))?;
-    if state["spawned_by"].as_str() != Some(me.as_str()) {
-        return Err(text_result(
-            "only threads this thread spawned can be messaged or stopped",
+/// Said instead of quietly starting it here, for an agent that still knows
+/// the tools as they were.
+pub(crate) fn refuse_project(args: &Value) -> Option<Value> {
+    args.get("project").filter(|p| !p.is_null()).map(|_| {
+        text_result(
+            "there is no `project` here: it runs in this thread's own project. Another \
+             project is the user's to start something in; ask them.",
             true,
-        ));
-    }
-    Ok((id, state))
+        )
+    })
 }
 
 /// Orchestration tools; `None` for any other tool.
@@ -1275,6 +1265,9 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
             }))
         }
         "spawn_thread" => {
+            if let Some(no) = refuse_project(args) {
+                return Some(no);
+            }
             let Some(prompt) = str_arg("prompt") else {
                 return Some(text_result("prompt is required", true));
             };
@@ -1303,7 +1296,6 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
                     .get("top_level")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                project: None,
                 chat: args.get("chat").and_then(Value::as_bool).unwrap_or(false),
             };
             match client.request(request).await {
@@ -1369,9 +1361,8 @@ async fn orchestrate(client: &Client, me: &ThreadId, name: &str, args: &Value) -
             }
         }
         "send_to_thread" => {
-            let (id, _) = match own_child(client, me, args).await {
-                Ok(c) => c,
-                Err(e) => return Some(e),
+            let Some(id) = str_arg("thread_id").map(ThreadId) else {
+                return Some(text_result("thread_id is required", true));
             };
             let Some(message) = str_arg("message") else {
                 return Some(text_result("message is required", true));

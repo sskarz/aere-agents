@@ -1401,13 +1401,23 @@ impl ThreadActor {
     /// repository's, or one an agent just edited. It runs outside any
     /// agent's sandbox, so it is asked about first, unless this very
     /// command was allowed for the project before, or the thread has full
-    /// access (its agent could run it anyway).
+    /// access (its agent could run it anyway). For a thread another agent
+    /// started it is asked about each time: nobody but that agent asked for
+    /// the worktree.
     fn setup_needs_asking(&self, cmd: &str) -> bool {
         let mode = self
             .core
             .mode_or_default(&self.thread.harness, self.thread.permission_mode);
         mode != PermissionMode::FullAccess
-            && !self.core.setup_approved(&self.thread.project_id, cmd)
+            && (self.started_by_an_agent()
+                || !self.core.setup_approved(&self.thread.project_id, cmd))
+    }
+
+    fn started_by_an_agent(&self) -> bool {
+        self.thread
+            .parent
+            .as_ref()
+            .is_some_and(|p| p.kind == loft_protocol::ForkKind::Spawned)
     }
 
     const SETUP_REQUEST: &'static str = "agentloft-worktree-setup";
@@ -1527,6 +1537,11 @@ impl ThreadActor {
     }
 
     fn ask_setup(&mut self, turn: &Turn, cmd: String) -> CoreResult<()> {
+        let allowed = if self.started_by_an_agent() {
+            "An agent started this thread, so you are asked each time."
+        } else {
+            "Allowed, it runs without asking until the command changes."
+        };
         let request = RuntimeRequest {
             id: RequestId::new(),
             thread_id: self.thread.id.clone(),
@@ -1536,9 +1551,11 @@ impl ThreadActor {
             title: format!("Worktree setup: {cmd}"),
             detail: serde_json::json!({
                 "input": { "command": cmd },
-                "decision_reason": "This project's .agentloft/config.toml asks to run this to set up \
-                    the new worktree, outside the agent's sandbox. Allowed, it runs without asking \
-                    until the command changes. Denied, the agent starts without it.",
+                "decision_reason": format!(
+                    "This project's .agentloft/config.toml asks to run this to set up \
+                     the new worktree, outside the agent's sandbox. {allowed} \
+                     Denied, the agent starts without it."
+                ),
             }),
             options: vec![
                 DecisionKind::AllowOnce,
@@ -1572,7 +1589,9 @@ impl ThreadActor {
         };
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
-                self.core.approve_setup(&self.thread.project_id, &cmd);
+                if !self.started_by_an_agent() {
+                    self.core.approve_setup(&self.thread.project_id, &cmd);
+                }
                 self.run_setup(&turn, cmd)?;
             }
             DecisionKind::Deny => {
@@ -2823,7 +2842,8 @@ impl ThreadActor {
     /// suggestions are wanted and none is offered yet (the first one stays:
     /// text shouldn't change under the user's eyes).
     fn offer_suggestion(&mut self, text: String) {
-        let text = text.trim();
+        // An agent wrote it, and once sent it counts as the person's words.
+        let text = loft_protocol::thread_ref::without_ids(text.trim());
         if text.is_empty()
             || self.turn.is_some()
             || self.pending_start.is_some()
@@ -2833,7 +2853,7 @@ impl ThreadActor {
         {
             return;
         }
-        self.thread.suggestion = Some(text.to_owned());
+        self.thread.suggestion = Some(text.into_owned());
         // Not activity: keep `updated_at_ms` (sidebar order).
         if let Err(err) = self.core.commit(vec![Event::ThreadUpdated {
             thread: self.thread.clone(),

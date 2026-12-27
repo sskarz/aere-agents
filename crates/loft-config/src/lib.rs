@@ -396,9 +396,17 @@ impl VoiceConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct UsageConfig {
-    /// Where the daemon gets model prices each day (models.dev's format);
-    /// empty: only the built-in prices and `[pricing]`.
+    /// Where the daemon gets model prices (models.dev's format) when they
+    /// are shown, at most once a day; empty: only the built-in prices and
+    /// `[pricing]`.
     pub price_catalog: String,
+}
+
+impl UsageConfig {
+    /// `price_catalog`, unless it is turned off.
+    pub fn price_catalog_url(&self) -> Option<&str> {
+        Some(self.price_catalog.trim()).filter(|url| !url.is_empty())
+    }
 }
 
 impl Default for UsageConfig {
@@ -633,7 +641,7 @@ pub struct WebConfig {
     /// encrypted (a VPN interface).
     pub allow_insecure_remote: bool,
     /// Extra names browsers may reach the listener by (the `Host` header),
-    /// e.g. a reverse proxy's or tunnel's hostname.
+    /// e.g. a reverse proxy's hostname.
     pub allowed_hosts: Vec<String>,
     /// How long a paired browser stays signed in.
     pub session_days: u32,
@@ -645,26 +653,6 @@ pub struct WebConfig {
     /// machine, with its network and the logins kept in that browser.
     /// Unset: as for terminals.
     pub allow_browser: Option<bool>,
-    /// Public with Cloudflare Tunnel: this computer's own address on the
-    /// internet, e.g. `agentloft-desk.example.com` (a name in a zone of the
-    /// Cloudflare account `cloudflare_cert` logs in to). The daemon creates
-    /// the tunnel and its DNS record once, then runs `cloudflared` for it,
-    /// so a phone needs nothing installed. Only a ticket from the website
-    /// (Google sign-in) signs a browser in there; pairing links don't
-    /// (ADR-0019). `"quick"`: a quick tunnel instead, with no account or
-    /// domain ([`WebConfig::QUICK_TUNNEL`]); it runs only while this
-    /// computer is linked to the website.
-    pub tunnel: Option<String>,
-    /// The `cloudflared` command to run. Unset: `cloudflared` on PATH, else
-    /// Homebrew's.
-    pub cloudflared_cli: Option<String>,
-    /// The Cloudflare login (`cloudflared tunnel login`'s origin
-    /// certificate) to create the tunnel with. Unset: cloudflared's own
-    /// default (`~/.cloudflared/cert.pem`).
-    pub cloudflare_cert: Option<String>,
-    /// The website this computer can be linked to, to open it from
-    /// anywhere signed in there. Unset: [`WebConfig::DEFAULT_WEBSITE`].
-    pub website: Option<String>,
 }
 
 impl Default for WebConfig {
@@ -682,10 +670,6 @@ impl Default for WebConfig {
             session_days: 30,
             allow_terminal: None,
             allow_browser: None,
-            tunnel: None,
-            cloudflared_cli: None,
-            cloudflare_cert: None,
-            website: None,
         }
     }
 }
@@ -706,88 +690,18 @@ pub struct WebPlan {
     pub private_peers_only: bool,
     /// The address the pairing link uses, if one was chosen.
     pub link_host: Option<String>,
-    /// Cloudflare Tunnel puts the listener on the internet at this name.
-    pub tunnel: Option<String>,
 }
 
 impl WebPlan {
     /// Only this machine can reach the listener: a loopback address, and no
-    /// proxy or tunnel names in front of it.
+    /// proxy names in front of it.
     pub fn local_only(&self) -> bool {
-        self.addr.ip().is_loopback() && self.allowed_hosts.is_empty() && self.tunnel.is_none()
+        self.addr.ip().is_loopback() && self.allowed_hosts.is_empty()
     }
 }
 
 impl WebConfig {
     pub const DEFAULT_PORT: u16 = 4780;
-    pub const DEFAULT_WEBSITE: &str = "https://agentloft.promptanddone.com";
-    /// `tunnel = "quick"`: a Cloudflare quick tunnel. No Cloudflare account
-    /// and no domain: Cloudflare gives it a random `*.trycloudflare.com`
-    /// address, a new one each time it starts, which the website is told.
-    pub const QUICK_TUNNEL: &str = "quick";
-
-    /// Whether `tunnel` asks for a quick tunnel.
-    pub fn quick_tunnel(&self) -> bool {
-        self.tunnel().ok().flatten().as_deref() == Some(Self::QUICK_TUNNEL)
-    }
-
-    /// The website to link to: `website`, else the default. Only HTTPS, or
-    /// plain HTTP to this computer (a local copy of the site, for testing).
-    pub fn website(&self) -> Result<String, String> {
-        let site = self
-            .website
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(Self::DEFAULT_WEBSITE)
-            .trim_end_matches('/');
-        let local = ["http://localhost:", "http://127.0.0.1:", "http://[::1]:"]
-            .iter()
-            .any(|prefix| site.starts_with(prefix));
-        let host = site
-            .strip_prefix("https://")
-            .or_else(|| local.then(|| site.split_once("://").map_or("", |(_, rest)| rest)))
-            .unwrap_or("");
-        let clean = !host.is_empty()
-            && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
-        if clean {
-            Ok(site.to_owned())
-        } else {
-            Err(format!("`{site}` isn't an https:// address"))
-        }
-    }
-
-    /// The public name for Cloudflare Tunnel, if one is set: a lowercase
-    /// DNS name with at least one dot, nothing else.
-    pub fn tunnel(&self) -> Result<Option<String>, String> {
-        let Some(name) = self
-            .tunnel
-            .as_deref()
-            .map(|n| n.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|n| !n.is_empty())
-        else {
-            return Ok(None);
-        };
-        if name == Self::QUICK_TUNNEL {
-            return Ok(Some(name));
-        }
-        let labels_ok = name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        });
-        if name.contains('.') && name.len() <= 253 && labels_ok {
-            Ok(Some(name))
-        } else {
-            Err(format!(
-                "`{name}` isn't a host name like agentloft-desk.example.com"
-            ))
-        }
-    }
 
     /// Check the section against the safety rules. A non-loopback address
     /// is refused unless TLS is configured or `allow_insecure_remote` is set.
@@ -853,7 +767,6 @@ impl WebConfig {
                 .map(str::trim)
                 .filter(|h| !h.is_empty())
                 .map(str::to_ascii_lowercase),
-            tunnel: self.tunnel()?,
         };
         // A shell, or a browser on this machine, is as much as this
         // machine's own user can already do, so both come with a local-only
@@ -1740,18 +1653,18 @@ mod tests {
         let local = WebConfig::default();
         assert!(local.plan().unwrap().local_only());
         assert!(local.plan().unwrap().allow_terminal);
-        // Reachable from elsewhere (another address, or a proxy or tunnel
-        // in front of a loopback one): not unless asked for.
+        // Reachable from elsewhere (another address, or a proxy in
+        // front of a loopback one): not unless asked for.
         let lan = WebConfig {
             bind: "0.0.0.0".into(),
             allow_insecure_remote: true,
             ..WebConfig::default()
         };
-        let tunnel = WebConfig {
+        let proxied = WebConfig {
             allowed_hosts: vec!["desk.example".into()],
             ..WebConfig::default()
         };
-        for remote in [&lan, &tunnel] {
+        for remote in [&lan, &proxied] {
             let plan = remote.plan().unwrap();
             assert!(!plan.local_only());
             assert!(!plan.allow_terminal);
@@ -1772,7 +1685,7 @@ mod tests {
 
         // The daemon's browser follows the same rule, on its own switch.
         assert!(local.plan().unwrap().allow_browser);
-        assert!(!tunnel.plan().unwrap().allow_browser);
+        assert!(!proxied.plan().unwrap().allow_browser);
         let no_browser = WebConfig {
             allow_browser: Some(false),
             ..WebConfig::default()
@@ -1842,70 +1755,14 @@ mod tests {
     }
 
     #[test]
-    fn web_website_is_https_or_this_computer() {
-        let site = |s: &str| {
-            WebConfig {
-                website: Some(s.into()),
-                ..WebConfig::default()
-            }
-            .website()
-        };
-        assert_eq!(
-            WebConfig::default().website().unwrap(),
-            WebConfig::DEFAULT_WEBSITE
-        );
-        assert_eq!(site("https://example.com/").unwrap(), "https://example.com");
-        assert_eq!(
-            site("http://127.0.0.1:8787").unwrap(),
-            "http://127.0.0.1:8787"
-        );
-        assert_eq!(
-            site("http://localhost:8787").unwrap(),
-            "http://localhost:8787"
-        );
-        assert!(site("http://example.com").is_err(), "plain HTTP elsewhere");
-        assert!(site("https://exa mple.com").is_err());
-        assert!(site("https://").is_err());
-        assert!(site("ftp://example.com").is_err());
-    }
-
-    #[test]
     fn removed_settings_are_ignored_in_an_older_config() {
-        // Settings of a sharing mode that was removed (ADR-0019 §1).
+        // agentloft's, for opening this computer from the internet.
         let cfg: Config = toml::from_str(
-            "[web]\nenabled = true\ntailscale = true\nfunnel = true\ntailscale_cli = \"/x/tailscale\"\n",
+            "[web]\nenabled = true\ntunnel = \"quick\"\nwebsite = \"https://example.com\"\nfunnel = true\n",
         )
         .unwrap();
         assert!(cfg.web.enabled);
         assert!(cfg.web.plan().unwrap().local_only());
-    }
-
-    #[test]
-    fn a_public_tunnel_needs_a_plain_host_name_and_is_not_local_only() {
-        let with = |name: &str| WebConfig {
-            tunnel: Some(name.into()),
-            ..WebConfig::default()
-        };
-        let plan = with(" Agentloft-Desk.Example.com. ").plan().unwrap();
-        assert_eq!(plan.tunnel.as_deref(), Some("agentloft-desk.example.com"));
-        assert!(
-            plan.addr.ip().is_loopback(),
-            "cloudflared proxies to loopback"
-        );
-        assert!(!plan.local_only());
-        assert!(!plan.allow_terminal && !plan.allow_browser);
-        assert_eq!(with("").plan().unwrap().tunnel, None);
-        for bad in [
-            "localhost",
-            "https://desk.example.com",
-            "desk.example.com/x",
-            "desk..example.com",
-            "-desk.example.com",
-            "desk.example.com:443",
-            "desk example.com",
-        ] {
-            assert!(with(bad).plan().is_err(), "{bad}");
-        }
     }
 
     #[test]

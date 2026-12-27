@@ -1,11 +1,14 @@
+// Changed for Aere Agents.
 //! What the agents have used, from every thread's turns: tokens and cost
 //! in total, per day, per agent, model, project and thread (the Usage page).
 
 use crate::{Core, CoreResult};
-use loft_config::pricing::{Price, canonical, price};
+use loft_config::pricing::{Catalog, Price, canonical, price};
 use loft_protocol::{Response, Turn, Usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const DAY_MS: i64 = 86_400_000;
 /// Longer ranges are charted by the week.
@@ -287,17 +290,65 @@ fn report(
     })
 }
 
+/// Fetches the model prices at an address and keeps them for the app and
+/// the next start (blocking).
+pub type PriceFetcher = Arc<dyn Fn(&str) -> anyhow::Result<Catalog> + Send + Sync>;
+
+/// Prices older than this are fetched again.
+const PRICES_FRESH_MS: i64 = 86_400_000;
+/// How long to leave it after asking for prices.
+const PRICES_ASK_AGAIN: Duration = Duration::from_secs(3600);
+/// How long a report waits for the prices; they are used once they arrive.
+const PRICES_WAIT: Duration = Duration::from_secs(5);
+
 impl Core {
-    pub(crate) fn usage_report(
-        &self,
+    /// Bring the model prices up to date, now that they are to be shown.
+    /// Nothing else asks for them, and nothing does once they are turned off.
+    async fn refresh_prices(self: &Arc<Self>) {
+        let Some(fetch) = self.opts.fetch_prices.clone() else {
+            return;
+        };
+        // Held while asking: a second report waits for the same answer.
+        let mut asked = self.prices_asked.lock().await;
+        let Some(url) = self.config().usage.price_catalog_url().map(str::to_owned) else {
+            return;
+        };
+        let fresh = self
+            .price_catalog()
+            // Not from a day to come either: the clock was wrong then.
+            .is_some_and(|c| {
+                (0..PRICES_FRESH_MS).contains(&(loft_store::now_ms() - c.fetched_at_ms))
+            });
+        if fresh || asked.is_some_and(|at| at.elapsed() < PRICES_ASK_AGAIN) {
+            return;
+        }
+        *asked = Some(Instant::now());
+        let core = Arc::downgrade(self);
+        let fetched = tokio::task::spawn_blocking(move || match fetch(&url) {
+            Ok(catalog) => {
+                tracing::info!(models = catalog.models.len(), "model prices updated");
+                if let Some(core) = core.upgrade() {
+                    core.set_price_catalog(catalog);
+                }
+            }
+            Err(err) => tracing::warn!(%err, "couldn't fetch model prices"),
+        });
+        let _ = tokio::time::timeout(PRICES_WAIT, fetched).await;
+    }
+
+    pub(crate) async fn usage_report(
+        self: &Arc<Self>,
         utc_offset_min: i32,
         from_day: Option<i64>,
         to_day: Option<i64>,
     ) -> CoreResult<Response> {
-        let prices = self.config().pricing;
-        let catalog = self.price_catalog();
         let (turns, threads, projects) =
             self.with_store(|s| Ok((s.turns_with_usage()?, s.threads()?, s.projects()?)))?;
+        if !turns.is_empty() {
+            self.refresh_prices().await;
+        }
+        let prices = self.config().pricing;
+        let catalog = self.price_catalog();
         let threads = threads
             .into_iter()
             .map(|t| (t.id.as_str().to_owned(), t))

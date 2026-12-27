@@ -17,9 +17,9 @@ use std::time::Duration;
 
 pub async fn run(paths: Paths) -> Result<()> {
     let mut socket = connect_or_start(&paths).await?;
-    let key = key::read(&paths).context("read the key of the running agentloftd")?;
-    key::send(&mut socket, &key).await?;
-    drop(key);
+    key::show_app(&mut socket, &paths)
+        .await
+        .context("show the running agentloftd its key")?;
     let (mut from_daemon, mut to_daemon) = tokio::io::split(socket);
     let mut stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();

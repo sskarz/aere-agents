@@ -212,6 +212,8 @@ pub struct CoreOptions {
     pub secrets_dir: PathBuf,
     /// Asks the web for the agents' latest releases (`None`: never asks).
     pub fetch: Option<Fetcher>,
+    /// Asks the web for model prices (`None`: never asks).
+    pub fetch_prices: Option<PriceFetcher>,
     /// Simulators and emulators (ADR-0020): `devices::system_backends` in
     /// the daemon, none (or fakes) in tests.
     pub device_backends: Vec<Arc<dyn devices::Backend>>,
@@ -226,6 +228,7 @@ pub struct CoreOptions {
 }
 
 pub use agent_updates::Fetcher;
+pub use usage::PriceFetcher;
 
 impl Default for CoreOptions {
     fn default() -> Self {
@@ -241,6 +244,7 @@ impl Default for CoreOptions {
             attachments_dir: std::env::temp_dir().join("agentloft-attachments"),
             secrets_dir: std::env::temp_dir().join("agentloft-secrets"),
             fetch: None,
+            fetch_prices: None,
             device_backends: Vec::new(),
             models_dir: std::env::temp_dir().join("agentloft-models"),
             voice_engine: None,
@@ -302,8 +306,10 @@ pub struct Core {
     file_walk: tokio::sync::Mutex<()>,
     /// Bumped whenever the live config is replaced.
     config_rev: tokio::sync::watch::Sender<u64>,
-    /// Model prices fetched from models.dev (the daemon refreshes them).
+    /// Model prices fetched from models.dev (`Core::usage_report`).
     price_catalog: std::sync::RwLock<Option<Arc<loft_config::pricing::Catalog>>>,
+    /// When they were last asked for.
+    prices_asked: tokio::sync::Mutex<Option<std::time::Instant>>,
     /// Wakes the automation scheduler when an automation changes.
     automation_wake: Arc<tokio::sync::Notify>,
     /// Threads to carry on when their usage limit resets, and when that is
@@ -518,6 +524,7 @@ impl Core {
             file_walk: tokio::sync::Mutex::new(()),
             config_rev: tokio::sync::watch::channel(0).0,
             price_catalog: std::sync::RwLock::new(None),
+            prices_asked: tokio::sync::Mutex::new(None),
             automation_wake: Arc::new(tokio::sync::Notify::new()),
             limit_resumes: Mutex::new(HashMap::new()),
             limit_wake: Arc::new(tokio::sync::Notify::new()),
@@ -633,8 +640,9 @@ impl Core {
         self.terminals.read_since(id, from)
     }
 
-    /// The model prices fetched last, if any.
+    /// The model prices fetched last, if any (none once they are turned off).
     pub fn price_catalog(&self) -> Option<Arc<loft_config::pricing::Catalog>> {
+        self.config().usage.price_catalog_url()?;
         self.price_catalog
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -936,32 +944,6 @@ impl Core {
             (std::time::Instant::now(), status.clone()),
         );
         Ok(Response::HarnessStatus { status })
-    }
-
-    /// Check GitHub Releases for a newer Agentloft desktop/daemon release.
-    async fn check_app_update(&self) -> CoreResult<loft_protocol::AppUpdateInfo> {
-        let current = env!("CARGO_PKG_VERSION").to_owned();
-        let Some(fetch) = self.opts.fetch.clone() else {
-            return Ok(loft_protocol::AppUpdateInfo {
-                current,
-                latest: None,
-                url: None,
-                update_available: false,
-            });
-        };
-        let info = tokio::task::spawn_blocking(move || {
-            let url = "https://api.github.com/repos/agentloft/agentloft/releases/latest";
-            let body = fetch(url).map_err(|e| {
-                ErrorBody::new(
-                    ErrorCode::Internal,
-                    format!("Couldn't check for updates: {e}"),
-                )
-            })?;
-            parse_app_update(&current, &body)
-        })
-        .await
-        .map_err(internal)??;
-        Ok(info)
     }
 
     /// Install the harness CLI's latest release with the package manager it
@@ -1508,13 +1490,20 @@ impl Core {
         Ok((profile, self.config().browser.executable))
     }
 
+    /// No page in the daemon's browser reaches this port or these names
+    /// ([`pages::Pages::keep_from`]).
+    pub async fn keep_pages_from(&self, port: u16, names: &[String]) {
+        self.pages.keep_from(port, names).await;
+    }
+
     /// How an agent's browser commands run for `thread`.
     fn drive_options(&self, thread: Option<&Thread>) -> pages::DriveOptions {
         let config = self.config();
         // Its workspace: where it works (a worktree, say), and its
-        // project's folder.
+        // project's folder. The folder all chats are in isn't one.
         let project_root = thread
             .and_then(|t| self.with_store(|s| s.project(&t.project_id)).ok().flatten())
+            .filter(|p| !self.is_chats(p))
             .map(|p| p.root_path);
         let file_roots = thread
             .map(|t| t.cwd.clone())
@@ -1734,7 +1723,7 @@ impl Core {
                 utc_offset_min,
                 from_day,
                 to_day,
-            } => self.usage_report(utc_offset_min, from_day, to_day),
+            } => self.usage_report(utc_offset_min, from_day, to_day).await,
             Request::ChangeSetting { key, value } => self.change_setting(&key, &value),
             Request::SaveTheme { toml, select, id } => {
                 self.save_theme(&toml, select, id.as_deref())
@@ -1809,33 +1798,6 @@ impl Core {
                 source,
                 github,
             } => self.clone_project(parent, source, github).await,
-            Request::ListProjects => {
-                let (projects, threads) = self.with_store(|s| Ok((s.projects()?, s.threads()?)))?;
-                let chats = loft_config::canonicalize(&self.opts().chats_dir)
-                    .unwrap_or_else(|_| self.opts().chats_dir.clone());
-                Ok(Response::Json {
-                    value: serde_json::Value::Array(
-                        projects
-                            .into_iter()
-                            .map(|p| {
-                                let count = threads
-                                    .iter()
-                                    .filter(|t| {
-                                        t.project_id == p.id && t.status != ThreadStatus::Archived
-                                    })
-                                    .count();
-                                serde_json::json!({
-                                    "id": p.id, "name": p.name, "path": p.root_path,
-                                    "chats": std::path::Path::new(&p.root_path) == chats,
-                                    "threads": count,
-                                    "icon": p.icon,
-                                    "defaults": p.defaults,
-                                })
-                            })
-                            .collect(),
-                    ),
-                })
-            }
             Request::CreateThread {
                 project_id,
                 harness,
@@ -1953,11 +1915,7 @@ impl Core {
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }
-            | Request::WebRevokeAllSessions
-            | Request::WebLinkStart
-            | Request::WebLinkCancel
-            | Request::WebUnlink
-            | Request::WebSync => Err(ErrorBody::new(
+            | Request::WebRevokeAllSessions => Err(ErrorBody::new(
                 ErrorCode::Unsupported,
                 "web access is handled by the daemon",
             )),
@@ -2390,7 +2348,6 @@ impl Core {
                 permission_mode,
                 worktree,
                 top_level,
-                project,
                 chat,
             } => {
                 self.spawn_thread(forks::SpawnSpec {
@@ -2403,7 +2360,6 @@ impl Core {
                     permission_mode,
                     worktree,
                     top_level,
-                    project,
                     chat,
                 })
                 .await
@@ -2626,9 +2582,6 @@ impl Core {
             }),
             Request::RunVerify { thread_id, check } => Ok(Response::VerifyResults {
                 results: self.run_verify(&thread_id, check.as_deref()).await?,
-            }),
-            Request::CheckAppUpdate => Ok(Response::AppUpdate {
-                update: self.check_app_update().await?,
             }),
         }
     }
@@ -3245,32 +3198,6 @@ pub(crate) fn harness_config(
             }
         }
     }
-}
-
-fn parse_app_update(current: &str, body: &str) -> CoreResult<loft_protocol::AppUpdateInfo> {
-    let json = serde_json::from_str::<serde_json::Value>(body)
-        .map_err(|_| ErrorBody::new(ErrorCode::Internal, "Couldn't read release metadata."))?;
-    let tag = json
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let url = json
-        .get("html_url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let latest = tag.map(|t| t.trim_start_matches('v').to_owned());
-    let update_available = latest
-        .as_deref()
-        .is_some_and(|l| agent_updates::is_newer(l, current));
-    Ok(loft_protocol::AppUpdateInfo {
-        current: current.to_owned(),
-        latest,
-        url,
-        update_available,
-    })
 }
 
 /// Run a fast, non-interactive CLI status command with a short timeout.

@@ -9,7 +9,7 @@ use futures::stream::SplitSink;
 use futures::{SinkExt as _, StreamExt as _};
 use loft_config::Paths;
 use loft_protocol::{
-    ClientKind, ClientMsg, ErrorBody, ErrorCode, Hello, MAX_FRAME_LEN, MAX_REMOTE_FRAME_LEN,
+    ClientKind, ClientMsg, ErrorBody, ErrorCode, Hello, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN,
     PROTOCOL_VERSION, Request, SecretString, ServerMsg,
 };
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ impl Client {
         let mut stream = reach(paths).await?;
         crate::key::send(&mut stream, key).await?;
         // The daemon takes no more than this from an agent.
-        Self::handshake(stream, kind, build, &[], MAX_REMOTE_FRAME_LEN).await
+        Self::handshake(stream, kind, build, &[], MAX_AGENT_FRAME_LEN).await
     }
 
     /// Connect advertising `capabilities` (e.g. `"browser"`).
@@ -52,9 +52,9 @@ impl Client {
         capabilities: &[&str],
     ) -> Result<(Client, mpsc::UnboundedReceiver<ClientEvent>)> {
         let mut stream = reach(paths).await?;
-        // Now, not before: this daemon's key, not the one's before it.
-        let key = crate::key::read(paths).context("read the key of the running agentloftd")?;
-        crate::key::send(&mut stream, &key).await?;
+        crate::key::show_app(&mut stream, paths)
+            .await
+            .context("show the running agentloftd its key")?;
         Self::connect_over(stream, kind, build, capabilities).await
     }
 

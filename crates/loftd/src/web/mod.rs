@@ -9,10 +9,7 @@
 
 pub(crate) mod auth;
 mod bundle;
-mod cloudflare;
-mod cloudflared_install;
 mod http;
-mod website;
 mod ws;
 
 use crate::conn::Hub;
@@ -64,22 +61,18 @@ struct Running {
 struct State {
     enabled: bool,
     error: Option<String>,
+    /// The settings are right, but the listener didn't start: the port may
+    /// be free later.
+    try_again: bool,
     running: Option<Running>,
 }
 
 pub(crate) struct Inner {
     pub(crate) core: Arc<Core>,
-    paths: Paths,
     shutdown: watch::Sender<bool>,
     pub(crate) auth: Arc<auth::Auth>,
     pub(crate) bundle: bundle::Bundle,
     pub(crate) ws_slots: Arc<Semaphore>,
-    /// Public with Cloudflare Tunnel (`[web] tunnel`).
-    pub(crate) tunnel: cloudflare::Tunnel,
-    /// The website this computer is linked to (ADR-0019).
-    pub(crate) website: Arc<website::Website>,
-    /// Check the tunnel and the website now.
-    nudge: tokio::sync::Notify,
     /// Back-reference for connections (they answer management requests
     /// only for local clients, but share one [`Hub`] type).
     me: std::sync::Weak<Web>,
@@ -119,12 +112,8 @@ impl Web {
         Arc::new_cyclic(|me| Self {
             inner: Arc::new(Inner {
                 core,
-                paths: paths.clone(),
                 shutdown,
                 auth: auth::Auth::new(paths.web_dir()),
-                tunnel: cloudflare::Tunnel::new(&paths.web_dir()),
-                website: website::Website::new(&paths.web_dir()),
-                nudge: tokio::sync::Notify::new(),
                 bundle: match bundle {
                     Some(dir) => bundle::Bundle::at(vec![dir]),
                     None => bundle::Bundle::locate(),
@@ -137,9 +126,26 @@ impl Web {
         })
     }
 
-    /// Start, restart or stop the listener to match `config`.
-    pub async fn apply(&self, config: &WebConfig) {
+    /// Start, restart or stop the listener to match the settings as they are
+    /// now.
+    pub async fn follow(&self) {
         let _serial = self.inner.applying.lock().await;
+        if *self.inner.shutdown.borrow() {
+            return;
+        }
+        // Read once it is this call's turn: an older reading must not win.
+        let config = self.inner.core.config().web;
+        self.apply(&config).await;
+    }
+
+    /// Stop the listener for good.
+    async fn close(&self) {
+        let _serial = self.inner.applying.lock().await;
+        self.apply(&WebConfig::default()).await;
+    }
+
+    /// With `applying` held.
+    async fn apply(&self, config: &WebConfig) {
         let wanted = config.enabled.then(|| config.plan());
         let current = self.inner.state().running.as_ref().map(|r| r.plan.clone());
         if let (Some(Ok(plan)), Some(current)) = (&wanted, &current)
@@ -154,6 +160,7 @@ impl Web {
             let _ = old.task.await;
             tracing::info!(addr = %old.addr, "web access: stopped");
         }
+        let try_again = matches!(wanted, Some(Ok(_)));
         let (running, error) = match wanted {
             None => (None, None),
             Some(Err(reason)) => (None, Some(reason)),
@@ -167,6 +174,7 @@ impl Web {
         }
         let mut state = self.inner.state();
         state.enabled = config.enabled;
+        state.try_again = try_again && error.is_some();
         state.error = error;
         state.running = running;
     }
@@ -189,6 +197,12 @@ impl Web {
             }
         })?;
         let addr = listener.local_addr()?;
+        // Before anyone is served: it is for the person's browsers, not for
+        // the pages agents drive on this computer.
+        self.inner
+            .core
+            .keep_pages_from(addr.port(), &plan.allowed_hosts)
+            .await;
         let plan = Arc::new(plan);
         if plan.insecure_remote {
             tracing::warn!(%addr, "web access: plain HTTP on a non-loopback address (allow_insecure_remote)");
@@ -215,193 +229,20 @@ impl Web {
         let web = self.clone();
         let mut changes = web.inner.core.config_changes();
         let mut shutdown = web.inner.shutdown.subscribe();
-        // The website hears about this computer on its own task: a slow
-        // website never holds up the listener.
-        let reporter = web.clone();
-        let mut reporter_shutdown = web.inner.shutdown.subscribe();
         tokio::spawn(async move {
             loop {
-                let at = reporter.reachable();
-                reporter.inner.website.report(at).await;
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                    _ = reporter.inner.website.wake.notified() => {}
-                    _ = reporter.inner.tunnel.connected.notified() => {}
-                    _ = raised(&mut reporter_shutdown) => break,
-                }
-            }
-        });
-        tokio::spawn(async move {
-            let mut was_linked = web.inner.website.is_linked();
-            loop {
-                let linked = web.inner.website.is_linked();
-                if linked && !was_linked {
-                    web.public_on_link().await;
-                }
-                was_linked = linked;
-                let config = web.inner.core.config().web;
-                web.apply(&config).await;
-                if web.sync_tunnel(&config).await {
-                    // A new address for the website to hand out.
-                    web.inner.website.wake.notify_one();
-                }
+                web.follow().await;
+                let try_again = web.inner.state().try_again;
                 tokio::select! {
                     changed = changes.changed() => if changed.is_err() { break },
                     _ = raised(&mut shutdown) => break,
-                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                    _ = web.inner.nudge.notified() => {}
-                    // cloudflared stopped by itself: start it again now.
-                    _ = web.inner.tunnel.stopped.notified() => {}
-                    _ = web.inner.website.link_changed.notified() => {}
+                    // The port may be free by now.
+                    _ = tokio::time::sleep(Duration::from_secs(60)), if try_again => {}
                 }
             }
-            web.inner.tunnel.stop();
-            web.apply(&WebConfig::default()).await;
+            web.close().await;
             web.inner.auth.save();
         })
-    }
-
-    /// Just linked to the website: the person wants to open this computer
-    /// from anywhere, so web access goes on with a quick tunnel, unless a
-    /// tunnel is already set (theirs is kept). Nothing else is needed: no
-    /// Cloudflare account, and cloudflared is fetched if missing. Turning
-    /// the switch off afterwards sticks; only a new link does this again.
-    async fn public_on_link(&self) {
-        let config = self.inner.core.config().web;
-        if config
-            .tunnel
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty())
-        {
-            return;
-        }
-        let mut changes = vec![(
-            "tunnel",
-            loft_config::SettingValue::Str(WebConfig::QUICK_TUNNEL.into()),
-        )];
-        if !config.enabled {
-            changes.push(("enabled", loft_config::SettingValue::Bool(true)));
-        }
-        for (key, value) in changes {
-            if let Err(err) = loft_config::write_setting(&self.inner.paths, &["web", key], value) {
-                tracing::warn!(%err, "web: couldn't turn on the public tunnel after linking");
-                return;
-            }
-        }
-        tracing::info!("web: linked; public through a quick tunnel");
-        if let Err(err) = self
-            .inner
-            .core
-            .handle(loft_protocol::Request::ReloadConfig)
-            .await
-        {
-            tracing::warn!(%err, "web: couldn't reload the config");
-        }
-    }
-
-    /// Put the listener on the internet with Cloudflare Tunnel, or stop, as
-    /// `config` says. Returns whether the public address changed.
-    async fn sync_tunnel(&self, config: &WebConfig) -> bool {
-        let hostname = config.tunnel().ok().flatten();
-        // A quick tunnel's address is only any use through the website
-        // (nothing else signs a browser in there), so it runs only while
-        // this computer is linked to it.
-        if config.enabled && config.quick_tunnel() && !self.inner.website.is_linked() {
-            let before = self.inner.tunnel.url();
-            self.inner.tunnel.hold(
-                "Link this computer to the website below first: that is the only way in through Cloudflare.",
-            );
-            return before.is_some();
-        }
-        let asked = config.enabled && hostname.is_some();
-        let want = hostname.filter(|_| config.enabled).and_then(|hostname| {
-            let state = self.inner.state();
-            state.running.as_ref().map(|running| {
-                let ip = if running.addr.ip().is_unspecified() {
-                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                } else {
-                    running.addr.ip()
-                };
-                let scheme = if running.plan.tls.is_some() {
-                    "https"
-                } else {
-                    "http"
-                };
-                cloudflare::Want {
-                    hostname,
-                    target: format!("{scheme}://{}", SocketAddr::new(ip, running.addr.port())),
-                }
-            })
-        });
-        let env = self.inner.core.env();
-        self.inner
-            .tunnel
-            .sync(
-                want.as_ref(),
-                asked,
-                config.cloudflared_cli.as_deref(),
-                config.cloudflare_cert.as_deref(),
-                &env,
-            )
-            .await
-    }
-
-    /// Where other devices reach this computer, for the website to open:
-    /// the public address (Cloudflare Tunnel), else (with network access)
-    /// the local network's.
-    fn reachable(&self) -> Option<website::Address> {
-        if let Some(url) = self.inner.tunnel.url() {
-            return Some(website::Address { url, public: true });
-        }
-        let state = self.inner.state();
-        let running = state.running.as_ref()?;
-        if !running.plan.private_peers_only && running.addr.ip().is_loopback() {
-            return None;
-        }
-        let scheme = if running.plan.tls.is_some() {
-            "https"
-        } else {
-            "http"
-        };
-        addresses(&running.plan, running.addr, scheme, None)
-            .into_iter()
-            .find(|a| a.default && a.kind != "local")
-            .map(|a| website::Address {
-                url: a.url,
-                public: false,
-            })
-    }
-
-    /// Check the tunnel and the website again now.
-    pub fn sync_now(&self) {
-        self.inner.nudge.notify_one();
-        self.inner.website.report_soon();
-    }
-
-    /// The website to link to, from the config.
-    fn website(&self) -> Result<String, String> {
-        self.inner.core.config().web.website()
-    }
-
-    /// Start linking this computer to the website; what goes wrong is in
-    /// the status.
-    pub async fn link_start(&self) {
-        let started = match self.website() {
-            Ok(website) => self.inner.website.start_link(website).await,
-            Err(err) => Err(err),
-        };
-        if let Err(err) = started {
-            tracing::warn!(%err, "website: couldn't start linking");
-            self.inner.website.set_error(err);
-        }
-    }
-
-    pub fn link_cancel(&self) {
-        self.inner.website.cancel_link();
-    }
-
-    pub async fn unlink(&self) {
-        self.inner.website.unlink().await;
     }
 
     pub fn status(&self) -> WebStatus {
@@ -412,27 +253,15 @@ impl Web {
             error: state.error.clone(),
             bundle: self.inner.bundle.found(),
             sessions: self.inner.auth.sessions(),
-            tunnel: self.inner.tunnel.status(),
-            website: self.inner.website.status(
-                &self
-                    .inner
-                    .core
-                    .config()
-                    .web
-                    .website()
-                    .unwrap_or_else(|_| WebConfig::DEFAULT_WEBSITE.to_owned()),
-            ),
             ..WebStatus::default()
         };
-        let public_url = self.inner.tunnel.url();
         if let Some(running) = &state.running {
             let scheme = if running.plan.tls.is_some() {
                 "https"
             } else {
                 "http"
             };
-            status.addresses =
-                addresses(&running.plan, running.addr, scheme, public_url.as_deref());
+            status.addresses = addresses(&running.plan, running.addr, scheme);
             let url = status
                 .addresses
                 .iter()
@@ -445,7 +274,7 @@ impl Web {
                     )
                 });
             status.tls = running.plan.tls.is_some();
-            status.remote = !running.addr.ip().is_loopback() || public_url.is_some();
+            status.remote = !running.addr.ip().is_loopback();
             status.insecure_remote = running.plan.insecure_remote;
             status.network = running.plan.private_peers_only;
             // In the fragment: never sent to a server, kept out of logs.
@@ -480,17 +309,10 @@ impl Web {
 
 /// Where the listener can be reached: on every interface, this computer's
 /// loopback and local network addresses (public ones only when
-/// they're allowed to connect), the names in `allowed_hosts`, and the
-/// public one (Cloudflare Tunnel). The one `link_host` names is the
-/// default; else the local network's (the address on the default route),
-/// else the first. The public address takes no pairing link, so it is
-/// never the default.
-fn addresses(
-    plan: &WebPlan,
-    addr: SocketAddr,
-    scheme: &str,
-    public: Option<&str>,
-) -> Vec<loft_protocol::WebAddress> {
+/// they're allowed to connect) and the names in `allowed_hosts`. The one
+/// `link_host` names is the default; else the local network's (the address
+/// on the default route), else the first.
+fn addresses(plan: &WebPlan, addr: SocketAddr, scheme: &str) -> Vec<loft_protocol::WebAddress> {
     let port = addr.port();
     let url = |host: &str| {
         let authority = match host.parse::<IpAddr>() {
@@ -535,24 +357,10 @@ fn addresses(
     for name in &plan.allowed_hosts {
         add("name", name.clone());
     }
-    // The public name (Cloudflare Tunnel): its own URL, whatever the
-    // listener's port and scheme.
-    if let Some(url) = public {
-        let host = url.trim_start_matches("https://").to_owned();
-        if !found.iter().any(|a| a.host == host) {
-            found.push(loft_protocol::WebAddress {
-                kind: "cloudflare".into(),
-                url: url.to_owned(),
-                host,
-                default: false,
-            });
-        }
-    }
-    let chosen = plan.link_host.as_deref().and_then(|host| {
-        found
-            .iter()
-            .position(|a| a.host == host && a.kind != "cloudflare")
-    });
+    let chosen = plan
+        .link_host
+        .as_deref()
+        .and_then(|host| found.iter().position(|a| a.host == host));
     let fallback = || {
         // A named proxy in front of a loopback listener, as before.
         if addr.ip().is_loopback() {
@@ -560,7 +368,7 @@ fn addresses(
         } else {
             found.iter().position(|a| a.kind == "lan")
         }
-        .or_else(|| found.iter().position(|a| a.kind != "cloudflare"))
+        .or_else(|| (!found.is_empty()).then_some(0))
     };
     if let Some(ix) = chosen.or_else(fallback) {
         found[ix].default = true;
@@ -873,7 +681,7 @@ mod tests {
     #[test]
     fn the_pairing_link_uses_the_chosen_address() {
         let local = plan("enabled = true\n");
-        let found = addresses(&local, "127.0.0.1:4780".parse().unwrap(), "http", None);
+        let found = addresses(&local, "127.0.0.1:4780".parse().unwrap(), "http");
         assert_eq!(found.len(), 1);
         assert!(found[0].default && found[0].kind == "local");
         assert_eq!(found[0].url, "http://127.0.0.1:4780");
@@ -881,7 +689,7 @@ mod tests {
         // A name in front of a loopback listener is the default, unless
         // another is chosen.
         let named = plan("enabled = true\nallowed_hosts = [\"desk.example\"]\n");
-        let found = addresses(&named, "127.0.0.1:4780".parse().unwrap(), "https", None);
+        let found = addresses(&named, "127.0.0.1:4780".parse().unwrap(), "https");
         let default: Vec<_> = found
             .iter()
             .filter(|a| a.default)
@@ -890,7 +698,7 @@ mod tests {
         assert_eq!(default, ["desk.example"]);
         let chosen =
             plan("enabled = true\nallowed_hosts = [\"desk.example\"]\nlink_host = \"127.0.0.1\"\n");
-        let found = addresses(&chosen, "127.0.0.1:4780".parse().unwrap(), "https", None);
+        let found = addresses(&chosen, "127.0.0.1:4780".parse().unwrap(), "https");
         let default: Vec<_> = found
             .iter()
             .filter(|a| a.default)
@@ -898,35 +706,9 @@ mod tests {
             .collect();
         assert_eq!(default, ["127.0.0.1"]);
 
-        // The public address is never the link's.
-        let found = addresses(
-            &local,
-            "127.0.0.1:4780".parse().unwrap(),
-            "http",
-            Some("https://agentloft-desk.example.com"),
-        );
-        let default: Vec<_> = found
-            .iter()
-            .filter(|a| a.default)
-            .map(|a| &a.kind)
-            .collect();
-        assert_eq!(default, ["local"]);
-        assert!(found.iter().any(|a| a.kind == "cloudflare"));
-        let pinned = plan("enabled = true\nlink_host = \"agentloft-desk.example.com\"\n");
-        let found = addresses(
-            &pinned,
-            "127.0.0.1:4780".parse().unwrap(),
-            "http",
-            Some("https://agentloft-desk.example.com"),
-        );
-        assert!(
-            found.iter().all(|a| a.kind != "cloudflare" || !a.default),
-            "not even when chosen"
-        );
-
         // Every interface: this computer's loopback is always one of them.
         let network = plan("enabled = true\nnetwork = true\n");
-        let found = addresses(&network, "0.0.0.0:4780".parse().unwrap(), "http", None);
+        let found = addresses(&network, "0.0.0.0:4780".parse().unwrap(), "http");
         assert!(found.iter().any(|a| a.kind == "local"));
         assert_eq!(found.iter().filter(|a| a.default).count(), 1);
         assert!(

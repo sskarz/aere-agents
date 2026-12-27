@@ -2185,6 +2185,23 @@ async fn agents_tools_read_their_scope_and_ask_before_lasting_changes() {
         assert_eq!(r["isError"], true, "{tool}: {r}");
     }
 
+    // It is told that there is no starting anything elsewhere, rather than
+    // finding it here.
+    for (tool, args) in [
+        (
+            "spawn_thread",
+            json!({ "prompt": "look", "project": "Elsewhere" }),
+        ),
+        (
+            "create_automation",
+            json!({ "name": "x", "prompt": "x", "every_minutes": 60, "project": "Elsewhere" }),
+        ),
+    ] {
+        let r = bridge.tool(tool, args).await;
+        assert_eq!(r["isError"], true, "{tool}: {r}");
+        assert!(text(&r).contains("project"), "{tool}: {r}");
+    }
+
     // An automation it can't raise above its own mode, created or changed;
     // within it, it is asked about.
     let (made, _) = tokio::join!(

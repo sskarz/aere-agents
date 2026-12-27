@@ -10,7 +10,7 @@ use loft_protocol::{
 };
 use serde_json::{Value, json};
 
-use crate::mcp::{json_result, outcome, text_result, tool};
+use crate::mcp::{json_result, outcome, refuse_project, text_result, tool};
 
 /// How a schedule is given to the tools (any one of these).
 fn schedule_properties() -> Value {
@@ -242,6 +242,9 @@ pub(crate) async fn call(
             Err(e) => text_result(e.message, true),
         },
         "create_automation" | "update_automation" => {
+            if let Some(no) = refuse_project(args) {
+                return Some(no);
+            }
             let create = name == "create_automation";
             let schedule = match schedule(args) {
                 Ok(s) => s,

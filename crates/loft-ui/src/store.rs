@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! UI-side state: the daemon connection, the mirrored workspace, and one
 //! [`ThreadState`] entity per open thread (ADR-0010: client I/O on tokio,
 //! state applied on the GPUI main thread).
@@ -1129,7 +1130,9 @@ impl AppStore {
         self.pricing = config.pricing.clone();
         let file = loft_config::pricing::catalog_file(&self.paths);
         let fetched = self.price_catalog.as_ref().map(|c| c.fetched_at_ms);
-        if let Some(catalog) = crate::host::read_to_string(&file)
+        if config.usage.price_catalog_url().is_none() {
+            self.price_catalog = None;
+        } else if let Some(catalog) = crate::host::read_to_string(&file)
             .ok()
             .and_then(|text| serde_json::from_str::<loft_config::pricing::Catalog>(&text).ok())
             .filter(|c| Some(c.fetched_at_ms) != fetched)

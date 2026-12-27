@@ -16,8 +16,9 @@ use chrono::{
     DateTime, Datelike as _, Duration as Span, Local, NaiveDate, NaiveTime, TimeZone as _,
 };
 use loft_protocol::{
-    Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId, Project,
-    Request, Response, Schedule, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
+    Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId,
+    PermissionMode, Project, Request, Response, Schedule, Thread, ThreadId, ThreadStatus,
+    ThreadWorkspace,
 };
 use loft_store::now_ms;
 use std::path::Path;
@@ -42,19 +43,30 @@ fn not_found() -> ErrorBody {
 
 impl Core {
     /// An agent's automation runs with no more than the agent's own mode
-    /// (`agent_limits`), whoever's automation it changes.
+    /// (`agent_limits`), whoever's automation it changes. Returns the mode
+    /// it runs with.
     pub(crate) fn check_agent_automation(
         &self,
         from: &ThreadId,
         spec: &AutomationSpec,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<PermissionMode> {
         let spec = self.checked_spec(spec.clone())?;
         let project = self
             .with_store(|s| s.project(&spec.project_id))?
             .ok_or_else(|| bad("no such project"))?;
         let harness = self.run_harness(&spec, &project)?;
         let runs_with = self.mode_or_default(&harness, spec.permission_mode);
-        self.check_agent_grants(from, runs_with, "the automation's runs")
+        self.check_agent_grants(from, runs_with, "the automation's runs")?;
+        Ok(runs_with)
+    }
+
+    /// Whether an agent's runs may go on in thread `last`: only if they get
+    /// no more there than `mode`. The person may have given it more since.
+    fn agent_may_go_on(&self, last: &ThreadId, mode: PermissionMode) -> CoreResult<bool> {
+        Ok(self.with_store(|s| s.thread(last))?.is_some_and(|t| {
+            let has = self.mode_or_default(&t.harness, t.permission_mode);
+            crate::agent_limits::rank(has) <= crate::agent_limits::rank(mode)
+        }))
     }
 
     /// Create (`id: None`) or change an automation.
@@ -65,15 +77,21 @@ impl Core {
         from: Option<ThreadId>,
     ) -> CoreResult<Response> {
         let spec = self.checked_spec(spec)?;
-        if let Some(from) = &from {
-            self.check_agent_automation(from, &spec)?;
-        }
+        let agents_mode = match &from {
+            Some(from) => Some(self.check_agent_automation(from, &spec)?),
+            None => None,
+        };
         let now = now_ms();
         let automation = match id {
             Some(id) => {
                 let mut a = self.load_automation(&id)?;
                 a.spec = spec;
                 a.updated_at_ms = now;
+                if let (Some(mode), Some(last)) = (agents_mode, &a.last_thread_id)
+                    && !self.agent_may_go_on(last, mode)?
+                {
+                    a.last_thread_id = None;
+                }
                 a
             }
             None => Automation {
@@ -377,7 +395,7 @@ impl Core {
             .ok_or_else(|| bad("no agent is set up"))
     }
 
-    fn is_chats(&self, project: &Project) -> bool {
+    pub(crate) fn is_chats(&self, project: &Project) -> bool {
         loft_config::canonicalize(&self.opts().chats_dir)
             .is_ok_and(|c| Path::new(&project.root_path) == c)
     }

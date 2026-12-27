@@ -13,7 +13,7 @@ use futures::stream::SplitSink;
 use futures::{SinkExt as _, Stream, StreamExt as _};
 use loft_core::{AgentPass, BusMsg, Core, RemotePolicy};
 use loft_protocol::{
-    ClientMsg, ErrorBody, ErrorCode, MAX_FRAME_LEN, MAX_REMOTE_FRAME_LEN, PROTOCOL_VERSION,
+    ClientMsg, ErrorBody, ErrorCode, MAX_AGENT_FRAME_LEN, MAX_FRAME_LEN, PROTOCOL_VERSION,
     PageButton, PageInput, PageMouse, RemoteAccess, Request, Response, SecretString, ServerMsg,
     Snapshot, Topic, Welcome,
 };
@@ -49,8 +49,7 @@ pub(crate) enum Peer {
 /// How long somebody has to say who they are.
 const KEY_TIME: Duration = Duration::from_secs(10);
 
-/// Requests one remote session, or one of an agent's programs, may have
-/// running at once.
+/// Requests one remote session may have running at once.
 const MAX_REMOTE_IN_FLIGHT: usize = 64;
 /// Subscriptions one remote session may hold.
 const MAX_REMOTE_SUBSCRIPTIONS: usize = 256;
@@ -164,16 +163,17 @@ pub(crate) async fn serve_local(
         Peer::Agent(agent) => Some(agent.clone()),
         _ => None,
     };
-    framed.codec_mut().set_max_frame_length(match agent {
-        Some(_) => MAX_REMOTE_FRAME_LEN,
+    let longest = match agent {
+        Some(_) => MAX_AGENT_FRAME_LEN,
         None => MAX_FRAME_LEN,
-    });
+    };
+    framed.codec_mut().set_max_frame_length(longest);
     let (mut sink, source): (SplitSink<_, Bytes>, _) = framed.split();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerMsg>();
 
     let mut writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            let bytes = match encode(&msg) {
+            let bytes = match encode_within(&msg, longest) {
                 Encoded::Ready(bytes) => bytes,
                 Encoded::Skip => continue,
                 Encoded::TooBig => return,
@@ -403,7 +403,7 @@ pub(crate) async fn run<S>(
             ClientMsg::Key { .. } | ClientMsg::Hello(_) => {}
             ClientMsg::Request { id, body } => {
                 if let Some(agent) = &agent {
-                    let Some(permit) = permit(&in_flight, id, &out_tx) else {
+                    let Some(permit) = agent.slot().or_else(|| too_many(id, &out_tx)) else {
                         continue;
                     };
                     let (core, out, agent) = (core.clone(), out_tx.clone(), agent.clone());
@@ -450,7 +450,8 @@ pub(crate) async fn run<S>(
                         let _ = out_tx.send(ServerMsg::Response { id, result });
                         continue;
                     }
-                    let Some(permit) = permit(&in_flight, id, &out_tx) else {
+                    let slot = in_flight.clone().try_acquire_owned().ok();
+                    let Some(permit) = slot.or_else(|| too_many(id, &out_tx)) else {
                         continue;
                     };
                     let (core, out, policy) = (core.clone(), out_tx.clone(), *policy);
@@ -558,23 +559,16 @@ pub(crate) async fn run<S>(
     }
 }
 
-/// A place for one more request, or an answer that there is none.
-fn permit(
-    in_flight: &Arc<Semaphore>,
-    id: u64,
-    out: &mpsc::UnboundedSender<ServerMsg>,
-) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    let permit = in_flight.clone().try_acquire_owned().ok();
-    if permit.is_none() {
-        let _ = out.send(ServerMsg::Response {
-            id,
-            result: Err(ErrorBody::new(
-                ErrorCode::Conflict,
-                "too many requests at once",
-            )),
-        });
-    }
-    permit
+/// Answer that there is no place for one more request.
+fn too_many<T>(id: u64, out: &mpsc::UnboundedSender<ServerMsg>) -> Option<T> {
+    let _ = out.send(ServerMsg::Response {
+        id,
+        result: Err(ErrorBody::new(
+            ErrorCode::Conflict,
+            "too many requests at once",
+        )),
+    });
+    None
 }
 
 /// The app's own request: the daemon's own (shutdown, web access), else
@@ -623,41 +617,12 @@ async fn handle_app(hub: &Hub, body: Request) -> Result<Response, ErrorBody> {
                 status: web.status(),
             })
         }
-        Request::WebLinkStart => {
-            let web = web()?;
-            // A failure is part of the status (`website.error`).
-            web.link_start().await;
-            Ok(Response::WebStatus {
-                status: web.status(),
-            })
-        }
-        Request::WebLinkCancel => {
-            let web = web()?;
-            web.link_cancel();
-            Ok(Response::WebStatus {
-                status: web.status(),
-            })
-        }
-        Request::WebUnlink => {
-            let web = web()?;
-            web.unlink().await;
-            Ok(Response::WebStatus {
-                status: web.status(),
-            })
-        }
-        Request::WebSync => {
-            let web = web()?;
-            web.sync_now();
-            Ok(Response::WebStatus {
-                status: web.status(),
-            })
-        }
         // The listener follows the config; answer once it has caught up, so
         // a status asked right after is true.
         Request::ReloadConfig => {
             let result = hub.core.handle(Request::ReloadConfig).await;
             if let Some(web) = &hub.web {
-                web.apply(&hub.core.config().web).await;
+                web.follow().await;
             }
             result
         }
@@ -827,7 +792,7 @@ impl Drop for Watching {
 }
 
 /// How many pictures one viewer may have on the way at once. One at a
-/// time, a link with a long round trip (a phone, through the tunnel) gets
+/// time, a link with a long round trip (a phone, far away) gets
 /// one picture per round trip: about two a second at 500 ms. So more may be
 /// on the way, as many as keep about one waiting in the link's queue
 /// (judged by how much slower acknowledgements come back than the quickest

@@ -8,7 +8,7 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 |---|---|---|
 | **The app**, and the person's own commands | New each time the engine starts | `<home>/run/app.key`, a file only the person's account can read |
 | **An agent** | New for each session of a thread, good until that session ends | Given to the agent's program in its environment, `AGENTLOFT_SESSION_PASS`. Never in arguments, a log or a file of ours |
-| **A browser elsewhere** | Pairing or a ticket (ADR-0016, ADR-0019) | The web listener, not the socket |
+| **A browser elsewhere** | Pairing (ADR-0016) | The web listener, not the socket |
 
 - The key is the first message, alone, with 10 seconds to arrive and 1 KB at most. A wrong one gets the same answer as none.
 - What the caller says about itself after that (`from`, a thread's id, the kind of client) gives it nothing: who it is comes from the key.
@@ -26,22 +26,30 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 - **own**: for its own thread only.
 - **started**: for threads it started only.
 - **project**: for threads of its project, those it started or was started from, and those the person named to it with @ in a message of their own. Chats without a project share nothing.
-- **asks**: the person is asked in the agent's thread first. In full access they aren't, except for a secret.
+- **asks**: the person is asked in the agent's thread first, and shown all of what they say yes to. In full access they aren't, except for a secret.
 - **asks unless started**: the same for a thread of its project; one it started is stopped at once.
 
-What it may then do depends on its thread's permission mode: `crates/loft-core/src/agent_limits.rs`.
+What it may then do depends on its thread's permission mode: `crates/loft-core/src/agent_limits.rs`. Besides:
+
+- It gives nothing more than it has: a thread it starts, an automation it saves and the thread that one goes on in get no more than its own mode.
+- For a thread it starts in a new worktree, the project's setup command is asked about each time, below full access.
+- A phone of the person's plugged in to this computer is asked about once in a session, below full access.
+- What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most.
+- The browser it drives doesn't reach the engine's own web page.
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 
 - **limits**: within what the note says.
-- **terminal**, **browser**: only when the person turned that on for the web (`[web] allow_terminal`, `allow_browser`).
+- **terminal**, **browser**: only where that is allowed for the web (`[web] allow_terminal`, `allow_browser`). Unset, it is while only this computer can reach the page, and isn't otherwise. With either, a browser that has paired can do what a shell here can (ADR-0016).
 
 ## What this can't stop
 
-- **A program that runs as the person, outside any sandbox, can read the person's files.** That includes `run/app.key`, and with it the program can do whatever the app can. An agent in full access is such a program, and so is any command the person allows outside a sandbox. Several agents' own tools also read files outside the project without asking; what keeps such an agent from using what it read is that it can't start a program that connects without its mode allowing that, or the person.
-- An agent's program holds its key and can hand it on, or print it. It is worth no more than the agent itself, and nothing once the session is over.
+- **A program that runs as the person, outside any sandbox, can read the person's files.** That includes `run/app.key` and, with the web page turned on, `web/token`, and with either the program can do whatever the app can. An agent in full access is such a program, and so is any command the person allows outside a sandbox. Several agents' own tools also read files outside the project without asking; what keeps such an agent from using what it read is that it can't start a program that connects without its mode allowing that, or the person.
+- **A mode is as strict as the agent's own program makes it.** Aere Agents tells the program which mode it runs in and answers what it asks; it doesn't stand between the program and the computer.
+- An agent's program holds its key and can hand it on, or print it. Whoever has it is that agent until the session ends, another agent included.
+- What was asked for while the session ran may still finish after it: a script in the browser, a thread it started.
 - The person's account on this computer, and its administrator, can look into the engine's memory.
-- Simulators and phones belong to the computer. An agent that uses one sees what another left on its screen.
+- Simulators, phones and the browser's sign-ins belong to the computer, not to a thread. An agent that uses them sees what another left there. A simulator or a phone may also reach what this computer serves, the engine's web page among it when that is turned on.
 
 ## A new request
 
@@ -61,7 +69,6 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `remove_project` | no | yes | |
 | `set_project_icon` | no | limits | A picture from the project's own folder |
 | `set_project_defaults` | no | yes | |
-| `list_projects` | no | no | |
 | `project_icon` | no | yes | |
 | `project_actions` | no | yes | |
 | `get_settings` | no | yes | Elsewhere: agents' variables and arguments are left out |
@@ -76,7 +83,6 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `delete_prompt` | no | yes | |
 | `usage_report` | no | yes | |
 | `git_hub_login` | no | yes | |
-| `check_app_update` | no | yes | |
 | `shutdown` | no | no | |
 
 ### Threads
@@ -193,7 +199,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `view_theme` | no | yes | |
 | `view_state` | no | no | |
 | `view_keep` | no | no | |
-| `device_list` | yes | browser | Devices are the computer's, not a thread's |
+| `device_list` | yes | browser | Devices are the computer's, not a thread's. An agent: the person's phones once asked, here and below |
 | `device_boot` | own | browser | |
 | `device_shutdown` | yes | browser | |
 | `device_input` | own | browser | |
@@ -210,10 +216,6 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `web_rotate_token` | no | no | |
 | `web_revoke_session` | no | no | |
 | `web_revoke_all_sessions` | no | no | |
-| `web_link_start` | no | no | |
-| `web_link_cancel` | no | no | |
-| `web_unlink` | no | no | |
-| `web_sync` | no | no | |
 | `voice_status` | no | yes | |
 | `voice_download` | no | yes | |
 | `voice_cancel_download` | no | yes | |

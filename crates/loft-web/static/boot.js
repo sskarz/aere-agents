@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 // Signs this browser in, then loads the app (ADR-0016).
 //
 // The pairing link carries the token in the URL fragment, which browsers
@@ -7,31 +8,17 @@
 // so the page works under a strict Content-Security-Policy.
 
 const boot = document.getElementById("boot");
-const pairTitle = document.getElementById("pair-title");
-const pairText = document.getElementById("pair-text");
-const pairRow = document.getElementById("pair-row");
-const websiteLink = document.getElementById("website-link");
 const pairScreen = document.getElementById("pair");
 const input = document.getElementById("pair-input");
 const button = document.getElementById("pair-button");
 const error = document.getElementById("pair-error");
 
-/** Inside the website's frame (it shows a public computer in place, so the
- *  browser's address stays the website's). */
-const framed = window.top !== window.self;
-// A link to the website must open over the frame, not in it.
-if (framed) websiteLink.target = "_top";
-
-/** The pairing token or the website's ticket in the fragment, if any; the
- *  fragment is cleared either way. */
-function takeFromAddress() {
+/** The pairing token in the fragment, if any; the fragment is cleared
+ *  either way. */
+function takeTokenFromAddress() {
   const token = /(?:^#|&)token=([^&]+)/.exec(location.hash);
-  const ticket = /(?:^#|&)ticket=([^&]+)/.exec(location.hash);
   if (location.hash) history.replaceState(null, "", location.pathname + location.search);
-  return {
-    token: token ? decodeURIComponent(token[1]) : null,
-    ticket: ticket ? decodeURIComponent(ticket[1]) : null,
-  };
+  return token ? decodeURIComponent(token[1]) : null;
 }
 
 /** A pasted pairing link, or a bare token. */
@@ -40,40 +27,9 @@ function tokenFromText(text) {
   return (match ? match[1] : text).trim();
 }
 
-/** Whether this browser is signed in, and how it may sign in if not: on
- *  the public address only through the website, never pairing. */
-async function sessionState() {
-  const reply = await fetch("api/session", { cache: "no-store" });
-  let data = {};
-  try {
-    data = await reply.json();
-  } catch {}
-  return {
-    signedIn: reply.ok,
-    pairing: data.pairing !== false,
-    website: typeof data.website === "string" ? data.website : null,
-  };
-}
-
-/** The public address: sign in on the website (Google), which sends this
- *  browser back with a ticket. No pairing box. */
-function askToSignIn(website, message) {
-  boot.hidden = true;
-  pairScreen.hidden = false;
-  pairTitle.textContent = "Sign in to open Agentloft";
-  pairRow.hidden = true;
-  if (website) {
-    const host = website.replace(/^https?:\/\//, "");
-    pairText.textContent = `Sign in at ${host} with your Google account, then open this computer from there.`;
-    // `/app` is the signed-in site (sign-in, then your computers); `/` is
-    // the landing page.
-    websiteLink.href = website.replace(/\/+$/, "") + "/app";
-    websiteLink.textContent = `Sign in at ${host}`;
-    websiteLink.hidden = false;
-  } else {
-    pairText.textContent = "Open this computer from Agentloft's website to sign in.";
-  }
-  error.textContent = message ?? "";
+/** Whether this browser is signed in. */
+async function signedIn() {
+  return (await fetch("api/session", { cache: "no-store" })).ok;
 }
 
 async function pair(token) {
@@ -91,29 +47,6 @@ async function pair(token) {
     return "That link isn't valid any more. Copy a new one from Settings ▸ Web access.";
   }
   return "Couldn't pair. Check that Agentloft is running, then try again.";
-}
-
-/** Sign in with a ticket from the website (Agentloft's own site sends a
- *  signed-in browser here with one, good for two minutes and once). */
-async function signInWithTicket(ticket) {
-  const reply = await fetch("api/ticket", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ ticket, framed }),
-  });
-  if (reply.ok) return null;
-  if (reply.status === 429) {
-    const wait = Number(reply.headers.get("Retry-After")) || 60;
-    return `Too many tries. Wait ${wait} seconds, then open it from the website again.`;
-  }
-  let error = "";
-  try {
-    error = (await reply.json()).error;
-  } catch {}
-  if (error === "not_linked") {
-    return "This computer isn't linked to the website any more. Link it again in Settings ▸ Web access, or pair with a link.";
-  }
-  return "That sign-in link has expired. Open this computer from the website again.";
 }
 
 function askToPair(message) {
@@ -203,38 +136,12 @@ input.addEventListener("keydown", (event) => {
   if (event.key === "Enter") submit();
 });
 
-/** Signed in with a ticket inside the website's frame, but the browser
- *  kept no cookie for the frame (it blocks them even partitioned): ask the
- *  website to open this computer over the whole tab instead. */
-async function cookieKeptInFrame(website) {
-  if (!framed || (await sessionState()).signedIn) return true;
-  if (website) parent.postMessage({ type: "agentloft:open-top" }, website);
-  boot.textContent = "Opening Agentloft…";
-  return false;
-}
-
-const { token, ticket } = takeFromAddress();
+const token = takeTokenFromAddress();
 try {
-  // Already signed in (a frame the website reopened): the ticket isn't
-  // needed, and spending it would only add a session.
-  const state = token ? null : await sessionState();
-  if (state?.signedIn) {
-    await startApp();
-  } else if (token || ticket) {
-    const problem = token ? await pair(token) : await signInWithTicket(ticket);
-    if (problem) {
-      const now = await sessionState();
-      if (now.pairing) askToPair(problem);
-      else askToSignIn(now.website, problem);
-    } else if (token || (await cookieKeptInFrame(state.website))) {
-      await startApp();
-    }
-    // Otherwise the website opens this computer over the whole tab.
-  } else if (state.pairing) {
-    askToPair();
-  } else {
-    askToSignIn(state.website);
-  }
+  const problem = token ? await pair(token) : null;
+  if (problem) askToPair(problem);
+  else if (token || (await signedIn())) await startApp();
+  else askToPair();
 } catch {
   boot.textContent = "Couldn't reach Agentloft. Check that it's running, then reload.";
 }

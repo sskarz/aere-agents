@@ -307,26 +307,6 @@ async fn web_status(paths: Paths, new_link: bool, sign_out_all: bool) -> Result<
     if !status.bundle && status.running {
         println!("The web client's files weren't found (build them with `cargo xtask web`).");
     }
-    if let Some(tunnel) = &status.tunnel {
-        match (tunnel.state.as_str(), &tunnel.url, &tunnel.error) {
-            ("on", Some(url), _) => println!("On the internet at {url} (Cloudflare Tunnel)"),
-            (_, _, Some(error)) => println!("Cloudflare Tunnel: {error}"),
-            (state, _, None) => println!("Cloudflare Tunnel: {state}"),
-        }
-    }
-    match &status.website.account {
-        Some(account) => println!(
-            "Linked to {account} on {}{}",
-            status.website.url,
-            status
-                .website
-                .reported_url
-                .as_deref()
-                .map(|url| format!(" (opens {url})"))
-                .unwrap_or_default()
-        ),
-        None => println!("Not linked to {}", status.website.url),
-    }
     if let Some(link) = &status.pairing_url {
         println!("Pairing link (keep it secret): {link}");
     }

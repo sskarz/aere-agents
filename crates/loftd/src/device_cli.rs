@@ -260,7 +260,7 @@ async fn go(paths: &Paths, cmd: Cmd, json: bool) -> Result<String, String> {
         }
     };
     let (client, _events) =
-        connected.map_err(|e| format!("Agentloft isn't reachable (is it running?): {e:#}"))?;
+        connected.map_err(|e| format!("couldn't talk to Agentloft (is it running?): {e:#}"))?;
     let pictures = Pictures::new(paths, thread.as_ref());
     let ctx = Ctx {
         client: &client,

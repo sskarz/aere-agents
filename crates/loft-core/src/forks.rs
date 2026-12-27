@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Forks (ADR-0011): same harness → the provider's native fork; another
 //! harness → a deterministic handoff digest saved as inherited context.
 //! By default the fork gets its own worktree from the parent's current
@@ -45,7 +46,6 @@ pub(crate) struct SpawnSpec {
     pub permission_mode: Option<loft_protocol::PermissionMode>,
     pub worktree: bool,
     pub top_level: bool,
-    pub project: Option<String>,
     pub chat: bool,
 }
 
@@ -111,6 +111,9 @@ impl Core {
                 let would = self.mode_or_default(&harness, inherited);
                 if crate::agent_limits::rank(would) > crate::agent_limits::rank(have) {
                     Some(have)
+                } else if harness != parent.harness {
+                    // Left unset, another agent would go by its own habits.
+                    Some(would)
                 } else {
                     inherited
                 }
@@ -133,8 +136,7 @@ impl Core {
             }
         });
         let id = ThreadId::new();
-        // Another project (or a chat): that project's folder, or a fresh
-        // worktree there, and a thread of its own in its section.
+        // A chat: a folder and a thread of its own.
         let elsewhere = if spec.chat {
             let chats = self.chats_project()?;
             let own = Path::new(&chats.root_path).join(id.as_str());
@@ -144,39 +146,6 @@ impl Core {
                 own.to_string_lossy().into_owned(),
                 ThreadWorkspace::Local,
             ))
-        } else if let Some(want) = spec
-            .project
-            .as_deref()
-            .map(str::trim)
-            .filter(|w| !w.is_empty())
-        {
-            let projects = self.with_store(|s| s.projects())?;
-            let wanted = crate::expand_tilde(want);
-            let found = projects.iter().find(|p| {
-                p.id.as_str() == want
-                    || p.name.eq_ignore_ascii_case(want)
-                    || Path::new(&p.root_path) == wanted
-                    || loft_config::canonicalize(&wanted)
-                        .is_ok_and(|c| Path::new(&p.root_path) == c)
-            });
-            let Some(found) = found.cloned() else {
-                let names: Vec<&str> = projects.iter().map(|p| p.name.as_str()).collect();
-                return Err(bad(format!(
-                    "no project `{want}`; projects: {}",
-                    names.join(", ")
-                )));
-            };
-            (found.id != parent.project_id).then(|| {
-                let workspace = if spec.worktree
-                    && loft_git::repo_root(Path::new(&found.root_path)).is_some()
-                {
-                    ThreadWorkspace::NewWorktree { base: None }
-                } else {
-                    self.default_workspace(&found.root_path)
-                };
-                let root = found.root_path.clone();
-                (found, root, workspace)
-            })
         } else {
             None
         };
@@ -195,7 +164,7 @@ impl Core {
         };
         let title = spec
             .title
-            .map(|t| t.trim().to_owned())
+            .map(|t| crate::agent_limits::one_line(&t, 200))
             .filter(|t| !t.is_empty())
             .unwrap_or_else(|| {
                 let line = prompt.lines().next().unwrap_or(&prompt).trim();
