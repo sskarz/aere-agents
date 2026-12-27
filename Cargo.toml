@@ -17,6 +17,7 @@ publish = false
 # internal: crates named loft-* came from agentloft (Apache-2.0, README.md), those named aere-* are ours (GPL-3.0)
 aere-reader = { path = "crates/aere-reader" }
 aere-secure = { path = "crates/aere-secure" }
+aere-door = { path = "crates/aere-door" }
 aere-artifacts = { path = "crates/aere-artifacts" }
 aere-tools = { path = "crates/aere-tools" }
 aere-inbox = { path = "crates/aere-inbox" }

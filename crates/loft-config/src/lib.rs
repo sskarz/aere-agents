@@ -172,6 +172,17 @@ impl Paths {
         self.private_dir().join("web")
     }
 
+    /// Other machines and the person's iPhone: this machine's key and who was
+    /// allowed in (private; `crates/aere-door`).
+    pub fn door_dir(&self) -> PathBuf {
+        self.private_dir().join("door")
+    }
+
+    /// What those machines sent with a message. Agents read it.
+    pub fn received_dir(&self) -> PathBuf {
+        self.home.join("received")
+    }
+
     /// Ephemeral out-of-band secrets submitted by the user for local commands
     /// (private, 0700 on Unix; swept on daemon startup).
     pub fn secrets_dir(&self) -> PathBuf {

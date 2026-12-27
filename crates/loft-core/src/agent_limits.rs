@@ -2,9 +2,10 @@
 //! What an agent may do with what it may ask for (`agent_role`), given its
 //! thread's permission mode.
 //!
-//! The daemon's own tools (its MCP server) are allowed without asking in
-//! every permission mode (the agent's CLI is told so), so they must never
-//! give an agent more than its thread's permission mode already does.
+//! The daemon's own tools (its MCP server) can run without a question in
+//! every permission mode (Claude Code and Codex are told so, the others once
+//! the person picked "Always allow"), so they must never give an agent more
+//! than its thread's permission mode already does.
 //! Otherwise an agent in a read-only or asking thread (say, one a web page
 //! talked into it) could start a full-access thread and run anything without
 //! the person seeing a prompt.
@@ -55,7 +56,7 @@ pub(crate) fn refused(message: String) -> ErrorBody {
 impl Core {
     /// The mode `harness` runs with when `mode` is unset: the user's
     /// default for it, else asking.
-    pub(crate) fn mode_or_default(
+    pub fn mode_or_default(
         &self,
         harness: &HarnessId,
         mode: Option<PermissionMode>,
@@ -162,7 +163,7 @@ impl Core {
         }
         let options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
         match self
-            .ask_agent_for(from, title.clone(), reason, options)
+            .ask_agent_for(from, title.clone(), reason, None, options, |_| ())
             .await?
         {
             Some(DecisionKind::AllowOnce | DecisionKind::AllowSession) => Ok(()),
@@ -173,22 +174,30 @@ impl Core {
     }
 
     /// Put the card of [`Core::ask_agent`] up, whatever the thread's mode,
-    /// with these `options`. What the person chose; `None` if the turn
-    /// ended before they did.
+    /// with these `options`; `covers`: what a yes that lasts is for. What the
+    /// person chose; `None` if the turn
+    /// ended before they did. `note` hears the choice first, while the
+    /// thread waits: what it writes down is there before the turn can end.
     pub(crate) async fn ask_agent_for(
         self: &Arc<Self>,
         from: &ThreadId,
         title: String,
         reason: String,
+        covers: Option<String>,
         options: Vec<DecisionKind>,
+        note: impl FnOnce(DecisionKind) + Send + 'static,
     ) -> CoreResult<Option<DecisionKind>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.thread_handle(from)?
             .send(crate::thread::ThreadCmd::AskAgent {
                 title,
                 reason,
+                covers,
                 options,
-                decided: tx,
+                decided: Box::new(move |decision| {
+                    note(decision);
+                    let _ = tx.send(decision);
+                }),
             })
             .map_err(|_| crate::internal("thread actor stopped"))?;
         Ok(rx.await.ok())
@@ -225,7 +234,12 @@ pub(crate) fn one_line(text: &str, max: usize) -> String {
 
 /// A name on a card, in quotes that it can't close itself.
 pub(crate) fn quoted(name: &str, max: usize) -> String {
-    let name = one_line(name, max).replace(['"', '“', '”', '„', '‟', '«', '»', '＂'], "'");
+    let name = one_line(name, max).replace(
+        [
+            '"', '“', '”', '„', '‟', '«', '»', '❝', '❞', '〝', '〞', '〟', '＂',
+        ],
+        "'",
+    );
     format!("“{name}”")
 }
 
@@ -273,6 +287,7 @@ mod tests {
     fn a_name_stays_in_its_quotes() {
         assert_eq!(quoted("Pixel 8", 80), "“Pixel 8”");
         assert_eq!(quoted("a”\n(b) “c \"d", 80), "“a' (b) 'c 'd”");
+        assert_eq!(quoted("a❞ and 〝b", 80), "“a' and 'b”");
     }
 
     #[test]

@@ -67,6 +67,7 @@ async fn setup_with(devices: Vec<Arc<dyn loft_core::devices::Backend>>) -> Env {
         check_agent_updates: false,
         mcp_bridge: Agents::bridge(&paths),
         web_bundle: None,
+        door: None,
         device_backends: Some(devices),
     })
     .await

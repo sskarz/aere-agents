@@ -1,0 +1,283 @@
+//! The projects and chats of this machine, as the engine says them, and the list a device gets.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use aere_wire::{Id, Project as WireProject, Thread as WireThread};
+use loft_protocol::{
+    Event, EventEnvelope, ItemBody, ItemStatus, Project, ProjectId, Snapshot, Thread, ThreadId,
+    ThreadStatus,
+};
+
+use crate::asks::Asks;
+use crate::chat::{ASLEEP, title, wire_id};
+use crate::engine::Engine;
+use crate::text::{agent_name, one_line};
+
+/// Resolved threads of one project, and chats outside projects.
+const MAX_RESOLVED: usize = 50;
+const MAX_CHATS: usize = 200;
+const MAX_WORDS: usize = 160;
+
+#[derive(Default)]
+pub(crate) struct Work {
+    seq: u64,
+    pub projects: Vec<Project>,
+    pub threads: HashMap<ThreadId, Thread>,
+    /// The project of the chats outside projects.
+    chats: Option<ProjectId>,
+    pub asks: Asks,
+    /// What each agent said last.
+    words: HashMap<ThreadId, String>,
+    /// Ended, and nobody looked at it on a device since.
+    unseen: HashSet<ThreadId>,
+}
+
+impl Work {
+    /// Everything anew. What was seen and said stays, and so do answers to some of several questions.
+    pub fn load(&mut self, snapshot: Snapshot, engine: &dyn Engine) {
+        let Snapshot::Workspace {
+            seq,
+            projects,
+            threads,
+            ..
+        } = snapshot
+        else {
+            return;
+        };
+        self.seq = seq;
+        self.chats = projects
+            .iter()
+            .find(|project| engine.is_chats(project))
+            .map(|project| project.id.clone());
+        self.projects = projects;
+        self.threads = threads
+            .into_iter()
+            .map(|thread| (thread.id.clone(), thread))
+            .collect();
+        self.words.retain(|id, _| self.threads.contains_key(id));
+        self.unseen.retain(|id| self.threads.contains_key(id));
+        let threads = &self.threads;
+        let waits = |thread: &Thread| thread.status == ThreadStatus::WaitingApproval;
+        self.asks.keep(|id| threads.get(id).is_some_and(waits));
+    }
+
+    /// Those with a question that hasn't been heard yet.
+    pub fn waiting(&self) -> Vec<ThreadId> {
+        let waits = |thread: &&Thread| thread.status == ThreadStatus::WaitingApproval;
+        let threads = self.threads.values().filter(waits);
+        threads.map(|thread| thread.id.clone()).collect()
+    }
+
+    /// Returns whether the list may look different. `is_watched`: a device shows that chat now.
+    pub fn hear(
+        &mut self,
+        envelope: &EventEnvelope,
+        engine: &dyn Engine,
+        is_watched: bool,
+    ) -> bool {
+        // One that the snapshot had already.
+        if envelope.seq <= self.seq {
+            return false;
+        }
+        match &envelope.event {
+            Event::ProjectAdded { project } | Event::ProjectUpdated { project } => {
+                if engine.is_chats(project) {
+                    self.chats = Some(project.id.clone());
+                }
+                match self.projects.iter_mut().find(|one| one.id == project.id) {
+                    Some(one) => one.clone_from(project),
+                    None => self.projects.push(project.clone()),
+                }
+            }
+            Event::ProjectRemoved { project_id } => {
+                self.projects.retain(|project| project.id != *project_id);
+            }
+            Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
+                self.threads.insert(thread.id.clone(), thread.clone());
+            }
+            Event::ThreadDeleted { thread_id } => {
+                self.threads.remove(thread_id);
+                self.words.remove(thread_id);
+                self.unseen.remove(thread_id);
+                self.asks.remove(thread_id);
+            }
+            Event::TurnUpdated { turn } if turn.status.is_terminal() => {
+                return !is_watched && self.unseen.insert(turn.thread_id.clone());
+            }
+            Event::TurnStarted { turn } => return self.unseen.remove(&turn.thread_id),
+            Event::ItemUpserted { item } => {
+                let ItemBody::AssistantMessage { text } = &item.body else {
+                    return false;
+                };
+                if item.status == ItemStatus::InProgress || item.parent_id.is_some() {
+                    return false;
+                }
+                let words = one_line(text, MAX_WORDS);
+                if words.is_empty() {
+                    return false;
+                }
+                self.words.insert(item.thread_id.clone(), words);
+            }
+            Event::RequestOpened { request } | Event::RequestUpdated { request } => {
+                return self.asks.put(request);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Returns whether it was unseen.
+    pub fn saw(&mut self, thread: &ThreadId) -> bool {
+        self.unseen.remove(thread)
+    }
+
+    pub fn is_unseen(&self, thread: &ThreadId) -> bool {
+        self.unseen.contains(thread)
+    }
+
+    /// As a device names it: [`Id::NO_PROJECT`] for one outside projects.
+    pub fn project_of(&self, thread: &Thread) -> Id {
+        if self.is_plain(thread) {
+            Id::NO_PROJECT
+        } else {
+            wire_id(thread.project_id.as_str())
+        }
+    }
+
+    pub fn is_plain(&self, thread: &Thread) -> bool {
+        self.chats.as_ref() == Some(&thread.project_id)
+    }
+
+    /// One that a device was told about.
+    pub fn project(&self, id: &str) -> Option<&Project> {
+        self.shown_projects()
+            .find(|project| project.id.as_str() == id)
+    }
+
+    fn shown_projects(&self) -> impl Iterator<Item = &Project> {
+        self.projects
+            .iter()
+            .filter(|project| self.chats.as_ref() != Some(&project.id))
+    }
+
+    /// The folders used here, in front those used last.
+    pub fn recent(&self) -> Vec<PathBuf> {
+        let used = |project: &Project| {
+            let threads = self.threads.values();
+            let of_it = threads.filter(|thread| thread.project_id == project.id);
+            let last = of_it.map(|thread| thread.updated_at_ms).max();
+            last.unwrap_or(project.created_at_ms)
+        };
+        let mut projects: Vec<_> = self.shown_projects().collect();
+        projects.sort_by_cached_key(|project| std::cmp::Reverse(used(project)));
+        let folders = projects.iter().map(|one| PathBuf::from(&one.root_path));
+        folders.collect()
+    }
+
+    /// The projects, and the chats outside them.
+    pub fn list(&self) -> (Vec<WireProject>, Vec<WireThread>) {
+        let mut by_project: HashMap<&ProjectId, Vec<&Thread>> = HashMap::new();
+        for thread in self.threads.values().filter(|thread| is_begun(thread)) {
+            by_project
+                .entry(&thread.project_id)
+                .or_default()
+                .push(thread);
+        }
+        let mut of = |project: &ProjectId| by_project.remove(project).unwrap_or_default();
+        let projects = self.shown_projects().map(|project| {
+            let mut threads = of(&project.id);
+            threads.sort_by(|a, b| (a.created_at_ms, &a.id).cmp(&(b.created_at_ms, &b.id)));
+            let (resolved, open): (Vec<_>, Vec<_>) = threads.into_iter().partition(is_resolved);
+            let resolved = &resolved[resolved.len().saturating_sub(MAX_RESOLVED)..];
+            let threads: Vec<_> = open
+                .iter()
+                .chain(resolved)
+                .map(|one| self.row(one))
+                .collect();
+            let folder = one_line(folder_name(&project.root_path), 100);
+            WireProject {
+                id: wire_id(project.id.as_str()),
+                name: one_line(&project.name, 200),
+                icon: None,
+                folder_line: folder,
+                profile: None,
+                needs_you: threads.iter().filter(|row| row.group == "needsYou").count() as i64,
+                coordinator: None,
+                threads,
+                thread_models: None,
+                is_muted: None,
+            }
+        });
+        let projects = projects.collect();
+        let mut chats = self.chats.as_ref().map(of).unwrap_or_default();
+        // The newest first.
+        chats.sort_by(|a, b| (b.updated_at_ms, &b.id).cmp(&(a.updated_at_ms, &a.id)));
+        chats.retain(|chat| !is_resolved(chat));
+        chats.truncate(MAX_CHATS);
+        (
+            projects,
+            chats.into_iter().map(|one| self.row(one)).collect(),
+        )
+    }
+
+    fn row(&self, thread: &Thread) -> WireThread {
+        let ask = self.asks.of(&thread.id).first();
+        let is_unseen = self.is_unseen(&thread.id);
+        let said = self.words.get(&thread.id).cloned();
+        let (group, line) = if let Some(ask) = ask {
+            ("needsYou", format!("Needs you \u{00B7} {}", ask.words()))
+        } else {
+            match thread.status {
+                ThreadStatus::WaitingApproval => ("needsYou", "Needs you".to_owned()),
+                ThreadStatus::Error if thread.limit.is_some() => {
+                    ("needsYou", "Its plan\u{2019}s limit is reached".into())
+                }
+                ThreadStatus::Error => ("needsYou", "It stopped with a problem".into()),
+                ThreadStatus::Running => ("working", "Working\u{2026}".into()),
+                ThreadStatus::Archived => ("resolved", "Resolved".into()),
+                ThreadStatus::Idle if thread.is_waiting() => {
+                    ("working", "Working in the background\u{2026}".into())
+                }
+                ThreadStatus::Idle => {
+                    let group = if is_unseen { "review" } else { "idle" };
+                    (group, said.unwrap_or_else(|| ASLEEP.into()))
+                }
+            }
+        };
+        let id = wire_id(thread.id.as_str());
+        let pull = thread.pull_request.as_ref().map(|pull| pull.url.clone());
+        WireThread {
+            id,
+            label: None,
+            title: title(thread),
+            agent: thread.harness.to_string(),
+            agent_name: agent_name(thread.harness.as_str()),
+            group: group.into(),
+            line,
+            since: Some(thread.updated_at_ms as f64 / 1_000.0),
+            question: ask.map(|ask| format!("{id}|{}", ask.id())),
+            is_unseen: is_unseen.then_some(true),
+            branch: thread.workspace.branch().map(|name| one_line(name, 200)),
+            pulls: pull.map(|url| vec![url]),
+            merge: None,
+        }
+    }
+}
+
+/// A thread that somebody only opened, with nothing said in it yet, is that window's own.
+fn is_begun(thread: &Thread) -> bool {
+    thread.is_started() || !matches!(thread.status, ThreadStatus::Idle | ThreadStatus::Archived)
+}
+
+fn is_resolved(thread: &&Thread) -> bool {
+    thread.status == ThreadStatus::Archived
+}
+
+fn folder_name(path: &str) -> &str {
+    let name = path
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next();
+    name.filter(|name| !name.is_empty()).unwrap_or(path)
+}

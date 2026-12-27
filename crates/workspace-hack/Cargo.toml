@@ -29,7 +29,6 @@ chacha20 = { version = "0.10", default-features = false, features = ["rng", "xch
 chrono = { version = "0.4", features = ["serde"] }
 crc32fast = { version = "1" }
 crossbeam-utils = { version = "0.8" }
-digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 either = { version = "1", features = ["use_std"] }
 euclid = { version = "0.22", features = ["libm"] }
 fallible-iterator = { version = "0.3", features = ["std"] }
@@ -82,7 +81,6 @@ toml_datetime = { version = "1", features = ["serde"] }
 toml_edit = { version = "0.25" }
 toml_writer = { version = "1" }
 tracing-core = { version = "0.1" }
-ttf-parser = { version = "0.25", features = ["no-std-float"] }
 typenum = { version = "1", default-features = false, features = ["const-generics"] }
 usvg = { version = "0.46", default-features = false, features = ["memmap-fonts", "system-fonts", "text"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
@@ -133,6 +131,7 @@ winnow = { version = "0.7" }
 [target.aarch64-apple-darwin.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
+digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 errno = { version = "0.3" }
 gpui-component = { version = "0.9", default-features = false, features = ["tree-sitter-languages"] }
@@ -182,6 +181,7 @@ zeroize = { version = "1", features = ["derive"] }
 [target.x86_64-apple-darwin.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
+digest = { version = "0.11", features = ["alloc", "mac", "oid", "zeroize"] }
 dispatch2 = { version = "0.3", default-features = false, features = ["block2", "objc2", "std"] }
 errno = { version = "0.3" }
 gpui-component = { version = "0.9", default-features = false, features = ["tree-sitter-languages"] }

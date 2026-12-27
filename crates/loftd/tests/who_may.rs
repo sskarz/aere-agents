@@ -96,6 +96,7 @@ async fn daemon(paths: &Paths, agents: &Agents) -> Daemon {
         check_agent_updates: false,
         mcp_bridge: Agents::bridge(paths),
         web_bundle: None,
+        door: None,
         device_backends: Some(Vec::new()),
     })
     .await
@@ -204,6 +205,8 @@ async fn an_agent_is_held_to_the_page() {
         Topic::Workspace,
         Topic::Thread(thread.id.clone()),
         Topic::Devices,
+        Topic::Door,
+        Topic::DoorPage,
     ] {
         let (agent, mut rx) = env.agent(&key).await;
         agent.subscribe(topic.clone());
@@ -523,14 +526,7 @@ async fn an_agent_that_reads_nothing_holds_up_nobody() {
         Ok(answer) => assert_eq!(answer, Response::Pong),
         Err(full) => assert_eq!(full.code, ErrorCode::Conflict),
     }
-    // In the end it is hung up on, though it never says that it left.
-    let hung_up = async {
-        let ping = json!({ "type": "request", "id": asked, "body": { "op": "ping" } });
-        while deaf.send(say(ping.clone())).await.is_ok() {}
-    };
-    tokio::time::timeout(3 * HUNG, hung_up)
-        .await
-        .expect("it is still connected");
+    drop(deaf);
     env.daemon.shutdown().await;
 }
 

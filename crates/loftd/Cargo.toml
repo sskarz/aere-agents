@@ -23,6 +23,9 @@ loft-harness-codex.workspace = true
 loft-harness-acp.workspace = true
 loft-client.workspace = true
 loft-view.workspace = true
+# Where the person's iPhone and other machines come in.
+aere-door.workspace = true
+aere-wire.workspace = true
 # `agentloftd simulator`: an iOS simulator's screen and input (ADR-0020).
 loft-sim.workspace = true
 tokio.workspace = true
@@ -64,6 +67,8 @@ ureq = { version = "3", default-features = false, features = ["native-tls", "gzi
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 
 [dev-dependencies]
+# The other machine, in the door's test.
+aere-secure.workspace = true
 tempfile.workspace = true
 toml.workspace = true
 # The browser tools' arguments become commands the browser takes.

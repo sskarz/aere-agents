@@ -515,6 +515,43 @@ fn strangers_leave_tries_for_the_persons_own_machines() {
     assert_eq!(hello_only(&mut mini.gate, Way::Ssh, at(0)), later);
 }
 
+#[test]
+fn it_is_known_until_when_nobody_new_may_ask() {
+    let mut mini = Machine::sharing(true);
+    mini.gate.set_looking(true);
+    let full = |mini: &Machine, now| mini.gate.full_until(at(now));
+    let time = TRIES_TIME.as_secs();
+    for one in 0..MAX_STRANGER_TRIES as u64 {
+        assert_eq!(full(&mini, one), None);
+        hello_only(&mut mini.gate, direct(&binding()), at(one));
+    }
+    // With the first of them there is room for one again.
+    assert_eq!(full(&mini, 10), Some(at(time).steady));
+    let first = MAX_STRANGER_TRIES as u64;
+    for one in first..MAX_TRIES as u64 {
+        hello_only(&mut mini.gate, Way::Ssh, at(one));
+    }
+    assert_eq!(full(&mini, 10), Some(at(time).steady));
+    assert_eq!(full(&mini, time - 1), Some(at(time).steady));
+    assert_eq!(full(&mini, time), None);
+    let step = hello_only(&mut mini.gate, direct(&binding()), at(time));
+    assert!(matches!(step, Step::Send(_)));
+    assert_eq!(full(&mini, time), Some(at(time + 1).steady));
+
+    // Over SSH alone, and after a no.
+    let mut mini = Machine::sharing(true);
+    for one in 0..MAX_TRIES as u64 {
+        assert_eq!(full(&mini, one), None);
+        hello_only(&mut mini.gate, Way::Ssh, at(one));
+    }
+    assert_eq!(full(&mini, 10), Some(at(time).steady));
+    let mut mini = Machine::sharing(true);
+    assert_eq!(visit(&mut mini.gate, &someone(), Way::Ssh, at(0)), Ok(ASK));
+    press(&mut mini.gate, false, at(3));
+    assert_eq!(full(&mini, 12), Some(at(13).steady));
+    assert_eq!(full(&mini, 13), None);
+}
+
 /// A device that is known isn't slowed down by somebody else's tries, nor counted.
 #[test]
 fn a_known_device_needs_no_try() {

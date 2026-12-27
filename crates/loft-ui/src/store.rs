@@ -3694,6 +3694,10 @@ impl AppStore {
         #[cfg(all(test, feature = "test-support"))]
         crate::items::built::one(&thread_id, "answer");
         self.requests_just_came.borrow_mut().start_over();
+        let allowed = matches!(
+            decision,
+            DecisionKind::AllowOnce | DecisionKind::AllowSession
+        );
         self.request(
             Request::RespondRequest {
                 thread_id,
@@ -3702,7 +3706,13 @@ impl AppStore {
                 reply,
             },
             cx,
-            |_, _, _| {},
+            move |s, _, _| {
+                if allowed {
+                    // It may have been for the project's own commands: the
+                    // daemon is asked again, which keeps them.
+                    s.commands.retain(|_, listed| listed.is_none());
+                }
+            },
         );
     }
 

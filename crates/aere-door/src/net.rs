@@ -1,0 +1,464 @@
+//! The lines of machines that come without SSH: the port they come to, and one task for each.
+
+use std::cmp::Reverse;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use aere_secure::{DirectLine, Heard, Identity, Said, Side, Way, sign_of};
+use aere_wire::{DirectWord, Nearby};
+use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
+use tokio::io::{AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use crate::door::{Seat, Seats, ToLine};
+use crate::tailscale::Tailscale;
+
+/// Without a word of who it is, or without any use.
+const IDLE_TIME: Duration = Duration::from_secs(20);
+/// Somebody who takes nothing of what they are sent for this long is gone.
+const SEND_TIME: Duration = Duration::from_secs(20);
+const SEND_SIZE: usize = 64 * 1024;
+/// Or who doesn't even say that it arrived.
+#[cfg(target_os = "linux")]
+const DEAD_TIME: Duration = Duration::from_secs(30);
+/// For what they are still told, once nobody may be here any more.
+const LEAVE_TIME: Duration = Duration::from_secs(2);
+/// Who came in and hasn't said who they are.
+const MAX_STRANGERS: usize = 64;
+/// From one machine.
+const MAX_OF_ONE: usize = 8;
+const READ_SIZE: usize = 16 * 1024;
+
+/// What the lines have to know.
+pub(crate) struct Lines {
+    pub identity: Arc<Identity>,
+    pub seats: Seats,
+    /// While the page is open: anybody may know what machine this is.
+    pub is_looking: watch::Receiver<bool>,
+    /// What it says of itself then, or to the person's own machines.
+    pub about: watch::Receiver<Option<Nearby>>,
+    pub tailscale: Tailscale,
+    pub is_this_machine: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
+    pub strangers: Strangers,
+}
+
+/// The first of `ports` that is free, for all networks this machine is on.
+pub(crate) fn listen(ports: &[u16]) -> io::Result<TcpListener> {
+    let mut problem = io::Error::from(io::ErrorKind::AddrInUse);
+    for port in ports {
+        let both = SocketAddr::from((Ipv6Addr::UNSPECIFIED, *port));
+        if is_taken(*port) {
+            continue;
+        }
+        // Where there is no IPv6.
+        let old = SocketAddr::from((Ipv4Addr::UNSPECIFIED, *port));
+        match bind(both).or_else(|_| bind(old)) {
+            Ok(listener) => return Ok(listener),
+            Err(error) => problem = error,
+        }
+    }
+    Err(problem)
+}
+
+/// A Mac gives out a port for IPv6 that another program has for IPv4, and that one would get the calls.
+fn is_taken(port: u16) -> bool {
+    let there = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let wait = Duration::from_millis(200);
+    cfg!(target_os = "macos")
+        && port != 0
+        && std::net::TcpStream::connect_timeout(&there, wait).is_ok()
+}
+
+fn bind(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    if address.is_ipv6() {
+        socket.set_only_v6(false)?;
+    }
+    // On Windows this would let another program have the same port.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(64)?;
+    TcpListener::from_std(socket.into())
+}
+
+/// Until `is_over`, or nobody can say that any more. Then those who are left get what they are still told, and go.
+pub(crate) async fn accept(
+    listener: TcpListener,
+    lines: Arc<Lines>,
+    mut is_over: watch::Receiver<bool>,
+) {
+    let mut all = JoinSet::new();
+    loop {
+        tokio::select! {
+            () = over(&mut is_over) => break,
+            accepted = listener.accept() => match accepted {
+                Ok((socket, from)) => {
+                    let from = from.ip().to_canonical();
+                    // A program here, a chat's agent say, has no business on this line.
+                    if (lines.is_this_machine)(from) {
+                        continue;
+                    }
+                    if let Some(stranger) = lines.strangers.come(from) {
+                        all.spawn(serve(socket, from, stranger, lines.clone(), is_over.clone()));
+                    }
+                }
+                Err(error) => {
+                    // Too many open files, say. It would come back at once.
+                    tracing::warn!(%error, "a line couldn't be taken");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            },
+            Some(_) = all.join_next() => {}
+        }
+    }
+    drop(listener);
+    let rest = async { while all.join_next().await.is_some() {} };
+    tokio::time::timeout(LEAVE_TIME, rest).await.ok();
+}
+
+async fn over(is_over: &mut watch::Receiver<bool>) {
+    is_over.wait_for(|is| *is).await.ok();
+}
+
+/// Those who haven't said who they are. When there are too many, one makes room for the next: of the machine that has the most of them, so
+/// that nobody keeps the others out with many lines.
+#[derive(Default)]
+pub(crate) struct Strangers(Arc<Mutex<Vec<Place>>>);
+
+struct Place {
+    number: u64,
+    from: IpAddr,
+    has_asked: bool,
+    /// The person is looking at its number.
+    is_asked_about: bool,
+    leave: Arc<Notify>,
+}
+
+/// One machine may have any address of an IPv6 network.
+fn machine(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(_) => address,
+        IpAddr::V6(it) => Ipv6Addr::from_bits(it.to_bits() >> 64 << 64).into(),
+    }
+}
+
+impl Strangers {
+    fn come(&self, from: IpAddr) -> Option<Stranger> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let from = machine(from);
+        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let of = |from: IpAddr| all.iter().filter(|one| one.from == from).count();
+        if of(from) >= MAX_OF_ONE {
+            return None;
+        }
+        if all.len() >= MAX_STRANGERS {
+            // Of those the silent ones first, then the oldest.
+            let may_go = all.iter().enumerate();
+            let may_go = may_go.filter(|(_, one)| !one.is_asked_about);
+            let worth = |(at, one): &(usize, &Place)| (of(one.from), !one.has_asked, Reverse(*at));
+            let (at, _) = may_go.max_by_key(worth)?;
+            all.remove(at).leave.notify_one();
+        }
+        let leave = Arc::new(Notify::new());
+        let place = Place {
+            number,
+            from,
+            has_asked: false,
+            is_asked_about: false,
+            leave: leave.clone(),
+        };
+        all.push(place);
+        let all = self.0.clone();
+        Some(Stranger { number, all, leave })
+    }
+}
+
+/// A place among the [`Strangers`], free again when this is dropped.
+struct Stranger {
+    number: u64,
+    all: Arc<Mutex<Vec<Place>>>,
+    leave: Arc<Notify>,
+}
+
+impl Stranger {
+    fn note(&self, change: impl FnOnce(&mut Place)) {
+        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(place) = all.iter_mut().find(|one| one.number == self.number) {
+            change(place);
+        }
+    }
+}
+
+impl Drop for Stranger {
+    fn drop(&mut self) {
+        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|one| one.number != self.number);
+    }
+}
+
+/// What woke a line up.
+enum Woke {
+    Read(io::Result<usize>),
+    Told(Option<ToLine>),
+    Late,
+    /// It made room for another one, or nobody may be here any more.
+    MustGo,
+}
+
+async fn serve(
+    mut socket: TcpStream,
+    from: IpAddr,
+    stranger: Stranger,
+    lines: Arc<Lines>,
+    mut is_over: watch::Receiver<bool>,
+) {
+    if prepare(&socket).is_err() {
+        return;
+    }
+    let mut own_machine = None;
+    if let Ok(here) = socket.local_addr() {
+        let here = here.ip().to_canonical();
+        own_machine = lines.tailscale.own_machine(from, here).await;
+    }
+    let mut stranger = Some(stranger);
+    let mut line = DirectLine::new(Side::Listens);
+    let mut is_to_connect = false;
+    let mut seat: Option<Seat> = None;
+    let mut idle_since = Instant::now();
+    let mut buffer = vec![0; READ_SIZE];
+    loop {
+        // While it doesn't take what it is sent, nothing more is read from it either.
+        let out = line.outgoing();
+        if send(&mut socket, &out).await.is_err() {
+            return;
+        }
+        if let Some(seat) = &mut seat {
+            seat.sent();
+        }
+        let woke = tokio::select! {
+            read = socket.read(&mut buffer) => Woke::Read(read),
+            told = async {
+                match &mut seat {
+                    Some(seat) => seat.next().await,
+                    None => std::future::pending().await,
+                }
+            } => Woke::Told(told),
+            () = tokio::time::sleep_until(idle_since + IDLE_TIME), if seat.is_none() => Woke::Late,
+            () = async {
+                match &stranger {
+                    Some(stranger) => stranger.leave.notified().await,
+                    None => std::future::pending().await,
+                }
+            } => Woke::MustGo,
+            () = over(&mut is_over), if seat.is_none() => Woke::MustGo,
+        };
+        match woke {
+            Woke::Read(Ok(0) | Err(_)) => line.socket_ended(),
+            Woke::Read(Ok(count)) => line.take(&buffer[..count]),
+            Woke::Late | Woke::MustGo => return,
+            Woke::Told(Some(ToLine::Line(said))) => {
+                line.answer(&said);
+            }
+            Woke::Told(Some(ToLine::Asked)) => {
+                if let Some(stranger) = &stranger {
+                    stranger.note(|place| place.is_asked_about = true);
+                }
+            }
+            Woke::Told(Some(ToLine::Welcome { peer })) => {
+                let is_now = line.is_now(&peer);
+                if is_now {
+                    stranger = None;
+                }
+                if let Some(seat) = &seat {
+                    seat.is_now(is_now).await;
+                }
+            }
+            // It ended there, or there was too much to say. Whoever it was, a new line shows again who comes.
+            Woke::Told(Some(ToLine::End) | None) => {
+                drop(seat);
+                line.end_answering();
+                line.close();
+                return leave(socket, &line.outgoing()).await;
+            }
+        }
+        while let Some(heard) = line.next_heard() {
+            match heard {
+                Heard::Opened => {}
+                Heard::Word(word) => {
+                    if let Some(stranger) = &stranger {
+                        stranger.note(|place| place.has_asked = true);
+                    }
+                    match word {
+                        DirectWord::Connects {} => is_to_connect = true,
+                        DirectWord::WhoAreYou {} => {
+                            let may_know = own_machine.is_some() || *lines.is_looking.borrow();
+                            let about = lines.about.borrow().clone();
+                            let nearby = about.filter(|_| may_know);
+                            line.say(&DirectWord::Me { nearby });
+                        }
+                        DirectWord::AreYou { sign } => {
+                            let is_it = sign == sign_of(lines.identity.id());
+                            let binding = line.binding().filter(|_| is_it);
+                            let proof = binding.map(|binding| lines.identity.presence(binding));
+                            line.say(&DirectWord::ItsMe { proof });
+                        }
+                        DirectWord::Me { .. } | DirectWord::ItsMe { .. } => {}
+                    }
+                }
+                Heard::Theirs(Said::Line(said)) => {
+                    if let Some(stranger) = &stranger {
+                        stranger.note(|place| place.has_asked = true);
+                    }
+                    if seat.is_none() {
+                        let Some(binding) = line.binding().map(str::to_owned) else {
+                            return;
+                        };
+                        let way = Way::Direct {
+                            binding,
+                            is_to_connect,
+                            own_machine: own_machine.clone(),
+                        };
+                        seat = lines.seats.take(way).await;
+                    }
+                    let Some(seat) = &seat else {
+                        return;
+                    };
+                    let peer = line.peer().map(str::to_owned);
+                    seat.hear(said, peer).await;
+                }
+                Heard::Theirs(Said::End) => {
+                    seat = None;
+                    if stranger.is_none() {
+                        idle_since = Instant::now();
+                    }
+                }
+                // This machine asks nothing on a line that came in.
+                Heard::Ours(_) => {}
+                Heard::Over(_) => return,
+            }
+        }
+    }
+}
+
+async fn send(socket: &mut TcpStream, out: &[u8]) -> io::Result<()> {
+    send_within(SEND_TIME, socket, out).await
+}
+
+/// `time`: for each part that it takes. A slow network takes a long line all the same.
+async fn send_within(
+    time: Duration,
+    socket: &mut (impl AsyncWrite + Unpin),
+    mut out: &[u8],
+) -> io::Result<()> {
+    while !out.is_empty() {
+        // Windows takes all of it at once, and then nothing for as long as it is on its way.
+        let part = &out[..out.len().min(SEND_SIZE)];
+        match tokio::time::timeout(time, socket.write(part)).await?? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            sent => out = &out[sent..],
+        }
+    }
+    Ok(())
+}
+
+/// Closed while something of theirs is unread, it would take back what they were told last.
+async fn leave(mut socket: TcpStream, last: &[u8]) {
+    if send(&mut socket, last).await.is_ok() && socket.shutdown().await.is_ok() {
+        let mut rest = [0; 1024];
+        let read = async { while matches!(socket.read(&mut rest).await, Ok(1..)) {} };
+        tokio::time::timeout(LEAVE_TIME, read).await.ok();
+    }
+}
+
+/// A line that went dead without a word is noticed within half a minute.
+fn prepare(socket: &TcpStream) -> io::Result<()> {
+    socket.set_nodelay(true)?;
+    let alive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    #[cfg(not(windows))]
+    let alive = alive.with_retries(3);
+    let socket = SockRef::from(socket);
+    // Nor for what was sent and never arrived: that can take a quarter of an hour elsewhere.
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(DEAD_TIME))?;
+    socket.set_tcp_keepalive(&alive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_gone(one: &Stranger) -> bool {
+        let all = one.all.lock().expect("no test broke while it held this");
+        !all.iter().any(|place| place.number == one.number)
+    }
+
+    #[test]
+    fn one_machine_takes_only_so_many_places() {
+        let strangers = Strangers::default();
+        let from = |text: &str| strangers.come(text.parse().expect("an address"));
+        let lan: Vec<_> = (0..=MAX_OF_ONE).map(|_| from("192.0.2.7")).collect();
+        assert_eq!(lan.iter().flatten().count(), MAX_OF_ONE);
+        // With as many addresses as it likes.
+        let many = (0..=MAX_OF_ONE).map(|n| from(&format!("2001:db8::{n}")));
+        assert_eq!(
+            many.collect::<Vec<_>>().iter().flatten().count(),
+            MAX_OF_ONE
+        );
+        drop(lan);
+        assert!(from("192.0.2.7").is_some());
+    }
+
+    /// However slowly, as long as it takes something.
+    #[tokio::test]
+    async fn a_line_waits_for_whoever_still_reads() {
+        let time = Duration::from_secs(1);
+        let (mut here, mut there) = tokio::io::duplex(1);
+        let read = async {
+            for _ in 0..60 {
+                tokio::time::sleep(time / 40).await;
+                there.read_u8().await.expect("some of it");
+            }
+        };
+        let (sent, ()) = tokio::join!(send_within(time, &mut here, &[b'x'; 60]), read);
+        assert!(sent.is_ok());
+        let stuck = send_within(time / 40, &mut here, b"xx").await;
+        assert_eq!(stuck.expect_err("full").kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn whoever_has_the_most_makes_room() {
+        let strangers = Strangers::default();
+        let from = |text: &str| strangers.come(text.parse().expect("an address"));
+        let phone = from("192.0.2.1").expect("a place");
+        let asked_about = from("192.0.2.2").expect("a place");
+        asked_about.note(|place| place.is_asked_about = true);
+        let mut others = Vec::new();
+        let mut machine = 0;
+        while others.len() < MAX_STRANGERS - 2 {
+            others.push(from(&format!("198.51.100.{}", machine / 4)).expect("a place"));
+            machine += 1;
+        }
+        others[0].note(|place| place.has_asked = true);
+        let new = from("192.0.2.3").expect("room is made");
+        assert!(is_gone(&others[1]), "the oldest that said nothing");
+        assert_eq!(others.iter().filter(|one| is_gone(one)).count(), 1);
+        for one in [&phone, &asked_about, &new] {
+            assert!(!is_gone(one));
+        }
+    }
+}

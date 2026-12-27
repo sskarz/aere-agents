@@ -3,6 +3,7 @@
 //! JSON-RPC over stdio. The Agentloft MCP server is attached through
 //! `-c mcp_servers.agentloft.*` overrides.
 
+mod project_files;
 pub mod translate;
 
 use anyhow::{Context as _, Result};
@@ -11,7 +12,8 @@ use loft_harness::process::{
     Asked, Lines, MAX_LINE, StderrTail, answers, configure_group, stop_child,
 };
 use loft_harness::{
-    Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
+    Brought, Capabilities, Harness, HarnessEvent, ProjectFiles, SessionCommand, SessionConfig,
+    SessionEnds, SessionHandle,
 };
 use loft_protocol::HarnessId;
 use std::path::PathBuf;
@@ -59,6 +61,8 @@ impl Harness for CodexHarness {
         env: &std::collections::HashMap<String, String>,
         binary: Option<PathBuf>,
         cwd: &str,
+        // Asking for skills starts none of a project's servers or hooks.
+        _files: ProjectFiles,
     ) -> Result<Vec<loft_protocol::SlashCommandInfo>> {
         let binary = match binary {
             Some(b) => b,
@@ -85,6 +89,14 @@ impl Harness for CodexHarness {
                 .context("`codex` not found on PATH")?,
         };
         probe_plan_limits(&binary, env).map(Some)
+    }
+
+    fn project_files(
+        &self,
+        cwd: &std::path::Path,
+        env: &std::collections::HashMap<String, String>,
+    ) -> Vec<Brought> {
+        project_files::find(cwd, env)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -455,6 +467,9 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
         }
     }
     args.extend(cfg.extra_args.iter().cloned());
+    if let Some(trust) = project_files::trust(cfg) {
+        args.extend(["-c".into(), trust]);
+    }
     args
 }
 
@@ -473,7 +488,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    fn cfg() -> SessionConfig {
+    pub(crate) fn cfg() -> SessionConfig {
         SessionConfig {
             thread_label: "t".into(),
             cwd: ".".into(),
@@ -494,10 +509,33 @@ mod tests {
                 env: vec!["OUR_PASS".into()],
             }],
             allowed_tools: vec![],
+            project_files: ProjectFiles::BringNothing,
             standing_note: None,
             left_mode: false,
             private_dir: None,
         }
+    }
+
+    #[test]
+    fn a_folder_is_trusted_for_the_session_only_as_the_person_said() {
+        let trust = |files, mode| {
+            let mut c = cfg();
+            c.cwd = "/no such/\"folder\"".into();
+            c.permission_mode = mode;
+            c.project_files = files;
+            let args = build_args(&c);
+            args.into_iter().rfind(|a| a.starts_with("projects="))
+        };
+        let level = |level| {
+            let folder = r#"projects={"/no such/\"folder\""={trust_level=""#;
+            Some(format!("{folder}{level}\"}}}}"))
+        };
+        let mode = Some(loft_protocol::PermissionMode::AskAll);
+        assert_eq!(trust(ProjectFiles::LeftOut, mode), level("untrusted"));
+        assert_eq!(trust(ProjectFiles::LeftOut, None), level("untrusted"));
+        assert_eq!(trust(ProjectFiles::Allowed, mode), level("trusted"));
+        assert_eq!(trust(ProjectFiles::BringNothing, mode), level("trusted"));
+        assert_eq!(trust(ProjectFiles::BringNothing, None), None);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Timeline rows: user bubbles, assistant prose, collapsible reasoning,
 //! grouped tool activity with first-class approval prompts, turn footers.
 
+use crate::command_text;
 use crate::ink;
 use crate::spinner::Spinner;
 use crate::store::{AppStore, Row, ThreadState, WorkStats};
@@ -3203,6 +3204,16 @@ fn shortened(text: &str, max: usize) -> String {
 /// What a yes to `req` allows, from the call itself: its command or file,
 /// then whatever else is in it. `None` when it says nothing but a title.
 pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
+    if let Some(brought) = project_files(req) {
+        // As a project's commands are shown.
+        let shown = |(name, what): (&str, &serde_json::Value)| {
+            let what = what.as_str().map(command_text::shown);
+            (command_text::shown(name), serde_json::json!(what))
+        };
+        let brought: Vec<_> = brought.into_iter().map(shown).collect();
+        let fields = brought.iter().map(|(name, what)| (name.as_str(), what));
+        return Some(field_lines(fields.collect(), 3 * ASKED_FIELDS).join("\n"));
+    }
     let input = req.detail.get("input").filter(|v| !v.is_null())?;
     let Some(input) = input.as_object() else {
         return Some(shortened(&input.to_string(), ASKED_COMMAND_CHARS));
@@ -3245,8 +3256,27 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
             _ => !value.is_null(),
         })
         .map(|(key, value)| (key.as_str(), value));
-    let more: Vec<_> = more.collect();
-    for (key, value) in more.iter().take(ASKED_FIELDS) {
+    lines.extend(field_lines(more.collect(), ASKED_FIELDS));
+    if let Some(diff) = diff.and_then(|diff| diff.as_str()) {
+        lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// What a project's own files bring, when `req` asks about that: each
+/// thing's name, and what it is.
+fn project_files(req: &RuntimeRequest) -> Option<Vec<(&str, &serde_json::Value)>> {
+    let brought = req.detail.get("project_files")?.as_array()?;
+    let named = brought
+        .iter()
+        .map(|b| Some((b.get(0)?.as_str()?, b.get(1)?)));
+    named.collect()
+}
+
+/// A line for each of the first `most` fields, and the names of the rest.
+fn field_lines(fields: Vec<(&str, &serde_json::Value)>, most: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (key, value) in fields.iter().take(most) {
         let value = match value.as_str() {
             Some(s) => s.to_owned(),
             None => value.to_string(),
@@ -3257,15 +3287,12 @@ pub(crate) fn asked_for(req: &RuntimeRequest, cwd: &str) -> Option<String> {
         let value = shortened(&value, ASKED_FIELD_CHARS);
         lines.push(format!("{key}: {}", value.replace('\n', "\n    ")));
     }
-    if more.len() > ASKED_FIELDS {
-        let names: Vec<&str> = more[ASKED_FIELDS..].iter().map(|(key, _)| *key).collect();
+    if fields.len() > most {
+        let names: Vec<&str> = fields[most..].iter().map(|(key, _)| *key).collect();
         let names = shortened(&names.join(", "), ASKED_FIELD_CHARS);
-        lines.push(format!("… and {} more: {names}", more.len() - ASKED_FIELDS));
+        lines.push(format!("… and {} more: {names}", fields.len() - most));
     }
-    if let Some(diff) = diff.and_then(|diff| diff.as_str()) {
-        lines.push(format!("change:\n{}", shortened(diff, ASKED_COMMAND_CHARS)));
-    }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    lines
 }
 
 /// All of what a yes to `req` allows, when it fits a line: only then can it
@@ -3302,7 +3329,8 @@ fn shows_its_command(req: &RuntimeRequest) -> bool {
 /// Whose request a card is, when a subagent asks: the title is an agent's.
 pub(crate) fn subagent_asks(title: &str) -> String {
     // Nor does it end the quotes it stands in.
-    let title = title.replace('\n', " ⏎ ").replace(['“', '”'], "\"");
+    const QUOTES: [char; 10] = ['“', '”', '„', '‟', '❝', '❞', '〝', '〞', '〟', '\u{ff02}'];
+    let title = title.replace('\n', " ⏎ ").replace(QUOTES, "\"");
     let title = shortened(&title, 120);
     format!("Subagent “{title}” asks")
 }
@@ -3337,13 +3365,25 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     let shell = ["Bash", "Shell"].contains(&tool);
     let command = req.detail.pointer("/input/command");
     let runs = shell || (command.is_some_and(|c| c.is_string()) && !tool.starts_with("mcp__"));
+    // The agent's words keep to their line: a break in them could pass for
+    // another line of the card.
+    let line = |text: &str, max| shortened(&text.replace('\n', " ⏎ "), max);
+    // The engine's own question. An agent's always has the call with it.
+    let own = text("ask").filter(|_| {
+        !["tool", "input"]
+            .iter()
+            .any(|k| req.detail.get(k).is_some())
+    });
     let headline = match req.kind {
         RequestKind::Question => format!("{agent} has a question"),
         RequestKind::Plan => format!("{agent} has a plan"),
         RequestKind::Secret => format!("{agent} requests a secret"),
         _ if runs => "Run this command?".to_owned(),
+        _ if project_files(req).is_some() => "Use this project's settings?".to_owned(),
         RequestKind::FileChangeApproval => "Edit this file?".to_owned(),
-        RequestKind::ToolApproval => "Use this tool?".to_owned(),
+        RequestKind::ToolApproval => {
+            own.map_or_else(|| "Use this tool?".to_owned(), |ask| line(ask, 200))
+        }
     };
     let asks = matches!(
         req.kind,
@@ -3355,10 +3395,7 @@ fn asked_lines(req: &RuntimeRequest, cwd: &str, agent: &str) -> AskedLines {
     let again = first.is_some_and(|first| {
         shell && req.title.split_once(": ").map(|(_, t)| single_line(t, 160)) == Some(first)
     });
-    // The agent's words keep to their line: a break in them could pass for
-    // another line of the card.
-    let line = |text: &str, max| shortened(&text.replace('\n', " ⏎ "), max);
-    let title = (!again).then(|| line(&req.title, 300));
+    let title = (!again && own.is_none()).then(|| line(&req.title, 300));
     let mut notes = Vec::new();
     if asks {
         // Under what name the agent asks, when that isn't the call.
@@ -3510,6 +3547,8 @@ pub(crate) fn approval_card(
                         .child(crate::brand::agent_logo(harness.as_str(), px(17.), p))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(asked.headline),
                         ),
@@ -4309,6 +4348,27 @@ mod tests {
             decision_words(&req, DecisionKind::AllowSession),
             DecisionKind::AllowSession.label()
         );
+        // The engine's own question is the headline, for as long as it is.
+        let mut own = asks(
+            RequestKind::ToolApproval,
+            "Agentloft: use a.example",
+            json!({"ask": "Use a.example?\nYes\u{202e}", "decision_reason": "why",
+                   "covers": "a.example"}),
+        );
+        own.options.push(DecisionKind::AllowSession);
+        let lines = asked_lines(&own, "/w", "Codex");
+        assert_eq!(lines.headline, "Use a.example? ⏎ Yes\\u{202e}");
+        assert_eq!((lines.title, lines.body), (None, None));
+        let notes = ["why", "“Allow for session” covers a.example"];
+        assert_eq!(lines.notes, notes);
+        // An agent's never is.
+        for call in ["tool", "input"] {
+            own.detail[call] = serde_json::Value::Null;
+            let lines = asked_lines(&own, "/w", "Codex");
+            assert_eq!(lines.headline, "Use this tool?");
+            assert_eq!(lines.title.unwrap(), "Agentloft: use a.example");
+            own.detail.as_object_mut().unwrap().remove(call);
+        }
         // Only a title.
         req.detail = json!({"tool": "Shell", "input": {}});
         let lines = asked_lines(&req, "/w", "Codex");
@@ -4324,6 +4384,30 @@ mod tests {
         assert_eq!(lines.notes, notes);
         req.title = "MCP: x · delete".into();
         assert_eq!(asked_lines(&req, "/w", "Codex").notes[0], "Tool: wipe");
+    }
+
+    #[test]
+    fn what_a_project_brings_is_listed_on_its_card() {
+        use serde_json::json;
+        let brings = json!([[".mcp.json · db", "npx db"], ["a.toml", "x = 1\ny = 2"]]);
+        let detail = json!({"project_files": brings, "decision_reason": "why"});
+        let mut req = asks(RequestKind::ToolApproval, "Project settings", detail);
+        let lines = asked_lines(&req, "/w", "Codex");
+        assert_eq!(lines.headline, "Use this project's settings?");
+        assert_eq!(lines.title.unwrap(), "Project settings");
+        let body = ".mcp.json · db: npx db\na.toml: x = 1\n    y = 2";
+        assert_eq!(lines.body.unwrap(), body);
+        assert_eq!(lines.notes, ["why"]);
+        // Not to be answered from a list, and none of it hides.
+        assert_eq!(asked_in_a_line(&req, "/w"), None);
+        let many = 3 * ASKED_FIELDS + 1;
+        req.detail["project_files"] = (0..many).map(|n| json!([format!("k{n}"), "x"])).collect();
+        let body = asked_for(&req, "/w").unwrap();
+        assert!(body.ends_with("k59: x\n… and 1 more: k60"), "{body}");
+        let far = format!("a{}b\u{200b}", " ".repeat(99));
+        req.detail["project_files"] = json!([["k", far]]);
+        let body = asked_for(&req, "/w").unwrap();
+        assert_eq!(body, "k: a [99 blanks] b\\u{200b}");
     }
 
     #[test]

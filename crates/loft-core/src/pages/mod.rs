@@ -156,6 +156,8 @@ pub struct Pages {
     /// Addresses no page reaches ([`Pages::keep_from`]), from the next
     /// start of a browser on.
     kept_from: Mutex<Vec<String>>,
+    /// The same, for as long as the daemon runs ([`Pages::always_keep_from`]).
+    always_kept_from: std::sync::OnceLock<Vec<String>>,
     /// The daemon is going down: no browser starts any more.
     over: AtomicBool,
 }
@@ -490,7 +492,7 @@ impl Pages {
         let mut idle = self.running();
         idle.retain(|browser| lock(&browser.pages).is_empty());
         end_all(idle, "The browser was idle.").await;
-        let kept_from = lock(&self.kept_from).clone();
+        let kept_from = self.kept_from();
         let browser = Browser::start(executable, profile, &kept_from, bus).await?;
         // Known before it is ready: whoever asked may stop waiting, and then
         // it is ended, and the next one waits for that.
@@ -555,7 +557,8 @@ impl Pages {
         // A dot at the end says the same name in another way.
         wanted.extend(names.iter().flat_map(|n| [n.clone(), format!("{n}.")]));
         let _nobody_opens = self.opening.lock().await;
-        *lock(&self.kept_from) = wanted.clone();
+        *lock(&self.kept_from) = wanted;
+        let wanted = self.kept_from();
         let mut others = self.running();
         others.retain(|browser| browser.kept_from != wanted);
         end_all(others, "The browser starts again, as web access changed.").await;
@@ -564,6 +567,18 @@ impl Pages {
     /// The listener is gone: the next browser may go anywhere.
     pub fn keep_from_nothing(&self) {
         lock(&self.kept_from).clear();
+    }
+
+    /// No page reaches these ports either, whatever listens there and when.
+    /// Said once, before there is a browser.
+    pub fn always_keep_from(&self, ports: &[u16]) {
+        let ports = ports.iter().map(|port| format!("*:{port}")).collect();
+        self.always_kept_from.set(ports).ok();
+    }
+
+    fn kept_from(&self) -> Vec<String> {
+        let always = self.always_kept_from.get().into_iter().flatten().cloned();
+        always.chain(lock(&self.kept_from).clone()).collect()
     }
 
     /// One of the thread's tabs (see [`Which`]), opening it (and the
@@ -2579,6 +2594,16 @@ mod tests {
         pages.keep_from(kept, &["desk.example".into()]).await;
         assert!(pages.info(&last.unwrap()).is_some());
         pages.shutdown().await;
+    }
+
+    #[test]
+    fn some_ports_are_kept_from_for_good() {
+        let pages = Pages::default();
+        pages.always_keep_from(&[1, 2]);
+        *lock(&pages.kept_from) = vec!["*:3".into()];
+        assert_eq!(pages.kept_from(), ["*:1", "*:2", "*:3"]);
+        pages.keep_from_nothing();
+        assert_eq!(pages.kept_from(), ["*:1", "*:2"]);
     }
 
     /// The whole path against a real browser: a page opens, is pictured,
