@@ -9,7 +9,7 @@ use crate::{Core, CoreResult, handoff};
 use loft_git::worktree as wt;
 use loft_protocol::{
     DiffScope, ErrorBody, ErrorCode, Event, ForkKind, HarnessId, Item, ItemBody, ItemId,
-    ItemStatus, Response, Thread, ThreadId, ThreadParent, ThreadStatus, ThreadWorkspace,
+    ItemStatus, Response, StartedBy, Thread, ThreadId, ThreadParent, ThreadStatus, ThreadWorkspace,
 };
 use loft_store::now_ms;
 use std::path::{Path, PathBuf};
@@ -221,6 +221,7 @@ impl Core {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -397,6 +398,7 @@ impl Core {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: self.role_in(&self.project(&parent.project_id)?, StartedBy::Person)?,
         };
         let mut events = vec![Event::ThreadCreated {
             thread: thread.clone(),

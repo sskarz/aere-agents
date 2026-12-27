@@ -318,6 +318,24 @@ pub fn is_dirty(dir: &Path) -> Result<bool> {
     Ok(!out.is_empty())
 }
 
+/// The files [`is_dirty`] is about, as git names them.
+pub fn uncommitted(dir: &Path) -> Result<Vec<String>> {
+    let out = run(git(dir).args(["status", "--porcelain", "-z", "--untracked-files=normal"]))?;
+    let mut files = Vec::new();
+    let mut entries = out.split('\0');
+    while let Some(entry) = entries.next() {
+        let Some((state, file)) = entry.split_at_checked(3) else {
+            continue;
+        };
+        // A renamed or copied file is followed by its earlier name.
+        if state.contains(['R', 'C']) {
+            entries.next();
+        }
+        files.push(file.to_owned());
+    }
+    Ok(files)
+}
+
 /// What `git worktree remove [--force] <path>` does, without waiting for
 /// the files to go; the branch is kept. Without `force`, a worktree with
 /// changes or untracked files is refused, as git refuses it.

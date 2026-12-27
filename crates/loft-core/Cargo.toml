@@ -8,6 +8,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Projects (projects.rs): what a coordinator hears, and its agents' tools.
+aere-inbox.workspace = true
+aere-tools.workspace = true
+aere-wire.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true
 loft-page-script.workspace = true
@@ -54,6 +58,7 @@ command-fds = { version = "0.3.3", features = ["tokio"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+loft-store = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 # One build of each dependency whatever the cargo command (.config/hakari.toml).

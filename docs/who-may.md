@@ -24,19 +24,23 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 - **no**: refused.
 - **yes**: allowed; it touches no thread, or only what the note says.
 - **own**: for its own thread only.
-- **started**: for threads it started only.
 - **project**: for threads of its project, those it started or was started from, and those the person named to it with @ in a message of their own. Chats without a project share nothing.
 - **asks**: the person is asked in the agent's thread first, and shown what they say yes to (of a long prompt, its beginning and how long it is). In full access they aren't, except for a secret.
-- **asks unless started**: the same for a thread of its project; one it started is stopped at once.
 
 What it may then do depends on its thread's permission mode: `crates/loft-core/src/agent_limits.rs`. Besides:
 
 - It gives nothing more than it has: a thread it starts, an automation it saves and the thread that one goes on in get no more than its own mode. Should the person give that thread more later, an automation an agent saved last starts a new one.
 - For a thread it starts in a new worktree, the project's setup command is asked about each time, below full access.
-- At most eight threads it started run at once, those it writes to again among them.
 - A phone of the person's plugged in to this computer is asked about, below full access. A yes holds for the session.
-- What it writes to another thread is 256 KB at most, a message 32 MB, and all of its programs together have 64 requests running at most.
+- An automation's prompt is 256 KB at most, a message to the engine 32 MB, and all of its programs together have 64 requests running at most.
 - The browser it drives doesn't reach the engine's own web page at its port or names. When web access is turned on or changed, that browser starts again and its tabs close.
+
+**A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has none. With them an agent
+
+- lists and reads the threads of its project, and writes to them; only to one with no more than its own mode. A coordinator also writes to another project's coordinator, by that project's name.
+- starts threads and puts them away, if it is the coordinator. Six are open at once at most. It stops one at work only in a turn that the person's own message began.
+- is named, by the engine, as the one who wrote: nothing it writes arrives as the person's. Where the person's message is passed on, the engine takes it from the chat.
+- can send so much in a minute, and two agents write to and fro only so often before the person writes. All lengths have limits (`aere_tools::limits`).
 
 **A browser elsewhere** is the person at another computer, held back where that computer could do harm on this one:
 
@@ -93,20 +97,25 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 |---|---|---|---|
 | `create_chat` | no | yes | |
 | `create_thread` | no | yes | |
-| `spawn_thread` | own | no | In its own project or as a chat, with no more than its own mode |
+| `open_coordinator` | no | yes | The one chat that plans a project's work |
+| `press_card` | no | yes | The person's answer on a card in the coordinator's chat |
+| `set_thread_resolved` | no | yes | |
+| `agent_tools` | yes | no | The project's tools its own chat has |
+| `agent_tool_call` | yes | no | A call of one of those: see *A project's own tools* |
+| `spawn_thread` | no | no | agentloft's own. Agents start threads with their project's tools |
 | `send_message` | no | limits | Speaks as the person. Elsewhere: no file by its path |
-| `steer` | started | limits | The same. An agent: only a thread with no more than its own mode, and no files |
+| `steer` | no | limits | The same |
 | `enqueue` | no | limits | The same |
 | `dequeue` | no | yes | |
 | `move_queued` | no | yes | |
 | `send_queued` | no | yes | |
 | `resume_at_reset` | no | yes | |
-| `interrupt` | asks unless started | yes | Stops the running turn |
+| `interrupt` | no | yes | Stops the running turn |
 | `stop_subagent` | no | yes | |
 | `respond_request` | no | yes | The person's answer to an approval or a question |
-| `list_threads` | own | no | Lists only what it may read |
+| `list_threads` | no | no | agentloft's own, as above |
 | `read_thread` | project | no | |
-| `thread_outcome` | project | no | |
+| `thread_outcome` | own | no | What it runs with |
 | `get_diff` | project | yes | |
 | `thread_items` | no | yes | |
 | `search_threads` | no | yes | |

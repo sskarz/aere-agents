@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Client-side mirrors of daemon projections. Pure data; the UI wraps these in
 //! GPUI entities.
 
@@ -327,6 +328,7 @@ mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         };
         let item = Item {
             id: ItemId::new(),

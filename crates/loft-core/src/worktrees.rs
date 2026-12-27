@@ -598,6 +598,7 @@ impl Core {
         self.commit(vec![Event::ThreadDeleted {
             thread_id: id.clone(),
         }])?;
+        self.clear_cards_about(&thread.project_id, id);
         Ok(Response::Ok)
     }
 

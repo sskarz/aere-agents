@@ -8,7 +8,7 @@ use aere_wire::Question;
 use crate::desk::{Desk, chance, id, lines, named};
 
 fn open(saved: &[u8]) -> Result<Inbox, Unreadable> {
-    Inbox::open(Duration::from_secs(1), saved, 0, chance(9))
+    Inbox::open(Duration::from_secs(1), saved, 0, &[], chance(9))
 }
 
 #[test]
@@ -54,6 +54,22 @@ fn a_thread_that_was_cut_off_is_told_as_failed() {
     desk.restart();
     desk.after(600);
     assert_eq!(desk.ends().len(), 2, "once");
+}
+
+#[test]
+fn a_thread_that_gets_its_message_again_is_told_once() {
+    let mut desk = Desk::with_threads(2);
+    desk.restart_with(&[id(1)]);
+    let ends = desk.ends();
+    assert_eq!(ends, ["Failed: Aere restarted while it worked."], "only t2");
+    desk.hear(Event::TurnStarted {
+        thread: id(1),
+        for_person: false,
+    });
+    desk.end(1, TurnEnd::Finished);
+    assert_eq!(desk.ends().len(), 2);
+    desk.after(20);
+    assert_eq!(lines(desk.last_told()).len(), 2);
 }
 
 #[test]
@@ -110,7 +126,7 @@ fn a_step_that_was_done_is_not_done_again() {
     for count in 0..=2 {
         let done = desk.done + count as u64;
         let mut inbox =
-            Inbox::open(Duration::ZERO, &desk.saved, done, chance(9)).expect("an inbox");
+            Inbox::open(Duration::ZERO, &desk.saved, done, &[], chance(9)).expect("an inbox");
         inbox.to_save();
         let left = inbox.next().map(|step| step.number);
         assert_eq!(left.filter(|number| *number <= done), None);
@@ -288,7 +304,7 @@ fn what_a_thread_said_after_its_turn_survives() {
 #[test]
 fn an_older_file_never_repeats_a_number() {
     let desk = Desk::new();
-    let mut inbox = Inbox::open(Duration::ZERO, &desk.saved, 90, chance(9)).expect("an inbox");
+    let mut inbox = Inbox::open(Duration::ZERO, &desk.saved, 90, &[], chance(9)).expect("an inbox");
     let about = crate::desk::about(1, "Task");
     inbox.hear(
         Duration::ZERO,
@@ -299,7 +315,7 @@ fn an_older_file_never_repeats_a_number() {
     );
     inbox.to_save();
     assert_eq!(inbox.next().map(|step| step.number), Some(91));
-    let far = Inbox::open(Duration::ZERO, &desk.saved, u64::MAX, chance(9));
+    let far = Inbox::open(Duration::ZERO, &desk.saved, u64::MAX, &[], chance(9));
     assert_eq!(far.err(), Some(Unreadable), "no room to go on");
 }
 

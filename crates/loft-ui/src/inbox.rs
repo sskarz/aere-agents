@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Needs-Attention Inbox (Mission Control): aggregates every thread across all
 //! projects that needs a decision or review — pending approvals/questions,
 //! failing PR checks or changes requested, usage-limit pauses, failed turns,
@@ -722,6 +723,7 @@ mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         }
     }
 

@@ -119,7 +119,9 @@ impl Core {
             .with_store(|s| s.items(id))?
             .iter()
             .filter_map(|i| match &i.body {
-                ItemBody::UserMessage { text, .. } => Some(text),
+                ItemBody::UserMessage {
+                    text, from: None, ..
+                } => Some(text),
                 _ => None,
             })
             .flat_map(|t| loft_protocol::thread_ref::ids(t))

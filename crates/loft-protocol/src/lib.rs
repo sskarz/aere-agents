@@ -1059,6 +1059,41 @@ pub enum Request {
     ListVerifyChecks {
         project_id: ProjectId,
     },
+    // -- projects: the coordinator and its threads --------------------------
+    /// The project's coordinator, made if it has none yet (with `harness`,
+    /// or the project's own default). Always the same chat, whoever asks
+    /// (`Response::Thread`).
+    OpenCoordinator {
+        project_id: ProjectId,
+        harness: HarnessId,
+    },
+    /// The person's answer on a card in the coordinator's chat, to what one
+    /// of the project's threads (or the coordinator) asks. `NotFound` if it
+    /// isn't waiting any more, or if that can't be answered there: a card
+    /// that can't show all of what it asks for takes only a no.
+    PressCard {
+        project_id: ProjectId,
+        /// The chat that asks, and its request, as the card names them.
+        thread_id: ThreadId,
+        request_id: RequestId,
+        press: CardPress,
+    },
+    /// A thread of a project is done, or isn't after all
+    /// (`Response::Thread`).
+    SetThreadResolved {
+        thread_id: ThreadId,
+        resolved: bool,
+    },
+    /// What this agent can call, and what it is told of its part
+    /// (`Response::Json`: `tools` and `instructions`, as MCP has them).
+    AgentTools,
+    /// An agent's call of one of those tools, as it came. Answers with the
+    /// call's MCP result (`Response::Json`), refusals too.
+    AgentToolCall {
+        name: String,
+        #[serde(default)]
+        arguments: serde_json::Value,
+    },
     /// Run one or all `[[verify]]` verification gates in `thread_id`'s working
     /// directory (`Response::VerifyResults`).
     RunVerify {
@@ -1066,6 +1101,23 @@ pub enum Request {
         #[serde(default)]
         check: Option<String>,
     },
+}
+
+/// What the person pressed (or typed) on a card.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CardPress {
+    AllowOnce,
+    Deny,
+    /// Which of the question's choices, from 0.
+    Choices {
+        picked: Vec<usize>,
+    },
+    /// Their own words.
+    Words {
+        text: String,
+    },
+    Skip,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

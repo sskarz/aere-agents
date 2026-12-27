@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Workbench services on the core: scoped file access, diffs from
 //! checkpoints, and agent-facing thread queries (ADR-0013).
 
@@ -602,7 +603,7 @@ impl Core {
             Default::default();
         for item in items {
             let (text, from_user) = match &item.body {
-                ItemBody::UserMessage { text, .. } => (text, true),
+                ItemBody::UserMessage { text, from, .. } => (text, from.is_none()),
                 ItemBody::AssistantMessage { text } => (text, false),
                 _ => continue,
             };

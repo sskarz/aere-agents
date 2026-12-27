@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! The main window: an integrated sidebar (search, projects → threads,
 //! status), a breadcrumb header, the conversation timeline and a floating
 //! composer.
@@ -9902,7 +9903,10 @@ fn turn_peek(items: &[loft_protocol::Item], message: usize) -> (String, String) 
 
 /// A turn's card: `message` (the user's) and `reply`, the agent's last.
 fn peek_text(item: &loft_protocol::Item, reply: Option<&str>) -> (String, String) {
-    let loft_protocol::ItemBody::UserMessage { text, attachments } = &item.body else {
+    let loft_protocol::ItemBody::UserMessage {
+        text, attachments, ..
+    } = &item.body
+    else {
         return Default::default();
     };
     let title = text

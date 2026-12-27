@@ -624,7 +624,13 @@ async fn recovery_after_crash_interrupts_running_turns() {
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Its agent has begun.
+    let has_said = |item: &loft_protocol::Item| matches!(&item.body, ItemBody::AssistantMessage { text } if !text.is_empty());
+    wait_for(&f.core, &thread.id, |thread, _| {
+        let items = f.core.with_store(|s| s.items(&thread.id)).unwrap();
+        items.iter().any(has_said)
+    })
+    .await;
 
     // Simulate a crash: open a second core on the same database.
     let core2 = Core::new(
@@ -3487,23 +3493,6 @@ async fn agents_never_grant_more_than_their_own_mode() {
     };
     set_mode(PermissionMode::ReadOnly).await.unwrap();
     let forbidden = |r: CoreResult<Response>| matches!(r, Err(e) if e.code == ErrorCode::Forbidden);
-    let spawn = |mode: Option<PermissionMode>| {
-        core.handle_agent(
-            Request::SpawnThread {
-                from: thread.id.clone(),
-                prompt: "look around".into(),
-                title: None,
-                harness: None,
-                model: None,
-                effort: None,
-                permission_mode: mode,
-                worktree: false,
-                top_level: false,
-                chat: false,
-            },
-            &agent,
-        )
-    };
     let automation = |mode: Option<PermissionMode>| {
         core.handle_agent(
             Request::SaveAutomation {
@@ -3527,12 +3516,7 @@ async fn agents_never_grant_more_than_their_own_mode() {
         )
     };
 
-    // A read-only thread starts nothing that may do more.
-    assert!(forbidden(spawn(Some(PermissionMode::FullAccess)).await));
-    let Response::Thread { thread: child } = spawn(None).await.unwrap() else {
-        panic!()
-    };
-    assert_eq!(child.permission_mode, Some(PermissionMode::ReadOnly));
+    // A read-only thread makes nothing that may do more.
     assert!(forbidden(
         automation(Some(PermissionMode::FullAccess)).await
     ));
@@ -3544,27 +3528,6 @@ async fn agents_never_grant_more_than_their_own_mode() {
         answer_agent(&core, &thread.id, DecisionKind::AllowOnce)
     );
     made.unwrap();
-
-    // A thread it started that the person has since given more isn't one it
-    // can work through.
-    let steer = || {
-        core.handle_agent(
-            Request::Steer {
-                thread_id: child.id.clone(),
-                text: "go on".into(),
-                attachments: vec![],
-            },
-            &agent,
-        )
-    };
-    steer().await.unwrap();
-    core.handle(Request::SetPermissionMode {
-        thread_id: child.id.clone(),
-        mode: Some(PermissionMode::Auto),
-    })
-    .await
-    .unwrap();
-    assert!(forbidden(steer().await));
 
     // Declined, it isn't made.
     let (made, _) = tokio::join!(

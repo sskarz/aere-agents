@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Kanban Board view for threads: groups all non-archived threads across
 //! projects into four live columns — Active, Needs Input, In Review, and
 //! Ready/Done — with 1-click navigation, PR inspection, and quick archiving.
@@ -488,6 +489,7 @@ mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         }
     }
 

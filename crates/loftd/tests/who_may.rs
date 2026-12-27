@@ -439,21 +439,12 @@ async fn an_agent_asks_for_so_much_at_once() {
     let env = Env::start().await;
     let (app, _rx) = env.app().await;
     let thread = env.thread(&app, "here").await;
-    let sibling = env.thread(&app, "here").await;
     let key = env.agents.key(&env.paths, &thread.id).await;
     let (agent, _rx) = env.agent(&key).await;
     let (second, _rx) = env.agent(&key).await;
-    let long = Request::SpawnThread {
-        from: thread.id.clone(),
-        prompt: "x".repeat(MAX_AGENT_FRAME_LEN),
-        title: None,
-        harness: None,
-        model: None,
-        effort: None,
-        permission_mode: None,
-        worktree: false,
-        top_level: false,
-        chat: false,
+    let long = Request::AgentToolCall {
+        name: "report".into(),
+        arguments: serde_json::json!({ "text": "x".repeat(MAX_AGENT_FRAME_LEN) }),
     };
     let long = ask(&agent, long).await.unwrap_err();
     assert_eq!(long.code, ErrorCode::BadRequest);
@@ -462,8 +453,11 @@ async fn an_agent_asks_for_so_much_at_once() {
     // Each waits for the person's answer.
     let waiting: Vec<_> = (0..64)
         .map(|_| {
-            agent.request(Request::Interrupt {
-                thread_id: sibling.id.clone(),
+            agent.request(Request::RequestSecret {
+                thread_id: thread.id.clone(),
+                label: "A password".into(),
+                reason: String::new(),
+                target: Default::default(),
             })
         })
         .collect();

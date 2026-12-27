@@ -1,0 +1,1874 @@
+// Added for Aere Agents.
+//! Projects at work: each has one coordinator, a chat that stays, and
+//! numbered threads whose news reach it with no window open.
+//!
+//! What the coordinator hears, and when, is `aere-inbox`'s to say. Here it is
+//! told what happens, and what it says is to be done is done:
+//!
+//! - [`Core::commit_step`] is the one way events are written down. It tells
+//!   the inboxes about them and writes what they are after that in the same
+//!   transaction, so that a daemon killed at any point has both or neither.
+//! - A step ([`aere_inbox::Step`]) writes its number down with what it does
+//!   ([`StepDone`]): it is done once, whenever the daemon is killed.
+//! - [`Core::spawn_projects`] does the steps, and wakes when an inbox wants
+//!   to be told the time. With nothing to do it sleeps.
+//!
+//! Lock order: the state here, then the store. Nothing commits while it
+//! holds either.
+
+use crate::thread::{Outgoing, Room, ThreadCmd};
+use crate::{BusMsg, Core, CoreResult, forks::harness_display, internal, lock};
+use aere_inbox::{About, Chat, Do, Inbox, Origin, Press, Reply, Settled, Shown, TurnEnd, Typed};
+use aere_inbox::{NotForwarded, Report, Reported, Talk, Wants};
+use aere_tools::answer::Sender;
+use aere_wire::{CardKind, Choice, Id, PLAN_KIND};
+use loft_protocol::{
+    AttachmentRef, CardPress, DecisionKind, ErrorBody, ErrorCode, Event, EventEnvelope, HarnessId,
+    ItemBody, ItemId, ItemStatus, MessageFrom, ProjectId, Question, QuestionAnswer, QueuedMessage,
+    RequestId, RequestKind, RequestReply, RequestStatus, Response, RuntimeRequest, StartedBy,
+    Thread, ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus,
+};
+use loft_store::{InboxWrite, Store, now_ms};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+use tokio::sync::{Notify, broadcast};
+use uuid::Uuid;
+
+/// Why a turn that ran when the daemon ended is over.
+pub(crate) const RESTARTED: &str = "Agentloft daemon restarted during this turn";
+/// A coordinator whose turn was cut off so often in a row isn't started
+/// again by itself: it may be what ends the daemon.
+const MAX_CUT_OFF: usize = 3;
+/// What an agent said it still runs is over, and it may begin a turn about
+/// it: for so long that turn belongs to it.
+const AFTER_TASKS: Duration = Duration::from_secs(8);
+/// Of an alarm that is due: never a busy loop.
+const SHORTEST_SLEEP: Duration = Duration::from_millis(20);
+/// The computer may have slept since: look at the clock again.
+const LONGEST_SLEEP: Duration = Duration::from_secs(60);
+
+/// The step of a project's inbox that a commit does.
+#[derive(Debug, Clone)]
+pub(crate) struct StepDone {
+    project: ProjectId,
+    number: u64,
+}
+
+/// For a person who is away. Piece 13 sends it to their phone.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// In place of one with the same project and key.
+    Show {
+        project: ProjectId,
+        key: String,
+        title: String,
+        body: String,
+    },
+    Clear {
+        project: ProjectId,
+        key: String,
+    },
+}
+
+/// How long the daemon has run, the time the computer slept included. Never
+/// goes back, whatever happens to the wall clock.
+struct Clock {
+    instant: Instant,
+    wall: SystemTime,
+    now: Duration,
+    /// Tests let hours pass.
+    speed: u32,
+}
+
+impl Clock {
+    fn new(speed: u32) -> Self {
+        Self {
+            instant: Instant::now(),
+            wall: SystemTime::now(),
+            now: Duration::ZERO,
+            speed: speed.max(1),
+        }
+    }
+
+    fn now(&mut self) -> Duration {
+        let (instant, wall) = (Instant::now(), SystemTime::now());
+        let ran = instant.duration_since(self.instant);
+        // Some systems stop the first clock while the computer sleeps.
+        let passed = wall.duration_since(self.wall).unwrap_or_default().max(ran);
+        (self.instant, self.wall) = (instant, wall);
+        self.now += passed * self.speed;
+        self.now
+    }
+}
+
+pub(crate) struct Projects {
+    state: Mutex<State>,
+    wake: Notify,
+    notices: broadcast::Sender<Notice>,
+    /// Held while a coordinator is looked for and made: two apps that ask at
+    /// once get the same one.
+    opening: tokio::sync::Mutex<()>,
+}
+
+struct State {
+    clock: Clock,
+    talk: Talk,
+    names: HashMap<ProjectId, String>,
+    homes: HashMap<ProjectId, Home>,
+    chats: HashMap<ThreadId, Known>,
+    /// The person's apps that are connected.
+    apps: usize,
+    on_screen: HashMap<ThreadId, usize>,
+}
+
+/// One project.
+struct Home {
+    inbox: Inbox,
+    /// The inbox as it is to be written down, when that didn't work yet.
+    unwritten: Option<Vec<u8>>,
+    coordinator: Option<ThreadId>,
+    /// The person's newest message that the coordinator got, for the threads
+    /// it is passed on to.
+    latest: Option<Outgoing>,
+    forms: HashMap<Id, Form>,
+    /// Steps are done one after the other.
+    doing: Arc<tokio::sync::Mutex<()>>,
+    is_called: bool,
+}
+
+/// What is known of a chat of a project, to say what an event changed.
+struct Known {
+    project: ProjectId,
+    id: Id,
+    is_coordinator: bool,
+    /// The inbox was told that it started.
+    is_started: bool,
+    title: String,
+    is_resolved: bool,
+    tasks: usize,
+    tasks_ended: Option<Duration>,
+    turn: Option<TurnId>,
+    /// The person wrote the message of the running turn.
+    is_persons: bool,
+    is_quiet: bool,
+    /// The agent began the running turn by itself, about its background work.
+    is_own_turn: bool,
+    declined_plan: bool,
+    has_failed: bool,
+    queue: usize,
+    /// The person wrote one that waits.
+    persons_wait: bool,
+    /// Its agent was told, in this turn, that it left changes uncommitted.
+    told_uncommitted: bool,
+}
+
+/// A request with several questions: a card has one.
+struct Form {
+    request: RuntimeRequest,
+    questions: Vec<Question>,
+    at: usize,
+    answers: Vec<QuestionAnswer>,
+}
+
+pub(crate) fn wire(id: &str) -> Option<Id> {
+    Uuid::parse_str(id).ok().map(Id::from)
+}
+
+/// An id as the rest of the daemon writes it.
+fn plain(id: Id) -> String {
+    Uuid::from(id).to_string()
+}
+
+fn chance() -> aere_inbox::Chance {
+    // A v4 id's bytes are the system's randomness, but for six bits.
+    Box::new(|| Uuid::new_v4().into_bytes())
+}
+
+/// Who wrote a message, as agents are told.
+pub(crate) fn sender(from: Option<&MessageFrom>) -> Sender {
+    match from {
+        None => Sender::Person,
+        Some(MessageFrom::Forwarded { note }) => Sender::Forwarded { note: note.clone() },
+        Some(MessageFrom::Updates) => Sender::Update,
+        Some(MessageFrom::Answer) => Sender::Picked,
+        Some(MessageFrom::Coordinator) => Sender::Coordinator,
+        Some(MessageFrom::Thread { number }) => Sender::Thread(aere_tools::ThreadId(*number)),
+        Some(MessageFrom::OtherProject { name }) => Sender::OtherProject(name.clone()),
+    }
+}
+
+/// A message as its agent gets it.
+pub(crate) fn delivered(from: Option<&MessageFrom>, text: &str) -> String {
+    sender(from).deliver(text, false)
+}
+
+// MARK: Questions that don't hold up a turn
+
+const ASKED_WITH: &str = "asked_with";
+const ASK_PERSON: &str = "ask_person";
+
+/// Asked with our `ask_person`: it outlives its turn, and restarts.
+pub(crate) fn is_ask_person(request: &RuntimeRequest) -> bool {
+    request.kind == RequestKind::Question
+        && request.detail.get(ASKED_WITH).and_then(|v| v.as_str()) == Some(ASK_PERSON)
+}
+
+pub(crate) fn ask_person_detail(question: &Question) -> serde_json::Value {
+    serde_json::json!({ "questions": [question], ASKED_WITH: ASK_PERSON })
+}
+
+/// The person's answer, for the agent.
+pub(crate) fn ask_person_answered(
+    request: &RuntimeRequest,
+    decision: DecisionKind,
+    answer: Option<&RequestReply>,
+) -> String {
+    let questions = request.questions();
+    let given: Vec<&str> = answer
+        .into_iter()
+        .flat_map(|reply| reply.answers.iter())
+        .flat_map(|one| one.answers.iter().map(String::as_str))
+        .filter(|one| !one.trim().is_empty())
+        .collect();
+    let is_no = matches!(decision, DecisionKind::Deny | DecisionKind::DenyAndStop);
+    if is_no || given.is_empty() {
+        return "They skipped the question without answering.".to_owned();
+    }
+    let is_label = |one: &&str| {
+        let mut options = questions.iter().flat_map(|q| q.options.iter());
+        options.any(|option| option.label == **one)
+    };
+    if given.iter().all(is_label) {
+        format!("They picked: {}", given.join(", "))
+    } else {
+        format!("They answered in their own words: {}", given.join("\n"))
+    }
+}
+
+// MARK: What the inbox is told
+
+/// A permission in words. All of what is asked for has to be in them, or the
+/// line break makes the card one that takes only a no: what it doesn't show
+/// is allowed in the thread.
+fn permission(request: &RuntimeRequest) -> Wants {
+    let kind = match request.kind {
+        RequestKind::Plan => PLAN_KIND,
+        RequestKind::Secret => "secret",
+        RequestKind::FileChangeApproval => "edit",
+        RequestKind::ToolApproval | RequestKind::Question => "execute",
+    };
+    let mut tool = request.title.clone();
+    let detail = &request.detail;
+    let asked = detail.get("input").unwrap_or(detail);
+    let command = asked.get("command").and_then(|c| c.as_str());
+    if let Some(command) = command {
+        tool = format!("Run: {command}");
+    }
+    // Aere's own words about the command, and its name for itself, allow
+    // nothing.
+    let is_said = |key: &str| {
+        command.is_some() && key == "command"
+            || matches!(key, "description" | "timeout" | "decision_reason")
+    };
+    let rest = asked.as_object().is_none_or(|all| {
+        all.iter()
+            .any(|(key, what)| !is_said(key) && !what.is_null())
+    });
+    let more = ["blocked_path", "diff"].map(|key| detail.get(key).is_some_and(|v| !v.is_null()));
+    if rest || more.contains(&true) || request.kind != RequestKind::ToolApproval {
+        tool.push_str("\n(more)");
+    }
+    Wants::Permission {
+        tool,
+        kind: kind.to_owned(),
+        offers_always: false,
+    }
+}
+
+fn on_the_card(question: &Question, at: usize, of: usize) -> aere_wire::Question {
+    let some = |text: &str| (!text.trim().is_empty()).then(|| text.to_owned());
+    let options = question.options.iter().map(|option| Choice {
+        label: option.label.clone(),
+        detail: some(&option.description),
+    });
+    aere_wire::Question {
+        header: some(&question.header),
+        text: question.question.clone(),
+        options: options.collect(),
+        multi_select: question.multi_select,
+        allows_other: question.allow_other || question.options.is_empty(),
+        is_secret: question.secret,
+        source: None,
+        earlier_answer: None,
+        answered_before: None,
+        position_index: at as i64,
+        position_count: of as i64,
+    }
+}
+
+fn how_settled(request: &RuntimeRequest) -> Settled {
+    if request.status == RequestStatus::Expired {
+        return Settled::TurnEnded;
+    }
+    let is_question = request.kind == RequestKind::Question;
+    match request.decision {
+        None => Settled::TurnEnded,
+        Some(DecisionKind::Deny | DecisionKind::DenyAndStop) if is_question => Settled::Skipped,
+        Some(DecisionKind::Deny | DecisionKind::DenyAndStop) => Settled::Denied,
+        Some(_) if is_question => {
+            let answers = request.reply.iter().flat_map(|reply| reply.answers.iter());
+            let words = answers.flat_map(|one| one.answers.iter().map(String::as_str));
+            Settled::Answered(words.collect::<Vec<_>>().join(", "))
+        }
+        Some(DecisionKind::AllowOnce) => Settled::AllowedOnce,
+        Some(DecisionKind::AllowSession) => Settled::Allowed,
+    }
+}
+
+/// "/compact" and the like: the person looks after the chat itself.
+fn is_housekeeping(text: &str) -> bool {
+    matches!(
+        text.split_whitespace().next(),
+        Some("/compact" | "/clear" | "/context" | "/status")
+    )
+}
+
+impl Known {
+    fn of(thread: &Thread) -> Option<Self> {
+        Some(Self {
+            project: thread.project_id.clone(),
+            id: wire(thread.id.as_str())?,
+            is_coordinator: thread.role? == ThreadRole::Coordinator,
+            is_started: false,
+            title: thread.title.clone(),
+            is_resolved: is_put_away(thread),
+            tasks: 0,
+            tasks_ended: None,
+            turn: None,
+            is_persons: false,
+            is_quiet: false,
+            is_own_turn: false,
+            declined_plan: false,
+            has_failed: false,
+            queue: 0,
+            persons_wait: false,
+            told_uncommitted: false,
+        })
+    }
+
+    fn chat(&self) -> Chat {
+        if self.is_coordinator {
+            Chat::Coordinator
+        } else {
+            Chat::Thread(self.id)
+        }
+    }
+
+    /// For a coordinator: a message may go to it.
+    fn is_free(&self) -> bool {
+        self.turn.is_none() && self.queue == 0 && !self.has_failed
+    }
+}
+
+fn is_put_away(thread: &Thread) -> bool {
+    thread.is_resolved() || thread.status == ThreadStatus::Archived
+}
+
+fn about(thread: &Thread) -> Option<About> {
+    let ThreadRole::Thread {
+        number, started_by, ..
+    } = thread.role?
+    else {
+        return None;
+    };
+    Some(About {
+        number,
+        title: thread.title.clone(),
+        agent: thread.harness.to_string(),
+        agent_name: harness_display(&thread.harness),
+        origin: match started_by {
+            StartedBy::Person => Origin::Person,
+            StartedBy::Coordinator => Origin::Coordinator,
+        },
+    })
+}
+
+impl Home {
+    fn new(inbox: Inbox) -> Self {
+        Self {
+            inbox,
+            unwritten: None,
+            coordinator: None,
+            latest: None,
+            forms: HashMap::new(),
+            doing: Arc::default(),
+            is_called: false,
+        }
+    }
+
+    fn asked(&mut self, now: Duration, chat: Chat, request: &RuntimeRequest) {
+        let Some(id) = wire(request.id.as_str()) else {
+            return;
+        };
+        let questions = request.questions();
+        let wants = if request.kind == RequestKind::Question && !questions.is_empty() {
+            let wants = Wants::Question(on_the_card(&questions[0], 0, questions.len()));
+            let form = Form {
+                request: request.clone(),
+                questions,
+                at: 0,
+                answers: Vec::new(),
+            };
+            self.forms.insert(id, form);
+            wants
+        } else {
+            permission(request)
+        };
+        let asked = aere_inbox::Event::Asked {
+            chat,
+            request: id,
+            wants,
+            holds_turn: !is_ask_person(request),
+        };
+        self.inbox.hear(now, asked);
+    }
+
+    fn settled(&mut self, now: Duration, chat: Chat, request: &RuntimeRequest) {
+        // The card that stands for it now may be a later question's.
+        let mut ids: Vec<Id> = wire(request.id.as_str()).into_iter().collect();
+        self.forms.retain(|id, form| {
+            let is_it = form.request.id == request.id;
+            if is_it && !ids.contains(id) {
+                ids.push(*id);
+            }
+            !is_it
+        });
+        for id in ids {
+            let settled = aere_inbox::Event::Settled {
+                chat,
+                request: id,
+                how: how_settled(request),
+            };
+            self.inbox.hear(now, settled);
+        }
+    }
+
+    /// The bytes to write down, if there are any.
+    fn take_unwritten(&mut self) -> Option<Vec<u8>> {
+        if let Some(bytes) = self.inbox.to_save() {
+            self.unwritten = Some(bytes);
+        }
+        self.unwritten.take()
+    }
+}
+
+impl State {
+    fn home(&mut self, project: &ProjectId) -> &mut Home {
+        let now = self.clock.now();
+        let is_away = self.apps == 0;
+        let name = self.names.get(project).map_or("", String::as_str);
+        self.homes.entry(project.clone()).or_insert_with(|| {
+            let mut home = Home::new(Inbox::new(name, 0, chance()));
+            if is_away {
+                home.inbox.hear(now, aere_inbox::Event::Left);
+            }
+            home
+        })
+    }
+
+    /// Tell the inboxes what `events` mean for them.
+    fn hear(&mut self, events: &[Event]) {
+        let now = self.clock.now();
+        let mut coordinators: Vec<ThreadId> = Vec::new();
+        for event in events {
+            match event {
+                Event::ProjectAdded { project } | Event::ProjectUpdated { project } => {
+                    self.names.insert(project.id.clone(), project.name.clone());
+                    if let Some(home) = self.homes.get_mut(&project.id) {
+                        let named = aere_inbox::Event::Project {
+                            name: project.name.clone(),
+                            is_muted: false,
+                        };
+                        home.inbox.hear(now, named);
+                    }
+                }
+                Event::ProjectRemoved { project_id } => {
+                    self.names.remove(project_id);
+                    self.homes.remove(project_id);
+                }
+                Event::ThreadCreated { thread } => self.created(now, thread),
+                Event::ThreadDeleted { thread_id } => self.deleted(now, thread_id),
+                _ => {
+                    let Some(id) = event.thread_id() else {
+                        continue;
+                    };
+                    let Some(known) = self.chats.get_mut(id) else {
+                        continue;
+                    };
+                    let Some(home) = self.homes.get_mut(&known.project) else {
+                        continue;
+                    };
+                    let is_seen = self.on_screen.contains_key(id);
+                    if known.is_coordinator {
+                        if in_coordinator(now, known, home, event) && !coordinators.contains(id) {
+                            coordinators.push(id.clone());
+                        }
+                    } else {
+                        in_thread(now, known, home, event, events, is_seen);
+                    }
+                }
+            }
+        }
+        // After everything in the commit: a turn that ends and the message
+        // that starts the next one come together.
+        for id in coordinators {
+            self.say_whether_free(now, &id);
+        }
+    }
+
+    fn say_whether_free(&mut self, now: Duration, coordinator: &ThreadId) {
+        if let Some(known) = self.chats.get(coordinator)
+            && let Some(home) = self.homes.get_mut(&known.project)
+        {
+            home.inbox.hear(
+                now,
+                if known.is_free() {
+                    aere_inbox::Event::CoordinatorFree
+                } else {
+                    aere_inbox::Event::CoordinatorBusy
+                },
+            );
+        }
+    }
+
+    fn created(&mut self, now: Duration, thread: &Thread) {
+        let Some(mut known) = Known::of(thread) else {
+            return;
+        };
+        let home = self.home(&thread.project_id);
+        if known.is_coordinator {
+            home.coordinator = Some(thread.id.clone());
+        } else if let Some(about) = about(thread).filter(|a| a.origin == Origin::Coordinator) {
+            known.is_started = true;
+            let started = aere_inbox::Event::ThreadStarted {
+                thread: known.id,
+                about,
+            };
+            home.inbox.hear(now, started);
+        }
+        self.chats.insert(thread.id.clone(), known);
+    }
+
+    fn deleted(&mut self, now: Duration, id: &ThreadId) {
+        let Some(known) = self.chats.remove(id) else {
+            return;
+        };
+        self.on_screen.remove(id);
+        self.talk.forget(known.id);
+        if let Some(home) = self.homes.get_mut(&known.project) {
+            if known.is_coordinator {
+                home.coordinator = None;
+            } else {
+                home.inbox
+                    .hear(now, aere_inbox::Event::Deleted { thread: known.id });
+            }
+            home.forms.retain(|_, form| form.request.thread_id != *id);
+        }
+    }
+
+    /// Everything that is to be written down.
+    fn take_unwritten(&mut self) -> Vec<InboxWrite> {
+        let homes = self.homes.iter_mut();
+        homes
+            .filter_map(|(project, home)| {
+                Some(InboxWrite {
+                    project: project.clone(),
+                    saved: Some(home.take_unwritten()?),
+                    done: None,
+                })
+            })
+            .collect()
+    }
+
+    /// It wasn't, after all.
+    fn not_written(&mut self, writes: Vec<InboxWrite>) {
+        for write in writes {
+            if let Some(home) = self.homes.get_mut(&write.project)
+                && home.unwritten.is_none()
+            {
+                home.unwritten = write.saved;
+            }
+        }
+    }
+
+    fn write(&mut self, store: &mut Store) {
+        let writes = self.take_unwritten();
+        if writes.is_empty() {
+            return;
+        }
+        if let Err(err) = store.commit_with(Vec::new(), &writes) {
+            tracing::error!(%err, "couldn't write down a project's inbox");
+            self.not_written(writes);
+        }
+    }
+
+    fn of_thread(&mut self, id: &ThreadId) -> Option<(&Known, &mut Home)> {
+        let known = self.chats.get(id)?;
+        Some((known, self.homes.get_mut(&known.project)?))
+    }
+}
+
+/// Whether it may have changed whether the coordinator is free.
+fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Event) -> bool {
+    match event {
+        Event::TurnStarted { turn } => {
+            known.turn = Some(turn.id.clone());
+            known.is_persons = false;
+            known.has_failed = false;
+            true
+        }
+        Event::ItemUpserted { item } => {
+            if let ItemBody::UserMessage {
+                text,
+                attachments,
+                from,
+            } = &item.body
+                && item.turn_id.is_some()
+                && item.turn_id == known.turn
+            {
+                known.is_persons = from.is_none();
+                match from {
+                    None => {
+                        let message = Outgoing::typed(text.clone(), attachments.clone());
+                        // A command is for the agent's program.
+                        home.latest = (!text.starts_with('/')).then_some(message);
+                    }
+                    Some(MessageFrom::Thread { .. }) => {
+                        home.inbox.hear(now, aere_inbox::Event::ThreadWrote);
+                    }
+                    Some(MessageFrom::OtherProject { .. }) => {
+                        home.inbox.hear(now, aere_inbox::Event::OtherProjectWrote);
+                    }
+                    Some(_) => {}
+                }
+            }
+            false
+        }
+        Event::TurnUpdated { turn }
+            if known.turn.as_ref() == Some(&turn.id) && turn.status.is_terminal() =>
+        {
+            known.turn = None;
+            // It would fail again. The person sees why, and writes.
+            known.has_failed = turn.status == TurnStatus::Failed;
+            true
+        }
+        Event::QueueUpdated { queue, .. } => {
+            known.queue = queue.len();
+            known.persons_wait = queue.iter().any(|m| m.from.is_none());
+            true
+        }
+        Event::RequestOpened { request } => {
+            home.asked(now, Chat::Coordinator, request);
+            false
+        }
+        Event::RequestUpdated { request } if request.status != RequestStatus::Open => {
+            home.settled(now, Chat::Coordinator, request);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `all`: the commit `event` is in.
+fn in_thread(
+    now: Duration,
+    known: &mut Known,
+    home: &mut Home,
+    event: &Event,
+    all: &[Event],
+    is_seen: bool,
+) {
+    use aere_inbox::Event as Says;
+    let thread = known.id;
+    match event {
+        Event::ThreadUpdated { thread: is } => {
+            if known.title != is.title {
+                known.title.clone_from(&is.title);
+                let title = is.title.clone();
+                home.inbox.hear(now, Says::ThreadNamed { thread, title });
+            }
+            if known.is_resolved != is_put_away(is) {
+                known.is_resolved = is_put_away(is);
+                let is = known.is_resolved;
+                home.inbox.hear(now, Says::Resolved { thread, is });
+            }
+            if known.tasks != is.waiting_on.len() {
+                known.tasks = is.waiting_on.len();
+                known.tasks_ended = (known.tasks == 0).then_some(now);
+                let background = Says::Background {
+                    thread,
+                    tasks: known.tasks as u32,
+                    in_turn: known.is_own_turn,
+                };
+                home.inbox.hear(now, background);
+            }
+        }
+        Event::QueueUpdated { queue, .. } => {
+            let waited = std::mem::replace(&mut known.queue, queue.len()) > 0;
+            if known.turn.is_none() && waited != (known.queue > 0) {
+                let queued = if waited {
+                    Says::TurnUnqueued { thread }
+                } else {
+                    Says::TurnQueued { thread }
+                };
+                home.inbox.hear(now, queued);
+            }
+        }
+        Event::TurnStarted { turn } => {
+            let message = all.iter().find_map(|event| match event {
+                Event::ItemUpserted { item } if item.turn_id.as_ref() == Some(&turn.id) => {
+                    match &item.body {
+                        ItemBody::UserMessage { text, from, .. } => Some((text, from)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            });
+            known.turn = Some(turn.id.clone());
+            known.declined_plan = false;
+            known.told_uncommitted = false;
+            known.is_quiet =
+                message.is_some_and(|(text, from)| from.is_none() && is_housekeeping(text));
+            known.is_persons = message.is_some_and(|(_, from)| {
+                matches!(from, None | Some(MessageFrom::Forwarded { note: None }))
+            });
+            if !std::mem::replace(&mut known.is_started, true) {
+                let is = all.iter().rev().find_map(|event| match event {
+                    Event::ThreadUpdated { thread } if thread.id == turn.thread_id => Some(thread),
+                    _ => None,
+                });
+                if let Some(about) = is.and_then(about) {
+                    home.inbox.hear(now, Says::ThreadStarted { thread, about });
+                    let chat = Chat::Thread(thread);
+                    home.inbox.hear(now, Says::OnScreen { chat, is: is_seen });
+                }
+            }
+            let after_tasks = known.tasks_ended.is_some_and(|at| at + AFTER_TASKS > now);
+            known.is_own_turn = message.is_none() && (known.tasks > 0 || after_tasks);
+            if known.is_own_turn {
+                let tasks = known.tasks as u32;
+                let begun = Says::Background {
+                    thread,
+                    tasks,
+                    in_turn: true,
+                };
+                home.inbox.hear(now, begun);
+                // Its end comes from the agent, so it isn't timed.
+                home.inbox.hear(
+                    now,
+                    Says::Alive {
+                        thread,
+                        in_step: true,
+                    },
+                );
+            } else {
+                let for_person = known.is_persons;
+                home.inbox
+                    .hear(now, Says::TurnStarted { thread, for_person });
+            }
+        }
+        Event::TurnUpdated { turn }
+            if known.turn.as_ref() == Some(&turn.id) && turn.status.is_terminal() =>
+        {
+            known.turn = None;
+            if std::mem::take(&mut known.is_own_turn) {
+                let ended = Says::Background {
+                    thread,
+                    tasks: known.tasks as u32,
+                    in_turn: false,
+                };
+                return home.inbox.hear(now, ended);
+            }
+            let how = match turn.status {
+                TurnStatus::Failed => {
+                    TurnEnd::Failed(turn.error.clone().unwrap_or_else(|| "It failed.".into()))
+                }
+                TurnStatus::Interrupted => TurnEnd::Stopped,
+                _ if known.declined_plan => TurnEnd::PlanDeclined,
+                _ => TurnEnd::Finished,
+            };
+            let ended = Says::TurnEnded {
+                thread,
+                how,
+                is_quiet: known.is_quiet,
+            };
+            home.inbox.hear(now, ended);
+            // What waited behind that turn waits for its own now.
+            if known.queue > 0 {
+                home.inbox.hear(now, Says::TurnQueued { thread });
+            }
+        }
+        Event::ItemUpserted { item } if item.parent_id.is_none() => match &item.body {
+            ItemBody::AssistantMessage { text }
+                if item.status == ItemStatus::Completed && !text.trim().is_empty() =>
+            {
+                known.declined_plan = false;
+                let words = text.clone();
+                home.inbox.hear(now, Says::Said { thread, words });
+            }
+            ItemBody::ToolCall { .. } if item.status == ItemStatus::InProgress => {
+                known.declined_plan = false;
+            }
+            _ => {}
+        },
+        Event::RequestOpened { request } => home.asked(now, Chat::Thread(thread), request),
+        Event::RequestUpdated { request } if request.status != RequestStatus::Open => {
+            known.declined_plan = request.kind == RequestKind::Plan
+                && matches!(
+                    request.decision,
+                    Some(DecisionKind::Deny | DecisionKind::DenyAndStop)
+                );
+            home.settled(now, Chat::Thread(thread), request);
+        }
+        _ => {}
+    }
+}
+
+/// What a card says, for an app that can't draw it.
+fn words_of(card: &Shown) -> String {
+    let card = match card {
+        Shown::Away { line, .. } => return format!("While you were away: {}", line.words()),
+        Shown::Card(card) => card,
+    };
+    let answered = |said: String, answer: &Option<String>| match answer {
+        Some(answer) => format!("{said} · {answer}"),
+        None => said,
+    };
+    match &card.kind {
+        CardKind::ThreadStarted {
+            label,
+            agent,
+            title,
+            ..
+        } => {
+            let agent = harness_display(&HarnessId(agent.clone()));
+            format!("{label} started with {agent}: {title}")
+        }
+        CardKind::Report { from, text, .. } => format!("{from} reported: {text}"),
+        CardKind::Ended {
+            from, text, how, ..
+        } => format!("{from} · {how}: {text}"),
+        CardKind::Permission {
+            thread_title,
+            tool,
+            answer,
+            ..
+        } => answered(format!("{thread_title} asks to go on: {tool}"), answer),
+        CardKind::Question {
+            thread_title,
+            question,
+            answer,
+            ..
+        } => answered(format!("{thread_title} asks: {}", question.text), answer),
+        CardKind::Artifact { artifact } => format!("{}: {}", artifact.by, artifact.title),
+        _ => String::new(),
+    }
+}
+
+fn card_body(card: &Shown) -> CoreResult<ItemBody> {
+    let written = match card {
+        Shown::Card(card) => serde_json::to_value(card),
+        Shown::Away { id, line } => Ok(serde_json::json!({ "id": id, "kind": { "away": line } })),
+    };
+    Ok(ItemBody::Card {
+        card: written.map_err(internal)?,
+        words: words_of(card),
+    })
+}
+
+/// The thread a card is about.
+fn is_about(card: &serde_json::Value, thread: Id) -> bool {
+    let thread = thread.to_string();
+    let mut kinds = card["kind"].as_object().into_iter().flatten();
+    kinds.any(|(_, of)| {
+        of["thread"] == thread.as_str()
+            || of["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["thread"] == thread.as_str()))
+    })
+}
+
+// MARK: Presence
+
+/// One of the person's apps is connected. They are away when none is.
+pub struct AppHere(Arc<Core>);
+
+impl Drop for AppHere {
+    fn drop(&mut self) {
+        self.0.with_projects(|state| {
+            state.apps -= 1;
+            if state.apps == 0 {
+                let now = state.clock.now();
+                for home in state.homes.values_mut() {
+                    home.inbox.hear(now, aere_inbox::Event::Left);
+                }
+            }
+        });
+    }
+}
+
+/// A chat is on somebody's screen.
+pub struct ChatSeen {
+    core: Arc<Core>,
+    thread: ThreadId,
+}
+
+impl Drop for ChatSeen {
+    fn drop(&mut self) {
+        let thread = &self.thread;
+        self.core.with_projects(|state| {
+            if let Some(count) = state.on_screen.get_mut(thread) {
+                *count -= 1;
+                if *count == 0 {
+                    state.on_screen.remove(thread);
+                    state.say_on_screen(thread, false);
+                }
+            }
+        });
+    }
+}
+
+impl State {
+    fn say_on_screen(&mut self, thread: &ThreadId, is: bool) {
+        let now = self.clock.now();
+        if let Some((known, home)) = self.of_thread(thread) {
+            let chat = known.chat();
+            home.inbox
+                .hear(now, aere_inbox::Event::OnScreen { chat, is });
+        }
+    }
+}
+
+impl Projects {
+    /// Reads every project's inbox back. What their agents were doing ended
+    /// with the last daemon.
+    pub(crate) fn open(store: &Store, speed: u32) -> Self {
+        let mut state = State {
+            clock: Clock::new(speed),
+            talk: Talk::default(),
+            names: HashMap::new(),
+            homes: HashMap::new(),
+            chats: HashMap::new(),
+            apps: 0,
+            on_screen: HashMap::new(),
+        };
+        if let Err(err) = state.read(store) {
+            tracing::error!(%err, "couldn't read the projects' inboxes");
+        }
+        Self {
+            state: Mutex::new(state),
+            wake: Notify::new(),
+            notices: broadcast::channel(256).0,
+            opening: Default::default(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+}
+
+impl State {
+    fn read(&mut self, store: &Store) -> anyhow::Result<()> {
+        let now = self.clock.now();
+        let mut threads: HashMap<ProjectId, Vec<Thread>> = HashMap::new();
+        for thread in store.threads()? {
+            if thread.role.is_some() {
+                let project = thread.project_id.clone();
+                threads.entry(project).or_default().push(thread);
+            }
+        }
+        let running = store.running_turns()?;
+        for project in store.projects()? {
+            self.names.insert(project.id.clone(), project.name.clone());
+            let Some(threads) = threads.remove(&project.id) else {
+                continue;
+            };
+            let (saved, done) = store.inbox(&project.id)?;
+            let mut again = Vec::new();
+            for turn in &running {
+                if let Some(thread) = threads.iter().find(|t| t.id == turn.thread_id)
+                    && let (Some(role), Some(id)) = (&thread.role, wire(thread.id.as_str()))
+                    && after_cut_off(store, role, turn)? == AfterCutOff::Again
+                {
+                    again.push(id);
+                }
+            }
+            let opened = saved.map(|saved| Inbox::open(now, &saved, done, &again, chance()));
+            let is_new = !matches!(opened, Some(Ok(_)));
+            let inbox = match opened {
+                Some(Ok(inbox)) => inbox,
+                Some(Err(err)) => {
+                    tracing::error!(project = %project.id, %err, "a project's inbox is put aside");
+                    store.put_inbox_aside(&project.id)?;
+                    Inbox::new(&project.name, done, chance())
+                }
+                None => Inbox::new(&project.name, done, chance()),
+            };
+            let mut home = Home::new(inbox);
+            home.inbox.hear(now, aere_inbox::Event::Left);
+            for thread in threads {
+                let Some(mut known) = Known::of(&thread) else {
+                    continue;
+                };
+                known.queue = store.queue(&thread.id)?.len();
+                let turn = running.iter().find(|turn| turn.thread_id == thread.id);
+                known.turn = turn.map(|turn| turn.id.clone());
+                if known.is_coordinator {
+                    let turns = store.turns(&thread.id)?;
+                    let last = turns.last().map(|turn| turn.status);
+                    known.has_failed = last == Some(TurnStatus::Failed);
+                    home.coordinator = Some(thread.id.clone());
+                    if !known.is_free() {
+                        home.inbox.hear(now, aere_inbox::Event::CoordinatorBusy);
+                    }
+                } else if is_new
+                    && thread.is_started()
+                    && let Some(about) = about(&thread)
+                {
+                    let id = known.id;
+                    home.inbox
+                        .hear(now, aere_inbox::Event::ThreadStarted { thread: id, about });
+                    let is = known.is_resolved;
+                    home.inbox
+                        .hear(now, aere_inbox::Event::Resolved { thread: id, is });
+                }
+                self.chats.insert(thread.id, known);
+            }
+            self.homes.insert(project.id, home);
+        }
+        Ok(())
+    }
+}
+
+/// How a chat of a project hears what the person typed.
+pub(crate) enum Heard {
+    /// It is a message: send it.
+    Message,
+    /// It answered a question, and has gone there.
+    Answer,
+}
+
+impl Core {
+    /// Append events, update projections, tell the projects' inboxes and
+    /// broadcast, atomically ordered. `step`: the step of an inbox that this
+    /// does; it counts as done exactly if this is written.
+    pub(crate) fn commit_step(
+        &self,
+        events: Vec<Event>,
+        step: Option<StepDone>,
+    ) -> CoreResult<Vec<EventEnvelope>> {
+        if events.is_empty() && step.is_none() {
+            return Ok(vec![]);
+        }
+        let mut state = self.projects.state();
+        state.hear(&events);
+        let mut writes = state.take_unwritten();
+        if let Some(step) = &step {
+            match writes.iter_mut().find(|w| w.project == step.project) {
+                Some(write) => write.done = Some(step.number),
+                None if state.homes.contains_key(&step.project) => writes.push(InboxWrite {
+                    project: step.project.clone(),
+                    saved: None,
+                    done: Some(step.number),
+                }),
+                None => {}
+            }
+        }
+        let is_news = !writes.is_empty();
+        let mut store = lock(&self.store);
+        let envs = match store.commit_with(events, &writes) {
+            Ok(envs) => envs,
+            Err(err) => {
+                state.not_written(writes);
+                return Err(internal(err));
+            }
+        };
+        for env in &envs {
+            let _ = self.bus.send(BusMsg::Event(Arc::new(env.clone())));
+        }
+        if let Some(step) = step {
+            let now = state.clock.now();
+            if let Some(home) = state.homes.get_mut(&step.project) {
+                home.inbox.done(now, step.number);
+            }
+            state.write(&mut store);
+        }
+        drop(store);
+        drop(state);
+        if is_news {
+            self.projects.wake.notify_one();
+        }
+        Ok(envs)
+    }
+
+    /// Say something to the inboxes that is no event of the store's, and
+    /// write down what it changed.
+    fn with_projects<T>(&self, say: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = self.projects.state();
+        let said = say(&mut state);
+        state.write(&mut lock(&self.store));
+        drop(state);
+        self.projects.wake.notify_one();
+        said
+    }
+
+    /// What a person who is away is told.
+    pub fn notices(&self) -> broadcast::Receiver<Notice> {
+        self.projects.notices.subscribe()
+    }
+
+    /// One of the person's apps connected, on this computer or another.
+    pub fn app_here(self: &Arc<Self>) -> AppHere {
+        self.with_projects(|state| {
+            state.apps += 1;
+            if state.apps == 1 {
+                let now = state.clock.now();
+                for home in state.homes.values_mut() {
+                    home.inbox.hear(now, aere_inbox::Event::CameBack);
+                }
+            }
+        });
+        AppHere(self.clone())
+    }
+
+    /// Somebody looks at a chat.
+    pub fn chat_seen(self: &Arc<Self>, thread: &ThreadId) -> ChatSeen {
+        self.with_projects(|state| {
+            let count = state.on_screen.entry(thread.clone()).or_default();
+            *count += 1;
+            if *count == 1 {
+                state.say_on_screen(thread, true);
+            }
+        });
+        ChatSeen {
+            core: self.clone(),
+            thread: thread.clone(),
+        }
+    }
+
+    /// The program of a thread's agent ended outside a turn, with what it
+    /// still ran.
+    pub(crate) fn project_agent_ended(&self, thread: &Thread) {
+        if thread.number().is_some() {
+            self.with_projects(|state| {
+                let now = state.clock.now();
+                if let Some((known, home)) = state.of_thread(&thread.id) {
+                    let ended = aere_inbox::Event::ProgramEnded {
+                        thread: known.id,
+                        failed: None,
+                    };
+                    home.inbox.hear(now, ended);
+                }
+            });
+        }
+    }
+
+    // MARK: The person
+
+    /// The person typed `text` in the box of thread `id`.
+    pub(crate) async fn person_typed(
+        self: &Arc<Self>,
+        id: &ThreadId,
+        text: &str,
+        attachments: &[AttachmentRef],
+    ) -> Heard {
+        let heard = self.with_projects(|state| {
+            let now = state.clock.now();
+            let known = state.chats.get(id)?;
+            let (project, chat) = (known.project.clone(), known.chat());
+            let home = state.homes.get_mut(&project)?;
+            let is_command = text.starts_with('/');
+            let typed = if is_command || !attachments.is_empty() {
+                home.inbox.hear(now, aere_inbox::Event::PersonWrote(chat));
+                Typed::Message
+            } else {
+                home.inbox.typed(now, chat, None, text)
+            };
+            if typed != Typed::Message {
+                return Some((project, Heard::Answer));
+            }
+            if let Some(project) = wire(project.as_str()) {
+                state.talk.person_wrote(project);
+            }
+            Some((project, Heard::Message))
+        });
+        let Some((project, heard)) = heard else {
+            // A chat outside projects.
+            return Heard::Message;
+        };
+        // Older cards stand above the message, and an answer is a step.
+        self.do_steps(&project).await;
+        heard
+    }
+
+    /// What the person typed didn't get to the chat after all.
+    pub(crate) fn person_not_heard(&self, id: &ThreadId) {
+        self.with_projects(|state| {
+            let now = state.clock.now();
+            if state
+                .chats
+                .get(id)
+                .is_some_and(|known| known.is_coordinator)
+            {
+                state.say_whether_free(now, id);
+            }
+        });
+    }
+
+    /// Whether an agent's message is what chat `id` works on.
+    pub(crate) fn is_at_work_for_others(&self, id: &ThreadId) -> bool {
+        let state = self.projects.state();
+        let known = state.chats.get(id);
+        known.is_some_and(|known| known.turn.is_some() && !known.is_persons)
+    }
+
+    pub(crate) fn is_coordinator(&self, id: &ThreadId) -> bool {
+        let state = self.projects.state();
+        state
+            .chats
+            .get(id)
+            .is_some_and(|known| known.is_coordinator)
+    }
+
+    pub(crate) async fn open_coordinator(
+        self: &Arc<Self>,
+        project_id: ProjectId,
+        harness: HarnessId,
+    ) -> CoreResult<Response> {
+        let _opening = self.projects.opening.lock().await;
+        if let Some(id) = self.coordinator_of(&project_id)
+            && let Some(thread) = self.with_store(|s| s.thread(&id))?
+        {
+            return Ok(Response::Thread { thread });
+        }
+        let project = self.project(&project_id)?;
+        if self.is_chats(&project) {
+            return Err(ErrorBody::new(
+                ErrorCode::BadRequest,
+                "chats outside projects have no coordinator",
+            ));
+        }
+        let harness = self.projects_harness(&project, harness);
+        let mut thread = self.new_thread(&project, harness, Some("Coordinator".to_owned()))?;
+        thread.role = Some(ThreadRole::Coordinator);
+        // It works right in the project's folder: it does next to nothing
+        // there itself.
+        thread.workspace = loft_protocol::ThreadWorkspace::Local;
+        let created = Event::ThreadCreated {
+            thread: thread.clone(),
+        };
+        self.commit(vec![created])?;
+        Ok(Response::Thread { thread })
+    }
+
+    /// The person answered on a card in the coordinator's chat.
+    pub(crate) async fn press_card(
+        self: &Arc<Self>,
+        project: &ProjectId,
+        thread: &ThreadId,
+        request: &RequestId,
+        press: &CardPress,
+    ) -> CoreResult<Response> {
+        let is_taken = self.with_projects(|state| {
+            let now = state.clock.now();
+            let known = state.chats.get(thread).filter(|k| k.project == *project)?;
+            let ask = (known.chat(), wire(request.as_str())?);
+            let inbox = &mut state.homes.get_mut(project)?.inbox;
+            let at = Chat::Coordinator;
+            Some(match press {
+                CardPress::AllowOnce => inbox.pressed(now, at, ask, Press::AllowOnce),
+                CardPress::Deny => inbox.pressed(now, at, ask, Press::Deny),
+                CardPress::Skip => inbox.pressed(now, at, ask, Press::Skip),
+                CardPress::Choices { picked } => {
+                    inbox.pressed(now, at, ask, Press::Choices(picked))
+                }
+                CardPress::Words { text } => inbox.typed(now, at, Some(ask), text) == Typed::Answer,
+            })
+        });
+        if is_taken != Some(true) {
+            return Err(ErrorBody::new(
+                ErrorCode::NotFound,
+                "that isn't waiting for this answer (any more)",
+            ));
+        }
+        self.do_steps(project).await;
+        Ok(Response::Ok)
+    }
+
+    // MARK: The agents (`project_tools`)
+
+    pub(crate) fn coordinator_of(&self, project: &ProjectId) -> Option<ThreadId> {
+        let state = self.projects.state();
+        state.homes.get(project)?.coordinator.clone()
+    }
+
+    /// Whether the person wrote the message that chat `id` works on.
+    pub(crate) fn works_for_person(&self, id: &ThreadId) -> bool {
+        let state = self.projects.state();
+        let known = state.chats.get(id);
+        known.is_some_and(|known| known.turn.is_some() && known.is_persons)
+    }
+
+    /// The person's newest message to the coordinator, if it may go to
+    /// thread `to` (`None`: to one that is about to start) as theirs.
+    pub(crate) fn to_forward(
+        &self,
+        project: &ProjectId,
+        to: Option<&ThreadId>,
+    ) -> Result<Outgoing, NotForwarded> {
+        let state = self.projects.state();
+        let nothing = NotForwarded::NothingToForward;
+        let home = state.homes.get(project).ok_or(nothing)?;
+        let mut coordinator = state.chats.values();
+        // One it hasn't read is newer, and not what it means.
+        if coordinator.any(|k| k.is_coordinator && k.project == *project && k.persons_wait) {
+            return Err(nothing);
+        }
+        home.inbox
+            .may_forward(to.and_then(|to| wire(to.as_str())))?;
+        home.latest.clone().ok_or(nothing)
+    }
+
+    pub(crate) fn was_forwarded(&self, project: &ProjectId, to: Id) {
+        if let Some(home) = self.projects.state().homes.get_mut(project) {
+            home.inbox.forwarded(to);
+        }
+    }
+
+    pub(crate) fn was_not_forwarded(&self, project: &ProjectId, to: Id) {
+        if let Some(home) = self.projects.state().homes.get_mut(project) {
+            home.inbox.not_forwarded(to);
+        }
+    }
+
+    /// The limits on agents that write to each other.
+    pub(crate) fn talk<T>(&self, say: impl FnOnce(&mut Talk, Duration) -> T) -> T {
+        let mut state = self.projects.state();
+        let now = state.clock.now();
+        say(&mut state.talk, now)
+    }
+
+    /// Whether thread `id` is told for the first time in this turn that it
+    /// left changes uncommitted.
+    pub(crate) fn first_told_uncommitted(&self, id: &ThreadId) -> bool {
+        let mut state = self.projects.state();
+        let known = state.chats.get_mut(id);
+        known.is_some_and(|known| !std::mem::replace(&mut known.told_uncommitted, true))
+    }
+
+    pub(crate) fn take_report(&self, id: &ThreadId, text: &str, is_done: bool) -> Reported {
+        self.with_projects(|state| {
+            let now = state.clock.now();
+            let Some((known, home)) = state.of_thread(id) else {
+                return Reported::NoThread;
+            };
+            home.inbox.report(now, known.id, text, is_done, now_ms())
+        })
+    }
+
+    /// The last ones, for the coordinator's agent, which needs no note about
+    /// them any more.
+    pub(crate) fn read_reports(&self, project: &ProjectId, last: usize) -> Vec<Report> {
+        self.with_projects(|state| {
+            let now = state.clock.now();
+            let Some(home) = state.homes.get_mut(project) else {
+                return Vec::new();
+            };
+            let mut reports: Vec<Report> = home.inbox.reports().rev().take(last).cloned().collect();
+            reports.reverse();
+            let numbers = reports.iter().map(|report| report.number).collect();
+            home.inbox
+                .hear(now, aere_inbox::Event::CoordinatorRead(numbers));
+            reports
+        })
+    }
+
+    /// The last one of each thread.
+    pub(crate) fn last_reports(&self, project: &ProjectId) -> HashMap<Id, String> {
+        let state = self.projects.state();
+        let home = state.homes.get(project);
+        let reports = home.into_iter().flat_map(|home| home.inbox.reports());
+        reports.map(|r| (r.thread, r.text.clone())).collect()
+    }
+
+    // MARK: Steps
+
+    /// Does what the inboxes say, as long as the daemon runs. After
+    /// [`Core::recover`].
+    pub fn spawn_projects(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let core = self.clone();
+        tokio::spawn(async move {
+            core.send_what_waited().await;
+            loop {
+                let sleep = core.call_projects();
+                tokio::select! {
+                    () = core.projects.wake.notified() => {}
+                    () = tokio::time::sleep(sleep.unwrap_or_default()), if sleep.is_some() => {}
+                }
+            }
+        })
+    }
+
+    /// Tells the inboxes the time, starts on the steps there are, and says
+    /// when to come again.
+    fn call_projects(self: &Arc<Self>) -> Option<Duration> {
+        let mut state = self.projects.state();
+        let now = state.clock.now();
+        for home in state.homes.values_mut() {
+            if home.inbox.wakes_at().is_some_and(|at| at <= now) {
+                home.inbox.hear(now, aere_inbox::Event::Time);
+            }
+        }
+        state.write(&mut lock(&self.store));
+        for (project, home) in &mut state.homes {
+            if home.unwritten.is_none() && home.inbox.next().is_some() && !home.is_called {
+                home.is_called = true;
+                let (core, project) = (self.clone(), project.clone());
+                tokio::spawn(async move { core.do_steps(&project).await });
+            }
+        }
+        let next = state.homes.values().filter_map(|h| h.inbox.wakes_at());
+        let next = next.min()?.saturating_sub(now) / state.clock.speed;
+        Some(next.clamp(SHORTEST_SLEEP, LONGEST_SLEEP))
+    }
+
+    async fn do_steps(self: &Arc<Self>, project: &ProjectId) {
+        let doing = {
+            let state = self.projects.state();
+            let Some(home) = state.homes.get(project) else {
+                return;
+            };
+            home.doing.clone()
+        };
+        let _doing = doing.lock().await;
+        let mut last = 0;
+        loop {
+            let step = {
+                let mut state = self.projects.state();
+                let Some(home) = state.homes.get_mut(project) else {
+                    return;
+                };
+                // What comes from now on calls again.
+                home.is_called = false;
+                if home.unwritten.is_some() {
+                    return;
+                }
+                match home.inbox.next() {
+                    Some(step) => step.clone(),
+                    None => return,
+                }
+            };
+            if step.number == last {
+                tracing::error!(%project, step = step.number, "a step couldn't be written down");
+                return;
+            }
+            last = step.number;
+            let done = StepDone {
+                project: project.clone(),
+                number: step.number,
+            };
+            if let Err(err) = self.do_step(&done, step.what).await {
+                // It can't be done, or was done without its number.
+                tracing::debug!(%project, step = step.number, err = %err.message, "step skipped");
+                if let Err(err) = self.commit_step(Vec::new(), Some(done)) {
+                    tracing::error!(%project, err = %err.message, "couldn't write down a step");
+                }
+            }
+        }
+    }
+
+    async fn do_step(self: &Arc<Self>, step: &StepDone, what: Do) -> CoreResult<()> {
+        let coordinator = self.coordinator_of(&step.project);
+        let no_chat = || ErrorBody::new(ErrorCode::NotFound, "the project has no coordinator");
+        match what {
+            Do::Show(card) => {
+                let (id, body) = (ItemId(plain(card.id())), card_body(&card)?);
+                let step = step.clone();
+                self.thread_call(&coordinator.ok_or_else(no_chat)?, |reply| {
+                    ThreadCmd::PutCard {
+                        id,
+                        body,
+                        step,
+                        reply,
+                    }
+                })
+                .await?;
+            }
+            Do::Tell(text) => {
+                let message = Outgoing {
+                    text,
+                    attachments: Vec::new(),
+                    from: Some(MessageFrom::Updates),
+                };
+                let told = match coordinator {
+                    Some(id) => {
+                        self.thread_call(&id, |reply| ThreadCmd::Deliver {
+                            message,
+                            room: Room::Now,
+                            step: Some(step.clone()),
+                            reply,
+                        })
+                        .await
+                    }
+                    None => Err(no_chat()),
+                };
+                if let Err(err) = told {
+                    tracing::debug!(err = %err.message, "the coordinator takes no message now");
+                    self.with_projects(|state| {
+                        let now = state.clock.now();
+                        if let Some(home) = state.homes.get_mut(&step.project) {
+                            home.inbox.refused(now, step.number);
+                        }
+                    });
+                }
+            }
+            Do::Answer {
+                chat,
+                request,
+                reply,
+            } => {
+                let thread = match chat {
+                    Chat::Coordinator => coordinator.ok_or_else(no_chat)?,
+                    Chat::Thread(id) => ThreadId(plain(id)),
+                };
+                self.answer(step, &thread, request, reply).await?;
+            }
+            Do::Resolve(id) => {
+                let step = Some(step.clone());
+                self.thread_call(&ThreadId(plain(id)), |reply| ThreadCmd::Resolve {
+                    resolved: true,
+                    stop: false,
+                    step,
+                    reply,
+                })
+                .await?;
+            }
+            Do::Notify { key, title, body } => {
+                let _ = self.projects.notices.send(Notice::Show {
+                    project: step.project.clone(),
+                    key,
+                    title,
+                    body,
+                });
+                self.commit_step(Vec::new(), Some(step.clone()))?;
+            }
+            Do::Unnotify(key) => {
+                let project = step.project.clone();
+                let _ = self.projects.notices.send(Notice::Clear { project, key });
+                self.commit_step(Vec::new(), Some(step.clone()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Give an agent the person's answer.
+    async fn answer(
+        self: &Arc<Self>,
+        step: &StepDone,
+        thread: &ThreadId,
+        ask: Id,
+        reply: Reply,
+    ) -> CoreResult<()> {
+        let form = {
+            let mut state = self.projects.state();
+            let home = state.homes.get_mut(&step.project);
+            home.and_then(|home| home.forms.remove(&ask))
+        };
+        let request_id = RequestId(plain(ask));
+        let form = match form {
+            Some(form) => Some(form),
+            // One from before the daemon restarted.
+            None => self
+                .with_store(|s| s.requests(thread))?
+                .into_iter()
+                .find(|r| r.id == request_id && r.kind == RequestKind::Question)
+                .map(|request| Form {
+                    questions: request.questions(),
+                    request,
+                    at: 0,
+                    answers: Vec::new(),
+                }),
+        };
+        let (request_id, decision, answer) = match form {
+            None => {
+                let decision = match reply {
+                    Reply::AllowOnce | Reply::AllowHere => DecisionKind::AllowOnce,
+                    _ => DecisionKind::Deny,
+                };
+                (request_id, decision, None)
+            }
+            Some(mut form) => {
+                form.take(reply);
+                if form.at < form.questions.len() {
+                    self.ask_next(step, form);
+                    return Err(internal("a later question is asked"));
+                }
+                let decision = if form.answers.is_empty() {
+                    DecisionKind::Deny
+                } else {
+                    DecisionKind::AllowOnce
+                };
+                let answer = RequestReply {
+                    answers: form.answers,
+                    message: None,
+                };
+                (form.request.id, decision, Some(answer))
+            }
+        };
+        self.thread_call(thread, |reply| ThreadCmd::Respond {
+            request_id,
+            decision,
+            answer: answer.filter(|a| !a.answers.is_empty()),
+            step: Some(step.clone()),
+            reply,
+        })
+        .await?;
+        // An answer to a running program is in no transaction.
+        self.commit_step(Vec::new(), Some(step.clone())).map(|_| ())
+    }
+
+    fn ask_next(&self, step: &StepDone, form: Form) {
+        self.with_projects(|state| {
+            let now = state.clock.now();
+            let Some(known) = state.chats.get(&form.request.thread_id) else {
+                return;
+            };
+            let chat = known.chat();
+            let Some(home) = state.homes.get_mut(&step.project) else {
+                return;
+            };
+            let id = Id::new();
+            let question = on_the_card(&form.questions[form.at], form.at, form.questions.len());
+            let asked = aere_inbox::Event::Asked {
+                chat,
+                request: id,
+                wants: Wants::Question(question),
+                holds_turn: !is_ask_person(&form.request),
+            };
+            home.forms.insert(id, form);
+            home.inbox.hear(now, asked);
+        });
+    }
+
+    // MARK: Restart
+
+    /// What project chats were doing when the daemon ended goes on: these
+    /// messages go before the others in their queues.
+    pub(crate) fn resume_projects(&self, cut_off: &[Turn]) -> CoreResult<Vec<Event>> {
+        let mut events = Vec::new();
+        for turn in cut_off {
+            let id = &turn.thread_id;
+            let (thread, items, queue) =
+                self.with_store(|s| Ok((s.thread(id)?, s.items(id)?, s.queue(id)?)))?;
+            let Some(role) = thread.and_then(|thread| thread.role) else {
+                continue;
+            };
+            let queued = |text: String, attachments, from| QueuedMessage {
+                id: self.next_queued_id(),
+                text,
+                attachments,
+                queued_at_ms: now_ms(),
+                from,
+            };
+            let mut resumed: Vec<QueuedMessage> =
+                match self.with_store(|s| after_cut_off(s, &role, turn))? {
+                    AfterCutOff::Rests => continue,
+                    AfterCutOff::Looks => vec![queued(
+                        CUT_OFF.to_owned(),
+                        Vec::new(),
+                        Some(MessageFrom::Updates),
+                    )],
+                    AfterCutOff::Again => items
+                        .into_iter()
+                        .filter(|i| i.turn_id.as_ref() == Some(&turn.id))
+                        .filter_map(|item| match item.body {
+                            ItemBody::UserMessage {
+                                text,
+                                attachments,
+                                from,
+                            } => Some(queued(text, attachments, from)),
+                            _ => None,
+                        })
+                        .collect(),
+                };
+            if resumed.is_empty() {
+                continue;
+            }
+            resumed.extend(queue);
+            events.push(Event::QueueUpdated {
+                thread_id: id.clone(),
+                queue: resumed,
+            });
+        }
+        Ok(events)
+    }
+
+    /// Messages that were written down for a chat when the daemon ended, and
+    /// that nobody holds back.
+    async fn send_what_waited(self: &Arc<Self>) {
+        let waiting: Vec<(ThreadId, bool)> = {
+            let state = self.projects.state();
+            let chats = state.chats.iter();
+            let waiting = chats.filter(|(_, k)| k.queue > 0 && k.turn.is_none() && !k.is_resolved);
+            waiting
+                .map(|(id, known)| (id.clone(), known.is_coordinator))
+                .collect()
+        };
+        for (id, is_coordinator) in waiting {
+            let held = self.with_store(|s| {
+                let last = s.turns(&id)?.pop();
+                let first = s.queue(&id)?.into_iter().next();
+                let is_persons = first.is_some_and(|m| m.from.is_none());
+                Ok(match last {
+                    None => false,
+                    Some(turn) if turn.status == TurnStatus::Completed => false,
+                    // After a turn that failed or was stopped, what the
+                    // person wrote waits for them, unless it is given again.
+                    Some(turn) if turn.error.as_deref() == Some(RESTARTED) => {
+                        let role = s.thread(&id)?.and_then(|thread| thread.role);
+                        let after = role.map(|role| after_cut_off(s, &role, &turn));
+                        let goes_on = after.transpose()? == Some(AfterCutOff::Again);
+                        is_persons && !is_coordinator && !goes_on
+                    }
+                    Some(_) => is_persons,
+                })
+            });
+            if matches!(held, Ok(false)) {
+                let (core, id) = (self.clone(), id);
+                tokio::spawn(async move { core.start_waiting(&id).await });
+            }
+        }
+    }
+
+    /// Send the first message that waits for a thread. Fails if its agent
+    /// can't start.
+    pub(crate) async fn begin_waiting(self: &Arc<Self>, id: &ThreadId) -> CoreResult<()> {
+        let queue = self.with_store(|s| s.queue(id))?;
+        let text = queue.first().map_or("", |m| m.text.as_str());
+        self.ensure_workspace(id, text).await?;
+        self.thread_call(id, |reply| ThreadCmd::Kick { reply })
+            .await
+            .map(|_| ())
+    }
+
+    /// The same after a restart, and its coordinator hears if it fails.
+    async fn start_waiting(self: &Arc<Self>, id: &ThreadId) {
+        if let Err(err) = self.begin_waiting(id).await {
+            tracing::warn!(thread = %id, err = %err.message, "what waited for a thread wasn't sent");
+            let why = err.message.clone();
+            self.with_projects(|state| {
+                let now = state.clock.now();
+                if let Some((known, home)) = state.of_thread(id)
+                    && !known.is_coordinator
+                {
+                    // Its agent did have something to do.
+                    let begun = aere_inbox::Event::TurnStarted {
+                        thread: known.id,
+                        for_person: false,
+                    };
+                    let failed = aere_inbox::Event::ProgramEnded {
+                        thread: known.id,
+                        failed: Some(why),
+                    };
+                    home.inbox.hear(now, begun);
+                    home.inbox.hear(now, failed);
+                }
+            });
+        }
+    }
+
+    /// The cards about a deleted thread that stand in its coordinator's chat.
+    pub(crate) fn clear_cards_about(self: &Arc<Self>, project: &ProjectId, gone: &ThreadId) {
+        let (Some(coordinator), Some(gone)) = (self.coordinator_of(project), wire(gone.as_str()))
+        else {
+            return;
+        };
+        let items = self
+            .with_store(|s| s.items(&coordinator))
+            .unwrap_or_default();
+        let ids: Vec<ItemId> = items
+            .into_iter()
+            .filter(|i| matches!(&i.body, ItemBody::Card { card, .. } if is_about(card, gone)))
+            .map(|i| i.id)
+            .collect();
+        if !ids.is_empty()
+            && let Ok(handle) = self.thread_handle(&coordinator)
+        {
+            let _ = handle.send(ThreadCmd::ClearCards { ids });
+        }
+    }
+}
+
+/// How a project's chat goes on whose turn was cut off by the end of the
+/// daemon.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterCutOff {
+    /// Its agent did nothing yet, and may never have got the message: it
+    /// gets the same one again.
+    Again,
+    /// A coordinator is told to look at what it did, and to go on.
+    Looks,
+    /// A thread's coordinator hears that it was cut off, and decides. And
+    /// nothing is begun for ever.
+    Rests,
+}
+
+fn after_cut_off(store: &Store, role: &ThreadRole, turn: &Turn) -> anyhow::Result<AfterCutOff> {
+    let turns = store.turns(&turn.thread_id)?;
+    let earlier = turns.iter().rev().filter(|t| t.id != turn.id);
+    let cut = earlier.take_while(|t| t.error.as_deref() == Some(RESTARTED));
+    if cut.count() + 1 >= MAX_CUT_OFF {
+        return Ok(AfterCutOff::Rests);
+    }
+    let items = store.items(&turn.thread_id)?;
+    let mut of_turn = items
+        .iter()
+        .filter(|i| i.turn_id.as_ref() == Some(&turn.id));
+    let has_begun = turn.acted
+        || of_turn.any(|item| match &item.body {
+            ItemBody::AssistantMessage { text } => !text.trim().is_empty(),
+            ItemBody::ToolCall { .. } => true,
+            _ => false,
+        });
+    Ok(match role {
+        _ if !has_begun => AfterCutOff::Again,
+        ThreadRole::Coordinator => AfterCutOff::Looks,
+        ThreadRole::Thread { .. } => AfterCutOff::Rests,
+    })
+}
+
+pub(crate) const CUT_OFF: &str = "Aere restarted while you worked on the last message, and your turn was cut off. Some of it may be done \
+     already: look at that first (list_threads, read_reports), don't do it again, then go on.";
+
+impl Form {
+    fn take(&mut self, reply: Reply) {
+        let Some(question) = self.questions.get(self.at) else {
+            return;
+        };
+        self.at += 1;
+        let answers = match reply {
+            Reply::Choices(picked) => {
+                let labels = picked.iter().filter_map(|at| question.options.get(*at));
+                labels.map(|option| option.label.clone()).collect()
+            }
+            Reply::Words(words) | Reply::Hidden(words) => vec![words],
+            _ => return,
+        };
+        self.answers.push(QuestionAnswer {
+            id: question.id.clone(),
+            answers,
+        });
+    }
+}

@@ -423,10 +423,13 @@ impl Inbox {
 
     /// Reads back what [`Inbox::to_save`] gave. `done`: the number of the last step that was done. The programs of all agents ended
     /// meanwhile, so what they were doing is over. A message that waited for its turn is the engine's to send again.
+    /// `again`: threads that get the message of their last turn again, because their agents had done nothing about it. Nothing
+    /// is said of that turn: the one that follows is it.
     pub fn open(
         now: Duration,
         saved: &[u8],
         done: u64,
+        again: &[Id],
         chance: Chance,
     ) -> Result<Self, Unreadable> {
         if saved.len() > MAX_SAVED_BYTES {
@@ -456,6 +459,10 @@ impl Inbox {
         );
         let threads: Vec<Id> = inbox.kept.threads.keys().copied().collect();
         for thread in threads {
+            if again.contains(&thread) {
+                inbox.begins_again(thread);
+                continue;
+            }
             let is_cut_off = inbox.kept.threads[&thread].turn == Turn::Running;
             let why = is_cut_off.then(|| "Aere restarted while it worked.".to_owned());
             inbox.program_ended(now, thread, why);
@@ -1117,6 +1124,14 @@ impl Inbox {
         );
         if !goes_on {
             self.thread_is_done(now, id, how, Left::Nothing, is_quiet);
+        }
+    }
+
+    fn begins_again(&mut self, id: Id) {
+        if let Some(thread) = self.kept.threads.get_mut(&id) {
+            thread.program_ended();
+            let chat = Chat::Thread(id);
+            self.drop_asks(|of, _, _| of == chat, &Settled::ThreadEnded);
         }
     }
 

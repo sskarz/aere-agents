@@ -99,6 +99,7 @@ mod steer_tests {
             ItemBody::UserMessage {
                 text: text.into(),
                 attachments: Vec::new(),
+                from: None,
             },
         )
     }

@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Timeline rows: user bubbles, assistant prose, collapsible reasoning,
 //! grouped tool activity with first-class approval prompts, turn footers.
 
@@ -15,7 +16,7 @@ use gpui_kit::{
 };
 use loft_client::model::ThreadModel;
 use loft_protocol::{
-    DecisionKind, Item, ItemBody, ItemStatus, NoticeLevel, RequestKind, RequestStatus,
+    DecisionKind, Item, ItemBody, ItemStatus, MessageFrom, NoticeLevel, RequestKind, RequestStatus,
     RuntimeRequest, ThreadStatus, ToolKind, TurnStatus,
 };
 
@@ -840,7 +841,11 @@ fn render_item_spaced(
                 })
                 .into_any_element()
         }
-        ItemBody::UserMessage { text, attachments } => {
+        ItemBody::UserMessage {
+            text,
+            attachments,
+            from,
+        } => {
             use gpui_kit::StyledImage as _;
             use gpui_kit::component::menu::ContextMenuExt as _;
             // Threads sent along as context: chips again, not the lines
@@ -921,6 +926,12 @@ fn render_item_spaced(
                 .items_end()
                 .gap_1p5()
                 .when(space_above, |d| d.pt_5())
+                .children(from.as_ref().map(|from| {
+                    div()
+                        .text_xs()
+                        .text_color(p.faint_foreground)
+                        .child(written_by(from))
+                }))
                 .when(!attachments.is_empty(), |d| d.child(images))
                 .when(!threads.is_empty(), |d| {
                     d.child(
@@ -1119,6 +1130,15 @@ fn render_item_spaced(
             render_doing(IconName::FoldVertical, text.clone(), p)
         }
 
+        // What happened in the project. One about a deleted thread is empty.
+        ItemBody::Card { words, .. } if words.is_empty() => div().into_any_element(),
+        ItemBody::Card { words, .. } => h_flex()
+            .justify_center()
+            .text_xs()
+            .text_color(p.muted_foreground)
+            .child(words.clone())
+            .into_any_element(),
+
         ItemBody::Notice { level, text } => h_flex()
             .justify_center()
             .text_xs()
@@ -1153,6 +1173,18 @@ fn render_item_spaced(
 
         // Tool calls are rendered as groups (`Row::ToolGroup`).
         ItemBody::ToolCall { .. } => div().into_any_element(),
+    }
+}
+
+/// Who wrote a message that the person didn't.
+fn written_by(from: &MessageFrom) -> SharedString {
+    match from {
+        MessageFrom::Forwarded { .. } => "Passed on by the coordinator".into(),
+        MessageFrom::Updates => "News from the threads".into(),
+        MessageFrom::Answer => "Your answer".into(),
+        MessageFrom::Coordinator => "The coordinator".into(),
+        MessageFrom::Thread { number } => format!("Thread t{number}").into(),
+        MessageFrom::OtherProject { name } => format!("The coordinator of {name}").into(),
     }
 }
 

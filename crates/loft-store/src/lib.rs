@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! SQLite persistence (ADR-0006).
 //!
 //! Domain events are appended to `events` and applied to projection tables in
@@ -126,10 +127,82 @@ const MIGRATIONS: &[&str] = &[
             substr(json_extract(data, '$.workspace.path'), 5))
         WHERE json_extract(data, '$.workspace.path') LIKE '\\?\_:%';
     "#,
+    // 7: each project's work: how many threads it ever had (their numbers
+    // are not used again), and its coordinator's inbox (`aere-inbox`): its
+    // bytes, and the number of the last step that was done. Not events: the
+    // bytes are private, and only their newest state is of use.
+    r#"
+    CREATE TABLE IF NOT EXISTS project_work (
+        project_id TEXT PRIMARY KEY,
+        threads    INTEGER NOT NULL DEFAULT 0,
+        inbox      BLOB,
+        done       INTEGER NOT NULL DEFAULT 0,
+        -- Bytes that couldn't be read as an inbox, for whoever looks into it.
+        unreadable BLOB
+    );
+    "#,
 ];
+
+/// What a commit writes down of a project's inbox, in the same transaction
+/// as the events.
+#[derive(Debug)]
+pub struct InboxWrite {
+    pub project: ProjectId,
+    /// The inbox as it is after these events, if they changed it.
+    pub saved: Option<Vec<u8>>,
+    /// The number of the step these events do.
+    pub done: Option<u64>,
+}
 
 pub struct Store {
     conn: Connection,
+    /// The daemon as a test kills it.
+    #[cfg(feature = "test-support")]
+    pub life: Life,
+}
+
+/// A daemon that a test ends at a chosen point: after so many writes none is
+/// taken any more, as if it had been killed right after the last one.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Default)]
+pub struct Life(std::sync::Arc<std::sync::Mutex<LifeState>>);
+
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+struct LifeState {
+    writes: usize,
+    ends_after: Option<usize>,
+}
+
+#[cfg(feature = "test-support")]
+impl Life {
+    pub fn ends_after(&self, writes: usize) {
+        self.lock().ends_after = Some(writes);
+    }
+
+    pub fn is_over(&self) -> bool {
+        let state = self.lock();
+        state.ends_after.is_some_and(|last| state.writes >= last)
+    }
+
+    pub fn writes(&self) -> usize {
+        self.lock().writes
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LifeState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn check(&self) -> Result<()> {
+        anyhow::ensure!(!self.is_over(), "the daemon was killed");
+        Ok(())
+    }
+
+    fn wrote(&self) {
+        self.lock().writes += 1;
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -159,7 +232,11 @@ impl Store {
              PRAGMA cache_size=-64000;
              PRAGMA mmap_size=268435456;",
         )?;
-        let mut store = Self { conn };
+        let mut store = Self {
+            conn,
+            #[cfg(feature = "test-support")]
+            life: Life::default(),
+        };
         store.migrate()?;
         Ok(store)
     }
@@ -190,7 +267,30 @@ impl Store {
 
     /// Append events and apply them to projections atomically.
     pub fn commit(&mut self, events: Vec<Event>) -> Result<Vec<EventEnvelope>> {
+        self.commit_with(events, &[])
+    }
+
+    /// [`Store::commit`], and what it means for projects' inboxes.
+    pub fn commit_with(
+        &mut self,
+        events: Vec<Event>,
+        inboxes: &[InboxWrite],
+    ) -> Result<Vec<EventEnvelope>> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
         let tx = self.conn.transaction()?;
+        for write in inboxes {
+            tx.execute(
+                "INSERT INTO project_work(project_id, inbox, done) VALUES (?1, ?2, COALESCE(?3, 0))
+                 ON CONFLICT(project_id) DO UPDATE SET
+                     inbox = COALESCE(?2, inbox), done = MAX(done, COALESCE(?3, 0))",
+                params![
+                    write.project.as_str(),
+                    write.saved,
+                    write.done.map(|n| n as i64)
+                ],
+            )?;
+        }
         let mut out = Vec::with_capacity(events.len());
         for event in events {
             let at_ms = now_ms();
@@ -218,11 +318,53 @@ impl Store {
             out.push(EventEnvelope { seq, at_ms, event });
         }
         tx.commit()?;
+        #[cfg(feature = "test-support")]
+        self.life.wrote();
         Ok(out)
+    }
+
+    /// A project's inbox as it was last written, and the number of the last
+    /// step that was done.
+    pub fn inbox(&self, project: &ProjectId) -> Result<(Option<Vec<u8>>, u64)> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT inbox, done FROM project_work WHERE project_id = ?1",
+                [project.as_str()],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    /// The bytes can't be read: the project goes on without them, and they
+    /// are kept.
+    pub fn put_inbox_aside(&self, project: &ProjectId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE project_work SET unreadable = inbox, inbox = NULL WHERE project_id = ?1",
+            [project.as_str()],
+        )?;
+        Ok(())
+    }
+
+    /// The number of a new thread of `project`: one that no other thread of
+    /// it had, deleted ones included.
+    pub fn new_thread_number(&self, project: &ProjectId) -> Result<u32> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
+        Ok(self.conn.query_row(
+            "INSERT INTO project_work(project_id, threads) VALUES (?1, 1)
+             ON CONFLICT(project_id) DO UPDATE SET threads = threads + 1
+             RETURNING threads",
+            [project.as_str()],
+            |r| r.get(0),
+        )?)
     }
 
     /// Projection-only update for a streaming item (no event appended).
     pub fn snapshot_item(&mut self, item: &Item) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
         upsert_item(&self.conn, item)
     }
 
@@ -727,6 +869,10 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 "DELETE FROM projects WHERE id = ?1",
                 params![project_id.as_str()],
             )?;
+            conn.execute(
+                "DELETE FROM project_work WHERE project_id = ?1",
+                params![project_id.as_str()],
+            )?;
         }
         Event::ThreadCreated { thread } | Event::ThreadUpdated { thread } => {
             conn.execute(
@@ -904,7 +1050,38 @@ mod tests {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: None,
         }
+    }
+
+    #[test]
+    fn a_projects_inbox_is_written_with_the_events_or_not_at_all() {
+        let mut store = Store::open_in_memory().unwrap();
+        let p = project();
+        let write = |saved: Option<&[u8]>, done| InboxWrite {
+            project: p.id.clone(),
+            saved: saved.map(<[u8]>::to_vec),
+            done,
+        };
+        assert_eq!(store.inbox(&p.id).unwrap(), (None, 0));
+        assert_eq!(store.new_thread_number(&p.id).unwrap(), 1);
+        let added = vec![Event::ProjectAdded { project: p.clone() }];
+        store
+            .commit_with(added.clone(), &[write(Some(b"one"), None)])
+            .unwrap();
+        store.commit_with(vec![], &[write(None, Some(4))]).unwrap();
+        assert_eq!(store.inbox(&p.id).unwrap(), (Some(b"one".to_vec()), 4));
+        // The project is there already: nothing of this is written.
+        store
+            .commit_with(added, &[write(Some(b"two"), Some(5))])
+            .unwrap_err();
+        assert_eq!(store.inbox(&p.id).unwrap(), (Some(b"one".to_vec()), 4));
+        assert_eq!(store.new_thread_number(&p.id).unwrap(), 2);
+        let gone = Event::ProjectRemoved {
+            project_id: p.id.clone(),
+        };
+        store.commit(vec![gone]).unwrap();
+        assert_eq!(store.inbox(&p.id).unwrap(), (None, 0));
     }
 
     #[test]
@@ -1082,6 +1259,7 @@ mod tests {
             checkpoint_before: None,
             checkpoint_after: None,
             native_turn: None,
+            acted: false,
             changes: None,
             context: None,
             model: None,
@@ -1163,6 +1341,7 @@ mod tests {
             text: text.into(),
             attachments: vec![],
             queued_at_ms: 1,
+            from: None,
         };
         let update = |queue: Vec<loft_protocol::QueuedMessage>| Event::QueueUpdated {
             thread_id: t.id.clone(),

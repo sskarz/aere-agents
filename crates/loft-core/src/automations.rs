@@ -11,14 +11,14 @@
 //! once per missed occurrence; a run due while the last one is still going
 //! is skipped.
 
-use crate::{Core, CoreResult, agent_limits, internal};
+use crate::thread::Outgoing;
+use crate::{Core, CoreResult, Way, agent_limits, internal};
 use chrono::{
     DateTime, Datelike as _, Duration as Span, Local, NaiveDate, NaiveTime, TimeZone as _,
 };
 use loft_protocol::{
     Automation, AutomationId, AutomationSpec, ErrorBody, ErrorCode, Event, HarnessId,
-    PermissionMode, Project, Request, Response, Schedule, Thread, ThreadId, ThreadStatus,
-    ThreadWorkspace,
+    PermissionMode, Project, Response, Schedule, Thread, ThreadId, ThreadStatus, ThreadWorkspace,
 };
 use loft_store::now_ms;
 use std::path::Path;
@@ -284,12 +284,8 @@ impl Core {
     /// starts a new thread in the automation's project.
     async fn start_run(self: &Arc<Self>, a: &Automation) -> CoreResult<Thread> {
         if let Some(prev) = self.goes_on_in(a)? {
-            Box::pin(self.handle(Request::SendMessage {
-                thread_id: prev.id.clone(),
-                text: a.spec.prompt.clone(),
-                attachments: Vec::new(),
-            }))
-            .await?;
+            let message = Outgoing::typed(a.spec.prompt.clone(), Vec::new());
+            self.send_in(&prev.id, message, Way::Send).await?;
             return Ok(self.with_store(|s| s.thread(&prev.id))?.unwrap_or(prev));
         }
         let project = self
@@ -350,6 +346,7 @@ impl Core {
             suggestion: None,
             handover: None,
             harness_sessions: Default::default(),
+            role: self.role_in(&project, loft_protocol::StartedBy::Person)?,
         };
         self.commit(vec![Event::ThreadCreated {
             thread: thread.clone(),
@@ -358,12 +355,8 @@ impl Core {
         // prompt; then the message starts the turn.
         let sent = async {
             self.ensure_workspace(&id, &a.spec.name).await?;
-            Box::pin(self.handle(Request::SendMessage {
-                thread_id: id.clone(),
-                text: a.spec.prompt.clone(),
-                attachments: Vec::new(),
-            }))
-            .await
+            let message = Outgoing::typed(a.spec.prompt.clone(), Vec::new());
+            self.send_in(&id, message, Way::Send).await
         }
         .await;
         if let Err(err) = sent {
