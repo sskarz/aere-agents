@@ -1493,7 +1493,7 @@ impl Host {
         if one.doing.contains(&press.id) {
             return;
         }
-        if one.queue.len() >= MAX_QUEUED {
+        if one.doing.len() > MAX_QUEUED {
             let (id, problem) = (press.id, Some("That machine is busy. Try again.".into()));
             return self.say(conn, Event::Done { id, problem });
         }

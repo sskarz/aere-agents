@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
 /// What an agent is sent to go on with a turn that was cut off.
-const CARRY_ON: &str = "Continue where you left off.";
+pub(crate) const CARRY_ON: &str = "Continue where you left off.";
 
 pub(crate) type Reply = oneshot::Sender<CoreResult<Response>>;
 
@@ -433,6 +433,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         restart_session: false,
         waits_for: None,
         reset_waits: false,
+        line_waits: false,
         reset_again: None,
         turn: None,
         turn_started: false,
@@ -526,6 +527,8 @@ struct ThreadActor {
     reset_waits: bool,
     /// When that is tried again.
     reset_again: Option<tokio::time::Instant>,
+    /// What agents wrote waits in line for a limit's reset.
+    line_waits: bool,
     turn: Option<Turn>,
     /// Whether the harness acknowledged `TurnStarted` for the running turn.
     turn_started: bool,
@@ -750,6 +753,7 @@ impl ThreadActor {
                 }
             }
             self.look_again();
+            self.free_the_line();
             if self.waits_for.is_none() && std::mem::take(&mut self.send_next) {
                 self.find_files().await;
                 self.send_next_queued();
@@ -834,7 +838,16 @@ impl ThreadActor {
                 if by_person {
                     self.person_goes_on();
                 }
-                let _ = reply.send(self.send(message, With::default()));
+                // One that comes by itself would fail at the limit.
+                let sent = if !by_person && self.goes_on_at_reset() {
+                    Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "its chat waits for a usage limit to reset",
+                    ))
+                } else {
+                    self.send(message, With::default())
+                };
+                let _ = reply.send(sent);
             }
             ThreadCmd::Steer { message, reply } => {
                 let _ = reply.send(self.steer(message, false));
@@ -1465,6 +1478,23 @@ impl ThreadActor {
         }
     }
 
+    /// What agents wrote waits for the reset. If the thread doesn't go on then
+    /// after all, and without a turn that it could follow, it goes: the person
+    /// said so or picked another agent, or the going on waits for them.
+    fn free_the_line(&mut self) {
+        let is_agents =
+            self.queue.iter().all(|m| !m.is_persons()) && self.queue.iter().any(|m| !m.is_held);
+        if self.goes_on_at_reset() {
+            self.line_waits = is_agents;
+        } else if std::mem::take(&mut self.line_waits)
+            && self.turn.is_none()
+            && is_agents
+            && !self.thread.is_resolved()
+        {
+            self.send_next = true;
+        }
+    }
+
     /// A turn completed: the first message in line starts the next one.
     /// (After one that failed or was stopped the queue waits: the user
     /// sends the next when they have seen what happened.)
@@ -1764,16 +1794,22 @@ impl ThreadActor {
                 "the agent didn't say when the limit resets",
             ));
         }
-        self.reset_waits &= on;
         if limit.resume != on {
             limit.resume = on;
             let limit = *limit;
             // Not activity: keep `updated_at_ms` (sidebar order).
-            self.core.commit(vec![Event::ThreadUpdated {
+            if let Err(err) = self.core.commit(vec![Event::ThreadUpdated {
                 thread: self.thread.clone(),
-            }])?;
+            }]) {
+                self.thread.limit = Some(LimitStop {
+                    resume: !on,
+                    ..limit
+                });
+                return Err(err);
+            }
             self.core.limit_changed(&self.thread.id, Some(limit));
         }
+        self.reset_waits &= on;
         Ok(Response::Ok)
     }
 
@@ -2072,6 +2108,8 @@ impl ThreadActor {
             .filter(|t| {
                 t.ordinal > since_ordinal
                     && t.status.is_terminal()
+                    // What waits for the person isn't told by the way.
+                    && !projects::was_held(t)
                     && !clear_turn_ids.contains(&t.id)
             })
             .collect();
@@ -2151,6 +2189,7 @@ impl ThreadActor {
                 .filter(|t| {
                     t.ordinal > clear_boundary
                         && t.status.is_terminal()
+                        && !projects::was_held(t)
                         && !clear_turn_ids.contains(&t.id)
                 })
                 .collect();

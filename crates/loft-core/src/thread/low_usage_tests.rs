@@ -2793,19 +2793,13 @@ async fn nothing_goes_on_in_a_resolved_thread() {
 #[tokio::test]
 async fn an_agents_message_waits_for_the_reset_too() {
     let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
-    d.send("limit").await;
-    d.turns(1).await;
-    let resume = Request::ResumeAtReset {
-        thread_id: d.thread.clone(),
-        on: true,
-    };
-    d.ask(resume).await.unwrap();
-    d.sent();
-    let by = d.thread();
-    assert!(d.told("two", &by).await.unwrap());
+    d.waits_for_reset().await;
     // Nor is it sent when the engine starts what waits.
-    d.core.start_later(&d.thread);
-    d.is_through().await;
+    d.core.begin_waiting(&d.thread).await.unwrap();
+    // One that comes by itself, as an automation's, doesn't go at all.
+    let scheduled = Outgoing::typed("three".into(), vec![]);
+    let sent = d.core.send_in(&d.thread, scheduled, crate::Way::Scheduled);
+    assert_eq!(sent.await.unwrap_err().code, ErrorCode::Conflict);
     d.turns(1).await;
     assert!(d.thread().limit.unwrap().resume);
     assert_eq!(d.core.resume_due(reset() + 60_000), None);
@@ -2817,7 +2811,84 @@ async fn an_agents_message_waits_for_the_reset_too() {
     );
 }
 
+/// It waits only as long as the thread does.
+#[tokio::test]
+async fn an_agents_message_goes_when_nobody_waits_for_the_reset_any_more() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    // The person lets it be.
+    let d = desk("ask", &agents, |_| {}).await;
+    d.waits_for_reset().await;
+    d.ask(d.resumes(false)).await.unwrap();
+    d.turns(2).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+
+    // The going on waits for the person, who gave the thread more rights.
+    let d = desk("ask", &agents, |_| {}).await;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    d.told("limit", &by).await.unwrap();
+    d.turns(1).await;
+    d.ask(d.resumes(true)).await.unwrap();
+    d.mode(PermissionMode::FullAccess).await;
+    let full = d.thread();
+    assert!(d.told("two", &full).await.unwrap());
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.turns(2).await;
+    assert_eq!(d.queue(), [(CARRY_ON.to_owned(), true)]);
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+
+    // Nobody goes on in an archived thread, but in one that is back.
+    let d = desk("ask", &agents, |_| {}).await;
+    d.waits_for_reset().await;
+    let thread_id = d.thread.clone();
+    d.ask(Request::ArchiveThread {
+        thread_id: thread_id.clone(),
+        force: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.ask(Request::UnarchiveThread { thread_id }).await.unwrap();
+    d.turns(1).await;
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.turns(3).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+}
+
+/// To go on at the reset is kept or it isn't, never only said.
+#[tokio::test]
+async fn a_reset_that_could_not_be_written_down_can_be_asked_for_again() {
+    let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    d.send("limit").await;
+    d.turns(1).await;
+    d.is_through().await;
+    d.life().ends_after(0);
+    let err = d.ask(d.resumes(true)).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal);
+    d.life().ends_after(usize::MAX);
+    d.ask(d.resumes(true)).await.unwrap();
+    assert!(d.thread().limit.unwrap().resume);
+    assert_eq!(d.core.resume_due(reset() + 60_000), None);
+    d.turns(2).await;
+}
+
 impl Desk {
+    fn resumes(&self, on: bool) -> Request {
+        let thread_id = self.thread.clone();
+        Request::ResumeAtReset { thread_id, on }
+    }
+
+    /// Stopped by a limit, it goes on at the reset by the person's word, and
+    /// "two" from another agent stands in line.
+    async fn waits_for_reset(&self) {
+        self.send("limit").await;
+        self.turns(1).await;
+        self.ask(self.resumes(true)).await.unwrap();
+        self.sent();
+        let by = self.thread();
+        assert!(self.told("two", &by).await.unwrap());
+    }
+
     fn life(&self) -> loft_store::Life {
         self.core.with_store(|s| Ok(s.life.clone())).unwrap()
     }
@@ -3090,8 +3161,16 @@ async fn an_agents_own_turn_gets_no_more_rights_at_the_reset() {
 /// else.
 #[tokio::test]
 async fn a_held_go_on_holds_nothing_else() {
+    a_held_go_on_holds_nothing_else_if(false).await;
+    a_held_go_on_holds_nothing_else_if(true).await;
+}
+
+async fn a_held_go_on_holds_nothing_else_if(resumes: bool) {
     let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
-    let d = desk("most_left", &agents, |_| {}).await;
+    let d = desk("most_left", &agents, |c| {
+        c.threads.resume_at_reset = resumes;
+    })
+    .await;
     d.mode(PermissionMode::AskAll).await;
     let by = d.thread();
     let shut = d.door.clone().acquire_owned().await.unwrap();
@@ -3248,7 +3327,8 @@ async fn a_stop_holds_or_fails() {
 /// What comes after a message that waits for the person needn't wait.
 #[tokio::test]
 async fn the_line_goes_on_past_a_message_held_behind_a_card() {
-    let d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
     d.mode(PermissionMode::AskAll).await;
     let by = d.thread();
     d.brings(CLAUDE);
@@ -3263,6 +3343,15 @@ async fn the_line_goes_on_past_a_message_held_behind_a_card() {
     assert_eq!(d.queue(), [("two".to_owned(), true)]);
     let sent = d.sent();
     assert!(sent.len() == 1 && sent[0].ends_with("three"), "{sent:?}");
+    // Nor does another agent hear it by the way.
+    d.pick(CODEX).await;
+    d.send("four").await;
+    d.turns(3).await;
+    let handoffs = d.handoffs();
+    let [ItemBody::Handoff { text, .. }] = &handoffs[..] else {
+        panic!("{handoffs:?}");
+    };
+    assert!(text.contains("three") && !text.contains("two"), "{text}");
 }
 
 /// An agent picked after that has nothing to go on with, and is told once if

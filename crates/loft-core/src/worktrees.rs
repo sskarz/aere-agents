@@ -450,6 +450,9 @@ impl Core {
         thread.status = ThreadStatus::Idle;
         thread.updated_at_ms = now_ms();
         self.save_thread(&thread)?;
+        // Its limit may have reset meanwhile: nobody waits for that of an
+        // archived one.
+        self.limit_changed(id, thread.limit);
         Ok(Response::Thread { thread })
     }
 
