@@ -29,7 +29,7 @@ New threads start in the agent's own Auto. One that has none starts in the mode 
 
 A picked mode is the least that holds. An agent gets no message while it isn't in it: it refused, no longer has it, or none of its modes is known to allow no more than the picked level. The thread says so, and the person picks another. It goes on by itself only in one that allows less, or in the agent's own when full access was picked, and shows that one. Claude Code says what it is in with its first answer, so the first message waits for that, and later when it changes (`permissionMode`): in one that allows more it gets nothing. An ACP agent that leaves the picked mode by itself is put back into it once with each message; if it leaves it again, nothing goes out until the person picks. One that keeps changing its list of modes is followed five times with a message.
 
-A running turn takes no message while its agent is being put into another mode. Codex takes a mode with the next turn only: a message written into a turn that may do more than the mode picked since waits for the next one.
+A running turn takes no message while its agent is being put into another mode. Codex takes a mode with the next turn only: a message written into a turn that may do more than the mode picked since waits for the next one. Which mode a turn is in follows from what Codex was sent and has answered, also for the turns it begins by itself.
 
 If Codex can't open a conversation with the picked profile, it is opened without, in the sandbox for the profile's level. The turn still asks for the profile, and Codex says what is wrong with it.
 

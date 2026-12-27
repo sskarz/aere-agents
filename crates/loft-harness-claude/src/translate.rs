@@ -59,6 +59,8 @@ pub struct Translator {
     /// nothing, it works as it does by itself).
     picked: Picked,
     told: Option<String>,
+    /// What the thread shows for it: that, or the mode that stands in for it.
+    shown: Picked,
     /// The modes this Claude Code is known to have.
     modes: Vec<ModeInfo>,
     /// The mode it says it is in.
@@ -74,10 +76,10 @@ pub struct Translator {
     mode_queries: Vec<(String, String)>,
     /// Why it gets no messages: it isn't in the mode that was picked.
     mode_blocked: Option<String>,
-    /// Messages that wait until it is known which mode it is in. The first
-    /// begins the turn if `turn_held`.
+    /// Messages that wait until it is known which mode it is in, and which
+    /// of them begins the turn, if one does.
     held: Vec<(String, Vec<(String, String)>)>,
-    turn_held: bool,
+    turn_held: Option<usize>,
     /// How full the main conversation's context is, as last reported.
     context: Option<ContextUse>,
     /// (api message id, block index) → (native item id, channel).
@@ -232,6 +234,7 @@ impl Translator {
     pub fn starts_in(&mut self, picked: Picked, modes: Vec<ModeInfo>) {
         self.told = start_mode(&picked, &modes);
         self.began_in.clone_from(&self.told);
+        self.shown.clone_from(&picked);
         self.picked = picked;
         self.modes = modes;
     }
@@ -262,9 +265,9 @@ impl Translator {
     /// A prompt with images, given as `(mime, base64)`.
     pub fn start_turn_with(&mut self, text: &str, images: &[(String, String)]) -> Vec<Out> {
         if self.finding_mode() {
+            self.turn_held = Some(self.held.len());
             self.held.push((text.to_owned(), images.to_vec()));
             self.turn_active = true;
-            self.turn_held = true;
             self.interrupt_requested = false;
             return vec![Out::Event(HarnessEvent::TurnStarted)];
         }
@@ -347,16 +350,21 @@ impl Translator {
         }))]
     }
 
+    /// The messages that wait don't go out. Whether one of them was to begin
+    /// the turn; each of the others is named.
+    fn drop_held(&mut self) -> (bool, Vec<Out>) {
+        let begins = self.turn_held.take();
+        let held = std::mem::take(&mut self.held).into_iter().enumerate();
+        let others = held.filter(|(n, _)| Some(*n) != begins);
+        let out = others.map(|(_, (text, _))| not_sent(&text)).collect();
+        (begins.is_some(), out)
+    }
+
     pub fn interrupt(&mut self) -> Vec<Out> {
         if !self.turn_active {
             return vec![];
         }
-        let begins = std::mem::take(&mut self.turn_held);
-        let held = std::mem::take(&mut self.held).into_iter();
-        let mut out: Vec<Out> = held
-            .skip(usize::from(begins))
-            .map(|(text, _)| not_sent(&text))
-            .collect();
+        let (begins, mut out) = self.drop_held();
         // Claude has nothing of this turn yet.
         if begins {
             self.turn_active = false;
@@ -440,6 +448,7 @@ impl Translator {
     pub fn set_picked(&mut self, picked: Picked) -> Vec<Out> {
         self.plan_approved = false;
         let mode = start_mode(&picked, &self.modes).unwrap_or_else(|| "default".into());
+        self.shown.clone_from(&picked);
         self.picked = picked;
         self.told = Some(mode.clone());
         self.mode_blocked = None;
@@ -476,22 +485,55 @@ impl Translator {
         let Some(mode) = str_at(v, "permissionMode").filter(|m| fits(m)) else {
             return vec![];
         };
-        self.mode_now = Some(mode.to_owned());
-        let Some(told) = self.told.as_deref() else {
-            return vec![];
-        };
-        if self.finding_mode() || self.plan_approved {
-            return vec![];
-        }
-        if same_mode(mode, told) {
-            self.mode_blocked = None;
+        let before = self.mode_now.replace(mode.to_owned());
+        if self.finding_mode()
+            || self.plan_approved
+            || before.is_some_and(|before| same_mode(&before, mode))
+            || (self.told.is_none() && !self.picked.open)
+        {
             return vec![];
         }
-        let (is, told) = (self.mode_named(mode), self.mode_named(told));
-        if self.mode_blocked.is_some() || no_more_than(&is, &told) {
+        let is = self.mode_named(mode);
+        let allowed = self.takes_any_mode()
+            || self.told.as_deref().is_some_and(|told| {
+                same_mode(mode, told) || no_more_than(&is, &self.mode_named(told))
+            });
+        if !allowed {
+            return self.on_mode(None);
+        }
+        self.mode_blocked = None;
+        // One that allows less than the thread shows is Claude's own affair.
+        let now = self.stands_for(&is);
+        if now.unsure || now.level > self.shown.level {
+            self.show(now)
+        } else {
+            vec![]
+        }
+    }
+
+    /// Nobody picked a mode, or the freest one: none is too much.
+    fn takes_any_mode(&self) -> bool {
+        let full = self.picked.level == Some(PermissionMode::FullAccess);
+        self.picked.open || (full && self.picked.id.is_none())
+    }
+
+    /// What was picked comes to in Claude's mode `is`.
+    fn stands_for(&self, is: &ModeInfo) -> Picked {
+        let ids = self.picked.id.as_deref().zip(is.id.as_deref());
+        if ids.is_some_and(|(picked, is)| same_mode(picked, is)) {
+            self.picked.clone()
+        } else {
+            self.picked.stands_for(Some(is))
+        }
+    }
+
+    /// The thread is to show `now`, unless it does.
+    fn show(&mut self, now: Picked) -> Vec<Out> {
+        if now.same_as(&self.shown) {
             return vec![];
         }
-        self.on_mode(None)
+        let asked = std::mem::replace(&mut self.shown, now.clone());
+        vec![Out::Event(HarnessEvent::InMode { asked, now })]
     }
 
     /// Claude said which mode it is in, or `why` it isn't in the one it was
@@ -530,8 +572,7 @@ impl Translator {
                 if !self.picked.open {
                     out.push(warning(text));
                 }
-            } else if self.picked.open {
-                // Nobody picked one, so none is too much.
+            } else if self.takes_any_mode() {
                 out.push(warning(text));
             } else {
                 let text = format!("{text} Pick another mode to go on.");
@@ -543,29 +584,19 @@ impl Translator {
             && (told.is_some() || self.picked.open)
             && let Some(is) = &is
         {
-            let picked = self.picked.id.as_deref();
-            let asked = self.picked.clone();
-            let now = if picked.is_some_and(|id| is.id.as_deref().is_some_and(|m| same_mode(m, id)))
-            {
-                asked.clone()
-            } else {
-                asked.stands_for(Some(is))
-            };
-            if !now.same_as(&asked) {
-                self.picked = now.clone();
-                out.push(Out::Event(HarnessEvent::InMode { asked, now }));
-            }
+            let now = self.stands_for(is);
+            out.extend(self.show(now));
         }
         let held = std::mem::take(&mut self.held);
-        let starts = std::mem::take(&mut self.turn_held);
+        let starts = self.turn_held.take();
         for (n, (text, images)) in held.into_iter().enumerate() {
             match &self.mode_blocked {
-                Some(why) if starts && n == 0 => {
+                Some(why) if starts == Some(n) => {
                     self.turn_active = false;
                     out.push(Out::Event(not_run(why.clone())));
                 }
                 Some(_) => out.push(not_sent(&text)),
-                None if starts && n == 0 => {
+                None if starts == Some(n) => {
                     let sent = self.start_turn_with(&text, &images);
                     let begun = |o: &Out| matches!(o, Out::Event(HarnessEvent::TurnStarted));
                     out.extend(sent.into_iter().filter(|o| !begun(o)));
@@ -672,12 +703,17 @@ impl Translator {
         {
             self.denied_tools.insert(tool.clone());
         }
-        vec![
+        let mut out = vec![
             Self::answer(&pending.request_id, &response),
             Out::Event(HarnessEvent::RequestResolved {
                 native_id: request_id.to_owned(),
             }),
-        ]
+        ];
+        // What waited to go into this turn.
+        if decision == DecisionKind::DenyAndStop && self.turn_held.is_none() {
+            out.extend(self.drop_held().1);
+        }
+        out
     }
 
     // -- incoming -----------------------------------------------------------
@@ -1811,7 +1847,7 @@ impl Translator {
             }
         }
         // A turn of Claude's own ended; ours hasn't gone out.
-        if self.turn_held {
+        if self.turn_held.is_some() {
             return out;
         }
         self.turn_active = false;
@@ -2468,6 +2504,30 @@ mod tests {
                 .any(|o| matches!(o, Out::Event(HarnessEvent::Unsent)))
         );
 
+        // Held over the end of its turn, it isn't what begins the next one.
+        for stops in [true, false] {
+            let (mut t, id) = started(pick(Some(PermissionMode::ReadOnly), None), NEW);
+            t.on_value(&answered(&id, json!({"current_permission_mode": "plan"})));
+            t.start_turn("go");
+            let out = t.set_mode(Some(PermissionMode::AskAll), None);
+            let [Out::Send(switch)] = &out[..] else {
+                panic!()
+            };
+            t.steer_with("first", &[]);
+            t.on_value(&json!({"type": "result", "subtype": "success", "is_error": false}));
+            t.start_turn("second");
+            let out = if stops {
+                t.interrupt()
+            } else {
+                let mode = json!({"mode": "bypassPermissions"});
+                let out = t.on_value(&answered(&switch["request_id"], mode));
+                assert!(failed(&out).is_some());
+                out
+            };
+            assert_eq!(not(&out).last().unwrap(), "Not sent: first");
+            assert!(!not(&out).contains(&"Not sent: second".into()));
+        }
+
         // A turn of Claude's own that ends meanwhile isn't the one that waits.
         let (mut t, id) = started(pick(Some(PermissionMode::ReadOnly), None), NEW);
         t.start_turn("go");
@@ -2512,9 +2572,50 @@ mod tests {
         let no = json!({"type": "control_response", "response":
             {"subtype": "error", "request_id": v["request_id"], "error": "not now"}});
         let out = t.on_value(&no);
-        let stays = Some((Some(PermissionMode::ReadOnly), None));
-        assert!(in_mode(&out) == stays || in_mode(&out).unwrap().1 == Some("plan"));
+        let stays = (Some(PermissionMode::ReadOnly), Some("plan"));
+        assert_eq!(in_mode(&out), Some(stays));
         assert_eq!(prompts(&t.start_turn("go")), ["go"]);
+
+        // None is too much where full access was picked.
+        let (mut t, id) = started(pick(Some(PermissionMode::FullAccess), None), NEW);
+        t.start_turn("go");
+        let out = t.on_value(&answered(
+            &id,
+            json!({"current_permission_mode": "dontAsk"}),
+        ));
+        assert_eq!(prompts(&out), ["go"]);
+        let now = (Some(PermissionMode::ReadOnly), Some("dontAsk"));
+        assert_eq!(in_mode(&out), Some(now));
+    }
+
+    /// The thread shows no less than Claude may do: others go by that.
+    #[test]
+    fn a_mode_that_allows_more_than_the_thread_shows_is_said() {
+        use PermissionMode::*;
+        let status =
+            |mode: &str| json!({"type": "system", "subtype": "status", "permissionMode": mode});
+        for picked in [pick(Some(Auto), None), open()] {
+            let (mut t, id) = started(picked, NEW);
+            let out = t.on_value(&answered(
+                &id,
+                json!({"current_permission_mode": "default"}),
+            ));
+            assert_eq!(in_mode(&out), Some((Some(AskAll), Some("manual"))));
+            for (mode, now) in [
+                (
+                    "acceptEdits",
+                    Some((Some(AcceptEdits), Some("acceptEdits"))),
+                ),
+                ("acceptEdits", None),
+                // Claude plans by itself for a while.
+                ("plan", None),
+                ("auto", Some((Some(Auto), None))),
+                ("default", None),
+                ("auto", None),
+            ] {
+                assert_eq!(in_mode(&t.on_value(&status(mode))), now, "{mode}");
+            }
+        }
     }
 
     /// Claude says which mode it is in, also when it leaves one by itself.

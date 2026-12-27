@@ -1030,8 +1030,12 @@ impl ThreadActor {
         // The other agent's name for the mode means nothing to this one. What
         // nobody picked is this one's own default.
         let old_default = crate::thread_defaults(&self.core.config(), &old_harness).1;
-        let as_it_was =
-            !started && self.thread.mode_id.is_none() && self.thread.permission_mode == old_default;
+        let as_it_was = !started
+            && self.picked().same_as(&Picked {
+                level: old_default,
+                open: crate::mode_open(old_default),
+                ..Default::default()
+            });
         let (level, open) = if as_it_was || self.thread.mode_open {
             (default_mode, crate::mode_open(default_mode))
         } else {

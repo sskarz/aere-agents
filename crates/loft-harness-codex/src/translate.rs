@@ -22,6 +22,9 @@ pub enum Out {
     },
 }
 
+/// A mode Codex was told: its level, and the profile it is.
+type Mode = (Option<PermissionMode>, Option<String>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Pending {
     Initialize,
@@ -137,8 +140,12 @@ pub struct Translator {
     pub mode: Option<PermissionMode>,
     /// The picked mode by Codex's own id, a permission profile.
     pub mode_id: Option<String>,
-    /// The mode the running turn was started in, if another was picked since.
-    turn_mode: Option<(Option<PermissionMode>, Option<String>)>,
+    /// The mode the running turn is in: more than one where Codex may not
+    /// have taken the last one yet when it began the turn.
+    turn_modes: Vec<Mode>,
+    /// The mode Codex took last, and those it was sent since, by the request
+    /// that has each.
+    codex_modes: Vec<(u64, Mode)>,
     /// The conversation is opened again, with the sandbox for the picked
     /// profile's level in place of that: Codex wouldn't open it with it.
     without_profile: bool,
@@ -818,14 +825,17 @@ impl Translator {
             self.told = picks;
             if any {
                 let then = Pending::Settings(Some(Box::new((then, method, params))));
-                return vec![Out::Send(self.request(
-                    then,
-                    "thread/settings/update",
-                    settings,
-                ))];
+                let request = self.request(then, "thread/settings/update", settings);
+                self.sends_mode(&request);
+                return vec![Out::Send(request)];
             }
         }
-        vec![Out::Send(self.request(then, method, params))]
+        let request = self.request(then, method, params);
+        if method == "turn/start" {
+            self.turn_modes = vec![(self.mode, self.mode_id.clone())];
+            self.sends_mode(&request);
+        }
+        vec![Out::Send(request)]
     }
 
     /// A pick for the turns Codex starts by itself toward a goal; for
@@ -853,11 +863,9 @@ impl Translator {
         if !any {
             return vec![];
         }
-        vec![Out::Send(self.request(
-            Pending::Settings(None),
-            "thread/settings/update",
-            settings,
-        ))]
+        let request = self.request(Pending::Settings(None), "thread/settings/update", settings);
+        self.sends_mode(&request);
+        vec![Out::Send(request)]
     }
 
     fn open_thread(&mut self) -> Vec<Out> {
@@ -867,41 +875,41 @@ impl Translator {
             return self.ask_defaults(None);
         }
         let instructions = self.standing_note.clone();
-        vec![Out::Send(
-            match (self.resume.clone(), self.fork_from.clone()) {
-                (Some(id), _) => {
-                    let mut params = json!({ "threadId": id });
-                    if let Some(text) = instructions {
-                        params["developerInstructions"] = json!(text);
-                    }
-                    // Without them Codex goes on as it was last told to.
-                    self.choose(&mut params);
-                    self.request(Pending::ThreadResume, "thread/resume", params)
+        let request = match (self.resume.clone(), self.fork_from.clone()) {
+            (Some(id), _) => {
+                let mut params = json!({ "threadId": id });
+                if let Some(text) = instructions {
+                    params["developerInstructions"] = json!(text);
                 }
-                (None, Some(parent)) => {
-                    // Native fork (ADR-0011), into this thread's own cwd.
-                    let mut params = json!({ "threadId": parent, "cwd": self.cwd });
-                    if let Some(at) = &self.fork_at {
-                        params["lastTurnId"] = json!(at);
-                    }
-                    if let Some(text) = instructions {
-                        params["developerInstructions"] = json!(text);
-                    }
-                    self.choose(&mut params);
-                    self.request(Pending::ThreadFork, "thread/fork", params)
+                // Without them Codex goes on as it was last told to.
+                self.choose(&mut params);
+                self.request(Pending::ThreadResume, "thread/resume", params)
+            }
+            (None, Some(parent)) => {
+                // Native fork (ADR-0011), into this thread's own cwd.
+                let mut params = json!({ "threadId": parent, "cwd": self.cwd });
+                if let Some(at) = &self.fork_at {
+                    params["lastTurnId"] = json!(at);
                 }
-                (None, None) => {
-                    let mut params = json!({ "cwd": self.cwd });
-                    if let Some(text) = instructions {
-                        params["developerInstructions"] = json!(text);
-                    }
-                    self.choose(&mut params);
-                    (self.left_model, self.left_effort, self.left_mode) = (false, false, false);
-                    self.plain_start = self.model.is_none() && self.mode.is_none();
-                    self.request(Pending::ThreadStart, "thread/start", params)
+                if let Some(text) = instructions {
+                    params["developerInstructions"] = json!(text);
                 }
-            },
-        )]
+                self.choose(&mut params);
+                self.request(Pending::ThreadFork, "thread/fork", params)
+            }
+            (None, None) => {
+                let mut params = json!({ "cwd": self.cwd });
+                if let Some(text) = instructions {
+                    params["developerInstructions"] = json!(text);
+                }
+                self.choose(&mut params);
+                (self.left_model, self.left_effort, self.left_mode) = (false, false, false);
+                self.plain_start = self.model.is_none() && self.mode.is_none();
+                self.request(Pending::ThreadStart, "thread/start", params)
+            }
+        };
+        self.sends_mode(&request);
+        vec![Out::Send(request)]
     }
 
     fn turn_start(&mut self, text: &str, images: &[String], thread: &str) -> Vec<Out> {
@@ -1181,7 +1189,7 @@ impl Translator {
         self.interrupted = false;
         self.stop_asked = false;
         self.usage = None;
-        self.turn_mode = None;
+        self.turn_modes.clear();
         self.own_turn_pending = true;
         let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
         match self.thread_id.clone() {
@@ -1193,7 +1201,11 @@ impl Translator {
                     .push_back((text.to_owned(), images.to_vec(), handoff));
                 // It couldn't be opened for the message before.
                 if std::mem::take(&mut self.not_opened) {
-                    out.extend(self.open_thread());
+                    if self.ready {
+                        out.extend(self.open_thread());
+                    } else {
+                        out.push(Out::Send(self.initialize()));
+                    }
                 }
             }
         }
@@ -1235,13 +1247,39 @@ impl Translator {
 
     /// Whether the running turn may do more than the mode picked since.
     fn turn_allows_more(&self) -> bool {
-        let Some(runs_in) = &self.turn_mode else {
-            return false;
-        };
-        match (runs_in, (self.mode, &self.mode_id)) {
+        let more = |runs_in: &Mode| match (runs_in, (self.mode, &self.mode_id)) {
             ((Some(runs), None), (Some(picked), None)) => *runs > picked,
             ((mode, id), picked) => (*mode, id) != picked,
+        };
+        self.turn_modes.iter().any(more)
+    }
+
+    /// Codex runs a turn: in the mode that was sent with it, else in the one
+    /// it has.
+    fn turn_runs(&mut self, turn: &str) {
+        self.turn_id = Some(turn.to_owned());
+        if self.turn_modes.is_empty() {
+            let modes = self.codex_modes.iter().map(|(_, mode)| mode.clone());
+            self.turn_modes = modes.collect();
         }
+    }
+
+    /// A request that puts Codex into the picked mode goes out.
+    fn sends_mode(&mut self, request: &Value) {
+        let id = self.mode_id.clone().filter(|_| !self.without_profile);
+        let sent = request["id"].as_u64().unwrap_or_default();
+        self.codex_modes.push((sent, (self.mode, id)));
+    }
+
+    /// The mode that was in the request `id`, which is answered: whether
+    /// Codex took it.
+    fn mode_answered(&mut self, id: u64, taken: bool) -> Option<Mode> {
+        let at = self.codex_modes.iter().position(|(sent, _)| *sent == id)?;
+        if taken {
+            self.codex_modes.drain(..at);
+            return Some(self.codex_modes[0].1.clone());
+        }
+        Some(self.codex_modes.remove(at).1)
     }
 
     /// Send the messages that waited for the turn's id.
@@ -1310,11 +1348,6 @@ impl Translator {
     }
 
     pub fn set_mode(&mut self, mode: Option<PermissionMode>, id: Option<String>) -> Vec<Out> {
-        // One that is on its way has its mode already.
-        if self.turn_id.is_some() || (self.own_turn_pending && self.queued.is_empty()) {
-            let runs_in = (self.mode, self.mode_id.clone());
-            self.turn_mode.get_or_insert(runs_in);
-        }
         self.mode_id = id;
         self.set_permission_mode(mode)
     }
@@ -1345,8 +1378,11 @@ impl Translator {
             }),
         ];
         // A question has no "cancel" answer: stop the turn ourselves.
-        if kind == ApprovalKind::UserInput && decision == DecisionKind::DenyAndStop {
-            out.extend(self.interrupt());
+        if decision == DecisionKind::DenyAndStop {
+            out.extend(match kind {
+                ApprovalKind::UserInput => self.interrupt(),
+                _ => self.unsent(),
+            });
         }
         out
     }
@@ -1413,9 +1449,13 @@ impl Translator {
     }
 
     fn on_response(&mut self, id: &Value, v: &Value) -> Vec<Out> {
-        let Some(kind) = id.as_u64().and_then(|id| self.pending.remove(&id)) else {
+        let Some((id, kind)) = id
+            .as_u64()
+            .and_then(|id| self.pending.remove(&id).map(|kind| (id, kind)))
+        else {
             return vec![];
         };
+        let mode = self.mode_answered(id, v.get("error").is_none());
         match kind {
             Pending::Settings(then) if v.get("error").is_some() => {
                 self.told = None;
@@ -1546,9 +1586,9 @@ impl Translator {
                 // Perhaps only for the profile: without it first, and the
                 // turn, which has it, says what is wrong with that.
                 Pending::ThreadResume | Pending::ThreadFork
-                    if self.mode_id.is_some() && !self.without_profile =>
+                    if let Some((_, profile @ Some(_))) = &mode =>
                 {
-                    self.without_profile = true;
+                    self.without_profile = self.mode_id == *profile;
                     self.open_thread()
                 }
                 // A lost/unknown thread: start fresh rather than failing forever.
@@ -1609,7 +1649,7 @@ impl Translator {
                 }
                 Pending::Initialize | Pending::ThreadStart | Pending::TurnStart => {
                     self.told = None;
-                    self.not_opened = kind == Pending::ThreadStart;
+                    self.not_opened = kind != Pending::TurnStart;
                     self.not_begun(TurnStatus::Failed, Some(format!("Codex: {msg}")))
                 }
                 // The turn ended before the message got in: it starts the
@@ -1649,6 +1689,7 @@ impl Translator {
                     .unwrap_or_default()
                     .to_owned();
                 self.thread_id = Some(thread.clone());
+                self.without_profile = false;
                 if std::mem::take(&mut self.plain_start) {
                     self.defaults = Some(result.clone());
                 }
@@ -1692,8 +1733,11 @@ impl Translator {
                 )))]
             }
             Pending::TurnStart => {
+                if let Some(mode) = mode {
+                    self.turn_modes = vec![mode];
+                }
                 if let Some(turn) = result.pointer("/turn/id").and_then(Value::as_str) {
-                    self.turn_id = Some(turn.to_owned());
+                    self.turn_runs(turn);
                 }
                 self.begun()
             }
@@ -1779,14 +1823,18 @@ impl Translator {
         }
         match method {
             "turn/started" => {
+                let asked = self.pending.values().any(|p| *p == Pending::TurnStart);
+                if asked || !self.own_turn_pending {
+                    // Not surely ours: Codex may have begun one by itself.
+                    self.turn_modes.clear();
+                }
                 if let Some(turn) = p.pointer("/turn/id").and_then(Value::as_str) {
-                    self.turn_id = Some(turn.to_owned());
+                    self.turn_runs(turn);
                 }
                 if std::mem::take(&mut self.own_turn_pending) {
                     self.begun()
                 } else {
                     // Codex started this one itself (e.g. working toward a goal).
-                    self.turn_mode = None;
                     self.interrupted = false;
                     self.usage = None;
                     let mut out = vec![Out::Event(HarnessEvent::TurnStarted)];
@@ -1907,7 +1955,7 @@ impl Translator {
                     out.extend(self.finish_spawn(&spawn, false));
                 }
                 self.turn_id = None;
-                self.turn_mode = None;
+                self.turn_modes.clear();
                 self.interrupted = false;
                 out.extend(marker);
                 if status == TurnStatus::Failed
@@ -4483,6 +4531,101 @@ mod tests {
         assert!(sent_to(&out, "turn/start").is_empty());
     }
 
+    /// A turn may be in another mode than the one that was picked when it was
+    /// written: it counts what Codex was sent with it, or before it.
+    #[test]
+    fn what_a_turn_runs_in_is_what_codex_was_sent() {
+        use PermissionMode::*;
+        let ready = |mode| {
+            let mut t = Translator::new("/w".into(), None, Some(mode), None);
+            t.initialize();
+            let out = t.on_value(&json!({"id": 1, "result": {}}));
+            let id = sent_to(&out, "thread/start")[0]["id"].clone();
+            t.on_value(&json!({"id": id, "result": {"thread": {"id": "T1"}}}));
+            t
+        };
+        let ok = |id: &Value| json!({"id": id, "result": {}});
+        let begins = |turn: &str| {
+            json!({"method": "turn/started",
+            "params": {"threadId": "T1", "turn": {"id": turn}}})
+        };
+        let goal = json!({"method": "thread/goal/updated",
+            "params": {"threadId": "T1", "goal": {"status": "active"}}});
+
+        // Picked while the talk before is still on its way in.
+        for (first, then, waits) in [(ReadOnly, FullAccess, true), (FullAccess, ReadOnly, false)] {
+            let mut t = ready(first);
+            let handoff = HandoffContext {
+                header: "H".into(),
+                messages: vec![],
+                inline: "H".into(),
+                full_fallback: None,
+            };
+            let out = t.start_turn_with_handoff("go", &[], Some(handoff));
+            let inject = sent_to(&out, "thread/inject_items")[0]["id"].clone();
+            t.set_mode(Some(then), None);
+            let out = t.on_value(&ok(&inject));
+            let turn = sent_to(&out, "turn/start")[0]["id"].clone();
+            t.on_value(&json!({"id": turn, "result": {"turn": {"id": "U1"}}}));
+            t.set_mode(Some(ReadOnly), None);
+            let out = t.steer_with("and", &[]);
+            assert_eq!(sent_to(&out, "turn/steer").is_empty(), waits, "{then:?}");
+        }
+
+        // One toward a goal may have begun before Codex heard of the pick.
+        for heard in [false, true] {
+            let mut t = ready(FullAccess);
+            let out = t.start_turn_with("/goal x", &[]);
+            let set = sent_to(&out, "thread/settings/update")[0]["id"].clone();
+            let out = t.on_value(&ok(&set));
+            let started = sent_to(&out, "thread/goal/set")[0]["id"].clone();
+            t.set_mode(Some(ReadOnly), None);
+            t.steer_with("and", &[]);
+            t.on_value(&ok(&started));
+            let out = t.on_value(&goal);
+            let set = sent_to(&out, "thread/settings/update")[0]["id"].clone();
+            if heard {
+                t.on_value(&ok(&set));
+            }
+            let out = t.on_value(&begins("U1"));
+            let steers = sent_to(&out, "turn/steer").len();
+            assert_eq!(steers, usize::from(heard));
+        }
+
+        // Nor is one of Codex's own taken for ours, which is on its way.
+        let mut t = ready(FullAccess);
+        t.on_value(&goal);
+        t.set_mode(Some(ReadOnly), None);
+        let out = t.start_turn_with("go", &[]);
+        let turn = sent_to(&out, "turn/start")[0]["id"].clone();
+        t.on_value(&begins("U1"));
+        assert!(sent_to(&t.steer_with("and", &[]), "turn/steer").is_empty());
+        t.on_value(&json!({"id": turn, "result": {"turn": {"id": "U2"}}}));
+        assert_eq!(sent_to(&t.steer_with("and", &[]), "turn/steer").len(), 1);
+    }
+
+    /// The person said no and stop: what waited for the turn's end doesn't
+    /// start another.
+    #[test]
+    fn a_no_that_stops_leaves_nothing_to_run() {
+        let mut t = Translator::new("/w".into(), None, Some(PermissionMode::AskAll), None);
+        t.thread_id = Some("T1".into());
+        let out = t.start_turn_with("go", &[]);
+        let turn = sent_to(&out, "turn/start")[0]["id"].clone();
+        t.on_value(&json!({"id": turn, "result": {"turn": {"id": "U1"}}}));
+        let ask = json!({"id": 7, "method": "item/commandExecution/requestApproval",
+            "params": {"itemId": "i", "command": "touch x"}});
+        let (name, ..) = card(&t.on_value(&ask));
+        t.set_mode(Some(PermissionMode::ReadOnly), None);
+        t.steer_with("and", &[]);
+        let out = t.respond(&name, DecisionKind::DenyAndStop, None);
+        let not = |e: &&&HarnessEvent| matches!(e, HarnessEvent::Notice { text, .. } if text == "Not sent: and");
+        assert_eq!(events(&out).iter().filter(not).count(), 1);
+        let out = t.on_value(&json!({"method": "turn/completed",
+            "params": {"turn": {"id": "U1", "status": "interrupted"}}}));
+        assert!(sent_to(&out, "turn/start").is_empty());
+    }
+
     /// A conversation isn't given up because a profile is gone, nor does it
     /// go on in another mode.
     #[test]
@@ -4514,6 +4657,19 @@ mod tests {
             let out = t.on_value(&no(&turn["id"]));
             assert!(matches!(events(&out)[..], [HarnessEvent::TurnCompleted {
                 status: TurnStatus::Failed, error: Some(e), .. }] if e.contains("no such profile")));
+        }
+        // Another picked while Codex says no: the same conversation in that.
+        for (id, method) in [(None, "sandbox"), (Some("new"), "permissions")] {
+            let mode = Some(PermissionMode::ReadOnly);
+            let mut t = Translator::new("/w".into(), None, mode, Some("T1".into()));
+            t.mode_id = Some("gone".into());
+            t.initialize();
+            let out = t.on_value(&json!({"id": 1, "result": {}}));
+            let first = sent_to(&out, "thread/resume")[0]["id"].clone();
+            t.set_mode(mode, id.map(str::to_owned));
+            let out = t.on_value(&json!({"id": first, "error": {"message": "no such profile"}}));
+            let again = sent_to(&out, "thread/resume")[0];
+            assert_eq!(again["params"][method], id.unwrap_or("read-only"));
         }
         // Gone itself: a new one, in the picked mode again.
         let mode = Some(PermissionMode::ReadOnly);
@@ -4555,6 +4711,16 @@ mod tests {
         let start = sent_to(&out, "thread/start")[0]["id"].clone();
         let out = t.on_value(&json!({"id": start, "result": {"thread": {"id": "T"}}}));
         assert_eq!(sent_to(&out, "turn/start").len(), 1);
+
+        // The same if Codex said no to our first word.
+        let mut t = Translator::new("/w".into(), None, None, None);
+        t.initialize();
+        t.start_turn_with("go", &[]);
+        t.on_value(&json!({"id": 1, "error": {"message": "not now"}}));
+        let out = t.start_turn_with("go", &[]);
+        let id = sent_to(&out, "initialize")[0]["id"].clone();
+        let out = t.on_value(&json!({"id": id, "result": {}}));
+        assert_eq!(sent_to(&out, "thread/start").len(), 1);
     }
 
     #[test]

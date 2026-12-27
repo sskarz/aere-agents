@@ -6926,6 +6926,7 @@ async fn a_mode_picked_first_stays_with_another_agent() {
     for (mode, id, is, open) in [
         (None, None, Some(Auto), true),
         (Some(ReadOnly), None, Some(ReadOnly), false),
+        (Some(Auto), None, Some(Auto), false),
         (None, Some("plan"), Some(ReadOnly), false),
         (None, Some("yolo"), Some(FullAccess), false),
     ] {
