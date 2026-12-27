@@ -94,7 +94,8 @@ pub struct Cdp {
     writer: tokio::sync::Mutex<tokio::fs::File>,
     pending: Arc<Mutex<Pending>>,
     next: AtomicU64,
-    child: Mutex<Option<tokio::process::Child>>,
+    /// `None` once it has gone.
+    child: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
     questions: Mutex<Questions>,
 }
 
@@ -166,7 +167,7 @@ impl Cdp {
                 writer: tokio::sync::Mutex::new(writer),
                 pending,
                 next: AtomicU64::new(1),
-                child: Mutex::new(Some(child)),
+                child: Arc::new(tokio::sync::Mutex::new(Some(child))),
                 questions: Mutex::default(),
             }),
             events_rx,
@@ -267,24 +268,25 @@ impl Cdp {
     }
 
     /// Stop the browser and wait until it has gone (and let go of its
-    /// profile).
+    /// profile), also when somebody else has stopped it.
     pub async fn kill_and_wait(&self) {
-        let child = lock(&self.child).take();
-        if let Some(mut child) = child {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-        }
+        end(&self.child).await;
     }
 
     /// Stop the browser.
     pub fn kill(&self) {
-        if let Some(mut child) = lock(&self.child).take() {
-            let _ = child.start_kill();
-            // Reap it off to the side.
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-            });
-        }
+        let child = self.child.clone();
+        tokio::spawn(async move { end(&child).await });
+    }
+}
+
+async fn end(child: &tokio::sync::Mutex<Option<tokio::process::Child>>) {
+    // Held until it has gone: whoever comes meanwhile waits as well.
+    let mut child = child.lock().await;
+    if let Some(running) = child.as_mut() {
+        let _ = running.start_kill();
+        let _ = running.wait().await;
+        *child = None;
     }
 }
 
@@ -384,5 +386,22 @@ mod tests {
             "the browser didn't answer `Page.navigate`"
         );
         cdp.kill_and_wait().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn whoever_waits_for_the_end_waits_until_it_has_gone() {
+        let (cdp, mut events) = Cdp::launch(Path::new("sleep"), &["120".into()]).unwrap();
+        let pid = cdp.child.lock().await.as_ref().unwrap().id().unwrap();
+        // One that stops waiting ends nothing half.
+        let _ = tokio::time::timeout(Duration::ZERO, cdp.kill_and_wait()).await;
+        cdp.kill();
+        cdp.kill_and_wait().await;
+        let still = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status();
+        assert!(!still.unwrap().success());
+        assert!(events.recv().await.is_none());
     }
 }

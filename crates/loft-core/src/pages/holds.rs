@@ -502,6 +502,10 @@ impl Browser {
     /// is no page's resource) waits to go out. Never waits itself.
     pub(super) fn on_held(self: &Arc<Self>, params: &Value) {
         let request = params["requestId"].clone();
+        if self.dead.load(Ordering::Relaxed) {
+            // On its way out, and nothing is known of its tabs any more.
+            return self.refuse(request, "Aborted");
+        }
         if unseen(&params["request"]["headers"]) {
             return self.refuse(request, "BlockedByClient");
         }
@@ -992,6 +996,10 @@ impl<'a> Agent<'a> {
     /// While a command is at work in the page: whether that is still one
     /// it may use.
     pub(super) fn still_allowed(&self) -> Result<(), BrowserError> {
+        if self.browser.dead.load(Ordering::Relaxed) {
+            // Where the tab is isn't followed any more.
+            return Err(BrowserError::Closed);
+        }
         let Some(gate) = &self.options.gate else {
             return Ok(());
         };

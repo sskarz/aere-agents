@@ -156,6 +156,8 @@ pub struct Pages {
     /// Addresses no page reaches ([`Pages::keep_from`]), from the next
     /// start of a browser on.
     kept_from: Mutex<Vec<String>>,
+    /// The daemon is going down: no browser starts any more.
+    over: AtomicBool,
 }
 
 struct Browser {
@@ -475,13 +477,13 @@ impl Pages {
         profile: &Path,
         bus: broadcast::Sender<BusMsg>,
     ) -> Result<Arc<Browser>, ErrorBody> {
-        let running = {
-            let mut browsers = lock(&self.browsers);
-            browsers.retain(|_, b| !b.dead.load(Ordering::Relaxed));
-            browsers.get(profile).cloned()
-        };
-        if let Some(browser) = running {
-            return Ok(browser);
+        let known = lock(&self.browsers).get(profile).cloned();
+        if let Some(browser) = known {
+            if !browser.dead.load(Ordering::Relaxed) {
+                return Ok(browser);
+            }
+            // Its program may still be ending. Two never share a profile.
+            browser.cdp.kill_and_wait().await;
         }
         // Each is a program of its own: one kept only in case its project
         // opens another page soon makes room.
@@ -490,7 +492,15 @@ impl Pages {
         end_all(idle, "The browser was idle.").await;
         let kept_from = lock(&self.kept_from).clone();
         let browser = Browser::start(executable, profile, &kept_from, bus).await?;
+        // Known before it is ready: whoever asked may stop waiting, and then
+        // it is ended, and the next one waits for that.
+        let unready = Unready(Some(browser.clone()));
         lock(&self.browsers).insert(profile.to_owned(), browser.clone());
+        if self.over.load(Ordering::SeqCst) {
+            return Err(gone());
+        }
+        browser.get_ready().await?;
+        unready.done();
         Ok(browser)
     }
 
@@ -580,7 +590,7 @@ impl Pages {
             fit(width, height, scale)
         };
         let start = url.as_deref().map(check_url).transpose()?;
-        let _one_at_a_time = self.opening.lock().await;
+        let one_at_a_time = self.opening.lock().await;
         let browser = self.browser(executable, profile, bus).await?;
         let existing = match which {
             Which::Tab(id) => browser.tab(&thread, &id),
@@ -590,6 +600,9 @@ impl Pages {
         if let Some(page) = existing {
             lock(&browser.current).insert(thread, page.id.clone());
             if !keep {
+                // The browser keeps this waiting while the person is asked
+                // about the page. Other tabs open meanwhile.
+                drop(one_at_a_time);
                 browser.resize(&page, width, height, scale).await?;
             }
             return Ok(lock(&page.state).info.clone());
@@ -793,6 +806,8 @@ impl Pages {
     /// Stop the browsers (the daemon is going down). They are asked to close
     /// first, so their profiles are left tidy, and killed if they don't.
     pub async fn shutdown(&self) {
+        // First: one that starts now sees this, or is among those here.
+        self.over.store(true, Ordering::SeqCst);
         let browsers = std::mem::take(&mut *lock(&self.browsers));
         end_all(browsers.into_values().collect(), "Agentloft stopped.").await;
     }
@@ -801,18 +816,38 @@ impl Pages {
 /// End these browsers, all at once, and tell their viewers why. They are
 /// gone when it returns: the next one may start on the same profile.
 async fn end_all(browsers: Vec<Arc<Browser>>, reason: &str) {
-    let mut ending = tokio::task::JoinSet::new();
+    let mut ending = Vec::new();
     for browser in browsers {
         // Said before it goes, or its going is taken for the reason.
         let ran = browser.end(reason);
-        ending.spawn(async move {
+        // Tasks of their own: they go on if this is no longer waited for.
+        ending.push(tokio::spawn(async move {
             if ran {
                 browser.close(CLOSE_TIMEOUT).await;
             }
             browser.cdp.kill_and_wait().await;
-        });
+        }));
     }
-    while ending.join_next().await.is_some() {}
+    for ended in ending {
+        let _ = ended.await;
+    }
+}
+
+/// A browser that has started and isn't set up yet: ended when dropped.
+struct Unready(Option<Arc<Browser>>);
+
+impl Unready {
+    fn done(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unready {
+    fn drop(&mut self) {
+        if let Some(browser) = self.0.take() {
+            browser.stop("The browser didn't start.");
+        }
+    }
 }
 
 /// Whether a viewer's input does something in the page (moving over it or
@@ -948,19 +983,25 @@ impl Browser {
             copied: Mutex::default(),
         });
         tokio::spawn(browser.clone().run(events));
+        tracing::info!(exe = %exe.display(), "browser started");
+        Ok(browser)
+    }
+
+    /// What there is to say to it before the first page opens.
+    async fn get_ready(&self) -> Result<(), ErrorBody> {
         // Hear about titles, and about windows pages open; and nothing loads
         // unasked (`holds.rs`), or there is no browser.
         for (method, params) in [
             ("Target.setDiscoverTargets", json!({ "discover": true })),
             ("Fetch.enable", holds::patterns()),
         ] {
-            browser.cdp.send(method, params, None).await.map_err(|e| {
-                browser.stop("The browser didn't start.");
-                internal(format!("the browser didn't start: {e}"))
-            })?;
+            self.cdp
+                .send(method, params, None)
+                .await
+                .map_err(|e| internal(format!("the browser didn't start: {e}")))?;
         }
         // Nothing lands on this machine's disk because a page said so.
-        let _ = browser
+        let _ = self
             .cdp
             .send(
                 "Browser.setDownloadBehavior",
@@ -968,8 +1009,7 @@ impl Browser {
                 None,
             )
             .await;
-        tracing::info!(exe = %exe.display(), "browser started");
-        Ok(browser)
+        Ok(())
     }
 
     /// Mute the tabs nobody here is listening to; unmute the others.

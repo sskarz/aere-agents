@@ -145,7 +145,7 @@ fn requests_nobody_sees_are_told_by_their_headers() {
 
 // -- with a real browser: `cargo test -p loft-core pages::holds -- --ignored` --
 
-use crate::pages::{DriveOptions, HandoffOutcome, Pages, Which};
+use crate::pages::{Browser, DriveOptions, HandoffOutcome, Pages, Unready, Which};
 use crate::sites::testing::Person;
 use loft_page_script::{BrowserCommand, Target};
 use loft_protocol::{HandoffKind, PageButton, PageInput, PageMouse, PageNav};
@@ -1103,7 +1103,6 @@ async fn live_a_crashed_window_is_closed() {
     lab.person.allow(&home.at("home.test", ""));
     lab.person.allow(&home.at("other.test", ""));
     lab.run(go(home.at("home.test", "/"))).await.unwrap();
-    let windows = lab.windows().await;
     // Another site's, so that only its own process goes.
     let open = format!(
         "window.other = window.open('{}'); return 1",
@@ -1118,17 +1117,27 @@ async fn live_a_crashed_window_is_closed() {
     let tabs = lab.pages.tabs(&lab.thread);
     let window = tabs.iter().find(|t| t.id != lab.tab).unwrap();
     let (browser, page) = lab.pages.page(&window.id).unwrap();
-    let crash = browser
-        .cdp
-        .send("Page.crash", json!({}), Some(&page.session));
-    let closed = async {
-        while lab.windows().await != windows {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    // The browser doesn't answer this one: the page is gone.
+    let (crashing, session) = (browser.clone(), page.session.clone());
+    tokio::spawn(async move {
+        let crash = crashing.cdp.send("Page.crash", json!({}), Some(&session));
+        drop(crash.await);
+    });
+    let crashed = Instant::now();
+    loop {
+        let targets = browser.cdp.send("Target.getTargets", json!({}), None).await;
+        let targets = targets.unwrap()["targetInfos"].take();
+        let mut all = targets.as_array().unwrap().iter();
+        if !all.any(|t| t["targetId"] == page.target.as_str()) {
+            break;
         }
-    };
-    tokio::select! {
-        ((), ()) = async { tokio::join!(closed, async { drop(crash.await) }) } => {}
-        () = tokio::time::sleep(TOO_LONG) => panic!("it stayed open"),
+        let known = lab.pages.info(&window.id).is_some();
+        let closing = lock(&browser.closed).contains(&page.target);
+        assert!(
+            crashed.elapsed() < TOO_LONG,
+            "it stayed open (still a tab: {known}, told to close: {closing}): {targets}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(lab.pages.tabs(&lab.thread).len(), 1);
     let send = format!(
@@ -1507,4 +1516,94 @@ async fn live_a_handoff_is_no_demonstration() {
     // The agent hasn't heard.
     assert_eq!(with_them(), [true, false]);
     lab.pages.shutdown().await;
+}
+
+/// While the browser holds a page back for the person's answer, whoever
+/// wants something of that page waits, and nobody else.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a real browser"]
+async fn live_a_question_holds_up_no_other_browser() {
+    let bank = Server::start(|_| Ok(page("money"))).await;
+    let to = bank.at("localhost", "/");
+    let home = Server::start(move |_| Ok(page(&link(&to)))).await;
+    let lab = Lab::open().await;
+    lab.person.allow(&home.url("/"));
+    lab.run(go(home.url("/"))).await.unwrap();
+
+    let clicks = lab.run(click(point(50.0, 50.0)));
+    let looks = async {
+        until("they are asked", || lab.person.asked().len() == 1).await;
+        let bus = tokio::sync::broadcast::channel(1024).0;
+        let tab = Which::Tab(lab.tab.clone());
+        let profile = lab.dir.path().join("profile");
+        let thread = lab.thread.clone();
+        let _ = lab
+            .pages
+            .open(thread, tab, None, 500, 400, 1.0, None, &profile, bus)
+            .await;
+    };
+    let others = async {
+        until("their window has another size", || {
+            lab.pages.info(&lab.tab).unwrap().width == 500
+        })
+        .await;
+        let second = lab.dir.path().join("second");
+        let thread = ThreadId::new();
+        let opens = Lab::tab(&lab.pages, &thread, &second, None);
+        let soon = Duration::from_secs(15);
+        let tab = tokio::time::timeout(soon, opens).await.unwrap();
+        assert!(lab.pages.info(&tab).is_some());
+        assert_eq!(lab.pages.running().len(), 2);
+        // Nor does it hold up what ends the browsers.
+        let ends = lab.pages.keep_from(9, &[]);
+        tokio::time::timeout(soon, ends).await.unwrap();
+        assert!(lab.pages.running().is_empty());
+    };
+    let _ = tokio::join!(clicks, looks, others);
+    assert!(bank.log().is_empty(), "{:?}", bank.log());
+
+    // Once the daemon goes down, none starts.
+    lab.pages.shutdown().await;
+    let profile = lab.dir.path().join("profile");
+    let bus = tokio::sync::broadcast::channel(1024).0;
+    let thread = lab.thread.clone();
+    let late = lab
+        .pages
+        .open(thread, Which::New, None, 800, 600, 1.0, None, &profile, bus);
+    late.await.unwrap_err();
+    assert!(lab.pages.running().is_empty());
+}
+
+/// Whoever asked for a tab may stop waiting while the browser starts (a
+/// script that ends): that one is gone before the next starts.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts a real browser"]
+async fn live_a_browser_nobody_waited_for_is_not_left_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let pages = Pages::default();
+    let thread = ThreadId::new();
+    let bus = tokio::sync::broadcast::channel(1024).0;
+    let half = Browser::start(None, &profile, &[], bus).await.unwrap();
+    lock(&pages.browsers).insert(profile.clone(), half.clone());
+    drop(Unready(Some(half.clone())));
+
+    let home = Server::start(|_| Ok(page("home"))).await;
+    let tab = Lab::tab(&pages, &thread, &profile, Some(home.url("/"))).await;
+    let running = pages.of_thread(&thread).unwrap();
+    assert!(!Arc::ptr_eq(&running, &half), "one that wasn't set up");
+    let all = std::process::Command::new("ps")
+        .args(["-axww", "-o", "args="])
+        .output()
+        .unwrap();
+    let all = String::from_utf8_lossy(&all.stdout).into_owned();
+    let ours = format!("--user-data-dir={}", profile.display());
+    let browsers = |l: &&str| l.contains(&ours) && !l.contains("--type=");
+    assert_eq!(all.lines().filter(browsers).count(), 1);
+    until("its page", || {
+        pages.info(&tab).unwrap().url == home.url("/")
+    })
+    .await;
+    pages.shutdown().await;
 }

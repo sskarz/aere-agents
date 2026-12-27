@@ -142,9 +142,11 @@ impl Pages {
         bus: tokio::sync::broadcast::Sender<BusMsg>,
     ) -> Result<PageInfo, ErrorBody> {
         let (width, _, scale) = super::fit(req.width, FIRST_HEIGHT, req.scale);
-        let _one_at_a_time = self.opening.lock().await;
+        let one_at_a_time = self.opening.lock().await;
         let browser = self.browser(executable, profile, bus).await?;
         if let Some(page) = browser.view_of(&req.thread, &req.item) {
+            // Others needn't wait for what this one draws.
+            drop(one_at_a_time);
             if let Some(theme) = &req.theme {
                 browser.set_view_theme(&page, theme).await;
             }
