@@ -1,18 +1,23 @@
+// Changed for Aere Agents.
 //! Terminal pane: a Ghostty-backed `TerminalView` (loft-terminal) wired to a
 //! daemon-owned PTY (ADR-0007). Output streams in from the daemon (with the
 //! scrollback replayed on (re)subscribe); keystrokes and resizes go back.
 
+use crate::command_text;
+use crate::press::ClaimsPress as _;
 use crate::store::{AppStore, request_in};
 use crate::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    prelude::FluentBuilder as _, px,
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Window, div, prelude::FluentBuilder as _, px, relative,
 };
 use loft_protocol::{FsRoot, Request, Response, TerminalId};
 use loft_terminal::{TerminalEvent, TerminalView};
+use std::time::Duration;
+use web_time::Instant;
 
 pub struct TerminalPane {
     store: Entity<AppStore>,
@@ -33,7 +38,42 @@ pub struct TerminalPane {
     /// Last shown without the right to a terminal (a browser session with
     /// terminals off); opens its shell once that changes.
     blocked: bool,
+    /// What the program wants on the clipboard.
+    offer: Option<Offer>,
     _subs: Vec<Subscription>,
+}
+
+/// A text the program running here offers for the clipboard: copied only
+/// when the person presses the button that shows it.
+struct Offer {
+    text: String,
+    since: Instant,
+    /// Takes the offer away after [`OFFER_SHOWN`].
+    _timeout: Task<()>,
+}
+
+const OFFER_SHOWN: Duration = Duration::from_secs(20);
+
+/// A press this soon after the text changed may have been meant for what
+/// was there before.
+const OFFER_SETTLES: Duration = Duration::from_millis(500);
+
+/// The start of an offered text, on one line, with how many more lines
+/// there are.
+fn offer_label(text: &str) -> String {
+    const MOST: usize = 48;
+    let text = text.trim_end_matches(['\r', '\n']);
+    let mut lines = text.split('\n');
+    let shown = command_text::shown(lines.next().unwrap_or_default().trim_end_matches('\r'));
+    let mut label: String = shown.chars().take(MOST).collect();
+    if label.len() < shown.len() {
+        label.push('…');
+    }
+    match lines.count() {
+        0 => label,
+        1 => format!("{label} (1 more line)"),
+        n => format!("{label} ({n} more lines)"),
+    }
 }
 
 /// The terminal's selection, asked to go into the thread's message
@@ -67,6 +107,7 @@ impl TerminalPane {
             title: None,
             error: None,
             blocked: false,
+            offer: None,
             _subs: vec![sub],
         }
     }
@@ -110,6 +151,7 @@ impl TerminalPane {
                 cx.notify();
             }
             TerminalEvent::Bell => {}
+            TerminalEvent::CopyOffered(text) => self.offered(text.clone(), cx),
             // For the composer of the thread this shell belongs to.
             TerminalEvent::AddToMessage(text) => cx.emit(AddToMessage(text.clone())),
             TerminalEvent::OpenUrl(url) => {
@@ -147,6 +189,77 @@ impl TerminalPane {
                 }
             }
         }
+    }
+
+    fn offered(&mut self, text: String, cx: &mut Context<Self>) {
+        // The same again (a program redrawing itself) isn't a change.
+        let since = match &self.offer {
+            Some(offer) if offer.text == text => offer.since,
+            _ => Instant::now(),
+        };
+        let timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(OFFER_SHOWN).await;
+            let _ = this.update(cx, |this, cx| {
+                this.offer = None;
+                cx.notify();
+            });
+        });
+        self.offer = Some(Offer {
+            text,
+            since,
+            _timeout: timeout,
+        });
+        cx.notify();
+    }
+
+    fn copy_offer(&mut self, cx: &mut Context<Self>) {
+        if self
+            .offer
+            .as_ref()
+            .is_none_or(|offer| offer.since.elapsed() < OFFER_SETTLES)
+        {
+            return;
+        }
+        if let Some(offer) = self.offer.take() {
+            cx.write_to_clipboard(ClipboardItem::new_string(offer.text));
+        }
+        cx.notify();
+    }
+
+    fn render_offer(&self, p: &Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let offer = self.offer.as_ref()?;
+        Some(
+            h_flex()
+                .id("terminal-offer")
+                .absolute()
+                .bottom_2()
+                .right_4()
+                .max_w(relative(0.9))
+                .gap_1p5()
+                .px_2()
+                .py_1()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(p.border)
+                .bg(p.elevated)
+                .text_xs()
+                .text_color(p.foreground)
+                .cursor_pointer()
+                .hover(|d| d.border_color(p.accent))
+                .child(Icon::new(IconName::Copy).xsmall())
+                .child(div().flex_shrink_0().child("Copy"))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(p.mono.clone())
+                        .text_color(p.muted_foreground)
+                        .child(offer_label(&offer.text)),
+                )
+                .occlude()
+                .claims_press()
+                .on_click(cx.listener(|this, _, _, cx| this.copy_offer(cx))),
+        )
     }
 
     /// Fire-and-forget request; the daemon answers keystrokes in order.
@@ -213,6 +326,7 @@ impl TerminalPane {
         }
         self.exited = None;
         self.title = None;
+        self.offer = None;
         self.view.update(cx, |v, cx| v.reset(cx));
         match self.id.take() {
             // Close first: an open racing ahead would reattach the old shell.
@@ -307,6 +421,7 @@ impl TerminalPane {
     pub fn on_lost(&mut self, cx: &mut Context<Self>) {
         self.id = None;
         self.exited = None;
+        self.offer = None;
         self.opening = true;
         self.view.update(cx, |v, cx| v.reset(cx));
         cx.spawn(async move |this, cx| {
@@ -403,7 +518,30 @@ impl Render for TerminalPane {
                         .child(err),
                 )
             })
-            .child(div().flex_1().min_h_0().child(self.view.clone()))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.view.clone())
+                    .children(self.render_offer(&p, cx)),
+            )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_offer_says_what_would_be_copied() {
+        assert_eq!(offer_label("AB12-CD34"), "AB12-CD34");
+        assert_eq!(offer_label("AB12-CD34\r\n"), "AB12-CD34");
+        assert_eq!(offer_label("one\ntwo"), "one (1 more line)");
+        assert_eq!(offer_label("one\r\ntwo\r\nthree\r\n"), "one (2 more lines)");
+        assert_eq!(offer_label("a\u{202e}b"), "a\\u{202e}b");
+        let long = offer_label(&"é".repeat(60));
+        assert_eq!(long, format!("{}…", "é".repeat(48)));
     }
 }
