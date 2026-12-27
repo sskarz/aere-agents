@@ -1,3 +1,4 @@
+# From agentloft, changed for Aere Agents.
 # What a dependency may be. Our own crates are GPL-3.0; what we take in stays under licences that allow more.
 [graph]
 all-features = false
@@ -35,6 +36,7 @@ wildcards = "allow"
 # Unmaintained notices for GPUI's transitive deps aren't actionable here;
 # only flag crates we depend on directly. Vulnerabilities always fail.
 unmaintained = "workspace"
+yanked = "deny"
 ignore = [
     # chrono is unmaintained (jiff is the suggested successor). GPUI and
     # gpui-kit depend on it, so it stays in the tree whatever we use; moving

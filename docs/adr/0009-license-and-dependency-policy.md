@@ -15,6 +15,8 @@ The product owner wants to start public and keep the option to take the project 
 
 (This is not legal advice. Have counsel review before any commercial launch.)
 
+> Aere Agents: replaced where `CONTRIBUTING.md` says otherwise. Our own crates are GPL-3.0, and nobody signs off commits.
+
 ## Decision
 **License**
 - Agentloft is licensed under **Apache-2.0**. It is permissive, includes an explicit patent grant, and matches GPUI and gpui-kit.

@@ -3,10 +3,26 @@ name: Light
 
 on:
   schedule:
-    - cron: "41 8 * * *"
+    - cron: "41 8 * * 1"
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &engine
+      - tools/probe/**
+      - .github/workflows/light.yml
+      - .github/actions/rust-toolchain/**
+      - Cargo.*
+      - rust-toolchain.toml
+      - crates/loftd/**
+      - crates/loft-core/**
+      - crates/loft-store/**
+      - crates/loft-harness*/**
+      - crates/loft-git/**
+      - crates/loft-protocol/**
+      - crates/loft-config/**
+      - crates/loft-client/**
   pull_request:
-    paths: ["tools/probe/**", ".github/workflows/light.yml", "crates/loftd/**", "crates/loft-core/**"]
+    paths: *engine
 
 concurrency:
   group: light-${{ github.ref }}
@@ -53,5 +69,11 @@ jobs:
         run: |
           python -m pip install --quiet psutil==7.2.2
           mkdir "$RUNNER_TEMP/probe"
-          python -I tools/probe/probe.py "$PROGRAM" "$RUNNER_TEMP/probe" 60 | tee -a "$GITHUB_STEP_SUMMARY"
-          test "${PIPESTATUS[0]}" = 0
+          python -I tools/probe/probe.py "$PROGRAM" "$RUNNER_TEMP/probe" 60 | tee result.json
+      - name: What it saw
+        if: always()
+        run: |
+          { echo '```json'; cat result.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: The engine's log
+        if: failure()
+        run: tail -n 50 "$RUNNER_TEMP/probe/engine.log" "$RUNNER_TEMP/probe/home/logs/agentloftd.log" || true

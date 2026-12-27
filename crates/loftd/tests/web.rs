@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Web access end to end (ADR-0016): a real daemon, its real listener on a
 //! loopback port, and hand-written HTTP so every header is ours to forge.
 // The tunnel tests need a shell-script `cloudflared`: Unix only.
@@ -2002,9 +2003,7 @@ exit 1
     .replace("@HOST@", TUNNEL)
     .replace("@ID@", TUNNEL_ID);
     let bin = dir.join("cloudflared");
-    std::fs::write(&bin, script).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    loft_config::write_program(&bin, script).unwrap();
     bin
 }
 
@@ -2521,9 +2520,7 @@ exec sleep 600
     .replace("@DIR@", &dir.display().to_string())
     .replace("@HOST@", QUICK_HOST);
     let bin = dir.join("cloudflared");
-    std::fs::write(&bin, script).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    loft_config::write_program(&bin, script).unwrap();
     bin
 }
 
