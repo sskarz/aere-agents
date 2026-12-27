@@ -9,10 +9,11 @@ use std::time::{Duration, Instant};
 
 use aere_secure::{GREETING_TIME, Gate, Guest, Next, Now, Step, Way};
 use aere_wire::{
-    About, AlertOffer, Artifact, ArtifactState, ChatEdit, DeviceKind, Ending, Event, FileState,
-    Greeting, Id, Mark, Media, MediaState, Notes, Numbered, ONLY_ON_THE_HOST, PortMessage,
-    PortProblem, Presses, ProjectChange, Projects, QueueEdit, Refusal, Request as Asked, Route,
-    Stream, Thread as Row, Usage, phone_may_press,
+    About, AlertOffer, Artifact, ArtifactAsk, ArtifactCard, ArtifactEdit, ArtifactItem,
+    ArtifactState, Card, CardKind, ChatEdit, DeviceKind, Ending, Event, FileState, Greeting, Id,
+    Mark, Media, MediaState, Note, NoteChange, NoteGroup, Notes, Numbered, ONLY_ON_THE_HOST,
+    PortMessage, PortProblem, Presses, ProjectChange, Projects, QueueEdit, Refusal,
+    Request as Asked, Route, Stream, Thread as Row, Usage, phone_may_press,
 };
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -22,11 +23,14 @@ use loft_protocol::{
 };
 
 use crate::agents::{self, Agent};
+use crate::artifacts::{self, Served};
 use crate::asks::{Answer, NOT_WAITING};
 use crate::chat::{LiveChat, engine_id, wire_id};
 use crate::engine::{Change, Engine};
 use crate::files::Files;
 use crate::jobs::{self, GONE, Message, NO_AGENT, NO_PROJECT, Place, Problem, Start, Typed};
+use crate::kept::{AGAIN_PAUSE, Kept, Looked};
+use crate::notes;
 use crate::text::{agent_name, one_line};
 use crate::work::Work;
 
@@ -44,6 +48,10 @@ const CHAT_PAUSE: Duration = Duration::from_millis(100);
 const LIST_PAUSE: Duration = Duration::from_millis(300);
 /// A device that lost its connection comes back and asks for what it missed.
 const STREAM_LIFETIME: Duration = Duration::from_secs(600);
+/// For one project's notes, or what was made in it.
+const LOOK_TIME: Duration = Duration::from_secs(30);
+/// All notes go in one line, which may be 8 MB. Quotes and the like take twice their bytes there.
+const MAX_NOTES_BYTES: usize = 3 << 20;
 const PRESS_TIME: Duration = Duration::from_secs(120);
 /// For an agent's program to say its version. One that doesn't isn't ready.
 const PROBE_TIME: Duration = Duration::from_secs(30);
@@ -53,6 +61,8 @@ const LIMITS_PAUSE: Duration = Duration::from_secs(240);
 
 const NOT_ALLOWED: &str = "That machine doesn't let this one in any more.";
 const CANT: &str = "That machine can't do that.";
+/// Of an artifact. A longer name isn't cut, it is something else.
+const MAX_TITLE_BYTES: usize = 10_000;
 const TOO_LONG: &str = "That message is too long.";
 const COORDINATOR_STAYS: &str = "A project's own chat goes with its project.";
 
@@ -110,6 +120,7 @@ pub(crate) enum Done {
         device: String,
         id: String,
         problem: Problem,
+        fresh: Option<Fresh>,
     },
     Look {
         conn: u64,
@@ -122,6 +133,14 @@ pub(crate) enum Done {
         Vec<SlashCommandInfo>,
     ),
     Limits(HarnessId, Option<serde_json::Value>),
+    Notes(u64, Looked<Note>),
+    Artifacts(u64, Looked<ArtifactItem>),
+}
+
+/// A list as it is after a press changed it. A device hears it before the answer: until then it shows what it wants it to be.
+pub(crate) enum Fresh {
+    Notes(ProjectId, Vec<Note>),
+    Artifacts(ProjectId, Vec<ArtifactItem>),
 }
 
 pub(crate) struct Host {
@@ -148,6 +167,12 @@ pub(crate) struct Host {
     pub route: Option<Route>,
     list_at: Option<Instant>,
     chats_at: Option<Instant>,
+    /// When the engine couldn't say its projects and chats.
+    look_again: Option<Instant>,
+    begins: jobs::Begins,
+    notes: Kept<Note>,
+    artifacts: Kept<ArtifactItem>,
+    served: Arc<Mutex<Served>>,
     out: Vec<Out>,
 }
 
@@ -176,6 +201,11 @@ struct Conn {
     projects: Option<Projects>,
     /// Lists that were sent, so that the same isn't sent again.
     said: HashMap<(Said, String, Option<Id>), Event>,
+    follows_notes: bool,
+    notes: Option<Notes>,
+    artifacts: HashMap<Id, Arc<Vec<ArtifactItem>>>,
+    /// Those it asked about, by the chat that names them. It hears when one changes.
+    named: HashMap<Id, HashSet<Id>>,
 }
 
 impl Conn {
@@ -240,7 +270,7 @@ struct Coming {
 
 enum Begun {
     Done(Problem),
-    Job(BoxFuture<'static, Problem>),
+    Job(BoxFuture<'static, (Problem, Option<Fresh>)>),
 }
 
 impl Begun {
@@ -249,7 +279,7 @@ impl Begun {
     }
 
     fn job(job: impl Future<Output = Problem> + Send + 'static) -> Self {
-        Self::Job(job.boxed())
+        Self::Job(job.map(|problem| (problem, None)).boxed())
     }
 }
 
@@ -277,6 +307,11 @@ impl Host {
             route: None,
             list_at: None,
             chats_at: None,
+            look_again: None,
+            begins: jobs::Begins::default(),
+            notes: Kept::default(),
+            artifacts: Kept::default(),
+            served: Arc::default(),
             out: Vec::new(),
         }
     }
@@ -291,7 +326,12 @@ impl Host {
             .cloned()
             .collect();
         for device in gone {
-            self.forget(&device, Ending::Removed, now);
+            if self.gate.devices().iter().any(|known| known.id == device) {
+                // It may come back once this machine shares again.
+                self.end_all(&device, Ending::SharingOff, now);
+            } else {
+                self.forget(&device, Ending::Removed, now);
+            }
         }
         std::mem::take(&mut self.out)
     }
@@ -320,6 +360,10 @@ impl Host {
             looks: 0,
             projects: None,
             said: HashMap::new(),
+            follows_notes: false,
+            notes: None,
+            artifacts: HashMap::new(),
+            named: HashMap::new(),
         };
         self.conns.insert(conn, new);
     }
@@ -429,6 +473,8 @@ impl Host {
         self.look_for_agents(now);
         self.ask_limits(now);
         self.say_agents();
+        self.keep_up(now);
+        self.say_artifacts();
     }
 
     /// Its use of this machine is over, or the whole connection.
@@ -444,6 +490,7 @@ impl Host {
         for coming in self.coming.values_mut() {
             coming.is_for.retain(|one| *one != conn);
         }
+        self.keep_up(now);
         self.mark_unwatched(now);
     }
 
@@ -551,6 +598,13 @@ impl Host {
     }
 
     fn forget(&mut self, device: &str, why: Ending, now: Now) {
+        self.end_all(device, why, now);
+        self.devices.remove(device);
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        files.forget(device);
+    }
+
+    fn end_all(&mut self, device: &str, why: Ending, now: Now) {
         for conn in self.conns_of(device) {
             self.put_out(conn, why, now);
         }
@@ -559,9 +613,6 @@ impl Host {
         for conn in entering.map(|(conn, _)| *conn).collect::<Vec<_>>() {
             self.end(conn, now);
         }
-        self.devices.remove(device);
-        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        files.forget(device);
     }
 
     pub fn share(&mut self, is_on: bool, now: Now) {
@@ -576,6 +627,14 @@ impl Host {
                     _ => self.step(conn, Step::Refuse(Refusal::SharingOff), now),
                 }
             }
+            // What wasn't begun isn't done, and may be asked for again. What was stays known, so that it isn't done twice.
+            for device in self.devices.values_mut() {
+                for press in device.queue.drain(..) {
+                    device.doing.remove(&press.id);
+                    device.begins.remove(&press.id);
+                }
+            }
+            self.rest();
         }
         self.out.push(Out::Save);
     }
@@ -593,12 +652,17 @@ impl Host {
         let greets = greets.map(|one| one.since + GREETING_TIME);
         let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
         let streams = self.live.values().filter_map(|live| live.unwatched);
+        let is_here = self.state == Follow::Here;
+        let kept = [self.notes.deadline(), self.artifacts.deadline()];
         greets
             .chain(streams.map(|since| since + STREAM_LIFETIME))
             .chain(self.gate.deadline())
             .chain(files.deadline())
             .chain(self.list_at)
             .chain(self.chats_at)
+            .chain(self.look_again)
+            .chain(kept.into_iter().flatten().filter(|_| is_here))
+            .chain(artifacts::lock(&self.served).deadline())
             .min()
     }
 
@@ -634,26 +698,51 @@ impl Host {
             for (conn, _) in self.all_in() {
                 self.say_list_to(conn);
             }
+            // There may be other projects.
+            self.keep_up(now);
+            self.say_notes();
+            self.say_artifacts();
         }
         self.live.retain(|_, live| {
             live.unwatched
                 .is_none_or(|since| now.steady < since + STREAM_LIFETIME)
         });
+        artifacts::lock(&self.served).drop_old(now.steady);
+        if self.look_again.is_some_and(|at| now.steady >= at) {
+            if self.is_left() {
+                self.let_go();
+            } else {
+                self.look_at_work();
+            }
+        }
+        self.keep_up(now);
         self.rest();
+    }
+
+    /// Nobody is here, and all they asked for is done.
+    fn is_left(&self) -> bool {
+        let is_done = self.devices.values().all(|one| one.doing.is_empty());
+        is_done && self.all_in().is_empty()
     }
 
     /// Nobody is here, nobody who left may still ask for what they missed, and all they asked for is done: nothing is followed.
     fn rest(&mut self) {
-        let is_done = self.devices.values().all(|one| one.doing.is_empty());
-        if self.state == Follow::Here && self.live.is_empty() && self.all_in().is_empty() && is_done
-        {
-            self.state = Follow::No;
-            self.work = Work::default();
-            self.list_at = None;
-            self.chats_at = None;
-            self.coming.clear();
-            self.out.push(Out::Follow(false));
+        if self.state == Follow::Here && self.live.is_empty() && self.is_left() {
+            self.let_go();
         }
+    }
+
+    fn let_go(&mut self) {
+        self.state = Follow::No;
+        self.work = Work::default();
+        self.list_at = None;
+        self.chats_at = None;
+        self.look_again = None;
+        self.live.clear();
+        self.coming.clear();
+        self.notes.let_go();
+        self.artifacts.let_go();
+        self.out.push(Out::Follow(false));
     }
 
     // The engine
@@ -665,6 +754,7 @@ impl Host {
     }
 
     fn look_at_work(&mut self) {
+        self.look_again = None;
         self.look += 1;
         let look = self.look;
         self.state = Follow::Coming(look, Vec::new());
@@ -682,7 +772,8 @@ impl Host {
 
     pub fn changed(&mut self, change: Change, now: Now) {
         match &change {
-            Change::Missed => self.start_over(),
+            Change::Settings => self.say_notes(),
+            Change::Missed => self.start_over(now),
             Change::Event(envelope) => {
                 match &mut self.state {
                     Follow::No => return,
@@ -713,11 +804,15 @@ impl Host {
     }
 
     /// Some changes were lost.
-    fn start_over(&mut self) {
+    fn start_over(&mut self, now: Now) {
         if self.state == Follow::No {
             return;
         }
         self.look_at_work();
+        self.notes.all_are_different(now.steady);
+        self.artifacts.all_are_different(now.steady);
+        artifacts::lock(&self.served).clear();
+        self.say_artifact_changed(None);
         let chats: HashSet<_> = self
             .live
             .keys()
@@ -732,6 +827,21 @@ impl Host {
     fn hear(&mut self, envelope: &loft_protocol::EventEnvelope, now: Now) {
         let thread = envelope.event.thread_id();
         let is_watched = thread.is_some_and(|thread| self.is_watched(thread));
+        let soon = now.steady + LIST_PAUSE;
+        match &envelope.event {
+            EngineEvent::NotesChanged { project_id } => self.notes.is_different(project_id, soon),
+            EngineEvent::ArtifactsChanged {
+                project_id,
+                artifact_id,
+                ..
+            } => {
+                self.artifacts.is_different(project_id, soon);
+                let artifact = wire_id(artifact_id.as_str());
+                artifacts::lock(&self.served).forget(artifact.into());
+                self.say_artifact_changed(Some(artifact));
+            }
+            _ => {}
+        }
         if !self.work.hear(envelope, &*self.engine, is_watched) {
             return;
         }
@@ -775,11 +885,13 @@ impl Host {
                 device,
                 id,
                 problem,
+                fresh,
             } => {
                 if let Some(one) = self.devices.get_mut(&device) {
                     // Another than that is Stop, which waits for nothing.
                     one.busy.take_if(|busy| *busy == id);
                 }
+                self.take_fresh(fresh, now);
                 self.finish(&device, &id, problem, now);
                 self.next_press(&device, now);
                 self.rest();
@@ -823,6 +935,18 @@ impl Host {
                 }
                 self.say_agents();
             }
+            Done::Notes(look, found) => {
+                if self.notes.take(look, found, now.steady) {
+                    self.say_notes();
+                }
+                self.keep_up(now);
+            }
+            Done::Artifacts(look, found) => {
+                if self.artifacts.take(look, found, now.steady) {
+                    self.say_artifacts();
+                }
+                self.keep_up(now);
+            }
         }
     }
 
@@ -836,11 +960,17 @@ impl Host {
             Follow::Coming(last, waiting) if *last == look => std::mem::take(waiting),
             _ => return,
         };
+        let (snapshot, open) = match result {
+            Ok(work) => work,
+            Err(error) => {
+                // An empty list would say that all chats are gone. The next look knows what changed until then.
+                tracing::warn!(code = ?error.code, "the engine didn't say its chats");
+                self.look_again = Some(now.steady + AGAIN_PAUSE);
+                return;
+            }
+        };
         self.state = Follow::Here;
-        match result {
-            Ok((snapshot, open)) => self.work.load(snapshot, open, &*self.engine),
-            Err(error) => tracing::warn!(code = ?error.code, "the engine didn't say its chats"),
-        }
+        self.work.load(snapshot, open, &*self.engine);
         for envelope in waiting {
             self.hear(&envelope, now);
         }
@@ -856,6 +986,7 @@ impl Host {
         }
         self.next_presses(now);
         self.list_at = Some(now.steady);
+        self.keep_up(now);
     }
 
     fn look_at_chat(&mut self, id: ThreadId) {
@@ -908,7 +1039,7 @@ impl Host {
                 Change::Delta(delta) => {
                     chat.grow(delta);
                 }
-                Change::Missed => {}
+                Change::Settings | Change::Missed => {}
             }
         }
         self.list_at.get_or_insert(now.steady + LIST_PAUSE);
@@ -1038,6 +1169,7 @@ impl Host {
         let count = one.watches.len();
         one.watches.retain(|watch| watch.chat != chat);
         one.said.retain(|(_, _, of), _| *of != Some(chat));
+        one.named.remove(&chat);
         let is_gone = count != one.watches.len();
         if let Some(coming) = self.coming.get_mut(&ThreadId(engine_id(chat))) {
             coming.is_for.retain(|it| *it != conn);
@@ -1170,6 +1302,9 @@ impl Host {
             starts_threads: yes,
             makes_projects: yes,
             says_usage: yes,
+            keeps_notes: yes,
+            shows_artifacts: yes,
+            lists_artifacts: yes,
             ..Projects::default()
         };
         if one.projects.as_ref() == Some(&all) {
@@ -1185,6 +1320,269 @@ impl Host {
         }
         let projects = Box::new(all);
         self.say(conn, Event::Projects { projects });
+    }
+
+    // What the engine keeps for each project
+
+    /// Asks for what somebody looks at and isn't known, or is different by now.
+    fn keep_up(&mut self, now: Now) {
+        if self.state != Follow::Here {
+            return;
+        }
+        let projects = || self.work.projects.iter().map(|project| &project.id);
+        if self.conns.values().any(|one| one.follows_notes) {
+            self.notes.follow(projects(), now.steady);
+        } else {
+            self.notes.let_go();
+        }
+        if self.all_in().iter().any(|(_, is_phone)| *is_phone) {
+            self.artifacts.follow(projects(), now.steady);
+        } else {
+            self.artifacts.let_go();
+            artifacts::lock(&self.served).clear();
+        }
+        if let Some((look, projects)) = self.notes.due(now.steady) {
+            let engine = self.engine.clone();
+            let found = look_up(projects, move |project| {
+                let engine = engine.clone();
+                async move { notes::list(&*engine, project).await }
+            });
+            let job = found.map(move |found| Done::Notes(look, found));
+            self.out.push(Out::Start(job.boxed()));
+        }
+        if let Some((look, projects)) = self.artifacts.due(now.steady) {
+            let engine = self.engine.clone();
+            let found = look_up(projects, move |project| {
+                let engine = engine.clone();
+                async move { artifacts::list(&*engine, project).await }
+            });
+            let job = found.map(move |found| Done::Artifacts(look, found));
+            self.out.push(Out::Start(job.boxed()));
+        }
+    }
+
+    fn take_fresh(&mut self, fresh: Option<Fresh>, now: Now) {
+        match fresh {
+            Some(Fresh::Notes(project, list)) => self.notes.put(project, list, now.steady),
+            Some(Fresh::Artifacts(project, list)) => self.artifacts.put(project, list, now.steady),
+            None => {}
+        }
+        self.say_notes();
+        self.say_artifacts();
+    }
+
+    /// To those who follow them, if they are others than they heard last.
+    fn say_notes(&mut self) {
+        let follows = |(id, one): (&u64, &Conn)| one.follows_notes.then_some(*id);
+        let conns: Vec<_> = self.conns.iter().filter_map(follows).collect();
+        if conns.is_empty() || self.state != Follow::Here || !self.notes.is_known() {
+            return;
+        }
+        let mut room = MAX_NOTES_BYTES;
+        // One whose notes couldn't be read is left out: an empty one would say that there are none.
+        let mut of = |project: &ProjectId| {
+            let mut notes = self.notes.of(project)?.to_vec();
+            notes.retain(|note| {
+                let bytes = note.name.len() + note.line.len() + note.by.len() + note.file.len();
+                let left = room.checked_sub(bytes + 200);
+                room = left.unwrap_or(0);
+                left.is_some()
+            });
+            Some(NoteGroup {
+                id: self.work.place(project),
+                name: None,
+                notes,
+            })
+        };
+        let chats = match self.work.chats() {
+            Some(project) => of(project),
+            None => Some(NoteGroup {
+                id: Id::NO_PROJECT,
+                name: None,
+                notes: Vec::new(),
+            }),
+        };
+        let shown = self.work.shown_projects();
+        let notes = Notes {
+            is_on: self.engine.remembers(),
+            groups: chats.into_iter().collect(),
+            projects: Some(shown.filter_map(|project| of(&project.id)).collect()),
+        };
+        for conn in conns {
+            let Some(one) = self.conns.get_mut(&conn) else {
+                continue;
+            };
+            if one.notes.as_ref() != Some(&notes) {
+                one.notes = Some(notes.clone());
+                let notes = notes.clone();
+                self.say(conn, Event::Notes { notes });
+            }
+        }
+    }
+
+    /// To phones: what there is in each project.
+    fn say_artifacts(&mut self) {
+        if self.state != Follow::Here {
+            return;
+        }
+        let of = |project: &ProjectId| {
+            let list = self.artifacts.of(project)?;
+            Some((self.work.place(project), list.clone()))
+        };
+        let mut all: Vec<_> = self
+            .work
+            .projects
+            .iter()
+            .filter_map(|project| of(&project.id))
+            .collect();
+        if self.work.chats().is_none() {
+            all.push((Id::NO_PROJECT, Arc::default()));
+        }
+        for (conn, _) in self.all_in().into_iter().filter(|(_, is_phone)| *is_phone) {
+            for (project, list) in &all {
+                let Some(one) = self.conns.get_mut(&conn) else {
+                    break;
+                };
+                if one.artifacts.get(project) != Some(list) {
+                    one.artifacts.insert(*project, list.clone());
+                    let (project, items) = (*project, list.to_vec());
+                    self.say(conn, Event::Artifacts { project, items });
+                }
+            }
+        }
+    }
+
+    /// `None`: any of them may have.
+    fn say_artifact_changed(&mut self, artifact: Option<Id>) {
+        for (conn, _) in self.all_in() {
+            let named = self.conns[&conn].named.values().flatten();
+            let mut named: Vec<_> = named
+                .filter(|one| artifact.is_none_or(|artifact| artifact == **one))
+                .copied()
+                .collect();
+            named.sort_unstable();
+            named.dedup();
+            for artifact in named {
+                self.say(conn, Event::ArtifactChanged { artifact });
+            }
+        }
+    }
+
+    /// `chat`: one that this phone looks at and that names it, or the project that lists it.
+    fn show_artifact(&mut self, conn: u64, id: String, chat: Id, ask: ArtifactAsk, now: Now) {
+        let answer = |state| Event::Artifact {
+            id: id.clone(),
+            artifact: Artifact::new(state),
+        };
+        let busy = answer(ArtifactState::Later);
+        if self.state != Follow::Here {
+            return self.say(conn, busy);
+        }
+        let of = if self.watches(conn, chat) {
+            let Some(live) = self.live.get(&ThreadId(engine_id(chat))) else {
+                return self.say(conn, busy);
+            };
+            let Some(one) = self.conns.get_mut(&conn) else {
+                return;
+            };
+            let named = one.named.entry(chat).or_default();
+            if !named.contains(&ask.artifact) {
+                if !names(live.stream.chat(), ask.artifact) {
+                    return self.say(conn, answer(ArtifactState::Missing));
+                }
+                named.insert(ask.artifact);
+            }
+            None
+        } else {
+            match self.owner(chat) {
+                Some(project) => Some(project),
+                // A chat that isn't opened yet.
+                None if self.is_chat(chat) => return self.say(conn, busy),
+                None => return self.say(conn, answer(ArtifactState::Missing)),
+            }
+        };
+        let is_listed = |project: &ProjectId| {
+            let mut list = self.artifacts.of(project).into_iter().flat_map(|it| &**it);
+            list.any(|item| item.id == ask.artifact)
+        };
+        let of = of.filter(|project| !is_listed(project));
+        let (engine, served) = (self.engine.clone(), self.served.clone());
+        let look = artifacts::answer(engine, served, ask, of, now.steady);
+        let job = look.map(|artifact| Event::Artifact { id, artifact });
+        self.look(conn, busy, job.boxed());
+    }
+
+    fn is_chat(&self, chat: Id) -> bool {
+        self.work.threads.contains_key(&ThreadId(engine_id(chat)))
+    }
+
+    /// The engine's project that a device means: one it was told about, or the one of the chats outside projects.
+    fn owner(&self, id: Id) -> Option<ProjectId> {
+        if id == Id::NO_PROJECT {
+            return self.work.chats().cloned();
+        }
+        self.work
+            .project(&engine_id(id))
+            .map(|project| project.id.clone())
+    }
+
+    fn change_note(&self, change: NoteChange) -> Begun {
+        let engine = self.engine.clone();
+        let owner = match &change {
+            NoteChange::Save { owner, .. }
+            | NoteChange::Delete { owner, .. }
+            | NoteChange::PutBack { owner, .. } => *owner,
+            NoteChange::Remember { on } => {
+                let on = *on;
+                return Begun::job(async move {
+                    let done = engine.set_remembers(on).await;
+                    done.err().map(|_| jobs::CANT_DO.to_owned())
+                });
+            }
+        };
+        let known = self.owner(owner);
+        if known.is_none() && owner != Id::NO_PROJECT {
+            return match change {
+                NoteChange::Delete { .. } => Begun::Done(None),
+                NoteChange::PutBack { .. } => Begun::no(notes::GONE),
+                _ => Begun::no(notes::NOT_OPEN),
+            };
+        }
+        let job = async move {
+            let project = match known {
+                Some(project) => project,
+                // No chat was begun outside projects yet.
+                None => match engine.chats().await {
+                    Ok(project) => project,
+                    Err(_) => return (Some(jobs::CANT_DO.to_owned()), None),
+                },
+            };
+            let problem = notes::change(&*engine, &project, change).await;
+            if problem.is_none()
+                && let Ok(list) = notes::list(&*engine, project.clone()).await
+            {
+                return (None, Some(Fresh::Notes(project, list)));
+            }
+            (problem, None)
+        };
+        Begun::Job(job.boxed())
+    }
+
+    fn change_artifact(&self, project: Id, artifact: Id, edit: ArtifactEdit) -> Begun {
+        let Some(project) = self.owner(project) else {
+            return Begun::no(NO_PROJECT);
+        };
+        let engine = self.engine.clone();
+        let job = async move {
+            let problem = artifacts::edit(&*engine, &project, artifact, edit).await;
+            if problem.is_none()
+                && let Ok(list) = artifacts::list(&*engine, project.clone()).await
+            {
+                return (None, Some(Fresh::Artifacts(project, list)));
+            }
+            (problem, None)
+        };
+        Begun::Job(job.boxed())
     }
 
     // Agents
@@ -1317,6 +1715,20 @@ impl Host {
         }
         if let Some(id) = asked.press() {
             let id = id.to_owned();
+            let too_long = match &asked {
+                Asked::ChangeNote { change, .. } if notes::is_too_long(change) => {
+                    Some(notes::TOO_LONG)
+                }
+                Asked::ArtifactEdit {
+                    edit: ArtifactEdit::Rename { title },
+                    ..
+                } if title.len() > MAX_TITLE_BYTES => Some("That name is too long."),
+                _ => None,
+            };
+            if let Some(why) = too_long {
+                let problem = Some(why.to_owned());
+                return self.say(conn, Event::Done { id, problem });
+            }
             let press = Press {
                 id,
                 asked,
@@ -1380,10 +1792,9 @@ impl Host {
                 let media = Media::new(MediaState::Offline);
                 self.say(conn, Event::Media { id, media });
             }
-            Asked::Artifact { id, chat, .. } if !self.watches(conn, chat) => {
-                let artifact = Artifact::new(ArtifactState::Later);
-                self.say(conn, Event::Artifact { id, artifact });
-            }
+            // Another machine's person looks at them there.
+            Asked::Artifact { .. } | Asked::Notes { .. } | Asked::Note { .. } if !is_phone => {}
+            Asked::Artifact { id, chat, ask } => self.show_artifact(conn, id, chat, ask, now),
             // Not here yet, and [`Projects`] says so.
             Asked::ProjectSettings { id, .. } => {
                 let settings = None;
@@ -1393,18 +1804,25 @@ impl Host {
                 let media = Media::new(MediaState::Missing);
                 self.say(conn, Event::Media { id, media });
             }
-            Asked::Artifact { id, .. } => {
-                let artifact = Artifact::new(ArtifactState::Missing);
-                self.say(conn, Event::Artifact { id, artifact });
+            Asked::Notes { on } => {
+                if let Some(one) = self.conns.get_mut(&conn) {
+                    (one.follows_notes, one.notes) = (on, None);
+                }
+                self.keep_up(now);
+                self.say_notes();
             }
-            Asked::Notes { on: true } => {
-                let notes = Notes {
-                    is_on: false,
-                    groups: Vec::new(),
+            Asked::Note { id, owner, file } => {
+                let none = Event::Note {
+                    id: id.clone(),
+                    text: None,
                 };
-                self.say(conn, Event::Notes { notes });
+                let Some(project) = self.owner(owner) else {
+                    return self.say(conn, none);
+                };
+                let read = notes::read(self.engine.clone(), project, file);
+                let job = read.map(|text| Event::Note { id, text });
+                self.look(conn, none, job.boxed());
             }
-            Asked::Note { id, .. } => self.say(conn, Event::Note { id, text: None }),
             Asked::Port {
                 stream,
                 message: PortMessage::Open { .. },
@@ -1511,6 +1929,7 @@ impl Host {
             }
             let stop = jobs::stop(self.engine.clone(), thread);
             tracing::debug!("a device stops a turn");
+            let stop = stop.map(|problem| (problem, None));
             return self.start_press(device, press.id, stop.boxed());
         }
         one.queue.push_back(press);
@@ -1571,21 +1990,26 @@ impl Host {
         }
     }
 
-    fn start_press(&mut self, device: &str, id: String, job: BoxFuture<'static, Problem>) {
+    fn start_press(
+        &mut self,
+        device: &str,
+        id: String,
+        job: BoxFuture<'static, (Problem, Option<Fresh>)>,
+    ) {
         let device = device.to_owned();
         let job = async move {
             // On its own: what was begun is done to its end, though nobody waits any more.
-            let problem = match tokio::time::timeout(PRESS_TIME, tokio::spawn(job)).await {
-                Ok(Ok(problem)) => problem,
-                Ok(Err(_)) => Some(jobs::CANT_DO.to_owned()),
-                Err(_) => {
-                    Some("That took too long. Look on that machine whether it was done.".to_owned())
-                }
+            let no = |why: &str| (Some(why.to_owned()), None);
+            let (problem, fresh) = match tokio::time::timeout(PRESS_TIME, tokio::spawn(job)).await {
+                Ok(Ok(done)) => done,
+                Ok(Err(_)) => no(jobs::CANT_DO),
+                Err(_) => no("That took too long. Look on that machine whether it was done."),
             };
             Done::Press {
                 device,
                 id,
                 problem,
+                fresh,
             }
         };
         self.out.push(Out::Start(job.boxed()));
@@ -1699,6 +2123,7 @@ impl Host {
                     own_copy: setup.own_copy,
                     is_phone,
                     message: message(text, files),
+                    begins: self.begins.clone(),
                 };
                 Begun::job(jobs::start(engine, start))
             }
@@ -1865,7 +2290,14 @@ impl Host {
             Asked::Alerts { .. } | Asked::TryAlert { .. } => {
                 Begun::no("That machine can\u{2019}t send alerts yet.")
             }
-            Asked::ChangeNote { .. } => Begun::no("That machine keeps no notes."),
+            Asked::ChangeNote { .. } | Asked::ArtifactEdit { .. } if !is_phone => Begun::no(CANT),
+            Asked::ChangeNote { change, .. } => self.change_note(change),
+            Asked::ArtifactEdit {
+                project,
+                artifact,
+                edit,
+                ..
+            } => self.change_artifact(project, artifact, edit),
             _ => Begun::Done(None),
         }
     }
@@ -1990,6 +2422,41 @@ impl Host {
             | ProjectChange::Model { .. } => Begun::no(CANT),
         }
     }
+}
+
+/// The list of each project. It always answers: the next look waits for that.
+async fn look_up<T, L>(
+    projects: Vec<ProjectId>,
+    list: impl Fn(ProjectId) -> L + Send + 'static,
+) -> Looked<T>
+where
+    T: Send + 'static,
+    L: Future<Output = Result<Vec<T>, ErrorBody>> + Send + 'static,
+{
+    let mut found = Vec::new();
+    for project in projects {
+        let look = tokio::spawn(list(project.clone()));
+        let looked = tokio::time::timeout(LOOK_TIME, look).await;
+        let list = looked.ok().and_then(Result::ok).and_then(Result::ok);
+        found.push((project, list));
+    }
+    found
+}
+
+/// Whether a card in `chat`, as devices have it, is about `artifact`.
+fn names(chat: &aere_wire::Chat, artifact: Id) -> bool {
+    let id = artifact.to_string();
+    let mut cards = chat.entries.iter().filter_map(|entry| entry.card.as_ref());
+    cards.any(|card| {
+        // Most say nothing of it.
+        card.contains(&id)
+            && serde_json::from_str::<Card>(card).is_ok_and(|card| match card.kind {
+                CardKind::Artifact {
+                    artifact: ArtifactCard { artifact: of, .. },
+                } => of == Some(artifact),
+                _ => false,
+            })
+    })
 }
 
 fn wire(work: &Work, chat: &mut LiveChat, now: Now) -> aere_wire::Chat {

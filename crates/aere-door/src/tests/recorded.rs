@@ -118,7 +118,11 @@ async fn every_line_is_answered_as_the_mac_answers_it() {
             use Event::*;
             matches!(
                 event,
-                Projects { .. } | Options { .. } | Commands { .. } | Usage { .. }
+                Projects { .. }
+                    | Options { .. }
+                    | Commands { .. }
+                    | Usage { .. }
+                    | Artifacts { .. }
             )
         };
         let events = events.iter().filter(|event| !is_list(event));

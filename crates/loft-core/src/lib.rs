@@ -14,6 +14,7 @@ mod browser_app;
 mod cleanup;
 mod context;
 mod device_role;
+mod device_shelf;
 pub mod devices;
 mod forks;
 mod handoff;

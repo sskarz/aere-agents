@@ -1,8 +1,8 @@
 //! Names and words that other programs look for, and what is never printed.
 
 use aere_wire::{
-    AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Greeting, Id,
-    MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question,
+    AnsweredTopic, ArtifactCard, Card, CardKind, Chat, ChatState, Choice, Entry, Event, Greeting,
+    Id, MAX_ADDRESSES, OLDEST_VERSION, PLAN_KIND, PORTS, PlanStep, Presses, Projects, Question,
     Request, SENT_SCHEME, SKIP, START_ALL, Step, Thread, VERSION, files_only, read, start,
 };
 use serde_json::json;
@@ -181,6 +181,44 @@ fn what_acts_is_a_press() {
             press,
             "{text}"
         );
+    }
+}
+
+/// As the app writes them since it lists what agents made. There is no recording of these: they follow `RemoteWire.swift`,
+/// `RemoteArtifact.swift` and `RemoteNotes.swift` of aere-browser at 1b8eca89.
+#[test]
+fn lists_of_artifacts_and_notes_are_read_and_written() {
+    let (id, press) = ("AB12CD34-0000-4000-8000-00000000000B", "p24");
+    let edits = [
+        json!({"rename": {"_0": "Prices"}}),
+        json!({"delete": {}}),
+        json!({"makeLatest": {"version": 2}}),
+        json!({"duplicate": {"as": id}}),
+    ];
+    for edit in edits {
+        let said =
+            json!({"artifactEdit": {"id": press, "project": id, "artifact": id, "_3": edit}});
+        let request: Request = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(request.press(), Some(press));
+        assert!(request.is_within_limits());
+        assert_eq!(serde_json::to_value(&request).unwrap(), said);
+    }
+    let long = json!({"artifactEdit": {"id": "p".repeat(101), "project": id, "artifact": id, "_3": {"delete": {}}}});
+    let long: Request = serde_json::from_value(long).unwrap();
+    assert!(!long.has_short_id() && !long.is_within_limits());
+
+    let events = [
+        json!({"artifacts": {"project": id, "_1": [{"id": id, "number": 4, "title": "Prices", "kind": "page", "version": 2, "by": "t3",
+            "chat": id, "changed": 1_798_300_800.25, "picture": 0}]}}),
+        json!({"artifact": {"id": press, "_1": {"state": "here", "title": "Prices", "versions": [
+            {"version": 2, "by": "you", "note": "", "made": 1_798_300_800.5, "view": ".aere-view.html", "file": "doc.md"}]}}}),
+        json!({"notes": {"_0": {"isOn": true, "groups": [], "projects": [{"id": id, "notes": [
+            {"file": "a.md", "name": "A", "line": "", "by": "Your rule", "isRule": true}]}]}}}),
+        json!({"projects": {"_0": {"projects": [], "showsArtifacts": true, "listsArtifacts": true, "keepsNotes": true}}}),
+    ];
+    for said in events {
+        let event: Event = serde_json::from_value(said.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), said);
     }
 }
 

@@ -130,11 +130,7 @@ impl Work {
 
     /// As a device names it: [`Id::NO_PROJECT`] for one outside projects.
     pub fn project_of(&self, thread: &Thread) -> Id {
-        if self.is_plain(thread) {
-            Id::NO_PROJECT
-        } else {
-            wire_id(thread.project_id.as_str())
-        }
+        self.place(&thread.project_id)
     }
 
     /// `None`: nobody has opened it yet.
@@ -153,7 +149,21 @@ impl Work {
             .find(|project| project.id.as_str() == id)
     }
 
-    fn shown_projects(&self) -> impl Iterator<Item = &Project> {
+    /// The project of the chats outside projects. `None`: there was no such chat yet.
+    pub fn chats(&self) -> Option<&ProjectId> {
+        self.chats.as_ref()
+    }
+
+    /// As a device names that project.
+    pub fn place(&self, project: &ProjectId) -> Id {
+        if self.chats() == Some(project) {
+            Id::NO_PROJECT
+        } else {
+            wire_id(project.as_str())
+        }
+    }
+
+    pub fn shown_projects(&self) -> impl Iterator<Item = &Project> {
         self.projects
             .iter()
             .filter(|project| self.chats.as_ref() != Some(&project.id))

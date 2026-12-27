@@ -5,9 +5,9 @@ use std::ops::RangeInclusive;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    About, ArtifactAsk, Bytes, FilePart, Id, MAX_ID_CHARACTERS, MAX_MESSAGE_CHARACTERS,
-    MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES, MAX_TARGET_BYTES, Mark, MediaAsk,
-    NoteChange, prefix,
+    About, ArtifactAsk, ArtifactEdit, Bytes, FilePart, Id, MAX_ID_CHARACTERS,
+    MAX_MESSAGE_CHARACTERS, MAX_PART_BYTES, MAX_SENT_FILE_BYTES, MAX_SENT_FILES, MAX_TARGET_BYTES,
+    Mark, MediaAsk, NoteChange, prefix,
 };
 
 /// More typed answers or picked choices than any question has.
@@ -113,6 +113,14 @@ pub enum Request {
         chat: Id,
         #[serde(rename = "_2")]
         ask: ArtifactAsk,
+    },
+    /// `project`: or [`Id::NO_PROJECT`]. Only where `lists_artifacts` is said.
+    ArtifactEdit {
+        id: String,
+        project: Id,
+        artifact: Id,
+        #[serde(rename = "_3")]
+        edit: ArtifactEdit,
     },
     /// Only where `takes_files` is said.
     File {
@@ -251,6 +259,7 @@ impl Request {
             | Self::Queue { id, .. }
             | Self::Alerts { id, .. }
             | Self::TryAlert { id }
+            | Self::ArtifactEdit { id, .. }
             | Self::ChangeNote { id, .. } => Some(id),
             Self::Watch { .. }
             | Self::Unwatch { .. }

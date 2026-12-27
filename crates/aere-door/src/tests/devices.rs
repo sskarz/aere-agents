@@ -12,6 +12,7 @@ use serde_json::json;
 
 use super::fake::{CHAT, PROJECT, request, thread};
 use super::room::{Phone, Room, directly};
+use crate::host::{Done, Out};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -1132,4 +1133,140 @@ async fn a_chat_asked_for_in_the_first_moment_waits_for_the_agents() {
             "{agent}"
         );
     }
+}
+
+/// It lost its connection and asks again for what it heard no answer to.
+#[tokio::test]
+async fn a_press_from_before_sharing_was_off_is_done_once() {
+    let mut room = Room::new();
+    let phone = Phone::new(DeviceKind::Phone);
+    let conn = room.come_in(&phone).await;
+    room.wait(SECOND).await;
+    let said = |room: &Room, text: &str| {
+        let state = room.engine.state();
+        let is_it =
+            |request: &&Request| matches!(request, Request::Enqueue { text: it, .. } if it == text);
+        state.asked.iter().filter(is_it).count()
+    };
+    assert_eq!(room.press(conn, &send("a", "One")).await, None);
+    // The second is under way when sharing ends, the third waits behind it.
+    room.is_slow = true;
+    room.line(conn, &aere_wire::line(&send("b", "Two"))).await;
+    room.line(conn, &aere_wire::line(&send("c", "Three"))).await;
+    room.host.share(false, room.now);
+    room.settle().await;
+    // It is back before that one is done, and asks for it again.
+    let conn = room.come_in(&phone).await;
+    room.line(conn, &aere_wire::line(&send("b", "Two"))).await;
+    room.go_on().await;
+    assert_eq!((said(&room, "Two"), said(&room, "Three")), (1, 0));
+    room.wait(SECOND).await;
+    room.lines(conn);
+    for (id, text) in [("a", "One"), ("b", "Two"), ("c", "Three")] {
+        assert_eq!(room.press(conn, &send(id, text)).await, None);
+        assert_eq!(said(&room, text), 1, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_press_is_waited_for_while_the_engine_cant_say_its_chats() {
+    let mut room = Room::new();
+    let phone = Phone::new(DeviceKind::Phone);
+    room.engine.state().cant_look = 2;
+    let conn = room.come_in(&phone).await;
+    room.line(conn, &aere_wire::line(&send("a", "One"))).await;
+    room.wait(SECOND).await;
+    // An empty list would say that all chats are gone.
+    let events = room.events(conn);
+    let told = |events: &[Event]| {
+        let is_told = |it: &Event| matches!(it, Event::Projects { .. } | Event::Done { .. });
+        events.iter().filter(|it| is_told(it)).count()
+    };
+    assert_eq!(told(&events), 0, "{events:?}");
+    let next = room.host.deadline().expect("another look");
+    assert!(next <= room.now.steady + Duration::from_secs(5));
+    room.wait(Duration::from_secs(5)).await;
+    assert_eq!(told(&room.events(conn)), 0);
+    room.wait(Duration::from_secs(5)).await;
+    room.wait(SECOND).await;
+    let events = room.events(conn);
+    assert!(events.contains(&done("a", None)), "{events:?}");
+    let lists = events.iter().filter_map(|event| match event {
+        Event::Projects { projects } => Some(projects.projects.len()),
+        _ => None,
+    });
+    assert!(lists.eq([1]), "{events:?}");
+}
+
+#[tokio::test]
+async fn an_engine_that_says_nothing_isnt_asked_for_nobody() {
+    let mut room = Room::new();
+    room.engine.state().cant_look = usize::MAX;
+    let conn = room.come_in(&Phone::new(DeviceKind::Phone)).await;
+    room.host.closed(conn, room.now);
+    room.wait(Duration::from_secs(6)).await;
+    assert!(!room.follows());
+    let left = room.engine.state().cant_look;
+    room.wait(Duration::from_secs(60)).await;
+    assert_eq!(room.engine.state().cant_look, left);
+}
+
+/// The phone hears that it took too long, and asks again while the first try still goes on.
+#[tokio::test]
+async fn a_slow_first_message_goes_once() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    let (go_on, is_held_up) = tokio::sync::oneshot::channel();
+    room.engine.state().is_held_up = Some(is_held_up);
+    let mut under_way = Vec::new();
+    for id in ["a", "b"] {
+        let line = aere_wire::line(&new_chat(id, json!({})));
+        room.host.heard(conn, &line, None, room.now);
+        for out in room.host.take_out(room.now) {
+            if let Out::Start(job) = out {
+                // As far as it goes now.
+                let mut job = tokio::spawn(job);
+                tokio::time::timeout(Duration::from_millis(50), &mut job)
+                    .await
+                    .ok();
+                under_way.push(job);
+            }
+        }
+        // What the host does with one that takes longer than a press may.
+        let device = room.host.gate.devices()[0].id.clone();
+        let took_too_long = Done::Press {
+            device,
+            id: id.into(),
+            problem: Some("That took too long.".into()),
+            fresh: None,
+        };
+        room.host.done(took_too_long, room.now);
+    }
+    assert_eq!(under_way.len(), 2);
+    go_on.send(()).unwrap();
+    for job in under_way {
+        let Done::Press { problem, .. } = job.await.unwrap() else {
+            panic!("a press");
+        };
+        assert_eq!(problem, None);
+    }
+    let state = room.engine.state();
+    let sent = |request: &&Request| matches!(request, Request::Enqueue { .. });
+    assert_eq!(state.asked.iter().filter(sent).count(), 1);
+}
+
+/// The chat is there. Whether it has the first message can't be known then.
+#[tokio::test]
+async fn a_first_message_isnt_sent_again_on_a_guess() {
+    let mut room = Room::new();
+    let conn = room.phone().await;
+    assert_eq!(room.press(conn, &new_chat("a", json!({}))).await, None);
+    {
+        let mut state = room.engine.state();
+        (state.cant_look, state.cant_look_at_chats) = (1, true);
+        state.asked.clear();
+    }
+    let problem = room.press(conn, &new_chat("b", json!({}))).await;
+    assert!(problem.is_some());
+    assert_eq!(room.engine.told(), []);
 }

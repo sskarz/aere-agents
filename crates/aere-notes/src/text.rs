@@ -99,7 +99,8 @@ pub(crate) fn kinds(note: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn says_rule(note: &str) -> bool {
+/// Whether the note calls itself one. What agents can't change goes by it too, whoever wrote it there.
+pub fn says_rule(note: &str) -> bool {
     kinds(note).iter().any(|kind| kind == "rule")
 }
 

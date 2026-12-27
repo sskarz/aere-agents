@@ -7,13 +7,15 @@
 //! machine. It turns what they say into requests, and
 //! [`Core::handle_device`] lets through only those named here: whatever the
 //! door gets wrong, a device reaches no file, no terminal, no setting and no
-//! browser. A new request is refused until somebody adds it.
+//! browser. A new request is refused until somebody adds it. What isn't a
+//! request is in `device_shelf.rs`: what agents made, read only, and the one
+//! setting that a phone may change.
 
 use crate::{Core, CoreResult, internal};
 use loft_protocol::{
     Attachment, CardPress,
     DecisionKind::{AllowOnce, AllowSession},
-    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, Project, ProjectId, Request, Response,
+    ErrorBody, ErrorCode, HarnessId, IMAGE_MIMES, NoteDraft, Project, ProjectId, Request, Response,
     RuntimeRequest, Snapshot, Thread, ThreadId, Topic,
 };
 use std::path::{Path, PathBuf};
@@ -87,6 +89,33 @@ impl Core {
                 return self
                     .press_card(&project_id, &thread_id, &request_id, &press, true)
                     .await;
+            }
+            // The device can't make a rule, nor lose one by not knowing. It
+            // is one if Aere wrote down that it is, or if it says so itself,
+            // as one that was written by hand does.
+            Request::SaveNote {
+                project_id,
+                draft,
+                over,
+            } => {
+                let is_rule = match &over {
+                    None => false,
+                    Some(over) if aere_notes::says_rule(&over.text) => true,
+                    Some(over) => {
+                        match self.read_note(&project_id, over.file.clone()).await {
+                            Ok(Response::Note { note, .. }) => note.is_rule,
+                            Ok(_) => false,
+                            // It was deleted, and is made again.
+                            Err(err) if err.code == ErrorCode::NotFound => false,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                };
+                Request::SaveNote {
+                    project_id,
+                    draft: NoteDraft { is_rule, ..draft },
+                    over,
+                }
             }
             // The device doesn't show who wrote it.
             Request::SendQueued { ref thread_id, id } | Request::Dequeue { ref thread_id, id }
@@ -201,7 +230,15 @@ fn check_device(request: &Request) -> CoreResult<()> {
         | Request::ProbeHarness { .. }
         | Request::ListModels { .. }
         | Request::ListCommands { .. }
-        | Request::PlanLimits { .. } => Ok(()),
+        | Request::PlanLimits { .. }
+        | Request::ListNotes { .. }
+        | Request::ReadNote { .. }
+        | Request::SaveNote { .. }
+        | Request::DeleteNote { .. }
+        | Request::RestoreNote { .. }
+        | Request::RenameArtifact { .. }
+        | Request::MakeArtifactLatest { .. }
+        | Request::DeleteArtifact { .. } => Ok(()),
         _ => Err(no("That can't be done from another machine")),
     }
 }
@@ -327,7 +364,7 @@ mod tests {
             .filter_map(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(op, _)| op)
             .collect();
-        assert_eq!(named.len(), 23, "{named:?}");
+        assert_eq!(named.len(), 31, "{named:?}");
         let samples = include_str!("../../loft-protocol/testdata/requests.json");
         let samples: serde_json::Value = serde_json::from_str(samples).unwrap();
         for sample in samples["requests"].as_array().unwrap() {

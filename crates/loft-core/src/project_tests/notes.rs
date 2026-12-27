@@ -2,8 +2,8 @@
 //! The memory that agents share, and the person's hand in it.
 
 use super::*;
-use crate::BusMsg;
 use crate::agent_role::SessionKey;
+use crate::{BusMsg, CoreResult};
 use loft_protocol::{
     DecisionKind, ErrorCode, Event, NoteDraft, NoteInfo, NoteSeen, NoteVersion, NotesOverview,
     RequestId, RequestStatus,
@@ -485,6 +485,67 @@ async fn the_person_writes_changes_and_restores_notes() {
     let core = lead.core();
     core.memory_for_agent(&late, &project, note).await.unwrap();
     assert!(!is_there());
+}
+
+/// Its phone saves over it without knowing: a rule that was written by hand
+/// isn't shown as one.
+#[tokio::test]
+async fn a_device_neither_makes_nor_loses_a_rule() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let received = std::path::Path::new("/nowhere");
+    let save = |body: &str, is_rule: bool, over: Option<NoteSeen>| Request::SaveNote {
+        project_id: lead.project.clone(),
+        draft: NoteDraft {
+            name: "Units".into(),
+            body: body.into(),
+            is_rule,
+            ..NoteDraft::default()
+        },
+        over,
+    };
+    let text = |answer: CoreResult<Response>| match answer {
+        Ok(Response::Note { text, .. }) => text,
+        other => panic!("{other:?}"),
+    };
+    let made = core.handle_device(save("Kelvin", true, None), received);
+    let plain = text(made.await);
+    assert!(!plain.contains("type: rule"), "{plain}");
+
+    let folder = lead.machine.path("notes");
+    let folder = folder.join(lead.project.as_str().to_uppercase());
+    let write = |text: &str| std::fs::write(folder.join("units.md"), text).unwrap();
+    let said = async |body: &str| {
+        let (_, now, ..) = lead.note(lead.read("units.md")).await;
+        let over = NoteSeen {
+            file: "units.md".into(),
+            text: now,
+        };
+        text(
+            core.handle_device(save(body, false, Some(over)), received)
+                .await,
+        )
+    };
+    let refuses = async || {
+        let change = json!({ "command": "str_replace", "path": "/memories/units.md",
+            "old_str": "name: Units", "new_str": "name: Unit" });
+        let refused = lead.mate().memory(change).await;
+        assert!(
+            refused.text.contains("the person's rule"),
+            "{}",
+            refused.text
+        );
+    };
+    write("---\nname: Units\ndescription: x\ntype: rule\n---\nKelvin\n");
+    let saved = said("Kelvin, always").await;
+    assert!(saved.contains("type: rule"), "{saved}");
+    refuses().await;
+    // The line went when somebody edited the file. Aere knows it all the same.
+    write("---\nname: Units\ndescription: x\n---\nKelvin\n");
+    refuses().await;
+    let saved = said("Kelvin, always").await;
+    assert!(saved.contains("type: rule"), "{saved}");
+    refuses().await;
 }
 
 /// The windows ask again when they hear of it: never because somebody asked.

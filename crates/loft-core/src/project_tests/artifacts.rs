@@ -417,6 +417,55 @@ async fn the_person_names_copies_takes_back_and_deletes() {
     assert!(list().await.unwrap().is_empty());
 }
 
+/// As the person's iPhone sees it, through the door.
+#[tokio::test]
+async fn a_device_sees_what_the_person_sees() {
+    let lead = Lead::new(rest).await;
+    let core = lead.core();
+    let mate = lead.mate();
+    mate.does("create_artifact", doc("Prices")).await;
+    let change = json!({ "artifact": "a1", "note": "Dearer", "content": "Twelve a month." });
+    mate.does("update_artifact", change).await;
+    let info = all(core, &lead.project).await.remove(0);
+    let listed = || core.device_artifacts(&lead.project);
+    assert_eq!(listed().await.unwrap(), [(info.clone(), false)]);
+    let id = info.id.as_str().parse().unwrap();
+    let picture = core.on_shelf(move |all| all.set_picture(id, 2, b"png"));
+    assert!(picture.await.unwrap());
+    assert_eq!(listed().await.unwrap(), [(info, true)]);
+    let chats = core.chats_place().unwrap();
+    assert!(core.device_artifacts(&chats).await.unwrap().is_empty());
+
+    let one = core.device_artifact(id).await.unwrap().unwrap();
+    assert_eq!((&one.project, &*one.title), (&lead.project, "Prices"));
+    assert_eq!(one.picture.as_deref(), Some(&b"png"[..]));
+    assert!(one.is_alone);
+    let versions = one.versions.iter().map(|one| (one.version, &*one.note));
+    assert_eq!(versions.collect::<Vec<_>>(), [(2, "Dearer"), (1, "")]);
+    let file = |version: u32, name: &str| core.device_artifact_file(id, version, name.to_owned());
+    for (version, words) in [(1, "Ten a month."), (2, "Twelve a month.")] {
+        let newest = &one.versions[0];
+        let (_, own) = file(version, &newest.entry).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&own).contains(words));
+        // Shown by Aere's own page, not as the agent wrote it.
+        let (mime, view) = file(version, &newest.view).await.unwrap().unwrap();
+        assert!(mime.starts_with("text/html"), "{mime}");
+        assert_ne!(view, own);
+    }
+    for (version, name) in [(1, "none.md"), (1, "../a1"), (3, "index.md"), (1, "")] {
+        assert_eq!(file(version, name).await.unwrap(), None, "{name}");
+    }
+    assert_eq!(file(1, &"x".repeat(100_000)).await.unwrap(), None);
+
+    let artifact_id = ArtifactId(id.to_string());
+    let delete = Request::DeleteArtifact { artifact_id };
+    let received = std::path::Path::new("/nowhere");
+    core.handle_device(delete, received).await.unwrap();
+    assert!(listed().await.unwrap().is_empty());
+    assert_eq!(core.device_artifact(id).await.unwrap(), None);
+    assert_eq!(file(2, &one.versions[0].entry).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn a_deleted_one_is_gone_after_its_undo() {
     let mut machine = Machine::new(rest, rest);
@@ -887,6 +936,7 @@ async fn a_picture_has_a_small_one_for_lists() {
         let artifact_id = one.id.clone();
         lead.asks(Request::ArtifactPicture { artifact_id }).await
     };
+    let mut events = lead.core().subscribe();
     for _ in 0..2 {
         let Ok(Response::Picture { png }) = picture("photo").await else {
             panic!("no picture");
@@ -903,6 +953,14 @@ async fn a_picture_has_a_small_one_for_lists() {
         let kept = lead.core().on_shelf(move |all| all.picture(id)).await;
         assert_eq!(kept.unwrap(), Some(png.0));
     }
+    // Who lists them hears of it once, when it was drawn.
+    let mut told = 0;
+    while let Ok(message) = events.try_recv() {
+        if let BusMsg::Event(event) = message {
+            told += usize::from(matches!(event.event, Event::ArtifactsChanged { .. }));
+        }
+    }
+    assert_eq!(told, 1);
     assert_eq!(
         picture("broken").await.unwrap_err().code,
         ErrorCode::NotFound

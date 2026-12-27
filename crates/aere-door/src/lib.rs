@@ -6,6 +6,7 @@
 //! | [`Door`] | The port, the lines, the clock and the file with the devices. Does what the host says |
 //! | `host` | What a device that came in sees and does. No socket, no clock: a test takes every step |
 //! | `jobs` | What takes a moment: a message, a new chat, a folder |
+//! | `notes`, `artifacts`, `kept` | What agents remember and what they made: only for a phone, and only while one looks |
 //! | `work`, `chat`, `steps`, `asks`, `agents` | The engine's projects, chats, steps, questions and agents, as a phone shows them |
 //! | `files`, `folders` | What a phone sends, and where a project may be |
 //! | `nearby`, `notices`, `tailscale` | Where this machine is, how devices find it, and which of them are the person's own |
@@ -27,6 +28,7 @@
 //! another network.
 
 mod agents;
+mod artifacts;
 mod asks;
 mod chat;
 mod door;
@@ -36,8 +38,10 @@ mod finder;
 mod folders;
 mod host;
 mod jobs;
+mod kept;
 mod nearby;
 mod net;
+mod notes;
 mod notices;
 mod reach;
 mod seen;
@@ -50,7 +54,7 @@ mod work;
 mod tests;
 
 pub use door::{Door, Looking, PORTS, Seat, Settings, Unsaved};
-pub use engine::{Change, Engine, Made, NewChat};
+pub use engine::{Change, Engine, Made, MadeThing, MadeVersion, NewChat, ServedFile};
 pub use host::Machine;
 pub use nearby::is_this_machine;
 pub use tailscale::FindProgram;
