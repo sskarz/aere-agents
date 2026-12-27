@@ -706,8 +706,13 @@ impl WorkspaceView {
                     composer.update(cx, |c, cx| c.focus(window, cx));
                 }
             }
-            StoreEvent::AnsweredElsewhere { thread_id, form } => {
+            StoreEvent::FormGone {
+                thread_id,
+                form,
+                is_closed,
+            } => {
                 let (typed, has_keys) = form.read(cx).unsent(window, cx);
+                let typed = typed.filter(|_| *is_closed);
                 self.goes_on_in_composer(thread_id, typed, has_keys, window, cx);
             }
             StoreEvent::PageDriven { thread_id, page } => {
@@ -2521,6 +2526,9 @@ impl WorkspaceView {
                 window,
                 move |this, state, event, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => {
+                        if this.is_enter_of_before(cx) {
+                            return;
+                        }
                         this.submit(&thread_id, state, window, cx, false);
                     }
                     InputEvent::Change => {
@@ -2590,6 +2598,14 @@ impl WorkspaceView {
         self.draft_saves.insert(thread_id.clone(), task);
     }
 
+    /// Whether an Enter in the message box was meant for a form that was
+    /// there just before.
+    fn is_enter_of_before(&self, cx: &App) -> bool {
+        let now = cx.background_executor().now();
+        let just_came = &self.store.read(cx).requests_just_came;
+        just_came.borrow_mut().is_enter_of_before(now)
+    }
+
     /// ⌘↩ in the composer: with nothing typed and an approval open, approve
     /// it; otherwise send what's typed into the running turn right away.
     fn steer_or_approve(
@@ -2599,6 +2615,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_enter_of_before(cx) {
+            return;
+        }
         let empty = composer.read(cx).value().trim().is_empty()
             && !self.is_dictating(thread_id)
             && self.attachments.get(thread_id).is_none_or(|a| a.is_empty())
@@ -3180,6 +3199,11 @@ impl WorkspaceView {
                 c.focus(window, cx);
             }
         });
+        if has_keys {
+            let now = cx.background_executor().now();
+            let just_came = self.store.read(cx).requests_just_came.clone();
+            just_came.borrow_mut().keys_moved(now);
+        }
         if typed.is_some() {
             self.typed.insert(thread_id.clone());
             self.queue_draft_save(thread_id, &composer, cx);

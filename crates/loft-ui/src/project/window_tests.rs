@@ -646,8 +646,7 @@ fn a_long_page_with_cards_is_built_as_a_short_one(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_press_into_the_chat_beside_moves_no_panel(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
-    app.cx
-        .simulate_resize(gpui::size(px(2000.), px(900.)));
+    app.cx.simulate_resize(gpui::size(px(2000.), px(900.)));
     app.has_project(3, vec![helper(json!({}))]);
     app.gets("plain", 3);
     app.opens(COORDINATOR);
@@ -747,6 +746,7 @@ fn a_double_click_resolves_one_thread(cx: &mut TestAppContext) {
         });
         app.draws();
     }
+    // (By now it is resolved, and the button is still the same.)
     let sent = built::sent();
     let resolved: Vec<_> = (sent.iter())
         .filter(|r| matches!(r, Request::SetThreadResolved { .. }))
@@ -828,6 +828,11 @@ fn an_agents_message_that_is_held_is_read_before_it_is_sent(cx: &mut TestAppCont
         }])
     };
     let long = "Do this.\n".repeat(40);
+    // What the coordinator adds to the person's words counts too.
+    let mut passed_on = message("Do this.", true);
+    passed_on[0]["from"] = json!({"who": "forwarded", "note": long});
+    queues(&mut app, passed_on);
+    assert!(app.sees("queued Show All") && !app.sees("queued Send"));
     queues(&mut app, message(&long, true));
     assert!(app.sees("queued by an agent"));
     app.waits(1_000);
@@ -861,6 +866,18 @@ fn an_agents_message_that_is_held_is_read_before_it_is_sent(cx: &mut TestAppCont
     assert!(!app.sees("queued by an agent"), "{held:?}");
 }
 
+/// Whether a message went out since it was asked last.
+fn has_sent(app: &mut Shown) -> bool {
+    app.cx.run_until_parked();
+    let is_message = |r: &Request| {
+        matches!(
+            r,
+            Request::SendMessage { .. } | Request::Steer { .. } | Request::Enqueue { .. }
+        )
+    };
+    built::sent().iter().any(is_message)
+}
+
 #[gpui::test]
 fn words_typed_on_a_card_that_is_answered_elsewhere_arent_lost(cx: &mut TestAppContext) {
     let mut app = Shown::new(cx);
@@ -869,13 +886,51 @@ fn words_typed_on_a_card_that_is_answered_elsewhere_arent_lost(cx: &mut TestAppC
     app.gets_card(question());
     app.waits(1_000);
     app.clicks("own words");
-    app.cx.simulate_input("The blue");
+    app.cx.simulate_input("The blue ");
     app.gets_card(asked(false, Some("First")));
     app.draws();
-    app.cx.simulate_input(" one");
+    app.cx.simulate_input("one");
     app.waits(100);
     assert_eq!(app.message(COORDINATOR), "The blue one");
     assert_eq!(app.presses(), []);
+    // The Enter was for the card.
+    app.cx.simulate_keystrokes("enter");
+    assert!(!has_sent(&mut app));
+    // (Only a test's key also types a line's end.)
+    assert_eq!(app.message(COORDINATOR).trim_end(), "The blue one");
+    app.waits(2_000);
+    app.cx.simulate_keystrokes("enter");
+    assert!(has_sent(&mut app));
+}
+
+#[gpui::test]
+fn a_card_answered_while_its_page_is_on_its_way_stays_answered(cx: &mut TestAppContext) {
+    let mut app = Shown::new(cx);
+    app.has_project(3, vec![helper(json!({}))]);
+    app.opens(COORDINATOR);
+    let at = |mut item: Item, changed: i64| {
+        (item.ordinal, item.updated_at_ms) = (0, changed);
+        item
+    };
+    let state = app.state(COORDINATOR);
+    state.update(app.cx, |state, _| {
+        let model = state.model.as_mut().unwrap();
+        model.older = true;
+        for (item, ordinal) in model.items.iter_mut().zip(1..) {
+            item.ordinal = ordinal;
+        }
+    });
+    app.gets_card(at(
+        permission("Run: ls", "execute", Some("Allowed once")),
+        2,
+    ));
+    state.update(app.cx, |state, cx| {
+        let page = vec![at(permission("Run: ls", "execute", None), 1)];
+        state.take_older(page, false, cx);
+        let card = &state.model.as_ref().unwrap().items[0];
+        let request = crate::project::cards::request_of(card);
+        assert_eq!(request, Some((RequestId(REQUEST.into()), false)));
+    });
 }
 
 #[gpui::test]

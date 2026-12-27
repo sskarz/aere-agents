@@ -232,8 +232,9 @@ impl AskForm {
 
     /// What was typed and not sent, and whether the keys still go there.
     pub(crate) fn unsent(&self, window: &Window, cx: &App) -> (Option<String>, bool) {
-        let typed = (!self.sent).then(|| self.typed(self.current, cx)).flatten();
         let field = self.other.get(self.current);
+        let typed = field.map(|field| field.read(cx).value().to_string());
+        let typed = typed.filter(|typed| !self.sent && !typed.trim().is_empty());
         let has_keys = self.focus.contains_focused(window, cx)
             || field.is_some_and(|f| f.read(cx).focus_handle(cx).contains_focused(window, cx));
         (typed, has_keys)

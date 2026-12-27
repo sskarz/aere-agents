@@ -835,11 +835,13 @@ pub enum StoreEvent {
     Progress { message: Option<String> },
     /// A newly opened thread is ready for the user's next message.
     FocusComposer { thread_id: ThreadId },
-    /// A question on a card in this chat was answered somewhere else, while
-    /// the person may have been typing in its form.
-    AnsweredElsewhere {
+    /// The form of a question on a card in this chat went from the screen,
+    /// while the person may have been typing in it: it was answered
+    /// somewhere else, or (not `is_closed`) stands on an earlier page now.
+    FormGone {
         thread_id: ThreadId,
         form: Entity<crate::ask::AskForm>,
+        is_closed: bool,
     },
     /// Archiving needs confirmation (e.g. the worktree is dirty).
     ConfirmArchive { thread_id: ThreadId, reason: String },
@@ -3814,6 +3816,8 @@ impl AppStore {
         cx: &mut Context<Self>,
         otherwise: fn(&mut Self, ThreadId, Outgoing, &mut Context<Self>) -> bool,
     ) {
+        #[cfg(all(test, feature = "test-support"))]
+        crate::items::built::send(&body);
         let Some(client) = self.client.clone() else {
             self.give_back(thread_id, message, cx);
             return;
@@ -4715,11 +4719,18 @@ impl ThreadState {
             .collect();
         let is_open = |request: &RequestId| asked.get(request).copied().unwrap_or(model.older);
         let closed = self.card_forms.extract_if(|request, _| !is_open(request));
-        let closed: Vec<_> = closed.map(|(_, form)| form).collect();
-        for form in closed {
+        let mut gone: Vec<_> = closed.map(|(_, form)| (form, true)).collect();
+        let is_away = self.card_forms.iter();
+        let is_away = is_away.filter(|(request, _)| !asked.contains_key(*request));
+        gone.extend(is_away.map(|(_, form)| (form.clone(), false)));
+        for (form, is_closed) in gone {
             let (store, thread_id) = (self.store.clone(), self.id.clone());
             cx.defer(move |cx| {
-                let event = StoreEvent::AnsweredElsewhere { thread_id, form };
+                let event = StoreEvent::FormGone {
+                    thread_id,
+                    form,
+                    is_closed,
+                };
                 _ = store.update(cx, |_, cx| cx.emit(event));
             });
         }

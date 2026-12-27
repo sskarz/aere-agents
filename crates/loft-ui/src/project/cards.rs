@@ -300,7 +300,9 @@ pub(crate) fn render(
             };
             line(who, &format!("{how}{}", text.trim()))
         }
-        _ => quiet(p).child(plain(words)).into_any_element(),
+        _ => quiet(p)
+            .child(crate::command_text::words(words))
+            .into_any_element(),
     }
 }
 

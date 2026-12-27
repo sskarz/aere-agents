@@ -97,6 +97,8 @@ struct Line {
     is_draft: bool,
     failed: bool,
     unread: bool,
+    /// What its button does: reopen it, or resolve it. Under the pointer it goes on doing what it did.
+    reopens: bool,
     pull_request: Option<PullRequest>,
 }
 
@@ -207,7 +209,7 @@ impl<'a> Read<'a> {
         done.count()
     }
 
-    fn line(&self, group: Group, thread: &Thread) -> Row {
+    fn line(&self, group: Group, thread: &Thread) -> Line {
         // An unsent draft names a new thread until it has a real title.
         let title = match thread.draft_text() {
             Some(draft) if !thread.is_started() && thread.title == "New thread" => {
@@ -215,17 +217,18 @@ impl<'a> Read<'a> {
             }
             _ => thread.title.as_str(),
         };
-        Row::Thread(Box::new(Line {
+        Line {
             id: thread.id.clone(),
             title: crate::command_text::words_on_a_line(title.trim(), TITLE_CHARACTERS),
             harness: thread.harness.as_str().to_owned(),
             group,
+            reopens: group == Group::Done,
             status: status(thread, group, self.words.get(&thread.id)),
             is_draft: group == Group::Idle && !thread.is_started(),
             failed: thread.status == ThreadStatus::Error,
             unread: self.unread.contains(&thread.id),
             pull_request: thread.pull_request.clone(),
-        }))
+        }
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -250,7 +253,7 @@ impl<'a> Read<'a> {
             if is_done(*group) && !shows_done {
                 break;
             }
-            rows.push(self.line(*group, thread));
+            rows.push(Row::Thread(Box::new(self.line(*group, thread))));
         }
         rows
     }
@@ -267,7 +270,10 @@ impl<'a> Read<'a> {
         for row in before {
             rows.push(match row {
                 Row::Thread(line) => match left.remove(&line.id) {
-                    Some((group, thread)) => self.line(group, thread),
+                    Some((group, thread)) => Row::Thread(Box::new(Line {
+                        reopens: line.reopens,
+                        ..self.line(group, thread)
+                    })),
                     None => Row::Gone,
                 },
                 Row::Done(_) => Row::Done(self.done()),
@@ -278,7 +284,16 @@ impl<'a> Read<'a> {
             .filter(|(group, t)| *group != Group::Done && left.contains_key(&t.id))
             .copied()
             .collect();
-        rows.extend(self.under_headings(&new));
+        // Below, nothing has to keep its place.
+        while matches!(rows.last(), Some(Row::Gone | Row::Heading(_))) {
+            rows.pop();
+        }
+        let last = rows.iter().rev().find(|row| !matches!(row, Row::Thread(_)));
+        let mut new = self.under_headings(&new);
+        if last.is_some() && last == new.first() {
+            new.remove(0);
+        }
+        rows.extend(new);
         rows
     }
 }
@@ -393,7 +408,10 @@ impl ThreadsView {
     }
 
     fn list(&mut self, cx: &mut Context<Self>) {
-        let is_held = self.pointer.upgrade().is_some_and(|p| *p.read(cx));
+        // A menu lies over the list, and hangs on its row.
+        let is_busy = self.menu.is_some() || self.renaming.is_some();
+        let pointer = self.pointer.upgrade();
+        let is_held = pointer.is_some_and(|p| is_busy || *p.read(cx));
         self.list_again(is_held && !self.rows.is_empty(), cx);
     }
 
@@ -445,6 +463,7 @@ impl ThreadsView {
                 s.rename_thread(id, title, cx);
             }
         });
+        self.list(cx);
         cx.notify();
     }
 
@@ -632,12 +651,13 @@ impl ThreadsView {
                     let menu = open.then(|| id.clone());
                     _ = view.update(cx, |view, cx| {
                         view.menu = menu;
+                        view.list(cx);
                         cx.notify();
                     });
                 })
         });
         let id = line.id.clone();
-        let is_done = line.group == Group::Done;
+        let is_done = line.reopens;
         let (icon, tip) = match is_done {
             true => (IconName::RotateCcw, "Reopen"),
             false => (IconName::Check, "Resolve"),
@@ -710,6 +730,7 @@ impl Render for ThreadsView {
         let pointer = window.use_keyed_state("pointer", cx, |_, _| false);
         if pointer.downgrade() != self.pointer {
             self.pointer = pointer.downgrade();
+            self.menu = None;
             self.list_again(false, cx);
         }
         let list = div()

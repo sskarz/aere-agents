@@ -1199,7 +1199,8 @@ fn render_news(
         }
         _ => None,
     };
-    let title = sender.map(|t| plain(&t.title).trim().to_owned());
+    let title = sender.map(|t| command_text::words_on_a_line(&t.title, 200));
+    let title = title.map(|title| title.trim().to_owned());
     let title = title.filter(|t| !t.is_empty());
     let title = title.map_or_else(|| written_by(from), SharedString::from);
     let who = Who {
@@ -1282,7 +1283,10 @@ pub(crate) fn news_line(
     let words = words.debug_selector(|| "news".into());
     let words = if is_long && !is_open {
         // Only what can be seen of it is laid out.
-        let start: String = plain(text).chars().take(2 * NEWS_CHARS).collect();
+        let start: String = command_text::words(text)
+            .chars()
+            .take(2 * NEWS_CHARS)
+            .collect();
         words
             .line_clamp(NEWS_LINES)
             .text_ellipsis()
@@ -1344,14 +1348,18 @@ fn written_by(from: &MessageFrom) -> SharedString {
     match from {
         // What it said with it, the person never wrote.
         MessageFrom::Forwarded { note: Some(note) } => {
-            format!("Passed on by the coordinator, which adds: {}", plain(note)).into()
+            let note = command_text::words(note);
+            format!("Passed on by the coordinator, which adds: {note}").into()
         }
         MessageFrom::Forwarded { note: None } => "Passed on by the coordinator".into(),
         MessageFrom::Updates => "News from the threads".into(),
         MessageFrom::Answer => "Your answer".into(),
         MessageFrom::Coordinator => "The coordinator".into(),
         MessageFrom::Thread { number } => format!("Thread t{number}").into(),
-        MessageFrom::OtherProject { name } => format!("The coordinator of {name}").into(),
+        MessageFrom::OtherProject { name } => {
+            let name = command_text::words_on_a_line(name, 200);
+            format!("The coordinator of {name}").into()
+        }
         MessageFrom::Automation => "An agent's automation".into(),
     }
 }
@@ -1790,6 +1798,8 @@ fn queued_by_an_agent(
             });
             title.map_or_else(|| format!("Thread t{number}").into(), SharedString::from)
         }
+        // What the coordinator adds stands with the rest, or it could be cut off unseen.
+        Some(MessageFrom::Forwarded { .. }) => "Passed on by the coordinator".into(),
         Some(from) => written_by(from),
         None => "An agent's work goes on".into(),
     };
@@ -1798,12 +1808,15 @@ fn queued_by_an_agent(
         (false, true) => "Waits for you",
         (false, false) => "Queued",
     };
-    let text = q.text.trim();
+    let mut text = q.text.trim().to_owned();
+    if let Some(MessageFrom::Forwarded { note: Some(note) }) = &q.from {
+        text.push_str(&format!("\n\nThe coordinator adds: {}", note.trim()));
+    }
     let is_long = text.lines().count() > QUEUED_LINES || text.chars().count() > QUEUED_CHARS;
     let key = loft_protocol::ItemId(format!("{QUEUED}{id}"));
     let is_whole = !is_long || state.is_expanded(&key, false);
     let shown = match is_whole {
-        true => command_text::words(text),
+        true => command_text::words(&text),
         false => {
             let start: String = text.chars().take(QUEUED_CHARS).collect();
             let lines: Vec<&str> = start.lines().take(QUEUED_LINES).collect();
@@ -1855,9 +1868,18 @@ fn queued_by_an_agent(
                 false => send.secondary(),
             })
         });
+    let (dropped, thread_id) = (store.clone(), state.id.clone());
+    let accent = p.accent;
     let sheet = v_flex()
+        .id(SharedString::from(format!("queued-card-{id}")))
         .relative()
         .child(crate::just_came::guard(store, &card, cx))
+        .drag_over::<crate::workspace::DraggedQueued>(move |d, _, _, _| d.bg(accent.opacity(0.1)))
+        .on_drop(move |d: &crate::workspace::DraggedQueued, _, cx| {
+            if d.thread_id == thread_id {
+                dropped.update(cx, |s, cx| s.move_queued(&thread_id, d.id, id, cx));
+            }
+        })
         .w_full()
         .p(px(18.))
         .gap(px(9.));
@@ -2005,7 +2027,14 @@ fn render_queued(
             )
         });
     let may_send = !running || crate::model_picker::can_steer(&model.thread.harness);
-    if !q.is_persons() {
+    // What the person answered or had passed on is theirs, and may do what they may.
+    let is_theirs = match &q.from {
+        None | Some(MessageFrom::Answer | MessageFrom::Forwarded { note: None }) => {
+            q.most.is_none()
+        }
+        Some(_) => false,
+    };
+    if !is_theirs {
         // The last turn was stopped or failed: nothing goes by itself.
         let waits = q.is_held || (!running && ix == 0);
         let thumbs = (!q.attachments.is_empty()).then_some(thumbs);
@@ -3312,12 +3341,15 @@ fn spawned_card(
     let (harness, title, subtitle, dot, running) = match &child {
         Some(t) => {
             let (what, dot, running) = match t.status {
-                _ if t.is_waiting() => ("Waiting on background work", p.accent, true),
+                _ if t.is_waiting() && !t.needs_person() => {
+                    ("Waiting on background work", p.accent, true)
+                }
                 ThreadStatus::Running => ("Working", p.accent, true),
                 ThreadStatus::WaitingApproval if t.handover.is_some() => {
                     ("Needs you in the browser", p.warning, false)
                 }
                 ThreadStatus::WaitingApproval => ("Needs your approval", p.warning, false),
+                _ if t.needs_person() => ("Waits for you", p.warning, false),
                 ThreadStatus::Error => ("Failed", p.danger, false),
                 _ => ("Done", p.success, false),
             };
@@ -3459,12 +3491,9 @@ const ASKED_FIELDS: usize = 20;
 /// spelled out.
 pub(crate) fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut before = None;
     for c in text.chars() {
-        let before = before.replace(c);
         match c {
             '\n' | '\t' => out.push(c),
-            c if command_text::of_an_emoji(c, before) => out.push(c),
             '\u{ad}'
             | '\u{34f}'
             | '\u{61c}'
