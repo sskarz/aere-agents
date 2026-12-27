@@ -304,7 +304,7 @@ impl ThreadActor {
         })?;
         self.carries_on = false;
         self.look.in_a_row = 0;
-        self.begin_choosing()?;
+        self.begin_choosing(std::time::Duration::ZERO)?;
         // To one that is nearly out: they stay with it.
         let model = self.thread.model.as_deref();
         let limit = self.core.plan_use.fullest(&self.thread.harness, model);
@@ -416,15 +416,19 @@ impl ThreadActor {
     /// agent that the person is choosing.
     pub(super) fn goes_on_first(&self) -> bool {
         let at_reset = self.thread.limit.is_some_and(|limit| limit.resume);
-        let is_choosing =
-            (self.look.choosing).is_some_and(|until| tokio::time::Instant::now() < until);
-        self.turn.is_none() && (at_reset || is_choosing)
+        self.turn.is_none() && (at_reset || self.is_choosing())
     }
 
-    fn begin_choosing(&mut self) -> CoreResult<()> {
+    pub(super) fn is_choosing(&self) -> bool {
+        (self.look.choosing).is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    /// They picked an agent `ago`.
+    fn begin_choosing(&mut self, ago: std::time::Duration) -> CoreResult<()> {
         self.look.choosing = None;
-        if self.core.was_cut_off(&self.thread)? {
-            let most = self.core.soon() * CHOOSING;
+        let most = (self.core.soon() * CHOOSING).saturating_sub(ago);
+        // A message opens a thread that was put away: it goes at once.
+        if !most.is_zero() && !self.thread.is_resolved() && self.core.was_cut_off(&self.thread)? {
             self.look.choosing = Some(tokio::time::Instant::now() + most);
             // Whatever comes, it is looked at again.
             self.tell_later(most, ThreadCmd::WriteEnd);
@@ -435,8 +439,11 @@ impl ThreadActor {
     /// The engine was ended while they chose.
     pub(super) fn begin_choosing_again(&mut self) {
         let was_picked = |left: &LeftAgent| left.stage == LeftStage::Picked;
+        // Nothing but what they pick with it has changed the thread since.
+        let ago = now_ms().saturating_sub(self.thread.updated_at_ms);
+        let ago = std::time::Duration::from_millis(ago.try_into().unwrap_or_default());
         if self.thread.left.as_deref().is_some_and(was_picked)
-            && let Err(err) = self.begin_choosing()
+            && let Err(err) = self.begin_choosing(ago)
         {
             tracing::warn!(thread = %self.thread.id, err = %err.message, "look what was cut off");
         }

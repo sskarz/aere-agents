@@ -1635,8 +1635,10 @@ impl ThreadActor {
     /// another agent. Whether one was about to.
     fn nothing_goes_on(&mut self) -> CoreResult<bool> {
         let was_changing = self.stop_changing();
+        let was_choosing = self.is_choosing();
         self.look.choosing = None;
-        // What agents wrote waits for the person now, or for the next that comes.
+        // What agents wrote waits for the person now, or for the next that
+        // comes, also in a thread that is put away and opened again.
         self.line_waits = false;
         if self.starts_again() {
             self.look_is_moot();
@@ -1653,10 +1655,11 @@ impl ThreadActor {
             (self.reset_waits, self.reset_again) = (false, None);
             self.core.limit_changed(&self.thread.id, None);
         }
-        if was_changing || was_waiting {
+        let was_to = was_changing || was_waiting || was_choosing;
+        if was_to {
             self.core.line_stopped(&self.thread.id);
         }
-        Ok(was_changing || was_waiting)
+        Ok(was_to)
     }
 
     fn put_card(&mut self, id: ItemId, body: ItemBody, step: StepDone) -> CoreResult<Response> {

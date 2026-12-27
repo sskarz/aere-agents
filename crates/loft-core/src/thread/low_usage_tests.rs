@@ -2886,6 +2886,52 @@ async fn nobody_is_waited_for_for_ever_to_choose_an_agent() {
     d.told("two", &by).await.unwrap();
     d.turns(2).await;
     assert!(d.sent().pop().unwrap().ends_with("two"));
+
+    // Nor from the start of the engine on, if they picked it before, or in a
+    // thread that they put away.
+    for is_resolved in [false, true] {
+        let speed = if is_resolved { 1 } else { 1000 };
+        let mut d = desk_at(speed, None, Duration::ZERO, "ask", &agents, |_| {}).await;
+        d.send("a mistake").await;
+        d.turns(1).await;
+        d.pick(CODEX).await;
+        if is_resolved {
+            d.resolve(false).await.unwrap();
+        } else {
+            let picked = d.thread().updated_at_ms;
+            while now_ms() < picked + 400 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        d.core.shutdown().await;
+        d.restart();
+        let by = d.thread();
+        assert!(!d.told("two", &by).await.unwrap());
+        d.turns(2).await;
+    }
+}
+
+/// Who stops a chat while they choose an agent for it has stopped it.
+#[tokio::test]
+async fn a_stop_ends_the_choosing_too() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let mut d = desk("ask", &agents, |_| {}).await;
+    let project = d.thread().project_id;
+    d.thread = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE)
+        .await
+        .id;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.stop().await;
+    assert!(d.told("three", &by).await.unwrap());
+    d.is_through().await;
+    d.turns(1).await;
+    let thread_id = d.thread.clone();
+    let again = d.ask(Request::Interrupt { thread_id }).await;
+    assert_eq!(again.unwrap_err().code, ErrorCode::Conflict);
 }
 
 /// A picked agent that can't start leaves nothing waiting for it to go on.
