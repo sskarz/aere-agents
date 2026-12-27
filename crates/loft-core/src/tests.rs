@@ -5601,19 +5601,23 @@ async fn a_question_nobody_waits_for_ends_the_agent_and_what_it_started() {
         let claude = HarnessId(HarnessId::CLAUDE.into());
         asker.ask_once("hello".into(), claude, None).await
     });
-    let started = tokio::task::spawn_blocking(move || {
+    // Read on a thread of its own: the test's end doesn't wait for it.
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (ended, has_ended) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
         let mut from = std::io::BufReader::new(std::fs::File::open(alive).unwrap());
         let mut line = String::new();
         from.read_line(&mut line).unwrap();
-        assert_eq!(line, "started\n");
-        from
+        let _ = started.send(line);
+        // Its end comes when the last program that has the FIFO open is gone.
+        from.read_to_end(&mut Vec::new()).unwrap();
+        let _ = ended.send(());
     });
-    let mut from = started.await.unwrap();
+    let limit = Duration::from_secs(60);
+    let line = tokio::time::timeout(limit, has_started).await;
+    assert_eq!(line.expect("the agent never started").unwrap(), "started\n");
     question.abort();
-    // Its end comes when the last program that has the FIFO open is gone.
-    let ended = tokio::task::spawn_blocking(move || from.read_to_end(&mut Vec::new()).unwrap());
-    tokio::time::timeout(Duration::from_secs(60), ended)
-        .await
-        .expect("the agent or what it started still runs")
+    let end = tokio::time::timeout(limit, has_ended).await;
+    end.expect("the agent or what it started still runs")
         .unwrap();
 }
