@@ -13,6 +13,7 @@ It is being written now, in Rust, on top of [agentloft](https://github.com/agent
 |---|---|
 | `crates/loft-*` | agentloft's background program (`loftd`, `loft-core`), its agents (`loft-harness-*`) and its app (`loft-ui`, `loft-app`) |
 | `crates/aere-wire` | What the background program and the apps say to each other |
+| `crates/aere-artifacts` | Pages, documents, diagrams and pictures that agents make: kept whole, and shown so that they reach nothing |
 | `recorded/` | Lines of that language written by today's Swift code, which the tests read and write |
 | `tools/record-lines` | How those lines were recorded |
 | `docs/rules.md` | How a change gets in |

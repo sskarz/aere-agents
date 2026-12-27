@@ -1,0 +1,352 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::limits;
+use crate::problem::Problem;
+use crate::words::{is_unseen, shown_name};
+
+/// What an artifact is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// HTML, shown as it was made.
+    Page,
+    /// Markdown.
+    Doc,
+    /// Mermaid or SVG.
+    Diagram,
+    /// PNG, JPEG, WebP or GIF.
+    Image,
+}
+
+impl Kind {
+    pub const ALL: [Self; 4] = [Self::Page, Self::Doc, Self::Diagram, Self::Image];
+
+    /// "page"
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Doc => "doc",
+            Self::Diagram => "diagram",
+            Self::Image => "image",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+}
+
+/// The files of one version, checked: there is no other way to make one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Payload {
+    kind: Kind,
+    entry: String,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+/// Says how much there is, not what.
+impl fmt::Debug for Payload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Payload({}, {} files, {} bytes)",
+            self.kind.name(),
+            self.files.len(),
+            self.bytes()
+        )
+    }
+}
+
+impl Payload {
+    /// The text an agent gave as `content`.
+    pub fn from_content(content: &str, kind: Kind) -> Result<Self, Problem> {
+        if content.len() > limits::CONTENT_BYTES {
+            return Problem::refused(
+                "content is longer than the 2 MB limit; save it to a file and pass path instead.",
+            );
+        }
+        let entry = match kind {
+            Kind::Page => "index.html",
+            Kind::Doc => "doc.md",
+            Kind::Diagram if looks_like_svg(content) => "diagram.svg",
+            Kind::Diagram => "diagram.mmd",
+            Kind::Image => {
+                return Problem::refused(
+                    "An image needs path (a PNG, JPEG, WebP or GIF file), not content.",
+                );
+            }
+        };
+        Self::single(kind, entry, content.as_bytes().to_vec())
+    }
+
+    pub(crate) fn single(kind: Kind, entry: &str, data: Vec<u8>) -> Result<Self, Problem> {
+        Self::checked(
+            kind,
+            entry.to_owned(),
+            BTreeMap::from([(entry.to_owned(), data)]),
+        )
+    }
+
+    /// `files` held to every limit of one version.
+    pub(crate) fn checked(
+        kind: Kind,
+        entry: String,
+        files: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, Problem> {
+        if files.len() > limits::FILES_PER_VERSION {
+            return Problem::refused(format!(
+                "More than {} files, the limit for one version.",
+                limits::FILES_PER_VERSION
+            ));
+        }
+        for (name, data) in &files {
+            if !is_safe_name(name) {
+                return Problem::refused(format!(
+                    "{} isn't a name Aere can store.",
+                    shown_name(name)
+                ));
+            }
+            if data.len() > file_limit(name) {
+                return Problem::refused(over_file_limit(name));
+            }
+        }
+        let payload = Self { kind, entry, files };
+        if payload.bytes() > limits::VERSION_BYTES {
+            return Problem::refused("Over 25 MB, the limit for one version.");
+        }
+        if !payload.files.contains_key(&payload.entry) {
+            return Problem::refused(format!("{} is missing.", shown_name(&payload.entry)));
+        }
+        Ok(payload)
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The file that is the artifact: "index.html", "doc.md", "diagram.mmd", "diagram.svg", "image.png".
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    /// Each file's name with its folders ("img/one.png"), and its bytes.
+    pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.files
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.files.values().map(Vec::len).sum()
+    }
+
+    /// The same files, one of them with other bytes.
+    pub(crate) fn with(mut self, name: &str, data: Vec<u8>) -> Result<Self, Problem> {
+        self.files.insert(name.to_owned(), data);
+        Self::checked(self.kind, self.entry, self.files)
+    }
+}
+
+pub(crate) fn extension(name: &str) -> String {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    last.rsplit_once('.')
+        .map_or(String::new(), |(_, extension)| {
+            extension.to_ascii_lowercase()
+        })
+}
+
+pub(crate) fn file_limit(name: &str) -> usize {
+    if extension(name) == "svg" {
+        limits::SVG_BYTES
+    } else {
+        limits::FILE_BYTES
+    }
+}
+
+pub(crate) fn over_file_limit(name: &str) -> String {
+    format!(
+        "{} is over the limit for one file (20 MB, SVG 2 MB).",
+        shown_name(name)
+    )
+}
+
+/// A file's name with its folders, as Aere stores and serves it: never a way up or out, nothing that doesn't show, and no part that begins
+/// with a dot (those names are Aere's own).
+pub fn is_safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= limits::NAME_BYTES
+        && !name.contains('\\')
+        && !name.chars().any(is_unseen)
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+
+fn looks_like_svg(text: &str) -> bool {
+    let head: String = text
+        .trim_start()
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    head.starts_with("<svg") || (head.starts_with("<?xml") && head.contains("<svg"))
+}
+
+/// What a picture is by its first bytes, whatever its name says: "png", "jpg", "gif" or "webp".
+pub(crate) fn image_type(data: &[u8]) -> Option<&'static str> {
+    match data {
+        [0x89, b'P', b'N', b'G', ..] => Some("png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("jpg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("webp"),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(result: Result<Payload, Problem>) -> String {
+        match result {
+            Err(Problem::Refused(words)) => words,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn content_picks_the_kinds_entry() {
+        for (text, kind, entry) in [
+            ("<p>", Kind::Page, "index.html"),
+            ("# a", Kind::Doc, "doc.md"),
+            ("graph TD", Kind::Diagram, "diagram.mmd"),
+            ("\n <SVG/>", Kind::Diagram, "diagram.svg"),
+            (
+                "<?xml version='1.0'?><!-- a --><svg/>",
+                Kind::Diagram,
+                "diagram.svg",
+            ),
+            ("<?xml version='1.0'?><html/>", Kind::Diagram, "diagram.mmd"),
+        ] {
+            let payload = Payload::from_content(text, kind).unwrap();
+            assert_eq!((payload.entry(), payload.kind()), (entry, kind));
+            assert_eq!(payload.files()[entry], text.as_bytes());
+        }
+        assert!(refusal(Payload::from_content("x", Kind::Image)).contains("not content"));
+    }
+
+    #[test]
+    fn content_is_held_to_its_bytes() {
+        assert!(Payload::from_content(&"a".repeat(limits::CONTENT_BYTES), Kind::Doc).is_ok());
+        let words = refusal(Payload::from_content(
+            &"é".repeat(limits::CONTENT_BYTES / 2 + 1),
+            Kind::Doc,
+        ));
+        assert!(words.contains("2 MB"), "{words}");
+    }
+
+    #[test]
+    fn a_version_is_held_to_its_limits() {
+        let files = |names: Vec<(String, usize)>| {
+            let mut files: BTreeMap<_, _> = names
+                .into_iter()
+                .map(|(name, size)| (name, vec![0; size]))
+                .collect();
+            files.insert("index.html".into(), vec![]);
+            Payload::checked(Kind::Page, "index.html".into(), files)
+        };
+        let many = |count: usize| (0..count).map(|n| (format!("f{n}"), 1)).collect::<Vec<_>>();
+        assert!(files(many(limits::FILES_PER_VERSION - 1)).is_ok());
+        assert!(refusal(files(many(limits::FILES_PER_VERSION))).contains("200 files"));
+        assert!(files(vec![("a.bin".into(), limits::FILE_BYTES)]).is_ok());
+        assert!(refusal(files(vec![("a.bin".into(), limits::FILE_BYTES + 1)])).contains("a.bin"));
+        assert!(files(vec![("a.SVG".into(), limits::SVG_BYTES)]).is_ok());
+        assert!(refusal(files(vec![("a.SVG".into(), limits::SVG_BYTES + 1)])).contains("SVG 2 MB"));
+        let half = limits::VERSION_BYTES / 2;
+        assert!(files(vec![("a".into(), half), ("b".into(), half)]).is_ok());
+        assert!(refusal(files(vec![("a".into(), half), ("b".into(), half + 1)])).contains("25 MB"));
+        assert!(refusal(files(vec![("a\nb".into(), 1)])).starts_with("a?b isn't a name"));
+        assert!(
+            refusal(Payload::checked(
+                Kind::Page,
+                "index.html".into(),
+                BTreeMap::new()
+            ))
+            .contains("missing")
+        );
+    }
+
+    #[test]
+    fn a_name_never_leads_out() {
+        for good in [
+            "index.html",
+            "a/b/c.png",
+            "ünï.txt",
+            "a b.css",
+            "a..b",
+            "x.",
+        ] {
+            assert!(is_safe_name(good), "{good}");
+        }
+        let long = "a".repeat(limits::NAME_BYTES + 1);
+        for bad in [
+            "",
+            "/a",
+            "a/",
+            "a//b",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "../a",
+            ".git/x",
+            ".aere-view.html",
+            "a/.b",
+            "a\\b",
+            "..\\a",
+            "a\nb",
+            "a\0b",
+            "a\u{202E}b",
+            "a\u{2028}b",
+            &long,
+        ] {
+            assert!(!is_safe_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_picture_is_what_its_bytes_say() {
+        assert_eq!(image_type(b"\x89PNG\r\n"), Some("png"));
+        assert_eq!(image_type(b"\xFF\xD8\xFF\xE0"), Some("jpg"));
+        assert_eq!(image_type(b"GIF89a"), Some("gif"));
+        assert_eq!(image_type(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+        for other in [
+            &b""[..],
+            b"\x89PN",
+            b"RIFF\0\0\0\0WAVE",
+            b"RIFF",
+            b"<svg",
+            b"\xFF\xD8",
+        ] {
+            assert_eq!(image_type(other), None);
+        }
+    }
+
+    #[test]
+    fn its_debug_words_hold_nothing_of_it() {
+        let payload = Payload::from_content("a secret", Kind::Doc).unwrap();
+        assert_eq!(format!("{payload:?}"), "Payload(doc, 1 files, 8 bytes)");
+    }
+}
