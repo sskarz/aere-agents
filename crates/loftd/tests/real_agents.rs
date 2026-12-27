@@ -17,7 +17,7 @@ use loft_harness::{
 use loft_protocol::{DecisionKind, PermissionMode, TurnStatus};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -241,9 +241,10 @@ impl Computer {
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
         let (model, address) = Model::listen().await;
-        let bin = PathBuf::from(agents).join("node_modules").join(".bin");
+        let programs = PathBuf::from(agents).join("node_modules");
+        let first = [programs.join(".bin"), ripgrep(&programs)];
         let path = std::env::var_os("PATH").unwrap();
-        let path = std::iter::once(bin).chain(std::env::split_paths(&path));
+        let path = first.into_iter().chain(std::env::split_paths(&path));
         let path = std::env::join_paths(path).unwrap();
         // What nothing runs without on Windows; nothing of the person's.
         let system = [
@@ -339,6 +340,8 @@ struct Session {
     handle: SessionHandle,
     /// How it answers when the agent asks.
     answer: DecisionKind,
+    /// The turn so far, for when it hangs.
+    seen: Vec<String>,
 }
 
 impl Session {
@@ -347,6 +350,7 @@ impl Session {
             handle: harness.open_session(cfg).unwrap(),
             // The person says yes to everything, unless a test says no.
             answer: DecisionKind::AllowOnce,
+            seen: vec![],
         }
     }
 
@@ -365,15 +369,17 @@ impl Session {
             .commands
             .send(SessionCommand::StartTurn(input))
             .unwrap();
-        tokio::time::timeout(HUNG, self.end_of_turn())
-            .await
-            .expect("the turn ends");
+        self.seen.clear();
+        let ended = tokio::time::timeout(HUNG, self.end_of_turn()).await;
+        assert!(ended.is_ok(), "the turn hangs: {:#?}", self.seen);
         computer.model.turn.lock().unwrap().heard.clone()
     }
 
     async fn end_of_turn(&mut self) {
         loop {
-            match self.handle.events.recv().await.expect("the agent runs") {
+            let event = self.handle.events.recv().await.expect("the agent runs");
+            self.seen.push(format!("{event:?}"));
+            match event {
                 HarnessEvent::RequestOpened { native_id, .. } => {
                     let said = SessionCommand::Respond {
                         native_request_id: native_id,
@@ -427,8 +433,11 @@ async fn a_command_in_codex_s_sandbox_does_not_reach_the_engine() {
     let there = tokio::time::timeout(HUNG, coming.recv()).await;
     assert_eq!(there, Ok(Some(())), "it gets there outside the sandbox");
 
+    // Said outright: on Windows Codex asks the system where home is.
     let codex_home = computer.path("person").join(".codex");
     std::fs::create_dir_all(&codex_home).unwrap();
+    let home = codex_home.to_str().unwrap().to_owned();
+    computer.env.insert("CODEX_HOME".into(), home);
     let settings = format!(
         "model = \"m\"\nmodel_provider = \"s\"\n[model_providers.s]\nname = \"s\"\n\
          base_url = \"{model}/v1\"\nenv_key = \"STAND_IN\"\nwire_api = \"responses\"\n\
@@ -606,6 +615,20 @@ fn opencode_settings(computer: &mut Computer, model: &str, project: &str, theirs
             "options": options, "models": models } } });
     let file = computer.path(project).join("opencode.json");
     std::fs::write(file, settings.to_string()).unwrap();
+}
+
+/// The folder of the ripgrep that comes with Codex. OpenCode searches with
+/// one, and where the computer has none it would fetch it.
+fn ripgrep(programs: &Path) -> PathBuf {
+    let within = |dir: PathBuf| {
+        let entries = std::fs::read_dir(&dir).into_iter().flatten();
+        entries.map(|entry| entry.unwrap().path())
+    };
+    within(programs.join("@openai"))
+        .flat_map(|package| within(package.join("vendor")))
+        .map(|system| system.join("codex-path"))
+        .find(|dir| dir.is_dir())
+        .expect("Codex comes with ripgrep")
 }
 
 /// Claude Code takes a conversation's id from us.
