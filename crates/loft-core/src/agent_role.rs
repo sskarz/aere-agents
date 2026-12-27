@@ -109,6 +109,13 @@ impl AgentKeys {
         }
     }
 
+    /// Whether a session of `thread` runs.
+    pub(crate) fn runs(&self, thread: &ThreadId) -> bool {
+        self.lock()
+            .iter()
+            .any(|(_, pass)| pass.thread == *thread && !pass.is_over())
+    }
+
     pub(crate) fn whose(&self, key: &str) -> Option<AgentPass> {
         self.lock()
             .iter()

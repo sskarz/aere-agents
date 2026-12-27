@@ -160,6 +160,9 @@ pub trait Gate: Send + Sync + std::fmt::Debug {
     /// How long the thread's cards have been waiting for the person, in all:
     /// time that doesn't count against a command.
     fn waited(&self) -> Duration;
+    /// Whether the agent is still there: for a page it left behind, nobody
+    /// is asked.
+    fn runs(&self) -> bool;
 }
 
 /// At most this many cards of one thread are up at once: a page can cause
@@ -180,6 +183,13 @@ struct Answers {
     waited: Duration,
 }
 
+impl Answers {
+    fn allow(&self, site: &Site) -> bool {
+        let mut allowed = self.session.iter().chain(&self.turn);
+        allowed.any(|a| a.covers(site))
+    }
+}
+
 /// Every thread's answers.
 #[derive(Default)]
 pub(crate) struct Sites(Mutex<HashMap<ThreadId, Answers>>);
@@ -198,12 +208,7 @@ enum Standing {
 
 impl Sites {
     fn allows(&self, thread: &ThreadId, site: &Site) -> bool {
-        lock(&self.0).get(thread).is_some_and(|a| {
-            a.session
-                .iter()
-                .chain(&a.turn)
-                .any(|allowed| allowed.covers(site))
-        })
+        lock(&self.0).get(thread).is_some_and(|a| a.allow(site))
     }
 
     fn waited(&self, thread: &ThreadId) -> Duration {
@@ -214,11 +219,11 @@ impl Sites {
 
     /// Where `site` stands; from now on a card is up if it was unasked.
     fn want(&self, thread: &ThreadId, site: &Site) -> Standing {
-        if self.allows(thread, site) {
-            return Standing::Allowed;
-        }
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
+        if answers.allow(site) {
+            return Standing::Allowed;
+        }
         if let Some((_, answer)) = answers.asking.iter().find(|(asked, _)| asked == site) {
             return Standing::Asked(answer.clone());
         }
@@ -235,7 +240,7 @@ impl Sites {
     }
 
     /// The card for `site` was answered, or went away unanswered (`None`).
-    fn answered(&self, thread: &ThreadId, site: &Site, decision: Option<DecisionKind>) -> bool {
+    fn answered(&self, thread: &ThreadId, site: &Site, decision: Option<DecisionKind>) {
         let mut threads = lock(&self.0);
         let answers = threads.entry(thread.clone()).or_default();
         answers.asking.retain(|(asked, _)| asked != site);
@@ -248,13 +253,9 @@ impl Sites {
             Some(DecisionKind::AllowSession) => &mut answers.session,
             Some(DecisionKind::AllowOnce) => &mut answers.turn,
             Some(_) => &mut answers.declined,
-            None => return false,
+            None => return,
         };
         list.push(site.clone());
-        matches!(
-            decision,
-            Some(DecisionKind::AllowSession | DecisionKind::AllowOnce)
-        )
     }
 
     /// The thread's turn ended, and the answers that were for it. Whether
@@ -320,6 +321,12 @@ impl Gate for ThreadGate {
         self.core
             .upgrade()
             .map_or(Duration::ZERO, |core| core.sites.waited(&self.thread))
+    }
+
+    fn runs(&self) -> bool {
+        self.core
+            .upgrade()
+            .is_some_and(|core| core.agent_keys.runs(&self.thread))
     }
 }
 
@@ -394,6 +401,10 @@ impl Core {
                 let (core, thread, site) = (self.clone(), thread.clone(), site.clone());
                 let name = site.on_card();
                 tokio::spawn(async move {
+                    let note = {
+                        let (core, thread, site) = (core.clone(), thread.clone(), site.clone());
+                        move |decision| core.sites.answered(&thread, &site, Some(decision))
+                    };
                     let decision = core
                         .ask_agent_for(
                             &thread,
@@ -410,12 +421,18 @@ impl Core {
                                 DecisionKind::AllowSession,
                                 DecisionKind::Deny,
                             ],
+                            note,
                         )
                         .await
                         .ok()
                         .flatten();
-                    let allowed = core.sites.answered(&thread, &site, decision);
-                    say.send_replace(Some(allowed));
+                    if decision.is_none() {
+                        core.sites.answered(&thread, &site, None);
+                    }
+                    say.send_replace(Some(matches!(
+                        decision,
+                        Some(DecisionKind::AllowSession | DecisionKind::AllowOnce)
+                    )));
                 });
                 answer
             }
@@ -452,6 +469,9 @@ pub(crate) mod testing {
         fn waited(&self) -> Duration {
             Duration::ZERO
         }
+        fn runs(&self) -> bool {
+            true
+        }
     }
 
     /// Someone who answers when the test says so ([`Person::answer`]).
@@ -468,9 +488,14 @@ pub(crate) mod testing {
         forms: Vec<String>,
         since: Option<Instant>,
         waited: Duration,
+        agent_left: bool,
     }
 
     impl Person {
+        pub(crate) fn agent_leaves(&self) {
+            lock(&self.0).agent_left = true;
+        }
+
         pub(crate) fn allow(&self, url: &str) {
             lock(&self.0).allowed.push(Site::of(url).unwrap());
         }
@@ -541,6 +566,9 @@ pub(crate) mod testing {
         fn waited(&self) -> Duration {
             let cards = lock(&self.0);
             cards.waited + cards.since.map_or(Duration::ZERO, |s| s.elapsed())
+        }
+        fn runs(&self) -> bool {
+            !lock(&self.0).agent_left
         }
     }
 }
@@ -624,7 +652,7 @@ mod tests {
             // One card per site, however many want it.
             assert!(matches!(sites.want(&thread, site), Standing::Asked(_)));
             let yes = decision != DecisionKind::Deny;
-            assert_eq!(sites.answered(&thread, site, Some(decision)), yes);
+            sites.answered(&thread, site, Some(decision));
             assert_eq!(sites.allows(&thread, site), yes);
             // One thread's answer is no other's.
             assert!(!sites.allows(&other, site));
@@ -646,7 +674,7 @@ mod tests {
         let thread = ThreadId::new();
         let here = site("https://here.test");
         assert!(unasked(&sites, &thread, &here));
-        assert!(!sites.answered(&thread, &here, None));
+        sites.answered(&thread, &here, None);
         assert!(!sites.allows(&thread, &here));
         assert!(unasked(&sites, &thread, &here));
     }

@@ -20,15 +20,19 @@ use tokio::sync::{mpsc, oneshot};
 
 pub(crate) type Reply = oneshot::Sender<CoreResult<Response>>;
 
+/// What is done with the person's answer to an agent's ask.
+pub(crate) type Decided = Box<dyn FnOnce(DecisionKind) + Send>;
+
 pub(crate) enum ThreadCmd {
     /// The agent asks to do something that deletes or lasts beyond its
     /// turn (`Core::ask_agent`): ask the person; `decided` gets their
-    /// answer, one of `options` (dropped unanswered if the turn ends first).
+    /// answer, one of `options`, before anything else happens in the thread
+    /// (dropped unanswered if the turn ends first).
     AskAgent {
         title: String,
         reason: String,
         options: Vec<DecisionKind>,
-        decided: oneshot::Sender<DecisionKind>,
+        decided: Decided,
     },
     SendMessage {
         text: String,
@@ -300,7 +304,7 @@ struct ThreadActor {
     /// What the agent asked to do through Agentloft's own tools, by the
     /// key its request is filed under in `requests`: who waits for the
     /// answer.
-    agent_asked: HashMap<String, oneshot::Sender<DecisionKind>>,
+    agent_asked: HashMap<String, Decided>,
     /// Pending out-of-band secret requests (`request_secret` MCP tool), by
     /// their key in `requests`.
     secret_asked: HashMap<
@@ -1435,7 +1439,7 @@ impl ThreadActor {
         title: String,
         reason: String,
         options: Vec<DecisionKind>,
-        decided: oneshot::Sender<DecisionKind>,
+        decided: Decided,
     ) -> CoreResult<()> {
         let key = format!("agentloft-ask-{}", uuid::Uuid::new_v4());
         let request = RuntimeRequest {
@@ -1452,16 +1456,20 @@ impl ThreadActor {
             opened_at_ms: now_ms(),
             reply: None,
         };
-        self.requests.insert(request.id.clone(), key.clone());
-        self.agent_asked.insert(key, decided);
-        self.thread.status = ThreadStatus::WaitingApproval;
-        self.thread.updated_at_ms = now_ms();
+        let id = request.id.clone();
+        let mut thread = self.thread.clone();
+        thread.status = ThreadStatus::WaitingApproval;
+        thread.updated_at_ms = now_ms();
+        // A card that can't be put up isn't waited for: `decided` goes.
         self.core.commit(vec![
             Event::RequestOpened { request },
             Event::ThreadUpdated {
-                thread: self.thread.clone(),
+                thread: thread.clone(),
             },
         ])?;
+        self.thread = thread;
+        self.requests.insert(id, key.clone());
+        self.agent_asked.insert(key, decided);
         Ok(())
     }
 
@@ -1987,7 +1995,7 @@ impl ThreadActor {
         }
         if let Some(decided) = self.agent_asked.remove(&native) {
             self.resolve_request(&native, Some(decision))?;
-            let _ = decided.send(decision);
+            decided(decision);
             return Ok(Response::Ok);
         }
         if self.secret_asked.contains_key(&native) {

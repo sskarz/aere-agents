@@ -55,7 +55,8 @@ fn spawn_with_pipes(
 /// terabyte: that took over a minute on GitHub's machines, during which
 /// Chrome believed the page alive. What a page had in memory isn't for the
 /// system's journal either. A limit of 1 byte is what turns such a dump off;
-/// at 0 it is made all the same.
+/// at 0 it is made all the same. Where 1 is more than the system allows, the
+/// dump is told to hold none of the memory.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn leaves_no_core_dump(command: &mut tokio::process::Command) {
@@ -64,17 +65,25 @@ fn leaves_no_core_dump(command: &mut tokio::process::Command) {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        // SAFETY: both calls only read or write `limit`, which outlives them.
-        // Where they are refused the browser starts all the same.
+        // SAFETY: the calls only read or write `limit` and constants, which
+        // outlive them, and the file is closed by who opened it. Where they
+        // are refused the browser starts all the same.
         unsafe {
             if libc::getrlimit(libc::RLIMIT_CORE, &mut limit) == 0 {
                 limit.rlim_cur = 1;
-                libc::setrlimit(libc::RLIMIT_CORE, &limit);
+                if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+                    let filter = c"/proc/self/coredump_filter".as_ptr();
+                    let file = libc::open(filter, libc::O_WRONLY | libc::O_CLOEXEC);
+                    if file >= 0 {
+                        libc::write(file, c"0".as_ptr().cast(), 1);
+                        libc::close(file);
+                    }
+                }
             }
         }
         Ok(())
     };
-    // SAFETY: between fork and exec the closure makes two system calls and
+    // SAFETY: between fork and exec the closure makes a few system calls and
     // touches nothing but its own stack: no allocation, no lock.
     unsafe { command.pre_exec(limit) };
 }
@@ -425,11 +434,19 @@ mod tests {
         let (cdp, _events) = Cdp::launch(Path::new("sleep"), &["120".into()]).unwrap();
         let pid = cdp.child.lock().await.as_ref().unwrap().id().unwrap();
         let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
-        let core = limits
+        let mut core = limits
             .lines()
             .find(|l| l.starts_with("Max core file size"))
-            .and_then(|l| l.split_whitespace().nth(4));
-        assert_eq!(core, Some("1"), "{limits}");
+            .unwrap()
+            .split_whitespace()
+            .skip(4);
+        let (now, most) = (core.next().unwrap(), core.next().unwrap());
+        if most == "0" {
+            let filter = std::fs::read_to_string(format!("/proc/{pid}/coredump_filter")).unwrap();
+            assert_eq!(filter.trim(), "00000000");
+        } else {
+            assert_eq!(now, "1", "{limits}");
+        }
         cdp.kill_and_wait().await;
     }
 

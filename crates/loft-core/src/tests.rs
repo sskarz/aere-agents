@@ -3778,6 +3778,25 @@ async fn an_agents_ask_waits_for_the_person() {
     allowed.unwrap();
     let (denied, _) = tokio::join!(ask(), answer_agent(&f.core, &thread.id, DecisionKind::Deny));
     assert_eq!(denied.unwrap_err().code, ErrorCode::Forbidden);
+    // The answer is written down before the thread goes on, however long
+    // whoever asked takes to look.
+    let (noted, heard) = std::sync::mpsc::channel();
+    let asked = f.core.ask_agent_for(
+        &thread.id,
+        "x".into(),
+        "because".into(),
+        vec![DecisionKind::AllowOnce, DecisionKind::Deny],
+        move |decision| noted.send(decision).unwrap(),
+    );
+    tokio::pin!(asked);
+    tokio::select! {
+        biased;
+        _ = &mut asked => panic!("nobody answered"),
+        () = std::future::ready(()) => {}
+    }
+    answer_agent(&f.core, &thread.id, DecisionKind::AllowOnce).await;
+    assert_eq!(heard.try_recv(), Ok(DecisionKind::AllowOnce));
+    assert_eq!(asked.await.unwrap(), Some(DecisionKind::AllowOnce));
     let (_, _, _, requests) = thread_snapshot(&f.core, &thread.id);
     assert!(requests.iter().all(|r| r.status == RequestStatus::Resolved));
     assert_eq!(
@@ -3821,6 +3840,12 @@ async fn a_site_is_asked_about_and_the_answer_holds_as_long_as_it_says() {
     let gate = f.core.drive_options(Some(&thread)).gate.unwrap();
     let site = |url: &str| crate::sites::Site::of(url).unwrap();
     let bank = site("https://bank.example/login");
+    // Whether it runs, which decides about a page it left behind.
+    assert!(!gate.runs());
+    let session = agent_of(&f.core, &thread.id);
+    assert!(gate.runs() && !f.core.site_gate(&other.id).runs());
+    drop(session);
+    assert!(!gate.runs());
     let turn = async |text: &str| {
         f.core
             .handle(Request::SendMessage {

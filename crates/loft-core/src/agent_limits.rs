@@ -162,7 +162,7 @@ impl Core {
         }
         let options = vec![DecisionKind::AllowOnce, DecisionKind::Deny];
         match self
-            .ask_agent_for(from, title.clone(), reason, options)
+            .ask_agent_for(from, title.clone(), reason, options, |_| ())
             .await?
         {
             Some(DecisionKind::AllowOnce | DecisionKind::AllowSession) => Ok(()),
@@ -174,13 +174,15 @@ impl Core {
 
     /// Put the card of [`Core::ask_agent`] up, whatever the thread's mode,
     /// with these `options`. What the person chose; `None` if the turn
-    /// ended before they did.
+    /// ended before they did. `note` hears the choice first, while the
+    /// thread waits: what it writes down is there before the turn can end.
     pub(crate) async fn ask_agent_for(
         self: &Arc<Self>,
         from: &ThreadId,
         title: String,
         reason: String,
         options: Vec<DecisionKind>,
+        note: impl FnOnce(DecisionKind) + Send + 'static,
     ) -> CoreResult<Option<DecisionKind>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.thread_handle(from)?
@@ -188,7 +190,10 @@ impl Core {
                 title,
                 reason,
                 options,
-                decided: tx,
+                decided: Box::new(move |decision| {
+                    note(decision);
+                    let _ = tx.send(decision);
+                }),
             })
             .map_err(|_| crate::internal("thread actor stopped"))?;
         Ok(rx.await.ok())
