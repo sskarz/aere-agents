@@ -17,7 +17,8 @@ use tokio::sync::{mpsc, oneshot};
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 /// What a page can make a message of has no end: one that is longer isn't
 /// kept, and whoever asked for it hears so.
-const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// The longest message that is taken.
+pub(super) const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
 #[cfg(unix)]
 type OwnedPipe = std::os::fd::OwnedFd;
@@ -127,8 +128,16 @@ pub struct Event {
     pub params: Value,
     /// The page session it belongs to; `None` for the browser itself.
     pub session: Option<String>,
-    /// How long its message was.
+    /// How long its message was. One longer than [`MAX_MESSAGE`] was dropped: it
+    /// comes without its `params`.
     pub bytes: usize,
+}
+
+impl Event {
+    /// It was too long, and only counts.
+    pub(super) fn is_cut(&self) -> bool {
+        self.bytes > MAX_MESSAGE
+    }
 }
 
 type Pending = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
@@ -371,7 +380,38 @@ struct Messages {
     /// The start of the next one.
     begun: Vec<u8>,
     /// That one is too long, and only its end is waited for.
-    drops: bool,
+    drops: Option<Dropped>,
+}
+
+/// What is kept of a message that is too long.
+struct Dropped {
+    /// What it tells of, if it answers nobody.
+    method: Option<String>,
+    bytes: usize,
+    end: Vec<u8>,
+}
+
+impl Dropped {
+    /// Enough to say whose it is.
+    const END: usize = 200;
+
+    fn goes_on(&mut self, more: &[u8]) {
+        self.bytes += more.len();
+        let more = &more[more.len().saturating_sub(Self::END)..];
+        self.end.extend_from_slice(more);
+        let too_many = self.end.len().saturating_sub(Self::END);
+        self.end.drain(..too_many);
+    }
+
+    /// That there was one, for who counts what a page says.
+    fn event(self) -> Option<Incoming> {
+        Some(Incoming::Event(Event {
+            method: self.method?,
+            params: Value::Null,
+            session: session_of(&self.end),
+            bytes: self.bytes,
+        }))
+    }
 }
 
 impl Messages {
@@ -379,7 +419,7 @@ impl Messages {
         Self {
             most,
             begun: Vec::new(),
-            drops: false,
+            drops: None,
         }
     }
 
@@ -387,9 +427,10 @@ impl Messages {
         let mut whole = Vec::new();
         while let Some(end) = written.iter().position(|b| *b == 0) {
             whole.extend(self.keep(&written[..end]));
-            if !std::mem::take(&mut self.drops) {
-                whole.extend(parse(&self.begun));
-            }
+            whole.extend(match self.drops.take() {
+                Some(dropped) => dropped.event(),
+                None => parse(&self.begun),
+            });
             // (A long one's room isn't kept for the short ones.)
             self.begun = Vec::new();
             written = &written[end + 1..];
@@ -400,7 +441,8 @@ impl Messages {
 
     /// `None`, or what to tell of a message that just got too long.
     fn keep(&mut self, more: &[u8]) -> Option<Incoming> {
-        if self.drops {
+        if let Some(dropped) = &mut self.drops {
+            dropped.goes_on(more);
             return None;
         }
         self.begun.extend_from_slice(more);
@@ -408,13 +450,36 @@ impl Messages {
             return None;
         }
         tracing::error!("the browser sent an oversized message; dropping it");
-        self.drops = true;
         let begun = std::mem::take(&mut self.begun);
+        let mut dropped = Dropped {
+            method: method_of(&begun),
+            bytes: 0,
+            end: Vec::new(),
+        };
+        dropped.goes_on(&begun);
+        self.drops = Some(dropped);
         Some(Incoming::Reply {
             id: id_of(&begun)?,
             result: Err("the browser's answer is too long".to_owned()),
         })
     }
+}
+
+/// What a message tells of, by its start.
+fn method_of(begun: &[u8]) -> Option<String> {
+    let rest = begun.strip_prefix(br#"{"method":"#)?.strip_prefix(b"\"")?;
+    let end = rest.iter().take(100).position(|b| *b == b'"')?;
+    Some(std::str::from_utf8(&rest[..end]).ok()?.to_owned())
+}
+
+/// Which page a message is of, by its end: Chrome writes that last. (What a
+/// page says can't look like it: a quote in it is written as `\"`.)
+fn session_of(end: &[u8]) -> Option<String> {
+    // (The first letter may be cut in two.)
+    let rest = String::from_utf8_lossy(end.strip_suffix(b"\"}")?);
+    let (_, session) = rest.rsplit_once(r#","sessionId":""#)?;
+    let is_one = !session.is_empty() && session.bytes().all(|b| b.is_ascii_alphanumeric());
+    is_one.then(|| session.to_owned())
 }
 
 /// Which command a message answers, by its start: Chrome writes that first.
@@ -483,7 +548,7 @@ mod tests {
         let written = [
             r#"{"id":1,"result":{}}"#.to_owned(),
             format!(r#"{{"id":2,"result":"{long}"}}"#),
-            format!(r#"{{"method":"Long","params":"{long}"}}"#),
+            format!(r#"{{"method":"Long","params":"{long}é","sessionId":"A1"}}"#),
             r#"{"id":3,"result":7}"#.to_owned(),
             String::new(),
             r#"{"method":"Short"}"#.to_owned(),
@@ -498,12 +563,18 @@ mod tests {
                 for message in messages.take(piece) {
                     told.push(match message {
                         Incoming::Reply { id, result } => format!("{id} {}", result.is_ok()),
+                        Incoming::Event(event) if event.bytes > 100 => {
+                            assert_eq!(event.params, Value::Null);
+                            assert_eq!(event.bytes, written.split('\0').nth(2).unwrap().len());
+                            format!("{} of {:?}", event.method, event.session)
+                        }
                         Incoming::Event(event) => event.method,
                     });
                 }
                 assert!(messages.begun.len() <= 100);
             }
-            let expected = ["1 true", "2 false", "3 true", "Short", "4 true"];
+            let long = r#"Long of Some("A1")"#;
+            let expected = ["1 true", "2 false", long, "3 true", "Short", "4 true"];
             assert_eq!(told, expected, "{size}");
         }
     }

@@ -384,7 +384,11 @@ impl Pages {
         let size = (req.width, req.height, 1.);
         let one_at_a_time = self.opening.lock().await;
         let browser = self.browser_for(For::Artifacts, executable, profile, bus);
-        let browser = browser.await?;
+        // A browser that doesn't start is not the page's fault.
+        let browser = browser.await.map_err(|err| match err.code {
+            ErrorCode::Internal => ErrorBody::new(ErrorCode::Conflict, err.message),
+            _ => err,
+        })?;
         self.room_for_artifact()?;
         let not_drawn = |why: String| ErrorBody::new(ErrorCode::Conflict, why);
         let page = browser.new_artifact_page(req, size, false).await;
@@ -680,6 +684,9 @@ impl Browser {
                 self.forget(&page.id, "The artifact went wrong over and over.");
                 return true;
             }
+        }
+        if event.is_cut() {
+            return true;
         }
         match event.method.as_str() {
             "Fetch.requestPaused" => {

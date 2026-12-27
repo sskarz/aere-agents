@@ -2106,6 +2106,9 @@ impl Browser {
     /// Everything the browser says, until it stops.
     async fn run(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<Event>) {
         while let Some(event) = events.recv().await {
+            if event.is_cut() && event.session.is_none() {
+                continue;
+            }
             match event.session.clone() {
                 Some(session) => {
                     let page = lock(&self.sessions)
@@ -2253,6 +2256,10 @@ impl Browser {
     }
 
     async fn on_page_event(self: &Arc<Self>, page: Arc<Page>, event: Event) {
+        if event.is_cut() {
+            self.on_artifact_event(&page, &event);
+            return;
+        }
         if page.view.is_some() && self.on_view_event(&page, &event).await {
             return;
         }

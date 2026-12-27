@@ -159,7 +159,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `restore_note` | no | yes | |
 | `list_artifacts` | no | yes | An agent has its artifact tools |
 | `read_artifact` | no | yes | |
-| `artifact_open` | no | yes | A page that reaches nothing |
+| `artifact_open` | no | yes | A page that reaches nothing but the library sites |
 | `artifact_picture` | no | yes | |
 | `rename_artifact` | no | yes | |
 | `make_artifact_latest` | no | yes | |
@@ -295,7 +295,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_open_file` | no | browser | |
 | `page_list` | no | browser | |
 | `page_navigate` | no | browser | Elsewhere: an artifact's always |
-| `page_input` | no | browser | Elsewhere: a view's always |
+| `page_input` | no | browser | Elsewhere: a view's and an artifact's always |
 | `page_resize` | no | browser | The same |
 | `page_selection` | no | browser | The same |
 | `page_close` | no | browser | Elsewhere: an artifact's always |
@@ -307,7 +307,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `page_unpin` | no | browser | |
 | `browser_app` | no | no | Which browser the pages run in; downloading one, and deleting it |
 | `page_handoff_done` | no | browser | The person is done with a tab an agent handed them |
-| `show_view` | own | no | |
+| `show_view` | no | no | |
 | `view_open` | no | yes | |
 | `view_theme` | no | yes | |
 | `view_state` | no | no | |
