@@ -162,6 +162,9 @@ const MIGRATIONS: &[&str] = &[
         thread_id TEXT PRIMARY KEY,
         command   TEXT NOT NULL
     );
+    -- For what the person wrote, which few of the items are.
+    CREATE INDEX IF NOT EXISTS items_user_messages
+        ON items(thread_id) WHERE json_extract(data, '$.body.kind') = 'user_message';
     -- As in 5, and those whose agent has to start again.
     DROP INDEX IF EXISTS threads_active_recovery;
     CREATE INDEX threads_active_recovery
@@ -171,6 +174,15 @@ const MIGRATIONS: &[&str] = &[
             OR json_extract(data, '$.handover') IS NOT NULL;
     "#,
 ];
+
+const PERSONS_WORDS: &str = "SELECT json_extract(items.data, '$.body.text')
+     FROM threads JOIN items INDEXED BY items_user_messages ON items.thread_id = threads.id
+     WHERE threads.project_id = ?1
+       AND json_extract(items.data, '$.body.kind') = 'user_message'
+       AND json_extract(items.data, '$.body.from') IS NULL
+       AND json_extract(items.data, '$.parent_id') IS NULL
+       AND coalesce(json_array_length(items.data, '$.body.attachments'), 0) = 0
+       AND length(json_extract(items.data, '$.body.text')) <= ?2";
 
 /// What a commit writes down of a project's inbox, in the same transaction
 /// as the events.
@@ -664,6 +676,14 @@ impl Store {
         self.query_data("SELECT data FROM threads ORDER BY updated_at_ms DESC", [])
     }
 
+    /// The threads of one project, as [`Store::threads`] orders them.
+    pub fn threads_of(&self, project: &ProjectId) -> Result<Vec<Thread>> {
+        self.query_data(
+            "SELECT data FROM threads WHERE project_id = ?1 ORDER BY updated_at_ms DESC",
+            [project.as_str()],
+        )
+    }
+
     pub fn thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
         self.query_one("SELECT data FROM threads WHERE id = ?1", [id.as_str()])
     }
@@ -680,6 +700,16 @@ impl Store {
             "SELECT data FROM items WHERE thread_id = ?1 ORDER BY ordinal",
             [thread.as_str()],
         )
+    }
+
+    /// The person's own messages in all chats of a project that aren't
+    /// longer than `most`, each whole. One that something came with isn't
+    /// among them: its words may mean that.
+    pub fn persons_words(&self, project: &ProjectId, most: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(PERSONS_WORDS)?;
+        let most = i64::try_from(most).unwrap_or(i64::MAX);
+        let rows = stmt.query_map((project.as_str(), most), |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn items_count(&self, thread: &ThreadId) -> Result<usize> {
@@ -1055,6 +1085,8 @@ fn apply(conn: &Connection, event: &Event) -> Result<()> {
                 params![automation_id.as_str()],
             )?;
         }
+        // They are files (`aere-notes`): windows are told, nothing else.
+        Event::NotesChanged { .. } => {}
     }
     Ok(())
 }
@@ -1087,6 +1119,74 @@ mod tests {
             defaults: Default::default(),
             icon: None,
         }
+    }
+
+    #[test]
+    fn the_persons_words_are_theirs_alone_and_whole() {
+        let mut store = Store::open_in_memory().unwrap();
+        let (p, mut other) = (project(), project());
+        other.root_path = "/tmp/other".into();
+        let (one, two, elsewhere) = (thread(&p), thread(&p), thread(&other));
+        let mut events: Vec<Event> = [&p, &other]
+            .map(|project| Event::ProjectAdded {
+                project: project.clone(),
+            })
+            .into();
+        for thread in [&one, &two, &elsewhere] {
+            events.push(Event::ThreadCreated {
+                thread: thread.clone(),
+            });
+        }
+        let mut say = |thread: &Thread, text: &str, change: &dyn Fn(&mut serde_json::Value)| {
+            let ordinal = events.len();
+            let mut item = serde_json::json!({
+                "id": ItemId::new(), "thread_id": thread.id, "turn_id": null, "ordinal": ordinal,
+                "status": "completed", "updated_at_ms": 1,
+                "body": { "kind": "user_message", "text": text },
+            });
+            change(&mut item);
+            let item = serde_json::from_value(item).unwrap();
+            events.push(Event::ItemUpserted { item });
+        };
+        say(&one, "one", &|_| {});
+        say(&two, "two", &|_| {});
+        say(&elsewhere, "another project's", &|_| {});
+        say(&one, "a longer one", &|_| {});
+        say(&one, "agent's", &|item| {
+            item["body"]["from"] = serde_json::to_value(MessageFrom::Coordinator).unwrap();
+        });
+        say(&one, "passed on", &|item| {
+            let from = MessageFrom::Forwarded { note: None };
+            item["body"]["from"] = serde_json::to_value(from).unwrap();
+        });
+        say(&one, "inside", &|item| {
+            item["parent_id"] = serde_json::json!(ItemId::new());
+        });
+        say(&one, "a file", &|item| {
+            let file =
+                serde_json::json!({ "id": "x", "name": "x", "mime": "image/png", "path": "/x" });
+            item["body"]["attachments"] = serde_json::json!([file]);
+        });
+        say(&one, "answer", &|item| {
+            item["body"]["kind"] = "assistant_message".into();
+        });
+        store.commit(events).unwrap();
+        assert_eq!(store.persons_words(&p.id, 9).unwrap(), ["one", "two"]);
+        assert_eq!(store.persons_words(&p.id, 12).unwrap().len(), 3);
+        assert_eq!(store.persons_words(&p.id, 11).unwrap().len(), 2);
+        // Without a look at everything else that was ever said there.
+        let plan = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {PERSONS_WORDS}"));
+        let mut plan = plan.unwrap();
+        let steps = plan.query_map((p.id.as_str(), 9), |row| row.get::<_, String>(3));
+        let steps: Vec<_> = steps.unwrap().map(Result::unwrap).collect();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("items_user_messages")),
+            "{steps:?}"
+        );
     }
 
     #[test]

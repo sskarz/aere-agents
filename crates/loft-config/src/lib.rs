@@ -178,6 +178,12 @@ impl Paths {
         self.private_dir().join("web")
     }
 
+    /// What agents and the person write down for later chats (private;
+    /// `crates/aere-notes`).
+    pub fn notes_dir(&self) -> PathBuf {
+        self.private_dir().join("notes")
+    }
+
     /// Other machines and the person's iPhone: this machine's key and who was
     /// allowed in (private; `crates/aere-door`).
     pub fn door_dir(&self) -> PathBuf {
@@ -510,6 +516,9 @@ pub struct ThreadsConfig {
     /// thread titles are written. Off unless asked for: it is a request
     /// to the agent that nobody made.
     pub suggest_next: bool,
+    /// The agents of chats outside projects share what the person wants
+    /// remembered (`docs/agent-tools.md`).
+    pub remember_chats: bool,
     /// Tell Codex, as a standing instruction, when to use Agentloft's own
     /// tools: it keeps the notes they come with from its model. Off unless
     /// asked for: it takes the place of the user's own
@@ -527,6 +536,7 @@ impl Default for ThreadsConfig {
             resume_at_reset: false,
             when_low: "ask".into(),
             suggest_next: false,
+            remember_chats: true,
             codex_note: false,
         }
     }

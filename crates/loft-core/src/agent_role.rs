@@ -308,7 +308,7 @@ impl Core {
 
             // A project's own tools (`project_tools`): each says there what it
             // may do.
-            Request::AgentTools => return self.agent_tools(me),
+            Request::AgentTools => return self.agent_tools(me).await,
             Request::AgentToolCall { name, arguments } => {
                 let arguments = std::mem::take(arguments);
                 return self.agent_tool_call(agent, name, arguments).await;
@@ -353,6 +353,12 @@ impl Core {
             | Request::RemoveProject { .. }
             | Request::SetProjectIcon { .. }
             | Request::SetProjectDefaults { .. } => return Err(not_an_agents("Managing projects")),
+            // Its own tool for them says who it is.
+            Request::ListNotes { .. }
+            | Request::ReadNote { .. }
+            | Request::SaveNote { .. }
+            | Request::DeleteNote { .. }
+            | Request::RestoreNote { .. } => return Err(not_an_agents("Handling notes for the person")),
             Request::WebStatus
             | Request::WebRotateToken
             | Request::WebRevokeSession { .. }

@@ -2822,6 +2822,25 @@ async fn an_agents_message_goes_when_nobody_waits_for_the_reset_any_more() {
     d.turns(2).await;
     assert!(d.sent().pop().unwrap().ends_with("two"));
 
+    // Nor does it wait for good behind the person's own, once that is gone.
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("wait for the limit").await;
+    d.enqueue("mine").await;
+    d.go.notify_one();
+    d.turns(1).await;
+    d.ask(d.resumes(true)).await.unwrap();
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.ask(d.resumes(false)).await.unwrap();
+    d.is_through().await;
+    d.turns(1).await;
+    let line = d.core.with_store(|s| s.queue(&d.thread)).unwrap();
+    let id = line[0].id;
+    let thread_id = d.thread.clone();
+    d.ask(Request::Dequeue { thread_id, id }).await.unwrap();
+    d.turns(2).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+
     // The going on waits for the person, who gave the thread more rights.
     let d = desk("ask", &agents, |_| {}).await;
     d.mode(PermissionMode::AskAll).await;
@@ -2852,6 +2871,179 @@ async fn an_agents_message_goes_when_nobody_waits_for_the_reset_any_more() {
     d.turns(1).await;
     assert_eq!(d.core.resume_due(reset() + 60_000), None);
     d.turns(3).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+}
+
+/// Who closes the window while they choose never says that they are done.
+#[tokio::test]
+async fn nobody_is_waited_for_for_ever_to_choose_an_agent() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    let by = d.thread();
+    d.told("two", &by).await.unwrap();
+    d.turns(2).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+
+    // Nor from the start of the engine on, if they picked it before, or in a
+    // thread that they put away.
+    for is_resolved in [false, true] {
+        let speed = if is_resolved { 1 } else { 1000 };
+        let mut d = desk_at(speed, None, Duration::ZERO, "ask", &agents, |_| {}).await;
+        d.send("a mistake").await;
+        d.turns(1).await;
+        d.pick(CODEX).await;
+        if is_resolved {
+            d.resolve(false).await.unwrap();
+        } else {
+            let picked = d.thread().updated_at_ms;
+            while now_ms() < picked + 400 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        d.core.shutdown().await;
+        d.restart();
+        let by = d.thread();
+        assert!(!d.told("two", &by).await.unwrap());
+        d.turns(2).await;
+    }
+}
+
+/// Who stops a chat while they choose an agent for it has stopped it.
+#[tokio::test]
+async fn a_stop_ends_the_choosing_too() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let mut d = desk("ask", &agents, |_| {}).await;
+    let project = d.thread().project_id;
+    d.thread = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE)
+        .await
+        .id;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.stop().await;
+    assert!(d.told("three", &by).await.unwrap());
+    d.is_through().await;
+    d.turns(1).await;
+    let thread_id = d.thread.clone();
+    let again = d.ask(Request::Interrupt { thread_id }).await;
+    assert_eq!(again.unwrap_err().code, ErrorCode::Conflict);
+}
+
+/// A picked agent that can't start leaves nothing waiting for it to go on.
+#[tokio::test]
+async fn a_picked_agent_that_cannot_start_holds_nothing() {
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.fails(CODEX, Some(Fails::ToStart));
+    d.pick(CODEX).await;
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.picked(CODEX).await;
+    d.until(|_, _| !d.core.is_busy()).await;
+    d.fails(CODEX, None);
+    d.core.begin_waiting(&d.thread).await.unwrap();
+    d.turns(2).await;
+    assert!(d.sent().pop().unwrap().ends_with("two"));
+}
+
+/// The limit has reset, but going on didn't work yet: it still comes first.
+#[tokio::test]
+async fn nothing_comes_before_a_going_on_that_is_tried_again() {
+    let agents = [(CLAUDE, Some(1.0))];
+    let d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+        c.threads.resume_at_reset = true;
+    })
+    .await;
+    d.waits_to_go_on().await;
+    d.life().ends_after(usize::MAX);
+    d.sent();
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    let scheduled = Outgoing::typed("three".into(), vec![]);
+    let sent = d.core.send_in(&d.thread, scheduled, crate::Way::Scheduled);
+    assert_eq!(sent.await.unwrap_err().code, ErrorCode::Conflict);
+    d.is_through().await;
+    d.turns(1).await;
+    d.has_room().await;
+    d.turns(3).await;
+    let sent = d.sent();
+    assert!(
+        matches!(&sent[..], [first, second]
+            if first.ends_with(CARRY_ON) && second.ends_with("two")),
+        "{sent:?}"
+    );
+}
+
+/// The person picks another agent, and then its model: what was cut off goes on
+/// first, whatever comes by itself meanwhile.
+#[tokio::test]
+async fn nothing_comes_before_what_a_picked_agent_goes_on_with() {
+    for waits_before in [true, false] {
+        let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+        let d = desk("ask", &agents, |_| {}).await;
+        if waits_before {
+            d.waits_for_reset().await;
+        } else {
+            d.send("limit").await;
+            d.turns(1).await;
+            d.sent();
+        }
+        d.pick(CODEX).await;
+        if !waits_before {
+            let by = d.thread();
+            assert!(d.told("two", &by).await.unwrap());
+        }
+        d.is_through().await;
+        d.turns(1).await;
+        d.picked(CODEX).await;
+        d.turns(3).await;
+        let sent = d.sent();
+        assert!(
+            matches!(&sent[..], [first, second]
+                if first.ends_with(GOES_ON) && second.ends_with("two")),
+            "{sent:?}"
+        );
+    }
+
+    // The engine is ended while they choose.
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let mut d = desk("ask", &agents, |_| {}).await;
+    d.send("a mistake").await;
+    d.turns(1).await;
+    d.pick(CODEX).await;
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.core.shutdown().await;
+    d.restart();
+    d.sent();
+    d.core.begin_waiting(&d.thread).await.unwrap();
+    // Nor does an automation's go.
+    let scheduled = Outgoing::typed("three".into(), vec![]);
+    let sent = d.core.send_in(&d.thread, scheduled, crate::Way::Scheduled);
+    assert_eq!(sent.await.unwrap_err().code, ErrorCode::Conflict);
+    d.turns(1).await;
+    d.picked(CODEX).await;
+    d.turns(3).await;
+    let sent = d.sent();
+    assert!(sent[0].ends_with(GOES_ON) && sent[1].ends_with("two"));
+
+    // A command is for the old one alone: nothing goes on, and nothing waits.
+    let agents = [(CLAUDE, Some(1.0)), (CODEX, Some(1.0))];
+    let d = desk("ask", &agents, |_| {}).await;
+    d.send("/compact limit").await;
+    d.turns(1).await;
+    d.ask(d.resumes(true)).await.unwrap();
+    let by = d.thread();
+    assert!(d.told("two", &by).await.unwrap());
+    d.pick(CODEX).await;
+    d.turns(2).await;
     assert!(d.sent().pop().unwrap().ends_with("two"));
 }
 
@@ -3324,6 +3516,43 @@ async fn a_stop_holds_or_fails() {
     d.turns(1).await;
 }
 
+/// It holds for what agents wrote, too: until the next that one writes, and a
+/// coordinator goes on only when the person writes.
+#[tokio::test]
+async fn a_stop_holds_for_what_waits_in_line() {
+    for is_coordinator in [false, true] {
+        let agents = [(CLAUDE, Some(1.0))];
+        let mut d = desk_at(1000, None, Duration::ZERO, "ask", &agents, |c| {
+            c.threads.resume_at_reset = true;
+        })
+        .await;
+        if is_coordinator {
+            let project = d.thread().project_id;
+            d.thread = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE)
+                .await
+                .id;
+        }
+        d.waits_to_go_on().await;
+        d.life().ends_after(usize::MAX);
+        d.sent();
+        let by = d.thread();
+        assert!(d.told("two", &by).await.unwrap());
+        d.stop().await;
+        d.core.plan_use.set_reset_time(true);
+        d.is_through().await;
+        d.is_through().await;
+        d.turns(1).await;
+        assert_eq!(d.queue(), [("two".to_owned(), false)]);
+        assert!(d.told("three", &by).await.unwrap());
+        if is_coordinator {
+            d.is_through().await;
+            d.turns(1).await;
+        } else {
+            d.turns(3).await;
+        }
+    }
+}
+
 /// What comes after a message that waits for the person needn't wait.
 #[tokio::test]
 async fn the_line_goes_on_past_a_message_held_behind_a_card() {
@@ -3418,4 +3647,75 @@ async fn a_held_message_stops_no_coordinator() {
     let full = d.thread();
     assert!(!d.told("three", &full).await.unwrap());
     d.turns(2).await;
+}
+
+/// Nobody else would know that it has to be sent.
+#[tokio::test]
+async fn the_person_is_told_of_a_held_message() {
+    let mut d = desk("ask", &[(CLAUDE, Some(1.0))], |_| {}).await;
+    drop(d.core.spawn_projects());
+    let (thread, project) = (d.thread.clone(), d.thread().project_id);
+    let coordinator = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE).await;
+    d.thread = coordinator.id.clone();
+    d.send("Begin.").await;
+    d.turns(1).await;
+    d.thread = thread;
+    d.mode(PermissionMode::AskAll).await;
+    let by = d.thread();
+    d.brings(CLAUDE);
+    d.told("two", &by).await.unwrap();
+    d.until(|t, _| t.status == ThreadStatus::WaitingApproval)
+        .await;
+    d.mode(PermissionMode::FullAccess).await;
+    d.answer(DecisionKind::AllowOnce).await;
+    d.turns(1).await;
+    crate::project_tests::until("there is a card", || {
+        let items = d.core.with_store(|s| s.items(&coordinator.id)).unwrap();
+        items.iter().any(|item| {
+            matches!(&item.body, ItemBody::Card { words, .. } if words.contains("Waits for you"))
+        })
+    })
+    .await;
+}
+
+/// The new coordinator may do less than its threads, and only the person can
+/// change that.
+#[tokio::test]
+async fn the_person_is_told_which_threads_a_new_coordinator_cant_write_to() {
+    let agents = [(CLAUDE, Some(40.0)), (CODEX, Some(28.0))];
+    let mut d = desk("ask", &agents, |_| {}).await;
+    let (own, project) = (d.thread(), d.thread().project_id);
+    assert_eq!((own.permission_mode, own.number()), (None, Some(1)));
+    let create = Request::CreateThread {
+        project_id: project.clone(),
+        harness: HarnessId(CLAUDE.into()),
+        title: None,
+    };
+    let Response::Thread { thread: other } = d.ask(create).await.unwrap() else {
+        panic!("no thread");
+    };
+    d.thread = other.id;
+    d.mode(PermissionMode::ReadOnly).await;
+    d.thread = crate::project_tests::coordinator_of(&d.core, &project, CLAUDE)
+        .await
+        .id;
+    d.send("Begin.").await;
+    d.turns(1).await;
+    let warned = |d: &Desk| {
+        let items = thread_snapshot(&d.core, &d.thread).2;
+        let notices = items.into_iter().filter_map(|item| match item.body {
+            ItemBody::Notice { text, .. } if text.contains("can't write to") => Some(text),
+            _ => None,
+        });
+        notices.collect::<Vec<_>>()
+    };
+    assert_eq!(warned(&d), Vec::<String>::new());
+    d.pick(CODEX).await;
+    let told = warned(&d);
+    assert!(
+        told.len() == 1 && told[0].starts_with("Codex can't write to t1:"),
+        "{told:?}"
+    );
+    d.pick(CLAUDE).await;
+    assert_eq!(warned(&d).len(), 1);
 }

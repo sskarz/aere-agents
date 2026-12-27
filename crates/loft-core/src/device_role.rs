@@ -213,7 +213,9 @@ fn no(what: &str) -> ErrorBody {
 /// Folders are named by it, so it is what it says it is: such a number, as
 /// this engine writes them.
 fn check_id(id: &str) -> CoreResult<()> {
-    let is_one = uuid::Uuid::parse_str(id).is_ok_and(|it| !it.is_nil() && it.to_string() == id);
+    // What the chats outside projects remember is kept under that one.
+    let is_free = |it: &uuid::Uuid| !it.is_nil() && *it != crate::project_notes::CHATS;
+    let is_one = uuid::Uuid::parse_str(id).is_ok_and(|it| is_free(&it) && it.to_string() == id);
     if is_one {
         Ok(())
     } else {

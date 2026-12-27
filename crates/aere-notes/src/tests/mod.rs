@@ -72,8 +72,7 @@ impl Lab {
     }
 
     fn replace(&self, file: &str, old: &str, new: &str) -> Result<Saved, Refusal> {
-        self.notes
-            .replace(file, old, new, &thread(), &[], self.now())
+        self.notes.replace(file, old, new, &thread(), self.now())
     }
 
     fn text(&self, file: &str) -> Option<String> {

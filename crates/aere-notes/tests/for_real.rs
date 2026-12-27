@@ -19,7 +19,7 @@ fn a_note_is_made_changed_tidied_and_put_back() {
     let text = "---\nname: Units\ndescription: What to measure in\n---\nMetric.\n";
     notes.create("units.md", text, &agent, &[], at(1)).unwrap();
     notes
-        .replace("units.md", "Metric.", "Kelvin.", &agent, &[], at(2))
+        .replace("units.md", "Metric.", "Kelvin.", &agent, at(2))
         .unwrap();
 
     let run = tidy.begin().unwrap().unwrap();

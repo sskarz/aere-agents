@@ -65,6 +65,13 @@ fn a_note_put_together_keeps_what_the_editor_doesnt_show() {
         compose(" New\nname ", "Line", true, "Text", Some(old)),
         "---\nname: New name\ndescription: Line\ntype: rule\nsource: as they said\nseen: 2\n---\nText\n"
     );
+    // What it doesn't show is in no rule that they make of it.
+    let ordinary = old.replace("type: rule\n", "");
+    assert_eq!(
+        compose("A", "B", true, "Text", Some(&ordinary)),
+        "---\nname: A\ndescription: B\ntype: rule\n---\nText\n"
+    );
+    assert!(compose("A", "B", false, "Text", Some(&ordinary)).contains("source: as they said"));
     assert_eq!(
         compose("A", "B", false, "", None),
         "---\nname: A\ndescription: B\n---\n"

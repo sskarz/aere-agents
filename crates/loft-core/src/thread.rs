@@ -9,7 +9,8 @@ pub(crate) use low_usage::{starts, took_over};
 #[cfg(test)]
 mod low_usage_tests;
 
-use crate::agent_limits::has_more;
+use crate::agent_limits::{has_more, writer};
+use crate::forks::harness_display;
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
 use loft_harness::modes::Picked;
@@ -32,6 +33,8 @@ use tokio::sync::{mpsc, oneshot};
 
 /// So many open steps of earlier turns are remembered at most.
 const MAX_LEFT_OPEN: usize = 1000;
+/// Of the threads that one notice names.
+const NAMED_THREADS: usize = 10;
 /// What an agent is sent to go on with a turn that was cut off.
 pub(crate) const CARRY_ON: &str = "Continue where you left off.";
 
@@ -532,7 +535,7 @@ struct ThreadActor {
     reset_waits: bool,
     /// When that is tried again.
     reset_again: Option<tokio::time::Instant>,
-    /// What agents wrote waits in line for a limit's reset.
+    /// What agents wrote waits in line behind what goes on first.
     line_waits: bool,
     turn: Option<Turn>,
     /// Whether the harness acknowledged `TurnStarted` for the running turn.
@@ -628,6 +631,9 @@ impl ThreadActor {
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ThreadCmd>) {
         let mut flush = tokio::time::interval(self.core.opts().flush_interval);
         flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.begin_choosing_again();
+        // The first command may be what ends the wait.
+        self.free_the_line();
         loop {
             let word_by = self.word_by();
             tokio::select! {
@@ -849,12 +855,14 @@ impl ThreadActor {
                 if by_person {
                     self.person_goes_on();
                 }
-                // One that comes by itself would fail at the limit.
-                let sent = if !by_person && self.goes_on_at_reset() {
-                    Err(ErrorBody::new(
-                        ErrorCode::Conflict,
-                        "its chat waits for a usage limit to reset",
-                    ))
+                // One that comes by itself would fail at the limit, or be sent
+                // before what was cut off.
+                let sent = if !by_person && (self.goes_on_first() || self.is_changing()) {
+                    let why = match self.thread.limit.filter(|limit| limit.resume) {
+                        Some(_) => "its chat waits for a usage limit to reset",
+                        None => "another agent is about to go on in its chat",
+                    };
+                    Err(ErrorBody::new(ErrorCode::Conflict, why))
                 } else {
                     self.send(message, With::default())
                 };
@@ -1384,8 +1392,8 @@ impl ThreadActor {
             .transpose()?;
         // What the person stopped goes on when they write.
         let is_stopped = core.is_stopped_coordinator(&self.thread.id);
-        // One would fail at the limit, and nobody would wait for its reset.
-        let rests = is_stopped || self.goes_on_at_reset();
+        // One would fail at the limit, or be sent before what was cut off.
+        let rests = is_stopped || self.goes_on_first();
         if self.turn.is_none() && self.is_clear() && !rests && !self.is_between() {
             let with = With {
                 step,
@@ -1476,8 +1484,8 @@ impl ThreadActor {
             self.hold_queue();
             return Ok(Response::Ok);
         }
-        if self.goes_on_at_reset() {
-            // After the turn that begins then.
+        if self.goes_on_first() {
+            // After the turn that does.
             return Ok(Response::Ok);
         }
         let is_stopped = self.core.is_stopped_coordinator(&self.thread.id);
@@ -1491,20 +1499,22 @@ impl ThreadActor {
         }
     }
 
-    /// What agents wrote waits for the reset. If the thread doesn't go on then
-    /// after all, and without a turn that it could follow, it goes: the person
-    /// said so or picked another agent, or the going on waits for them.
+    /// What agents wrote waits while something that was cut off goes on first.
+    /// If that doesn't go on after all, and without a turn that it could follow,
+    /// it goes: the person said so, or the going on waits for them. Never past
+    /// what the person has in line, which waits for them.
     fn free_the_line(&mut self) {
-        let is_agents =
-            self.queue.iter().all(|m| !m.is_persons()) && self.queue.iter().any(|m| !m.is_held);
-        if self.goes_on_at_reset() {
-            self.line_waits = is_agents;
-        } else if std::mem::take(&mut self.line_waits)
-            && self.turn.is_none()
-            && is_agents
+        if self.goes_on_first() {
+            self.line_waits = self.queue.iter().any(|m| !m.is_persons());
+        } else if self.turn.is_some() {
+            // Its end says what comes next.
+            self.line_waits = false;
+        } else if self.line_waits
             && !self.thread.is_resolved()
+            && self.queue.iter().all(|m| !m.is_persons())
         {
-            self.send_next = true;
+            self.line_waits = false;
+            self.send_next |= self.queue.iter().any(|m| !m.is_held);
         }
     }
 
@@ -1638,9 +1648,11 @@ impl ThreadActor {
     /// another agent. Whether one was about to.
     fn nothing_goes_on(&mut self) -> CoreResult<bool> {
         let was_changing = self.stop_changing();
-        if was_changing {
-            self.core.line_stopped(&self.thread.id);
-        }
+        let was_choosing = self.is_choosing();
+        self.look.choosing = None;
+        // What agents wrote waits for the person now, or for the next that
+        // comes, also in a thread that is put away and opened again.
+        self.line_waits = false;
         if self.starts_again() {
             self.look_is_moot();
             self.send_next = false;
@@ -1656,7 +1668,11 @@ impl ThreadActor {
             (self.reset_waits, self.reset_again) = (false, None);
             self.core.limit_changed(&self.thread.id, None);
         }
-        Ok(was_changing || was_waiting)
+        let was_to = was_changing || was_waiting || was_choosing;
+        if was_to {
+            self.core.line_stopped(&self.thread.id);
+        }
+        Ok(was_to)
     }
 
     fn put_card(&mut self, id: ItemId, body: ItemBody, step: StepDone) -> CoreResult<Response> {
@@ -1915,6 +1931,7 @@ impl ThreadActor {
         self.carries_on = false;
         // What else is in line needn't wait for this one.
         self.look_is_moot();
+        self.look.choosing = None;
         Ok(())
     }
 
@@ -2056,9 +2073,51 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, limit);
         }
         self.holds_others();
+        self.tell_out_of_reach(&before);
         Ok(Response::Thread {
             thread: self.thread.clone(),
         })
+    }
+
+    /// A project's new coordinator may be allowed less than the one `before`,
+    /// and can't write to threads that may do more than it. The project would
+    /// stand still, and only the person can change that.
+    fn tell_out_of_reach(&mut self, before: &Thread) {
+        if !self.thread.is_coordinator() {
+            return;
+        }
+        let threads = self.core.with_store(|s| s.threads_of(&before.project_id));
+        let mut lost: Vec<_> = threads
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| !t.is_resolved() && t.status != ThreadStatus::Archived)
+            .filter(|t| has_more(t, &writer(&self.thread)) && !has_more(t, &writer(before)))
+            .filter_map(Thread::number)
+            .collect();
+        if lost.is_empty() {
+            return;
+        }
+        lost.sort_unstable();
+        let more = lost.len().saturating_sub(NAMED_THREADS);
+        lost.truncate(NAMED_THREADS);
+        let mut lost: Vec<_> = lost.iter().map(|number| format!("t{number}")).collect();
+        lost.extend((more > 0).then(|| format!("{more} more")));
+        let text = format!(
+            "{} can't write to {}: more is allowed there than here. Allow as much here, or write there yourself.",
+            harness_display(&self.thread.harness),
+            lost.join(", ")
+        );
+        let level = loft_protocol::NoticeLevel::Warning;
+        let told = self
+            .new_item(
+                None,
+                ItemBody::Notice { level, text },
+                ItemStatus::Completed,
+            )
+            .and_then(|item| self.core.commit(vec![Event::ItemUpserted { item }]));
+        if let Err(err) = told {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "say which threads are out of reach");
+        }
     }
 
     /// Decide whether sending `text` on the thread's current harness needs a
@@ -2473,6 +2532,7 @@ impl ThreadActor {
         self.carries_on = false;
         self.needs_mode = false;
         self.look_is_moot();
+        self.look.choosing = None;
         if is_new {
             self.generate_title(&text, &attachments);
         }
@@ -3648,7 +3708,7 @@ impl ThreadActor {
         let standing_note = (self.thread.harness.as_str() == HarnessId::CODEX
             && opts.mcp_bridge.is_some()
             && self.core.config().threads.codex_note)
-            .then(|| Core::seat(&self.thread).note_for_codex(false))
+            .then(|| self.core.seat(&self.thread).note_for_codex(false))
             .flatten();
         // Only agents that are given our tools need one.
         let key = (opts.mcp_bridge.is_some()).then(|| self.core.agent_keys.issue(&self.thread.id));
@@ -3947,6 +4007,7 @@ impl ThreadActor {
                     return Ok(());
                 }
                 self.look_is_moot();
+                self.look.choosing = None;
                 self.carries_on = false;
                 self.thread.left = None;
                 let now = now_ms();

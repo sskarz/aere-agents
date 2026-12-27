@@ -170,6 +170,27 @@ impl SettingsView {
                     p,
                 ),
             )
+            .child(heading("Chats outside projects", "", p))
+            .child(
+                self.toggle_row(
+                    "Remember across chats",
+                    "",
+                    Switch::new("threads-remember-chats")
+                        .cursor_pointer()
+                        .checked(self.config.threads.remember_chats)
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            // On is the default.
+                            let value = if *on {
+                                SettingValue::Unset
+                            } else {
+                                SettingValue::Bool(false)
+                            };
+                            this.write(&["threads", "remember_chats"], value, true, cx);
+                        }))
+                        .into_any_element(),
+                    p,
+                ),
+            )
             .child(heading("Usage limits", "", p))
             .child(self.when_low_row(p, cx))
             .child(

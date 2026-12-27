@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use std::time::Duration;
 
 use aere_wire::{ArtifactCard, Card, CardKind, Id, MAX_MESSAGE_CHARACTERS};
@@ -184,6 +186,9 @@ pub enum TurnEnd {
     PlanDeclined,
     /// The person pressed Stop.
     Stopped,
+    /// Its message wasn't begun: it waits in the thread's chat for the person to send it, because the thread was allowed more
+    /// meanwhile than who wrote it.
+    Held,
     Failed(String),
 }
 
@@ -404,9 +409,27 @@ impl Away {
 /// Where ids and the marks around threads' words come from: random bytes that nobody can guess.
 pub type Chance = Box<dyn FnMut() -> [u8; 16] + Send>;
 
+/// A copy costs nothing until one of the two changes.
+#[derive(Clone)]
+struct Shared<T>(Arc<T>);
+
+impl<T> Deref for Shared<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
 /// An inbox as it was: [`Inbox::undo`].
 pub struct Before {
-    kept: Kept,
+    kept: Shared<Kept>,
     is_unsaved: bool,
     is_free: bool,
     is_chat_on_screen: bool,
@@ -419,7 +442,7 @@ pub struct Before {
 
 /// The inbox of one project's coordinator. The crate's page says how to use it.
 pub struct Inbox {
-    kept: Kept,
+    kept: Shared<Kept>,
     chance: Chance,
     is_unsaved: bool,
     is_free: bool,
@@ -450,7 +473,7 @@ impl Inbox {
     fn with(kept: Kept, chance: Chance) -> Self {
         Self {
             is_free: kept.telling.is_none(),
-            kept,
+            kept: Shared(Arc::new(kept)),
             chance,
             is_unsaved: true,
             is_chat_on_screen: false,
@@ -517,7 +540,7 @@ impl Inbox {
             return None;
         }
         // Nothing in it can fail to be written: every key is text.
-        serde_json::to_vec(&self.kept).ok()
+        serde_json::to_vec(&*self.kept).ok()
     }
 
     /// The inbox as it is now, to go back to when what it hears next turns out not to have happened.
@@ -592,9 +615,10 @@ impl Inbox {
                         self.kept.notes.push_front(note);
                     }
                 }
-                let threads = &self.kept.threads;
-                let left_out = left_out.into_iter().filter(|id| threads.contains_key(id));
-                self.kept.left_out.extend(left_out);
+                let kept = &mut *self.kept;
+                let left_out = left_out.into_iter();
+                let left_out = left_out.filter(|id| kept.threads.contains_key(id));
+                kept.left_out.extend(left_out);
                 self.kept.told = self.kept.told.saturating_sub(1);
                 self.is_free = false;
                 self.fit_notes();
@@ -1178,14 +1202,15 @@ impl Inbox {
         self.is_unsaved = true;
         self.kept.report += 1;
         let number = self.kept.report;
+        let is_read =
+            self.away.is_none() && (self.is_chat_on_screen || self.kept.threads[&id].is_on_screen);
         self.kept.reports.push_back(Report {
             number,
             thread: id,
             from: format!("{} \u{B7} {}", about.title, about.agent_name),
             text: text.clone(),
             at,
-            is_read: self.away.is_none()
-                && (self.is_chat_on_screen || self.kept.threads[&id].is_on_screen),
+            is_read,
         });
         keep_newest(&mut self.kept.reports, MAX_REPORTS);
         self.show_kind(CardKind::Report {
@@ -1325,6 +1350,13 @@ impl Inbox {
                 nothing("(It waits for the person to say what to change.)"),
                 // It was the person who said no.
                 None,
+            ),
+            TurnEnd::Held => (
+                "Waits for you",
+                "didn't begin with its message: that waits in its chat for the person to send it, because the thread may do more by now than who wrote it"
+                    .to_owned(),
+                "(Its message waits in its chat until the person sends it.)".to_owned(),
+                Some(News::Ended),
             ),
             TurnEnd::Finished | TurnEnd::Stopped => (
                 "Finished",
@@ -1676,10 +1708,8 @@ impl Inbox {
     fn step(&mut self, what: Do) {
         self.is_unsaved = true;
         self.kept.number += 1;
-        self.kept.steps.push_back(Step {
-            number: self.kept.number,
-            what,
-        });
+        let number = self.kept.number;
+        self.kept.steps.push_back(Step { number, what });
     }
 
     fn id(&mut self) -> Id {
@@ -1742,7 +1772,7 @@ mod tests {
 
     /// All that [`Inbox::undo`] puts back.
     fn seen(inbox: &Inbox) -> String {
-        let kept = serde_json::to_string(&inbox.kept).unwrap();
+        let kept = serde_json::to_string(&*inbox.kept).unwrap();
         let last = inbox.last_artifact.as_ref().map(|(id, _)| id);
         let rest = (
             (inbox.is_unsaved, inbox.is_free, inbox.is_chat_on_screen),

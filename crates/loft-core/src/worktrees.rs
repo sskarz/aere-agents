@@ -382,7 +382,8 @@ impl Core {
                     "GitHub CLI (`gh`) not found — install it and run `gh auth login`",
                 )
             })?;
-        let items = self.with_store(|s| s.items(id))?;
+        let (turns, items) = self.with_store(|s| Ok((s.turns(id)?, s.items(id)?)))?;
+        let items = crate::handoff::without_held(&turns, items);
         let first_prompt = items.iter().find_map(|i| match &i.body {
             ItemBody::UserMessage { text, .. } => Some(text.clone()),
             _ => None,

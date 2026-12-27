@@ -2,6 +2,7 @@
 //! Domain model shared over the wire (PLAN §1.4).
 
 use crate::ids::*;
+use crate::is_false;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -989,6 +990,77 @@ pub struct Item {
     /// When the item began (older items don't have it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
+}
+
+/// What a project's agents and the person wrote down for later ones.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotesOverview {
+    /// `MEMORY.md`, a line for each note. `None`: there is none yet, or it
+    /// can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+    /// The last changed first.
+    pub notes: Vec<NoteInfo>,
+    /// Deleted ones that can be put back, the last deleted first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<GoneNote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteInfo {
+    /// Its name among the project's notes: `release-flow.md`.
+    pub file: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The person's rule: written by them, or by an agent in their words.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_rule: bool,
+    pub bytes: u64,
+    /// "the person", "t3 (Claude Code)". `None`: changed outside the app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<i64>,
+}
+
+/// What a note said before.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteVersion {
+    pub id: String,
+    /// When it was replaced or deleted.
+    pub at_ms: i64,
+    /// Who had written it.
+    pub by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoneNote {
+    pub file: String,
+    /// What it said when it was deleted. One that was taken away outside
+    /// the app: what the last save before that replaced.
+    pub version: NoteVersion,
+}
+
+/// A note as the person writes it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteDraft {
+    #[serde(default)]
+    pub name: String,
+    /// What it says, or when to read it: agents see this first.
+    #[serde(default)]
+    pub description: String,
+    /// Agents can't change it then.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_rule: bool,
+    pub body: String,
+}
+
+/// The note that the person had before them (`Response::Note`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NoteSeen {
+    pub file: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

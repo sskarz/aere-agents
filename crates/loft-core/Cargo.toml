@@ -13,6 +13,7 @@ aere-chrome.workspace = true
 aere-programs.workspace = true
 # Projects (projects.rs): what a coordinator hears, and its agents' tools.
 aere-inbox.workspace = true
+aere-notes.workspace = true
 aere-tools.workspace = true
 aere-wire.workspace = true
 aere-limits.workspace = true

@@ -42,6 +42,9 @@ use loft_store::now_ms;
 const NEAR: f64 = 80.0;
 /// How often agents take over from each other with no word from the person.
 pub(super) const MAX_IN_A_ROW: u8 = 3;
+/// So many times [`Core::soon`], five minutes, what comes by itself waits for
+/// the person to be done choosing an agent.
+const CHOOSING: u32 = 150;
 /// The longest line of [`told`].
 const MAX_LINE: usize = 240;
 
@@ -84,6 +87,10 @@ pub(super) struct Look {
     decides: bool,
     /// Look again once nothing of the old agent's is in the way.
     again: bool,
+    /// The person picked an agent for a turn that was cut off, and hasn't said
+    /// yet that it goes on: they are still choosing, until then at the latest.
+    /// Whoever closes the window doesn't say it.
+    pub(super) choosing: Option<tokio::time::Instant>,
     in_a_row: u8,
 }
 
@@ -297,6 +304,7 @@ impl ThreadActor {
         })?;
         self.carries_on = false;
         self.look.in_a_row = 0;
+        self.begin_choosing(std::time::Duration::ZERO)?;
         // To one that is nearly out: they stay with it.
         let model = self.thread.model.as_deref();
         let limit = self.core.plan_use.fullest(&self.thread.harness, model);
@@ -318,6 +326,7 @@ impl ThreadActor {
     /// it goes on at once if the one before was cut off, by a limit, a
     /// mistake or a stop. Else it waits for the next message.
     fn go_on_if_cut_off(&mut self) -> CoreResult<Response> {
+        self.look.choosing = None;
         if !self.carries_on && self.in_the_way().is_none() && self.core.was_cut_off(&self.thread)? {
             self.carry_on();
         }
@@ -402,10 +411,42 @@ impl ThreadActor {
         self.thread.limit.filter(|_| !self.reset_waits)
     }
 
-    /// A limit stopped the agent, and the thread goes on by itself once that
-    /// has reset.
-    pub(super) fn goes_on_at_reset(&self) -> bool {
-        self.turn.is_none() && self.stopped_by().is_some_and(|limit| limit.resume)
+    /// What was cut off goes on before anything that comes by itself: once the
+    /// limit has reset, also if the agent has to start again first, or with the
+    /// agent that the person is choosing.
+    pub(super) fn goes_on_first(&self) -> bool {
+        let at_reset = self.thread.limit.is_some_and(|limit| limit.resume);
+        self.turn.is_none() && (at_reset || self.is_choosing())
+    }
+
+    pub(super) fn is_choosing(&self) -> bool {
+        (self.look.choosing).is_some_and(|until| tokio::time::Instant::now() < until)
+    }
+
+    /// They picked an agent `ago`.
+    fn begin_choosing(&mut self, ago: std::time::Duration) -> CoreResult<()> {
+        self.look.choosing = None;
+        let most = (self.core.soon() * CHOOSING).saturating_sub(ago);
+        // A message opens a thread that was put away: it goes at once.
+        if !most.is_zero() && !self.thread.is_resolved() && self.core.was_cut_off(&self.thread)? {
+            self.look.choosing = Some(tokio::time::Instant::now() + most);
+            // Whatever comes, it is looked at again.
+            self.tell_later(most, ThreadCmd::WriteEnd);
+        }
+        Ok(())
+    }
+
+    /// The engine was ended while they chose.
+    pub(super) fn begin_choosing_again(&mut self) {
+        let was_picked = |left: &LeftAgent| left.stage == LeftStage::Picked;
+        // Nothing but what they pick with it has changed the thread since.
+        let ago = now_ms().saturating_sub(self.thread.updated_at_ms);
+        let ago = std::time::Duration::from_millis(ago.try_into().unwrap_or_default());
+        if self.thread.left.as_deref().is_some_and(was_picked)
+            && let Err(err) = self.begin_choosing(ago)
+        {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "look what was cut off");
+        }
     }
 
     /// A turn ended as `status`: see whether the agent is nearly out.
@@ -733,7 +774,10 @@ impl ThreadActor {
             if let Err(err) = told {
                 tracing::error!(thread = %self.thread.id, err = %err.message, "save a notice");
             }
-            self.give_back();
+            if !self.give_back() {
+                // It keeps the chat, and nothing waits for it to go on.
+                self.look_is_moot();
+            }
         }
     }
 
