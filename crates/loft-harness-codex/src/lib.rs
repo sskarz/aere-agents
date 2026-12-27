@@ -489,6 +489,7 @@ mod tests {
                 env: vec!["OUR_PASS".into()],
             }],
             allowed_tools: vec![],
+            private_dir: None,
         }
     }
 

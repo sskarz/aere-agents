@@ -50,6 +50,11 @@ pub struct SessionConfig {
     pub mcp_servers: Vec<McpServer>,
     /// Tools the harness may use without asking (e.g. `mcp__agentloft`).
     pub allowed_tools: Vec<String>,
+    /// Aere's own private folder (`loft_config::Paths::private_dir`), which
+    /// the agent has to keep out of: the one thing it is told that the person
+    /// didn't pick, in the agent's own way (`docs/who-may.md`). Nothing else
+    /// it may read or do changes with it.
+    pub private_dir: Option<PathBuf>,
 }
 
 /// A stdio MCP server to attach to an agent session.

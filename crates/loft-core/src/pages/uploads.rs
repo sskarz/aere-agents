@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Which files an agent may hand a page (`upload`): regular files inside
 //! the thread's workspace or the temporary folder, judged by where they
 //! really are (links followed), and not hard-linked from elsewhere.
@@ -25,6 +26,18 @@ pub fn upload_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
     real.sort();
     real.dedup();
     real
+}
+
+/// A file that passed one of the checks below, unless it is in the engine's
+/// own folder (`DriveOptions::private_dir`), which a project can hold.
+pub fn not_private(real: PathBuf, private: Option<&Path>) -> Result<PathBuf, String> {
+    let private = private.map(|dir| loft_config::canonicalize(dir).unwrap_or(dir.to_owned()));
+    match private {
+        Some(dir) if real.starts_with(&dir) => {
+            Err(format!("{} is Aere's own: no page gets it", real.display()))
+        }
+        _ => Ok(real),
+    }
 }
 
 /// Where `path` really is, if a page may be given it.
@@ -121,6 +134,24 @@ pub fn real_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_engine_s_own_folder_is_no_part_of_a_project() {
+        let project = tempfile::tempdir().unwrap();
+        let private = project.path().join("home/private");
+        std::fs::create_dir_all(&private).unwrap();
+        for (file, given) in [("home/notes", true), ("home/private/app.key", false)] {
+            let file = project.path().join(file);
+            std::fs::write(&file, "x").unwrap();
+            let roots = real_roots(&[project.path().to_path_buf()]);
+            for real in [
+                check_upload(&file.to_string_lossy(), &roots).unwrap(),
+                check_open(&file, &roots).unwrap(),
+            ] {
+                assert_eq!(not_private(real, Some(&private)).is_ok(), given);
+            }
+        }
+    }
 
     #[test]
     fn local_pages_open_from_the_workspace_only() {

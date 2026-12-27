@@ -89,6 +89,7 @@ impl Core {
             .with_store(|s| s.thread(thread_id))?
             .ok_or_else(|| ErrorBody::new(ErrorCode::NotFound, "no such thread"))?;
         let tab = tab.map(str::trim).filter(|t| !t.is_empty());
+        let gate = self.site_gate(thread_id);
         match command {
             BrowserCommand::Status => Ok(self.browser_status(thread_id)),
             BrowserCommand::Tabs {
@@ -100,7 +101,7 @@ impl Core {
                 all,
             } => match op {
                 TabsOp::List => Ok(BrowserReply {
-                    value: json!({ "tabs": self.pages.tab_list(thread_id) }),
+                    value: json!({ "tabs": self.pages.tab_list(thread_id, &*gate) }),
                     tab: None,
                     new_tabs: Vec::new(),
                     notes: Vec::new(),
@@ -127,11 +128,11 @@ impl Core {
                 self.pages.used_by_agent(&id);
                 let options = self.drive_options(Some(&thread));
                 let ran = self.pages.drive_with(&id, command, &options).await;
-                let (new_tabs, notes) = self.pages.take_news(&id);
+                let (new_tabs, notes) = self.pages.take_news(&id, &*gate);
                 match ran {
                     Ok(value) => Ok(BrowserReply {
                         value,
-                        tab: self.pages.brief(&id),
+                        tab: self.pages.brief(&id, &*gate),
                         new_tabs,
                         notes,
                     }),
@@ -190,7 +191,7 @@ impl Core {
         thread_id: &ThreadId,
         which: pages::Which,
     ) -> CoreResult<PageId> {
-        let (profile, executable) = self.browser_setup()?;
+        let (profile, executable) = self.browser_setup(thread_id)?;
         let (width, height, scale) = pages::AGENT_PAGE_SIZE;
         Ok(self
             .pages
@@ -219,6 +220,7 @@ impl Core {
         allowed_origins: Vec<String>,
         read_only: bool,
     ) -> CoreResult<BrowserReply> {
+        let gate = self.site_gate(thread_id);
         let name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
         if let Some(name) = &name {
             if !pages::valid_name(name) {
@@ -234,7 +236,7 @@ impl Core {
                         "existed": true,
                         "note": format!("A tab named `{name}` was open already: here it is, left where it was."),
                     }),
-                    tab: self.pages.brief(&id),
+                    tab: self.pages.brief(&id, &*gate),
                     new_tabs: Vec::new(),
                     notes: Vec::new(),
                 });
@@ -267,11 +269,11 @@ impl Core {
         if read_only {
             self.pages.set_agent(&id, |agent| agent.read_only = true);
         }
-        let (new_tabs, more) = self.pages.take_news(&id);
+        let (new_tabs, more) = self.pages.take_news(&id, &*gate);
         notes.extend(more);
         Ok(BrowserReply {
             value,
-            tab: self.pages.brief(&id),
+            tab: self.pages.brief(&id, &*gate),
             new_tabs,
             notes,
         })
@@ -304,11 +306,12 @@ impl Core {
             ));
         }
         closing.dedup();
+        let gate = self.site_gate(thread_id);
         let mut closed: Vec<String> = Vec::new();
         for id in closing {
             let handle = self
                 .pages
-                .brief(&id)
+                .brief(&id, &*gate)
                 .map(|t| t.handle().to_owned())
                 .unwrap_or_else(|| id.0.clone());
             if self.pages.close(&id).await.is_ok() {
@@ -330,7 +333,7 @@ impl Core {
         let running = self.pages.browser_running();
         let mut browser = json!({ "running": running });
         match (
-            self.browser_setup(),
+            self.browser_setup(thread_id),
             pages::find_browser(configured.as_deref()),
         ) {
             (Err(err), _) => {
@@ -355,7 +358,7 @@ impl Core {
                 });
             }
         }
-        let tabs = self.pages.tab_list(thread_id);
+        let tabs = self.pages.tab_list(thread_id, &*self.site_gate(thread_id));
         let waiting: Vec<Value> = tabs
             .iter()
             .filter_map(|t| {
@@ -392,6 +395,16 @@ impl Core {
             }));
         }
         let id = self.agent_tab(thread_id, tab, false).await?;
+        // Shown means watched: the agent must be allowed to be there. Not
+        // asked again while it goes on, whatever the user shows it.
+        if kind == HandoffKind::Demonstrate && !self.pages.is_handed_over(&id, kind) {
+            let thread = self.with_store(|s| s.thread(thread_id))?;
+            let options = self.drive_options(thread.as_ref());
+            self.pages
+                .may_use(&id, &options)
+                .await
+                .map_err(browser_error)?;
+        }
         let (handover, fresh) = self
             .pages
             .hand_over(&id, kind, &reason)
@@ -407,14 +420,15 @@ impl Core {
         if outcome.is_some() {
             handover.told();
         }
-        let brief = self.pages.brief(&id);
+        let gate = self.site_gate(thread_id);
+        let brief = self.pages.brief(&id, &*gate);
         let mut value = json!({
             "outcome": outcome.map_or("waiting", HandoffOutcome::as_str),
             "url": brief.as_ref().map(|t| t.url.clone()),
             "title": brief.as_ref().map(|t| t.title.clone()),
         });
         if kind == HandoffKind::Demonstrate {
-            value["started_url"] = json!(handover.started_url);
+            value["started_url"] = json!(pages::seen_url(&handover.started_url, &*gate));
             value["steps"] = json!(handover.steps());
             value["summary"] = json!(handover.summary());
         }

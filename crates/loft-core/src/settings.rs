@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 /// Built-in colour themes (`ui.palette`); custom ones are `custom:<file>`.
 pub(crate) const BUILTIN_THEMES: &[&str] = &[
+    "paper",
     "loft",
     "studio",
     "lavender",
@@ -100,17 +101,12 @@ const KEYS: &[Key] = &[
     Key {
         key: "ui.font_family",
         kind: Kind::Text,
-        about: "Interface font (an installed family); null = system",
+        about: "Interface font (an installed family); null = Inter",
     },
     Key {
         key: "ui.mono_font_family",
         kind: Kind::Text,
-        about: "Monospace font; null = the theme's",
-    },
-    Key {
-        key: "ui.sidebar",
-        kind: Kind::OneOf(&["threads", "projects"]),
-        about: "Sidebar: one recent list, or grouped by project",
+        about: "Monospace font; null = JetBrains Mono",
     },
     Key {
         key: "worktrees.mode",
@@ -464,10 +460,9 @@ fn theme_slug(name: &str) -> String {
 impl Core {
     fn home(&self) -> CoreResult<PathBuf> {
         self.opts()
-            .config_file
+            .paths
             .as_ref()
-            .and_then(|f| f.parent())
-            .map(Path::to_path_buf)
+            .map(|p| p.home.clone())
             .ok_or_else(|| bad("settings aren't available here"))
     }
 

@@ -1,3 +1,4 @@
+<!-- Changed for Aere Agents. -->
 # ADR-0006: SQLite with CRUD tables plus an event-sourced thread log; TOML config
 
 - **Status:** Proposed
@@ -24,7 +25,7 @@ The daemon is the only process that writes ([ADR-0001](0001-daemon-from-m0.md)).
 
 ## Decision
 **Engine**
-- SQLite via `rusqlite` with the `bundled` feature, in a single `agentloft.db` under `~/.agentloft/`.
+- SQLite via `rusqlite` with the `bundled` feature, in a single `agentloft.db` under `~/.agentloft/private/`.
 - Pragmas: WAL, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`.
 
 **Data model: a hybrid**
@@ -41,7 +42,7 @@ The daemon is the only process that writes ([ADR-0001](0001-daemon-from-m0.md)).
 - Each migration is preceded by a `VACUUM INTO backups/…` copy; the last 5 are kept.
 
 **Config**
-- User config lives in `~/.agentloft/config.toml`; key bindings in `keymap.toml`.
+- User config lives in `~/.agentloft/private/config.toml`; key bindings in `keymap.toml`.
 - Each project can add `<repo>/.agentloft/config.toml`.
 - Edits made from the UI use `toml_edit`, so comments are preserved.
 - Data home layout and `AGENTLOFT_HOME` override: see PLAN §4.1.

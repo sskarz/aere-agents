@@ -158,6 +158,18 @@ impl Agent<'_> {
         }
     }
 
+    /// Throw away what the agent captures in the tab: from now on nothing
+    /// more is kept. The page is told by [`Discarded::quiet`], for which it
+    /// may have to finish loading.
+    pub(super) fn discard_captures(&self) -> Option<Discarded> {
+        let state = self.browser.captures.get(&self.page.id)?;
+        Some(Discarded {
+            network: network::discard(&state),
+            console: console::discard(&state),
+            state,
+        })
+    }
+
     /// Turn the page's `Network` domain on for `who` (it may already be).
     async fn network_on(
         &self,
@@ -175,6 +187,29 @@ impl Agent<'_> {
         .await?;
         *who(&mut lock(&state.network_domain)) = true;
         Ok(())
+    }
+}
+
+/// Captures that were thrown away ([`Agent::discard_captures`]).
+pub(super) struct Discarded {
+    state: Arc<PageCapture>,
+    network: bool,
+    console: bool,
+}
+
+impl Discarded {
+    /// Let the page stop telling, and end its recording. Whether anything
+    /// was being captured.
+    pub(super) async fn quiet(self, agent: &Agent<'_>) -> bool {
+        // First: it is the one that still sees the page.
+        let recording = recording::cancel(agent, &self.state).await;
+        if self.network {
+            network::quiet(agent, &self.state).await;
+        }
+        if self.console {
+            console::quiet(agent, &self.state).await;
+        }
+        self.network || self.console || recording["cancelled"] == true
     }
 }
 

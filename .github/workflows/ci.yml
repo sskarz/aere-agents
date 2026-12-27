@@ -87,6 +87,10 @@ jobs:
       # Chrome's scroll bars take up room here and not on a Mac.
       - name: Pictures of pages, in the runner's Chrome
         run: cargo test -p loft-core --lib live_screenshot -- --ignored
+      # The runner's own Chrome: that a page or an agent can't act on a site
+      # the person didn't allow (ADR-0017 §11).
+      - name: Test the browser's questions with a real Chrome
+        run: cargo test -p loft-core --lib pages::holds -- --ignored --test-threads 4
 
   # The desktop app and daemon on the other two platforms the releases are
   # built for.

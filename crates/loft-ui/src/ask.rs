@@ -1078,12 +1078,9 @@ fn shell(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     v_flex()
         .id(SharedString::from(format!("{kind}-card-{id}")))
-        .p_2p5()
-        .rounded(px(16.))
-        .border_1()
-        .border_color(p.border)
-        .bg(p.elevated)
-        .shadow_md()
+        .relative()
+        .p(px(14.))
+        .child(crate::ink::sheet(p.red, p))
 }
 
 /// The timeline's record of a question or plan tool call: what was asked

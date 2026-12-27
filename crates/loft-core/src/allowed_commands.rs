@@ -30,8 +30,8 @@ impl AllowedCommands {
 
 impl Core {
     fn allowed_commands_file(&self) -> Option<PathBuf> {
-        let home = self.opts().config_file.as_ref()?.parent()?;
-        Some(home.join("commands-allowed.json"))
+        let private = self.opts().paths.as_ref()?.private_dir();
+        Some(private.join("commands-allowed.json"))
     }
 
     /// Whether the person allowed exactly `command` in `project`.

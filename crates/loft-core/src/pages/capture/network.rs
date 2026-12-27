@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! A tab's network capture over the DevTools `Network` domain (ADR-0017 §8).
 //!
 //! One capture at a time per tab. The domain is on only while one runs (or
@@ -14,6 +15,7 @@
 
 use super::super::automation::Agent;
 use super::super::cdp::{Cdp, Event};
+use super::super::holds::{Reading, Reads};
 use super::super::lock;
 use super::cross_site::{self, Unfollow, Wanted};
 use super::network_model::{
@@ -68,6 +70,8 @@ struct Capture {
     cdp: Option<Arc<Cdp>>,
     /// The page's own session, for events that name none.
     page_session: String,
+    /// What of it is the agent's to read (`None`: all).
+    reads: Option<Reads>,
     timer: Mutex<Option<AbortHandle>>,
     /// Exchanges having their bodies fetched take a slot each.
     slots: Semaphore,
@@ -145,6 +149,7 @@ struct Open {
     transfer_size: Option<u64>,
     raw_request: Option<Value>,
     raw_response: Option<Value>,
+    reading: Reading,
 }
 
 impl Open {
@@ -237,6 +242,7 @@ impl Capture {
         longest_ms: u64,
         cdp: Option<Arc<Cdp>>,
         page_session: String,
+        reads: Option<Reads>,
     ) -> Capture {
         let now = chrono::Utc::now();
         let iso = |t: chrono::DateTime<chrono::Utc>| {
@@ -254,6 +260,7 @@ impl Capture {
             bodies: options.bodies.unwrap_or(true),
             cdp,
             page_session,
+            reads,
             timer: Mutex::new(None),
             slots: Semaphore::new(FINISHING_AT_ONCE),
             finished_one: Notify::new(),
@@ -422,6 +429,7 @@ impl Capture {
             transfer_size: None,
             raw_request: inner.raw_requests.remove(id),
             raw_response: inner.raw_responses.remove(id),
+            reading: self.reads.as_ref().map_or(Reading::Any, |r| r.reading(url)),
         };
         inner.open.insert(id.to_owned(), open);
     }
@@ -449,14 +457,21 @@ impl Capture {
     async fn complete(&self, open: Open) -> (u64, Exchange) {
         let _slot = self.slots.acquire().await;
         let request_headers = chosen_headers(open.raw_request.as_ref(), &open.headers);
+        let theirs = self.reads.as_ref().is_none_or(|r| r.may(&open.reading));
         let response_headers = open
             .response
             .as_ref()
+            .filter(|_| theirs)
             .map(|seen| chosen_headers(open.raw_response.as_ref(), &seen.headers));
         let (request_body, response_body) = if self.bodies {
             let request_body = self.request_body(&open, &request_headers).await;
             let response_body = match (&open.response, &response_headers) {
                 (Some(seen), Some(headers)) => self.response_body(&open, seen, headers).await,
+                (Some(seen), None) => Some(Body::described(
+                    None,
+                    seen.mime_type.as_deref(),
+                    Omitted::NotAllowed,
+                )),
                 _ => None,
             };
             (request_body, response_body)
@@ -684,6 +699,7 @@ fn install(
     options: &NetworkOptions,
     cdp: Option<Arc<Cdp>>,
     page_session: &str,
+    reads: Option<Reads>,
 ) -> Result<(Arc<Capture>, u64), BrowserError> {
     let longest = options.max_duration_ms.unwrap_or(DEFAULT_LONGEST_MS);
     if !LONGEST_ALLOWED_MS.contains(&longest) {
@@ -697,7 +713,8 @@ fn install(
             "a network capture already runs in this tab: stop or cancel it first".into(),
         ));
     }
-    let capture = Arc::new(Capture::new(options, longest, cdp, page_session.to_owned()));
+    let session = page_session.to_owned();
+    let capture = Arc::new(Capture::new(options, longest, cdp, session, reads));
     network.ended = None;
     network.running = Some(capture.clone());
     Ok((capture, longest))
@@ -733,6 +750,7 @@ pub(super) async fn start(
         &options,
         Some(agent.browser.cdp.clone()),
         &agent.page.session,
+        Reads::of(agent),
     )?;
     // Running before the domain is on, so its first events are seen.
     if let Err(error) = agent.network_on(state, capture_flag).await {
@@ -849,18 +867,30 @@ fn respond(
 
 /// `network_cancel`: everything discarded.
 pub(super) async fn cancel(agent: &Agent<'_>, state: &PageCapture) -> Result<Value, BrowserError> {
+    let cancelled = discard(state);
+    if cancelled {
+        quiet(agent, state).await;
+    }
+    Ok(json!({ "cancelled": cancelled }))
+}
+
+/// Throw the running capture away: nothing more is kept, from now on.
+/// Whether there was one; then the page is still to be [`quiet`]ed.
+pub(super) fn discard(state: &PageCapture) -> bool {
     let capture = {
         let mut network = lock(&state.network);
         network.ended = None;
         network.running.take()
     };
-    let Some(capture) = capture else {
-        return Ok(json!({ "cancelled": false }));
-    };
-    capture.discard();
+    if let Some(capture) = &capture {
+        capture.discard();
+    }
+    capture.is_some()
+}
+
+pub(super) async fn quiet(agent: &Agent<'_>, state: &PageCapture) {
     network_off(&agent.browser.cdp, &agent.page.session, state, capture_flag).await;
     Unfollow::of(agent).run(state, Wanted::NETWORK).await;
-    Ok(json!({ "cancelled": true }))
 }
 
 #[cfg(test)]
@@ -910,7 +940,7 @@ mod tests {
     fn started(options: Value) -> (PageCapture, Arc<Capture>) {
         let state = PageCapture::default();
         let options: NetworkOptions = serde_json::from_value(options).unwrap();
-        let (capture, _) = install(&state, &options, None, "page").unwrap();
+        let (capture, _) = install(&state, &options, None, "page", None).unwrap();
         (state, capture)
     }
 
@@ -928,7 +958,7 @@ mod tests {
     async fn exchanges_follow_their_requests() {
         let (state, capture) = started(json!({}));
         assert!(running(&state));
-        assert!(install(&state, &NetworkOptions::default(), None, "page").is_err());
+        assert!(install(&state, &NetworkOptions::default(), None, "page", None).is_err());
         let first = status(&state);
         assert_eq!(first["active"], true);
         assert_eq!(first["entry_count"], 0);
@@ -1200,7 +1230,7 @@ mod tests {
                 max_duration_ms: Some(wrong),
                 ..NetworkOptions::default()
             };
-            let error = install(&state, &options, None, "page").err().unwrap();
+            let error = install(&state, &options, None, "page", None).err().unwrap();
             assert!(error.to_string().contains("max_duration_ms"), "{error}");
         }
         assert!(!running(&state));

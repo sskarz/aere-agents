@@ -142,16 +142,11 @@ impl Pages {
         bus: tokio::sync::broadcast::Sender<BusMsg>,
     ) -> Result<PageInfo, ErrorBody> {
         let (width, _, scale) = super::fit(req.width, FIRST_HEIGHT, req.scale);
-        let _one_at_a_time = self.opening.lock().await;
-        let browser = match self.current() {
-            Some(browser) => browser,
-            None => {
-                let browser = self.start(executable, profile, bus).await?;
-                *lock(&self.browser) = Some(browser.clone());
-                browser
-            }
-        };
+        let one_at_a_time = self.opening.lock().await;
+        let browser = self.browser(executable, profile, bus).await?;
         if let Some(page) = browser.view_of(&req.thread, &req.item) {
+            // Others needn't wait for what this one draws.
+            drop(one_at_a_time);
             if let Some(theme) = &req.theme {
                 browser.set_view_theme(&page, theme).await;
             }
@@ -190,13 +185,18 @@ impl Pages {
             .map_err(internal)
     }
 
+    /// The view's page, and the browser it is in.
+    fn view_of(&self, thread: &ThreadId, item: &ItemId) -> Option<(Arc<Browser>, Arc<Page>)> {
+        self.running().into_iter().find_map(|browser| {
+            let page = browser.view_of(thread, item)?;
+            Some((browser, page))
+        })
+    }
+
     /// The agent wrote more of a view (or finished it). Nothing happens if
     /// its page isn't open: whoever opens it gets the HTML as it is then.
     pub async fn update_view(&self, thread: &ThreadId, item: &ItemId, html: String, done: bool) {
-        let Some(browser) = self.current() else {
-            return;
-        };
-        if let Some(page) = browser.view_of(thread, item) {
+        if let Some((browser, page)) = self.view_of(thread, item) {
             browser.set_view_html(&page, html, done).await;
         }
     }
@@ -227,7 +227,7 @@ impl Pages {
     ) -> Vec<String> {
         let deadline = Instant::now() + wait;
         loop {
-            let Some(page) = self.current().and_then(|b| b.view_of(thread, item)) else {
+            let Some((_, page)) = self.view_of(thread, item) else {
                 return Vec::new();
             };
             let Some(view) = &page.view else {
@@ -393,6 +393,8 @@ impl Browser {
                 cast: super::Pictures::Sent,
                 pointer_at: None,
                 pointer_checking: false,
+                behind: false,
+                catching_up: false,
             }),
             preview: false,
             view: Some(ViewPage {

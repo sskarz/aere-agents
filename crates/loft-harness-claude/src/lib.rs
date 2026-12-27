@@ -13,7 +13,7 @@ use loft_harness::{
     Capabilities, Harness, HarnessEvent, SessionCommand, SessionConfig, SessionEnds, SessionHandle,
 };
 use loft_protocol::HarnessId;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{ChildStdin, Command};
@@ -357,8 +357,33 @@ pub fn build_args(cfg: &SessionConfig) -> Vec<String> {
     if !cfg.allowed_tools.is_empty() {
         args.extend(["--allowedTools".into(), cfg.allowed_tools.join(",")]);
     }
+    if let Some(folder) = &cfg.private_dir {
+        args.extend(["--disallowedTools".into(), keep_out_of(folder)]);
+    }
     args.extend(cfg.extra_args.iter().cloned());
     args
+}
+
+/// The rule that keeps Claude Code out of a folder, in every mode: its file
+/// tools and the commands it sees the folder in. A rule about reading holds
+/// for writing too.
+fn keep_out_of(folder: &Path) -> String {
+    let mut path = folder.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        // As Claude Code writes it: `C:\Users` is `/c/Users`.
+        path = path.replace('\\', "/");
+        if let Some((drive, rest)) = path.split_once(':') {
+            path = format!("/{}{rest}", drive.to_lowercase());
+        }
+    }
+    // What means something in a rule or ends one (`(`, `*`, `,`) is any one
+    // character. A leading `//` is the root of the disk.
+    let plain = |c: char| c.is_alphanumeric() || "/ ._-".contains(c);
+    let path: String = path
+        .chars()
+        .map(|c| if plain(c) { c } else { '?' })
+        .collect();
+    format!("Read(/{path})")
 }
 
 fn resolve_binary(cfg: &SessionConfig) -> Result<PathBuf> {
@@ -605,6 +630,7 @@ mod tests {
             extra_args: vec![],
             mcp_servers: vec![],
             allowed_tools: vec![],
+            private_dir: None,
         }
     }
 
@@ -626,6 +652,30 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--allowedTools", "mcp__agentloft"])
         );
+    }
+
+    #[test]
+    fn it_is_kept_out_of_the_private_folder() {
+        let mut c = cfg();
+        assert!(!build_args(&c).contains(&"--disallowedTools".to_owned()));
+        let (folder, rule) = if cfg!(windows) {
+            (
+                r"C:\Users\Zoë (home), 1\.aere\private",
+                "Read(//c/Users/Zoë ?home?? 1/.aere/private)",
+            )
+        } else {
+            (
+                "/Users/Zoë (home), 1/.aere/private",
+                "Read(//Users/Zoë ?home?? 1/.aere/private)",
+            )
+        };
+        c.private_dir = Some(folder.into());
+        c.extra_args = vec!["--verbose".into()];
+        let args = build_args(&c);
+        let rules = ["--disallowedTools".to_owned(), rule.to_owned()];
+        assert!(args.windows(2).any(|w| w == rules), "{args:?}");
+        // The person's own come after it.
+        assert_eq!(args.last().unwrap(), "--verbose");
     }
 
     #[test]

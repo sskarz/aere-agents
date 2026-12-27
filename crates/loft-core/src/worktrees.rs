@@ -601,6 +601,7 @@ impl Core {
         self.commit(vec![Event::ThreadDeleted {
             thread_id: id.clone(),
         }])?;
+        self.sites_thread_deleted(id);
         Ok(Response::Ok)
     }
 

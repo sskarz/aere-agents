@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Keys for the DevTools protocol: the Windows virtual-key code Chrome wants
 //! with every key event, and, on a Mac, the editing commands that the
 //! system's key bindings would have produced (a headless page gets none of
@@ -122,6 +123,19 @@ pub fn clipboard_command(key: &str, modifiers: u8) -> Option<&'static str> {
     )
 }
 
+/// The clipboard command a page's text field itself takes from other keys
+/// than [`clipboard_command`]'s, wherever some browser does that.
+pub fn field_command(key: &str, modifiers: u8) -> Option<&'static str> {
+    match (key, modifiers) {
+        ("Insert", SHIFT) => Some("paste"),
+        ("Insert", CONTROL) => Some("copy"),
+        ("Delete", SHIFT) => Some("cut"),
+        // Without the formatting.
+        ("v" | "V", m) if m & SHIFT != 0 && m & (CONTROL | META) != 0 => Some("paste"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +166,18 @@ mod tests {
         assert_eq!(mac_command("a", 0), None);
         assert_eq!(mac_command("c", META), None);
         assert_eq!(mac_command("v", META), None);
+    }
+
+    #[test]
+    fn the_clipboard_keys_of_text_fields() {
+        assert_eq!(field_command("Insert", SHIFT), Some("paste"));
+        assert_eq!(field_command("Insert", CONTROL), Some("copy"));
+        assert_eq!(field_command("Delete", SHIFT), Some("cut"));
+        assert_eq!(field_command("Insert", 0), None);
+        assert_eq!(field_command("Delete", CONTROL), None);
+        assert_eq!(field_command("V", CONTROL | SHIFT), Some("paste"));
+        assert_eq!(field_command("v", META | SHIFT), Some("paste"));
+        assert_eq!(field_command("V", SHIFT), None);
     }
 
     #[test]

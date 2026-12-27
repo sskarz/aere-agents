@@ -1,0 +1,70 @@
+# Added for Aere Agents.
+# Do the real Codex, Claude Code and OpenCode do what Aere tells them? With a stand-in for the model: no account.
+# The versions are in tools/real-agents: `npm install --prefix tools/real-agents <agent>@<version>` changes one.
+name: Agents
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &agents
+      - .github/workflows/agents.yml
+      - .github/actions/rust-toolchain/**
+      - Cargo.lock
+      - rust-toolchain.toml
+      - tools/real-agents/**
+      - crates/loft-harness*/**
+      - crates/loft-client/**
+      - crates/loft-config/**
+      - crates/loft-core/**
+      - crates/loft-protocol/**
+      - crates/loftd/**
+  pull_request:
+    paths: *agents
+
+concurrency:
+  group: agents-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  real:
+    name: The real agents on ${{ matrix.system }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Linux, machine: ubuntu-24.04 }
+          - { system: Mac, machine: macos-15 }
+          - { system: Windows, machine: windows-2022 }
+    runs-on: ${{ matrix.machine }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Get the agents
+        run: npm ci --prefix tools/real-agents --no-audit --no-fund
+      # Ubuntu keeps programs from making the namespaces Codex's sandbox is made of.
+      - name: Let Codex's sandbox work
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build
+        run: cargo test --locked -p loftd --test real_agents --no-run
+      - name: Try them
+        env:
+          AERE_REAL_AGENTS: ${{ github.workspace }}/tools/real-agents
+        run: cargo test --locked -p loftd --test real_agents -- --ignored --nocapture
