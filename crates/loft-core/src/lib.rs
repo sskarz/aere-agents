@@ -307,7 +307,7 @@ pub struct Core {
     store: Mutex<Store>,
     projects: projects::Projects,
     /// Held while a coordinator's thread is counted and made.
-    starting_threads: Mutex<()>,
+    starting_threads: Mutex<project_tools::Opening>,
     bus: broadcast::Sender<BusMsg>,
     harnesses: HashMap<String, Arc<dyn Harness>>,
     threads: Mutex<HashMap<ThreadId, ThreadHandle>>,

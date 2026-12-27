@@ -22,11 +22,12 @@ use aere_tools::{
 use loft_protocol::{
     ErrorBody, ErrorCode, Event, HarnessId, ItemBody, MessageFrom, Project, ProjectId, Question,
     QuestionOption, QueuedMessage, RequestStatus, Response, StartedBy, Thread, ThreadId,
-    ThreadRole, ThreadStatus, ThreadWorkspace, TurnStatus, thread_ref,
+    ThreadRole, ThreadStatus, ThreadWorkspace, Turn, TurnStatus, thread_ref,
 };
 use loft_store::now_ms;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, MutexGuard};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Those that are done here. The others come with the artifacts and the
@@ -51,6 +52,21 @@ const LISTED: usize = 40;
 
 /// How [`Core::room_for`] refuses.
 const FULL: ErrorCode = ErrorCode::Unsupported;
+
+/// Resolved threads that are being opened again.
+pub(crate) type Opening = HashSet<ThreadId>;
+
+/// The place of one of them, until it is open or stays as it was.
+pub(crate) struct Reserved {
+    core: Arc<Core>,
+    thread: ThreadId,
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        lock(&self.core.starting_threads).remove(&self.thread);
+    }
+}
 
 /// Done, or why not: both are answers for the agent.
 pub(crate) type Done = Result<Answer, Refusal>;
@@ -165,8 +181,8 @@ impl Core {
     fn caller(&self, me: &ThreadId) -> CoreResult<Caller> {
         let me = self.load_thread(me)?;
         let project = self.project(&me.project_id)?;
-        let mut threads = self.with_store(|s| s.threads())?;
-        threads.retain(|t| t.project_id == project.id && t.number().is_some());
+        let mut threads = self.with_store(|s| s.threads_of(&project.id))?;
+        threads.retain(|t| t.number().is_some());
         Ok(Caller {
             me,
             project,
@@ -265,38 +281,37 @@ impl Core {
 
     // MARK: Looking
 
-    /// "Working", "Needs you · Run npm test?"
-    fn state_of(&self, thread: &Thread) -> CoreResult<(String, bool)> {
+    /// "Working", "Needs you · Run npm test?", whether it asks the person,
+    /// and the turns that says it from.
+    fn state_of(&self, thread: &Thread) -> CoreResult<(String, bool, Vec<Turn>)> {
         let (requests, turns) =
             self.with_store(|s| Ok((s.requests(&thread.id)?, s.turns(&thread.id)?)))?;
         let open = requests.iter().find(|r| r.status == RequestStatus::Open);
         if let Some(open) = open {
-            return Ok((format!("Needs you · {}", open.title), true));
+            return Ok((format!("Needs you · {}", open.title), true, turns));
         }
         let last = turns.last();
-        Ok((
-            match thread.status {
-                ThreadStatus::Running | ThreadStatus::WaitingApproval => "Working".to_owned(),
-                _ if !thread.waiting_on.is_empty() => {
-                    "Waiting for what it left running in the background".to_owned()
+        let state = match thread.status {
+            ThreadStatus::Running | ThreadStatus::WaitingApproval => "Working".to_owned(),
+            _ if !thread.waiting_on.is_empty() => {
+                "Waiting for what it left running in the background".to_owned()
+            }
+            _ => match last.map(|turn| (turn.status, turn.error.as_deref())) {
+                None => "Not started".to_owned(),
+                Some((TurnStatus::Failed, why)) => {
+                    format!("Failed · {}", why.unwrap_or("it didn't say why"))
                 }
-                _ => match last.map(|turn| (turn.status, turn.error.as_deref())) {
-                    None => "Not started".to_owned(),
-                    Some((TurnStatus::Failed, why)) => {
-                        format!("Failed · {}", why.unwrap_or("it didn't say why"))
-                    }
-                    Some((TurnStatus::Interrupted, Some(crate::projects::RESTARTED))) => {
-                        "Cut off · Aere restarted while it worked".to_owned()
-                    }
-                    Some((TurnStatus::Interrupted, Some(crate::projects::HELD))) => {
-                        "Not begun · the message waits for the person".to_owned()
-                    }
-                    Some((TurnStatus::Interrupted, _)) => "Stopped".to_owned(),
-                    Some(_) => "Resting".to_owned(),
-                },
+                Some((TurnStatus::Interrupted, Some(crate::projects::RESTARTED))) => {
+                    "Cut off · Aere restarted while it worked".to_owned()
+                }
+                Some((TurnStatus::Interrupted, Some(crate::projects::HELD))) => {
+                    "Not begun · the message waits for the person".to_owned()
+                }
+                Some((TurnStatus::Interrupted, _)) => "Stopped".to_owned(),
+                Some(_) => "Resting".to_owned(),
             },
-            false,
-        ))
+        };
+        Ok((state, false, turns))
     }
 
     async fn list_for_agent(&self, caller: &Caller) -> Done {
@@ -305,7 +320,7 @@ impl Core {
         let mut open: Vec<&Thread> = caller.threads.iter().filter(|t| is_open(t)).collect();
         open.sort_by_key(|t| t.number());
         for thread in open.iter().skip(open.len().saturating_sub(LISTED)) {
-            let turns = self.with_store(|s| s.turns(&thread.id)).map_err(trouble)?;
+            let (state, _, turns) = self.state_of(thread).map_err(trouble)?;
             let changes = turns.iter().rev().flat_map(|t| t.changes.iter().flatten());
             let mut changed: Vec<String> = Vec::new();
             for file in changes {
@@ -323,7 +338,7 @@ impl Core {
                 thread: number(thread),
                 agent: agent(&thread.harness),
                 title: thread.title.clone(),
-                state: self.state_of(thread).map_err(trouble)?.0,
+                state,
                 place: Some(caller.place(thread)),
                 uncommitted,
                 changed,
@@ -356,7 +371,7 @@ impl Core {
 
     fn read_for_agent(&self, caller: &Caller, id: aere_tools::ThreadId, last: usize) -> Done {
         let thread = caller.thread(id)?;
-        let (state, asks_person) = self.state_of(thread).map_err(trouble)?;
+        let (state, asks_person, _) = self.state_of(thread).map_err(trouble)?;
         let (mut items, queue) = self
             .with_store(|s| Ok((s.items(&thread.id)?, s.queue(&thread.id)?)))
             .map_err(trouble)?;
@@ -536,13 +551,13 @@ impl Core {
         }
     }
 
-    /// Whether a project's coordinator has as many threads open as it may.
-    /// Those of the person and of automations are theirs.
-    fn is_full(&self, project: &ProjectId) -> CoreResult<bool> {
-        let threads = self.with_store(|s| s.threads())?;
+    /// Whether a project's coordinator has as many threads open as it may,
+    /// with those that are being opened. Those of the person and of
+    /// automations are theirs.
+    fn is_full(&self, project: &ProjectId, opening: &Opening) -> CoreResult<bool> {
+        let threads = self.with_store(|s| s.threads_of(project))?;
         let of_coordinator = threads.iter().filter(|t| {
-            t.project_id == *project
-                && is_open(t)
+            (is_open(t) || opening.contains(&t.id))
                 && matches!(
                     t.role,
                     Some(ThreadRole::Thread {
@@ -554,10 +569,10 @@ impl Core {
         Ok(of_coordinator.count() >= limits::THREADS)
     }
 
-    /// Before an agent opens `thread` again. No other one opens or starts
-    /// while this is held.
-    pub(crate) fn room_for(&self, thread: &Thread) -> CoreResult<MutexGuard<'_, ()>> {
-        let starting = lock(&self.starting_threads);
+    /// Before an agent opens `thread` again: its place is kept until that is
+    /// done, or didn't work.
+    pub(crate) fn room_for(self: &Arc<Self>, thread: &Thread) -> CoreResult<Reserved> {
+        let mut opening = lock(&self.starting_threads);
         let is_counted = matches!(
             thread.role,
             Some(ThreadRole::Thread {
@@ -566,19 +581,23 @@ impl Core {
                 ..
             })
         );
-        if is_counted && self.is_full(&thread.project_id)? {
+        if is_counted && self.is_full(&thread.project_id, &opening)? {
             return Err(ErrorBody::new(FULL, "enough threads are open"));
         }
-        Ok(starting)
+        opening.insert(thread.id.clone());
+        Ok(Reserved {
+            core: self.clone(),
+            thread: thread.id.clone(),
+        })
     }
 
     /// The thread and its first message are written down in one stroke.
     fn create_with_message(&self, thread: &mut Thread, message: Outgoing) -> Result<(), Refusal> {
         // How many there are is counted before the next one comes.
-        let _starting = lock(&self.starting_threads);
+        let starting = lock(&self.starting_threads);
         let project = self.project(&thread.project_id);
         let project = project.map_err(|_| Problem::ProjectGone)?;
-        if self.is_full(&project.id).map_err(trouble)? {
+        if self.is_full(&project.id, &starting).map_err(trouble)? {
             return Err(Problem::ThreadsFull.into());
         }
         if !self.may_start(&project.id) {
@@ -852,7 +871,7 @@ impl Core {
             Ok(_) => Ok(words::resolved(id, ran)),
             Err(err) if err.code == ErrorCode::Conflict => Err(Problem::AtWork {
                 thread: id,
-                waits_for_person: self.state_of(thread).is_ok_and(|(_, asks)| asks),
+                waits_for_person: self.state_of(thread).is_ok_and(|(_, asks, _)| asks),
             }
             .into()),
             Err(_) => Err(Problem::CantResolve(id).into()),

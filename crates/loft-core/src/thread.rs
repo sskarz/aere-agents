@@ -9,7 +9,8 @@ pub(crate) use low_usage::{starts, took_over};
 #[cfg(test)]
 mod low_usage_tests;
 
-use crate::agent_limits::has_more;
+use crate::agent_limits::{has_more, writer};
+use crate::forks::harness_display;
 use crate::projects::{self, StepDone};
 use crate::{Core, CoreResult, internal};
 use loft_harness::modes::Picked;
@@ -2007,9 +2008,48 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, limit);
         }
         self.holds_others();
+        self.tell_out_of_reach(&before);
         Ok(Response::Thread {
             thread: self.thread.clone(),
         })
+    }
+
+    /// A project's new coordinator may be allowed less than the one `before`,
+    /// and can't write to threads that may do more than it. The project would
+    /// stand still, and only the person can change that.
+    fn tell_out_of_reach(&mut self, before: &Thread) {
+        if !self.thread.is_coordinator() {
+            return;
+        }
+        let threads = self.core.with_store(|s| s.threads_of(&before.project_id));
+        let mut lost: Vec<_> = threads
+            .unwrap_or_default()
+            .iter()
+            .filter(|t| !t.is_resolved() && t.status != ThreadStatus::Archived)
+            .filter(|t| has_more(t, &writer(&self.thread)) && !has_more(t, &writer(before)))
+            .filter_map(Thread::number)
+            .collect();
+        if lost.is_empty() {
+            return;
+        }
+        lost.sort_unstable();
+        let lost: Vec<_> = lost.iter().map(|number| format!("t{number}")).collect();
+        let text = format!(
+            "{} can't write to {}: more is allowed there than here. Allow as much here, or write there yourself.",
+            harness_display(&self.thread.harness),
+            lost.join(", ")
+        );
+        let level = loft_protocol::NoticeLevel::Warning;
+        let told = self
+            .new_item(
+                None,
+                ItemBody::Notice { level, text },
+                ItemStatus::Completed,
+            )
+            .and_then(|item| self.core.commit(vec![Event::ItemUpserted { item }]));
+        if let Err(err) = told {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "say which threads are out of reach");
+        }
     }
 
     /// Decide whether sending `text` on the thread's current harness needs a

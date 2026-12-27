@@ -676,6 +676,14 @@ impl Store {
         self.query_data("SELECT data FROM threads ORDER BY updated_at_ms DESC", [])
     }
 
+    /// The threads of one project, as [`Store::threads`] orders them.
+    pub fn threads_of(&self, project: &ProjectId) -> Result<Vec<Thread>> {
+        self.query_data(
+            "SELECT data FROM threads WHERE project_id = ?1 ORDER BY updated_at_ms DESC",
+            [project.as_str()],
+        )
+    }
+
     pub fn thread(&self, id: &ThreadId) -> Result<Option<Thread>> {
         self.query_one("SELECT data FROM threads WHERE id = ?1", [id.as_str()])
     }

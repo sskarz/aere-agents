@@ -1052,7 +1052,7 @@ async fn a_project_has_one_coordinator() {
     assert!(opened.iter().all(|id| *id == opened[0]), "{opened:?}");
 }
 
-async fn until(what: &str, is: impl Fn() -> bool) {
+pub(crate) async fn until(what: &str, is: impl Fn() -> bool) {
     let wait = async {
         while !is() {
             tokio::time::sleep(Duration::from_millis(5)).await;
