@@ -230,6 +230,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         handovers: 0,
         dirty: HashSet::new(),
         given_title: None,
+        named: false,
         unprompted: false,
         holds: false,
         cannot_resume: false,
@@ -320,6 +321,8 @@ struct ThreadActor {
     /// agent's own name for it). The agent may change it as long as the
     /// thread still has it; a name from the person stays.
     given_title: Option<String>,
+    /// The person gave the thread its name.
+    named: bool,
     /// The session began a conversation and was never sent a message: the
     /// agent has nothing saved to resume it from.
     unprompted: bool,
@@ -565,6 +568,7 @@ impl ThreadActor {
             ThreadCmd::Rename { title, reply } => {
                 self.thread.title = title;
                 self.given_title = None;
+                self.named = true;
                 self.thread.updated_at_ms = now_ms();
                 let res = self.save_thread().map(|_| Response::Thread {
                     thread: self.thread.clone(),
@@ -690,6 +694,13 @@ impl ThreadActor {
                 }
                 let previous = self.thread.permission_mode;
                 self.thread.permission_mode = mode;
+                if previous.is_some() && mode.is_none() {
+                    self.thread
+                        .harness_sessions
+                        .entry(self.thread.harness.as_str().to_owned())
+                        .or_default()
+                        .left_mode = true;
+                }
                 let res = self.save_thread().map(|_| Response::Ok);
                 if res.is_err() {
                     self.thread.permission_mode = previous;
@@ -1009,6 +1020,9 @@ impl ThreadActor {
         }
         self.thread.slash_commands.clear();
         self.thread.command_info.clear();
+        // The one the thread leaves is done here: nothing it still does or
+        // says may count as the new one's.
+        self.restart_session |= self.session.is_some() && !self.session_matches_harness();
         if self.session_harness.as_ref() != Some(&self.thread.harness) {
             self.session_model = None;
         }
@@ -1349,7 +1363,7 @@ impl ThreadActor {
             self.thread.title = title_from(&text);
             self.given_title = Some(self.thread.title.clone());
             self.generate_title(&text, &attachments);
-        } else if ordinal == 1 && self.thread.title == title_from(&text) {
+        } else if ordinal == 1 && !self.named && self.thread.title == title_from(&text) {
             // An agent started this thread and gave it no title.
             self.given_title = Some(self.thread.title.clone());
         }
@@ -2088,31 +2102,40 @@ impl ThreadActor {
         Ok(Response::Ok)
     }
 
-    /// For a native fork's first session: the parent's provider session.
-    /// For a native fork's first session: the parent's session and the
-    /// turn marker to fork through (`None` = all of it).
-    fn native_fork_source(&self) -> (Option<String>, Option<String>) {
+    /// Whether `thread`'s agent ran in a mode that is no longer picked.
+    fn left_mode(&self, thread: &Thread) -> bool {
+        let session = thread.harness_sessions.get(self.thread.harness.as_str());
+        session.is_some_and(|s| s.left_mode)
+    }
+
+    /// For a native fork's first session: the parent's session, the turn
+    /// marker to fork through (`None` = all of it), and whether that session
+    /// has, or had, a mode picked for it.
+    fn native_fork_source(&self) -> (Option<String>, Option<String>, bool) {
         let Some(parent) = self.thread.parent.as_ref() else {
-            return (None, None);
+            return (None, None, false);
         };
         if self.thread.native_session_id.is_some() || parent.kind != ForkKind::Native {
-            return (None, None);
+            return (None, None, false);
         }
-        let session = self
+        let from = self
             .core
             .with_store(|s| s.thread(&parent.thread_id))
             .ok()
-            .flatten()
-            .and_then(|p| {
-                p.harness_sessions
-                    .get(self.thread.harness.as_str())
-                    .and_then(|s| s.native_session_id.clone())
-                    .or_else(|| {
-                        (p.harness == self.thread.harness)
-                            .then_some(p.native_session_id)
-                            .flatten()
-                    })
-            });
+            .flatten();
+        let has_mode = from
+            .as_ref()
+            .is_some_and(|p| p.permission_mode.is_some() || self.left_mode(p));
+        let session = from.and_then(|p| {
+            p.harness_sessions
+                .get(self.thread.harness.as_str())
+                .and_then(|s| s.native_session_id.clone())
+                .or_else(|| {
+                    (p.harness == self.thread.harness)
+                        .then_some(p.native_session_id)
+                        .flatten()
+                })
+        });
         let at = parent.turn_id.as_ref().and_then(|turn_id| {
             self.core
                 .with_store(|s| s.turns(&parent.thread_id))
@@ -2121,7 +2144,7 @@ impl ThreadActor {
                 .find(|t| &t.id == turn_id)?
                 .native_turn
         });
-        (session, at)
+        (session, at, has_mode)
     }
 
     fn ensure_session(&mut self) -> CoreResult<()> {
@@ -2140,7 +2163,9 @@ impl ThreadActor {
         let new_session_id = (self.thread.native_session_id.is_none()
             && harness.capabilities().client_session_id)
             .then(|| uuid::Uuid::new_v4().to_string());
-        let (fork_from, fork_at) = self.native_fork_source();
+        let (fork_from, fork_at, forks_mode) = self.native_fork_source();
+        let left_mode =
+            self.thread.permission_mode.is_none() && (forks_mode || self.left_mode(&self.thread));
         let begins = self.thread.native_session_id.is_none();
         // Codex keeps the notes our tools come with from its model; the
         // user can have them said to it here. Every other agent reads them.
@@ -2154,6 +2179,7 @@ impl ThreadActor {
             model: self.thread.model.clone(),
             effort: self.thread.effort.clone(),
             permission_mode: self.thread.permission_mode,
+            left_mode,
             resume: self.thread.native_session_id.clone(),
             new_session_id: new_session_id.clone(),
             fork_from,

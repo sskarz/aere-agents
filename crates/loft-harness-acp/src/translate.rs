@@ -742,15 +742,23 @@ impl Translator {
                 out.extend(self.end_turn(TurnStatus::Interrupted, None));
                 return out;
             }
-            // Not sent yet (session still opening): drop it.
-            if self.queued.pop_front().is_some() {
-                return vec![Out::Event(HarnessEvent::TurnCompleted {
-                    status: TurnStatus::Interrupted,
-                    usage: None,
-                    error: None,
-                })];
+            // Not sent yet (session still opening): drop it, and what waits
+            // behind it.
+            let mut dropped = std::mem::take(&mut self.queued).into_iter();
+            if dropped.next().is_none() {
+                return vec![];
             }
-            return vec![];
+            let mut out = vec![Out::Event(HarnessEvent::TurnCompleted {
+                status: TurnStatus::Interrupted,
+                usage: None,
+                error: None,
+            })];
+            out.extend(
+                dropped.map(|(text, _)| {
+                    Self::notice(NoticeLevel::Warning, format!("Not sent: {text}"))
+                }),
+            );
+            return out;
         }
         let Some(session) = self.session_id.clone() else {
             return vec![];
@@ -1472,7 +1480,9 @@ impl Translator {
             usage,
             error,
         }));
+        let mut begun = false;
         if status == TurnStatus::Completed && !stopped {
+            begun = !self.unsteered.is_empty();
             out.extend(self.send_unsteered());
         } else {
             // The person stopped it, or it failed: they decide what is next,
@@ -1507,12 +1517,12 @@ impl Translator {
                 ));
             }
         }
-        let next = self.flush_queue();
-        if !next.is_empty() {
-            // The turn it was sent for ended with this one.
+        if !self.queued.is_empty() && !begun {
+            // The turn it was sent for ended with this one. It may still
+            // wait for a setting.
             out.push(Out::Event(HarnessEvent::TurnStarted));
-            out.extend(next);
         }
+        out.extend(self.flush_queue());
         out
     }
 
@@ -4411,6 +4421,34 @@ mod tests {
         let out = t.on_line(&answer(5, json!({"stopReason": "cancelled"})));
         assert!(sends(&out).is_empty());
         assert_eq!(notices(&out), ["Not sent: waiting"]);
+
+        // While the agent still takes a setting: a turn has begun all the
+        // same, and stopping it drops what waits.
+        for stop in [false, true] {
+            let mut t = untaken();
+            t.settings_in_flight = 1;
+            t.pending.insert(99, Pending::Setting);
+            let out = t.on_line(&answer(5, json!({"stopReason": "end_turn"})));
+            assert!(sends(&out).is_empty());
+            assert!(matches!(
+                events(&out).last(),
+                Some(HarnessEvent::TurnStarted)
+            ));
+            if stop {
+                t.queued.push_back(("another".into(), vec![]));
+                let out = t.interrupt();
+                assert!(matches!(
+                    events(&out)[0],
+                    HarnessEvent::TurnCompleted {
+                        status: TurnStatus::Interrupted,
+                        ..
+                    }
+                ));
+                assert_eq!(notices(&out), ["Not sent: another"]);
+            }
+            let out = t.on_line(&answer(99, json!({})));
+            assert_eq!(sends(&out).len(), usize::from(!stop));
+        }
     }
 
     #[test]

@@ -28,6 +28,9 @@ pub struct SessionConfig {
     pub effort: Option<String>,
     /// `None` = don't pass any mode; the harness's own default applies.
     pub permission_mode: Option<PermissionMode>,
+    /// No mode is picked, but the conversation to resume or fork ran in one:
+    /// an agent that keeps the last mode is to go back to its own.
+    pub left_mode: bool,
     /// Resume this native session.
     pub resume: Option<String>,
     /// Pre-assigned native session id for a brand-new session (Claude).

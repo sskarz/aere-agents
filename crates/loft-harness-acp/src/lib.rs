@@ -1065,6 +1065,7 @@ mod tests {
             mcp_servers: vec![],
             allowed_tools: vec![],
             standing_note: None,
+            left_mode: false,
         }
     }
 

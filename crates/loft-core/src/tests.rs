@@ -6164,6 +6164,7 @@ async fn a_conversation_only_asked_about_is_still_resumed() {
     for effort in ["high", "low"] {
         p.set_effort(effort).await;
         s.is_ended().await;
+        drop(s);
         s = p.asked_status().await;
         assert_eq!(s.cfg.resume.as_deref(), Some("S"));
     }
@@ -6179,17 +6180,68 @@ async fn another_agents_empty_conversation_leaves_the_first_ones() {
     s.ready("S");
     s.turn(vec![]).await;
     p.until(turn_done).await;
+    // The one left is ended at once, and what it still says is lost.
     p.run_with(HarnessId::CLAUDE).await;
-    let mut other = p.asked_status().await;
     s.is_ended().await;
-    other.ready("C");
-    p.until(|t, _| t.native_session_id.as_deref() == Some("C"))
-        .await;
-    p.run_with(HarnessId::CODEX).await;
-    p.send("more").await;
-    other.is_ended().await;
-    drop(other);
-    assert_eq!(p.session().await.cfg.resume.as_deref(), Some("S"));
+    s.ends.emit(loft_harness::HarnessEvent::TurnStarted);
+    drop(s);
+    for ready in [true, false] {
+        let mut other = p.asked_status().await;
+        if ready {
+            other.ready("C");
+            p.until(|t, _| t.native_session_id.as_deref() == Some("C"))
+                .await;
+        }
+        p.run_with(HarnessId::CODEX).await;
+        other.is_ended().await;
+        other.ready("late");
+        drop(other);
+        p.send("more").await;
+        let mut s = p.session().await;
+        assert_eq!(s.cfg.resume.as_deref(), Some("S"));
+        s.turn(vec![]).await;
+        p.until(turn_done).await;
+        p.run_with(HarnessId::CLAUDE).await;
+        s.is_ended().await;
+    }
+    let (_, turns, ..) = thread_snapshot(&p.core, &p.thread.id);
+    assert_eq!(turns.len(), 3);
+}
+
+/// An agent that keeps the last mode it was given is told when the picked
+/// one was taken back, also one that starts later or in a fork.
+#[tokio::test]
+async fn an_agent_hears_that_its_mode_was_taken_back() {
+    let mut p = Played::new(SOON, |_| {}).await;
+    let mut mode = Some(PermissionMode::FullAccess);
+    for (left, next) in [(false, None), (true, None), (true, mode), (false, None)] {
+        let set = Request::SetPermissionMode {
+            thread_id: p.thread.id.clone(),
+            mode,
+        };
+        p.core.handle(set).await.unwrap();
+        p.send("go").await;
+        let mut s = p.session().await;
+        assert_eq!((s.cfg.permission_mode, s.cfg.left_mode), (mode, left));
+        s.ready("S");
+        s.turn(vec![]).await;
+        s.is_ended().await;
+        mode = next;
+    }
+}
+
+/// The person's own name for a thread stays, though it is what they write
+/// first.
+#[tokio::test]
+async fn a_name_that_is_also_the_first_message_stays() {
+    let mut p = Played::new(NEVER, |_| {}).await;
+    rename(&p, "fix the login").await;
+    p.send("fix the login").await;
+    let mut s = p.session().await;
+    let title = loft_harness::HarnessEvent::Title("Theirs".into());
+    assert_eq!(s.turn(vec![title]).await.name_for, None);
+    p.until(turn_done).await;
+    assert_eq!(p.now().title, "fix the login");
 }
 
 /// The same for one whose process ended by itself before the first message.

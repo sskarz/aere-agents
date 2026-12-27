@@ -234,6 +234,10 @@ pub struct HarnessSessionState {
     /// Effort last used by this harness on this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// A mode was picked for it and then taken back: the harness may still
+    /// have it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_mode: bool,
 }
 
 impl Thread {

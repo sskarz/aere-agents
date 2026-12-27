@@ -144,6 +144,7 @@ fn translator_for(cfg: &SessionConfig) -> Translator {
         cfg.resume.clone(),
     );
     translator.effort = cfg.effort.clone();
+    translator.left_mode = cfg.left_mode;
     // `mcp__agentloft` in allowed_tools → auto-approve that server's tools.
     translator.fork_from = cfg.fork_from.clone();
     translator.fork_at = cfg.fork_at.clone();
@@ -216,10 +217,7 @@ async fn run(
                         t.respond(&native_request_id, decision, reply)
                     }
                     Some(SessionCommand::SetModel(model)) => t.set_model(model),
-                    Some(SessionCommand::SetEffort(effort)) => {
-                        t.effort = effort; // applied on the next turn/start
-                        vec![]
-                    }
+                    Some(SessionCommand::SetEffort(effort)) => t.set_effort(effort),
                     Some(SessionCommand::SetPermissionMode(mode)) => t.set_permission_mode(mode),
                     Some(SessionCommand::Shutdown) | None => return RunEnd::Shutdown(stdin),
                 };
@@ -556,6 +554,7 @@ mod tests {
             }],
             allowed_tools: vec![],
             standing_note: None,
+            left_mode: false,
         };
         let args = build_args(&cfg);
         assert_eq!(args[0], "app-server");
@@ -565,6 +564,9 @@ mod tests {
         assert!(args.contains(&r#"mcp_servers.agentloft.args=["mcp","--thread","T"]"#.to_owned()));
         assert!(args.contains(&"mcp_servers.agentloft.tool_timeout_sec=3600".to_owned()));
         assert_eq!(translator_for(&cfg).standing_note, None);
+        assert!(!translator_for(&cfg).left_mode);
+        cfg.left_mode = true;
+        assert!(translator_for(&cfg).left_mode);
         cfg.standing_note = Some("Be brief.".into());
         let note = translator_for(&cfg).standing_note;
         assert_eq!(note.as_deref(), Some("Be brief."));

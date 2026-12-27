@@ -91,9 +91,9 @@ pub(crate) fn clean(reply: &str) -> Option<String> {
         .trim_start_matches(['"', '\'', '`', '*', '“', '‘', ' '])
         .trim_end_matches(['"', '\'', '`', '*', '”', '’', '.', '!', ':', ';', ',', ' ']);
     // Nothing that can hide or turn around what stands beside it.
-    let seen: String = line.chars().filter(|c| !steers_text(*c)).collect();
+    let seen: String = line.chars().filter(|c| !hidden(*c)).collect();
     let title = seen.split_whitespace().collect::<Vec<_>>().join(" ");
-    if title.is_empty() {
+    if title.chars().all(|c| joins(c) || c.is_whitespace()) {
         return None;
     }
     if title.chars().count() <= MAX_CHARS {
@@ -105,11 +105,21 @@ pub(crate) fn clean(reply: &str) -> Option<String> {
     Some(cut)
 }
 
-/// Control characters (not white space) and those that set the direction of
-/// the text around them.
-fn steers_text(c: char) -> bool {
+/// Control characters (not white space), those that set the direction of the
+/// text around them, and those nobody sees.
+fn hidden(c: char) -> bool {
     (c.is_control() && !c.is_whitespace())
-        || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}'
+            | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E007F}')
+}
+
+/// What joins the characters beside it or picks their look, and is nothing
+/// on its own.
+fn joins(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}' | '\u{FE00}'..='\u{FE0F}')
 }
 
 #[cfg(test)]
@@ -139,7 +149,18 @@ mod tests {
             clean("\u{1b}[31mFix\tthe \u{202e}login\u{2069}").as_deref(),
             Some("[31mFix the login")
         );
-        assert_eq!(clean("\u{202e}\u{7}"), None);
+        for nothing in [
+            "\u{202e}\u{7}",
+            "\u{200b}",
+            "\u{200d} \u{fe0f}",
+            "\u{e0041}",
+        ] {
+            assert_eq!(clean(nothing), None);
+        }
+        assert_eq!(
+            clean("Fix 👩\u{200d}💻").as_deref(),
+            Some("Fix 👩\u{200d}💻")
+        );
         let long = clean(&"word ".repeat(30)).unwrap();
         assert!(long.ends_with('…') && long.chars().count() <= MAX_CHARS);
     }

@@ -22,7 +22,7 @@ Claude Code isn't started with `--allow-dangerously-skip-permissions`. It takes 
 
 Claude Code names a conversation only when its app asks (`generate_session_title`, what its own apps send). Aere asks once, with the first message.
 
-A model or mode picked before a Codex goal or review goes to Codex first (`thread/settings/update`): those start turns that carry neither.
+A model or mode picked before a Codex goal or review goes to Codex first (`thread/settings/update`): those start turns that carry neither. Codex keeps the last mode it was given, so when the person takes a picked one back, Aere asks Codex for its own (`thread/start` with `ephemeral`, a thread nobody uses) and gives it that.
 
 ## When an agent is ended
 
@@ -32,7 +32,7 @@ An agent with nothing to do is ended after `[harness.*] idle_timeout_minutes` (1
 - something runs in the background: commands, subagents;
 - it holds something that would end with it: a job it scheduled, a goal it works toward, a command it left running (`HarnessEvent::Holds`).
 
-Changing the agent, or a setting it takes only from its start, ends it all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again.
+Changing the agent, or a setting it takes only from its start, ends it at once all the same; the thread then says what was lost. An ended agent has forgotten what was allowed "for this session" and asks again.
 
 One that can't open a conversation again in a new process isn't ended (`HarnessEvent::CannotResume`).
 
