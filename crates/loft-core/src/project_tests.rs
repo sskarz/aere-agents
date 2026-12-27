@@ -1077,7 +1077,8 @@ pub(crate) async fn until(what: &str, is: impl Fn() -> bool) {
 
 fn is_free(core: &Core, chat: &ThreadId) -> bool {
     let turns = core.with_store(|s| s.turns(chat)).unwrap();
-    !turns.is_empty() && core.load_thread(chat).unwrap().status == ThreadStatus::Idle
+    let status = core.load_thread(chat).unwrap().status;
+    !turns.is_empty() && matches!(status, ThreadStatus::Idle | ThreadStatus::Error)
 }
 
 /// Asks the person, and reports what they said.

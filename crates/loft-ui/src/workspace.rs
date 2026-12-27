@@ -6277,7 +6277,8 @@ impl WorkspaceView {
                                         .get(&id)
                                         .and_then(|t| t.read(cx).model.as_ref())
                                         .is_some_and(|m| {
-                                            m.thread.status != loft_protocol::ThreadStatus::Idle
+                                            use loft_protocol::ThreadStatus;
+                                            !matches!(m.thread.status, ThreadStatus::Idle | ThreadStatus::Error)
                                         });
                                     let (store, id) = (store.clone(), id.clone());
                                     let popover = cx.entity().downgrade();

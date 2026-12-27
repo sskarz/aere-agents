@@ -1520,6 +1520,9 @@ impl Core {
                 thread.waiting_on.clear();
                 thread.starts_again = false;
                 thread.handover = None;
+                if thread.status != ThreadStatus::Archived {
+                    thread.status = self.status_at_rest(&thread)?;
+                }
                 events.push(Event::ThreadUpdated { thread });
             }
         }
@@ -1527,6 +1530,13 @@ impl Core {
         self.commit(events)?;
         self.number_old_threads()?;
         Ok(recovered_turns)
+    }
+
+    /// [`thread::at_rest`] for a thread that has no actor.
+    pub(crate) fn status_at_rest(&self, thread: &Thread) -> CoreResult<ThreadStatus> {
+        let last = self.with_store(|s| s.last_turn(&thread.id))?;
+        let has_failed = last.is_some_and(|turn| turn.status == TurnStatus::Failed);
+        Ok(thread::at_rest(thread, has_failed))
     }
 
     // -- queries ------------------------------------------------------------
@@ -3355,6 +3365,7 @@ impl Core {
             ran_low: false,
             left: None,
             starts_again: false,
+            waits_for_person: false,
             automation_id: None,
             pull_request: None,
             landed: false,
@@ -3411,8 +3422,14 @@ impl Core {
         handle
             .send(make(tx))
             .map_err(|_| internal("thread actor stopped"))?;
-        rx.await
-            .map_err(|_| internal("thread actor dropped request"))?
+        let mut answer = rx
+            .await
+            .map_err(|_| internal("thread actor dropped request"))??;
+        // The store says that, and has just been written.
+        if let Response::Thread { thread } = &mut answer {
+            thread.waits_for_person = self.load_thread(&thread.id)?.waits_for_person;
+        }
+        Ok(answer)
     }
 
     pub(crate) fn thread_handle(

@@ -2241,8 +2241,13 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) {
         use loft_protocol::ThreadStatus::*;
-        let finished =
-            matches!(before, Some(Running | WaitingApproval)) && matches!(after, Idle | Error);
+        // One that a limit stopped goes on by itself, or fails a little later.
+        let goes_on = after == Idle
+            && (self.workspace.threads.iter()).any(|t| &t.id == id && t.limit.is_some());
+        let finished = matches!(
+            (before, after),
+            (Some(Running | WaitingApproval), Idle | Error) | (Some(Idle), Error)
+        ) && !goes_on;
         let needs_you = after == WaitingApproval && before != Some(WaitingApproval);
         if finished && self.selected.as_ref() != Some(id) {
             self.unread.insert(id.clone());

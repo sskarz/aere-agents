@@ -1148,6 +1148,7 @@ async fn whoever_presses_stop_stops_a_switch_too() {
         d.core.plan_use.heard(&claude, &report(85.0));
         d.core.plan_use.grow_old();
         let shut = d.door.clone().acquire_owned().await.unwrap();
+        let mut events = d.core.subscribe();
         d.send(text).await;
         let asked = if text == "wait" {
             d.enqueue("next").await;
@@ -1159,12 +1160,20 @@ async fn whoever_presses_stop_stops_a_switch_too() {
         d.heard(asked).await;
         let status = || d.core.thread_outcome(&d.thread).unwrap()["status"].clone();
         assert_eq!(status(), "running");
+        // Somebody else may go on: it isn't called failed yet.
+        while let Ok(event) = events.try_recv() {
+            if let crate::BusMsg::Event(event) = event
+                && let loft_protocol::Event::ThreadUpdated { thread } = &event.event
+            {
+                assert_ne!(thread.status, ThreadStatus::Error);
+            }
+        }
         let thread_id = d.thread.clone();
         d.ask(Request::Interrupt { thread_id }).await.unwrap();
         d.until(|_, _| !d.core.is_busy()).await;
         drop(shut);
         d.looks(1).await;
-        assert_eq!(status(), "idle");
+        assert_eq!(status(), if text == "limit" { "error" } else { "idle" });
         assert_eq!(d.sent(), [format!("claude (null): {text}")]);
         assert_eq!(d.thread().harness.as_str(), CLAUDE);
     }
@@ -2301,8 +2310,11 @@ async fn an_agent_that_could_not_say_it_is_not_taken_to_have() {
                 d.stop().await;
             }
         }
-        d.until(|t, _| !t.is_waiting() && t.status == ThreadStatus::Idle)
-            .await;
+        let rests = match how {
+            "fails" => ThreadStatus::Error,
+            _ => ThreadStatus::Idle,
+        };
+        d.until(|t, _| !t.is_waiting() && t.status == rests).await;
         d.is_through().await;
         let said = d.said();
         let unsaid = "It may not have said how this ended: “a build”.";

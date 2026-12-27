@@ -403,6 +403,19 @@ impl ThreadCmd {
     }
 }
 
+/// What `thread` is while no turn runs: failed, if its latest turn did and
+/// nothing goes on without a word of the person's.
+pub(crate) fn at_rest(thread: &Thread, has_failed: bool) -> ThreadStatus {
+    let goes_on = thread.limit.is_some_and(|limit| limit.resume)
+        || thread.starts_again
+        || !thread.waiting_on.is_empty();
+    if has_failed && !goes_on && !thread.is_resolved() {
+        ThreadStatus::Error
+    } else {
+        ThreadStatus::Idle
+    }
+}
+
 pub(crate) type ThreadHandle = mpsc::UnboundedSender<ThreadCmd>;
 
 pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
@@ -412,12 +425,15 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         .parent
         .as_ref()
         .is_some_and(|p| p.kind == ForkKind::Handoff);
+    let has_failed = (core.with_store(|s| s.last_turn(&thread.id)))
+        .is_ok_and(|last| last.is_some_and(|turn| turn.status == TurnStatus::Failed));
     let actor = ThreadActor {
         queue,
         handoff_pending,
         limit_hit: None,
         resumed: false,
         look: low_usage::Look::default(),
+        has_failed,
         carries_on: false,
         needs_mode: false,
         send_next: false,
@@ -487,6 +503,8 @@ struct ThreadActor {
     resumed: bool,
     /// The look at how much of its plan the agent has used.
     look: low_usage::Look,
+    /// The latest turn failed. The thread says so while nobody goes on with it.
+    has_failed: bool,
     /// Another agent took over a turn that a limit ended (`CarryOn`).
     carries_on: bool,
     /// The running turn can't go out in the mode that was picked.
@@ -772,6 +790,7 @@ impl ThreadActor {
             }
             self.say_if_changing();
             self.say_if_starts_again();
+            self.say_if_failed();
             if !self.can_rest() {
                 self.rest_at = None;
             } else if self.rest_at.is_none() {
@@ -1537,6 +1556,34 @@ impl ThreadActor {
         }
     }
 
+    fn is_resting(&self) -> bool {
+        matches!(self.thread.status, ThreadStatus::Idle | ThreadStatus::Error)
+    }
+
+    /// What the thread is while no turn runs: failed, if its latest turn did
+    /// and neither it nor another agent goes on without a word of the person's.
+    fn at_rest(&self) -> ThreadStatus {
+        match self.is_changing() {
+            true => ThreadStatus::Idle,
+            false => at_rest(&self.thread, self.has_failed),
+        }
+    }
+
+    /// Who goes on may have changed since the turn ended.
+    fn say_if_failed(&mut self) {
+        let (is, was) = (self.at_rest(), self.thread.status);
+        if self.turn.is_some() || !self.is_resting() || is == was {
+            return;
+        }
+        self.thread.status = is;
+        if let Err(err) = self.save_quietly() {
+            // As in the store, until it can be written.
+            self.thread.status = was;
+            self.write_end_later();
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "save whether a thread failed");
+        }
+    }
+
     pub(super) fn stay_at_limit(&mut self, stays: bool) {
         if let Some(limit) = &mut self.thread.limit {
             limit.resume &= !stays;
@@ -1579,6 +1626,9 @@ impl ThreadActor {
             self.set_resolved(resolved);
             // Nor does it go on at the reset.
             self.stay_at_limit(resolved);
+            if self.is_resting() {
+                self.thread.status = self.at_rest();
+            }
             self.thread.updated_at_ms = now_ms();
             let saved = self.core.commit_step(
                 vec![Event::ThreadUpdated {
@@ -2561,6 +2611,7 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, None);
             self.limit_tries = 0;
         }
+        self.has_failed = false;
         self.reset_waits = false;
         self.carries_on = false;
         self.needs_mode = false;
@@ -4500,7 +4551,7 @@ impl ThreadActor {
                 Err(err) => tracing::error!(%err, "failed to expire what the session asked"),
             }
             if self.handovers == 0 && self.thread.status == ThreadStatus::WaitingApproval {
-                self.thread.status = ThreadStatus::Idle;
+                self.thread.status = self.at_rest();
                 self.thread.updated_at_ms = now_ms();
                 events.push(Event::ThreadUpdated {
                     thread: self.thread.clone(),
@@ -4510,6 +4561,9 @@ impl ThreadActor {
         if !self.thread.waiting_on.is_empty() || self.thread.starts_again {
             self.thread.waiting_on.clear();
             self.thread.starts_again = false;
+            if self.turn.is_none() && self.is_resting() {
+                self.thread.status = self.at_rest();
+            }
             events.push(Event::ThreadUpdated {
                 thread: self.thread.clone(),
             });
@@ -4694,7 +4748,7 @@ impl ThreadActor {
             finished = Some(turn.clone());
             events.push(Event::TurnUpdated { turn });
         }
-        self.thread.status = ThreadStatus::Idle;
+        self.has_failed = status == TurnStatus::Failed;
         self.thread.updated_at_ms = now_ms();
         // Stopped by the usage limit: say so on the thread, and carry on at
         // the reset if that is wanted (the setting, or a turn that was
@@ -4725,7 +4779,11 @@ impl ThreadActor {
             self.core.limit_changed(&self.thread.id, None);
             self.restart_session = true;
         }
-        self.may_change(status);
+        // Else it would be called failed until it is known who goes on.
+        self.thread.status = match self.may_change(status) {
+            true => ThreadStatus::Idle,
+            false => self.at_rest(),
+        };
         if std::mem::take(&mut self.goes_back) {
             events.push(self.queue_now());
         }
@@ -5061,7 +5119,7 @@ impl ThreadActor {
             self.thread.status = if self.turn.is_some() {
                 ThreadStatus::Running
             } else {
-                ThreadStatus::Idle
+                self.at_rest()
             };
             self.thread.updated_at_ms = now_ms();
             events.push(Event::ThreadUpdated {
@@ -5097,7 +5155,7 @@ impl ThreadActor {
                     self.thread.status = if self.turn.is_some() {
                         ThreadStatus::Running
                     } else {
-                        ThreadStatus::Idle
+                        self.at_rest()
                     };
                 }
             }
