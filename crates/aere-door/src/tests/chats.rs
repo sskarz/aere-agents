@@ -387,25 +387,29 @@ async fn an_agent_that_has_to_start_again_can_be_stopped() {
     assert_eq!(seen(&mut room, conn).await.state.status, "waiting");
 }
 
-/// They said it in the message box instead of on the question.
+/// They said it in the message box instead of on the question. (With one question the engine takes it for the answer.)
 #[tokio::test]
-async fn a_message_answers_the_question_that_is_open() {
+async fn a_message_answers_the_question_that_is_shown() {
     let mut room = Room::new();
+    let options = json!([{ "label": "One" }]);
     let detail = json!({ "questions": [
-        { "id": "a", "question": "Which?", "options": [{ "label": "One" }], "allow_other": true },
+        { "id": "a", "question": "Which?", "options": options, "allow_other": true },
+        { "id": "b", "question": "And?", "options": options, "allow_other": true },
     ] });
-    let asks = |id| request(id, RequestKind::Question, detail.clone());
-    let mut elsewhere = asks("other");
-    elsewhere.thread_id = ThreadId("another".into());
-    room.engine.state().requests.extend([asks("r"), elsewhere]);
+    let asks = request("r", RequestKind::Question, detail);
+    room.engine.state().requests.push(asks);
     let conn = room.phone().await;
     room.engine.told();
 
     assert_eq!(room.press(conn, &send("s1", "Neither")).await, None);
+    assert_eq!(room.engine.told(), []);
+    assert_eq!(room.press(conn, &send("s2", "/compact")).await, None);
+    let told = room.engine.told();
+    assert!(matches!(&told[..], [Request::Enqueue { .. }]), "{told:?}");
+    assert_eq!(room.press(conn, &send("s3", "Both")).await, None);
     let told = room.engine.told();
     let [
         Request::RespondRequest {
-            request_id,
             reply: Some(RequestReply { answers, .. }),
             ..
         },
@@ -413,26 +417,10 @@ async fn a_message_answers_the_question_that_is_open() {
     else {
         panic!("{told:?}");
     };
-    assert_eq!(request_id.0, "r");
-    assert_eq!(answers[0].answers, ["Neither"]);
-
-    // It was over by then: nothing they wrote is lost.
-    let over = loft_protocol::ErrorBody::new(loft_protocol::ErrorCode::Conflict, "over");
-    room.engine.state().refuses = Some(("RespondRequest", over));
-    assert_eq!(room.press(conn, &send("s2", "Late")).await, None);
-    let told = room.engine.told();
-    assert!(
-        matches!(told.last(), Some(Request::Enqueue { text, .. }) if text == "Late"),
-        "{told:?}"
-    );
-
-    // An approval is no question.
-    let approval = request("r2", RequestKind::ToolApproval, json!({ "command": "ls" }));
-    room.engine.state().requests = vec![approval];
-    assert_eq!(room.press(conn, &send("s3", "Yes")).await, None);
-    let told = room.engine.told();
-    assert!(
-        matches!(&told[..], [Request::Enqueue { text, .. }] if text == "Yes"),
-        "{told:?}"
+    let answers = answers.iter().map(|it| (&it.id[..], &it.answers[..]));
+    let words = ["Neither", "Both"].map(|words| [words.to_owned()]);
+    assert_eq!(
+        answers.collect::<Vec<_>>(),
+        [("a", &words[0][..]), ("b", &words[1][..])]
     );
 }

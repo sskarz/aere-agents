@@ -5,16 +5,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use aere_secure::Now;
 use aere_wire::{
     Card, CardKind, FilePart, FileState, Folders, Id, ONLY_ON_THE_HOST, Question, SKIP,
 };
 use loft_protocol::{
-    CardPress, DecisionKind, ErrorBody, ErrorCode, HarnessId, ItemBody, ModeInfo, ModelInfo,
-    PermissionMode, ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread,
-    ThreadId, ThreadStatus, Topic, TurnStatus,
+    CardPress, ErrorBody, ErrorCode, HarnessId, ItemBody, ModeInfo, ModelInfo, PermissionMode,
+    ProjectId, Request, RequestId, RequestStatus, Response, Snapshot, Thread, ThreadId,
+    ThreadStatus, Topic, TurnStatus,
 };
 
 use crate::agents::{self, Agent, MODE, OWN};
@@ -101,30 +101,6 @@ pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Messa
             return Some(why(&error, CANT_TAKE));
         }
     }
-    if let Some(answer) = answer(&*engine, &thread_id, &message.text).await {
-        // An answer is words. Its files go before it.
-        if !attachments.is_empty() {
-            let files = Request::Enqueue {
-                thread_id: thread_id.clone(),
-                text: "Files for my answer:".into(),
-                attachments: attachments.clone(),
-            };
-            if let Err(error) = engine.ask(files).await {
-                return Some(why(&error, CANT_TAKE));
-            }
-        }
-        match engine.ask(answer).await {
-            Ok(_) => {
-                message.received().are_done(&message.device, &message.files);
-                return None;
-            }
-            // It was answered meanwhile: then this is a message.
-            Err(error) if attachments.is_empty() => {
-                tracing::debug!(%error.message, "a question was over");
-            }
-            Err(error) => return Some(why(&error, CANT_TAKE)),
-        }
-    }
     let request = Request::Enqueue {
         thread_id: thread_id.clone(),
         text: message.text.clone(),
@@ -138,25 +114,6 @@ pub(crate) async fn send(engine: Arc<dyn Engine>, thread: Thread, message: Messa
     }
     message.received().are_done(&message.device, &message.files);
     None
-}
-
-/// What answers the question that is open in a chat with this message, as the
-/// computer's own message box does.
-async fn answer(engine: &dyn Engine, chat: &ThreadId, text: &str) -> Option<Request> {
-    let open = engine.open_requests().await.ok()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    let now = i64::try_from(now.as_millis()).ok()?;
-    open.iter()
-        .rev()
-        .filter(|request| request.thread_id == *chat)
-        .find_map(|request| {
-            Some(Request::RespondRequest {
-                thread_id: chat.clone(),
-                request_id: request.id.clone(),
-                decision: DecisionKind::AllowOnce,
-                reply: Some(request.answered_by(text, now)?),
-            })
-        })
 }
 
 /// To the project's own chat, which is made if there is none yet.

@@ -731,7 +731,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     /// A version that no longer takes our greeting would take every chat along.
     #[cfg(unix)]
     #[test]
@@ -760,6 +759,7 @@ mod tests {
         assert!(refused.contains("no such field"), "{refused}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_list_of_commands_leaves_out_what_a_project_brings() {
         use loft_harness::Harness as _;

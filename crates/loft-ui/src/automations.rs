@@ -1,4 +1,3 @@
-// Changed for Aere Agents.
 //! The Automations page (sidebar ▸ Automations): prompts the daemon runs on
 //! a schedule, each run a new thread. A list with each automation's
 //! schedule, next run, recent runs and switches, and an editor for a new
@@ -1332,7 +1331,7 @@ fn describe(s: &Schedule) -> String {
     }
 }
 
-pub(crate) fn now_ms() -> i64 {
+fn now_ms() -> i64 {
     web_time::SystemTime::now()
         .duration_since(web_time::SystemTime::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

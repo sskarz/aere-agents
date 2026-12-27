@@ -27,7 +27,9 @@ const AGAIN: Duration = Duration::from_secs(10 * 60);
 /// through all of it first.
 const FIRST_START: Duration = Duration::from_secs(120);
 /// When one that was replaced while it was tried is looked at again.
-const CHANGES: Duration = Duration::from_secs(10);
+const CHANGES: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 10_000 });
+/// How often in a row, before it gets as long as one that didn't start.
+pub(crate) const MOST_CHANGES: u8 = 3;
 /// Of what an agent says when it doesn't start.
 const LONGEST_REASON: usize = 300;
 
@@ -61,9 +63,20 @@ impl Program {
 
 /// How the last new program of an agent did.
 pub(crate) enum Tried {
-    Now,
+    /// `changed`: how often in a row it was another one after its start.
+    Now {
+        changed: u8,
+    },
     Starts,
-    Fails { at: Instant, why: String },
+    Fails {
+        at: Instant,
+        why: String,
+    },
+    /// It isn't the one that was tried any more, so often in a row.
+    Changed {
+        at: Instant,
+        times: u8,
+    },
 }
 
 pub(crate) type TriedVersions = Mutex<HashMap<HarnessId, (Program, Tried)>>;
@@ -99,14 +112,23 @@ impl Core {
             return Installed::Unsure;
         }
         let mut tried = lock(&self.tried_versions);
-        if let Some((_, how)) = tried.get(agent).filter(|(program, _)| *program == now) {
-            match how {
+        let mut changed = 0;
+        match tried.get(agent) {
+            Some((_, Tried::Changed { at, times })) => {
+                // It may change with every start: then it would be started for ever.
+                if *times >= MOST_CHANGES && at.elapsed() < AGAIN {
+                    return Installed::Unsure;
+                }
+                changed = *times;
+            }
+            Some((program, how)) if *program == now => match how {
                 Tried::Starts => return Installed::New,
                 Tried::Fails { at, .. } if at.elapsed() >= AGAIN => {}
-                Tried::Now | Tried::Fails { .. } => return Installed::Unsure,
-            }
+                _ => return Installed::Unsure,
+            },
+            _ => {}
         }
-        tried.insert(agent.clone(), (now.clone(), Tried::Now));
+        tried.insert(agent.clone(), (now.clone(), Tried::Now { changed }));
         drop(tried);
         let (core, agent) = (self.clone(), agent.clone());
         tokio::spawn(async move { core.try_version(&agent, now).await });
@@ -118,7 +140,8 @@ impl Core {
         let Some(program) = self.program_of(agent) else {
             return;
         };
-        lock(&self.tried_versions).insert(agent.clone(), (program.clone(), Tried::Now));
+        lock(&self.tried_versions)
+            .insert(agent.clone(), (program.clone(), Tried::Now { changed: 0 }));
         self.try_version(agent, program).await;
     }
 
@@ -149,9 +172,11 @@ impl Core {
         let is_that = self.program_of(agent).as_ref() == Some(&program);
         {
             let mut tried = lock(&self.tried_versions);
-            if !tried.get(agent).is_some_and(|(of, _)| *of == program) {
-                return;
-            }
+            let changed = match tried.get(agent) {
+                Some((of, Tried::Now { changed })) if *of == program => *changed,
+                Some((of, _)) if *of == program => 0,
+                _ => return,
+            };
             let how = match done {
                 Ok(()) => Tried::Starts,
                 Err(why) => {
@@ -160,10 +185,13 @@ impl Core {
                     Tried::Fails { at, why }
                 }
             };
-            match is_that {
-                true => tried.insert(agent.clone(), (program, how)),
-                false => tried.remove(agent),
+            let how = if is_that {
+                how
+            } else {
+                let (at, times) = (Instant::now(), changed.saturating_add(1));
+                Tried::Changed { at, times }
             };
+            tried.insert(agent.clone(), (program, how));
         }
         // Who looked at the agent meanwhile didn't know this yet.
         self.forget_status(agent);

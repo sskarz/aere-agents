@@ -2883,13 +2883,16 @@ impl WorkspaceView {
         self.cue.update(cx, |cue, cx| cue.sent(cx));
         let id = thread_id.clone();
         // Into the running turn is still that, with a question open too.
-        let answers = (is_typed && !steer)
-            .then(|| self.question_answered_by(thread_id, &message, cx))
-            .flatten();
-        if let Some((request, reply)) = answers {
-            self.store.update(cx, |store, cx| {
-                store.answer_in_words(&request, reply, message, cx);
-            });
+        let form = self.form_for(thread_id, &message.text, cx);
+        if let Some(form) = form.filter(|_| is_typed && !steer) {
+            // An answer is words. Its files go before it.
+            if !message.images.is_empty() {
+                let files = "This goes with my answer.".into();
+                let files = crate::store::Outgoing::new(files, message.images);
+                self.store
+                    .update(cx, |store, cx| store.steer(id, files, cx));
+            }
+            form.update(cx, |form, cx| form.say(message.text, window, cx));
         } else if self.is_running(thread_id, cx) {
             self.store.update(cx, |store, cx| {
                 if steer {
@@ -2906,21 +2909,20 @@ impl WorkspaceView {
         }
     }
 
-    /// The question that is open in the thread, when `message` is the answer
-    /// to it: the newest, as it is the one on the screen.
-    fn question_answered_by(
+    /// The form of the question that is open in the thread, when `message`
+    /// goes into it. (In a project the engine says what answers what.)
+    fn form_for(
         &self,
         thread_id: &ThreadId,
-        message: &crate::store::Outgoing,
-        cx: &gpui_kit::App,
-    ) -> Option<(loft_protocol::RuntimeRequest, loft_protocol::RequestReply)> {
+        message: &str,
+        cx: &App,
+    ) -> Option<Entity<crate::ask::AskForm>> {
         let thread = self.store.read(cx).threads.get(thread_id)?.read(cx);
-        let now = crate::automations::now_ms();
-        let open: Vec<_> = thread.model.as_ref()?.open_requests().collect();
-        open.into_iter().rev().find_map(|request| {
-            let reply = request.answered_by(&message.text, now)?;
-            Some((request.clone(), reply))
-        })
+        let model = thread.model.as_ref()?;
+        let asked = question_in(model).filter(|_| model.thread.role.is_none())?;
+        let form = self.ask_forms.get(&asked.id)?;
+        let takes_it = loft_protocol::can_be_answer(message) && form.read(cx).takes_a_message(cx);
+        takes_it.then(|| form.clone())
     }
 
     /// The thread at a glance: a tick per message you sent, down the left
@@ -7572,12 +7574,17 @@ pub fn harness_name(h: &HarnessId) -> &'static str {
 
 /// The agent's suggested next message while the thread is idle (Tab takes
 /// it), else the invitation to ask the agent something.
-/// While it asks something, a message is the answer.
+/// What the agent asks, when a message to it is the answer.
+fn question_in(model: &loft_client::model::ThreadModel) -> Option<&loft_protocol::RuntimeRequest> {
+    let harness = &model.thread.harness;
+    let asked = model.only_open_request();
+    asked.filter(|asked| asked.takes_a_message(harness, i64::MAX))
+}
+
 fn composer_placeholder(model: &loft_client::model::ThreadModel) -> String {
     let thread = &model.thread;
-    let asks = |r: &loft_protocol::RuntimeRequest| r.answered_by("so", i64::MAX).is_some();
     match suggestion(thread) {
-        _ if model.open_requests().any(asks) => format!("Answer {}", harness_name(&thread.harness)),
+        _ if question_in(model).is_some() => format!("Answer {}…", harness_name(&thread.harness)),
         Some(text) => text.to_owned(),
         None if thread.is_coordinator() => "Message the coordinator".into(),
         None if !thread.is_started() && thread.parent.is_none() => {

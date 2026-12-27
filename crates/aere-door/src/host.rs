@@ -2073,6 +2073,20 @@ impl Host {
                 ..
             } => match thread(chat) {
                 Some(thread) if self.work.project_of(thread) == project => {
+                    let id = thread.id.clone();
+                    let is_answer = files.as_ref().is_none_or(Vec::is_empty)
+                        && thread.role.is_none()
+                        && loft_protocol::can_be_answer(&text);
+                    let form = match self.work.asks.of(&id) {
+                        [form] if is_answer => form.form_for_a_message(&thread.harness, now),
+                        _ => None,
+                    };
+                    if let Some(form) = form {
+                        let words = [text];
+                        let words = Answer::Words(&words);
+                        let told = self.work.asks.answer(&id, &form, words, is_phone, None);
+                        return self.told(&id, told, now);
+                    }
                     Begun::job(jobs::send(engine, thread.clone(), message(text, files)))
                 }
                 _ if project != Id::NO_PROJECT

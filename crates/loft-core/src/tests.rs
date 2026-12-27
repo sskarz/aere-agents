@@ -478,6 +478,50 @@ async fn question_answers_reach_the_agent_and_stay_on_record() {
 }
 
 #[tokio::test]
+async fn a_message_answers_the_question_that_is_open() {
+    let f = fixture();
+    let thread = new_thread(&f.core, f._dir.path()).await;
+    let id = &thread.id;
+    let says = |text: &str, attachments| Request::Enqueue {
+        thread_id: id.clone(),
+        text: text.into(),
+        attachments,
+    };
+    let is_asked =
+        |t: &Thread, _: &[loft_protocol::Turn]| t.status == ThreadStatus::WaitingApproval;
+    f.core.handle(says("one question", vec![])).await.unwrap();
+    wait_for(&f.core, id, is_asked).await;
+    // Long enough to have read it.
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    // A command isn't meant for it.
+    f.core.handle(says("/compact", vec![])).await.unwrap();
+    let requests = thread_snapshot(&f.core, id).3;
+    assert_eq!(requests[0].status, RequestStatus::Open);
+
+    f.core.handle(says("Neither", vec![])).await.unwrap();
+    let (_, _, items, requests) = thread_snapshot(&f.core, id);
+    assert_eq!(requests[0].status, RequestStatus::Resolved);
+    let reply = requests[0].reply.as_ref().expect("an answer");
+    assert_eq!(reply.answers[0].answers, ["Neither"]);
+    let is_message =
+        |i: &Item| matches!(&i.body, ItemBody::UserMessage { text, .. } if text == "Neither");
+    assert!(!items.iter().any(is_message), "said once");
+    wait_for(&f.core, id, |t, turns| {
+        turns.len() == 2 && turn_done(t, turns)
+    })
+    .await;
+    assert!(!thread_snapshot(&f.core, id).2.iter().any(is_message));
+
+    // An approval is no question.
+    f.core.handle(says("approve", vec![])).await.unwrap();
+    wait_for(&f.core, id, is_asked).await;
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    f.core.handle(says("Neither", vec![])).await.unwrap();
+    let requests = thread_snapshot(&f.core, id).3;
+    assert!(requests.iter().any(|r| r.status == RequestStatus::Open));
+}
+
+#[tokio::test]
 async fn approving_a_plan_leaves_read_only_mode() {
     let f = fixture();
     let thread = new_thread(&f.core, f._dir.path()).await;
@@ -7171,6 +7215,34 @@ async fn a_version_that_does_not_start_takes_no_chat_along() {
     first.is_ended().await;
     drop(first);
     v.comes_back().await;
+}
+
+/// A program that writes to itself is another one after each start.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_version_that_changes_with_every_start_is_not_tried_for_ever() {
+    let (v, mut first) = Versioned::new(NEVER).await;
+    let next = v.program.with_extension("next");
+    loft_config::write_program(&next, "#!/bin/sh\necho '# started' >> \"$0\"\n").unwrap();
+    std::fs::rename(&next, &v.program).unwrap();
+    v.p.core
+        .look_for_versions(&HarnessId(HarnessId::CODEX.into()));
+    let starts = || {
+        let program = std::fs::read_to_string(&v.program).unwrap();
+        program.lines().filter(|line| *line == "# started").count()
+    };
+    let most = usize::from(crate::agent_versions::MOST_CHANGES);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while starts() < most {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("it is tried again");
+    first
+        .stays_past(Duration::from_millis(500), "it isn't known to start")
+        .await;
+    assert_eq!(starts(), most);
 }
 
 /// Half of the new one may be there.

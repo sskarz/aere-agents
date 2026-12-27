@@ -240,6 +240,25 @@ impl AskForm {
         (typed, has_keys)
     }
 
+    /// Whether what the person writes in the message box goes in here: it has
+    /// several questions, or an answer they began. (With one, untouched, the
+    /// engine takes the message for the answer.)
+    pub(crate) fn takes_a_message(&self, cx: &App) -> bool {
+        let is_begun = (0..self.questions.len()).any(|ix| self.answered(ix, cx));
+        !self.sent && self.on_card_of.is_none() && (is_begun || self.questions.len() > 1)
+    }
+
+    /// They answered the question that is shown in the message box.
+    pub(crate) fn say(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.current;
+        self.other[at].update(cx, |field, cx| field.set_value(text, window, cx));
+        if !self.questions[at].multi_select {
+            self.picked[at].clear();
+        }
+        self.next_or_submit(window, cx);
+        cx.notify();
+    }
+
     fn typed(&self, ix: usize, cx: &App) -> Option<String> {
         let text = self.other.get(ix)?.read(cx).value().trim().to_owned();
         (!text.is_empty()).then_some(text)

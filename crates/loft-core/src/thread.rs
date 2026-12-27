@@ -939,10 +939,17 @@ impl ThreadActor {
                 let _ = reply.send(self.steer(message, false));
             }
             ThreadCmd::Enqueue { message, reply } => {
-                if message.from.is_none() {
-                    self.person_goes_on();
-                }
-                let _ = reply.send(self.enqueue(message));
+                let res = match self.question_for(&message) {
+                    Ok(Some(question)) => self.answer_with(question, message),
+                    Ok(None) => {
+                        if message.from.is_none() {
+                            self.person_goes_on();
+                        }
+                        self.enqueue(message)
+                    }
+                    Err(err) => Err(err),
+                };
+                let _ = reply.send(res);
             }
             ThreadCmd::Deliver {
                 message,
@@ -1435,6 +1442,64 @@ impl ThreadActor {
             return Err(err);
         }
         Ok(Response::Ok)
+    }
+
+    /// The question the agent waits with, when `message` is the answer to it:
+    /// what the person writes then isn't one more thing for later. Only with
+    /// nothing else open, and one question: a form with several has places
+    /// for them. (What a project's chats ask is the project's:
+    /// `Core::person_typed`.)
+    fn question_for(&self, message: &Outgoing) -> CoreResult<Option<RuntimeRequest>> {
+        let is_none = message.from.is_some()
+            || self.thread.role.is_some()
+            || self.requests.is_empty()
+            || !loft_protocol::can_be_answer(&message.text);
+        if is_none {
+            return Ok(None);
+        }
+        let requests = self.core.with_store(|s| s.requests(&self.thread.id))?;
+        let mut open = requests
+            .into_iter()
+            .filter(|r| r.status == RequestStatus::Open);
+        let (Some(asked), None) = (open.next(), open.next()) else {
+            return Ok(None);
+        };
+        let is_it = asked.questions().len() == 1
+            && self.requests.contains_key(&asked.id)
+            && asked.takes_a_message(&self.thread.harness, now_ms());
+        Ok(is_it.then_some(asked))
+    }
+
+    fn answer_with(&mut self, asked: RuntimeRequest, message: Outgoing) -> CoreResult<Response> {
+        let mut message = message;
+        // An answer is words. Its files go into the turn before it, or after
+        // the turn where the agent takes nothing meanwhile.
+        let files = std::mem::take(&mut message.attachments);
+        if !files.is_empty() {
+            let files = Outgoing::typed("This goes with my answer.".into(), files);
+            if self.steer(files.clone(), false).is_err() {
+                self.enqueue(files)?;
+            }
+        }
+        let answers = asked.questions().into_iter();
+        let answers = answers.map(|question| loft_protocol::QuestionAnswer {
+            id: question.id,
+            answers: vec![message.text.trim().to_owned()],
+        });
+        let reply = loft_protocol::RequestReply {
+            answers: answers.collect(),
+            message: None,
+        };
+        let yes = DecisionKind::AllowOnce;
+        match self.respond(asked.id, yes, Some(reply), None, false) {
+            // The agent is gone: it is a message like any other.
+            Err(err) => {
+                tracing::debug!(?err, "a message didn't answer the question");
+                self.person_goes_on();
+                self.enqueue(message)
+            }
+            told => told,
+        }
     }
 
     /// A message from the app or another agent. It never goes into a turn

@@ -459,7 +459,15 @@ async fn run_turn(
                 "AskUserQuestion",
                 ToolKind::Other,
                 "AskUserQuestion",
-                fake_questions(),
+                if script.contains("one question") {
+                    let mut asks = fake_questions();
+                    if let Some(all) = asks["questions"].as_array_mut() {
+                        all.truncate(1);
+                    }
+                    asks
+                } else {
+                    fake_questions()
+                },
             ),
             Ask::Plan => (
                 "ExitPlanMode",

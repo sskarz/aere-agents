@@ -1270,33 +1270,23 @@ impl RuntimeRequest {
             .unwrap_or_default()
     }
 
-    /// What the person wrote in the message box is the answer to this, as
-    /// typed under "something else", when it takes such an answer and they
-    /// could have read it by then. (A form gets it for each question.)
-    pub fn answered_by(&self, message: &str, now_ms: i64) -> Option<RequestReply> {
+    /// Whether a message the person writes to `harness` at `now_ms` is the
+    /// answer to this, as typed under "something else" ([`can_be_answer`]).
+    pub fn takes_a_message(&self, harness: &HarnessId, now_ms: i64) -> bool {
         /// One sent sooner was about something else.
         const READ_MS: i64 = 2_000;
-        let message = message.trim();
         let questions = self.questions();
-        let takes_words = |q: &Question| (q.allow_other || q.options.is_empty()) && !q.secret;
-        let is_answer = self.kind == RequestKind::Question
+        // A field without choices may want a number, or be some tool server's
+        // (Codex refuses those forms itself).
+        let is_codex = harness.as_str() == HarnessId::CODEX;
+        self.kind == RequestKind::Question
             && self.status == RequestStatus::Open
-            && now_ms - self.opened_at_ms >= READ_MS
+            && now_ms.saturating_sub(self.opened_at_ms) >= READ_MS
             && !questions.is_empty()
-            && questions.iter().all(takes_words)
-            && !message.is_empty()
-            // A command of the agent's own.
-            && !message.starts_with('/');
-        is_answer.then(|| RequestReply {
-            answers: questions
-                .into_iter()
-                .map(|q| QuestionAnswer {
-                    id: q.id,
-                    answers: vec![message.to_owned()],
-                })
-                .collect(),
-            message: None,
-        })
+            && questions.iter().all(|q| {
+                let takes_words = q.allow_other || q.options.is_empty();
+                takes_words && !q.secret && (is_codex || !q.options.is_empty())
+            })
     }
 
     /// A plan request's plan, as Markdown (`detail.plan`).
@@ -1400,6 +1390,18 @@ pub struct SecretPrompt {
     /// they can verify the destination before submitting.
     #[serde(default)]
     pub resolved_path: String,
+}
+
+/// Whether `message` can be the answer to a question: something is said, and
+/// it is no command of the agent's ("/compact"; "/usr/local is fine" is none).
+/// One that names another chat gives the right to read it, as only a message
+/// does.
+pub fn can_be_answer(message: &str) -> bool {
+    let message = message.trim();
+    let is_command = message
+        .strip_prefix('/')
+        .is_some_and(|rest| !rest.split_whitespace().next().unwrap_or("").contains('/'));
+    !message.is_empty() && !is_command && crate::thread_ref::ids(message).next().is_none()
 }
 
 /// One question an agent asks (`RequestKind::Question`; the request's

@@ -439,7 +439,7 @@ fn is_device(base: &str) -> bool {
 }
 
 const LINK_CHARACTERS: usize = 2_000;
-/// No name of a site is longer. One that says it is only pushes its end out of sight.
+/// No name of a site or address of a mailbox is longer. One that says it is only pushes its end out of sight.
 const HOST_CHARACTERS: usize = 253;
 
 /// A link that may be opened, as the person reads it and as it opens.
@@ -463,7 +463,8 @@ impl Link {
         let id = RequestId(format!("link {whole}"));
         if url.scheme() == "mailto" {
             let host = url.path().to_owned();
-            return (!host.is_empty()).then_some(Self { host, whole, id });
+            let is_sound = !host.is_empty() && host.len() <= HOST_CHARACTERS;
+            return is_sound.then_some(Self { host, whole, id });
         }
         // "https://bank.example@other.example" goes to the other.
         let has_name = !url.username().is_empty() || url.password().is_some();

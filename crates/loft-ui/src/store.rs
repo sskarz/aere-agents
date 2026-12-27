@@ -3951,41 +3951,6 @@ impl AppStore {
         );
     }
 
-    /// `message` is the answer to a question that is open: it closes with
-    /// that. One that is over by then leaves a message like any other.
-    pub fn answer_in_words(
-        &mut self,
-        request: &loft_protocol::RuntimeRequest,
-        reply: loft_protocol::RequestReply,
-        mut message: Outgoing,
-        cx: &mut Context<Self>,
-    ) {
-        let thread_id = request.thread_id.clone();
-        self.requests_just_came.borrow_mut().start_over();
-        // An answer is words. Its files go before it.
-        let files = std::mem::take(&mut message.images);
-        if !files.is_empty() {
-            let files = Outgoing::new("Files for my answer:".into(), files);
-            self.steer(thread_id.clone(), files, cx);
-        }
-        let body = Request::RespondRequest {
-            thread_id: thread_id.clone(),
-            request_id: request.id.clone(),
-            decision: DecisionKind::AllowOnce,
-            reply: Some(reply),
-        };
-        self.hand_over(
-            thread_id,
-            message,
-            body,
-            cx,
-            |store, thread_id, message, cx| {
-                store.enqueue(thread_id, message, cx);
-                true
-            },
-        );
-    }
-
     /// Send `body`, which carries `message`. Refused: `otherwise` may deal
     /// with it (and say so); if it doesn't, the message goes back to the
     /// composer.

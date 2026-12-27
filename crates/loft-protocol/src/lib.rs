@@ -2009,34 +2009,39 @@ mod tests {
             });
             serde_json::from_value(request).unwrap()
         };
+        let [claude, codex] = [HarnessId::CLAUDE, HarnessId::CODEX].map(|id| HarnessId(id.into()));
         let options = serde_json::json!([{ "label": "One" }]);
-        let two = serde_json::json!([
+        let which = serde_json::json!([
             { "id": "a", "question": "Which?", "options": options, "allow_other": true },
-            { "id": "b", "question": "And why?" },
         ]);
-        let asks = request("question", "open", two.clone());
-        let reply = asks.answered_by(" Neither ", 3_000).expect("an answer");
-        let answers = reply.answers.iter();
-        let answers: Vec<_> = answers.map(|a| (a.id.as_str(), &a.answers[..])).collect();
-        let words = ["Neither".to_owned()];
-        assert_eq!(answers, [("a", &words[..]), ("b", &words[..])]);
+        let asks = request("question", "open", which.clone());
+        assert!(asks.takes_a_message(&claude, 3_000));
+        assert!(!asks.takes_a_message(&claude, 2_999), "nobody read it yet");
 
-        // Too soon to be about it, nothing said, or a command.
-        assert_eq!(asks.answered_by("Neither", 2_999), None);
-        assert_eq!(asks.answered_by("  ", 3_000), None);
-        assert_eq!(asks.answered_by("/compact", 3_000), None);
         let only_these =
             serde_json::json!([{ "id": "a", "question": "Which?", "options": options }]);
-        let secret = serde_json::json!([{ "id": "a", "question": "Key?", "secret": true }]);
-        let nothing = serde_json::json!([]);
+        let secret = serde_json::json!([
+            { "id": "a", "question": "Key?", "options": options, "allow_other": true, "secret": true },
+        ]);
         for not in [
-            request("question", "resolved", two.clone()),
-            request("tool_approval", "open", two),
+            request("question", "resolved", which.clone()),
+            request("tool_approval", "open", which),
             request("question", "open", only_these),
             request("question", "open", secret),
-            request("question", "open", nothing),
+            request("question", "open", serde_json::json!([])),
         ] {
-            assert_eq!(not.answered_by("Neither", 9_000), None, "{not:?}");
+            assert!(!not.takes_a_message(&claude, 9_000), "{not:?}");
+        }
+        // A field of a form, which may be a number for some tool's server.
+        let field =
+            serde_json::json!([{ "id": "a", "question": "How many?", "allow_other": true }]);
+        let field = request("question", "open", field);
+        assert!(!field.takes_a_message(&claude, 9_000));
+        assert!(field.takes_a_message(&codex, 9_000));
+
+        assert!(can_be_answer("Neither") && can_be_answer(" /usr/local is fine"));
+        for not in ["", "  ", "/compact", "/model opus a/b"] {
+            assert!(!can_be_answer(not), "{not}");
         }
     }
 
