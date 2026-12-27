@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha512};
 use std::cell::RefCell;
 use std::fs;
 use std::io::{self, Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -380,7 +380,7 @@ fn only_programs_run_and_none_as_someone_else() {
     ]));
     let copy = Lab::new();
     let program = copy.set_up(&npm).unwrap().program;
-    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
     // What the system takes away by itself (umask) may be missing.
     assert_eq!(mode(&program) & 0o7100, 0o100);
     assert_eq!(mode(&program) & !0o755, 0, "nobody else changes it");
