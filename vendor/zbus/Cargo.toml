@@ -234,4 +234,8 @@ check-cfg = ["cfg(tokio_unstable)"]
 [[test]]
 name = "not_known"
 path = "tests/not_known.rs"
-required-features = ["tokio"]
+required-features = ["p2p", "tokio"]
+
+[dev-dependencies]
+futures-util = { version = "0.3", default-features = false }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
