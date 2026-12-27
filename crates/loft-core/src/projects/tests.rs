@@ -80,3 +80,34 @@ fn a_card_says_all_or_that_there_is_more() {
         assert_eq!(on_card(kind, detail), more, "{kind:?}");
     }
 }
+
+/// Cut off again and again, a message begins later each time.
+#[test]
+fn a_message_that_was_cut_off_waits_longer_each_time() {
+    let turn = |error: Option<&str>| Turn {
+        id: TurnId::new(),
+        thread_id: ThreadId::new(),
+        ordinal: 1,
+        status: TurnStatus::Interrupted,
+        started_at_ms: 0,
+        ended_at_ms: Some(1),
+        usage: None,
+        error: error.map(str::to_owned),
+        checkpoint_before: None,
+        checkpoint_after: None,
+        native_turn: None,
+        acted: false,
+        most: None,
+        changes: None,
+        context: None,
+        model: None,
+        harness: None,
+    };
+    let mut turns = vec![turn(Some(RESTARTED)), turn(None)];
+    let mut waits = vec![cut_off_wait(&turns).as_secs()];
+    for _ in 0..5 {
+        turns.push(turn(Some(RESTARTED)));
+        waits.push(cut_off_wait(&turns).as_secs());
+    }
+    assert_eq!(waits, [0, 0, 0, 60, 300, 1800]);
+}

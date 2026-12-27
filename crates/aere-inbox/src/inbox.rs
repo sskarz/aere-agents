@@ -1216,18 +1216,15 @@ impl Inbox {
                 let had_work = thread.turn != Turn::None || thread.hold.is_some();
                 thread.program_ended();
                 thread.has_failed = true;
-                self.drop_asks(|of, _, _| of == chat, &Settled::ThreadEnded);
                 (TurnEnd::Failed(why), had_work.then_some(Left::Nothing))
             }
-            None => {
-                let left = thread.rested();
-                self.drop_asks(
-                    |of, _, holds_turn| of == chat && holds_turn,
-                    &Settled::ThreadEnded,
-                );
-                (TurnEnd::Finished, left)
-            }
+            None => (TurnEnd::Finished, thread.rested()),
         };
+        // What it doesn't wait for can still be answered.
+        self.drop_asks(
+            |of, _, holds_turn| of == chat && holds_turn,
+            &Settled::ThreadEnded,
+        );
         if let Some(left) = left {
             self.thread_is_done(now, id, how, left, false);
         }

@@ -705,8 +705,9 @@ async fn an_agents_automation_gets_no_more_from_the_thread_it_goes_on_in() {
         assert_ne!(after.id, next.id);
         assert_eq!(after.permission_mode, Some(PermissionMode::AskAll));
         f.at_rest(&after).await;
-        // One the person saved last goes on wherever they let it.
-        let spec = saved.spec.clone();
+        // One with the person's own words goes on wherever they let it.
+        let mut spec = saved.spec.clone();
+        spec.prompt = "the person's own words".into();
         automation_in(f.core.handle(save(Some(&made.id), spec)).await);
         f.core
             .handle(Request::SetPermissionMode {

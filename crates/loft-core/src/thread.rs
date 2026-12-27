@@ -61,6 +61,19 @@ impl From<QueuedMessage> for Outgoing {
     }
 }
 
+fn too_much() -> ErrorBody {
+    ErrorBody::new(
+        ErrorCode::Forbidden,
+        "the thread has more permissions than the agent that wrote",
+    )
+}
+
+/// How a turn ended, all but the thread as it is then.
+struct UnwrittenEnd {
+    events: Vec<Event>,
+    is_completed: bool,
+}
+
 /// What is written down together with a message's turn.
 #[derive(Default)]
 struct With {
@@ -72,6 +85,8 @@ struct With {
 }
 
 pub(crate) enum ThreadCmd {
+    /// Try again to write down that a turn ended.
+    WriteEnd,
     /// The agent asks to do something that deletes or lasts beyond its
     /// turn (`Core::ask_agent`): ask the person; `decided` gets their
     /// answer, one of `options` (dropped unanswered if the turn ends first).
@@ -340,6 +355,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         limit_hit: None,
         resumed: false,
         send_next: false,
+        unwritten_end: None,
         suggest_after: None,
         self_tx: tx.downgrade(),
         pending_start: None,
@@ -385,6 +401,7 @@ struct ThreadActor {
     resumed: bool,
     /// A turn completed with messages queued: send the first.
     send_next: bool,
+    unwritten_end: Option<UnwrittenEnd>,
     /// The turn an agent was asked to suggest a next message after; any
     /// newer turn makes the answer moot.
     suggest_after: Option<TurnId>,
@@ -623,6 +640,11 @@ impl ThreadActor {
                 let _ = reply.send(self.resume_at_reset(on));
             }
             ThreadCmd::LimitReset => self.on_limit_reset(),
+            ThreadCmd::WriteEnd => {
+                if self.write_end().is_err() {
+                    self.write_end_later();
+                }
+            }
             ThreadCmd::Checkpoint {
                 turn_id,
                 before,
@@ -770,6 +792,7 @@ impl ThreadActor {
                     self.thread.permission_mode = previous;
                 } else {
                     self.core.sites_narrowed(&self.thread.id);
+                    self.holds_others();
                     if restart {
                         self.restart_session = true;
                     } else if matches && let Some(s) = &self.session {
@@ -883,10 +906,28 @@ impl ThreadActor {
     }
 
     fn queue_now(&self) -> Event {
+        let mut queue = self.queue.clone();
+        for message in &mut queue {
+            message.is_held = self.is_too_much(message.most);
+        }
         Event::QueueUpdated {
             thread_id: self.thread.id.clone(),
-            queue: self.queue.clone(),
+            queue,
         }
+    }
+
+    /// The thread has other permissions now: say which messages that holds.
+    fn holds_others(&self) {
+        if self.queue.iter().any(|m| m.most.is_some())
+            && let Err(err) = self.save_queue()
+        {
+            tracing::warn!(thread = %self.thread.id, err = %err.message, "save the queue");
+        }
+    }
+
+    /// No message is in line that may go.
+    fn is_clear(&self) -> bool {
+        self.queue.iter().all(|m| self.is_too_much(m.most))
     }
 
     fn queued(&self, message: Outgoing) -> QueuedMessage {
@@ -897,17 +938,22 @@ impl ThreadActor {
             queued_at_ms: now_ms(),
             from: message.from,
             most: message.most,
+            is_held: false,
         }
     }
 
     fn enqueue(&mut self, message: Outgoing) -> CoreResult<Response> {
         // Nothing to wait for (the turn ended as this was on its way).
-        if self.turn.is_none() && self.queue.is_empty() {
+        if self.turn.is_none() && self.is_clear() {
             return self.send(message, With::default());
         }
         let message = self.queued(message);
         self.queue.push(message);
-        self.save_queue().map(|_| Response::Ok)
+        if let Err(err) = self.save_queue() {
+            self.queue.pop();
+            return Err(err);
+        }
+        Ok(Response::Ok)
     }
 
     /// A message from the app or another agent. It never goes into a turn
@@ -924,10 +970,7 @@ impl ThreadActor {
             })
         };
         if self.is_too_much(message.most) {
-            return Err(ErrorBody::new(
-                ErrorCode::Forbidden,
-                "the thread has more permissions than the agent that wrote",
-            ));
+            return Err(too_much());
         }
         let core = self.core.clone();
         // Counted before it opens this one again.
@@ -936,7 +979,7 @@ impl ThreadActor {
             .transpose()?;
         // What the person stopped goes on when they write.
         let is_stopped = core.is_stopped_coordinator(&self.thread.id);
-        if self.turn.is_none() && self.queue.is_empty() && !is_stopped {
+        if self.turn.is_none() && self.is_clear() && !is_stopped {
             let with = With {
                 step,
                 ..With::default()
@@ -960,7 +1003,10 @@ impl ThreadActor {
         // starts it again. (What the person wrote waits for the person.)
         if self.turn.is_none() && !is_stopped && self.queue.iter().all(|m| m.from.is_some()) {
             self.send_next_queued();
-            return waits(!self.queue.is_empty());
+            if self.turn.is_none() {
+                core.start_later(&self.thread.id);
+            }
+            return waits(!self.is_clear());
         }
         waits(true)
     }
@@ -981,7 +1027,15 @@ impl ThreadActor {
                 "that message is no longer queued",
             ));
         };
-        self.send_from_queue(index)
+        // The person sends it, whatever this thread may do.
+        let most = self.queue[index].most.take();
+        let sent = self.send_from_queue(index);
+        if sent.is_err()
+            && let Some(message) = self.queue.iter_mut().find(|m| m.id == id)
+        {
+            message.most = most;
+        }
+        sent
     }
 
     /// Off the queue and to the agent, in one stroke: stopped in between,
@@ -1222,6 +1276,9 @@ impl ThreadActor {
             self.queue.pop();
             return Err(err);
         }
+        if self.turn.is_none() {
+            self.core.start_later(&self.thread.id);
+        }
         Ok(Response::Ok)
     }
 
@@ -1380,6 +1437,7 @@ impl ThreadActor {
             thread: self.thread.clone(),
         });
         self.core.commit(events)?;
+        self.holds_others();
         Ok(Response::Thread {
             thread: self.thread.clone(),
         })
@@ -1572,6 +1630,11 @@ impl ThreadActor {
         let text = message.prompt();
         let attachments = message.attachments.clone();
         let is_persons = message.from.is_none();
+        if self.is_too_much(message.most) {
+            return Err(too_much());
+        }
+        // The end of the last one comes first.
+        self.write_end()?;
         if self.turn.is_some() {
             return Err(ErrorBody::new(
                 ErrorCode::Conflict,
@@ -1634,6 +1697,7 @@ impl ThreadActor {
             checkpoint_after: None,
             native_turn: None,
             acted: false,
+            most: message.most,
             changes: None,
             context: None,
             model: None,
@@ -1710,9 +1774,10 @@ impl ThreadActor {
             }
             None => None,
         };
-        if ordinal == 1 && self.thread.title == "New thread" {
+        let before = self.thread.clone();
+        let is_new = ordinal == 1 && self.thread.title == "New thread";
+        if is_new {
             self.thread.title = title_from(&text);
-            self.generate_title(&text, &attachments);
         }
         self.thread.status = ThreadStatus::Running;
         self.thread.updated_at_ms = now;
@@ -1738,7 +1803,17 @@ impl ThreadActor {
             events.push(self.queue_now());
         }
         events.extend(with.also);
-        self.core.commit_step(events, with.step)?;
+        if let Err(err) = self.core.commit_step(events, with.step) {
+            // None of it happened.
+            if before.limit.is_some() {
+                self.core.limit_changed(&self.thread.id, before.limit);
+            }
+            self.thread = before;
+            return Err(err);
+        }
+        if is_new {
+            self.generate_title(&text, &attachments);
+        }
         self.turn = Some(turn.clone());
         self.is_persons = is_persons;
 
@@ -2444,9 +2519,11 @@ impl ThreadActor {
                 "this answer was not among the choices",
             ));
         }
-        if let Some(decided) = self.agent_asked.remove(&native) {
+        if self.agent_asked.contains_key(&native) {
             self.resolve_request(&native, Some(decision))?;
-            let _ = decided.send(decision);
+            if let Some(decided) = self.agent_asked.remove(&native) {
+                let _ = decided.send(decision);
+            }
             return Ok(Response::Ok);
         }
         if self.secret_asked.contains_key(&native) {
@@ -2806,6 +2883,7 @@ impl ThreadActor {
                     checkpoint_after: None,
                     native_turn: None,
                     acted: false,
+                    most: None,
                     changes: None,
                     context: None,
                     model: None,
@@ -3318,7 +3396,17 @@ impl ThreadActor {
         events.push(Event::ThreadUpdated {
             thread: self.thread.clone(),
         });
-        self.core.commit(events)?;
+        if let Err(err) = self.core.commit(events.clone()) {
+            // A turn that nobody hears the end of would run for ever.
+            tracing::error!(thread = %self.thread.id, err = %err.message, "a turn's end isn't written down yet");
+            events.pop();
+            self.unwritten_end = Some(UnwrittenEnd {
+                events,
+                is_completed: status == TurnStatus::Completed,
+            });
+            self.write_end_later();
+            return Ok(());
+        }
         crate::pull_requests::turn_ended(&self.core, &self.thread);
         crate::cleanup::turn_ended(&self.core, &self.thread);
         let finished_id = finished.as_ref().map(|t| t.id.clone());
@@ -3335,6 +3423,31 @@ impl ThreadActor {
             self.ask_for_suggestion(turn_id);
         }
         Ok(())
+    }
+
+    /// The end of a turn that couldn't be written down at first.
+    fn write_end(&mut self) -> CoreResult<()> {
+        let Some(end) = &self.unwritten_end else {
+            return Ok(());
+        };
+        let mut events = end.events.clone();
+        events.push(Event::ThreadUpdated {
+            thread: self.thread.clone(),
+        });
+        self.core.commit(events)?;
+        let was_completed = self.unwritten_end.take().is_some_and(|e| e.is_completed);
+        self.send_next = was_completed && !self.queue.is_empty();
+        Ok(())
+    }
+
+    fn write_end_later(&self) {
+        let (tx, wait) = (self.self_tx.clone(), self.core.soon());
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(tx) = tx.upgrade() {
+                let _ = tx.send(ThreadCmd::WriteEnd);
+            }
+        });
     }
 
     /// Offer `text` as the next message, if nothing has been sent since,
@@ -3570,6 +3683,7 @@ impl ThreadActor {
         let Some(mut request) = self.find_open_request(native)? else {
             return Ok(());
         };
+        let before = (self.requests.clone(), self.thread.status);
         self.requests.retain(|_, n| n != native);
         request.status = RequestStatus::Resolved;
         if decision.is_some() {
@@ -3596,7 +3710,11 @@ impl ThreadActor {
                 thread: self.thread.clone(),
             });
         }
-        self.core.commit(events)?;
+        if let Err(err) = self.core.commit(events) {
+            // Still open: its answer may be given again.
+            (self.requests, self.thread.status) = before;
+            return Err(err);
+        }
         Ok(())
     }
 

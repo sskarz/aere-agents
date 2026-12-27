@@ -532,6 +532,9 @@ pub struct QueuedMessage {
     /// message waits for the person to send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most: Option<PermissionMode>,
+    /// It does so now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_held: bool,
 }
 
 /// Who a message to an agent comes from, when it isn't the person. The
@@ -757,6 +760,9 @@ pub struct Turn {
     /// before the tool is used: after a restart such a turn has begun.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acted: bool,
+    /// Of the message it is about: [`QueuedMessage::most`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub most: Option<PermissionMode>,
     /// How full the agent's context was at its latest step in this turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<ContextUse>,

@@ -195,6 +195,10 @@ impl Core {
         arguments: serde_json::Value,
     ) -> CoreResult<Response> {
         let caller = self.caller(agent.thread())?;
+        let answered = |answer: Answer| {
+            let value = serde_json::to_value(answer).map_err(internal)?;
+            Ok(Response::Json { value })
+        };
         let answer = match aere_tools::read(Self::seat(&caller.me), name, arguments) {
             Ok(call) => {
                 let only_reads = matches!(
@@ -202,6 +206,9 @@ impl Core {
                     Call::ListThreads | Call::ReadThread { .. } | Call::ReadReports { .. }
                 );
                 if !only_reads {
+                    if self.is_stopped_coordinator(agent.thread()) {
+                        return answered(Problem::PersonStoppedYou.into());
+                    }
                     self.thread_call(agent.thread(), |reply| ThreadCmd::Acts { reply })
                         .await?;
                 }
@@ -211,9 +218,7 @@ impl Core {
             }
             Err(refusal) => refusal.into(),
         };
-        Ok(Response::Json {
-            value: serde_json::to_value(answer).map_err(internal)?,
-        })
+        answered(answer)
     }
 
     async fn do_call(self: &Arc<Self>, caller: Caller, call: Call) -> Done {
@@ -416,7 +421,7 @@ impl Core {
                 text: task,
                 attachments: Vec::new(),
                 from: Some(MessageFrom::Coordinator),
-                most: None,
+                most: Some(self.mode_or_default(&caller.me.harness, caller.me.permission_mode)),
             },
             Some(persons) => Outgoing {
                 from: Some(MessageFrom::Forwarded {
@@ -554,6 +559,7 @@ impl Core {
                 queued_at_ms: now_ms(),
                 from: message.from,
                 most: message.most,
+                is_held: false,
             }],
         };
         self.commit(vec![created, queued]).map_err(trouble)?;

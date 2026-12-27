@@ -118,6 +118,8 @@ struct Log {
     holds: bool,
     /// The agents' programs don't start.
     is_broken: bool,
+    /// How often one of them didn't.
+    failed_starts: usize,
     /// What the person decided, by what the agent asked.
     decided: HashMap<String, DecisionKind>,
 }
@@ -137,6 +139,7 @@ struct StandIn {
 }
 
 /// An agent in a turn.
+#[derive(Clone)]
 struct Working {
     core: Arc<Core>,
     pass: crate::AgentPass,
@@ -255,7 +258,11 @@ impl Harness for StandIn {
     }
 
     fn open_session(&self, cfg: SessionConfig) -> anyhow::Result<SessionHandle> {
-        anyhow::ensure!(!crate::lock(&self.log).is_broken, "no such program");
+        {
+            let mut log = crate::lock(&self.log);
+            log.failed_starts += usize::from(log.is_broken);
+            anyhow::ensure!(!log.is_broken, "no such program");
+        }
         let (handle, ends) = SessionHandle::pair();
         let core = self.core.get().and_then(Weak::upgrade).unwrap();
         let pass = core.agent_with_key(&cfg.env[SESSION_PASS_ENV]).unwrap();
@@ -274,6 +281,8 @@ impl Harness for StandIn {
 
 /// Said at the end of a turn that fails.
 const FAILS: &str = "It broke.";
+/// Returned by a script that has ended its turn itself.
+const ENDED: &str = "Ended.";
 
 async fn run(mut ends: SessionEnds, working: Working, script: Script) {
     working.live().await;
@@ -309,6 +318,9 @@ async fn run(mut ends: SessionEnds, working: Working, script: Script) {
                 },
             }
         };
+        if said.as_deref() == Some(ENDED) {
+            continue;
+        }
         working.live().await;
         let status = match said.as_deref() {
             Some(FAILS) => TurnStatus::Failed,
@@ -376,6 +388,17 @@ impl Machine {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
+    }
+
+    /// What a daemon that is gone left of a project's inbox.
+    fn write_inbox(&self, project: &ProjectId, saved: Option<Vec<u8>>, done: u64) {
+        let write = loft_store::InboxWrite {
+            project: project.clone(),
+            saved,
+            done: Some(done),
+        };
+        let mut store = Store::open(&self.path("db.sqlite")).unwrap();
+        store.commit_with(Vec::new(), &[write]).unwrap();
     }
 
     /// Starts the daemon as `loftd` does. Killed after `writes`.
@@ -992,11 +1015,16 @@ async fn a_project_has_one_coordinator() {
     let Ok(Response::Project { project }) = added else {
         panic!("{added:?}")
     };
+    let opening = daemon.core.projects.opening.lock().await;
     let mut opens = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let (core, project) = (daemon.core.clone(), project.id.clone());
         opens.spawn(async move { coordinator_of(&core, &project, LEAD).await.id });
     }
+    // While one looks for it and makes it, the others wait.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(opens.try_join_next().is_none());
+    drop(opening);
     let opened = opens.join_all().await;
     assert!(opened.iter().all(|id| *id == opened[0]), "{opened:?}");
 }

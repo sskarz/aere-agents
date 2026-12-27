@@ -340,6 +340,8 @@ impl Store {
     /// The bytes can't be read: the project goes on without them, and they
     /// are kept.
     pub fn put_inbox_aside(&self, project: &ProjectId) -> Result<()> {
+        #[cfg(feature = "test-support")]
+        self.life.check()?;
         self.conn.execute(
             "UPDATE project_work SET unreadable = inbox, inbox = NULL WHERE project_id = ?1",
             [project.as_str()],
@@ -1269,6 +1271,7 @@ mod tests {
             checkpoint_after: None,
             native_turn: None,
             acted: false,
+            most: None,
             changes: None,
             context: None,
             model: None,
@@ -1352,6 +1355,7 @@ mod tests {
             queued_at_ms: 1,
             from: None,
             most: None,
+            is_held: false,
         };
         let update = |queue: Vec<loft_protocol::QueuedMessage>| Event::QueueUpdated {
             thread_id: t.id.clone(),

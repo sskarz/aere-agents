@@ -396,6 +396,7 @@ mod tests {
             checkpoint_after: None,
             native_turn: None,
             acted: false,
+            most: None,
             changes: None,
             context: None,
             model: None,

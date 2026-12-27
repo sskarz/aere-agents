@@ -94,9 +94,11 @@ impl Core {
         let automation = match id {
             Some(id) => {
                 let mut a = self.load_automation(&id)?;
+                // The person may change only when it runs.
+                a.saved_by_agent = saved_by_agent
+                    || a.saved_by_agent && a.spec.prompt.trim() == spec.prompt.trim();
                 a.spec = spec;
                 a.updated_at_ms = now;
-                a.saved_by_agent = saved_by_agent;
                 a
             }
             None => Automation {
@@ -462,6 +464,7 @@ impl Core {
 fn prompt_of(a: &Automation) -> Outgoing {
     Outgoing {
         from: a.saved_by_agent.then_some(MessageFrom::Automation),
+        most: a.spec.permission_mode.filter(|_| a.saved_by_agent),
         ..Outgoing::typed(a.spec.prompt.clone(), Vec::new())
     }
 }

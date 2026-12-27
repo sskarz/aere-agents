@@ -29,7 +29,7 @@ use loft_protocol::{
     Thread, ThreadId, ThreadRole, ThreadStatus, Turn, TurnId, TurnStatus,
 };
 use loft_store::{InboxWrite, Store, now_ms};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Notify, broadcast};
@@ -131,7 +131,7 @@ pub(crate) struct Projects {
     notices: broadcast::Sender<Notice>,
     /// Held while a coordinator is looked for and made: two apps that ask at
     /// once get the same one.
-    opening: tokio::sync::Mutex<()>,
+    pub(crate) opening: tokio::sync::Mutex<()>,
 }
 
 struct State {
@@ -143,6 +143,11 @@ struct State {
     /// The person's apps that are connected.
     apps: usize,
     on_screen: HashMap<ThreadId, usize>,
+    /// Projects whose inbox couldn't be read. What is written down of them
+    /// stays as it is, for the next start.
+    unread: HashSet<ProjectId>,
+    /// The last step done in projects that have no chat.
+    done: HashMap<ProjectId, u64>,
 }
 
 /// One project.
@@ -158,8 +163,9 @@ struct Home {
     /// Steps are done one after the other.
     doing: Arc<tokio::sync::Mutex<()>>,
     is_called: bool,
-    /// For a step that didn't work.
+    /// For the step `step_tried`, which didn't work.
     step: Again,
+    step_tried: u64,
     /// For news that a free coordinator didn't take.
     tell: Again,
 }
@@ -261,6 +267,26 @@ impl Rest {
             _ => None,
         }
     }
+}
+
+fn rest_of(store: &Store, coordinator: &ThreadId) -> anyhow::Result<Option<Rest>> {
+    let turns = store.turns(coordinator)?;
+    let last = turns.last().and_then(Rest::after);
+    if last.is_some() || turns.iter().all(|t| Rest::after(t) != Some(Rest::Stopped)) {
+        return Ok(last);
+    }
+    // Its agent may have begun turns by itself since.
+    let items = store.items(coordinator)?;
+    let has_message = |turn: &Turn| {
+        items.iter().any(|item| {
+            item.turn_id.as_ref() == Some(&turn.id)
+                && matches!(item.body, ItemBody::UserMessage { .. })
+        })
+    };
+    let since = turns.iter().rev().take_while(|t| !has_message(t)).count();
+    let with_it = turns.iter().rev().take(since + 1);
+    let is_stopped = with_it.map(Rest::after).any(|r| r == Some(Rest::Stopped));
+    Ok(is_stopped.then_some(Rest::Stopped))
 }
 
 /// A request with several questions: a card has one.
@@ -484,10 +510,23 @@ impl Known {
         }
     }
 
+    /// Something is in line, and nothing brings it on.
+    fn waits(&self) -> bool {
+        self.queue > 0
+            && self.turn.is_none()
+            && !self.is_resolved
+            && self.rests != Some(Rest::Stopped)
+    }
+
     /// For a coordinator: a message may go to it.
     fn is_free(&self) -> bool {
         self.turn.is_none() && self.queue == 0 && self.rests.is_none()
     }
+}
+
+/// One that the thread's permissions hold isn't on its way.
+fn in_line(queue: &[QueuedMessage]) -> usize {
+    queue.iter().filter(|m| !m.is_held).count()
 }
 
 fn is_put_away(thread: &Thread) -> bool {
@@ -525,6 +564,7 @@ impl Home {
             doing: Arc::default(),
             is_called: false,
             step: Again::default(),
+            step_tried: 0,
             tell: Again::default(),
         }
     }
@@ -590,8 +630,9 @@ impl State {
         let now = self.clock.now();
         let is_away = self.apps == 0;
         let name = self.names.get(project).map_or("", String::as_str);
+        let done = self.done.get(project).copied().unwrap_or_default();
         self.homes.entry(project.clone()).or_insert_with(|| {
-            let mut home = Home::new(Inbox::new(name, 0, chance()));
+            let mut home = Home::new(Inbox::new(name, done, chance()));
             if is_away {
                 home.inbox.hear(now, aere_inbox::Event::Left);
             }
@@ -735,6 +776,9 @@ impl State {
         let Some(mut known) = Known::of(thread) else {
             return;
         };
+        if self.unread.contains(&thread.project_id) {
+            return;
+        }
         let home = self.home(&thread.project_id);
         if known.is_coordinator {
             home.coordinator = Some(thread.id.clone());
@@ -815,7 +859,6 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
             home.tell = Again::default();
             known.turn = Some(turn.id.clone());
             known.is_persons = false;
-            known.rests = None;
             true
         }
         Event::ItemUpserted { item } => {
@@ -828,6 +871,7 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
                 && item.turn_id == known.turn
             {
                 known.is_persons = from.is_none();
+                known.rests = None;
                 match from {
                     None => {
                         let message = Outgoing::typed(text.clone(), attachments.clone());
@@ -852,12 +896,13 @@ fn in_coordinator(now: Duration, known: &mut Known, home: &mut Home, event: &Eve
             if known.turn.as_ref() == Some(&turn.id) && turn.status.is_terminal() =>
         {
             known.turn = None;
-            // It would fail again, or they stopped it. The person writes.
-            known.rests = Rest::after(turn);
+            // It would fail again, or they stopped it. The person writes. A
+            // turn that its agent began by itself changes nothing about that.
+            known.rests = Rest::after(turn).or(known.rests.filter(|r| *r == Rest::Stopped));
             true
         }
         Event::QueueUpdated { queue, .. } => {
-            known.queue = queue.len();
+            known.queue = in_line(queue);
             known.persons_wait = queue.iter().any(|m| m.from.is_none());
             true
         }
@@ -895,6 +940,9 @@ fn in_thread(
             if known.is_resolved != is_put_away(is) {
                 known.is_resolved = is_put_away(is);
                 let is = known.is_resolved;
+                if is {
+                    home.inbox.hear(now, Says::TurnUnqueued { thread });
+                }
                 home.inbox.hear(now, Says::Resolved { thread, is });
             }
             if known.tasks != is.waiting_on.len() {
@@ -909,7 +957,7 @@ fn in_thread(
             }
         }
         Event::QueueUpdated { queue, .. } => {
-            let waited = std::mem::replace(&mut known.queue, queue.len()) > 0;
+            let waited = std::mem::replace(&mut known.queue, in_line(queue)) > 0;
             if known.turn.is_none() && waited != (known.queue > 0) {
                 let queued = if waited {
                     Says::TurnUnqueued { thread }
@@ -1010,8 +1058,9 @@ fn in_thread(
                 is_quiet: known.is_quiet,
             };
             home.inbox.hear(now, ended);
-            // What waited behind that turn waits for its own now.
-            if known.queue > 0 {
+            // What waited behind that turn waits for its own now. After one
+            // that ended badly nothing goes on by itself.
+            if known.queue > 0 && turn.status == TurnStatus::Completed {
                 home.inbox.hear(now, Says::TurnQueued { thread });
             }
         }
@@ -1170,6 +1219,8 @@ impl Projects {
             chats: HashMap::new(),
             apps: 0,
             on_screen: HashMap::new(),
+            unread: HashSet::new(),
+            done: HashMap::new(),
         };
         if let Err(err) = state.read(store) {
             tracing::error!(%err, "couldn't read the projects' inboxes");
@@ -1201,11 +1252,14 @@ impl State {
         for project in store.projects()? {
             self.names.insert(project.id.clone(), project.name.clone());
             let Some(threads) = threads.remove(&project.id) else {
+                let (_, done) = store.inbox(&project.id)?;
+                self.done.insert(project.id, done);
                 continue;
             };
             // One that can't be read doesn't keep the others from work.
             if let Err(err) = self.read_project(store, now, &project, threads, &running) {
                 tracing::error!(project = %project.id, %err, "couldn't read a project's inbox");
+                self.unread.insert(project.id);
             }
         }
         Ok(())
@@ -1246,12 +1300,11 @@ impl State {
             let Some(mut known) = Known::of(&thread) else {
                 continue;
             };
-            known.queue = store.queue(&thread.id)?.len();
+            known.queue = in_line(&store.queue(&thread.id)?);
             let turn = running.iter().find(|turn| turn.thread_id == thread.id);
             known.turn = turn.map(|turn| turn.id.clone());
             if known.is_coordinator {
-                let turns = store.turns(&thread.id)?;
-                known.rests = turns.last().and_then(Rest::after);
+                known.rests = rest_of(store, &thread.id)?;
                 home.coordinator = Some(thread.id.clone());
                 if !known.is_free() {
                     home.inbox.hear(now, aere_inbox::Event::CoordinatorBusy);
@@ -1471,8 +1524,7 @@ impl Core {
     pub(crate) fn is_stopped_coordinator(&self, id: &ThreadId) -> bool {
         let state = self.projects.state();
         let known = state.chats.get(id);
-        known
-            .is_some_and(|k| k.is_coordinator && k.turn.is_none() && k.rests == Some(Rest::Stopped))
+        known.is_some_and(|k| k.is_coordinator && k.rests == Some(Rest::Stopped))
     }
 
     /// Whether a coordinator may start one more thread before the person
@@ -1501,6 +1553,12 @@ impl Core {
             && let Some(thread) = self.with_store(|s| s.thread(&id))?
         {
             return Ok(Response::Thread { thread });
+        }
+        if self.projects.state().unread.contains(&project_id) {
+            return Err(ErrorBody::new(
+                ErrorCode::Internal,
+                "the project couldn't be read: start Aere again",
+            ));
         }
         let project = self.project(&project_id)?;
         if self.is_chats(&project) {
@@ -1703,7 +1761,8 @@ impl Core {
         }
         let next = state.homes.values().flat_map(|home| {
             let unwritten = home.unwritten.is_some().then(|| now + LONGEST_SLEEP);
-            let step = home.step.at.filter(|_| !home.is_called);
+            let has_step = home.unwritten.is_none() && home.inbox.next().is_some();
+            let step = home.step.at.filter(|_| has_step && !home.is_called);
             [home.inbox.wakes_at(), unwritten, step, home.tell.at]
         });
         let next = next.flatten().min()?.saturating_sub(now) / state.clock.speed;
@@ -1747,7 +1806,7 @@ impl Core {
             };
             if let Err(err) = self.do_step(&done, step.what).await {
                 // Something is wrong here: that may pass.
-                if err.code == ErrorCode::Internal && self.is_done_later(project) {
+                if err.code == ErrorCode::Internal && self.is_done_later(&done) {
                     tracing::warn!(%project, step = step.number, err = %err.message, "step put off");
                     return;
                 }
@@ -1760,10 +1819,13 @@ impl Core {
         }
     }
 
-    fn is_done_later(&self, project: &ProjectId) -> bool {
+    fn is_done_later(&self, step: &StepDone) -> bool {
         let mut state = self.projects.state();
         let now = state.clock.now();
-        let is_later = state.homes.get_mut(project).is_some_and(|home| {
+        let is_later = state.homes.get_mut(&step.project).is_some_and(|home| {
+            if std::mem::replace(&mut home.step_tried, step.number) != step.number {
+                home.step = Again::default();
+            }
             let is_later = home.step.later(now, STEP_TRIES);
             // That it is left out has to be written down too.
             home.step.at.get_or_insert(now + LONGEST_SLEEP);
@@ -1905,8 +1967,12 @@ impl Core {
             Some(mut form) => {
                 form.take(reply);
                 if form.at < form.questions.len() {
+                    if let Err(err) = self.commit_step(Vec::new(), Some(step.clone())) {
+                        self.put_form_back(step, ask, taken);
+                        return Err(err);
+                    }
                     self.ask_next(step, form);
-                    return self.commit_step(Vec::new(), Some(step.clone())).map(|_| ());
+                    return Ok(());
                 }
                 let decision = if form.answers.is_empty() {
                     DecisionKind::Deny
@@ -1924,11 +1990,7 @@ impl Core {
         let step_done = Some(step.clone());
         let given = self.respond(thread, request_id, decision, answer, step_done);
         if let Err(err) = given.await {
-            if let (Some(form), Some(home)) =
-                (taken, self.projects.state().homes.get_mut(&step.project))
-            {
-                home.forms.insert(ask, form);
-            }
+            self.put_form_back(step, ask, taken);
             return Err(err);
         }
         // An answer to a running program is in no transaction.
@@ -1962,6 +2024,13 @@ impl Core {
             reply,
         })
         .await
+    }
+
+    fn put_form_back(&self, step: &StepDone, ask: Id, form: Option<Form>) {
+        let mut state = self.projects.state();
+        if let (Some(form), Some(home)) = (form, state.homes.get_mut(&step.project)) {
+            home.forms.insert(ask, form);
+        }
     }
 
     fn ask_next(&self, step: &StepDone, form: Form) {
@@ -2006,7 +2075,8 @@ impl Core {
                 attachments,
                 queued_at_ms: now_ms(),
                 from,
-                most: None,
+                most: turn.most,
+                is_held: false,
             };
             let mut resumed: Vec<QueuedMessage> =
                 match self.with_store(|s| after_cut_off(s, &role, turn))? {
@@ -2047,7 +2117,7 @@ impl Core {
         let waiting: Vec<(ThreadId, bool)> = {
             let state = self.projects.state();
             let chats = state.chats.iter();
-            let waiting = chats.filter(|(_, k)| k.queue > 0 && k.turn.is_none() && !k.is_resolved);
+            let waiting = chats.filter(|(_, k)| k.waits());
             waiting
                 .map(|(id, known)| (id.clone(), known.is_coordinator))
                 .collect()
@@ -2056,11 +2126,10 @@ impl Core {
             let (mut last, mut wait) = (None, Duration::ZERO);
             let held = self.with_store(|s| {
                 let turns = s.turns(&id)?;
-                let cut = cut_off_in_a_row(turns.iter()).saturating_sub(1);
-                wait = CUT_OFF_WAITS.get(cut).copied().unwrap_or_default();
+                wait = cut_off_wait(&turns);
                 last = turns.last().map(|turn| turn.id.clone());
                 let last = turns.last();
-                let first = s.queue(&id)?.into_iter().next();
+                let first = s.queue(&id)?.into_iter().find(|m| !m.is_held);
                 let is_persons = first.is_some_and(|m| m.from.is_none());
                 Ok(match last {
                     None => false,
@@ -2076,20 +2145,72 @@ impl Core {
                     Some(_) => is_persons,
                 })
             });
-            if matches!(held, Ok(false)) && !self.is_stopped_coordinator(&id) {
+            if matches!(held, Ok(false)) {
                 let core = self.clone();
                 let wait = wait / self.projects.state().clock.speed;
                 tokio::spawn(async move {
                     tokio::time::sleep(wait).await;
-                    // Else what waits went on, or was stopped, meanwhile.
-                    let newest = core.with_store(|s| Ok(s.turns(&id)?.pop()));
-                    if matches!(&newest, Ok(turn) if turn.as_ref().map(|t| &t.id) == last.as_ref())
-                    {
-                        core.start_waiting(&id).await;
+                    if !core.still_waits(&id, last.as_ref()) {
+                        return;
+                    }
+                    let Err(err) = core.begin_waiting(&id).await else {
+                        return;
+                    };
+                    tracing::warn!(thread = %id, err = %err.message, "what waited for a thread wasn't sent");
+                    if is_coordinator {
+                        core.start_later(&id);
+                    } else {
+                        // Its coordinator decides.
+                        core.could_not_start(&id, &err.message);
                     }
                 });
             }
         }
+    }
+
+    /// Whether what waited after turn `last` does: it may have gone on, or
+    /// been stopped or put away.
+    fn still_waits(&self, id: &ThreadId, last: Option<&TurnId>) -> bool {
+        let newest = self.with_store(|s| Ok(s.turns(id)?.pop()));
+        matches!(&newest, Ok(turn) if turn.as_ref().map(|t| &t.id) == last)
+            && self
+                .projects
+                .state()
+                .chats
+                .get(id)
+                .is_some_and(Known::waits)
+    }
+
+    /// A little later, for what is tried again soon.
+    pub(crate) fn soon(&self) -> Duration {
+        STEP_TRIES[0] / self.projects.state().clock.speed
+    }
+
+    /// Its program didn't start for a message, which waits now. Nothing else
+    /// may come to try it again.
+    pub(crate) fn start_later(self: &Arc<Self>, id: &ThreadId) {
+        let (core, id) = (self.clone(), id.clone());
+        let speed = self.projects.state().clock.speed;
+        tokio::spawn(async move {
+            let Ok(last) = core.with_store(|s| Ok(s.turns(&id)?.pop())) else {
+                return;
+            };
+            let last = last.map(|turn| turn.id);
+            let mut why = None;
+            for wait in TELL_TRIES {
+                tokio::time::sleep(*wait / speed).await;
+                if !core.still_waits(&id, last.as_ref()) {
+                    return;
+                }
+                match core.begin_waiting(&id).await {
+                    Ok(()) => return,
+                    Err(err) => why = Some(err.message),
+                }
+            }
+            if let Some(why) = why {
+                core.could_not_start(&id, &why);
+            }
+        });
     }
 
     /// Send the first message that waits for a thread. Fails if its agent
@@ -2104,29 +2225,25 @@ impl Core {
     }
 
     /// The same after a restart, and its coordinator hears if it fails.
-    async fn start_waiting(self: &Arc<Self>, id: &ThreadId) {
-        if let Err(err) = self.begin_waiting(id).await {
-            tracing::warn!(thread = %id, err = %err.message, "what waited for a thread wasn't sent");
-            let why = err.message.clone();
-            self.with_projects(|state| {
-                let now = state.clock.now();
-                if let Some((known, home)) = state.of_thread(id)
-                    && !known.is_coordinator
-                {
-                    // Its agent did have something to do.
-                    let begun = aere_inbox::Event::TurnStarted {
-                        thread: known.id,
-                        for_person: false,
-                    };
-                    let failed = aere_inbox::Event::ProgramEnded {
-                        thread: known.id,
-                        failed: Some(why),
-                    };
-                    home.inbox.hear(now, begun);
-                    home.inbox.hear(now, failed);
-                }
-            });
-        }
+    fn could_not_start(&self, id: &ThreadId, why: &str) {
+        self.with_projects(|state| {
+            let now = state.clock.now();
+            if let Some((known, home)) = state.of_thread(id)
+                && !known.is_coordinator
+            {
+                // Its agent did have something to do.
+                let begun = aere_inbox::Event::TurnStarted {
+                    thread: known.id,
+                    for_person: false,
+                };
+                let failed = aere_inbox::Event::ProgramEnded {
+                    thread: known.id,
+                    failed: Some(why.to_owned()),
+                };
+                home.inbox.hear(now, begun);
+                home.inbox.hear(now, failed);
+            }
+        });
     }
 
     /// The cards about a deleted thread that stand in its coordinator's chat.
@@ -2194,6 +2311,12 @@ pub(crate) fn after_cut_off(
         ThreadRole::Coordinator => AfterCutOff::Looks,
         ThreadRole::Thread { .. } => AfterCutOff::Rests,
     })
+}
+
+/// Before the message of the last turn begins again.
+fn cut_off_wait(turns: &[Turn]) -> Duration {
+    let cut = cut_off_in_a_row(turns.iter()).saturating_sub(1);
+    CUT_OFF_WAITS.get(cut).copied().unwrap_or_default()
 }
 
 fn cut_off_in_a_row<'a>(turns: impl DoubleEndedIterator<Item = &'a Turn>) -> usize {

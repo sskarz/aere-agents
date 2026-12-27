@@ -23,6 +23,8 @@ pub enum Problem {
     ThreadsFull,
     /// The coordinator started so many since the person last wrote.
     StartedTooMany,
+    /// The person stopped the coordinator, and something it left running goes on.
+    PersonStoppedYou,
     /// A message would start a thread that rests or is resolved.
     ThreadsFullToWake(ThreadId),
     ThreadsFullToReopen,
@@ -128,6 +130,7 @@ impl Problem {
                  them."
                     .to_owned()
             }
+            Self::PersonStoppedYou => "Not done: the person stopped you. End your turn and wait for them.".to_owned(),
             Self::ThreadsFullToWake(id) => format!(
                 "Thread {id} isn't running, and the project already has {threads} threads running. Wait for one to be \
                  resolved."

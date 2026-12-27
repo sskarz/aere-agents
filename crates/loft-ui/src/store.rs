@@ -3386,7 +3386,18 @@ impl AppStore {
     /// Say something in a thread as the user, from outside the composer
     /// (a button in a view the agent drew): sent now, or queued behind the
     /// turn that is running, as a typed message would be.
+    ///
+    /// In a project it goes into the composer instead: the person's word
+    /// allows more there than the click on a button that an agent named.
     pub fn say(&mut self, thread_id: ThreadId, text: String, cx: &mut Context<Self>) {
+        let is_in_project = self.threads.get(&thread_id).is_some_and(|t| {
+            let model = &t.read(cx).model;
+            model.as_ref().is_some_and(|m| m.thread.role.is_some())
+        });
+        if is_in_project {
+            self.give_back(thread_id, Outgoing::new(text, Vec::new()), cx);
+            return;
+        }
         let running = self.threads.get(&thread_id).is_some_and(|t| {
             t.read(cx)
                 .model

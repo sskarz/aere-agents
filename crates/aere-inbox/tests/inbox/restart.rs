@@ -424,6 +424,21 @@ fn a_question_is_still_there_when_its_thread_begins_again() {
     assert!(desk.press(thread, "a", Press::Skip));
 }
 
+/// The answer to it begins a turn, whatever became of the program.
+#[test]
+fn a_question_outlives_a_program_that_failed() {
+    let mut desk = Desk::with_threads(1);
+    let thread = Chat::Thread(id(1));
+    desk.ask_person(thread, "a");
+    desk.ask(thread, "b", Question::new("Now?", vec![]));
+    desk.hear(Event::ProgramEnded {
+        thread: id(1),
+        failed: Some("It broke.".into()),
+    });
+    assert!(!desk.press(thread, "b", Press::Skip));
+    assert!(desk.press(thread, "a", Press::Skip));
+}
+
 /// So many threads one after the other with nobody there, then the person is asked.
 #[test]
 fn threads_are_started_only_so_long_without_the_person() {
@@ -463,6 +478,10 @@ fn what_was_never_written_down_was_never_heard() {
     let mut desk = begin();
     let before = desk.inbox.before();
     for event in [
+        Event::OnScreen {
+            chat: Chat::Coordinator,
+            is: true,
+        },
         Event::PersonWrote(Chat::Coordinator),
         Event::CoordinatorBusy,
         Event::CameBack,

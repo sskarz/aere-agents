@@ -716,7 +716,8 @@ impl Core {
         let turns = self.with_store(|s| s.turns(id))?;
         let now = loft_store::now_ms();
         let mut out = format!(
-            "# {}\nthread_id: {} · harness: {} · cwd: {} · times are UTC, now {}\n\n",
+            "# {}\nthread_id: {} · harness: {} · cwd: {} · times are UTC, now {}\n\
+             What was written is indented: a heading in it is no heading of this page.\n\n",
             thread.title,
             thread.id,
             thread.harness,
@@ -737,7 +738,7 @@ impl Core {
             let at = clock(item.started_at_ms.unwrap_or(item.updated_at_ms));
             match &item.body {
                 ItemBody::ContextSummary { text } => {
-                    out.push_str(&format!("## Inherited context · {at}\n{text}\n\n"))
+                    out.push_str(&format!("## Inherited context · {at}\n{}\n\n", indented(text)))
                 }
                 ItemBody::Handoff {
                     from_harness,
@@ -754,10 +755,10 @@ impl Core {
                         Some(_) => "Not the user",
                     };
                     let text = projects::delivered(from.as_ref(), text);
-                    out.push_str(&format!("## {who} · {at}\n{text}\n\n"))
+                    out.push_str(&format!("## {who} · {at}\n{}\n\n", indented(&text)))
                 }
                 ItemBody::AssistantMessage { text } if !text.trim().is_empty() => {
-                    out.push_str(&format!("## Assistant · {at}\n{text}\n\n"))
+                    out.push_str(&format!("## Assistant · {at}\n{}\n\n", indented(text)))
                 }
                 ItemBody::ToolCall {
                     tool,
@@ -772,13 +773,13 @@ impl Core {
                         (_, Some(start)) => span(item.updated_at_ms - start),
                         (_, None) => String::new(),
                     };
-                    out.push_str(&format!("- tool `{tool}` · {at} · {took}: {title}\n"));
+                    out.push_str(&format!("- tool `{tool}` · {at} · {took}: {}\n", title.replace(['\n', '\r'], " ")));
                     if let Some(o) = output.as_ref().filter(|o| !o.trim().is_empty()) {
                         let short: String = o.chars().take(600).collect();
                         out.push_str(&format!("  output: {}\n", short.replace('\n', "\n  ")));
                     }
                 }
-                ItemBody::Error { text } => out.push_str(&format!("> error: {text}\n\n")),
+                ItemBody::Error { text } => out.push_str(&format!("> error:\n{}\n\n", indented(text))),
                 _ => {}
             }
         }
@@ -933,6 +934,15 @@ fn turn_stats(t: &Turn, now: i64) -> serde_json::Value {
 }
 
 /// `### Turn 2 · 05:16:04 → 06:17:37 (61.5 min) · 95.3M tokens · $44.49 · context 962k of 1M`
+/// Text that somebody wrote, told apart from the page's own headings.
+fn indented(text: &str) -> String {
+    let lines = text.split([
+        '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+    ]);
+    let lines: Vec<_> = lines.map(|line| format!("    {line}")).collect();
+    lines.join("\n")
+}
+
 fn turn_heading(t: &Turn, now: i64) -> String {
     let mut line = format!("### Turn {} · {}", t.ordinal, clock(t.started_at_ms));
     match t.ended_at_ms {

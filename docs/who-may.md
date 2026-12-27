@@ -29,7 +29,7 @@ The engine (`agentloftd`) does what it is asked over a socket on this computer. 
 
 What it may then do depends on its thread's permission mode: `crates/loft-core/src/agent_limits.rs`. Besides:
 
-- It gives nothing more than it has: a thread it starts, an automation it saves and the thread that one goes on in get no more than its own mode. Should the person give that thread more later, an automation an agent saved last starts a new one.
+- It gives nothing more than it has: a thread it starts, an automation it saves and the thread that one goes on in get no more than its own mode. Should the person give that thread more later, an automation an agent saved last starts a new one. It stays the agent's while its words are, whatever else of it the person changes.
 - For a thread it starts in a new worktree, the project's setup command is asked about each time, below full access.
 - A phone of the person's plugged in to this computer is asked about, below full access. A yes holds for the session.
 - An automation's prompt is 256 KB at most, a message to the engine 32 MB, and all of its programs together have 64 requests running at most. One runs until its answer is read; a program that leaves one unread for 30 seconds is cut off.
@@ -39,12 +39,15 @@ What it may then do depends on its thread's permission mode: `crates/loft-core/s
 
 **A project's own tools** go through `agent_tool_call`, and `crates/loft-core/src/project_tools.rs` does them. Which there are depends on the chat's part: a coordinator's and a thread's differ, and a chat outside projects has none. With them an agent
 
-- lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, it stays in line until the person sends it. A name that no project has is answered with the names there are, 40 at most.
+- lists and reads the threads of its project, and writes to them; a coordinator also to another project's coordinator, by that project's name. Only to one with no more than its own mode. If the person gives a thread more while such a message waits there, its first one included, it stays in line until the person sends it, also after a restart. A name that no project has is answered with the names there are, 40 at most.
 - asks its coordinator something, if it is a thread, whatever the coordinator's mode is. The question says that an agent wrote it.
 - starts threads and puts them away, if it is the coordinator. Six that it started are open at once at most, those it opens again among them; the person's own don't count. After 24 without a word from the person it starts no more. It stops one at work only in a turn that the person's own message began.
 - has a thread work in the folder its coordinator works in, or in a copy of it. What two threads write in the same folder, each can read.
 - is named, by the engine, as the one who wrote, in the chat and at the top of what the other agent gets: nothing it writes arrives as the person's, also when an automation it saved sends it. Where the person's message is passed on, the engine takes it from the chat.
+- fills the person's composer with a button on a page it made, and sends nothing with it.
 - can send so much in a minute, and two agents write to and fro only so often before the person writes. All lengths have limits (`aere_tools::limits`).
+
+A coordinator can ask another project's something, and that one answers from what it knows, what its threads told it among it. So an agent reads no other project, but may be told about one. Such a message stands in both chats.
 
 The person's Stop on a coordinator holds: nothing but their own message has it go on. It doesn't stop the coordinator's threads, which each have a Stop of their own.
 
