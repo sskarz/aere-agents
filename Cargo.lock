@@ -5495,6 +5495,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "libc",
+ "loft-config",
  "loft-protocol",
  "loft-view",
  "serde_json",

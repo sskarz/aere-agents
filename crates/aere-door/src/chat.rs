@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use aere_wire::{Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES};
+use aere_wire::{Chat, ChatState, Entry, Held, Id, MAX_CHAT_BYTES, MAX_ENTRIES, Tool};
 use loft_protocol::{
     Delta, Event, Item, ItemBody, ItemStatus, NoticeLevel, QueuedMessage, RuntimeRequest, Snapshot,
     Thread, ThreadStatus, Turn, TurnStatus,
@@ -166,6 +166,12 @@ impl LiveChat {
         Some((context.tokens as f64 / window as f64).clamp(0.0, 1.0))
     }
 
+    /// The step that `ask` is about.
+    pub fn step_of(&self, ask: &Waiting) -> Option<Tool> {
+        let id = ask.item()?;
+        steps::tool(self.items.values().rev().find(|item| item.id == *id)?)
+    }
+
     pub fn wire(&mut self, project: Id, asks: &[Waiting], is_unseen: bool, now_ms: i64) -> Chat {
         self.refresh();
         let mut bytes = 0;
@@ -212,12 +218,7 @@ impl LiveChat {
         } else {
             ("resting", ASLEEP.to_owned())
         };
-        let ask = asks.first().map(|ask| {
-            let item = ask
-                .item()
-                .and_then(|id| self.items.values().rev().find(|item| item.id == *id));
-            ask.ask(item.and_then(steps::tool))
-        });
+        let ask = asks.first().map(|ask| ask.ask(self.step_of(ask)));
         ChatState {
             title: title(thread),
             agent: thread.harness.to_string(),

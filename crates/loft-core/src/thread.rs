@@ -268,6 +268,7 @@ pub(crate) fn spawn(core: Arc<Core>, thread: Thread) -> ThreadHandle {
         subagents: HashMap::new(),
         requests: HashMap::new(),
         setup_asked: None,
+        files_found: None,
         files_asked: None,
         files_answered: None,
         files_by_mode: false,
@@ -359,6 +360,9 @@ struct ThreadActor {
     /// The project's worktree setup command, asked about before it runs:
     /// the request asking, and the command.
     setup_asked: Option<(RequestId, String)>,
+    /// What the project's own files bring for this agent in this folder, as
+    /// it was found just now ([`Self::find_files`]).
+    files_found: Option<(HarnessId, String, Vec<Brought>)>,
     /// What the project's own files bring for the agent, asked about before
     /// it starts: the request asking, and what was found.
     files_asked: Option<(RequestId, Vec<Brought>)>,
@@ -486,7 +490,20 @@ impl ThreadActor {
                         {
                             let _ = self.core.env_async().await;
                         }
+                        if matches!(
+                            cmd,
+                            ThreadCmd::SendMessage { .. }
+                                | ThreadCmd::Steer { .. }
+                                | ThreadCmd::Enqueue { .. }
+                                | ThreadCmd::AgentInfo { .. }
+                                | ThreadCmd::SendQueued { .. }
+                                | ThreadCmd::LimitReset
+                                | ThreadCmd::Checkpoint { before: true, .. }
+                        ) {
+                            self.find_files().await;
+                        }
                         self.on_command(cmd);
+                        self.files_found = None;
                     }
                     None => {
                         self.stop_session().await;
@@ -517,7 +534,9 @@ impl ThreadActor {
             }
             self.look_again();
             if std::mem::take(&mut self.send_next) {
+                self.find_files().await;
                 self.send_next_queued();
+                self.files_found = None;
             }
             self.say_if_changing();
             if !self.can_rest() {
@@ -1930,6 +1949,7 @@ impl ThreadActor {
         &mut self,
         brought: Vec<Brought>,
         decision: DecisionKind,
+        is_elsewhere: bool,
     ) -> CoreResult<Response> {
         self.resolve_request_with(Self::FILES_REQUEST, Some(decision), None)?;
         let Some(turn) = self.turn.clone() else {
@@ -1941,8 +1961,11 @@ impl ThreadActor {
             .is_some_and(|h| h.leaves_out(&brought));
         match decision {
             DecisionKind::AllowOnce | DecisionKind::AllowSession => {
-                self.core
-                    .approve_files(&self.thread.project_id, &self.thread.harness, &brought);
+                if !is_elsewhere {
+                    let project = &self.thread.project_id;
+                    self.core
+                        .approve_files(project, &self.thread.harness, &brought);
+                }
                 self.files_answered =
                     Some((self.thread.harness.clone(), brought, ProjectFiles::Allowed));
                 // Once more: the files may have changed while it was asked.
@@ -2351,7 +2374,7 @@ impl ThreadActor {
             .is_some_and(|(id, _)| *id == request_id)
             && let Some((_, brought)) = self.files_asked.take()
         {
-            return self.answer_files(brought, decision);
+            return self.answer_files(brought, decision, is_elsewhere);
         }
         let native = self
             .requests
@@ -2499,6 +2522,23 @@ impl ThreadActor {
         (session, at, has_mode)
     }
 
+    /// Looks up what the project's files bring for the agent, when it may be
+    /// started now. That can take a while: beside the other threads' work.
+    async fn find_files(&mut self) {
+        if self.session.is_some() {
+            return;
+        }
+        let Some(harness) = self.core.harness(&self.thread.harness) else {
+            return;
+        };
+        let (core, cwd) = (self.core.clone(), self.thread.cwd.clone());
+        let find = move || {
+            let brought = core.project_files(&*harness, Path::new(&cwd));
+            (harness.id(), cwd, brought)
+        };
+        self.files_found = tokio::task::spawn_blocking(find).await.ok();
+    }
+
     /// Starts the agent, unless it runs. What the project's files bring for
     /// it comes back when the person has to be asked about that first: then
     /// it isn't started.
@@ -2513,10 +2553,15 @@ impl ThreadActor {
             )
         })?;
         let full = self.thread.permission_mode == Some(PermissionMode::FullAccess);
-        let brought = self
-            .core
-            .project_files(&*harness, Path::new(&self.thread.cwd));
         let id = &self.thread.harness;
+        let found = self.files_found.take();
+        let found = found.filter(|(agent, cwd, _)| agent == id && *cwd == self.thread.cwd);
+        let brought = match found {
+            Some((_, _, brought)) => brought,
+            None => self
+                .core
+                .project_files(&*harness, Path::new(&self.thread.cwd)),
+        };
         let answered = self
             .files_answered
             .as_ref()

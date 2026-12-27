@@ -1666,7 +1666,10 @@ impl Host {
                     (None, Some(words)) => Answer::Words(words),
                     (None, None) => return Begun::no(NOT_WAITING),
                 };
-                let told = self.work.asks.answer(&thread, &request, answer, is_phone);
+                let ask = self.work.asks.of(&thread).first();
+                let item = ask.and_then(|ask| self.live.get(&thread)?.chat.step_of(ask));
+                let asks = &mut self.work.asks;
+                let told = asks.answer(&thread, &request, answer, is_phone, item);
                 self.told(&thread, told, now)
             }
             Asked::Move {

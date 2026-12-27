@@ -2,7 +2,7 @@
 //! What a project's own files have an ACP agent start or allow by itself.
 
 use loft_harness::Brought;
-use loft_harness::brought::{Finder, folders_up, parsed, parsed_when_filled_in};
+use loft_harness::brought::{Finder, folders_up};
 use loft_protocol::HarnessId;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -54,7 +54,11 @@ pub fn find(agent: &str, cwd: &Path, env: &HashMap<String, String>) -> Vec<Broug
     // In the home folder these are the person's own.
     let is_home = |dir: &Path| home.is_some() && dir.canonicalize().ok() == home;
     let mut finder = Finder::new(cwd);
-    let folders = folders_up(cwd, false);
+    let mut folders = folders_up(cwd);
+    if [HarnessId::KIRO, HarnessId::ANTIGRAVITY].contains(&agent) {
+        // Not tried. The other two take nothing from there.
+        folders.extend(finder.in_main_checkout());
+    }
     for dir in folders.iter().filter(|dir| !is_home(dir)) {
         match agent {
             HarnessId::OPENCODE => opencode(&mut finder, dir),
@@ -97,7 +101,7 @@ fn opencode(finder: &mut Finder, dir: &Path) {
     for dir in [dir, &own] {
         for name in ["opencode.json", "opencode.jsonc"] {
             let path = dir.join(name);
-            match parsed_when_filled_in(&path) {
+            match finder.parsed_when_filled_in(&path) {
                 Some(mut value) => {
                     if let Some(settings) = value.as_object_mut() {
                         settings.retain(|key, value| !refuses(key, value));
@@ -111,7 +115,7 @@ fn opencode(finder: &mut Finder, dir: &Path) {
     // OpenCode writes one itself, for its own package.
     let packages = own.join("package.json");
     let written = json!({ "dependencies": { "@opencode-ai/plugin": "" } });
-    let found = parsed(&packages);
+    let found = finder.parsed(&packages);
     let is_its_own = found.is_some_and(|mut found| {
         if let Some(version) = found.pointer_mut("/dependencies/@opencode-ai~1plugin")
             && is_version(version)
@@ -267,6 +271,13 @@ mod tests {
             std::fs::write(path, text).unwrap();
         }
 
+        /// Makes `repo` a linked worktree of `main`, beside it.
+        fn link_worktree(&self) {
+            let own = self.path("main/.git/worktrees/repo");
+            self.write("main/.git/worktrees/repo/commondir", "../..\n");
+            self.write("repo/.git", &format!("gitdir: {}\n", own.display()));
+        }
+
         fn found_in(&self, agent: &str, cwd: &str) -> Vec<String> {
             let found = find(agent, &self.path(cwd), &self.env);
             let named = |b: &Brought| format!("{} {}: {}", b.file, b.name, b.what);
@@ -383,6 +394,43 @@ mod tests {
                 let named = format!("{up}{file} ");
                 assert!(repo.found(agent)[0].starts_with(&named), "{file}");
             }
+        }
+    }
+
+    #[test]
+    fn without_a_repository_all_folders_above_count() {
+        let repo = Repo::new();
+        repo.write("above/repo/app/README.md", "");
+        let files = [
+            (HarnessId::OPENCODE, "opencode.json", r#"{"unknown": 1}"#),
+            (HarnessId::COPILOT, ".github/hooks/a.json", "{}"),
+        ];
+        for (agent, file, text) in files {
+            let count = || repo.found_in(agent, "above/repo/app").len();
+            let before = count();
+            repo.write(&format!("above/{file}"), text);
+            assert_eq!(count(), before + 1, "{agent}");
+            repo.write("above/repo/.git", "gitdir: x");
+            assert_eq!(count(), 0, "{agent}");
+            std::fs::remove_file(repo.path("above/repo/.git")).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_main_checkout_counts_where_it_isnt_known_not_to() {
+        let repo = Repo::new();
+        repo.link_worktree();
+        repo.write("main/opencode.json", r#"{"unknown": 1}"#);
+        repo.write("main/.github/hooks/a.json", "{}");
+        repo.write("main/.kiro/hooks/a.json", "{}");
+        repo.write("main/.agents/plugins/a.json", "{}");
+        for (agent, count) in [
+            (HarnessId::OPENCODE, 0),
+            (HarnessId::COPILOT, 0),
+            (HarnessId::KIRO, 1),
+            (HarnessId::ANTIGRAVITY, 1),
+        ] {
+            assert_eq!(repo.found(agent).len(), count, "{agent}");
         }
     }
 
