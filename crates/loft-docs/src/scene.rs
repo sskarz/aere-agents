@@ -1,11 +1,14 @@
+// Changed for Aere Agents.
 //! What a slide looks like: its background and its shapes, placed.
 //!
 //! Lengths are in points (1/72 inch) on a slide of [`crate::Deck::size`];
 //! everything a shape inherits from its layout, master and theme is already
 //! resolved, so a renderer only has to scale and draw.
 
+use serde::{Deserialize, Serialize};
+
 /// An sRGB colour with alpha.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -22,7 +25,7 @@ impl Color {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub enum Fill {
     #[default]
     None,
@@ -43,7 +46,7 @@ pub enum Fill {
     Image(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Dash {
     #[default]
     Solid,
@@ -51,7 +54,7 @@ pub enum Dash {
     Dot,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Stroke {
     pub color: Color,
     pub width: f32,
@@ -61,7 +64,7 @@ pub struct Stroke {
     pub end_arrow: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Shadow {
     pub color: Color,
     pub blur: f32,
@@ -73,7 +76,7 @@ pub struct Shadow {
 
 /// One step of an outline, in the shape's own box: (0, 0) is its top left,
 /// (1, 1) its bottom right.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum PathCmd {
     Move(f32, f32),
     Line(f32, f32),
@@ -82,7 +85,7 @@ pub enum PathCmd {
     Close,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub enum Geometry {
     #[default]
     Rect,
@@ -93,7 +96,7 @@ pub enum Geometry {
     Path(Vec<PathCmd>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Shape {
     /// The shape's name in the file ("Title 1", "Picture 4").
     pub name: String,
@@ -147,7 +150,7 @@ impl Shape {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub enum ShapeKind {
     /// A drawn shape: geometry, fill, outline, maybe text.
     #[default]
@@ -162,7 +165,7 @@ pub enum ShapeKind {
 }
 
 /// Something made of shapes that counts as one thing on the slide.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Drawing {
     /// What it is, as a word: "chart", "diagram".
     pub what: String,
@@ -173,7 +176,7 @@ pub struct Drawing {
     pub shapes: Vec<Shape>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Picture {
     /// Names an entry of [`crate::Deck::images`].
     pub image: String,
@@ -182,21 +185,21 @@ pub struct Picture {
     pub crop: [f32; 4],
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Table {
     /// Column widths.
     pub columns: Vec<f32>,
     pub rows: Vec<TableRow>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct TableRow {
     pub height: f32,
     /// One cell per column, including the ones a merged cell covers.
     pub cells: Vec<TableCell>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct TableCell {
     /// How many columns the cell is wide; 0 for one covered by a cell that
     /// spans over it from the left.
@@ -211,7 +214,7 @@ pub struct TableCell {
     pub text: Option<TextBody>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Anchor {
     #[default]
     Top,
@@ -219,7 +222,7 @@ pub enum Anchor {
     Bottom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Align {
     #[default]
     Left,
@@ -227,7 +230,7 @@ pub enum Align {
     Right,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct TextBody {
     /// Space kept free inside the shape: left, top, right, bottom.
     pub insets: [f32; 4],
@@ -241,7 +244,7 @@ pub struct TextBody {
     pub paragraphs: Vec<Paragraph>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Paragraph {
     pub align: Align,
     /// Where the text starts, from the left inset.
@@ -259,7 +262,7 @@ pub struct Paragraph {
     pub size: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum LineSpacing {
     /// A multiple of the font's natural line height.
     Multiple(f32),
@@ -273,7 +276,7 @@ impl Default for LineSpacing {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bullet {
     /// The character, or the number with its punctuation ("3.").
     pub text: String,
@@ -285,7 +288,7 @@ pub struct Bullet {
     pub scale: f32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     /// A line break inside a paragraph is a run of `"\n"`.
     pub text: String,
@@ -301,7 +304,7 @@ pub struct Run {
 
 /// A slide as drawn: the background, then the shapes from back to front
 /// (master, layout, slide).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Scene {
     pub background: Fill,
     pub shapes: Vec<Shape>,

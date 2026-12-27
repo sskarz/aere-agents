@@ -15,6 +15,7 @@ use crate::panel::slides::{self, Marks, PIN, Pointer, Spot};
 use crate::pictures::SafeImage;
 use crate::spinner::Spinner;
 use crate::theme::Palette;
+use aere_reader::{Opened, Pdf};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::text::{TextView, TextViewState};
@@ -28,8 +29,7 @@ use gpui_kit::{
     WeakEntity, Window, canvas, div, img, point, prelude::FluentBuilder as _, px, relative, size,
     uniform_list,
 };
-use loft_docs::pdf::PdfDoc;
-use loft_docs::{Cell, Document, EmbeddedImage, Sheet};
+use loft_docs::{Cell, EmbeddedImage, Sheet};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -136,7 +136,7 @@ enum State {
         images: Arc<HashMap<String, SafeImage>>,
     },
     Pdf {
-        doc: Arc<PdfDoc>,
+        doc: Arc<Pdf>,
         pages: Vec<PageSlot>,
     },
     Error(String),
@@ -332,7 +332,7 @@ impl DocPreview {
         // Parse off the main thread; big workbooks take a moment.
         let task = cx
             .background_executor()
-            .spawn(async move { loft_docs::load_bytes(kind, &ext, &bytes) });
+            .spawn(async move { aere_reader::open(kind, &ext, bytes) });
         cx.spawn(async move |this: WeakEntity<Self>, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -1351,17 +1351,17 @@ impl DocPreview {
         .detach();
     }
 
-    fn build(&mut self, doc: Document, cx: &mut Context<Self>) -> State {
+    fn build(&mut self, doc: Opened, cx: &mut Context<Self>) -> State {
         match doc {
-            Document::Word(w) => State::Word {
+            Opened::Word(w) => State::Word {
                 md: cx.new(|cx| TextViewState::markdown(&w.markdown, cx).selectable(true)),
                 images: Arc::new(image_map(&w.images)),
             },
-            Document::Spreadsheet(book) => State::Sheets {
+            Opened::Spreadsheet(book) => State::Sheets {
                 sheets: book.sheets.into_iter().filter(|s| !s.hidden).collect(),
                 active: 0,
             },
-            Document::Slides(deck) => {
+            Opened::Slides(deck) => {
                 let images = Arc::new(image_map(&deck.images));
                 let slides = deck
                     .slides
@@ -1386,7 +1386,7 @@ impl DocPreview {
                     images,
                 }
             }
-            Document::Pdf(doc) => State::Pdf {
+            Opened::Pdf(doc) => State::Pdf {
                 pages: doc.pages.iter().map(|_| PageSlot::default()).collect(),
                 doc: Arc::new(doc),
             },

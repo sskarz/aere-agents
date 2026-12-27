@@ -82,7 +82,6 @@ zerofrom = { version = "0.1", default-features = false, features = ["alloc", "de
 zerotrie = { version = "0.2", default-features = false, features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11", default-features = false, features = ["alloc", "derive", "yoke"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
-zune-jpeg = { version = "0.5" }
 
 [build-dependencies]
 aho-corasick = { version = "1" }

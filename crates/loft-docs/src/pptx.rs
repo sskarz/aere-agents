@@ -1,7 +1,8 @@
+// Changed for Aere Agents.
 //! PresentationML (`.pptx`) → one Markdown body per slide, plus the slide as
 //! drawn ([`crate::slide_scene`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context as _;
 use quick_xml::events::{BytesStart, Event};
@@ -30,10 +31,13 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<Deck> {
 
     let mut scenes = SceneBuilder::new(&pres);
     let mut slides = Vec::new();
+    let mut words = md::MAX_BYTES;
     for (i, part) in parts.iter().take(MAX_SLIDES).enumerate() {
         let mut slide = parse_slide(&mut pkg, &mut scenes.images, part, i + 1)
             .with_context(|| format!("malformed slide {part}"))?;
         slide.scene = scenes.build(&mut pkg, part, i + 1);
+        md::cut(&mut slide.markdown, words);
+        words = words.saturating_sub(slide.markdown.len());
         slides.push(slide);
     }
     Ok(Deck {
@@ -46,13 +50,14 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<Deck> {
 /// Slide parts in presentation order, from `p:sldIdLst`.
 fn slide_order(pres: &str, rels: &Rels) -> anyhow::Result<Vec<String>> {
     let mut parts = Vec::new();
+    let mut seen = HashSet::new();
     let mut x = Xml::new(pres);
     loop {
         match x.next()? {
             Event::Start(e) if local(&e) == "sldId" => {
                 if let Some(rel) = attr_prefixed(&e, "id").and_then(|id| rels.get(&id))
                     && !rel.external
-                    && !parts.contains(&rel.target)
+                    && seen.insert(&rel.target)
                 {
                     parts.push(rel.target.clone());
                 }

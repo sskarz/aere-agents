@@ -549,7 +549,6 @@ mod imp {
     use loft_protocol::{Request, Response, UiFiles};
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::sync::Arc;
     use std::time::{Duration, SystemTime};
     use tokio::sync::mpsc::UnboundedReceiver;
 

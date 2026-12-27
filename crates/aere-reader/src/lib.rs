@@ -1,0 +1,114 @@
+//! Reads documents (Word, spreadsheets, slides, PDF) in a process of its own.
+//!
+//! A document can come from anyone, and what reads it is a lot of code by many people. A file of a few kilobytes can ask for more
+//! memory than there is, and an allocation that fails ends the whole program. So the app starts itself once more as a reader
+//! ([`is_reader`], [`serve`]), hands it the file and gets back what to show. The reader may use so much memory ([`Limits`]) and take so
+//! long; if it goes past that or falls over, that document isn't shown and the app goes on. What a document took is gone from memory
+//! with its reader.
+//!
+//! A program that wants this
+//!
+//! - has [`Memory`] as its global allocator, or [`serve`] refuses to work,
+//! - calls [`serve`] first thing in `main` if [`is_reader`] says so,
+//! - and else [`read_in_own_process`] once. Without it, and in a browser, documents are read in the program itself.
+//!
+//! The reader of a PDF stays for the next page and ends by itself when none is asked for ([`Limits::idle`]).
+
+#![deny(clippy::undocumented_unsafe_blocks)]
+
+use loft_docs::pdf::{PageImage, PageText, PdfDoc, Pin};
+use loft_docs::{Deck, DocKind, Document, WordDoc, Workbook};
+
+#[cfg(not(target_family = "wasm"))]
+mod memory;
+#[cfg(not(target_family = "wasm"))]
+mod process;
+
+#[cfg(not(target_family = "wasm"))]
+pub use memory::Memory;
+#[cfg(not(target_family = "wasm"))]
+pub use process::{Limits, Program, is_reader, read_in_own_process, serve};
+
+/// What a file turned out to hold.
+#[derive(Debug)]
+pub enum Opened {
+    Word(WordDoc),
+    Spreadsheet(Workbook),
+    Slides(Deck),
+    Pdf(Pdf),
+}
+
+impl From<Document> for Opened {
+    fn from(document: Document) -> Self {
+        match document {
+            Document::Word(word) => Self::Word(word),
+            Document::Spreadsheet(book) => Self::Spreadsheet(book),
+            Document::Slides(deck) => Self::Slides(deck),
+            Document::Pdf(pdf) => Self::Pdf(Pdf {
+                pages: pdf.pages.clone(),
+                truncated: pdf.truncated,
+                source: Source::Here(pdf),
+            }),
+        }
+    }
+}
+
+/// An open PDF file. Its pages are drawn and read when they are asked for.
+#[derive(Debug)]
+pub struct Pdf {
+    /// Width and height of each page in points, as shown.
+    pub pages: Vec<(f32, f32)>,
+    /// The file has more pages than `pages` lists.
+    pub truncated: bool,
+    source: Source,
+}
+
+#[derive(Debug)]
+enum Source {
+    Here(PdfDoc),
+    #[cfg(not(target_family = "wasm"))]
+    Process(Box<process::Reader>),
+}
+
+impl Pdf {
+    /// See [`PdfDoc::page_text`].
+    pub fn page_text(&self, index: usize) -> anyhow::Result<PageText> {
+        match &self.source {
+            Source::Here(pdf) => pdf.page_text(index),
+            #[cfg(not(target_family = "wasm"))]
+            Source::Process(reader) => reader.page_text(index),
+        }
+    }
+
+    /// See [`PdfDoc::render`].
+    pub fn render(&self, index: usize, scale: f32) -> anyhow::Result<PageImage> {
+        match &self.source {
+            Source::Here(pdf) => pdf.render(index, scale),
+            #[cfg(not(target_family = "wasm"))]
+            Source::Process(reader) => reader.render(index, scale),
+        }
+    }
+
+    /// See [`PdfDoc::render_marked_png`].
+    pub fn render_marked_png(
+        &self,
+        index: usize,
+        width: u32,
+        pins: &[Pin],
+    ) -> anyhow::Result<Vec<u8>> {
+        match &self.source {
+            Source::Here(pdf) => pdf.render_marked_png(index, width, pins),
+            #[cfg(not(target_family = "wasm"))]
+            Source::Process(reader) => reader.render_marked_png(index, width, pins),
+        }
+    }
+}
+
+/// Read a document. Takes as long as it takes: not for a window's own thread. `ext` is the file name's, see [`loft_docs::load_bytes`].
+pub fn open(kind: DocKind, ext: &str, bytes: Vec<u8>) -> anyhow::Result<Opened> {
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(program) = process::program() {
+        return program.open(kind, ext, bytes);
+    }
+    loft_docs::load_bytes(kind, ext, &bytes).map(Opened::from)
+}
