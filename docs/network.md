@@ -15,7 +15,8 @@ Without a press of a button, once there is a reason:
 | `gh api user` (the account's name) | GitHub, as the person's own `gh` is signed in | The window for a new project is opened | Don't install `gh`, or sign it out |
 | `gh pr view` | GitHub, as the person's own `gh` is signed in | After a turn of a thread with a branch of its own. While its pull request is open also when the engine starts, then every 20 seconds to 5 minutes | Don't install `gh`, or sign it out |
 | A chat's title and the suggested next message | The agent's maker, through the agent's own program | After a chat's first message, and after a turn | `[titles] generate = false`, `[threads] suggest_next = false` |
-| A plan's limits | The agent's maker, through the agent's own program | Settings ▸ Usage is open, or the pointer is on the gauge in a chat | Settings ▸ Agents: turn the agent off |
+| A plan's limits | The agent's maker, through the agent's own program | Settings ▸ Usage is open, or the pointer is on the gauge in a chat. After a turn, that chat's agent; and the other agents too once it is nearly used up, to see who could go on. An agent is never asked with a message to its model | Settings ▸ Agents: turn the agent off |
+| A chat, to the agent that goes on with it (off unless turned on) | That agent's maker, through the agent's own program | The agent before is nearly used up, or a limit stopped it | Settings ▸ Threads ▸ When an agent runs low: Ask me |
 | Automations | The agent's maker, through the agent's own program | At the time the person set | Turn the automation off |
 | Going on when a plan's limit is over (off unless turned on) | The agent's maker, through the agent's own program | When the limit is reset | `[threads] resume_at_reset = false`, or the chat's own switch |
 | A window on another computer | That computer, through the person's `ssh` | An app opens, if it was open last time | Close that window |

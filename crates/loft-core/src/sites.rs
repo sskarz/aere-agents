@@ -272,6 +272,14 @@ impl Sites {
         lock(&self.0).remove(thread);
     }
 
+    /// Another agent goes on in the thread: no yes was given to it.
+    fn new_agent(&self, thread: &ThreadId) {
+        if let Some(answers) = lock(&self.0).get_mut(thread) {
+            answers.session.clear();
+            answers.turn.clear();
+        }
+    }
+
     /// Every yes is taken back. Whose they were.
     fn forget(&self) -> Vec<ThreadId> {
         let mut threads = lock(&self.0);
@@ -343,6 +351,25 @@ impl Core {
     /// The thread's agent may use less than before.
     pub(crate) fn sites_narrowed(self: &Arc<Self>, thread: &ThreadId) {
         self.pages.end_captures(thread, &*self.site_gate(thread));
+    }
+
+    /// The thread has another agent than the one the person said yes to.
+    pub(crate) fn sites_new_agent(self: &Arc<Self>, thread: &ThreadId) {
+        self.sites.new_agent(thread);
+        self.sites_narrowed(thread);
+    }
+
+    /// As if the person had said yes to `url` for the session.
+    #[cfg(test)]
+    pub(crate) fn allow_site_for_test(&self, thread: &ThreadId, url: &str) {
+        let site = Site::of(url).unwrap();
+        let yes = Some(DecisionKind::AllowSession);
+        assert!(self.sites.answered(thread, &site, yes));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn site_allowed_for_test(&self, thread: &ThreadId, url: &str) -> bool {
+        self.sites.allows(thread, &Site::of(url).unwrap())
     }
 
     /// The thread was deleted.

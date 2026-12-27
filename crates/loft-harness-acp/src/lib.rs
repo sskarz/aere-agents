@@ -650,7 +650,8 @@ impl Harness for AcpHarness {
             Some(b) => b,
             None => self.which(env)?,
         };
-        probe_antigravity_usage(&binary, env, self.auth_hint).map(Some)
+        let args = self.agent_args(&binary, env);
+        probe_antigravity_usage(&binary, &args, env, self.auth_hint).map(Some)
     }
 
     fn open_session(&self, cfg: SessionConfig) -> Result<SessionHandle> {
@@ -693,8 +694,12 @@ impl Harness for AcpHarness {
         let (mut handle, ends) = SessionHandle::pair();
         handle.pid = child.id();
         let agent = self.id.clone();
-        let usage_probe = (self.id == HarnessId::ANTIGRAVITY)
-            .then(|| (binary.clone(), cfg.env.clone(), self.auth_hint));
+        let usage_probe = (self.id == HarnessId::ANTIGRAVITY).then(|| AntigravityUsageProbe {
+            args: self.agent_args(&binary, &cfg.env),
+            binary: binary.clone(),
+            env: cfg.env.clone(),
+            auth_hint: self.auth_hint,
+        });
         let subagent_watcher = (self.id == HarnessId::ANTIGRAVITY)
             .then(|| subagents::antigravity_brain_dir(&cfg.env))
             .flatten()
@@ -732,135 +737,102 @@ impl Harness for AcpHarness {
     }
 }
 
-/// Ask Antigravity's CLI for its quota buckets via `agy --print /usage
-/// --output-format json` (uses zero tokens and refreshes its own OAuth
-/// sign-in). Sets `ANTIGRAVITY_REMOTE_OOB_AUTH=1` and aborts immediately if
-/// the CLI asks to sign in, so it never opens a browser window on its own.
+/// What Antigravity has left of its plan: its own `/usage`, asked in a
+/// conversation opened for it and deleted again (no tokens; `agy` reads the
+/// account's quota itself). Sent only where the agent lists the command: an
+/// older one would hand the word to the model. `ANTIGRAVITY_REMOTE_OOB_AUTH`
+/// keeps an `agy` that isn't signed in from opening a browser window.
+// Runs a CLI: never in a browser, so std's clock is fine here.
 #[allow(clippy::disallowed_methods)]
 fn probe_antigravity_usage(
     binary: &Path,
+    args: &[String],
     env: &HashMap<String, String>,
     auth_hint: Option<&str>,
 ) -> Result<serde_json::Value> {
-    use std::io::BufRead as _;
     let cwd = loft_config::private_temp_dir("agentloft-ask")?;
-    let mut cmd = std::process::Command::new(binary);
-    cmd.args(["--print", "/usage", "--output-format", "json"])
-        .current_dir(&cwd)
-        .env_clear()
-        .envs(env.iter())
-        .env("ANTIGRAVITY_REMOTE_OOB_AUTH", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child =
-        Asked::spawn(&mut cmd).with_context(|| format!("spawn {}", binary.display()))?;
-    let stdout = child.stdout.take().context("agy stdout")?;
-    let stderr = child.stderr.take().context("agy stderr")?;
-
-    enum Line {
-        Out(String),
-        Err(String),
-        Done,
-    }
-    let (tx, rx) = std::sync::mpsc::channel::<Line>();
-    let spawn_reader =
-        |stream: Box<dyn std::io::Read + Send>, is_err: bool, tx: std::sync::mpsc::Sender<Line>| {
-            std::thread::spawn(move || {
-                for line in std::io::BufReader::new(stream)
-                    .lines()
-                    .map_while(Result::ok)
-                {
-                    let msg = if is_err {
-                        Line::Err(line)
-                    } else {
-                        Line::Out(line)
-                    };
-                    if tx.send(msg).is_err() {
-                        break;
-                    }
-                }
-                let _ = tx.send(Line::Done);
-            });
-        };
-    spawn_reader(Box::new(stdout), false, tx.clone());
-    spawn_reader(Box::new(stderr), true, tx);
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let mut out_lines = Vec::new();
-    let mut err_lines = Vec::new();
-    let mut closed = 0;
-    while closed < 2 {
+    let mut env = env.clone();
+    env.insert("ANTIGRAVITY_REMOTE_OOB_AUTH".into(), "1".into());
+    let mut probe = AcpProbe::spawn(binary, args, &env, &cwd, auth_hint)?;
+    let init = probe.call(0, "initialize", translate::initialize_params(), |_| {})?;
+    let mut has_usage = false;
+    let session = probe.call(
+        1,
+        "session/new",
+        serde_json::json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
+        |v| has_usage |= lists_command(v, "usage"),
+    )?;
+    let id = session.get("sessionId").cloned().unwrap_or_default();
+    let deadline = std::time::Instant::now() + COMMANDS_WAIT;
+    while !has_usage {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match rx.recv_timeout(left) {
-            Ok(Line::Done) => closed += 1,
-            Ok(Line::Out(line)) => {
-                if looks_like_auth_prompt(&line) {
-                    anyhow::bail!("{}", auth_error(auth_hint));
-                }
-                out_lines.push(line);
-            }
-            Ok(Line::Err(line)) => {
-                if looks_like_auth_prompt(&line) {
-                    anyhow::bail!("{}", auth_error(auth_hint));
-                }
-                err_lines.push(line);
-            }
-            Err(_) => {
-                anyhow::bail!("Antigravity didn't answer `/usage`");
-            }
-        }
+        let Ok(message) = probe.rx.recv_timeout(left) else {
+            break;
+        };
+        has_usage = lists_command(&message, "usage");
     }
-    let status = child.wait().ok();
-    let joined = out_lines.join("\n");
-    let parsed = serde_json::from_str::<serde_json::Value>(&joined)
-        .ok()
-        .or_else(|| {
-            out_lines
-                .iter()
-                .rev()
-                .find_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+    if !has_usage {
+        probe.close_session(2, &init, &id);
+        anyhow::bail!("This Antigravity doesn't say what is left of its plan. Update it.");
+    }
+    let mut text = String::new();
+    let asked = probe.call(
+        2,
+        "session/prompt",
+        serde_json::json!({ "sessionId": id, "prompt": [{ "type": "text", "text": "/usage" }] }),
+        |v| {
+            if let Some(chunk) = v
+                .pointer("/params/update")
+                .filter(|u| u["sessionUpdate"] == "agent_message_chunk")
+                .and_then(|u| u.pointer("/content/text"))
+                .and_then(serde_json::Value::as_str)
+                && text.len() + chunk.len() <= MAX_USAGE_TEXT
+            {
+                text.push_str(chunk);
+            }
+        },
+    );
+    probe.close_session(3, &init, &id);
+    asked?;
+    // Nothing in a form known here (an API key has no plan either).
+    Ok(aere_limits::antigravity_from_text(&text, |at| {
+        use chrono::TimeZone as _;
+        let at = chrono::Local.from_local_datetime(&at).earliest()?;
+        Some(at.timestamp_millis())
+    })
+    .unwrap_or_else(
+        || serde_json::json!({ "command": { "name": "usage", "data": { "groups": [] } } }),
+    ))
+}
+
+/// The most of an answer to `/usage` that is kept.
+const MAX_USAGE_TEXT: usize = 64 * 1024;
+
+/// Whether `message` is a list of commands with `name` in it.
+fn lists_command(message: &serde_json::Value, name: &str) -> bool {
+    commands_update(message)
+        .and_then(|u| u.get("availableCommands"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|all| all.iter().any(|c| c["name"] == name))
+}
+
+#[derive(Clone)]
+struct AntigravityUsageProbe {
+    binary: PathBuf,
+    args: Vec<String>,
+    env: std::sync::Arc<HashMap<String, String>>,
+    auth_hint: Option<&'static str>,
+}
+
+impl AntigravityUsageProbe {
+    /// Answers `reply` once `agy` has; the session goes on meanwhile.
+    fn ask(self, reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>) {
+        tokio::task::spawn_blocking(move || {
+            let res = probe_antigravity_usage(&self.binary, &self.args, &self.env, self.auth_hint);
+            let _ = reply.send(res.map_err(|e| e.to_string()));
         });
-    if let Some(v) = parsed
-        && v.pointer("/command/data/groups")
-            .and_then(serde_json::Value::as_array)
-            .is_some()
-    {
-        return Ok(v);
-    }
-    // `agy` exits with code 2 when connected with GEMINI_API_KEY (no plan quota).
-    if status.and_then(|s| s.code()) == Some(2) {
-        return Ok(serde_json::json!({
-            "command": { "name": "usage", "data": { "groups": [] } }
-        }));
-    }
-    let detail = err_lines
-        .iter()
-        .chain(out_lines.iter())
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .cloned()
-        .unwrap_or_else(|| "Antigravity returned no usage report".into());
-    anyhow::bail!("{detail}");
-}
-
-fn looks_like_auth_prompt(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    lower.contains("authentication required") || lower.contains("waiting for authentication")
-}
-
-fn auth_error(hint: Option<&str>) -> String {
-    match hint {
-        Some(h) => format!("Authentication required — {h}"),
-        None => "Authentication required".to_owned(),
     }
 }
-
-type AntigravityUsageProbe = (
-    PathBuf,
-    std::sync::Arc<HashMap<String, String>>,
-    Option<&'static str>,
-);
 
 enum RunEnd {
     Shutdown(ChildStdin),
@@ -940,13 +912,9 @@ async fn run(
                     Some(SessionCommand::StopSubagent(_)) => vec![],
                     Some(SessionCommand::Query { kind, reply }) => {
                         if kind == loft_protocol::AgentInfoKind::Usage
-                            && let Some((bin, env, hint)) = usage_probe.clone()
+                            && let Some(probe) = usage_probe.clone()
                         {
-                            tokio::task::spawn_blocking(move || {
-                                let res = probe_antigravity_usage(&bin, &env, hint)
-                                    .map_err(|e| e.to_string());
-                                let _ = reply.send(res);
-                            });
+                            probe.ask(reply);
                             vec![]
                         } else if kind == loft_protocol::AgentInfoKind::Context && t.is_kiro {
                             context_waiters.push(reply);
@@ -954,6 +922,12 @@ async fn run(
                         } else {
                             vec![]
                         }
+                    }
+                    Some(SessionCommand::Limits { reply }) => {
+                        if let Some(probe) = usage_probe.clone() {
+                            probe.ask(reply);
+                        }
+                        vec![]
                     }
                     Some(SessionCommand::Respond {
                         native_request_id,
@@ -1321,52 +1295,107 @@ read l
         assert!(!mentions_flag("--acpx", "--acp"));
     }
 
+    /// A stand-in `agy acp` with these commands and this answer to
+    /// `/usage`, and what it was sent.
     #[cfg(unix)]
-    #[test]
-    fn antigravity_plan_limits_parses_usage_json() {
-        let dir =
-            loft_config::private_temp_dir(&format!("agentloft-agy-limits-{}", std::process::id()))
-                .unwrap();
-        let fake = dir.join("agy");
-        let fixture = include_str!("../fixtures/antigravity-1.5.14-usage.json").trim();
-        loft_config::write_program(&fake,
+    fn stand_in_agy(
+        commands: &str,
+        answer: &str,
+    ) -> (tempfile::TempDir, Result<serde_json::Value>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, log) = (dir.path().join("agy"), dir.path().join("sent"));
+        let answer = serde_json::json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "S", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}}}});
+        let commands = format!(
+            r#"{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"S","update":{{"sessionUpdate":"available_commands_update","availableCommands":{commands}}}}}}}"#
+        );
+        std::fs::write(dir.path().join("answer"), format!("{answer}\n")).unwrap();
+        std::fs::write(dir.path().join("commands"), format!("{commands}\n")).unwrap();
+        loft_config::write_program(
+            &fake,
             format!(
-                "#!/bin/sh\n[ \"$ANTIGRAVITY_REMOTE_OOB_AUTH\" = 1 ] || exit 9\n[ \"$1\" = --print ] && [ \"$2\" = /usage ] || exit 1\nprintf '%s\\n' '{}'\n",
-                fixture.replace('\'', "'\\''")
+                r#"#!/bin/sh
+[ "$*" = acp ] && [ "$ANTIGRAVITY_REMOTE_OOB_AUTH" = 1 ] || exit 9
+cd '{dir}'
+while read -r line; do
+  printf '%s\n' "$line" >> sent
+  case "$line" in
+    *'"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"agentCapabilities":{{"sessionCapabilities":{{"delete":{{}}}}}}}}}}' ;;
+    *'"session/new"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"sessionId":"S"}}}}'; cat commands ;;
+    *'"session/prompt"'*) cat answer; printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"stopReason":"end_turn"}}}}' ;;
+    *'"session/delete"'*) id=3; case "$(cat sent)" in *session/prompt*) ;; *) id=2 ;; esac
+      printf '%s\n' '{{"jsonrpc":"2.0","id":'$id',"result":{{}}}}' ;;
+  esac
+done
+"#,
+                dir = dir.path().display()
             ),
-        ).unwrap();
+        )
+        .unwrap();
         let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
         let info = AcpHarness::antigravity()
             .plan_limits(&env, Some(fake))
-            .unwrap()
-            .expect("antigravity reports limits");
+            .map(|info| info.expect("antigravity reports limits"));
+        let sent = std::fs::read_to_string(log).unwrap_or_default();
+        (dir, info, sent)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_is_asked_with_its_own_usage_command() {
+        let answer = "### Quota\n- **Gemini Models**\n  - Weekly Limit Remaining: 74%\n";
+        let (_dir, info, sent) = stand_in_agy(r#"[{"name":"help"},{"name":"usage"}]"#, answer);
+        let bucket = "/command/data/groups/0/buckets/0/remaining_fraction";
         assert_eq!(
-            info.pointer("/command/data/groups/0/buckets/0/id")
-                .and_then(serde_json::Value::as_str),
-            Some("gemini-weekly")
+            info.unwrap().pointer(bucket),
+            Some(&serde_json::json!(0.74))
         );
-        // Non-Antigravity ACP agents return None.
+        assert_eq!(sent.matches("session/prompt").count(), 1, "{sent}");
+        assert!(sent.contains(r#""text":"/usage""#), "{sent}");
+        // The conversation it was asked in is gone again.
+        assert!(sent.contains("session/delete"), "{sent}");
+        // An API key has no plan, so no quota.
+        let (_dir, info, _) = stand_in_agy(r#"[{"name":"usage"}]"#, "### Session\n- Context: 0");
+        assert_eq!(
+            info.unwrap().pointer("/command/data/groups"),
+            Some(&serde_json::json!([]))
+        );
+        // Other ACP agents don't say.
+        let env = HashMap::new();
         assert!(
             AcpHarness::opencode()
                 .plan_limits(&env, None)
                 .unwrap()
                 .is_none()
         );
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// One without the command would hand `/usage` to the model.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_antigravity_is_not_asked() {
+        let (_dir, info, sent) = stand_in_agy(r#"[{"name":"help"}]"#, "words of a model");
+        assert!(info.unwrap_err().to_string().contains("Update it"));
+        assert!(!sent.contains("session/prompt"), "{sent}");
+        assert!(sent.contains("session/delete"), "{sent}");
     }
 
     #[cfg(unix)]
     #[test]
-    fn antigravity_plan_limits_aborts_on_auth_prompt() {
-        let dir = loft_config::private_temp_dir(&format!(
-            "agentloft-agy-auth-limits-{}",
-            std::process::id()
-        ))
+    fn antigravity_not_signed_in_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("agy");
+        loft_config::write_program(
+            &fake,
+            r#"#!/bin/sh
+read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{}}'
+read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}'
+read -r line
+"#,
+        )
         .unwrap();
-        let fake = dir.join("agy");
-        loft_config::write_program(&fake,
-            "#!/bin/sh\necho 'Authentication required. Please visit the URL to log in:'\nsleep 30\n",
-        ).unwrap();
         let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
         let err = AcpHarness::antigravity()
             .plan_limits(&env, Some(fake))
@@ -1374,33 +1403,6 @@ read l
             .to_string();
         assert!(err.contains("Authentication required"), "{err}");
         assert!(err.contains("agy acp --login"), "{err}");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn antigravity_plan_limits_api_key_exit_code_2_has_no_limits() {
-        let dir =
-            loft_config::private_temp_dir(&format!("agentloft-agy-apikey-{}", std::process::id()))
-                .unwrap();
-        let fake = dir.join("agy");
-        loft_config::write_program(
-            &fake,
-            "#!/bin/sh\necho 'No account quota when using GEMINI_API_KEY' >&2\nexit 2\n",
-        )
-        .unwrap();
-        let env: HashMap<String, String> = [("PATH".into(), "/usr/bin:/bin".into())].into();
-        let info = AcpHarness::antigravity()
-            .plan_limits(&env, Some(fake))
-            .unwrap()
-            .expect("empty groups");
-        assert_eq!(
-            info.pointer("/command/data/groups")
-                .and_then(serde_json::Value::as_array)
-                .map(Vec::len),
-            Some(0)
-        );
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

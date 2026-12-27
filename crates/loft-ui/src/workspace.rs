@@ -5006,6 +5006,9 @@ impl WorkspaceView {
             .collect();
         let asked = model.open_requests().count();
         let waiting = pinned.is_empty() && asked > 0;
+        let pinned: Vec<AnyElement> = (pinned.into_iter())
+            .chain(crate::picks_up::low_card(model, &self.store, p))
+            .collect();
         // Nothing said yet, and nothing waiting to be.
         let empty = model.items.is_empty()
             && !state

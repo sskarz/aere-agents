@@ -305,6 +305,18 @@ impl Translator {
         (id, v)
     }
 
+    /// Ask only for the plan's limits: without `skip_behaviors` Claude also
+    /// reads its old conversations to say what used them up.
+    pub fn limits(&mut self) -> (String, Value) {
+        let id = self.next_request_id();
+        self.queries.insert(id.clone());
+        let v = json!({
+            "type": "control_request", "request_id": id,
+            "request": {"subtype": "get_usage", "skip_behaviors": true}
+        });
+        (id, v)
+    }
+
     /// Stop the subagent started by tool call `tool_id`.
     pub fn stop_subagent(&mut self, tool_id: &str) -> Vec<Out> {
         let Some(task) = self.tasks.get(tool_id).cloned() else {
@@ -1729,6 +1741,23 @@ pub fn models(response: &Value) -> Vec<loft_protocol::ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_limits_are_asked_for_without_what_used_them_up() {
+        let mut t = Translator::new();
+        let (id, asked) = t.limits();
+        assert_eq!(
+            asked["request"],
+            json!({"subtype": "get_usage", "skip_behaviors": true})
+        );
+        let answer = json!({"type": "control_response", "response": {"subtype": "success",
+            "request_id": id, "response": {"rate_limits": {"limits": []}}}});
+        let out = t.on_line(&answer.to_string());
+        assert!(
+            matches!(out.as_slice(), [Out::Reply { request_id: to, result: Ok(v) }] if *to == id && v["rate_limits"].is_object()),
+            "{out:?}"
+        );
+    }
 
     #[test]
     fn model_catalog_from_initialize() {

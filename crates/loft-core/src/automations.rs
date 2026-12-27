@@ -344,6 +344,8 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
             automation_id: Some(a.id.clone()),
             pull_request: None,
             landed: false,

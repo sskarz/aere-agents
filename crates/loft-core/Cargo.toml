@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+aere-limits.workspace = true
 loft-protocol.workspace = true
 loft-view.workspace = true
 loft-page-script.workspace = true

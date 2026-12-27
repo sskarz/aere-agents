@@ -16,6 +16,7 @@ mod handoff;
 mod item_pages;
 mod limits;
 mod pages;
+mod plan_use;
 mod ports;
 mod prompts;
 mod pull_requests;
@@ -296,6 +297,8 @@ pub struct Core {
     /// Recent plan-limits reports per harness (short TTL; `refresh: true`
     /// bypasses it).
     plan_limits: Mutex<HashMap<String, (std::time::Instant, serde_json::Value)>>,
+    /// What the agents have used of their plans (`plan_use.rs`).
+    plan_use: plan_use::PlanUse,
     /// Worktree setup commands to run before a thread's first prompt.
     pending_setup: Mutex<HashMap<ThreadId, String>>,
     /// The worktree setup command the user allowed per project (by id),
@@ -526,6 +529,7 @@ impl Core {
             models_listed: Mutex::new(Default::default()),
             commands: Mutex::new(HashMap::new()),
             plan_limits: Mutex::new(HashMap::new()),
+            plan_use: Default::default(),
             pending_setup: Mutex::new(HashMap::new()),
             setup_approved: Mutex::new(HashMap::new()),
             pending_notes: Mutex::new(HashMap::new()),
@@ -1095,6 +1099,7 @@ impl Core {
                 "this agent doesn't report plan limits",
             ));
         };
+        self.plan_use.heard(harness, &info);
         lock(&self.plan_limits).insert(
             harness.as_str().to_owned(),
             (std::time::Instant::now(), info.clone()),
@@ -1893,6 +1898,10 @@ impl Core {
             }
             Request::SendQueued { thread_id, id } => {
                 self.thread_call(&thread_id, |reply| ThreadCmd::SendQueued { id, reply })
+                    .await
+            }
+            Request::HandOff { thread_id, to } => {
+                self.thread_call(&thread_id, |reply| ThreadCmd::HandOff { to, reply })
                     .await
             }
             Request::ResumeAtReset { thread_id, on } => {
@@ -2848,6 +2857,8 @@ impl Core {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
             automation_id: None,
             pull_request: None,
             landed: false,

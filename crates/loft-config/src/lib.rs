@@ -472,6 +472,11 @@ pub struct ThreadsConfig {
     /// A thread its agent's usage limit stopped carries on by itself when
     /// the limit resets (each thread can also be told to, one at a time).
     pub resume_at_reset: bool,
+    /// An agent is nearly out of its plan, or its limit stopped it: `ask`
+    /// whether another goes on, or hand the thread over without a question,
+    /// to the one with the most left (`most_left`) or to one agent (its
+    /// id). The other agent's maker then gets the conversation.
+    pub when_low: String,
     /// After each turn, offer the agent's guess at the next message in the
     /// empty composer (Tab takes it). The agent is asked once, the way
     /// thread titles are written.
@@ -486,6 +491,7 @@ impl Default for ThreadsConfig {
             compact_idle_minutes: 60,
             compact_min_tokens: 100_000,
             resume_at_reset: false,
+            when_low: "ask".into(),
             suggest_next: true,
         }
     }

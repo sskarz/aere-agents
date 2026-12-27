@@ -204,6 +204,11 @@ async fn run(
                         waiting.insert(query, reply);
                         outs
                     }
+                    Some(SessionCommand::Limits { reply }) => {
+                        let (query, outs) = t.limits();
+                        waiting.insert(query, reply);
+                        outs
+                    }
                     Some(SessionCommand::Respond { native_request_id, decision, reply }) => {
                         t.respond(&native_request_id, decision, reply)
                     }

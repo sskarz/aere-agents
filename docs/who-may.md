@@ -121,6 +121,7 @@ Add it to `Request`, and it doesn't build until `Core::handle_agent` and `Core::
 | `move_queued` | no | yes | |
 | `send_queued` | no | yes | |
 | `resume_at_reset` | no | yes | |
+| `hand_off` | no | yes | |
 | `interrupt` | asks unless started | yes | Stops the running turn |
 | `stop_subagent` | no | yes | |
 | `respond_request` | no | yes | The person's answer to an approval or a question |

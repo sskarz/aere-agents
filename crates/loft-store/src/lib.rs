@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! SQLite persistence (ADR-0006).
 //!
 //! Domain events are appended to `events` and applied to projection tables in
@@ -898,6 +899,8 @@ mod tests {
             draft: None,
             waiting_on: Vec::new(),
             limit: None,
+            low: None,
+            ran_low: false,
             automation_id: None,
             pull_request: None,
             landed: false,

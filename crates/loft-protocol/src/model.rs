@@ -1,3 +1,4 @@
+// Changed for Aere Agents.
 //! Domain model shared over the wire (PLAN §1.4).
 
 use crate::ids::*;
@@ -195,6 +196,14 @@ pub struct Thread {
     /// next turn starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<LimitStop>,
+    /// The agent has nearly used up its plan, or a limit stopped it: which
+    /// agents could go on in its place (`Request::HandOff`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low: Option<LowUsage>,
+    /// The person's setting has just changed the agent, because the one
+    /// before ran low: said with the next message (`ItemBody::Handoff`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ran_low: bool,
     /// Started by this automation (one of its runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_id: Option<AutomationId>,
@@ -287,6 +296,8 @@ impl Thread {
             draft,
             waiting_on,
             limit,
+            low,
+            ran_low,
             automation_id,
             pull_request,
             landed,
@@ -315,6 +326,8 @@ impl Thread {
             draft: draft.clone(),
             waiting_on: waiting_on.clone(),
             limit: *limit,
+            low: low.clone(),
+            ran_low: *ran_low,
             automation_id: automation_id.clone(),
             pull_request: pull_request.clone(),
             landed: *landed,
@@ -463,6 +476,49 @@ pub struct LimitStop {
     /// Carry on by itself when it resets (`Request::ResumeAtReset`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume: bool,
+}
+
+/// What an agent that takes over was told, in short (`ItemBody::Handoff`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Told {
+    /// The first thing the person asked for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub asked: String,
+    /// The last, if there was more than one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last: String,
+    /// What the agent before said last.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub got_to: String,
+}
+
+/// `Thread::low`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LowUsage {
+    /// Percent used of the limit that ends its work first. `None`: a limit
+    /// stopped it, and that is all it said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u8>,
+    /// When that limit resets, if the agent said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    /// Who could go on, the one with the most left first. Empty: nobody
+    /// has enough.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub others: Vec<OtherAgent>,
+    /// The person stays with this agent: not offered again before the limit
+    /// has reset or stops the agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub staying: bool,
+}
+
+/// An agent that could go on with a thread (`LowUsage::others`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OtherAgent {
+    pub harness: HarnessId,
+    /// Percent of its plan left; `None`: the agent doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<u8>,
 }
 
 /// A message waiting in a thread's queue: sent, in order, as each turn
@@ -776,6 +832,17 @@ pub enum ItemBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivery: Option<HandoffDelivery>,
         text: String,
+        /// `text` in short, for the person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        told: Option<Told>,
+        /// The person's setting changed the agent, because the one before
+        /// ran low (`[threads] when_low`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ran_low: bool,
+        /// The new agent goes on with a turn that a limit ended: the message
+        /// after this is the engine's, not the person's.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        carries_on: bool,
     },
     UserMessage {
         text: String,

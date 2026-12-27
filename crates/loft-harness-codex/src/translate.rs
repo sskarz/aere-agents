@@ -63,7 +63,7 @@ pub enum QueryPart {
 }
 
 impl QueryPart {
-    const ALL: [QueryPart; 3] = [QueryPart::Account, QueryPart::RateLimits, QueryPart::Usage];
+    const ALL: &[QueryPart] = &[QueryPart::Account, QueryPart::RateLimits, QueryPart::Usage];
 
     fn key(self) -> &'static str {
         match self {
@@ -145,8 +145,9 @@ pub struct Translator {
     pub fork_at: Option<String>,
     /// The server answered `initialize` (other requests may go out).
     ready: bool,
-    /// Status queries: their parts so far, and those asked before `ready`.
-    queries: HashMap<u64, serde_json::Map<String, Value>>,
+    /// Status queries: the parts each wants and those that came so far, and
+    /// those asked before `ready`.
+    queries: HashMap<u64, (&'static [QueryPart], serde_json::Map<String, Value>)>,
     deferred: Vec<u64>,
     next_query: u64,
     /// The thread's latest `tokenUsage` (totals and the context window).
@@ -588,9 +589,18 @@ impl Translator {
     /// Ask for a status report (account, limits, usage history); answered
     /// with `Out::Reply` carrying the returned query id.
     pub fn query(&mut self) -> (u64, Vec<Out>) {
+        self.ask(QueryPart::ALL)
+    }
+
+    /// The same for the plan's limits alone.
+    pub fn limits(&mut self) -> (u64, Vec<Out>) {
+        self.ask(&[QueryPart::RateLimits])
+    }
+
+    fn ask(&mut self, parts: &'static [QueryPart]) -> (u64, Vec<Out>) {
         self.next_query += 1;
         let query = self.next_query;
-        self.queries.insert(query, serde_json::Map::new());
+        self.queries.insert(query, (parts, serde_json::Map::new()));
         if !self.ready {
             self.deferred.push(query);
             return (query, vec![]);
@@ -599,7 +609,8 @@ impl Translator {
     }
 
     fn query_requests(&mut self, query: u64) -> Vec<Out> {
-        QueryPart::ALL
+        let parts = self.queries.get(&query).map_or(&[][..], |(p, _)| *p);
+        parts
             .iter()
             .map(|&part| {
                 Out::Send(self.request(Pending::Query { query, part }, part.method(), json!({})))
@@ -609,14 +620,14 @@ impl Translator {
 
     /// One part of `query` came back; the reply goes out once all have.
     fn query_part(&mut self, query: u64, part: QueryPart, value: Value) -> Vec<Out> {
-        let Some(parts) = self.queries.get_mut(&query) else {
+        let Some((wanted, parts)) = self.queries.get_mut(&query) else {
             return vec![];
         };
         parts.insert(part.key().to_owned(), value);
-        if parts.len() < QueryPart::ALL.len() {
+        if parts.len() < wanted.len() {
             return vec![];
         }
-        let mut parts = self.queries.remove(&query).unwrap_or_default();
+        let (_, mut parts) = self.queries.remove(&query).unwrap_or_default();
         parts.insert(
             "tokenUsage".into(),
             self.token_usage.clone().unwrap_or(Value::Null),
@@ -3151,6 +3162,31 @@ mod tests {
         let Out::Send(v) = &out[0] else { panic!() };
         assert_eq!(v["id"], 7);
         assert_eq!(v["result"]["answers"]["db"]["answers"][0], "SQLite");
+    }
+
+    #[test]
+    fn the_limits_alone_are_one_question() {
+        let mut t = Translator::new("/w".into(), None, None, None);
+        let init = t.initialize();
+        t.on_line(&json!({"id": init["id"], "result": {}}).to_string());
+        let (q, outs) = t.limits();
+        let [Out::Send(asked)] = outs.as_slice() else {
+            panic!("{outs:?}")
+        };
+        assert_eq!(asked["method"], "account/rateLimits/read");
+        let limits = json!({"rateLimits": {"primary": {"usedPercent": 96}}});
+        let out = t.on_line(&json!({"id": asked["id"], "result": limits}).to_string());
+        let [
+            Out::Reply {
+                query,
+                result: Ok(v),
+            },
+        ] = out.as_slice()
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!(*query, q);
+        assert_eq!(v["rateLimits"], limits);
     }
 
     #[test]

@@ -201,6 +201,11 @@ async fn run(
                         waiting.insert(id, reply);
                         vec![translate::Out::Send(v)]
                     }
+                    Some(SessionCommand::Limits { reply }) => {
+                        let (id, v) = t.limits();
+                        waiting.insert(id, reply);
+                        vec![translate::Out::Send(v)]
+                    }
                     Some(SessionCommand::Respond { native_request_id, decision, reply }) => {
                         t.respond(&native_request_id, decision, reply)
                     }

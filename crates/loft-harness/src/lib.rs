@@ -139,6 +139,12 @@ pub enum SessionCommand {
         kind: loft_protocol::AgentInfoKind,
         reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
     },
+    /// Ask how much of its plan is used, in the form `Harness::plan_limits`
+    /// answers in and as cheaply: no tokens, nothing else worked out. Agents
+    /// that don't say drop `reply`.
+    Limits {
+        reply: tokio::sync::oneshot::Sender<Result<serde_json::Value, String>>,
+    },
     Respond {
         native_request_id: String,
         decision: DecisionKind,

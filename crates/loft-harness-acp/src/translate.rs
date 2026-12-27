@@ -1218,7 +1218,13 @@ impl Translator {
                 } else {
                     (TurnStatus::Failed, Some(format!("{}: {msg}", self.agent)))
                 };
-                self.end_turn(status, error)
+                let limit = (self.is_antigravity && status == TurnStatus::Failed)
+                    .then(|| quota_hit(&msg, now_ms()))
+                    .flatten();
+                let mut out =
+                    Vec::from_iter(limit.map(|l| Out::Event(HarnessEvent::LimitReached(l))));
+                out.extend(self.end_turn(status, error));
+                out
             }
             Pending::SetModel | Pending::Setting => {
                 self.settings_in_flight = self.settings_in_flight.saturating_sub(1);
@@ -3541,6 +3547,24 @@ fn kiro_context_info(u: &Value) -> Option<(ContextUse, Value)> {
     ))
 }
 
+/// The limit that ended Antigravity's turn, if its error says one did.
+fn quota_hit(error: &str, now_ms: i64) -> Option<loft_harness::LimitHit> {
+    let resets_in = aere_limits::antigravity_quota_reached(error)?;
+    Some(loft_harness::LimitHit {
+        resets_at_ms: resets_in
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .map(|d| now_ms.saturating_add(d)),
+    })
+}
+
+// Runs a CLI: never in a browser, so std's clock is fine here.
+#[allow(clippy::disallowed_methods)]
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4263,6 +4287,40 @@ mod tests {
             events(&out).last().unwrap(),
             HarnessEvent::TurnCompleted { status: TurnStatus::Failed, error: Some(e), .. } if e == "OpenCode: boom"
         ));
+    }
+
+    /// Its own error is all Antigravity gives; another agent's, or another
+    /// error, is no limit.
+    #[test]
+    fn a_turn_antigravitys_quota_ends_says_so() {
+        let quota = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h56m59s.";
+        let hit = quota_hit(quota, 1_000).unwrap();
+        assert_eq!(hit.resets_at_ms, Some(1_000 + 7_019_000));
+        assert_eq!(
+            quota_hit("Quota reached.", 1_000).unwrap().resets_at_ms,
+            None
+        );
+        let ended = |antigravity: bool, message: &str| {
+            let mut t = ready();
+            t.is_antigravity = antigravity;
+            let prompt = t.start_turn("hi");
+            let error = json!({"jsonrpc": "2.0", "id": sends(&prompt)[0]["id"], "error": {"code": -32603, "message": message}});
+            let out = t.on_line(&error.to_string());
+            let events = events(&out);
+            assert!(matches!(
+                events.last(),
+                Some(HarnessEvent::TurnCompleted {
+                    status: TurnStatus::Failed,
+                    ..
+                })
+            ));
+            events
+                .iter()
+                .any(|e| matches!(e, HarnessEvent::LimitReached(_)))
+        };
+        assert!(ended(true, quota));
+        assert!(!ended(true, "boom"));
+        assert!(!ended(false, quota));
     }
 
     /// The one card in `out`: its name, title and detail.

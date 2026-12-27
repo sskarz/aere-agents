@@ -3382,6 +3382,12 @@ impl AppStore {
         self.request(Request::ResumeAtReset { thread_id, on }, cx, |_, _, _| {});
     }
 
+    /// The answer when a thread's agent is nearly out of its plan: `to` goes
+    /// on, or (`None`) nobody else does.
+    pub fn hand_off(&mut self, thread_id: ThreadId, to: Option<HarnessId>, cx: &mut Context<Self>) {
+        self.request(Request::HandOff { thread_id, to }, cx, |_, _, _| {});
+    }
+
     /// Say something in a thread as the user, from outside the composer
     /// (a button in a view the agent drew): sent now, or queued behind the
     /// turn that is running, as a typed message would be.
@@ -3715,6 +3721,9 @@ pub enum Row {
     /// The agent's usage limit stopped the thread: when it resets, and
     /// whether the thread carries on then.
     Limit,
+    /// Another agent was picked and waits for the next message, which it
+    /// gets with what was said so far.
+    PicksUp,
     /// The worktree's work is all in its base (offer to clean it up), or
     /// it was cleaned up (the next message makes a new one).
     Worktree,
@@ -3769,6 +3778,7 @@ impl Row {
             }
             (Row::Waiting, Row::Waiting)
             | (Row::Limit, Row::Limit)
+            | (Row::PicksUp, Row::PicksUp)
             | (Row::Worktree, Row::Worktree) => true,
             (Row::Card(a), Row::Card(b)) => a == b,
             (Row::TurnFooter { turn_ix: a }, Row::TurnFooter { turn_ix: b }) => a == b,
@@ -4226,6 +4236,7 @@ impl ThreadState {
             | Row::TurnFooter { .. }
             | Row::Card(_)
             | Row::Limit
+            | Row::PicksUp
             | Row::Worktree
             | Row::Queued(_) => false,
         })
@@ -4270,7 +4281,11 @@ impl ThreadState {
                     )
                 })
                 .count();
-            push_runs(&mut rows, items, &run[..lead]);
+            push_runs(
+                &mut rows,
+                items,
+                &crate::picks_up::said(items, &run[..lead]),
+            );
             let rest = &run[lead..];
             // A turn that ends on a notice and no reply (a compaction: what
             // it saved) has that for its answer.
@@ -4378,6 +4393,9 @@ impl ThreadState {
         }
         if model.thread.limit.is_some() && model.running_turn().is_none() {
             rows.push(Row::Limit);
+        }
+        if crate::picks_up::waits(model).is_some() {
+            rows.push(Row::PicksUp);
         }
         let released = matches!(
             model.thread.workspace,
