@@ -386,10 +386,13 @@ async fn a_yes_in_a_running_turn_waits_for_its_end() {
     let room = Room::new().await;
     room.at_work("held:push held:pull").await;
     room.allow(0).await;
+    let first = room.line()[0].queued_at_ms;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     room.allow(1).await;
-    // One message speaks for both.
+    // One message speaks for both, as new as the second.
     let line = room.line();
     assert_eq!(line.len(), 1, "{line:?}");
+    assert!(line[0].queued_at_ms > first);
     assert_eq!(line[0].from, Some(MessageFrom::Allowed));
     room.done(2).await;
     let heard = room.heard();
