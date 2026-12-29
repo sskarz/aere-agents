@@ -942,9 +942,9 @@ async fn a_project_is_muted_from_a_phone_and_the_phone_hears_it() {
         asked(json!({ "project": { "id": id, "_1": {
             "mute": { "project": project, "_1": is_muted } } } }))
     };
-    for is_muted in [true, false] {
+    for (id, is_muted) in [("a", true), ("b", false)] {
         room.engine.told();
-        assert_eq!(room.press(conn, &mute("a", PROJECT, is_muted)).await, None);
+        assert_eq!(room.press(conn, &mute(id, PROJECT, is_muted)).await, None);
         let project_id = loft_protocol::ProjectId(PROJECT.into());
         let asked = Request::MuteProject {
             project_id,
@@ -957,6 +957,6 @@ async fn a_project_is_muted_from_a_phone_and_the_phone_hears_it() {
         let shown = listed(&mut room).await.is_muted;
         assert_eq!(shown, is_muted.then_some(true));
     }
-    let gone = mute("b", "0198f0a0-0000-7000-8000-0000000000ff", true);
+    let gone = mute("c", "0198f0a0-0000-7000-8000-0000000000ff", true);
     assert!(room.press(conn, &gone).await.is_some());
 }
