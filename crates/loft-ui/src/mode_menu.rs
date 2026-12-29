@@ -11,9 +11,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use loft_protocol::{
-    HarnessId, ModeInfo, PermissionMode, ThreadId, automatic_mode, mode_of, picked_mode,
-};
+use loft_protocol::{HarnessId, ModeInfo, PermissionMode, automatic_mode, picked_mode};
 use std::rc::Rc;
 
 /// How a mode looks: an eye reads, a hand asks, a pen edits, a shield checks,

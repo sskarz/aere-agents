@@ -1279,18 +1279,6 @@ pub fn mode_icon(mode: Option<PermissionMode>) -> IconName {
     }
 }
 
-/// A word for the composer chip.
-pub fn mode_short(mode: Option<PermissionMode>) -> &'static str {
-    match mode {
-        None => "Default",
-        Some(PermissionMode::ReadOnly) => "Plan",
-        Some(PermissionMode::AskAll) => "Ask",
-        Some(PermissionMode::AcceptEdits) => "Edits",
-        Some(PermissionMode::Auto) => "Auto",
-        Some(PermissionMode::FullAccess) => "Full access",
-    }
-}
-
 /// Whether the agent can compact its conversation (`/compact`).
 pub fn can_compact(harness: &HarnessId) -> bool {
     matches!(harness.as_str(), HarnessId::CLAUDE | HarnessId::CODEX)
